@@ -1,0 +1,587 @@
+namespace fractalpus_hooks
+
+// Pure PostToolUse, inbox triage, secret redaction, and CID sanitization logic.
+// Zero effects (needs {}): deterministic string, JSON, and SecureMap operations only.
+
+pub struct InboxSplitResult {
+    pub urgent_entries: Vec<str>,
+    pub remaining_lines: Vec<str>,
+}
+
+priv fn post_is_edit_tool(tool_lower: str) -> bool {
+    tool_lower == "write_file"
+        || tool_lower == "edit_file"
+        || tool_lower == "write_to_file"
+        || tool_lower == "replace_file_content"
+        || tool_lower == "multi_replace_file_content"
+        || tool_lower == "write"
+        || tool_lower == "edit"
+        || tool_lower == "multiedit"
+        || tool_lower == "apply_patch"
+        || tool_lower == "create_file"
+        || tool_lower == "update_file"
+}
+
+priv fn post_basename_lower(path: str) -> str {
+    let trimmed = path.trim()
+    let end: u64 = loop (j: u64 = trimmed.len()) {
+        if j == 0 {
+            break 0
+        }
+        let b = trimmed.byte(j - 1)
+        if b == 47 || b == 92 {
+            continue(j - 1)
+        }
+        break j
+    }
+    if end == 0 {
+        return ""
+    }
+    let start: u64 = loop (k: u64 = end) {
+        if k == 0 {
+            break 0
+        }
+        let b = trimmed.byte(k - 1)
+        if b == 47 || b == 92 {
+            break k
+        }
+        continue(k - 1)
+    }
+    let sub: view str = trimmed[start..end]
+    ascii_lower(sub.to_owned())
+}
+
+priv fn is_done_json_target(tool_name: str, file_paths: Vec<str>) -> Option<str> {
+    let tool = ascii_lower(tool_name.trim())
+    if !post_is_edit_tool(tool) {
+        return .None
+    }
+    for p in file_paths {
+        if post_basename_lower(p) == "done.json" {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub struct DoneEnvelopeInfo {
+    pub done_path: str,
+    pub slot: str,
+    pub cid: str,
+    pub parent_cid: str,
+    pub level: str,
+    pub role: str,
+    pub status: str,
+    pub summary: str,
+}
+
+priv fn build_done_envelope_jsonl(info: DoneEnvelopeInfo) -> str {
+    let safe_summary = redact_secrets(info.summary, 240)
+    let msg_buf = std.bytes.Bytes.with_capacity(96 + safe_summary.len())
+    msg_buf.push_str("[DONE] slot=")
+    msg_buf.push_str(info.slot)
+    msg_buf.push_str(" level=")
+    msg_buf.push_str(info.level)
+    msg_buf.push_str(" status=")
+    msg_buf.push_str(info.status)
+    if !safe_summary.is_empty() {
+        msg_buf.push_str(" | ")
+        msg_buf.push_str(safe_summary)
+    }
+    let done_msg = msg_buf.to_str() ?? "[DONE]"
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "priority", "URGENT")
+    push_json_str_field(mut out, false, "kind", "DONE")
+    push_json_str_field(mut out, false, "sender_slot", info.slot)
+    push_json_str_field(mut out, false, "sender_cid", info.cid)
+    push_json_str_field(mut out, false, "recipient_cid", info.parent_cid)
+    push_json_str_field(mut out, false, "level", info.level)
+    push_json_str_field(mut out, false, "role", info.role)
+    push_json_str_field(mut out, false, "status", info.status)
+    push_json_str_field(mut out, false, "done_path", info.done_path)
+    push_json_str_field(mut out, false, "message", done_msg)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn build_comms_push_json(info: DoneEnvelopeInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"triggered\":true")
+    push_json_str_field(mut out, false, "done_path", info.done_path)
+    push_json_str_field(mut out, false, "parent_cid", info.parent_cid)
+    push_json_str_field(mut out, false, "slot", info.slot)
+    push_json_str_field(mut out, false, "status", info.status)
+    out.push_byte(125)
+    out.to_str() ?? "{\"triggered\":true}"
+}
+
+priv fn is_urgent_record(priority: str, kind: str) -> bool {
+    let p = ascii_lower(priority.trim())
+    if p == "urgent" || p == "high" {
+        return true
+    }
+    if p.is_empty() {
+        let k = ascii_upper(kind.trim())
+        if k == "HEARTBEAT_ALERT" || k == "BLOCKED" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_urgent_legacy_subject(subj: str) -> bool {
+    let lo = ascii_lower(subj)
+    lo.contains("urgent")
+        || lo.contains("heartbeat")
+        || lo.contains("escalat")
+        || lo.contains("blocked")
+}
+
+priv fn post_get_str_nested_or_top(obj: std.json.Value, key: str) -> str {
+    if obj.get_view("envelope") is .Some(env) {
+        if env.is_object() {
+            let v = val_get_str(env, key)
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    val_get_str(obj, key)
+}
+
+priv fn post_get_str_top_or_nested(obj: std.json.Value, key: str) -> str {
+    let top = val_get_str(obj, key)
+    if !top.is_empty() {
+        return top
+    }
+    if obj.get_view("envelope") is .Some(env) {
+        if env.is_object() {
+            return val_get_str(env, key)
+        }
+    }
+    ""
+}
+
+priv fn post_pick_first(obj: std.json.Value, keys: [str], fallback: str) -> str {
+    for k in keys {
+        let v = post_get_str_nested_or_top(obj, k)
+        if !v.is_empty() {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+priv fn dedup_and_filter_urgent(
+    raw_text: str,
+    mut seen: std.SecureMap<str, bool>,
+) -> InboxSplitResult {
+    let urgent_entries: Vec<str> = []
+    let remaining_lines: Vec<str> = []
+    let lines = raw_text.lines()
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(obj) = parsed_opt else {
+            remaining_lines.push(move trimmed)
+            continue
+        }
+        if !obj.is_object() {
+            remaining_lines.push(move trimmed)
+            continue
+        }
+
+        let prio = post_get_str_nested_or_top(obj, "priority")
+        let kind = post_get_str_nested_or_top(obj, "kind")
+        if is_urgent_record(prio, kind) {
+            let idem = post_get_str_top_or_nested(obj, "idempotency_key")
+            if !idem.is_empty() {
+                if seen.contains_str(idem) {
+                    continue
+                }
+                seen.insert(move idem, true)
+            }
+            let prio_up = if prio.trim().is_empty() {
+                "URGENT"
+            } else {
+                ascii_upper(prio.trim())
+            }
+            let kind_up = if kind.trim().is_empty() {
+                "MSG"
+            } else {
+                ascii_upper(kind.trim())
+            }
+            let sender = post_pick_first(
+                obj,
+                ["sender_slot", "sender_cid", "sender", "from"],
+                "unknown",
+            )
+            let msg = post_pick_first(
+                obj,
+                ["message", "summary", "body", "text"],
+                "",
+            )
+            let entry = std.bytes.Bytes.with_capacity(64 + sender.len() + msg.len())
+            entry.push_str("[COMMS:")
+            entry.push_str(prio_up)
+            entry.push_byte(58)
+            entry.push_str(kind_up)
+            entry.push_str("] from=")
+            entry.push_str(sender)
+            entry.push_str(" | ")
+            entry.push_str(msg)
+            let entry_s = entry.to_str() ?? ""
+            urgent_entries.push(move entry_s)
+        } else {
+            remaining_lines.push(move trimmed)
+        }
+    }
+
+    InboxSplitResult {
+        urgent_entries: urgent_entries,
+        remaining_lines: remaining_lines,
+    }
+}
+
+priv fn post_match_at(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            break true
+        }
+        if s.byte(pos + i) != needle.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn post_match_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            break true
+        }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn post_is_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95 || b == 45
+}
+
+priv fn post_is_secret_val_stop(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+        || b == 34 || b == 39 || b == 38 || b == 59
+        || b == 44 || b == 41 || b == 125 || b == 93
+}
+
+priv fn post_find_substr_from(s: str, start: u64, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    let total = s.len()
+    if nlen == 0 || start + nlen > total {
+        return .None
+    }
+    loop (i: u64 = start) {
+        if i + nlen > total {
+            break .None
+        }
+        if post_match_at(s, i, needle) {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn post_scan_token_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (k: u64 = start) {
+        if k >= n {
+            break k
+        }
+        if !post_is_token_char(s.byte(k)) {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn post_try_match_pem(s: str, pos: u64) -> Option<u64> {
+    if !post_match_at(s, pos, "-----BEGIN ") {
+        return .None
+    }
+    let pk_marker = "PRIVATE KEY-----"
+    let pk_opt = post_find_substr_from(s, pos + 11, pk_marker)
+    let .Some(pk_pos) = pk_opt else { return .None }
+    if pk_pos > pos + 48 {
+        return .None
+    }
+    let header_end = pk_pos + pk_marker.len()
+    let end_opt = post_find_substr_from(s, header_end, "-----END ")
+    if end_opt is .Some(end_start) {
+        let end_pk_opt = post_find_substr_from(s, end_start + 9, pk_marker)
+        if end_pk_opt is .Some(end_pk_pos) {
+            if end_pk_pos <= end_start + 48 {
+                return .Some(end_pk_pos + pk_marker.len())
+            }
+        }
+    }
+    .Some(header_end)
+}
+
+priv fn post_try_match_github_token(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    let prefixes = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+    for pref in prefixes {
+        if post_match_at(s, pos, pref) {
+            let after = pos + pref.len()
+            let end = post_scan_token_end(s, after)
+            if end > after {
+                return .Some(end)
+            }
+        }
+    }
+    .None
+}
+
+priv fn post_try_match_api_key(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    if post_match_at(s, pos, "sk-") {
+        let after = pos + 3
+        let end = post_scan_token_end(s, after)
+        if end >= after + 8 {
+            return .Some(end)
+        }
+    }
+    if post_match_at(s, pos, "AIza") {
+        let after = pos + 4
+        let end = post_scan_token_end(s, after)
+        if end >= after + 8 {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+priv fn post_try_match_bearer(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    if !post_match_at_ci(s, pos, "bearer") {
+        return .None
+    }
+    let n = s.len()
+    let after = pos + 6
+    if after >= n || (s.byte(after) != 32 && s.byte(after) != 9) {
+        return .None
+    }
+    let tok_start: u64 = loop (k: u64 = after) {
+        if k >= n {
+            break k
+        }
+        let b = s.byte(k)
+        if b == 32 || b == 9 {
+            continue(k + 1)
+        }
+        break k
+    }
+    if tok_start >= n || post_is_secret_val_stop(s.byte(tok_start)) {
+        return .None
+    }
+    let tok_end: u64 = loop (k: u64 = tok_start) {
+        if k >= n {
+            break k
+        }
+        if post_is_secret_val_stop(s.byte(k)) {
+            break k
+        }
+        continue(k + 1)
+    }
+    if tok_end > tok_start {
+        return .Some(tok_end)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct KvMatch {
+    eq_after: u64,
+    next_i: u64,
+}
+
+priv fn post_try_match_kv_secret(s: str, pos: u64) -> Option<KvMatch> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    let keys = ["password=", "api_key=", "secret=", "token="]
+    let n = s.len()
+    for k in keys {
+        if post_match_at_ci(s, pos, k) {
+            let val_start = pos + k.len()
+            let val_end: u64 = loop (j: u64 = val_start) {
+                if j >= n {
+                    break j
+                }
+                if post_is_secret_val_stop(s.byte(j)) {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if val_end > val_start {
+                return .Some(KvMatch { eq_after: val_start, next_i: val_end })
+            }
+        }
+    }
+    .None
+}
+
+priv fn redact_secrets(text: str, max_len: u64) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if post_try_match_pem(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_PRIVATE_KEY]")
+            continue(next_i)
+        }
+        if post_try_match_github_token(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_TOKEN]")
+            continue(next_i)
+        }
+        if post_try_match_api_key(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_API_KEY]")
+            continue(next_i)
+        }
+        if post_try_match_bearer(text, i) is .Some(next_i) {
+            out.push_str("Bearer [REDACTED]")
+            continue(next_i)
+        }
+        if post_try_match_kv_secret(text, i) is .Some(kv) {
+            let key_eq: view str = text[i..kv.eq_after]
+            out.push_str(key_eq)
+            out.push_str("[REDACTED]")
+            continue(kv.next_i)
+        }
+        out.push_byte(text.byte(i))
+        continue(i + 1)
+    }
+    let redacted = out.to_str() ?? ""
+    if max_len > 0 && redacted.len() > max_len {
+        if max_len > 3 {
+            let head: view str = redacted[0..(max_len - 3)]
+            let trunc = std.bytes.Bytes.with_capacity(max_len)
+            trunc.push_str(head)
+            trunc.push_str("...")
+            return trunc.to_str() ?? ""
+        }
+        let head: view str = redacted[0..max_len]
+        return head.to_owned()
+    }
+    redacted
+}
+
+priv fn post_is_safe_cid_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95 || b == 46 || b == 45
+}
+
+priv fn post_is_cid_trim_byte(b: u8) -> bool {
+    b == 46 || b == 95 || b == 45
+}
+
+priv fn safe_cid(cid: str) -> str {
+    let n = cid.len()
+    let step1 = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = cid.byte(i)
+        if post_is_safe_cid_byte(b) {
+            step1.push_byte(b)
+        } else {
+            step1.push_byte(95)
+        }
+        continue(i + 1)
+    }
+    let s1 = step1.to_str() ?? ""
+    let step2 = std.bytes.Bytes.with_capacity(s1.len())
+    let s1_len = s1.len()
+    loop (i: u64 = 0) {
+        if i >= s1_len {
+            break
+        }
+        if s1.byte(i) == 46 && i + 1 < s1_len && s1.byte(i + 1) == 46 {
+            step2.push_byte(95)
+            let next_i: u64 = loop (k: u64 = i + 2) {
+                if k >= s1_len {
+                    break k
+                }
+                if s1.byte(k) == 46 {
+                    continue(k + 1)
+                }
+                break k
+            }
+            continue(next_i)
+        }
+        step2.push_byte(s1.byte(i))
+        continue(i + 1)
+    }
+    let s2 = step2.to_str() ?? ""
+    let s2_len = s2.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= s2_len {
+            break i
+        }
+        if post_is_cid_trim_byte(s2.byte(i)) {
+            continue(i + 1)
+        }
+        break i
+    }
+    if start >= s2_len {
+        return "unknown"
+    }
+    let end: u64 = loop (j: u64 = s2_len) {
+        if j <= start {
+            break start
+        }
+        if post_is_cid_trim_byte(s2.byte(j - 1)) {
+            continue(j - 1)
+        }
+        break j
+    }
+    if end <= start {
+        return "unknown"
+    }
+    let capped_end: u64 = if end - start > 128 {
+        start + 128
+    } else {
+        end
+    }
+    let sub: view str = s2[start..capped_end]
+    let res = sub.to_owned()
+    if res.is_empty() { "unknown" } else { res }
+}

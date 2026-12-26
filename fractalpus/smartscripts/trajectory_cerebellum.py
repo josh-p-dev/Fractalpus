@@ -74,6 +74,7 @@ __all__ = [
     "JEV_INPUT_USD_PER_MTOK",
     "JEV_OUTPUT_USD_PER_MTOK",
     "DEFAULT_SLA_MS",
+    "DEFAULT_LOCAL_REPLAY_SLA_MS",
     "CerebellumError",
     "TierBCompilationBlockedError",
     "PlaybookIntegrityError",
@@ -178,6 +179,7 @@ DEFAULT_ANCHOR_RING_SIBLING_TOLERANCE_MILLI: int = 90
 JEV_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 JEV_OUTPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 DEFAULT_SLA_MS: float = 50.0
+DEFAULT_LOCAL_REPLAY_SLA_MS: float = 40.0
 
 _VALID_ACTIONS_BY_MODALITY: dict[str, frozenset[str]] = {
     "desktop": VALID_DESKTOP_ACTIONS,
@@ -3083,6 +3085,7 @@ class PlaybookVerificationReceipt:
     outputs: dict[str, Any] = field(default_factory=dict)
     error_message: str = ""
     timestamp_utc: str = ""
+    under_40ms_sla: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3093,6 +3096,7 @@ class PlaybookVerificationReceipt:
             "dry_run": bool(self.dry_run),
             "elapsed_ms": float(self.elapsed_ms),
             "under_50ms_sla": bool(self.under_50ms_sla),
+            "under_40ms_sla": bool(self.under_40ms_sla),
             "tokens_used": int(self.tokens_used),
             "estimated_cost_usd": float(self.estimated_cost_usd),
             "execution_tier": str(self.execution_tier),
@@ -3109,14 +3113,18 @@ class PlaybookVerificationReceipt:
     def from_dict(cls, data: Mapping[str, Any]) -> PlaybookVerificationReceipt:
         if not isinstance(data, Mapping):
             raise CerebellumError("PlaybookVerificationReceipt must be a mapping")
+        elapsed_ms = float(data.get("elapsed_ms", 0.0))
+        raw_u40 = data.get("under_40ms_sla")
+        under_40ms_sla = (elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS) if raw_u40 is None else bool(raw_u40)
         return cls(
             playbook_id=str(data["playbook_id"]),
             version=_require_exact_int(data["version"], "PlaybookVerificationReceipt.version", minimum=1),
             playbook_sha256=str(data.get("playbook_sha256", "")),
             verified=bool(data.get("verified", False)),
             dry_run=bool(data.get("dry_run", False)),
-            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+            elapsed_ms=elapsed_ms,
             under_50ms_sla=bool(data.get("under_50ms_sla", False)),
+            under_40ms_sla=under_40ms_sla,
             tokens_used=_require_exact_int(data.get("tokens_used", 0), "PlaybookVerificationReceipt.tokens_used", minimum=0),
             estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
             execution_tier=str(data.get("execution_tier", "failed")),
@@ -3160,6 +3168,7 @@ class CompiledPlaybook:
     provenance: str = "live_execution"
     compiled_at_utc: str = ""
     heal_history: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
     playbook_sha256: str = ""
 
     def compute_sha256(self) -> str:
@@ -3188,6 +3197,8 @@ class CompiledPlaybook:
             "provenance": str(self.provenance),
             "heal_history": sanitized_history,
         }
+        if self.metadata:
+            content["metadata"] = copy.deepcopy(self.metadata)
         return _sha256_hex(_canonical_json(content))
 
     def seal(self) -> CompiledPlaybook:
@@ -3289,6 +3300,7 @@ class CompiledPlaybook:
             "provenance": str(self.provenance),
             "compiled_at_utc": str(self.compiled_at_utc),
             "heal_history": copy.deepcopy(self.heal_history),
+            "metadata": copy.deepcopy(self.metadata),
             "playbook_sha256": str(self.playbook_sha256),
         }
 
@@ -3319,6 +3331,7 @@ class CompiledPlaybook:
             provenance=str(data.get("provenance", "live_execution")),
             compiled_at_utc=str(data.get("compiled_at_utc", "")),
             heal_history=copy.deepcopy(list(data.get("heal_history") or [])),
+            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
             playbook_sha256=str(data.get("playbook_sha256", "")),
         )
 
@@ -3673,6 +3686,7 @@ class ProceduralCerebellumCompiler:
                 dry_run=True,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                 tokens_used=0,
                 estimated_cost_usd=0.0,
                 execution_tier="failed",
@@ -3710,6 +3724,7 @@ class ProceduralCerebellumCompiler:
                 dry_run=True,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                 tokens_used=0,
                 estimated_cost_usd=0.0,
                 execution_tier="failed",
@@ -3734,6 +3749,7 @@ class ProceduralCerebellumCompiler:
                     dry_run=True,
                     elapsed_ms=elapsed_ms,
                     under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                    under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                     tokens_used=0,
                     estimated_cost_usd=0.0,
                     execution_tier="failed",
@@ -3776,6 +3792,7 @@ class ProceduralCerebellumCompiler:
                         dry_run=True,
                         elapsed_ms=elapsed_ms,
                         under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+                        under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                         tokens_used=0,
                         estimated_cost_usd=0.0,
                         execution_tier="failed",
@@ -3828,6 +3845,7 @@ class ProceduralCerebellumCompiler:
             dry_run=True,
             elapsed_ms=elapsed_ms,
             under_50ms_sla=elapsed_ms < self.max_dry_run_ms,
+            under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
             tokens_used=0,
             estimated_cost_usd=0.0,
             execution_tier="local_deterministic_smartscript" if verified else "failed",
@@ -4821,6 +4839,7 @@ class ProceduralCerebellumEngine:
                 dry_run=False,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.sla_ms,
+                under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                 tokens_used=0,
                 estimated_cost_usd=0.0,
                 execution_tier="failed",
@@ -4846,6 +4865,7 @@ class ProceduralCerebellumEngine:
                     dry_run=False,
                     elapsed_ms=elapsed_ms,
                     under_50ms_sla=elapsed_ms < self.sla_ms,
+                    under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                     tokens_used=0,
                     estimated_cost_usd=0.0,
                     execution_tier="failed",
@@ -4879,6 +4899,7 @@ class ProceduralCerebellumEngine:
                 dry_run=False,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.sla_ms,
+                under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                 tokens_used=total_tokens,
                 estimated_cost_usd=total_cost_usd,
                 execution_tier="failed",
@@ -5425,6 +5446,7 @@ class ProceduralCerebellumEngine:
                 dry_run=False,
                 elapsed_ms=elapsed_ms,
                 under_50ms_sla=elapsed_ms < self.sla_ms,
+                under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
                 tokens_used=total_tokens,
                 estimated_cost_usd=total_cost_usd,
                 execution_tier=heal_tier,
@@ -5465,6 +5487,7 @@ class ProceduralCerebellumEngine:
             dry_run=False,
             elapsed_ms=elapsed_ms,
             under_50ms_sla=elapsed_ms < self.sla_ms,
+            under_40ms_sla=elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
             tokens_used=total_tokens,
             estimated_cost_usd=total_cost_usd,
             execution_tier=final_tier,

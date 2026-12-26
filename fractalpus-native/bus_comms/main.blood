@@ -1,0 +1,898 @@
+namespace bus_comms
+
+priv const VERSION_STR: str = "fractalpus-bus-comms 0.1.0 (blood 0.0.23)"
+priv const HEALTH_JSON: str = "{\"ok\":true,\"package\":\"bus_comms\",\"bsqlite_linked\":false,\"unsafe_used\":false,\"secure_map_enforced\":true}"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? "\"\""
+}
+
+priv fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let repo_root: str = "."
+    let ops_dir: str = ""
+    let shifts_dir: str = ""
+    let ledger_addr: str = ""
+    let mode: str = "dad"
+    let include_telemetry: bool = true
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--repo" && i + 1u64 < n {
+            repo_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ledger-addr" && i + 1u64 < n {
+            ledger_addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--json" {
+            mode = "json"
+            i += 1u64
+        } else if a == "--tree" {
+            mode = "tree"
+            i += 1u64
+        } else if a == "--swarm" {
+            mode = "swarm"
+            i += 1u64
+        } else if a == "--verbose" {
+            mode = "verbose"
+            i += 1u64
+        } else if a == "--summary" {
+            mode = "summary"
+            i += 1u64
+        } else if a == "--dad" {
+            mode = "dad"
+            i += 1u64
+        } else if a == "--no-telemetry" {
+            include_telemetry = false
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if ledger_addr.is_empty() {
+        if std.sys.Env.var("FRACTALPUS_LEDGER_ADDR") is .Some(v) {
+            ledger_addr = v.trim()
+        }
+    }
+
+    let opts = bus_comms.status.StatusOptions {
+        repo_root: move repo_root,
+        ops_dir: move ops_dir,
+        shifts_dir: move shifts_dir,
+        ledger_addr: move ledger_addr,
+        include_telemetry: include_telemetry,
+    }
+    let view = bus_comms.status.read_status_live(opts)
+    let rendered = if mode == "json" {
+        bus_comms.status.format_json(view)
+    } else if mode == "tree" {
+        bus_comms.status.format_tree(view)
+    } else if mode == "swarm" {
+        bus_comms.status.format_swarm(view)
+    } else if mode == "verbose" {
+        bus_comms.status.format_verbose(view)
+    } else if mode == "summary" {
+        bus_comms.status.format_summary(view)
+    } else {
+        bus_comms.status.format_dad(view)
+    }
+    write_line(rendered)
+    0u8
+}
+
+priv fn cmd_shifts(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let shifts_dir: str = ""
+    let ops_dir: str = ""
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let out = bus_comms.status.read_shift_cards_json(shifts_dir, ops_dir)
+    write_line(out)
+    0u8
+}
+
+priv fn cmd_envelope(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: envelope <parse|render>")
+        return 2u8
+    }
+    let sub = args[1u64]
+    let raw = read_all_stdin()
+    if sub == "parse" {
+        let res_opt: Option<str> = try bus_comms.envelope.parse_envelope_json(raw)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("envelope parse failed")
+                1u8
+            },
+        }
+    } else if sub == "render" {
+        let res_opt: Option<str> = try bus_comms.envelope.render_envelope_json(raw)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("envelope render failed")
+                1u8
+            },
+        }
+    } else {
+        write_err("unknown envelope subcommand: $sub")
+        2u8
+    }
+}
+
+priv fn cmd_directory(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: directory <load|register|unregister|subscribe|unsubscribe|rebind|resolve>")
+        return 2u8
+    }
+    let sub = args[1u64]
+    let ops_dir: str = ""
+    let shifts_dirs: Vec<str> = []
+    let target: str = ""
+    let topic: str = ""
+    let subscriber: str = ""
+    let role_key: str = ""
+    let new_cid: str = ""
+    let old_cid: str = ""
+    let sender_cid: str = ""
+    let address: str = ""
+    let positionals: Vec<str> = []
+
+    let i: u64 = 2u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--target" && i + 1u64 < n {
+            target = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--topic" && i + 1u64 < n {
+            topic = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--subscriber" && i + 1u64 < n {
+            subscriber = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--role-key" && i + 1u64 < n {
+            role_key = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--new-cid" && i + 1u64 < n {
+            new_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--old-cid" && i + 1u64 < n {
+            old_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--sender-cid" && i + 1u64 < n {
+            sender_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--address" && i + 1u64 < n {
+            address = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            positionals.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    let eff_ops = if ops_dir.is_empty() {
+        bus_comms.directory.resolve_comms_ops_dir("", ".")
+    } else {
+        ops_dir.clone()
+    }
+
+    if sub == "load" {
+        let val_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.load_directory(eff_ops)
+        match val_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory load failed")
+                1u8
+            },
+        }
+    } else if sub == "register" {
+        let raw = read_all_stdin()
+        let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+        let obj = match parsed_opt {
+            .Some(bus_comms.envelope.JsonVal.Obj(m)) => m,
+            _ => {
+                write_err("directory register requires JSON object on stdin")
+                return 1u8
+            },
+        }
+        let rk = bus_comms.envelope.json_get_str(obj, "role_key")
+        let cid = bus_comms.envelope.json_get_str(obj, "conversation_id")
+        let meta = bus_comms.directory.EntryMeta {
+            slot: bus_comms.envelope.json_get_str(obj, "slot"),
+            role: bus_comms.envelope.json_get_str(obj, "role"),
+            level: bus_comms.envelope.json_get_str(obj, "level"),
+            parent_cid: bus_comms.envelope.json_get_str(obj, "parent_cid"),
+            owned_globs: bus_comms.envelope.json_get_str_list(obj, "owned_globs"),
+            topics: bus_comms.envelope.json_get_str_list(obj, "topics"),
+        }
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.register_entry(rk, cid, meta, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory register failed")
+                1u8
+            },
+        }
+    } else if sub == "unregister" {
+        let eff_target = if !target.is_empty() {
+            target.clone()
+        } else if !positionals.is_empty() {
+            positionals[0u64].clone()
+        } else {
+            ""
+        }
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.unregister_entry(eff_target, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory unregister failed")
+                1u8
+            },
+        }
+    } else if sub == "subscribe" {
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.subscribe_topic(topic, subscriber, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory subscribe failed")
+                1u8
+            },
+        }
+    } else if sub == "unsubscribe" {
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.unsubscribe_topic(topic, subscriber, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory unsubscribe failed")
+                1u8
+            },
+        }
+    } else if sub == "rebind" {
+        let rargs = bus_comms.directory.RebindArgs {
+            role_key: move role_key,
+            new_cid: move new_cid,
+            old_cid: move old_cid,
+        }
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.rebind_logical_role(rargs, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("directory rebind failed")
+                1u8
+            },
+        }
+    } else if sub == "resolve" {
+        let eff_addr = if !address.is_empty() {
+            address.clone()
+        } else if !positionals.is_empty() {
+            positionals[0u64].clone()
+        } else {
+            ""
+        }
+        let res_opt: Option<str> = try bus_comms.directory.resolve_address_json(eff_addr, sender_cid, eff_ops, shifts_dirs)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("directory resolve failed")
+                1u8
+            },
+        }
+    } else {
+        write_err("unknown directory subcommand: $sub")
+        2u8
+    }
+}
+
+priv fn cmd_inbox(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: inbox <spool|list|drain|session-start>")
+        return 2u8
+    }
+    let sub = args[1u64]
+    let ops_dir: str = ""
+    let recipient: str = ""
+    let reason: str = ""
+    let keys: Vec<str> = []
+    let ack: bool = true
+    let cid: str = ""
+    let role: str = ""
+    let slot: str = ""
+    let level: str = ""
+
+    let i: u64 = 2u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--recipient" && i + 1u64 < n {
+            recipient = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--reason" && i + 1u64 < n {
+            reason = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--keys" && i + 1u64 < n {
+            let parts = split_csv(args[i + 1u64])
+            for p in parts {
+                keys.push(p.clone())
+            }
+            i += 2u64
+        } else if a == "--no-ack" {
+            ack = false
+            i += 1u64
+        } else if a == "--cid" && i + 1u64 < n {
+            cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--role" && i + 1u64 < n {
+            role = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--slot" && i + 1u64 < n {
+            slot = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--level" && i + 1u64 < n {
+            level = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            keys.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    let eff_ops = if ops_dir.is_empty() {
+        bus_comms.directory.resolve_comms_ops_dir("", ".")
+    } else {
+        ops_dir.clone()
+    }
+
+    if sub == "spool" {
+        let raw = read_all_stdin()
+        let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+        let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = match parsed_opt {
+            .Some(v) => try bus_comms.envelope.envelope_from_json(v),
+            .None => .None,
+        }
+        let env = match env_opt {
+            .Some(e) => e,
+            .None => {
+                write_err("inbox spool: invalid envelope JSON")
+                return 1u8
+            },
+        }
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox(recipient, env, eff_ops, reason)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("inbox spool failed")
+                1u8
+            },
+        }
+    } else if sub == "list" {
+        let res_opt: Option<Vec<bus_comms.envelope.JsonVal>> = try bus_comms.directory.list_inbox(keys, eff_ops)
+        match res_opt {
+            .Some(items) => {
+                write_line(bus_comms.envelope.to_canonical_json(bus_comms.envelope.json_arr(move items)))
+                0u8
+            },
+            .None => {
+                write_err("inbox list failed")
+                1u8
+            },
+        }
+    } else if sub == "drain" {
+        let res_opt: Option<Vec<bus_comms.envelope.JsonVal>> = try bus_comms.directory.drain_inbox(keys, eff_ops, ack)
+        match res_opt {
+            .Some(items) => {
+                write_line(bus_comms.envelope.to_canonical_json(bus_comms.envelope.json_arr(move items)))
+                0u8
+            },
+            .None => {
+                write_err("inbox drain failed")
+                1u8
+            },
+        }
+    } else if sub == "session-start" {
+        let ss_args = bus_comms.directory.SessionStartArgs {
+            cid: move cid,
+            role: move role,
+            slot: move slot,
+            level: move level,
+        }
+        let res_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.drain_inbox_for_session_start(ss_args, eff_ops)
+        match res_opt {
+            .Some(v) => {
+                write_line(bus_comms.envelope.to_canonical_json(v))
+                0u8
+            },
+            .None => {
+                write_err("inbox session-start failed")
+                1u8
+            },
+        }
+    } else {
+        write_err("unknown inbox subcommand: $sub")
+        2u8
+    }
+}
+
+priv fn cmd_coalesce(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: coalesce <append|pending|flush>")
+        return 2u8
+    }
+    let sub = args[1u64]
+    let ops_dir: str = ""
+    let wave_complete: bool = false
+    let milestone_batch_size: u64 = bus_comms.coalescer.DEFAULT_MILESTONE_BATCH_SIZE
+    let reason: str = "milestone"
+    let sender_cid: str = ""
+    let target: str = "@l0"
+
+    let i: u64 = 2u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--wave-complete" {
+            wave_complete = true
+            i += 1u64
+        } else if a == "--milestone-batch-size" && i + 1u64 < n {
+            let parsed_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed_opt is .Some(v) {
+                milestone_batch_size = v
+            }
+            i += 2u64
+        } else if a == "--reason" && i + 1u64 < n {
+            reason = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--sender-cid" && i + 1u64 < n {
+            sender_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--target" && i + 1u64 < n {
+            target = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let eff_ops = if ops_dir.is_empty() {
+        bus_comms.directory.resolve_comms_ops_dir("", ".")
+    } else {
+        ops_dir.clone()
+    }
+
+    if sub == "append" {
+        let raw = read_all_stdin()
+        let res_opt: Option<str> = try bus_comms.coalescer.append_digest_json(raw, eff_ops, wave_complete, milestone_batch_size)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("coalesce append failed")
+                1u8
+            },
+        }
+    } else if sub == "pending" {
+        let res_opt: Option<str> = try bus_comms.coalescer.list_pending_digests_json(eff_ops)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("coalesce pending failed")
+                1u8
+            },
+        }
+    } else if sub == "flush" {
+        let fopts = bus_comms.coalescer.FlushOptions {
+            reason: move reason,
+            sender_cid: move sender_cid,
+            target: move target,
+        }
+        let res_opt: Option<str> = try bus_comms.coalescer.flush_digest_json(eff_ops, fopts)
+        match res_opt {
+            .Some(out) => {
+                write_line(out)
+                0u8
+            },
+            .None => {
+                write_err("coalesce flush failed")
+                1u8
+            },
+        }
+    } else {
+        write_err("unknown coalesce subcommand: $sub")
+        2u8
+    }
+}
+
+priv fn cmd_route(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let ops_dir: str = ""
+    let shifts_dirs: Vec<str> = []
+    let wave_complete: bool = false
+    let milestone_batch_size: u64 = bus_comms.coalescer.DEFAULT_MILESTONE_BATCH_SIZE
+    let transport: str = "spool"
+    let fail_cids: Vec<str> = []
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--wave-complete" {
+            wave_complete = true
+            i += 1u64
+        } else if a == "--milestone-batch-size" && i + 1u64 < n {
+            let parsed_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed_opt is .Some(v) {
+                milestone_batch_size = v
+            }
+            i += 2u64
+        } else if a == "--transport" && i + 1u64 < n {
+            transport = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--fail-cids" && i + 1u64 < n {
+            let parts = split_csv(args[i + 1u64])
+            for p in parts {
+                fail_cids.push(p.clone())
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let eff_ops = if ops_dir.is_empty() {
+        bus_comms.directory.resolve_comms_ops_dir("", ".")
+    } else {
+        ops_dir.clone()
+    }
+
+    let raw = read_all_stdin()
+    let res_opt: Option<str> = if transport == "live-mock" {
+        if !fail_cids.is_empty() {
+            provide { bus_comms.router.FailingCidsTransport(fail_cids) } {
+                try bus_comms.router.route_envelope_json(raw, eff_ops, wave_complete, milestone_batch_size, shifts_dirs)
+            }
+        } else {
+            provide { bus_comms.router.LiveMockTransport } {
+                try bus_comms.router.route_envelope_json(raw, eff_ops, wave_complete, milestone_batch_size, shifts_dirs)
+            }
+        }
+    } else {
+        provide { bus_comms.router.SpoolOnlyTransport } {
+            try bus_comms.router.route_envelope_json(raw, eff_ops, wave_complete, milestone_batch_size, shifts_dirs)
+        }
+    }
+
+    match res_opt {
+        .Some(out) => {
+            write_line(out)
+            0u8
+        },
+        .None => {
+            write_err("route failed")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_ledger(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let addr: str = ""
+    let op: str = ""
+    let scope_key: str = "default"
+    let agent_id: str = ""
+    let reservation_id: str = ""
+    let reason: str = ""
+    let estimated_usd: f64 = 0.0
+    let actual_usd: f64 = 0.0
+    let lease_ttl_s: f64 = 60.0
+    let now_ts: f64 = 0.0
+    let has_typed_flags: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--addr" && i + 1u64 < n {
+            addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--op" && i + 1u64 < n {
+            op = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--scope-key" && i + 1u64 < n {
+            scope_key = args[i + 1u64].clone()
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--agent-id" && i + 1u64 < n {
+            agent_id = args[i + 1u64].clone()
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--reservation-id" && i + 1u64 < n {
+            reservation_id = args[i + 1u64].clone()
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--reason" && i + 1u64 < n {
+            reason = args[i + 1u64].clone()
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--estimated-usd" && i + 1u64 < n {
+            let parsed: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            if parsed is .Some(v) {
+                estimated_usd = v
+            }
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--actual-usd" && i + 1u64 < n {
+            let parsed: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            if parsed is .Some(v) {
+                actual_usd = v
+            }
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--lease-ttl-s" && i + 1u64 < n {
+            let parsed: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            if parsed is .Some(v) {
+                lease_ttl_s = v
+            }
+            has_typed_flags = true
+            i += 2u64
+        } else if a == "--now-ts" && i + 1u64 < n {
+            let parsed: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            if parsed is .Some(v) {
+                now_ts = v
+            }
+            has_typed_flags = true
+            i += 2u64
+        } else if op.is_empty() {
+            op = a.clone()
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if addr.is_empty() || op.is_empty() {
+        write_err("usage: ledger --addr HOST:PORT <ping|summary|reserve|commit|rollback|expire-settle>")
+        return 2u8
+    }
+
+    let wire_op = if op == "expire-settle" { "expire_settle" } else { op.clone() }
+    let raw_stdin = if has_typed_flags { "" } else { read_all_stdin().trim() }
+    let req_id_opt: Option<str> = try bus_comms.envelope.random_hex_32()
+    let req_id = match req_id_opt {
+        .Some(r) => r,
+        .None => "req-1",
+    }
+
+    let call_res: Result<str, bus_comms.ledger.LedgerError> = if has_typed_flags {
+        provide { bus_comms.ledger.LedgerRpcTransport.Live } {
+            if wire_op == "ping" {
+                try bus_comms.ledger.ping(addr, req_id)
+            } else if wire_op == "summary" {
+                try bus_comms.ledger.summary(addr, scope_key, req_id)
+            } else if wire_op == "reserve" {
+                try bus_comms.ledger.reserve(addr, agent_id, scope_key, estimated_usd, lease_ttl_s, req_id)
+            } else if wire_op == "commit" {
+                try bus_comms.ledger.commit(addr, reservation_id, actual_usd, req_id)
+            } else if wire_op == "rollback" {
+                let rreq = bus_comms.ledger.RollbackRequest {
+                    addr: move addr,
+                    reservation_id: move reservation_id,
+                    reason: move reason,
+                    request_id: move req_id,
+                }
+                try bus_comms.ledger.rollback(rreq)
+            } else if wire_op == "expire_settle" {
+                try bus_comms.ledger.expire_settle(addr, scope_key, now_ts, req_id)
+            } else {
+                let req = bus_comms.ledger.RpcCallRequest {
+                    addr: move addr,
+                    op: move wire_op,
+                    params_json: "{}",
+                    request_id: move req_id,
+                }
+                try bus_comms.ledger.rpc_call_json(req)
+            }
+        }
+    } else {
+        let params_json = if raw_stdin.is_empty() { "{}" } else { raw_stdin }
+        let req = bus_comms.ledger.RpcCallRequest {
+            addr: move addr,
+            op: move wire_op,
+            params_json: move params_json,
+            request_id: move req_id,
+        }
+        try bus_comms.ledger.rpc_call_live_json(req)
+    }
+
+    match call_res {
+        .Ok(raw_json) => {
+            write_line(raw_json)
+            0u8
+        },
+        .Err(bus_comms.ledger.LedgerError.RemoteError { message }) => {
+            let escaped = escape_json_str(message)
+            write_line("{\"ok\":false,\"error\":$escaped}")
+            1u8
+        },
+        .Err(_) => {
+            write_err("ledger rpc failed")
+            1u8
+        },
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_err("usage: fractalpus-bus-comms <--version|health|status|shifts|envelope|directory|inbox|coalesce|route|ledger>")
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "--version" || cmd == "-V" {
+        write_line(VERSION_STR)
+        0u8
+    } else if cmd == "health" {
+        write_line(HEALTH_JSON)
+        0u8
+    } else if cmd == "status" {
+        cmd_status(args)
+    } else if cmd == "shifts" {
+        cmd_shifts(args)
+    } else if cmd == "envelope" {
+        cmd_envelope(args)
+    } else if cmd == "directory" {
+        cmd_directory(args)
+    } else if cmd == "inbox" {
+        cmd_inbox(args)
+    } else if cmd == "coalesce" {
+        cmd_coalesce(args)
+    } else if cmd == "route" {
+        cmd_route(args)
+    } else if cmd == "ledger" {
+        cmd_ledger(args)
+    } else {
+        write_err("unknown command: $cmd")
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

@@ -1,0 +1,359 @@
+namespace autopilot
+
+priv fn _write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+test "singleton guard acquire duplicate and release" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_singleton") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let lock_path = std.path.join(base, "daemon.lock")
+
+        let first = singleton_acquire(lock_path) catch { std.sys.IoError { .. } => .None }
+        match first {
+            .Some(guard1) => {
+                let dup = singleton_acquire(lock_path) catch { std.sys.IoError { .. } => .None }
+                match dup {
+                    .None => (),
+                    .Some(unexpected) => {
+                        singleton_release(move unexpected)
+                        assert false
+                    }
+                }
+                singleton_release(move guard1)
+            }
+            .None => {
+                assert false
+            }
+        }
+
+        let reacquired = singleton_acquire(lock_path) catch { std.sys.IoError { .. } => .None }
+        match reacquired {
+            .Some(guard2) => {
+                singleton_release(move guard2)
+            }
+            .None => {
+                assert false
+            }
+        }
+    }
+}
+
+test "scanner waiting parent standing_by nudge and 240s alert" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_scanner") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "nudge_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        let alert_path = std.path.join(std.path.join(inbox_dir, "cid-l2"), "heartbeat_cid-alert.json")
+
+        _write_str(
+            std.path.join(shifts_dir, "01_l1.json"),
+            "{\"cid\":\"cid-l1\",\"parent_cid\":\"\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"waiting\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"silence_age_sec\":300}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "02_l2.json"),
+            "{\"cid\":\"cid-l2\",\"parent_cid\":\"cid-l1\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"silence_age_sec\":30}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "03_cos.json"),
+            "{\"cid\":\"cid-cos\",\"parent_cid\":\"\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"status\":\"standing_by\",\"run_state\":\"idle\",\"active\":true,\"standing_by\":true,\"canceled\":false,\"silence_age_sec\":400}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "04_nudge.json"),
+            "{\"cid\":\"cid-nudge\",\"parent_cid\":\"cid-l2\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"idle\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"silence_age_sec\":150}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "05_alert.json"),
+            "{\"cid\":\"cid-alert\",\"parent_cid\":\"cid-l2\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"idle\",\"active\":true,\"standing_by\":false,\"canceled\":true,\"silence_age_sec\":260}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "06_done.json"),
+            "{\"cid\":\"cid-done\",\"parent_cid\":\"cid-l2\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"done\",\"done\":true,\"active\":false,\"silence_age_sec\":500}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        let receipt = scan_shifts(shifts_dir, inbox_dir, 1700000000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ScanReceipt {
+                    ok: false,
+                    scanned_cards: 0,
+                    waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
+                    standing_by_protected: 0,
+                    nudged_120s: 0,
+                    alerted_240s: 0,
+                    false_reaps: 0,
+                    actions: [],
+                }
+            }
+        }
+
+        assert receipt.ok
+        assert receipt.waiting_parents_protected == 1
+        assert receipt.false_reaps == 0
+        assert receipt.standing_by_protected == 1
+        assert receipt.nudged_120s == 1
+        assert receipt.alerted_240s == 1
+        let alert_exists = try { std.sys.Fs.exists(alert_path)? } catch { std.sys.IoError { .. } => false }
+        assert alert_exists
+    }
+}
+
+test "scanner post_child_done_grace_race protection and expiry" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_grace") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "nudge_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        // now_sec = 1798247996 -> 2026-12-26T01:19:56Z
+        // parent last_activity_epoch = 1798247996 - 712 = 1798247284
+        // child completed_utc = "2026-12-26T01:19:46Z" (1798247986 = now_sec - 10)
+        _write_str(
+            std.path.join(shifts_dir, "01_parent.json"),
+            "{\"cid\":\"cid-parent\",\"parent_cid\":\"\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"waiting\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"last_activity_epoch\":1798247284}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "02_child_done.json"),
+            "{\"cid\":\"cid-child\",\"parent_cid\":\"cid-parent\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"done\",\"done\":true,\"active\":false,\"completed_utc\":\"2026-12-26T01:19:46Z\"}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        let now_a: i64 = 1798247996
+        let receipt_a = scan_shifts(shifts_dir, inbox_dir, now_a, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ScanReceipt {
+                    ok: false,
+                    scanned_cards: 0,
+                    waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
+                    standing_by_protected: 0,
+                    nudged_120s: 0,
+                    alerted_240s: 0,
+                    false_reaps: 0,
+                    actions: [],
+                }
+            }
+        }
+
+        assert receipt_a.ok
+        assert receipt_a.post_child_done_grace_protected == 1
+        assert receipt_a.waiting_parents_protected == 1
+        assert receipt_a.nudged_120s == 0
+        assert receipt_a.alerted_240s == 0
+        assert receipt_a.false_reaps == 0
+        assert receipt_a.actions.len() == 1
+        assert receipt_a.actions[0].action == "skip_post_child_done_grace"
+        assert receipt_a.actions[0].status == "post_child_done_grace"
+        assert receipt_a.actions[0].effective_silence_sec == 10
+        assert receipt_a.actions[0].latest_child_done_ts == 1798247986
+
+        // Case B: scan at now_a + 140 (child finished 150s ago -> effective_silence == 150 >= 120, < 240)
+        let now_b: i64 = now_a + 140
+        let receipt_b = scan_shifts(shifts_dir, inbox_dir, now_b, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ScanReceipt {
+                    ok: false,
+                    scanned_cards: 0,
+                    waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
+                    standing_by_protected: 0,
+                    nudged_120s: 0,
+                    alerted_240s: 0,
+                    false_reaps: 0,
+                    actions: [],
+                }
+            }
+        }
+
+        assert receipt_b.ok
+        assert receipt_b.post_child_done_grace_protected == 0
+        assert receipt_b.nudged_120s == 1
+        assert receipt_b.alerted_240s == 0
+        assert receipt_b.false_reaps == 0
+        assert receipt_b.actions.len() == 1
+        assert receipt_b.actions[0].action == "nudge"
+        assert receipt_b.actions[0].effective_silence_sec == 150
+    }
+}
+
+test "budget ledger engine lifecycle and conservation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_ledger") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db_path = std.path.join(base, "ledger_test.db")
+
+        let engine = ledger_open(db_path, 1000) catch {
+            _ => { assert false; return }
+        }
+        defer ledger_close(move engine)
+
+        let r_init = ledger_init_scope(mut engine, "scope-a", 1000) catch {
+            _ => { assert false; return }
+        }
+        assert r_init.ok
+        assert r_init.total_budget == 1000
+        assert r_init.remaining == 1000
+
+        // reserve -> commit
+        let r_res1 = ledger_reserve(mut engine, "r1", "agent-1", "scope-a", 300, 60, 1000) catch {
+            _ => { assert false; return }
+        }
+        assert r_res1.ok
+        let r_com1 = ledger_commit(mut engine, "r1", 250, 1010) catch {
+            _ => { assert false; return }
+        }
+        assert r_com1.ok
+        assert r_com1.state == "COMMITTED"
+        assert r_com1.spent == 250
+        assert r_com1.reserved == 0
+
+        // reserve -> rollback
+        let r_res2 = ledger_reserve(mut engine, "r2", "agent-1", "scope-a", 200, 60, 1000) catch {
+            _ => { assert false; return }
+        }
+        assert r_res2.ok
+        let r_rb2 = ledger_rollback(mut engine, "r2", "cancel") catch {
+            _ => { assert false; return }
+        }
+        assert r_rb2.ok
+        assert r_rb2.state == "ROLLED_BACK"
+        assert r_rb2.reserved == 0
+
+        // reserve -> idempotent double expire_settle
+        let r_res3 = ledger_reserve(mut engine, "r3", "agent-1", "scope-a", 150, 10, 1000) catch {
+            _ => { assert false; return }
+        }
+        assert r_res3.ok
+        let r_exp1 = ledger_expire_settle(mut engine, "r3", 1020) catch {
+            _ => { assert false; return }
+        }
+        assert r_exp1.ok
+        assert r_exp1.state == "EXPIRED_SETTLED"
+        assert r_exp1.settled
+        assert !r_exp1.already_settled
+
+        let r_exp2 = ledger_expire_settle(mut engine, "r3", 1025) catch {
+            _ => { assert false; return }
+        }
+        assert r_exp2.ok
+        assert r_exp2.state == "EXPIRED_SETTLED"
+        assert !r_exp2.settled
+        assert r_exp2.already_settled
+
+        // expired commit refusal
+        let r_bad_com = ledger_commit(mut engine, "r3", 50, 1030) catch {
+            _ => { assert false; return }
+        }
+        assert !r_bad_com.ok
+        assert r_bad_com.error == "expired_cannot_commit"
+
+        // over-budget refusal
+        let r_over = ledger_reserve(mut engine, "r-over", "agent-1", "scope-a", 5000, 60, 1000) catch {
+            _ => { assert false; return }
+        }
+        assert !r_over.ok
+        assert r_over.error == "insufficient_budget"
+
+        // exact conservation
+        let sum = ledger_summary(mut engine, "scope-a") catch {
+            _ => { assert false; return }
+        }
+        assert sum.ok
+        assert sum.conservation_ok
+        assert sum.allocated + sum.remaining == sum.total_budget
+    }
+}
+
+test "handle_rpc_line dispatch and shutdown" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_rpc") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db_path = std.path.join(base, "rpc_test.db")
+
+        let engine = ledger_open(db_path, 1000) catch {
+            _ => { assert false; return }
+        }
+        defer ledger_close(move engine)
+
+        let cfg = DaemonConfig {
+            db_path: db_path,
+            lock_path: std.path.join(base, "rpc.lock"),
+            port: 0,
+            ready_file: "",
+            shifts_dir: base.clone(),
+            inbox_dir: base,
+            nudge_sec: 120,
+            rescue_sec: 240,
+            default_budget: 1000,
+            state_file: "",
+        }
+
+        let (resp_init, shut1) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"init_scope\",\"scope_key\":\"rpc-s\",\"total_budget\":500}"
+        )
+        assert !shut1
+        assert std.text.contains(resp_init, "\"ok\":true")
+
+        let (resp_res, shut2) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"reserve\",\"reservation_id\":\"rpc-r1\",\"agent_id\":\"a1\",\"scope_key\":\"rpc-s\",\"amount\":100,\"ttl_sec\":60,\"now_sec\":1000}"
+        )
+        assert !shut2
+        assert std.text.contains(resp_res, "\"ok\":true")
+
+        let (resp_sum, shut3) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"summary\",\"scope_key\":\"rpc-s\"}"
+        )
+        assert !shut3
+        assert std.text.contains(resp_sum, "\"conservation_ok\":true")
+
+        let (resp_stat, shut4) = handle_rpc_line(mut engine, cfg, "{\"op\":\"status\"}")
+        assert !shut4
+        assert std.text.contains(resp_stat, "\"running\"")
+
+        let (resp_bad, shut5) = handle_rpc_line(mut engine, cfg, "{not-valid-json")
+        assert !shut5
+        assert std.text.contains(resp_bad, "malformed_json")
+
+        let (resp_shut, shut6) = handle_rpc_line(mut engine, cfg, "{\"op\":\"shutdown\"}")
+        assert shut6
+        assert std.text.contains(resp_shut, "\"shutting_down\":true")
+    }
+}

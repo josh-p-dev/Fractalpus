@@ -39,13 +39,13 @@ priv fn ap_loo_sat_add_u64(a: u64, b: u64) -> u64 needs {} {
     }
 }
 
-priv fn ap_loo_sat_add_i64(a: i64, b: i64) -> i64 needs {} {
+priv fn ap_loo_checked_add_i64(a: i64, b: i64) -> Option<i64> needs {} {
     if b > 0i64 && a > std.i64.MAX - b {
-        std.i64.MAX
+        .None
     } else if b < 0i64 && a < std.i64.MIN - b {
-        std.i64.MIN
+        .None
     } else {
-        a + b
+        .Some(a + b)
     }
 }
 
@@ -200,7 +200,8 @@ priv fn ap_loo_canonicalize_path(path: str) -> Option<str> needs {} {
         return .None
     }
     for i: u64 in 0u64..trimmed.len() {
-        if trimmed.byte(i) == 0u8 {
+        let b: u8 = trimmed.byte(i)
+        if b == 0u8 || b == 58u8 {
             return .None
         }
     }
@@ -220,6 +221,10 @@ priv fn ap_loo_canonicalize_path(path: str) -> Option<str> needs {} {
                     }
                     let _ = segs.pop() ?? ""
                 } else if seg != "." && !seg.is_empty() {
+                    let last_b: u8 = seg.byte(seg.len() - 1u64)
+                    if last_b == 46u8 || last_b == 32u8 || seg.byte(0u64) == 32u8 {
+                        return .None
+                    }
                     segs.push(move seg)
                 }
             }
@@ -235,6 +240,10 @@ priv fn ap_loo_canonicalize_path(path: str) -> Option<str> needs {} {
             }
             let _ = segs.pop() ?? ""
         } else if seg != "." && !seg.is_empty() {
+            let last_b: u8 = seg.byte(seg.len() - 1u64)
+            if last_b == 46u8 || last_b == 32u8 || seg.byte(0u64) == 32u8 {
+                return .None
+            }
             segs.push(move seg)
         }
     }
@@ -331,7 +340,7 @@ priv struct ApLooParsedRow {
     has_loss_when_removed: bool,
     loss_when_removed: f64,
     safety_critical: bool,
-    derived_overflow: bool,
+    error_msg: str,
 }
 
 priv struct ApLooOrgan {
@@ -775,7 +784,11 @@ priv fn ap_loo_parse_fields(
                     return false
                 }
                 let tr: str = v.trim()
-                if !tr.is_empty() && row.organ_id.is_empty() {
+                if !tr.is_empty() {
+                    if !row.organ_id.is_empty() && row.organ_id != tr {
+                        row.error_msg = "malformed ledger line: contradictory organ_id"
+                        return false
+                    }
                     row.organ_id = tr.clone()
                 }
             }
@@ -934,6 +947,10 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
                     return false
                 }
+                if row.has_loo_loss_delta && row.loo_loss_delta != v {
+                    row.error_msg = "malformed ledger line: conflicting repeated loo_loss_delta"
+                    return false
+                }
                 row.loo_loss_delta = v
                 row.has_loo_loss_delta = true
             }
@@ -944,6 +961,10 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
                     return false
                 }
+                if row.has_loss_when_present && row.loss_when_present != v {
+                    row.error_msg = "malformed ledger line: conflicting repeated loss_when_present"
+                    return false
+                }
                 row.loss_when_present = v
                 row.has_loss_when_present = true
             }
@@ -952,6 +973,10 @@ priv fn ap_loo_parse_fields(
                 // ignore null
             } else {
                 let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
+                    return false
+                }
+                if row.has_loss_when_removed && row.loss_when_removed != v {
+                    row.error_msg = "malformed ledger line: conflicting repeated loss_when_removed"
                     return false
                 }
                 row.loss_when_removed = v
@@ -983,10 +1008,7 @@ priv fn ap_loo_parse_fields(
     }
 }
 
-priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
-    if !trimmed.starts_with("{") {
-        return .None
-    }
+priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
     let row: ApLooParsedRow = ApLooParsedRow {
         organ_id: "",
         kind: "",
@@ -1016,32 +1038,55 @@ priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
         has_loss_when_removed: false,
         loss_when_removed: 0.0,
         safety_critical: false,
-        derived_overflow: false,
+        error_msg: "",
+    }
+    if !trimmed.starts_with("{") {
+        row.error_msg = "malformed ledger line: expected JSON object"
+        return row
     }
     let sc: ApLooScanner = ap_loo_scan_new(trimmed)
     if !ap_loo_parse_fields(mut sc, mut row, 0u64) {
-        return .None
+        if row.error_msg.is_empty() {
+            row.error_msg = "malformed ledger line: invalid JSON, numeric value, or nesting depth"
+        }
+        return row
     }
     ap_loo_scan_skip_ws(mut sc)
     if sc.pos != sc.src.len() {
-        return .None
+        row.error_msg = "malformed ledger line: trailing garbage after JSON object"
+        return row
     }
     if row.organ_id.is_empty() {
-        return .None
+        row.error_msg = "malformed ledger line: missing organ_id"
+        return row
     }
     if row.kind.is_empty() {
         row.kind = "unspecified"
     }
-    if !row.has_loo_loss_delta && row.has_loss_when_present && row.has_loss_when_removed {
+    if row.has_loss_when_present && row.has_loss_when_removed {
         let derived: f64 = row.loss_when_removed - row.loss_when_present
         if !std.f64.is_finite(derived) {
-            row.derived_overflow = true
+            row.error_msg = "non-finite overflow deriving loo_loss_delta"
+            return row
+        }
+        let norm_derived: f64 = ap_loo_norm_f64(derived)
+        if row.has_loo_loss_delta {
+            let diff: f64 = row.loo_loss_delta - norm_derived
+            let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
+            if !std.f64.is_finite(diff) || abs_diff > 1e-6 {
+                row.error_msg = "contradictory explicit and derived loo_loss_delta"
+                return row
+            }
+            // Conservative tie-break: never let a sub-tolerance discrepancy make an organ more deletable.
+            if norm_derived > row.loo_loss_delta {
+                row.loo_loss_delta = norm_derived
+            }
         } else {
-            row.loo_loss_delta = ap_loo_norm_f64(derived)
+            row.loo_loss_delta = norm_derived
             row.has_loo_loss_delta = true
         }
     }
-    .Some(move row)
+    row
 }
 
 // ---------------------------------------------------------------------------
@@ -1111,12 +1156,9 @@ pub fn ap_loo_score_ledger_jsonl(
         }
         total_events = ap_loo_sat_add_u64(total_events, 1u64)
 
-        let .Some(rec) = ap_loo_parse_line(trimmed) else {
-            malformed_events = ap_loo_sat_add_u64(malformed_events, 1u64)
-            continue
-        }
-        if rec.derived_overflow {
-            return ap_loo_error_json("non-finite overflow deriving loo_loss_delta")
+        let rec: ApLooParsedRow = ap_loo_parse_line(trimmed)
+        if !rec.error_msg.is_empty() {
+            return ap_loo_error_json(rec.error_msg)
         }
         valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
 
@@ -1182,6 +1224,7 @@ pub fn ap_loo_score_ledger_jsonl(
         let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
 
         let explicit_empty_path: bool = rec.has_path && rec.path.trim().is_empty()
+        let row_path_prot: bool = rec.has_path && ap_loo_is_safety_critical_path(rec.path)
 
         match organs.index_of_str_opt(rec.organ_id) {
             .None => {
@@ -1202,7 +1245,7 @@ pub fn ap_loo_score_ledger_jsonl(
                     loo_loss_delta: if rec.has_loo_loss_delta { ap_loo_norm_f64(rec.loo_loss_delta) } else { 0.0 },
                     has_loss_when_present: rec.has_loss_when_present,
                     loss_when_present: if rec.has_loss_when_present { ap_loo_norm_f64(rec.loss_when_present) } else { 0.0 },
-                    safety_critical: rec.safety_critical || explicit_empty_path,
+                    safety_critical: rec.safety_critical || explicit_empty_path || row_path_prot,
                 }
                 organs.insert(move key_copy, move org)
                 organ_keys.push(rec.organ_id.clone())
@@ -1218,7 +1261,7 @@ pub fn ap_loo_score_ledger_jsonl(
                 if cur_path.trim().is_empty() || (!cur_prot && new_prot) {
                     vals[oidx].path = rec.path.clone()
                 }
-                if rec.safety_critical || explicit_empty_path {
+                if rec.safety_critical || explicit_empty_path || row_path_prot {
                     vals[oidx].safety_critical = true
                 }
                 if rec.tokens > vals[oidx].tokens {
@@ -1234,7 +1277,10 @@ pub fn ap_loo_score_ledger_jsonl(
                     return ap_loo_error_json("non-finite overflow accumulating net_saved_ms")
                 }
                 vals[oidx].net_saved_ms = ap_loo_norm_f64(next_ms)
-                vals[oidx].net_tokens_saved = ap_loo_sat_add_i64(vals[oidx].net_tokens_saved, tokens_saved_inc)
+                let .Some(next_tok_saved) = ap_loo_checked_add_i64(vals[oidx].net_tokens_saved, tokens_saved_inc) else {
+                    return ap_loo_error_json("signed i64 overflow accumulating net_tokens_saved")
+                }
+                vals[oidx].net_tokens_saved = next_tok_saved
                 if rec.has_loo_loss_delta {
                     vals[oidx].loo_loss_delta = ap_loo_norm_f64(rec.loo_loss_delta)
                     vals[oidx].has_loo_loss_delta = true

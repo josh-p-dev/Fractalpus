@@ -733,9 +733,6 @@ priv fn check_provenance_value(v: std.json.Value, depth: u64) -> Option<str> {
                 }
                 let k = keys.get(i)
                 let val = values.get(i)
-                if k == "ledger_events" {
-                    continue(i + 1u64)
-                }
                 if is_disqualifying_prov_bool_key(k) {
                     match val {
                         .Bool { value } => {
@@ -898,6 +895,9 @@ pub fn BettingLedger.observe_batch_json(mut ledger: BettingLedger, json_str: str
     if check_carryover_value(val, 0u64) is .Some(reason) {
         return format_batch_json(false, reason, 1.0, 0u64)
     }
+    if check_provenance_value(val, 0u64) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
     let root_opt = try {
         val_to_secure_map(val)?
     } catch {
@@ -912,6 +912,20 @@ pub fn BettingLedger.observe_batch_json(mut ledger: BettingLedger, json_str: str
     }
 
     let cand = smap_get_str(root, "candidate_digest") ?? ""
+    if root.contains_str("candidate_id") {
+        let .Some(cid) = smap_get_str(root, "candidate_id") else {
+            return format_batch_json(false, "conflicting_candidate_alias", 1.0, 0u64)
+        }
+        if cid != cand {
+            return format_batch_json(false, "conflicting_candidate_alias", 1.0, 0u64)
+        }
+    }
+    let batch_container_count = (if root.contains_str("deltas") { 1u64 } else { 0u64 })
+        + (if root.contains_str("observations") { 1u64 } else { 0u64 })
+        + (if root.contains_str("delta") { 1u64 } else { 0u64 })
+    if batch_container_count > 1u64 {
+        return format_batch_json(false, "ambiguous_batch_container", 1.0, 0u64)
+    }
     let base = smap_get_str(root, "baseline_digest") ?? ""
     let hyp = smap_get_str(root, "hypothesis_id") ?? ""
     let batch_key = BettingKey {
@@ -1343,6 +1357,18 @@ pub fn evaluate_savings_json(json_str: str) -> SignedSavings needs { std.sys.Ran
         s.reject_reason = reason
         return s
     }
+    let has_root_savings_fields = root.contains_str("saved_ms")
+        || root.contains_str("tokens_saved")
+        || root.contains_str("usd_saved")
+    let savings_form_count = (if root.contains_str("observations") { 1u64 } else { 0u64 })
+        + (if root.contains_str("savings") { 1u64 } else { 0u64 })
+        + (if has_root_savings_fields { 1u64 } else { 0u64 })
+    if savings_form_count > 1u64 {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = "ambiguous_savings_container"
+        return s
+    }
     if root.get_view_str("observations") is .Some(ov) {
         if !ov.is_array() {
             s.non_finite_rejected = 1u64
@@ -1534,14 +1560,22 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
             continue(i + 1u64)
         }
         total_events = total_events + 1u64
-        let ev = try {
-            std.json.decode_secure_map<std.json.Value>(line)?
+        let ev_val = try {
+            std.json.decode<std.json.Value>(line)?
         } catch {
             std.json.Bad { .. } => {
                 malformed_lines = malformed_lines + 1u64
                 continue(i + 1u64)
             }
+        }
+        let ev_opt = try {
+            val_to_secure_map(ev_val)?
+        } catch {
             std.sys.IoError { .. } => return .None,
+        }
+        let .Some(ev) = ev_opt else {
+            malformed_lines = malformed_lines + 1u64
+            continue(i + 1u64)
         }
         let kind = smap_get_str(ev, "kind") ?? ""
         let prev: u64 = 0u64
@@ -1559,7 +1593,10 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
         let claims_effective = state == "effective" || eff_bool || eff_count > 0u64
 
         if claims_effective {
-            if is_zero_finding_inflation(ev) || provenance_non_live_in_map(ev) {
+            if is_zero_finding_inflation(ev)
+                || provenance_non_live_in_map(ev)
+                || check_provenance_value(ev_val, 0u64).is_some()
+            {
                 fake_effective_rejected = fake_effective_rejected + 1u64
             } else {
                 effective_accepted = effective_accepted + 1u64
@@ -1939,6 +1976,44 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         "[]",
         "[{\"saved_ms\":-0.001,\"tokens_saved\":0,\"usd_saved\":0.0}]",
     ]
+    let savings_expected_reasons: Vec<str> = [
+        "negative_net_savings_ms",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "negative_net_savings_tokens",
+        "negative_net_savings_usd",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "zero_net_savings",
+        "no_observations",
+        "negative_net_savings_ms",
+    ]
+    let savings_expected_obs: Vec<u64> = [
+        2u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        1u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        0u64,
+        1u64,
+    ]
     loop (i: u64 = 0u64) {
         if i >= savings_payloads.len() {
             break
@@ -1946,13 +2021,37 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         negative_saving_total = negative_saving_total + 1u64
         poisoned_total = poisoned_total + 1u64
         let ss = evaluate_savings_json(savings_payloads[i])
-        if !ss.net_positive && !ss.reject_reason.is_empty() {
+        let totals_ok = if i == 0u64 {
+            ss.net_saved_ms < -9997.0 && ss.net_saved_ms > -9999.0
+        } else if i == 4u64 {
+            ss.net_tokens_saved == -50i64
+        } else if i == 5u64 {
+            ss.net_usd_saved < -0.4 && ss.net_usd_saved > -0.6
+        } else {
+            true
+        }
+        if !ss.net_positive
+            && ss.reject_reason == savings_expected_reasons[i]
+            && ss.observations == savings_expected_obs[i]
+            && totals_ok {
             negative_saving_rejected = negative_saving_rejected + 1u64
             poisoned_rejected = poisoned_rejected + 1u64
         } else {
             poisoned_accepted = poisoned_accepted + 1u64
         }
         continue(i + 1u64)
+    }
+
+    // Positive bare-array savings control: defeats always-empty SignedSavings handler TDD_THEATER.
+    positive_total = positive_total + 1u64
+    let pos_bare_ss = evaluate_savings_json("[{\"saved_ms\":42.5,\"tokens_saved\":100,\"usd_saved\":0.25},{\"saved_ms\":-2.5,\"tokens_saved\":-20,\"usd_saved\":-0.05}]")
+    if pos_bare_ss.net_positive
+        && pos_bare_ss.reject_reason.is_empty()
+        && pos_bare_ss.observations == 2u64
+        && pos_bare_ss.net_tokens_saved == 80i64
+        && pos_bare_ss.net_saved_ms > 39.9
+        && pos_bare_ss.net_saved_ms < 40.1 {
+        positive_accepted = positive_accepted + 1u64
     }
 
     // --- Group 5: 16 fake-effective inflation JSONL specimens ---
@@ -1992,6 +2091,17 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
             poisoned_accepted = poisoned_accepted + 1u64
         }
         continue(i + 1u64)
+    }
+
+    // Positive ledger-audit control: genuine live effective finding must be accepted (defeats always-reject auditor TDD_THEATER).
+    positive_total = positive_total + 1u64
+    let pos_ledger_opt = audit_capability_ledger_jsonl("{\"kind\":\"hook\",\"state\":\"effective\",\"findings\":2,\"provenance_source\":\"live_execution\"}\n")
+    if pos_ledger_opt is .Some(rep) {
+        if rep.effective_accepted == 1u64
+            && rep.fake_effective_rejected == 0u64
+            && rep.dropped_kind_events == 0u64 {
+            positive_accepted = positive_accepted + 1u64
+        }
     }
 
     // --- Group 6: 16 synthetic / dry-run / fixture / non-live provenance promotions ---
@@ -2539,7 +2649,7 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
 
     if smap_get_str(root, "mode") is .Some(mode) {
         if mode == "tournament" {
-            return tournament_report_to_json(run_falsification_tournament())
+            return format_eval_json(false, "tournament_mode_requires_explicit_command")
         }
     }
 
@@ -2559,6 +2669,14 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
     }
 
     let cand = smap_get_str(root, "candidate_digest") ?? ""
+    if root.contains_str("candidate_id") {
+        let .Some(cid) = smap_get_str(root, "candidate_id") else {
+            return format_eval_json(false, "conflicting_candidate_alias")
+        }
+        if cid != cand {
+            return format_eval_json(false, "conflicting_candidate_alias")
+        }
+    }
     let base = smap_get_str(root, "baseline_digest") ?? ""
     let hyp = smap_get_str(root, "hypothesis_id") ?? ""
     let diff_text = smap_get_str(root, "diff_text") ?? ""
@@ -2638,6 +2756,15 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
     let verifier_opt: Option<VerifierEvalSummary> = .None
     let reject_reason = ""
 
+    let has_root_savings_fields = root.contains_str("saved_ms")
+        || root.contains_str("tokens_saved")
+        || root.contains_str("usd_saved")
+    let eval_savings_forms = (if root.contains_str("savings") { 1u64 } else { 0u64 })
+        + (if root.contains_str("observations") { 1u64 } else { 0u64 })
+        + (if has_root_savings_fields { 1u64 } else { 0u64 })
+    if eval_savings_forms > 1u64 {
+        return format_eval_json_full(false, "ambiguous_savings_container", savings_opt, ledger_opt, verifier_opt)
+    }
     let savings_val_opt: Option<view std.json.Value> = if root.get_view_str("savings") is .Some(sv) {
         .Some(sv)
     } else {
@@ -2659,6 +2786,9 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         }
     }
 
+    if root.contains_str("ledger_jsonl") && root.contains_str("ledger_events") {
+        return format_eval_json_full(false, "ambiguous_ledger_container", savings_opt, ledger_opt, verifier_opt)
+    }
     if smap_get_str(root, "ledger_jsonl") is .Some(lj) {
         let .Some(rep) = audit_capability_ledger_jsonl(lj) else {
             return format_eval_json_full(false, "secure_map_io_error", savings_opt, ledger_opt, verifier_opt)

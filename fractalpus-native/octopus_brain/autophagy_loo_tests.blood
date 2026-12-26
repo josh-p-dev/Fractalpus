@@ -249,10 +249,9 @@ test "autophagy_loo fail-closed invalid parameters and malformed lines" {
             "{\"organ_id\":\"ok_row\",\"path\":\"fractalpus/experimental/ok_row.py\",\"loo_loss_delta\":0.0,\"effective\":0,\"tokens\":100,\"wave_count\":5}"
         ]
         let r_mix = ap_loo_score_ledger_jsonl(mixed, 0.001, 3u64)?
-        assert r_mix.contains("\"ok\":true")
-        assert r_mix.contains("\"total_events\":6")
-        assert r_mix.contains("\"valid_events\":1")
-        assert r_mix.contains("\"malformed_events\":5")
+        assert r_mix.contains("\"ok\":false")
+        assert !r_mix.contains("\"ok\":true")
+        assert !r_mix.contains("\"action\":\"DELETE\"")
     }
 }
 
@@ -453,6 +452,103 @@ test "autophagy_loo refuses deletion when LOO evidence is missing" {
         assert out.contains("\"action\":\"OBSERVE_MORE\"")
         assert out.contains("\"delete_allowed\":false")
         assert out.contains("\"reason\":\"insufficient_loo_evidence\"")
+    }
+}
+
+test "autophagy_loo malformed protected row fails closed in both orders for NaN Inf 1e309 and deep nesting" {
+    provide { std.sys.Random.Fixed } {
+        let eligible: str = "{\"organ_id\":\"x\",\"path\":\"fractalpus/experimental/a.py\",\"wave_count\":3,\"tokens\":1000,\"loo_loss_delta\":0.0}"
+        let bad_rows: [str] = [
+            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":\"NaN\"}",
+            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":\"Inf\"}",
+            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":1e309}",
+            "{\"organ_id\":\"x\",\"safety_critical\":true,\"deep\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}"
+        ]
+        for i: u64 in 0u64..bad_rows.len() {
+            let order1: [str] = [eligible.clone(), bad_rows[i].clone()]
+            let r1: str = ap_loo_score_ledger_jsonl(order1, 0.001, 3u64)?
+            assert r1.contains("\"ok\":false")
+            assert !r1.contains("\"action\":\"DELETE\"")
+
+            let order2: [str] = [bad_rows[i].clone(), eligible.clone()]
+            let r2: str = ap_loo_score_ledger_jsonl(order2, 0.001, 3u64)?
+            assert r2.contains("\"ok\":false")
+            assert !r2.contains("\"action\":\"DELETE\"")
+        }
+    }
+}
+
+test "autophagy_loo protects Windows trailing-dot/space aliases and drive-relative paths" {
+    assert ap_loo_is_safety_critical_path(".github./workflows/blood-ci.yml")
+    assert ap_loo_is_safety_critical_path(".github /workflows/blood-ci.yml")
+    assert ap_loo_is_safety_critical_path("C:fractalpus/experimental/shelf_widget.py")
+
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"win_dot_alias\",\"path\":\".github./workflows/blood-ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"win_drive_rel\",\"path\":\"C:fractalpus/experimental/w.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"protected_count\":2")
+        assert !out.contains("\"action\":\"DELETE\"")
+    }
+}
+
+test "autophagy_loo rejects contradictory nested organ_id and concealed derived overflow" {
+    provide { std.sys.Random.Fixed } {
+        let cross_organ: [str] = [
+            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"detail\":{\"organ_id\":\"B\",\"loo_loss_delta\":0.0}}"
+        ]
+        let r_cross: str = ap_loo_score_ledger_jsonl(cross_organ, 0.001, 3u64)?
+        assert r_cross.contains("\"ok\":false")
+        assert r_cross.contains("contradictory organ_id")
+
+        let concealed_ovf: [str] = [
+            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
+        ]
+        let r_ovf: str = ap_loo_score_ledger_jsonl(concealed_ovf, 0.001, 3u64)?
+        assert r_ovf.contains("\"ok\":false")
+        assert r_ovf.contains("non-finite overflow deriving loo_loss_delta")
+
+        // Nested detail overriding root loss fields fails closed in both key orders.
+        let nested_override_a: [str] = [
+            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308,\"detail\":{\"loss_when_present\":0.0,\"loss_when_removed\":0.0}}"
+        ]
+        let r_ovr_a: str = ap_loo_score_ledger_jsonl(nested_override_a, 0.001, 3u64)?
+        assert r_ovr_a.contains("\"ok\":false")
+        assert r_ovr_a.contains("conflicting repeated")
+
+        let nested_override_b: [str] = [
+            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"detail\":{\"loss_when_present\":0.0,\"loss_when_removed\":0.0},\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
+        ]
+        let r_ovr_b: str = ap_loo_score_ledger_jsonl(nested_override_b, 0.001, 3u64)?
+        assert r_ovr_b.contains("\"ok\":false")
+        assert r_ovr_b.contains("conflicting repeated")
+
+        // Sub-tolerance explicit discrepancy cannot flip KEEP to DELETE (uses conservative max).
+        let tol_flip: [str] = [
+            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.9999995,\"loss_when_present\":0.0,\"loss_when_removed\":1.0}"
+        ]
+        let r_tol: str = ap_loo_score_ledger_jsonl(tol_flip, 0.001, 3u64)?
+        assert r_tol.contains("\"ok\":true")
+        assert r_tol.contains("\"deletion_count\":0")
+        assert !r_tol.contains("\"action\":\"DELETE\"")
+    }
+}
+
+test "autophagy_loo rejects signed i64 overflow in net_tokens_saved instead of saturating" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":9223372036854775807,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":1,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":-9223372036854775807,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":false")
+        assert out.contains("signed i64 overflow accumulating net_tokens_saved")
+        assert !out.contains("\"action\":\"DELETE\"")
     }
 }
 

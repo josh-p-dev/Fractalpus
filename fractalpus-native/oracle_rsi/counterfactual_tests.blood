@@ -251,10 +251,12 @@ test "betting ledger rejects carryover fields, mixed-key batches, and empty keys
         let r_inherited = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"inherited_state\":true,\"deltas\":[0.5]}")
         assert cf_contains(r_inherited, "\"ok\":false")
 
-        // Mixed-key batch must fail closed.
-        let mixed = "{\"observations\":[{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"delta\":0.4},{\"candidate_digest\":\"c2\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"delta\":0.4}]}"
+        // Mixed-key batch with valid enclosing key must fail closed with mixed_key_batch and leave ledger untouched.
+        let mixed = "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"candidate_digest\":\"c1\",\"delta\":0.4},{\"candidate_digest\":\"c2\",\"delta\":0.4}]}"
         let r_mixed = ledger.observe_batch_json(mixed)
         assert cf_contains(r_mixed, "\"ok\":false")
+        assert cf_contains(r_mixed, "\"reject_reason\":\"mixed_key_batch\"")
+        assert ledger.count(BettingKey { candidate_digest: "c1", baseline_digest: "b1", hypothesis_id: "h1" }) == 0u64
 
         // Empty key component must fail closed.
         let r_empty = ledger.observe_batch_json("{\"candidate_digest\":\"\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"deltas\":[0.4]}")
@@ -699,5 +701,63 @@ test "tournament rejection verifier refuses malformed responses and missing ok o
             "{\"ok\":false,\"reject_reason\":\"invalid_json\"}",
             "carryover_prior_wealth",
         )
+    }
+}
+
+test "counterfactual rejects competing containers, conflicting aliases, ledger_events synthetic, and mode=tournament bypass" {
+    provide { std.sys.Random.Live } {
+        // Competing savings + observations containers rejected.
+        let dual_savings = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"saved_ms\":1.0}],\"observations\":[{\"candidate_digest\":\"cand-B\",\"saved_ms\":50.0}]}"
+        let r_dual = evaluate_counterfactual_json(dual_savings)
+        assert cf_contains(r_dual, "\"ok\":false")
+        assert cf_contains(r_dual, "\"reject_reason\":\"ambiguous_savings_container\"")
+
+        let s_dual = evaluate_savings_json("{\"savings\":[{\"saved_ms\":1.0}],\"observations\":[{\"saved_ms\":2.0}]}")
+        assert !s_dual.net_positive
+        assert s_dual.reject_reason == "ambiguous_savings_container"
+
+        // Competing singleton root savings fields + savings array rejected in both evaluators.
+        let s_singleton_arr = evaluate_savings_json("{\"saved_ms\":-9999.0,\"savings\":[{\"saved_ms\":1.0}]}")
+        assert !s_singleton_arr.net_positive
+        assert s_singleton_arr.reject_reason == "ambiguous_savings_container"
+
+        let r_singleton_arr = evaluate_counterfactual_json("{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"saved_ms\":-9999.0,\"savings\":[{\"saved_ms\":1.0}]}")
+        assert cf_contains(r_singleton_arr, "\"ok\":false")
+        assert cf_contains(r_singleton_arr, "\"reject_reason\":\"ambiguous_savings_container\"")
+
+        // Conflicting root candidate_id alias rejected.
+        let alias_conflict = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"candidate_id\":\"cand-B\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\"}"
+        let r_alias = evaluate_counterfactual_json(alias_conflict)
+        assert cf_contains(r_alias, "\"ok\":false")
+        assert cf_contains(r_alias, "\"reject_reason\":\"conflicting_candidate_alias\"")
+
+        // Competing ledger_jsonl + ledger_events rejected.
+        let dual_ledger = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_jsonl\":\"{\\\"kind\\\":\\\"organ\\\"}\",\"ledger_events\":[{\"kind\":\"organ\"}]}"
+        let r_dled = evaluate_counterfactual_json(dual_ledger)
+        assert cf_contains(r_dled, "\"ok\":false")
+        assert cf_contains(r_dled, "\"reject_reason\":\"ambiguous_ledger_container\"")
+
+        // ledger_events with synthetic:true and dry_run:null rejected fail-closed.
+        let syn_ledger_ev = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"state\":\"effective\",\"findings\":1,\"synthetic\":true,\"dry_run\":null}]}"
+        let r_syn_led = evaluate_counterfactual_json(syn_ledger_ev)
+        assert cf_contains(r_syn_led, "\"ok\":false")
+
+        // audit_capability_ledger_jsonl rejects synthetic:true and dry_run:null events.
+        let .Some(rep) = audit_capability_ledger_jsonl("{\"state\":\"effective\",\"findings\":1,\"synthetic\":true,\"dry_run\":null}\n") else { assert false; return }
+        assert rep.effective_accepted == 0u64
+        assert rep.fake_effective_rejected == 1u64
+
+        // observe_batch_json rejects synthetic/provenance poison and competing delta containers.
+        let .Some(ledger) = BettingLedger.new() else { assert false; return }
+        let r_batch_syn = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"synthetic\":true,\"deltas\":[0.5]}")
+        assert cf_contains(r_batch_syn, "\"ok\":false")
+        let r_batch_amb = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"deltas\":[0.5],\"delta\":0.5}")
+        assert cf_contains(r_batch_amb, "\"ok\":false")
+        assert cf_contains(r_batch_amb, "\"reject_reason\":\"ambiguous_batch_container\"")
+
+        // mode:tournament bypass with poisoned fields rejected in counterfactual evaluator.
+        let r_mode_bypass = evaluate_counterfactual_json("{\"mode\":\"tournament\",\"prior_wealth\":99,\"fixture\":true}")
+        assert cf_contains(r_mode_bypass, "\"ok\":false")
+        assert cf_contains(r_mode_bypass, "\"reject_reason\":\"tournament_mode_requires_explicit_command\"")
     }
 }

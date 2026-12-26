@@ -23,13 +23,16 @@ priv const CLI_DEFAULT_BUDGET_MICROUSD: u64 = 1_000_000u64
 // Stdio & Input Helpers
 // ---------------------------------------------------------------------------
 
-priv fn cli_write_line(s: str) needs { std.sys.Stdio } {
+priv fn cli_write_line(s: str) -> bool needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     out.push_str(s)
     out.push_byte(10u8)
     match try std.sys.Stdio.write_out(out.view_of()) {
-        .Ok(_) => (),
-        .Err(_) => std.sys.Stdio.eprintln("fractalpus-octopus-brain: stdout write failed"),
+        .Ok(_) => true,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("fractalpus-octopus-brain: stdout write failed")
+            false
+        },
     }
 }
 
@@ -37,26 +40,30 @@ priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-priv fn cli_read_all_stdin() -> str needs { std.sys.Stdio } {
+priv fn cli_read_all_stdin() -> Option<str> needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     loop {
         let chunk = std.bytes.Bytes.new()
-        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
-        let n = match n_opt {
-            .Some(v) => v,
-            .None => break,
+        let n_res = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => return .None,
         }
         if n == 0u64 {
             break
         }
         buf.push_bytes(chunk.view_of())
     }
-    buf.to_str() ?? ""
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
 
 priv fn cli_read_input_text(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     if path.is_empty() || path == "-" {
-        return .Some(cli_read_all_stdin())
+        return cli_read_all_stdin()
     }
     let res: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -673,8 +680,7 @@ priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, 
             cli_write_err("compress: no primitive extracted")
             return 1u8
         }
-        cli_write_line(primitive_to_json(report.primitives[0u64]))
-        return 0u8
+        return if cli_write_line(primitive_to_json(report.primitives[0u64])) { 0u8 } else { 1u8 }
     }
     let motifs: Vec<TrajectoryMotif> = extract_trajectory_motifs(motif_lines, min_count, CLI_DEFAULT_MAX_MOTIFS)?
 
@@ -715,8 +721,7 @@ priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, 
         out.push("}")
     }
     out.push("]}")
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_tier_str(tier: ToolTier) -> str needs {} {
@@ -866,8 +871,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         out.push(",\"allowed\":")
         out.push(if decision.allowed { "true" } else { "false" })
         out.push("}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     if has_examples {
@@ -883,8 +887,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         let .Some(body) = synth_res else {
             return 1u8
         }
-        cli_write_line(body)
-        return 0u8
+        return if cli_write_line(body) { 0u8 } else { 1u8 }
     }
 
     let eval_target_opt: Option<ExprNode> = if has_ast_wrapper {
@@ -921,8 +924,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let .Some(eval_json) = eval_json_opt else {
         return 1u8
     }
-    cli_write_line(eval_json)
-    0u8
+    if cli_write_line(eval_json) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1020,8 +1022,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
         out.push(",\"generality\":")
         std.text.push_f64_shortest(mut out, d3.generality)
         out.push("}}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     // The public replay seed never supplies key material to the archive maps.
@@ -1059,8 +1060,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
         out.push(",\"generality\":")
         std.text.push_f64_shortest(mut out, mutated.descriptor.generality)
         out.push("}}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     let .Some(raw) = cli_read_input_text(path) else {
@@ -1073,8 +1073,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
     } else {
         me_cli_run_query(lines.view_of(), bins, strategy, seed, probe_cell)?
     }
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1114,8 +1113,7 @@ priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, s
     }
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = cp_profile_jsonl(lines.view_of(), budget)?
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1167,7 +1165,9 @@ priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random,
     }
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = ap_score_ledger_jsonl(lines.view_of(), min_waves, min_days)?
-    cli_write_line(out)
+    if !cli_write_line(out) {
+        return 1u8
+    }
     0u8
 }
 
@@ -1235,7 +1235,9 @@ priv fn cli_cmd_autophagy_loo(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Ran
     }
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = ap_loo_score_ledger_jsonl(lines.view_of(), lambda_tokens, min_waves)?
-    cli_write_line(out)
+    if !cli_write_line(out) {
+        return 1u8
+    }
     if out.contains("\"ok\":false") {
         return 1u8
     }
@@ -1257,22 +1259,18 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.St
 
 priv fn cli_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        cli_write_line(cli_help_text())
-        return 0u8
+        return if cli_write_line(cli_help_text()) { 0u8 } else { 1u8 }
     }
     let cmd: str = args[0u64]
     match cmd {
         "--version" | "-V" | "version" => {
-            cli_write_line(CLI_VERSION_STR)
-            0u8
+            if cli_write_line(CLI_VERSION_STR) { 0u8 } else { 1u8 }
         },
         "health" => {
-            cli_write_line(CLI_HEALTH_JSON)
-            0u8
+            if cli_write_line(CLI_HEALTH_JSON) { 0u8 } else { 1u8 }
         },
         "--help" | "-h" | "help" => {
-            cli_write_line(cli_help_text())
-            0u8
+            if cli_write_line(cli_help_text()) { 0u8 } else { 1u8 }
         },
         "compress" => cli_cmd_compress(args)?,
         "synthesize" => cli_cmd_synthesize(args),

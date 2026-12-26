@@ -137,7 +137,7 @@ Fractalpus `v3.9.1` exposes **85 top-level `fractalpus` commands**. Always invok
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 84 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 85 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |

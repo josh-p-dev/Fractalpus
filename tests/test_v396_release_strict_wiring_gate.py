@@ -208,6 +208,25 @@ def test_strict_and_require_effective_work_cannot_be_weakened_by_strict_wiring(
     assert not (fresh / ".ops").exists()
 
 
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--strict",
+        "--strict-live",
+        "--strict-wiring",
+        "--require-effective-work",
+        "--verify-effective-dogfood",
+    ],
+)
+def test_dogfood_smoke_rejects_mixed_modes(
+    flag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--verify-dogfood-smoke", flag])
+    assert exc.value.code == 2
+    assert "--verify-dogfood-smoke must run independently" in capsys.readouterr().err
+
+
 def test_dogfood_smoke_runs_all_core_organs_without_fabricating_savings(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

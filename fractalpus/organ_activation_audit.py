@@ -1104,6 +1104,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    if args.verify_dogfood_smoke and (
+        args.strict or args.strict_live or args.strict_wiring
+        or args.require_effective_work or args.verify_effective_dogfood
+    ):
+        parser.error("--verify-dogfood-smoke must run independently")
     if args.verify_dogfood_smoke:
         result = run_dogfood_smoke_verification(
             repo_root=args.repo,

@@ -900,7 +900,69 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.s
     run_cli(owned)
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+priv fn is_lifecycle_verb(cmd: str) -> bool {
+    cmd == "launch"
+        || cmd == "launch-one"
+        || cmd == "launch-sniper"
+        || cmd == "rebind"
+        || cmd == "retire"
+        || cmd == "send"
+        || cmd == "tidy"
+        || cmd == "validate"
+        || cmd == "close-wave"
+}
+
+pub fn run_cli_full(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_err("usage: fractalpus-bus-comms <--version|health|status|shifts|envelope|directory|inbox|coalesce|route|ledger|bus|launch|launch-one|launch-sniper|rebind|retire|send|tidy|validate|close-wave|jev|astra>")
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "--version"
+        || cmd == "-V"
+        || cmd == "version"
+        || cmd == "health"
+        || cmd == "status"
+        || cmd == "shifts"
+        || cmd == "envelope"
+        || cmd == "directory"
+        || cmd == "inbox"
+        || cmd == "coalesce"
+        || cmd == "route"
+        || cmd == "ledger"
+    {
+        run_cli(args)
+    } else if cmd == "bus" {
+        if args.len() < 2u64 {
+            write_err("usage: fractalpus bus <launch|launch-one|launch-sniper|rebind|retire|send|tidy|validate|close-wave>")
+            return 2u8
+        }
+        let tail: Vec<str> = Vec.with_capacity(args.len() - 1u64)
+        for i in 1u64..args.len() {
+            tail.push(args[i].clone())
+        }
+        bus_comms.lifecycle.cmd_bus_lifecycle(tail)
+    } else if is_lifecycle_verb(cmd) {
+        bus_comms.lifecycle.cmd_bus_lifecycle(args)
+    } else if cmd == "jev" {
+        bus_comms.jev.cmd_jev(args)
+    } else if cmd == "astra" {
+        bus_comms.astra.cmd_astra(args)
+    } else {
+        write_err("unknown command: $cmd")
+        2u8
+    }
+}
+
+pub fn run_cli_full_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli_full(owned)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
-    run_cli(args)
+    run_cli_full(args)
 }

@@ -1,0 +1,1216 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// 1. Constants & Pricing Basis (Hosted TypeSafe Jev 1.16.0)
+// ============================================================================
+
+pub const DEFAULT_BASE_URL: str = "https://api.typesafe.ai"
+pub const DEFAULT_MODEL: str = "jev-1.16.0"
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30u64
+pub const DEFAULT_MAX_RETRIES: u64 = 2u64
+pub const JEV_RECEIPT_SCHEMA_VERSION: str = "1.0"
+pub const JEV_PROVIDER: str = "typesafe"
+
+pub const TYPESAFE_STD_2027_INPUT_USD_PER_1M: f64 = 0.042
+pub const TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: f64 = 0.0
+pub const HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
+
+pub fn estimate_hosted_jev_cost_usd(input_tokens: u64, output_tokens: u64) -> f64 {
+    let in_cost = (input_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_INPUT_USD_PER_1M
+    let out_cost = (output_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+    in_cost + out_cost
+}
+
+// ============================================================================
+// 2. Types & ExternalHttps Effect Service
+// ============================================================================
+
+pub struct HttpsPostRequest {
+    pub endpoint_url: str,
+    pub json_body: str,
+    pub api_key: str,
+    pub timeout_secs: u64,
+}
+
+pub struct HttpsPostResponse {
+    pub status_code: u16,
+    pub body: str,
+    pub stderr_summary: str,
+}
+
+pub enum JevError {
+    Config { message: str },
+    Transport { status_code: u16, message: str },
+    Http { status_code: u16, message: str },
+    Parse { message: str },
+    Io { message: str },
+}
+
+pub fn jev_error_message(err: JevError) -> str {
+    match err {
+        JevError.Config { message } => message.clone(),
+        JevError.Transport { status_code: _, message } => message.clone(),
+        JevError.Http { status_code: _, message } => message.clone(),
+        JevError.Parse { message } => message.clone(),
+        JevError.Io { message } => message.clone(),
+    }
+}
+
+pub struct JevReceipt {
+    pub schema_version: str,
+    pub provider: str,
+    pub hosted: bool,
+    pub requested_model: str,
+    pub answered_model: str,
+    pub endpoint_url: str,
+    pub status: str,
+    pub latency_ms: u64,
+    pub attempts: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd_est: f64,
+    pub pricing_basis: str,
+    pub error_summary: str,
+}
+
+pub struct JevAskResult {
+    pub answer: str,
+    pub raw_body: str,
+    pub receipt: JevReceipt,
+}
+
+pub service ExternalHttps {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError }
+}
+
+// ============================================================================
+// 3. Secret Redaction & URL Normalization
+// ============================================================================
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ci_at(s: str, pos: u64, pat_lower: str) -> bool {
+    let plen = pat_lower.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if to_ascii_lower_byte(s.byte(pos + i)) != pat_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_auth_headers(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "authorization") {
+            let j = i + 13u64
+            while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8) {
+                j += 1u64
+            }
+            if j < n && s.byte(j) == 58u8 {
+                let k = j + 1u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+            if j + 2u64 < n && s.byte(j) == 37u8 && to_ascii_lower_byte(s.byte(j + 1u64)) == 51u8 && to_ascii_lower_byte(s.byte(j + 2u64)) == 97u8 {
+                let k = j + 3u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn redact_bearer_any(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "bearer") {
+            let after = i + 6u64
+            if after < n && (s.byte(after) == 32u8 || s.byte(after) == 9u8 || s.byte(after) == 43u8) {
+                let j = after
+                while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8 || s.byte(j) == 43u8) {
+                    j += 1u64
+                }
+                let tok_start = j
+                while j < n {
+                    let b = s.byte(j)
+                    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 38u8 || b == 59u8 || b == 44u8 || b == 93u8 || b == 41u8 {
+                        break
+                    }
+                    j += 1u64
+                }
+                if j > tok_start {
+                    out.push_str("Bearer [REDACTED]")
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn redact_secrets(text: str, active_key: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let step1 = if !active_key.is_empty() {
+        text.replace(active_key, "[REDACTED]")
+    } else {
+        text.clone()
+    }
+    let step2 = redact_auth_headers(step1)
+    let step3 = redact_bearer_any(step2)
+    bus_comms.envelope.redact_secret_text(step3, 0u64)
+}
+
+priv fn has_ctrl_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforces HTTPS-only endpoint URLs and rejects control characters in URL/key
+/// to prevent SSRF (`file://`, `gopher://`), cleartext Bearer token exfiltration,
+/// and `curl -K` header injection.
+pub fn validate_jev_endpoint_url(url: str) fails { JevError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_ctrl_bytes(trimmed) {
+        fail JevError.Config { message: "endpoint URL must be non-empty without control characters" }
+    }
+    if !starts_with_ci_at(trimmed, 0u64, "https://") {
+        fail JevError.Config { message: "hosted Jev endpoint must use https:// scheme" }
+    }
+    if trimmed.len() <= 8u64 {
+        fail JevError.Config { message: "hosted Jev endpoint missing host" }
+    }
+}
+
+pub fn normalize_jev_endpoint(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let raw = if trimmed.is_empty() { DEFAULT_BASE_URL } else { trimmed }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let base: view str = raw[0u64..end]
+    if base.ends_with("/v1/ask") || base.contains("/v1/") {
+        return base.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 7u64)
+    out.push_str(base)
+    out.push_str("/v1/ask")
+    out.to_str() ?? "https://api.typesafe.ai/v1/ask"
+}
+
+pub fn resolve_api_key() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("JEV_API_KEY") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    if std.sys.Env.var("SYSTEMONE_API_KEY") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    ""
+}
+
+pub fn resolve_base_url(override_url: str) -> str needs { std.sys.Env } {
+    let ov = override_url.trim()
+    if !ov.is_empty() {
+        return move ov
+    }
+    if std.sys.Env.var("JEV_BASE_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    DEFAULT_BASE_URL
+}
+
+// ============================================================================
+// 4. OS-Audited curl Argv & Stdin Config (-K -) Builder
+// ============================================================================
+
+priv fn clamp_timeout_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0u64 {
+        DEFAULT_TIMEOUT_SECS
+    } else if timeout_secs > 600u64 {
+        600u64
+    } else {
+        timeout_secs
+    }
+}
+
+priv fn escape_curl_config_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_curl_argv(timeout_secs: u64) -> Vec<str> {
+    let clamped = clamp_timeout_secs(timeout_secs)
+    let timeout_str = std.text.show(clamped)
+    [
+        "--silent",
+        "--show-error",
+        "--fail-with-body",
+        "--max-time",
+        move timeout_str,
+        "--request",
+        "POST",
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]
+}
+
+pub fn build_curl_stdin_config(endpoint_url: str, api_key: str, json_body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(endpoint_url.len() + api_key.len() + json_body.len() + 160u64)
+    out.push_str("url = \"")
+    out.push_str(escape_curl_config_value(endpoint_url))
+    out.push_str("\"\n")
+    out.push_str("header = \"Content-Type: application/json\"\n")
+    if !api_key.is_empty() {
+        out.push_str("header = \"Authorization: Bearer ")
+        out.push_str(escape_curl_config_value(api_key))
+        out.push_str("\"\n")
+    }
+    out.push_str("data-raw = \"")
+    out.push_str(escape_curl_config_value(json_body))
+    out.push_str("\"\n")
+    out.to_str() ?? ""
+}
+
+priv fn resolve_os_curl_binary() -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let win_curl = "C:\\Windows\\System32\\curl.exe"
+        let exists_res: Option<bool> = try std.sys.Fs.exists(win_curl)
+        if exists_res is .Some(true) {
+            return win_curl
+        }
+        return "curl"
+    }
+    let posix_curl = "/usr/bin/curl"
+    let exists_res: Option<bool> = try std.sys.Fs.exists(posix_curl)
+    if exists_res is .Some(true) {
+        return posix_curl
+    }
+    "curl"
+}
+
+priv fn parse_curl_write_out(raw_stdout: str) -> (u16, str) {
+    let trimmed = raw_stdout.trim()
+    if trimmed.is_empty() {
+        return (0u16, "")
+    }
+    // Find the last newline separating response body from %{http_code}
+    let n = trimmed.len()
+    let nl_pos: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        let idx = i - 1u64
+        if trimmed.byte(idx) == 10u8 {
+            nl_pos = idx
+            break
+        }
+        i -= 1u64
+    }
+    if nl_pos == n {
+        // No newline: stdout might be just the status code
+        let code_opt: Option<u64> = try std.num.parse_u64(trimmed)
+        match code_opt {
+            .Some(c) => {
+                if c <= 999u64 {
+                    return (c.to_u16(), "")
+                }
+            },
+            .None => (),
+        }
+        return (0u16, trimmed.clone())
+    }
+    let code_slice: view str = trimmed[(nl_pos + 1u64)..n]
+    let code_trimmed = code_slice.trim()
+    let code_opt: Option<u64> = try std.num.parse_u64(code_trimmed)
+    match code_opt {
+        .Some(c) => {
+            if c <= 999u64 {
+                let body_slice: view str = trimmed[0u64..nl_pos]
+                return (c.to_u16(), body_slice.to_owned())
+            }
+        },
+        .None => (),
+    }
+    (0u16, trimmed.clone())
+}
+
+pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        validate_jev_endpoint_url(req.endpoint_url)?
+        if has_ctrl_bytes(req.api_key) {
+            fail JevError.Config { message: "API key must not contain control characters" }
+        }
+        let clamped_timeout = clamp_timeout_secs(req.timeout_secs)
+        let curl_bin = resolve_os_curl_binary()
+        let argv = build_curl_argv(clamped_timeout)
+        let cfg = build_curl_stdin_config(req.endpoint_url, req.api_key, req.json_body)
+
+        let cmd = std.sys.Command {
+            program: move curl_bin,
+            args: move argv,
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (clamped_timeout + 5u64) * 1_000_000_000u64,
+            raw_win_args: .None,
+        }
+
+        let child = std.sys.spawn_stdin(cmd) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl spawn failed: ${e.path}", req.api_key),
+            }
+        }
+
+        let cfg_bytes = std.bytes.Bytes.with_capacity(cfg.len())
+        cfg_bytes.push_str(cfg)
+        let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+        if write_res is .Err(_) {
+            std.sys.PipeChild.abort(move child)
+            fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl stdin config write failed", req.api_key),
+            }
+        }
+        std.sys.PipeChild.close_stdin(mut child)
+
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl process wait failed: ${e.path}", req.api_key),
+            }
+        }
+
+        let safe_stderr = redact_secrets(out.stderr.trim(), req.api_key)
+        if out.timed_out {
+            fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl timed out after ${std.text.show(clamped_timeout)}s", req.api_key),
+            }
+        }
+
+        let (status_code, body) = parse_curl_write_out(out.stdout)
+        if status_code == 0u16 {
+            let msg = if safe_stderr.is_empty() {
+                "curl exited without HTTP status code"
+            } else {
+                safe_stderr.clone()
+            }
+            fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets(msg, req.api_key),
+            }
+        }
+
+        HttpsPostResponse {
+            status_code: status_code,
+            body: move body,
+            stderr_summary: move safe_stderr,
+        }
+    }
+}
+
+// ============================================================================
+// 5. Retry Policy, Receipt Serialization & JSONL Append
+// ============================================================================
+
+pub fn is_retryable_status(status_code: u16) -> bool {
+    status_code == 429u16
+        || status_code == 500u16
+        || status_code == 502u16
+        || status_code == 503u16
+        || status_code == 504u16
+}
+
+priv fn backoff_delay_ms(attempt_index: u64) -> u64 {
+    let shift = if attempt_index > 4u64 { 4u64 } else { attempt_index }
+    let mult = 1u64 << shift
+    let ms = 200u64 * mult
+    if ms > 2000u64 { 2000u64 } else { ms }
+}
+
+pub fn jev_receipt_to_json_val(
+    r: JevReceipt,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("schema_version", bus_comms.envelope.JsonVal.Str(r.schema_version.clone()))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(r.provider.clone()))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(r.hosted))
+    m.insert("requested_model", bus_comms.envelope.JsonVal.Str(r.requested_model.clone()))
+    m.insert("answered_model", bus_comms.envelope.JsonVal.Str(r.answered_model.clone()))
+    m.insert("endpoint_url", bus_comms.envelope.JsonVal.Str(r.endpoint_url.clone()))
+    m.insert("status", bus_comms.envelope.JsonVal.Str(r.status.clone()))
+    m.insert("latency_ms", bus_comms.envelope.JsonVal.Int(r.latency_ms.to_i64()))
+    m.insert("attempts", bus_comms.envelope.JsonVal.Int(r.attempts.to_i64()))
+    m.insert("input_tokens", bus_comms.envelope.JsonVal.Int(r.input_tokens.to_i64()))
+    m.insert("output_tokens", bus_comms.envelope.JsonVal.Int(r.output_tokens.to_i64()))
+    m.insert("cost_usd_est", bus_comms.envelope.JsonVal.Float(r.cost_usd_est))
+    m.insert("pricing_basis", bus_comms.envelope.JsonVal.Str(r.pricing_basis.clone()))
+    m.insert("error_summary", bus_comms.envelope.JsonVal.Str(r.error_summary.clone()))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+pub fn jev_receipt_to_json(r: JevReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let v = jev_receipt_to_json_val(r)?
+    bus_comms.envelope.to_canonical_json(v)
+}
+
+pub fn append_jev_receipt(
+    ops_dir: str,
+    receipt: JevReceipt,
+) needs { std.sys.Fs, std.sys.Random } fails { JevError } {
+    let base_dir = if ops_dir.trim().is_empty() { ".ops" } else { ops_dir.trim() }
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        e => fail JevError.Io { message: "failed to create ops dir: ${e.path}" }
+    }
+    let ledger_path = std.path.join(base_dir, "jev_receipts.jsonl")
+    let line_json = jev_receipt_to_json(receipt) catch {
+        _ => fail JevError.Io { message: "failed to serialize jev receipt" }
+    }
+    let line = std.bytes.Bytes.with_capacity(line_json.len() + 1u64)
+    line.push_str(line_json)
+    line.push_byte(10u8)
+
+    let fd = std.sys.Fs.open(ledger_path, std.sys.OpenHow.Append) catch {
+        e => fail JevError.Io { message: "failed to open receipt ledger: ${e.path}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line.view_of())
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        fail JevError.Io { message: "failed to append receipt ledger: ${e.path}" }
+    }
+    if close_res is .Err(e) {
+        fail JevError.Io { message: "failed to close receipt ledger: ${e.path}" }
+    }
+}
+
+// ============================================================================
+// 6. Hosted jev-1.16.0 Ask Client (Strict SecureMap Parsing + Retries)
+// ============================================================================
+
+priv fn extract_token_u64(obj: std.SecureMap<str, bus_comms.envelope.JsonVal>, key: str) -> u64 {
+    match bus_comms.envelope.json_get_opt_i64(obj, key) {
+        .Some(n) => {
+            if n > 0i64 { n.to_u64() } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn parse_ask_response_fields(
+    raw_body: str,
+    requested_model: str,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    let parsed = bus_comms.envelope.parse_json(raw_body) catch {
+        _ => fail JevError.Parse { message: "invalid JSON in hosted jev response" }
+    }
+    match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let model_raw = bus_comms.envelope.json_get_str(m, "model")
+            let answered_model = if model_raw.is_empty() {
+                requested_model.clone()
+            } else {
+                model_raw
+            }
+            let answer = bus_comms.envelope.json_get_str(m, "answer")
+            let answer_out = if !answer.is_empty() {
+                answer
+            } else {
+                let text_val = bus_comms.envelope.json_get_str(m, "text")
+                if !text_val.is_empty() {
+                    text_val
+                } else {
+                    bus_comms.envelope.json_get_str(m, "output")
+                }
+            }
+            let in_toks: u64 = extract_token_u64(m, "input_tokens")
+            let out_toks: u64 = extract_token_u64(m, "output_tokens")
+            if m.get_view_str("usage") is .Some(bus_comms.envelope.JsonVal.Obj(u)) {
+                let u_in = extract_token_u64(u, "input_tokens")
+                let u_out = extract_token_u64(u, "output_tokens")
+                if u_in > 0u64 { in_toks = u_in }
+                if u_out > 0u64 { out_toks = u_out }
+            }
+            (move answered_model, move answer_out, in_toks, out_toks)
+        },
+        _ => fail JevError.Parse { message: "hosted jev response must be a JSON object" },
+    }
+}
+
+priv fn make_ask_request_json(
+    model: str,
+    prompt: str,
+) -> str needs { std.sys.Random } fails { JevError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>() catch {
+        _ => fail JevError.Io { message: "failed to allocate request map" }
+    }
+    m.insert("model", bus_comms.envelope.JsonVal.Str(model.clone()))
+    m.insert("prompt", bus_comms.envelope.JsonVal.Str(prompt.clone()))
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move m))
+}
+
+pub struct JevAskRequest {
+    pub prompt: str,
+    pub requested_model: str,
+    pub base_url: str,
+    pub api_key: str,
+    pub timeout_secs: u64,
+    pub max_retries: u64,
+}
+
+priv struct ReceiptFields {
+    requested_model: str,
+    answered_model: str,
+    endpoint_url: str,
+    status: str,
+    latency_ms: u64,
+    attempts: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    error_summary: str,
+}
+
+priv fn make_receipt(f: ReceiptFields) -> JevReceipt {
+    JevReceipt {
+        schema_version: JEV_RECEIPT_SCHEMA_VERSION,
+        provider: JEV_PROVIDER,
+        hosted: true,
+        requested_model: f.requested_model.clone(),
+        answered_model: f.answered_model.clone(),
+        endpoint_url: f.endpoint_url.clone(),
+        status: f.status.clone(),
+        latency_ms: f.latency_ms,
+        attempts: f.attempts,
+        input_tokens: f.input_tokens,
+        output_tokens: f.output_tokens,
+        cost_usd_est: estimate_hosted_jev_cost_usd(f.input_tokens, f.output_tokens),
+        pricing_basis: HOSTED_JEV_PRICING_BASIS,
+        error_summary: f.error_summary.clone(),
+    }
+}
+
+pub fn ask_jev(
+    req_in: JevAskRequest,
+) -> JevAskResult needs { ExternalHttps, std.sys.Clock, std.sys.Random } fails { JevError } {
+    let clean_prompt = req_in.prompt.trim()
+    if clean_prompt.is_empty() {
+        fail JevError.Config { message: "prompt must not be empty" }
+    }
+    let eff_model = if req_in.requested_model.trim().is_empty() {
+        DEFAULT_MODEL
+    } else {
+        req_in.requested_model.trim()
+    }
+    let endpoint = normalize_jev_endpoint(req_in.base_url)
+    validate_jev_endpoint_url(endpoint)?
+    if has_ctrl_bytes(req_in.api_key) {
+        fail JevError.Config { message: "API key must not contain control characters" }
+    }
+    let req_json = make_ask_request_json(eff_model, clean_prompt)?
+    let eff_timeout = clamp_timeout_secs(req_in.timeout_secs)
+    let total_attempts = req_in.max_retries + 1u64
+    let start_ns = std.sys.Clock.now()
+
+    let attempt: u64 = 0u64
+    while attempt < total_attempts {
+        let req = HttpsPostRequest {
+            endpoint_url: endpoint.clone(),
+            json_body: req_json.clone(),
+            api_key: req_in.api_key.clone(),
+            timeout_secs: eff_timeout,
+        }
+        let resp_res: Result<HttpsPostResponse, JevError> = try ExternalHttps.post_json(req)
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status_code >= 200u16 && resp.status_code < 300u16 {
+                    let (answered_model, answer, in_toks, out_toks) =
+                        parse_ask_response_fields(resp.body, eff_model)?
+                    let end_ns = std.sys.Clock.now()
+                    let latency_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+                    let receipt = make_receipt(ReceiptFields {
+                        requested_model: eff_model.clone(),
+                        answered_model: move answered_model,
+                        endpoint_url: endpoint.clone(),
+                        status: "ok",
+                        latency_ms: latency_ms,
+                        attempts: attempt + 1u64,
+                        input_tokens: in_toks,
+                        output_tokens: out_toks,
+                        error_summary: "",
+                    })
+                    return JevAskResult {
+                        answer: move answer,
+                        raw_body: resp.body.clone(),
+                        receipt: move receipt,
+                    }
+                }
+                let raw_err = if !resp.stderr_summary.is_empty() {
+                    resp.stderr_summary.clone()
+                } else {
+                    "HTTP ${std.text.show(resp.status_code)}"
+                }
+                let safe_err = redact_secrets(raw_err, req_in.api_key)
+                if is_retryable_status(resp.status_code) && attempt + 1u64 < total_attempts {
+                    let delay_ms = backoff_delay_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+                    attempt += 1u64
+                    continue
+                }
+                fail JevError.Http {
+                    status_code: resp.status_code,
+                    message: move safe_err,
+                }
+            },
+            .Err(err) => {
+                let safe_msg = redact_secrets(jev_error_message(err), req_in.api_key)
+                let code = match err {
+                    JevError.Transport { status_code, message: _ } => status_code,
+                    JevError.Http { status_code, message: _ } => status_code,
+                    _ => 0u16,
+                }
+                if (code == 0u16 || is_retryable_status(code)) && attempt + 1u64 < total_attempts {
+                    let delay_ms = backoff_delay_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+                    attempt += 1u64
+                    continue
+                }
+                match err {
+                    JevError.Config { message: _ } => fail JevError.Config { message: move safe_msg },
+                    JevError.Parse { message: _ } => fail JevError.Parse { message: move safe_msg },
+                    JevError.Io { message: _ } => fail JevError.Io { message: move safe_msg },
+                    JevError.Http { status_code, message: _ } => fail JevError.Http { status_code: status_code, message: move safe_msg },
+                    JevError.Transport { status_code, message: _ } => fail JevError.Transport { status_code: status_code, message: move safe_msg },
+                }
+            },
+        }
+    }
+
+    fail JevError.Transport {
+        status_code: 0u16,
+        message: "jev request exhausted retries",
+    }
+}
+
+// ============================================================================
+// 7. CLI Subcommand Handler (`jev status|ask|health`)
+// ============================================================================
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn build_status_json(
+    endpoint_url: str,
+    model: str,
+    api_key_configured: bool,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(JEV_PROVIDER))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("model", bus_comms.envelope.JsonVal.Str(model.clone()))
+    m.insert("endpoint_url", bus_comms.envelope.JsonVal.Str(endpoint_url.clone()))
+    m.insert("api_key_configured", bus_comms.envelope.JsonVal.Bool(api_key_configured))
+    m.insert("pricing_basis", bus_comms.envelope.JsonVal.Str(HOSTED_JEV_PRICING_BASIS))
+    m.insert("input_usd_per_1m", bus_comms.envelope.JsonVal.Float(TYPESAFE_STD_2027_INPUT_USD_PER_1M))
+    m.insert("output_usd_per_1m", bus_comms.envelope.JsonVal.Float(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M))
+    m.insert("transport", bus_comms.envelope.JsonVal.Str("os_curl_stdin_config"))
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move m))
+}
+
+priv fn build_dry_run_json(
+    receipt: JevReceipt,
+    argv: Vec<str>,
+    api_key_configured: bool,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("dry_run", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(JEV_PROVIDER))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("api_key_configured", bus_comms.envelope.JsonVal.Bool(api_key_configured))
+    let argv_vals: Vec<bus_comms.envelope.JsonVal> = []
+    for a in argv {
+        argv_vals.push(bus_comms.envelope.JsonVal.Str(a.clone()))
+    }
+    m.insert("curl_argv", bus_comms.envelope.JsonVal.Arr(move argv_vals))
+    let rv = jev_receipt_to_json_val(receipt)?
+    m.insert("receipt", move rv)
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move m))
+}
+
+pub fn cmd_jev(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let idx: u64 = 0u64
+    if !args.is_empty() && args[0u64] == "jev" {
+        idx = 1u64
+    }
+    if idx >= args.len() {
+        std.sys.Stdio.eprintln("usage: jev <status|ask|health> [options]")
+        return 2u8
+    }
+    let sub = args[idx]
+
+    if sub == "status" || sub == "health" {
+        let base_override: str = ""
+        let model: str = DEFAULT_MODEL
+        let as_json: bool = sub == "health"
+        let i = idx + 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" {
+                as_json = true
+                i += 1u64
+            } else if a == "--base-url" && i + 1u64 < args.len() {
+                base_override = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--model" && i + 1u64 < args.len() {
+                model = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let endpoint = normalize_jev_endpoint(resolve_base_url(base_override))
+        let key_configured = !resolve_api_key().is_empty()
+        if as_json {
+            let out_opt: Option<str> = try build_status_json(endpoint, model, key_configured)
+            match out_opt {
+                .Some(out) => {
+                    write_stdout_line(out)
+                    return 0u8
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("failed to encode jev status json")
+                    return 1u8
+                },
+            }
+        }
+        let configured_str = if key_configured { "true" } else { "false" }
+        write_stdout_line("provider=$JEV_PROVIDER hosted=true model=$model endpoint=$endpoint api_key_configured=$configured_str")
+        return 0u8
+    }
+
+    if sub == "ask" {
+        let prompt: str = ""
+        let model: str = DEFAULT_MODEL
+        let base_override: str = ""
+        let ops_dir: str = ".ops"
+        let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
+        let dry_run: bool = false
+        let as_json: bool = false
+
+        let i = idx + 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--prompt" && i + 1u64 < args.len() {
+                prompt = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--model" && i + 1u64 < args.len() {
+                model = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--base-url" && i + 1u64 < args.len() {
+                base_override = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--ops-dir" && i + 1u64 < args.len() {
+                ops_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--timeout" && i + 1u64 < args.len() {
+                let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+                if parsed is .Some(v) {
+                    timeout_secs = clamp_timeout_secs(v)
+                }
+                i += 2u64
+            } else if a == "--dry-run" {
+                dry_run = true
+                i += 1u64
+            } else if a == "--json" {
+                as_json = true
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+
+        if prompt.trim().is_empty() {
+            std.sys.Stdio.eprintln("usage: jev ask --prompt <TEXT> [--model jev-1.16.0] [--base-url URL] [--ops-dir DIR] [--timeout SEC] [--dry-run] [--json]")
+            return 2u8
+        }
+
+        let endpoint = normalize_jev_endpoint(resolve_base_url(base_override))
+        let api_key = resolve_api_key()
+        let key_configured = !api_key.is_empty()
+
+        if dry_run {
+            let receipt = make_receipt(ReceiptFields {
+                requested_model: model.clone(),
+                answered_model: "",
+                endpoint_url: endpoint.clone(),
+                status: "dry_run",
+                latency_ms: 0u64,
+                attempts: 0u64,
+                input_tokens: 0u64,
+                output_tokens: 0u64,
+                error_summary: "",
+            })
+            let argv = build_curl_argv(timeout_secs)
+            let out_opt: Option<str> = try build_dry_run_json(receipt, argv, key_configured)
+            match out_opt {
+                .Some(out) => {
+                    write_stdout_line(out)
+                    return 0u8
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("failed to encode jev dry-run json")
+                    return 1u8
+                },
+            }
+        }
+
+        if !key_configured {
+            std.sys.Stdio.eprintln("missing JEV_API_KEY or SYSTEMONE_API_KEY for hosted jev-1.16.0 call")
+            return 1u8
+        }
+
+        let ask_req = JevAskRequest {
+            prompt: prompt.clone(),
+            requested_model: model.clone(),
+            base_url: endpoint.clone(),
+            api_key: api_key.clone(),
+            timeout_secs: timeout_secs,
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+        let ask_res: Result<JevAskResult, JevError> = provide { ExternalHttps.OsCurl } {
+            try ask_jev(ask_req)
+        }
+        match ask_res {
+            .Ok(res) => {
+                let append_res: Result<(), JevError> = try append_jev_receipt(ops_dir, res.receipt)
+                if append_res is .Err(ae) {
+                    std.sys.Stdio.eprintln("warning: ${jev_error_message(ae)}")
+                }
+                if as_json {
+                    let r_opt: Option<str> = try jev_receipt_to_json(res.receipt)
+                    match r_opt {
+                        .Some(rjson) => write_stdout_line(rjson),
+                        .None => write_stdout_line(res.answer),
+                    }
+                } else {
+                    write_stdout_line(res.answer)
+                }
+                0u8
+            },
+            .Err(err) => {
+                let safe_msg = redact_secrets(jev_error_message(err), api_key)
+                let receipt = make_receipt(ReceiptFields {
+                    requested_model: model.clone(),
+                    answered_model: "",
+                    endpoint_url: endpoint.clone(),
+                    status: "error",
+                    latency_ms: 0u64,
+                    attempts: DEFAULT_MAX_RETRIES + 1u64,
+                    input_tokens: 0u64,
+                    output_tokens: 0u64,
+                    error_summary: safe_msg.clone(),
+                })
+                let append_res: Result<(), JevError> = try append_jev_receipt(ops_dir, receipt)
+                if append_res is .Err(ae) {
+                    std.sys.Stdio.eprintln("warning: ${jev_error_message(ae)}")
+                }
+                std.sys.Stdio.eprintln("jev ask failed: $safe_msg")
+                1u8
+            },
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown jev subcommand: $sub")
+    2u8
+}
+
+// ============================================================================
+// 8. Inline Unit Tests (Zero-Mock Custom ExternalHttps Layers)
+// ============================================================================
+
+priv layer FixedSequenceHttps(
+    codes: Vec<u16>,
+    bodies: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let _ = req
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed is .Some(n) {
+                idx = n
+            }
+        }
+        let next = std.text.show(idx + 1u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(next)
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < codes.len() { codes[idx] } else { 500u16 }
+        let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+        HttpsPostResponse {
+            status_code: code,
+            body: move body,
+            stderr_summary: "",
+        }
+    }
+}
+
+test "curl argv has no secret and uses stdin config" {
+    let argv = build_curl_argv(45u64)
+    let has_config_stdin: bool = false
+    let has_write_out: bool = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        assert(!a.contains("Bearer"))
+        assert(!a.contains("Authorization"))
+        assert(!a.contains("sk-"))
+        assert(!a.contains("JEV_API_KEY"))
+        if a == "--config" && i + 1u64 < argv.len() && argv[i + 1u64] == "-" {
+            has_config_stdin = true
+        }
+        if a == "--write-out" && i + 1u64 < argv.len() && argv[i + 1u64] == "\n%{http_code}" {
+            has_write_out = true
+        }
+        i += 1u64
+    }
+    assert(has_config_stdin)
+    assert(has_write_out)
+}
+
+test "curl stdin config escaping" {
+    let secret = "test-secret-xyz-123"
+    let body = "{\"prompt\":\"line1\\nline2\t\\\"q\\\"\r\nend\"}"
+    let cfg = build_curl_stdin_config("https://api.typesafe.ai/v1/ask", secret, body)
+    assert(cfg.contains("url = \"https://api.typesafe.ai/v1/ask\""))
+    assert(cfg.contains("header = \"Content-Type: application/json\""))
+    assert(cfg.contains("header = \"Authorization: Bearer test-secret-xyz-123\""))
+    assert(cfg.contains("data-raw = \""))
+    assert(cfg.contains("\\\"prompt\\\""))
+    assert(cfg.contains("\\r\\n"))
+    assert(cfg.contains("\\t"))
+}
+
+test "redact_secrets strips key bearer auth and kv" {
+    let active = "jev_live_super_secret_token_987654"
+    let raw = "err key=jev_live_super_secret_token_987654 Authorization: Bearer abcdef123456\nBearer tok_99999999 api_key=my_other_secret"
+    let cleaned = redact_secrets(raw, active)
+    assert(!cleaned.contains(active))
+    assert(!cleaned.contains("abcdef123456"))
+    assert(!cleaned.contains("tok_99999999"))
+    assert(!cleaned.contains("my_other_secret"))
+    assert(cleaned.contains("[REDACTED"))
+}
+
+test "cost math and receipt jsonl append" {
+    let cost = estimate_hosted_jev_cost_usd(1_000_000u64, 500_000u64)
+    assert(cost > 0.0419 && cost < 0.0421)
+    assert(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M == 0.0)
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = make_receipt(ReceiptFields {
+            requested_model: DEFAULT_MODEL,
+            answered_model: DEFAULT_MODEL,
+            endpoint_url: "https://api.typesafe.ai/v1/ask",
+            status: "ok",
+            latency_ms: 12u64,
+            attempts: 1u64,
+            input_tokens: 1000u64,
+            output_tokens: 0u64,
+            error_summary: "",
+        })
+        assert(r.hosted)
+        assert(r.provider == "typesafe")
+        let _ = try append_jev_receipt("/tmp/jev_test_ops", r)
+        let _ = try append_jev_receipt("/tmp/jev_test_ops", r)
+        let content = std.sys.Fs.read_text("/tmp/jev_test_ops/jev_receipts.jsonl")?
+        let lines = content.trim().lines()
+        assert(lines.len() == 2u64)
+        assert(lines[0u64].contains("\"hosted\":true"))
+        assert(lines[0u64].contains("\"provider\":\"typesafe\""))
+    }
+}
+
+test "retry on 429 and 503 then succeed" {
+    let codes: Vec<u16> = [429u16, 503u16, 200u16]
+    let bodies: Vec<str> = [
+        "{\"error\":\"rate_limited\"}",
+        "{\"error\":\"unavailable\"}",
+        "{\"model\":\"jev-1.16.0\",\"answer\":\"ok-42\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":10}}",
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_retry_count.txt"
+        let req = JevAskRequest {
+            prompt: "ping",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-test",
+            timeout_secs: 10u64,
+            max_retries: 2u64,
+        }
+        let res = provide { FixedSequenceHttps(codes, bodies, counter_path) } {
+            ask_jev(req)?
+        }
+        assert(res.answer == "ok-42")
+        assert(res.receipt.hosted)
+        assert(res.receipt.provider == "typesafe")
+        assert(res.receipt.attempts == 3u64)
+        assert(res.receipt.input_tokens == 1000u64)
+        assert(res.receipt.output_tokens == 10u64)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "3")
+    }
+}
+
+test "non-retryable statuses do not retry" {
+    let non_retry: Vec<u16> = [400u16, 401u16, 403u16, 422u16]
+    for code in non_retry {
+        assert(!is_retryable_status(code))
+        let codes: Vec<u16> = [code, 200u16]
+        let bodies: Vec<str> = ["{\"error\":\"bad\"}", "{\"answer\":\"never\"}"]
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            let counter_path = "/tmp/jev_nonretry_${std.text.show(code)}.txt"
+            let req = JevAskRequest {
+                prompt: "ping",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-test",
+                timeout_secs: 10u64,
+                max_retries: 2u64,
+            }
+            let res: Result<JevAskResult, JevError> = provide { FixedSequenceHttps(codes, bodies, counter_path) } {
+                try ask_jev(req)
+            }
+            assert(res.is_err())
+            let count_raw = std.sys.Fs.read_text(counter_path)?
+            assert(count_raw.trim() == "1")
+        }
+    }
+}
+
+test "parse curl write-out splits status and body" {
+    let (code, body) = parse_curl_write_out("{\"ok\":true}\n200")
+    assert(code == 200u16)
+    assert(body == "{\"ok\":true}")
+
+    let (code2, body2) = parse_curl_write_out("{\"err\":1}\n429\n")
+    assert(code2 == 429u16)
+    assert(body2 == "{\"err\":1}")
+}
+
+test "reject non-https and control-char endpoint or api_key before transport" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bad_urls: Vec<str> = [
+            "http://example.com/v1/ask",
+            "file:///etc/passwd",
+            "https://api.typesafe.ai/v1/ask\r\nX-Inject: 1",
+        ]
+        for u in bad_urls {
+            assert((try validate_jev_endpoint_url(u)).is_err())
+        }
+        let req_bad_key = JevAskRequest {
+            prompt: "ping",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "tok\r\nX-Evil: 1",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let res: Result<JevAskResult, JevError> = provide { FixedSequenceHttps([200u16], ["{}"], "/tmp/never.txt") } {
+            try ask_jev(req_bad_key)
+        }
+        assert(res.is_err())
+    }
+}
+
+test "cmd_jev status health and dry-run" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemStdio } {
+        let rc_status = cmd_jev(["jev", "status", "--json"])
+        assert(rc_status == 0u8)
+
+        let rc_health = cmd_jev(["jev", "health"])
+        assert(rc_health == 0u8)
+
+        let rc_dry = cmd_jev(["jev", "ask", "--prompt", "hello", "--dry-run", "--json"])
+        assert(rc_dry == 0u8)
+
+        let rc_missing = cmd_jev(["jev", "ask"])
+        assert(rc_missing == 2u8)
+    }
+}

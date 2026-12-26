@@ -1,0 +1,1846 @@
+namespace bus_comms.astra
+
+// ============================================================================
+// Portable Codex CLI (Astra) Runner for Fractalpus Native Bus
+//
+// Security & Hygiene Invariants (Wave-1 Blood Hazard Guards):
+//   - ZERO std.Unsafe
+//   - ZERO std.crypto / pkg/tls / BLAKE3
+//   - ZERO unseeded std.Map / std.Set / std.OrderedMap (std.SecureMap only)
+//   - ZERO shell invocation (direct CreateProcessW / execve via std.sys.Process)
+//   - Rollout persistence preserved by default (--ephemeral OFF unless requested)
+//   - Bucket-A forbidden-pattern preflight runs BEFORE spawning codex on both
+//     prompt text and all file/image/cwd paths
+//   - Atomic sibling temp -o promotion ONLY when exit_code == 0 and staged
+//     output is non-empty; cleans up temp file on failure/empty output
+//   - Honest single-schema capability ledger logging (no fake invoked/effective)
+// ============================================================================
+
+pub const DEFAULT_MODEL: str = "gpt-6.3-astra"
+pub const DEFAULT_EFFORT: str = "xhigh"
+pub const DEFAULT_TIMEOUT_SECS: u64 = 900u64
+
+// ============================================================================
+// 1. Error Type & Helpers
+// ============================================================================
+
+@derive(std.Eq)
+pub enum AstraError {
+    CodexNotFound { detail: str },
+    ForbiddenPatternMatched { pattern: str, target: str },
+    ModelNotAllowed { model: str, detail: str },
+    InvalidMode { mode: str },
+    InvalidEffort { effort: str },
+    InvalidReviewSelectors { count: u64, detail: str },
+    InvalidArgs { detail: str },
+    IoFailure { detail: str },
+    ProcessFailure { detail: str },
+    Timeout { timeout_secs: u64 },
+}
+
+pub fn astra_error_code(e: AstraError) -> str {
+    match e {
+        AstraError.CodexNotFound { detail: _ } => "codex_not_found",
+        AstraError.ForbiddenPatternMatched { pattern: _, target: _ } => "forbidden_pattern_matched",
+        AstraError.ModelNotAllowed { model: _, detail: _ } => "model_not_allowed",
+        AstraError.InvalidMode { mode: _ } => "invalid_mode",
+        AstraError.InvalidEffort { effort: _ } => "invalid_effort",
+        AstraError.InvalidReviewSelectors { count: _, detail: _ } => "invalid_review_selectors",
+        AstraError.InvalidArgs { detail: _ } => "invalid_args",
+        AstraError.IoFailure { detail: _ } => "io_failure",
+        AstraError.ProcessFailure { detail: _ } => "process_failure",
+        AstraError.Timeout { timeout_secs: _ } => "timeout",
+    }
+}
+
+pub fn astra_error_msg(e: AstraError) -> str {
+    match e {
+        AstraError.CodexNotFound { detail } => "codex not found: $detail",
+        AstraError.ForbiddenPatternMatched { pattern, target } => "Refusing Astra dispatch: $target matches forbidden pattern `$pattern`",
+        AstraError.ModelNotAllowed { model, detail } => "Model `$model` not allowed: $detail",
+        AstraError.InvalidMode { mode } => "Unsupported mode `$mode`; expected audit, review, or challenger",
+        AstraError.InvalidEffort { effort } => "Unsupported effort `$effort`; expected low, medium, high, xhigh, or max",
+        AstraError.InvalidReviewSelectors { count, detail } => "Invalid review selectors (count=$count): $detail",
+        AstraError.InvalidArgs { detail } => "Invalid arguments: $detail",
+        AstraError.IoFailure { detail } => "I/O failure: $detail",
+        AstraError.ProcessFailure { detail } => "Process failure: $detail",
+        AstraError.Timeout { timeout_secs } => "timeout after ${timeout_secs}s",
+    }
+}
+
+// ============================================================================
+// 2. Small String / Path Utilities (no pkg/regex dependency)
+// ============================================================================
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_sep(s: str) -> str {
+    s.replace("\\", "/")
+}
+
+priv fn trim_trailing_seps(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 {
+        let b = p.byte(end - 1u64)
+        if b == 47u8 || b == 92u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == p.len() {
+        return p.clone()
+    }
+    let slice: view str = p[0u64..end]
+    slice.to_owned()
+}
+
+priv fn join_path_sep(base: str, leaf: str, sep: str) -> str {
+    let clean = trim_trailing_seps(base)
+    if clean.is_empty() {
+        return leaf.clone()
+    }
+    let out: str = ""
+    out.push(clean)
+    out.push(sep)
+    out.push(leaf)
+    out
+}
+
+priv fn path_parent_and_name(p: str) -> (str, str) {
+    let norm = normalize_sep(p)
+    let n = norm.len()
+    let last_slash: Option<u64> = .None
+    for i in 0u64..n {
+        if norm.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let parent_v: view str = p[0u64..idx]
+            let name_v: view str = p[(idx + 1u64)..n]
+            let parent = if idx == 0u64 { "/" } else { parent_v.to_owned() }
+            (move parent, name_v.to_owned())
+        },
+        .None => (".", p.clone()),
+    }
+}
+
+priv fn path_dirname(p: str) -> str {
+    let (parent, _) = path_parent_and_name(p)
+    parent
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_hex_or_dash(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) || b == 45u8
+}
+
+priv fn parse_leading_u64(s: str) -> Option<u64> {
+    let n = s.len()
+    let end: u64 = 0u64
+    while end < n && is_ascii_digit(s.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let tok: view str = s[0u64..end]
+    (try std.num.parse_u64(tok)).ok()
+}
+
+priv fn compare_version_names(a: str, b: str) -> i32 {
+    // Compares dot/dash-separated version dir names numerically when possible,
+    // falling back to lexicographical ordering. Returns >0 if a > b, <0 if a < b.
+    let pa = a.replace("-", ".").split(".")
+    let pb = b.replace("-", ".").split(".")
+    let max_len = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..max_len {
+        let sa = if i < pa.len() { pa[i].clone() } else { "0" }
+        let sb = if i < pb.len() { pb[i].clone() } else { "0" }
+        let na = parse_leading_u64(sa)
+        let nb = parse_leading_u64(sb)
+        match (na, nb) {
+            (.Some(va), .Some(vb)) => {
+                if va > vb {
+                    return 1i32
+                }
+                if va < vb {
+                    return -1i32
+                }
+            },
+            _ => (),
+        }
+        if sa != sb {
+            if sa > sb {
+                return 1i32
+            }
+            return -1i32
+        }
+    }
+    0i32
+}
+
+priv fn is_regular_or_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn split_path_env(path_env: str, is_windows: bool) -> Vec<str> {
+    let sep = if is_windows || path_env.contains(";") { ";" } else { ":" }
+    let parts = path_env.split(sep)
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn is_windows_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("OS") is .Some(os_name) {
+        if to_ascii_lower(os_name).contains("windows") {
+            return true
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(p) {
+        if p.contains(";") {
+            return true
+        }
+    }
+    std.sys.Env.var("LOCALAPPDATA").is_some()
+}
+
+// ============================================================================
+// 3. Codex Executable Auto-Discovery
+// ============================================================================
+
+/// Discovers the `codex` executable using injected env values for pure testing:
+///   1. Explicit `--codex-exe` (fails with CodexNotFound if supplied & missing).
+///   2. `CODEX_CLI_PATH` env var.
+///   3. `PATH` search (`codex.exe` / `codex.cmd` on Windows, `codex` on POSIX).
+///   4. `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` (newest/highest version dir).
+pub fn discover_codex_exe_with(
+    explicit: Option<str>,
+    codex_cli_path: Option<str>,
+    path_env: Option<str>,
+    local_appdata: Option<str>,
+    is_windows: bool,
+) -> str needs { std.sys.Fs } fails { AstraError } {
+    // 1. Explicit --codex-exe always wins or fails closed immediately.
+    if explicit is .Some(exp) {
+        let trimmed = exp.trim()
+        if !trimmed.is_empty() {
+            if is_regular_or_existing_file(trimmed) {
+                return trimmed
+            }
+            fail AstraError.CodexNotFound { detail: "explicit --codex-exe not found: $trimmed" }
+        }
+    }
+
+    // 2. CODEX_CLI_PATH environment variable.
+    if codex_cli_path is .Some(env_p) {
+        let trimmed = env_p.trim()
+        if !trimmed.is_empty() && is_regular_or_existing_file(trimmed) {
+            return trimmed
+        }
+    }
+
+    let sep = if is_windows { "\\" } else { "/" }
+
+    // 3. PATH search.
+    if path_env is .Some(p_env) {
+        let dirs = split_path_env(p_env, is_windows)
+        for dir in dirs {
+            if is_windows {
+                let c_exe = join_path_sep(dir, "codex.exe", sep)
+                if is_regular_or_existing_file(c_exe) {
+                    return c_exe
+                }
+                let c_cmd = join_path_sep(dir, "codex.cmd", sep)
+                if is_regular_or_existing_file(c_cmd) {
+                    return c_cmd
+                }
+            } else {
+                let c_bin = join_path_sep(dir, "codex", sep)
+                if is_regular_or_existing_file(c_bin) {
+                    return c_bin
+                }
+            }
+        }
+    }
+
+    // 4. %LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe (pick highest/newest version dir).
+    if local_appdata is .Some(lad) {
+        let lad_trim = lad.trim()
+        if !lad_trim.is_empty() {
+            let bin_root = join_path_sep(
+                join_path_sep(join_path_sep(lad_trim, "OpenAI", sep), "Codex", sep),
+                "bin",
+                sep,
+            )
+            if (try std.sys.Fs.list(bin_root)) is .Ok(entries) {
+                let best_name: str = ""
+                let best_path: str = ""
+                for entry in entries {
+                    let sub_dir = join_path_sep(bin_root, entry.name, sep)
+                    let cand = join_path_sep(sub_dir, "codex.exe", sep)
+                    if is_regular_or_existing_file(cand) {
+                        if best_path.is_empty() || compare_version_names(entry.name, best_name) > 0i32 {
+                            best_name = entry.name.clone()
+                            best_path = cand
+                        }
+                    }
+                }
+                if !best_path.is_empty() {
+                    return best_path
+                }
+            }
+        }
+    }
+
+    fail AstraError.CodexNotFound {
+        detail: "could not locate codex executable via --codex-exe, CODEX_CLI_PATH, PATH, or LOCALAPPDATA",
+    }
+}
+
+pub fn discover_codex_exe(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { AstraError } {
+    discover_codex_exe_with(
+        explicit,
+        std.sys.Env.var("CODEX_CLI_PATH"),
+        std.sys.Env.var("PATH"),
+        std.sys.Env.var("LOCALAPPDATA"),
+        is_windows_env(),
+    )?
+}
+
+// ============================================================================
+// 4. Policy Loading (.ops/fractalpus.json -> fractalpus.config.json fallback)
+// ============================================================================
+
+priv fn load_policy_json_obj(policy_root: str) -> Option<std.SecureMap<str, bus_comms.envelope.JsonVal>> needs { std.sys.Fs, std.sys.Random } {
+    let sep = if policy_root.contains("\\") { "\\" } else { "/" }
+    let ops_cfg = join_path_sep(join_path_sep(policy_root, ".ops", sep), "fractalpus.json", sep)
+    let raw_ops: Option<str> = try std.sys.Fs.read_text(ops_cfg)
+    if raw_ops is .Some(raw) {
+        let val_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+        if val_opt is .Some(val) {
+            match val {
+                bus_comms.envelope.JsonVal.Obj(m) => return .Some(m),
+                _ => (),
+            }
+        }
+    }
+    let root_cfg = join_path_sep(policy_root, "fractalpus.config.json", sep)
+    let raw_root: Option<str> = try std.sys.Fs.read_text(root_cfg)
+    if raw_root is .Some(raw) {
+        let val_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+        if val_opt is .Some(val) {
+            match val {
+                bus_comms.envelope.JsonVal.Obj(m) => return .Some(m),
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Bucket-A Forbidden-Pattern Preflight (no pkg/regex dependency)
+// ============================================================================
+
+pub fn builtin_forbidden_patterns() -> Vec<str> {
+    [
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        ".aws/credentials",
+        ".ssh/",
+        "BEGIN PRIVATE KEY",
+        "ghp_",
+        "github_pat_",
+        "sk-",
+        "AKIA",
+        "secrets.json",
+        ".npmrc",
+        ".pypirc",
+    ]
+}
+
+/// Loads `safety_rails.forbidden_path_patterns` (and top-level
+/// `forbidden_path_patterns` fallback) from policy config JSON using
+/// `bus_comms.envelope.parse_json` (`std.SecureMap`).
+pub fn load_forbidden_patterns(policy_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } {
+    let out = builtin_forbidden_patterns()
+    let .Some(root) = load_policy_json_obj(policy_root) else {
+        return out
+    }
+    if root.get_view_str("safety_rails") is .Some(v) {
+        match v {
+            bus_comms.envelope.JsonVal.Obj(sr) => {
+                let extra = bus_comms.envelope.json_get_str_list(sr, "forbidden_path_patterns")
+                for p in extra {
+                    let t = p.trim()
+                    if !t.is_empty() && !out.contains(t) {
+                        out.push(move t)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let top_extra = bus_comms.envelope.json_get_str_list(root, "forbidden_path_patterns")
+    for p in top_extra {
+        let t = p.trim()
+        if !t.is_empty() && !out.contains(t) {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Safe literal + separator-normalized matcher for config patterns without
+/// pulling in `pkg/regex` (since `bus_comms/package.blood` has no external deps).
+///
+/// Transformations applied to the pattern only:
+///   - Strips leading `^` and trailing `$` anchors.
+///   - Unescapes trivial regex escapes: `\\` -> `\`, `\.` -> `.`, `\/` -> `/`.
+///   - Normalizes path separators `\` -> `/` on both pattern and target.
+priv fn simplify_config_pattern(pat: str) -> str {
+    let raw = pat.clone()
+    if raw.starts_with("^") {
+        let s: view str = raw[1u64..raw.len()]
+        raw = s.to_owned()
+    }
+    if raw.ends_with("$") && raw.len() > 0u64 {
+        let s: view str = raw[0u64..(raw.len() - 1u64)]
+        raw = s.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == 92u8 || nxt == 46u8 || nxt == 47u8 {
+                out.push_byte(nxt)
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    normalize_sep(out.to_str() ?? raw)
+}
+
+priv fn pattern_matches_target(target: str, pattern: str) -> bool {
+    if target.is_empty() || pattern.is_empty() {
+        return false
+    }
+    let lc_target = to_ascii_lower(target)
+    let lc_pat = to_ascii_lower(pattern)
+    if lc_target.contains(lc_pat) {
+        return true
+    }
+    let norm_target = normalize_sep(lc_target)
+    let norm_pat = simplify_config_pattern(lc_pat)
+    if norm_pat.is_empty() {
+        return false
+    }
+    norm_target.contains(norm_pat)
+}
+
+/// Validates prompt text AND all file/image/cwd paths against Bucket-A built-in
+/// patterns plus any config-loaded `forbidden_path_patterns`. Fails closed on
+/// the first match with `AstraError.ForbiddenPatternMatched`.
+pub fn validate_forbidden(
+    prompt: str,
+    paths: Vec<str>,
+    patterns: Vec<str>,
+) fails { AstraError } {
+    for pat in patterns {
+        if pattern_matches_target(prompt, pat) {
+            fail AstraError.ForbiddenPatternMatched {
+                pattern: pat.clone(),
+                target: "prompt",
+            }
+        }
+        for p in paths {
+            if pattern_matches_target(p, pat) {
+                fail AstraError.ForbiddenPatternMatched {
+                    pattern: pat.clone(),
+                    target: p.clone(),
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Model Policy, Mode/Effort Validation & Argv Construction
+// ============================================================================
+
+pub struct ModelPolicy {
+    pub default_model: str,
+    pub allowed_models: Vec<str>,
+    pub banned_substrings: Vec<str>,
+}
+
+pub fn load_model_policy(policy_root: str) -> ModelPolicy needs { std.sys.Fs, std.sys.Random } {
+    let default_model: str = DEFAULT_MODEL
+    let allowed: Vec<str> = [DEFAULT_MODEL]
+    let banned: Vec<str> = []
+
+    let .Some(root) = load_policy_json_obj(policy_root) else {
+        return ModelPolicy {
+            default_model: move default_model,
+            allowed_models: move allowed,
+            banned_substrings: move banned,
+        }
+    }
+
+    if root.get_view_str("models") is .Some(mv) {
+        match mv {
+            bus_comms.envelope.JsonVal.Obj(models_obj) => {
+                let ps = bus_comms.envelope.json_get_str(models_obj, "peer_sniper").trim()
+                if !ps.is_empty() {
+                    default_model = ps.clone()
+                    if !allowed.contains(ps) {
+                        allowed.push(move ps)
+                    }
+                }
+                let list = bus_comms.envelope.json_get_str_list(models_obj, "allowed_peer_sniper_models")
+                for item in list {
+                    let t = item.trim()
+                    if !t.is_empty() && !allowed.contains(t) {
+                        allowed.push(move t)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    if root.get_view_str("banned_models") is .Some(bv) {
+        match bv {
+            bus_comms.envelope.JsonVal.Obj(bobj) => {
+                let subs = bus_comms.envelope.json_get_str_list(bobj, "universal_substrings")
+                for s in subs {
+                    let t = to_ascii_lower(s.trim())
+                    if !t.is_empty() && !banned.contains(t) {
+                        banned.push(move t)
+                    }
+                }
+            },
+            bus_comms.envelope.JsonVal.Arr(arr) => {
+                for item in arr {
+                    match item {
+                        bus_comms.envelope.JsonVal.Str(s) => {
+                            let t = to_ascii_lower(s.trim())
+                            if !t.is_empty() && !banned.contains(t) {
+                                banned.push(move t)
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    ModelPolicy {
+        default_model: move default_model,
+        allowed_models: move allowed,
+        banned_substrings: move banned,
+    }
+}
+
+pub fn is_valid_mode(mode: str) -> bool {
+    mode == "audit" || mode == "review" || mode == "challenger"
+}
+
+pub fn is_valid_effort(effort: str) -> bool {
+    effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
+}
+
+pub struct CodexArgvRequest {
+    pub codex_exe: str,
+    pub mode: str,
+    pub cwd: str,
+    pub model: str,
+    pub effort: str,
+    pub output_path: Option<str>,
+    pub images: Vec<str>,
+    pub ephemeral: bool,
+    pub no_worktree: bool,
+    pub policy_root: str,
+    pub review_base: Option<str>,
+    pub review_commit: Option<str>,
+    pub review_uncommitted: bool,
+    pub review_title: Option<str>,
+    pub has_prompt: bool,
+}
+
+/// Validates model allowlist/banned substrings, mode, effort, and mutually
+/// exclusive review selectors, then returns the full `codex` argv (index 0 is
+/// the executable path).
+pub fn build_codex_argv(req: CodexArgvRequest) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { AstraError } {
+    let policy = load_model_policy(req.policy_root)
+    let model_lc = to_ascii_lower(req.model)
+    for sub in policy.banned_substrings {
+        if model_lc.contains(sub) {
+            fail AstraError.ModelNotAllowed {
+                model: req.model.clone(),
+                detail: "matched banned substring `$sub`",
+            }
+        }
+    }
+    if !policy.allowed_models.contains(req.model) {
+        fail AstraError.ModelNotAllowed {
+            model: req.model.clone(),
+            detail: "not in approved allowlist",
+        }
+    }
+    if !is_valid_mode(req.mode) {
+        fail AstraError.InvalidMode { mode: req.mode.clone() }
+    }
+    if !is_valid_effort(req.effort) {
+        fail AstraError.InvalidEffort { effort: req.effort.clone() }
+    }
+
+    let effort_cfg = "model_reasoning_effort=\"${req.effort}\""
+
+    if req.mode == "review" {
+        let count: u64 = 0u64
+        if req.review_base.is_some() {
+            count += 1u64
+        }
+        if req.review_commit.is_some() {
+            count += 1u64
+        }
+        if req.review_uncommitted {
+            count += 1u64
+        }
+        if req.has_prompt {
+            count += 1u64
+        }
+        if count != 1u64 {
+            fail AstraError.InvalidReviewSelectors {
+                count: count,
+                detail: "codex exec review requires exactly ONE of --base, --commit, --uncommitted, or custom prompt",
+            }
+        }
+        let argv: Vec<str> = [req.codex_exe.clone(), "exec", "review"]
+        if req.ephemeral {
+            argv.push("--ephemeral")
+        }
+        argv.push("-m")
+        argv.push(req.model.clone())
+        argv.push("-c")
+        argv.push(effort_cfg)
+        if req.review_base is .Some(b) {
+            argv.push("--base")
+            argv.push(b.clone())
+        } else if req.review_commit is .Some(c) {
+            argv.push("--commit")
+            argv.push(c.clone())
+        } else if req.review_uncommitted {
+            argv.push("--uncommitted")
+        }
+        if req.review_title is .Some(t) {
+            argv.push("--title")
+            argv.push(t.clone())
+        }
+        if req.output_path is .Some(out) {
+            argv.push("-o")
+            argv.push(out.clone())
+        }
+        if req.has_prompt {
+            argv.push("-")
+        }
+        return argv
+    }
+
+    let argv: Vec<str> = [req.codex_exe.clone(), "exec"]
+    if req.ephemeral {
+        argv.push("--ephemeral")
+    }
+    argv.push("-m")
+    argv.push(req.model.clone())
+    argv.push("-c")
+    argv.push(effort_cfg)
+    argv.push("-C")
+    argv.push(req.cwd.clone())
+    if req.mode == "audit" {
+        argv.push("-s")
+        argv.push("read-only")
+    } else {
+        if !req.no_worktree {
+            argv.push("--worktree")
+        }
+        argv.push("-s")
+        argv.push("workspace-write")
+    }
+    for img in req.images {
+        argv.push("-i")
+        argv.push(img.clone())
+    }
+    if req.output_path is .Some(out) {
+        argv.push("-o")
+        argv.push(out.clone())
+    }
+    argv.push("-")
+    argv
+}
+
+// ============================================================================
+// 7. Sibling Temp Output Path & Atomic Promotion
+// ============================================================================
+
+/// Builds a sibling temp path in the same directory as `output_path` so `-o`
+/// never overwrites an existing clean report on failure/timeout/empty output.
+pub fn sibling_temp_output_path(output_path: str, nonce: str) -> str {
+    let sep = if output_path.contains("\\") { "\\" } else { "/" }
+    let (parent, name) = path_parent_and_name(output_path)
+    join_path_sep(parent, ".${name}.${nonce}.tmp", sep)
+}
+
+priv fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Promotes `staged_path` to `target_path` atomically (via `std.sys.Fs.write_atomic`)
+/// ONLY when `exit_code == 0` and the staged file is non-empty after trimming.
+/// Cleans up `staged_path` on failure/empty output and preserves any existing target.
+/// Returns the number of promoted bytes (0 when not promoted).
+pub fn promote_staged_output(
+    staged_path: str,
+    target_path: str,
+    exit_code: i32,
+) -> u64 needs { std.sys.Fs } {
+    if exit_code != 0i32 {
+        let _ = remove_file_quiet(staged_path)
+        return 0u64
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(staged_path)
+    let raw = match raw_opt {
+        .Some(s) => s,
+        .None => {
+            let _ = remove_file_quiet(staged_path)
+            return 0u64
+        },
+    }
+    if raw.trim().is_empty() {
+        let _ = remove_file_quiet(staged_path)
+        return 0u64
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let promoted = match try std.sys.Fs.write_atomic(target_path, bytes.view_of()) {
+        .Ok(_) => raw.len(),
+        .Err(_) => 0u64,
+    }
+    let _ = remove_file_quiet(staged_path)
+    promoted
+}
+
+// ============================================================================
+// 8. Typed CodexRunner Effect + Live Layer (ZERO shell)
+// ============================================================================
+
+pub struct CodexExecOutcome {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<str>,
+}
+
+pub service CodexRunner {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError };
+}
+
+pub layer CodexRunner.Live: CodexRunner needs { std.sys.Process, std.sys.Clock } {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let t0_ns = std.sys.Clock.now()
+        let cmd = std.sys.command(exe)
+        // argv[0] is the executable path; pass argv[1..] as process arguments.
+        let i: u64 = 1u64
+        while i < argv.len() {
+            std.sys.arg(mut cmd, argv[i])
+            i += 1u64
+        }
+        if !cwd.trim().is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        if timeout_secs > 0u64 {
+            std.sys.timeout(mut cmd, timeout_secs * 1000000000u64)
+        }
+
+        let child = std.sys.spawn_stdin(cmd) catch {
+            ioe => fail AstraError.ProcessFailure { detail: ioe.path.clone() },
+        }
+
+        if !stdin_prompt.is_empty() {
+            let in_bytes = std.bytes.Bytes.with_capacity(stdin_prompt.len())
+            in_bytes.push_str(stdin_prompt)
+            match try std.sys.PipeChild.write_all(mut child, in_bytes.view_of()) {
+                .Ok(_) => (),
+                .Err(ioe) => {
+                    std.sys.PipeChild.abort(move child)
+                    fail AstraError.ProcessFailure { detail: "stdin write failed: ${ioe.path}" }
+                },
+            }
+        }
+        std.sys.PipeChild.close_stdin(mut child)
+
+        let out_res = try std.sys.PipeChild.close(move child)
+        let elapsed_ns = std.sys.Clock.now() - t0_ns
+        let elapsed_ms_fallback = elapsed_ns / 1000000u64
+
+        match out_res {
+            .Ok(out) => {
+                let exit_code: i32 = match out.status {
+                    std.sys.Exit.Code { code } => code.to_i32(),
+                    std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+                    std.sys.Exit.Unknown => 1i32,
+                }
+                let final_ms = if out.elapsed_ms > 0u64 { out.elapsed_ms } else { elapsed_ms_fallback }
+                let err_opt: Option<str> = if out.timed_out { .Some("timeout") } else { .None }
+                let final_code = if out.timed_out { 124i32 } else { exit_code }
+                CodexExecOutcome {
+                    exit_code: final_code,
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                    timed_out: out.timed_out,
+                    elapsed_ms: final_ms,
+                    error: err_opt,
+                }
+            },
+            .Err(ioe) => {
+                if ioe.kind == std.sys.IoKind.TimedOut {
+                    return CodexExecOutcome {
+                        exit_code: 124i32,
+                        stdout: "",
+                        stderr: "",
+                        timed_out: true,
+                        elapsed_ms: elapsed_ms_fallback,
+                        error: .Some("timeout"),
+                    }
+                }
+                fail AstraError.ProcessFailure { detail: std.sys.IoKind.message(ioe.kind) }
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 9. Session ID Parsing, Receipt Serialization & Capability Ledger
+// ============================================================================
+
+/// Extracts a UUID-like token from a line matching `session id: <uuid>` in
+/// stdout or stderr (case-insensitive key).
+pub fn parse_session_id(text: str) -> Option<str> {
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        let lc = to_ascii_lower(trimmed)
+        if lc.starts_with("session id:") {
+            let rest_v: view str = trimmed[11u64..trimmed.len()]
+            let cand = rest_v.trim()
+            if !cand.is_empty() {
+                let valid = for i in 0u64..cand.len() {
+                    if !is_hex_or_dash(cand.byte(i)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if valid {
+                    return .Some(cand)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub struct PortableAstraReceipt {
+    pub mode: str,
+    pub model: str,
+    pub effort: str,
+    pub codex_exe: str,
+    pub cwd: str,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub session_id: Option<str>,
+    pub output_path: Option<str>,
+    pub output_bytes: u64,
+    pub argv: Vec<str>,
+    pub error: Option<str>,
+    pub dry_run: bool,
+}
+
+pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    bus_comms.envelope.json_obj_insert(mut m, "mode", bus_comms.envelope.json_str(r.mode.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "model", bus_comms.envelope.json_str(r.model.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "effort", bus_comms.envelope.json_str(r.effort.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "codex_exe", bus_comms.envelope.json_str(r.codex_exe.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "cwd", bus_comms.envelope.json_str(r.cwd.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "exit_code", bus_comms.envelope.json_int(r.exit_code.to_i64()))
+    bus_comms.envelope.json_obj_insert(mut m, "elapsed_ms", bus_comms.envelope.json_int(r.elapsed_ms.to_i64()))
+    match r.session_id {
+        .Some(sid) => bus_comms.envelope.json_obj_insert(mut m, "session_id", bus_comms.envelope.json_str(sid.clone())),
+        .None => bus_comms.envelope.json_obj_insert(mut m, "session_id", bus_comms.envelope.json_null()),
+    }
+    match r.output_path {
+        .Some(op) => bus_comms.envelope.json_obj_insert(mut m, "output_path", bus_comms.envelope.json_str(op.clone())),
+        .None => bus_comms.envelope.json_obj_insert(mut m, "output_path", bus_comms.envelope.json_null()),
+    }
+    bus_comms.envelope.json_obj_insert(mut m, "output_bytes", bus_comms.envelope.json_int(r.output_bytes.to_i64()))
+    let argv_json: Vec<bus_comms.envelope.JsonVal> = []
+    for a in r.argv {
+        argv_json.push(bus_comms.envelope.json_str(a.clone()))
+    }
+    bus_comms.envelope.json_obj_insert(mut m, "argv", bus_comms.envelope.json_arr(move argv_json))
+    match r.error {
+        .Some(err) => bus_comms.envelope.json_obj_insert(mut m, "error", bus_comms.envelope.json_str(err.clone())),
+        .None => bus_comms.envelope.json_obj_insert(mut m, "error", bus_comms.envelope.json_null()),
+    }
+    bus_comms.envelope.json_obj_insert(mut m, "dry_run", bus_comms.envelope.json_bool(r.dry_run))
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.json_obj_from(move m))
+}
+
+/// Appends one honest single-schema capability ledger event to
+/// `<ops_dir>/capability_ledger.jsonl` when `ops_dir` exists on disk.
+/// - `invoked` is `!dry_run`.
+/// - `effective` is `!dry_run && exit_code == 0 && output_bytes > 0`.
+pub fn append_capability_event(
+    ops_dir: str,
+    receipt: PortableAstraReceipt,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if ops_dir.trim().is_empty() || !path_exists_quiet(ops_dir) {
+        return false
+    }
+    let sep = if ops_dir.contains("\\") { "\\" } else { "/" }
+    let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
+
+    let invoked = !receipt.dry_run
+    let effective = !receipt.dry_run && receipt.exit_code == 0i32 && receipt.output_bytes > 0u64
+
+    let m_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
+    let m = match m_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let ts = bus_comms.envelope.utc_now_iso()
+    bus_comms.envelope.json_obj_insert(mut m, "schema_version", bus_comms.envelope.json_str("1.0"))
+    bus_comms.envelope.json_obj_insert(mut m, "capability", bus_comms.envelope.json_str("astra_sniper"))
+    bus_comms.envelope.json_obj_insert(mut m, "kind", bus_comms.envelope.json_str("peer_sniper"))
+    bus_comms.envelope.json_obj_insert(mut m, "invoked", bus_comms.envelope.json_bool(invoked))
+    bus_comms.envelope.json_obj_insert(mut m, "effective", bus_comms.envelope.json_bool(effective))
+    bus_comms.envelope.json_obj_insert(mut m, "dry_run", bus_comms.envelope.json_bool(receipt.dry_run))
+    bus_comms.envelope.json_obj_insert(mut m, "mode", bus_comms.envelope.json_str(receipt.mode.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "model", bus_comms.envelope.json_str(receipt.model.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "effort", bus_comms.envelope.json_str(receipt.effort.clone()))
+    bus_comms.envelope.json_obj_insert(mut m, "exit_code", bus_comms.envelope.json_int(receipt.exit_code.to_i64()))
+    bus_comms.envelope.json_obj_insert(mut m, "output_bytes", bus_comms.envelope.json_int(receipt.output_bytes.to_i64()))
+    bus_comms.envelope.json_obj_insert(mut m, "latency_ms", bus_comms.envelope.json_int(receipt.elapsed_ms.to_i64()))
+    bus_comms.envelope.json_obj_insert(mut m, "ts_utc", bus_comms.envelope.json_str(ts))
+    match receipt.error {
+        .Some(err) => bus_comms.envelope.json_obj_insert(mut m, "error", bus_comms.envelope.json_str(err.clone())),
+        .None => bus_comms.envelope.json_obj_insert(mut m, "error", bus_comms.envelope.json_null()),
+    }
+    let line = bus_comms.envelope.to_canonical_json(bus_comms.envelope.json_obj_from(move m))
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    buf.push_str(line)
+    buf.push_byte(10u8)
+
+    let fd_res = try std.sys.Fs.open(ledger_path, std.sys.OpenHow.Append)
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, buf.view_of())
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    write_res.is_ok() && close_res.is_ok()
+}
+
+// ============================================================================
+// 10. CLI Argument Parsing, Testable Runner Entry & cmd_astra
+// ============================================================================
+
+priv struct AstraCliArgs {
+    mode: str,
+    model: str,
+    effort: str,
+    cwd: str,
+    ops_dir: str,
+    prompt: Option<str>,
+    prompt_file: Option<str>,
+    output: Option<str>,
+    codex_exe: Option<str>,
+    review_base: Option<str>,
+    review_commit: Option<str>,
+    review_uncommitted: bool,
+    review_title: Option<str>,
+    images: Vec<str>,
+    timeout_secs: u64,
+    ephemeral: bool,
+    no_worktree: bool,
+    dry_run: bool,
+    json_out: bool,
+}
+
+priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
+    let mode: str = "audit"
+    let model: str = ""
+    let effort: str = DEFAULT_EFFORT
+    let cwd: str = "."
+    let ops_dir: str = ""
+    let prompt: Option<str> = .None
+    let prompt_file: Option<str> = .None
+    let output: Option<str> = .None
+    let codex_exe: Option<str> = .None
+    let review_base: Option<str> = .None
+    let review_commit: Option<str> = .None
+    let review_uncommitted: bool = false
+    let review_title: Option<str> = .None
+    let images: Vec<str> = []
+    let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
+    let ephemeral: bool = false
+    let no_worktree: bool = false
+    let dry_run: bool = false
+    let json_out: bool = false
+
+    let i: u64 = 0u64
+    let n = args.len()
+    // Skip leading subcommand name "astra" when invoked via main dispatcher.
+    if n > 0u64 && args[0u64] == "astra" {
+        i = 1u64
+    }
+    while i < n {
+        let a = args[i]
+        if a == "--mode" && i + 1u64 < n {
+            mode = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--model" && i + 1u64 < n {
+            model = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--effort" && i + 1u64 < n {
+            effort = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cwd" && i + 1u64 < n {
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--prompt" && i + 1u64 < n {
+            prompt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--prompt-file" && i + 1u64 < n {
+            prompt_file = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if (a == "--output" || a == "-o") && i + 1u64 < n {
+            output = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--codex-exe" && i + 1u64 < n {
+            codex_exe = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--base" && i + 1u64 < n {
+            review_base = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--commit" && i + 1u64 < n {
+            review_commit = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--uncommitted" {
+            review_uncommitted = true
+            i += 1u64
+        } else if a == "--title" && i + 1u64 < n {
+            review_title = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if (a == "--image" || a == "-i") && i + 1u64 < n {
+            images.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--timeout" && i + 1u64 < n {
+            let parsed = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => fail AstraError.InvalidArgs { detail: "invalid --timeout value: ${args[i + 1u64]}" },
+            }
+            timeout_secs = parsed
+            i += 2u64
+        } else if a == "--ephemeral" {
+            ephemeral = true
+            i += 1u64
+        } else if a == "--no-worktree" {
+            no_worktree = true
+            i += 1u64
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else {
+            fail AstraError.InvalidArgs { detail: "unknown or incomplete argument: $a" }
+        }
+    }
+
+    if prompt.is_some() && prompt_file.is_some() {
+        fail AstraError.InvalidArgs { detail: "specify at most one of --prompt or --prompt-file" }
+    }
+
+    AstraCliArgs {
+        mode: move mode,
+        model: move model,
+        effort: move effort,
+        cwd: move cwd,
+        ops_dir: move ops_dir,
+        prompt: move prompt,
+        prompt_file: move prompt_file,
+        output: move output,
+        codex_exe: move codex_exe,
+        review_base: move review_base,
+        review_commit: move review_commit,
+        review_uncommitted: review_uncommitted,
+        review_title: move review_title,
+        images: move images,
+        timeout_secs: timeout_secs,
+        ephemeral: ephemeral,
+        no_worktree: no_worktree,
+        dry_run: dry_run,
+        json_out: json_out,
+    }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn emit_receipt_and_return(
+    receipt: PortableAstraReceipt,
+    ops_dir: str,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if !receipt.dry_run {
+        let _ = append_capability_event(ops_dir, receipt)
+    }
+    let json_line = (try receipt_to_json(receipt)).ok() ?? "{\"error\":\"serialization_failed\"}"
+    write_stdout_line(json_line)
+    if receipt.exit_code == 0i32 {
+        0u8
+    } else if receipt.exit_code > 0i32 && receipt.exit_code <= 255i32 {
+        receipt.exit_code.to_u8()
+    } else {
+        1u8
+    }
+}
+
+/// Full end-to-end Astra execution flow parameterized over the `CodexRunner`
+/// effect so inline `@test`s exercise everything with zero-mock test layers.
+pub fn run_astra_with_runner(
+    args: Vec<str>,
+) -> PortableAstraReceipt needs { CodexRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AstraError } {
+    let parsed = parse_astra_args(args)?
+    let policy_root = parsed.cwd.clone()
+    let sep = if parsed.cwd.contains("\\") { "\\" } else { "/" }
+    let eff_ops_dir = if parsed.ops_dir.trim().is_empty() {
+        join_path_sep(parsed.cwd, ".ops", sep)
+    } else {
+        parsed.ops_dir.clone()
+    }
+
+    let model_policy = load_model_policy(policy_root)
+    let eff_model = if parsed.model.trim().is_empty() {
+        model_policy.default_model.clone()
+    } else {
+        parsed.model.clone()
+    }
+
+    // Load prompt from --prompt or --prompt-file.
+    let prompt_text: str = match parsed.prompt_file {
+        .Some(pf) => {
+            std.sys.Fs.read_text(pf) catch {
+                _ => fail AstraError.IoFailure { detail: "failed to read --prompt-file: $pf" },
+            }
+        },
+        .None => parsed.prompt ?? "",
+    }
+
+    // Bucket-A forbidden-pattern preflight BEFORE discovering/spawning codex.
+    let check_paths: Vec<str> = [parsed.cwd.clone()]
+    for img in parsed.images {
+        check_paths.push(img.clone())
+    }
+    if parsed.prompt_file is .Some(pf) {
+        check_paths.push(pf.clone())
+    }
+    if parsed.output is .Some(op) {
+        check_paths.push(op.clone())
+    }
+    let patterns = load_forbidden_patterns(policy_root)
+    validate_forbidden(prompt_text, check_paths, patterns)?
+
+    // Codex executable auto-discovery.
+    let codex_exe = discover_codex_exe(parsed.codex_exe)?
+
+    // Stage -o output to a sibling temp path (only promoted on exit_code == 0 & non-empty).
+    let staged_out: Option<str> = .None
+    if parsed.output is .Some(target_out) {
+        let nonce = (try bus_comms.envelope.random_hex_32()).ok() ?? "staged"
+        let sib = sibling_temp_output_path(target_out, nonce)
+        staged_out = .Some(sib)
+    }
+
+    let argv = build_codex_argv(CodexArgvRequest {
+        codex_exe: codex_exe.clone(),
+        mode: parsed.mode.clone(),
+        cwd: parsed.cwd.clone(),
+        model: eff_model.clone(),
+        effort: parsed.effort.clone(),
+        output_path: if parsed.dry_run { parsed.output.clone() } else { staged_out.clone() },
+        images: parsed.images,
+        ephemeral: parsed.ephemeral,
+        no_worktree: parsed.no_worktree,
+        policy_root: policy_root,
+        review_base: parsed.review_base,
+        review_commit: parsed.review_commit,
+        review_uncommitted: parsed.review_uncommitted,
+        review_title: parsed.review_title,
+        has_prompt: !prompt_text.trim().is_empty(),
+    })?
+
+    // --dry-run: never invoke CodexRunner, never write fake invoked/effective.
+    if parsed.dry_run {
+        let receipt = PortableAstraReceipt {
+            mode: parsed.mode,
+            model: eff_model,
+            effort: parsed.effort,
+            codex_exe: codex_exe,
+            cwd: parsed.cwd,
+            exit_code: 0i32,
+            elapsed_ms: 0u64,
+            session_id: .None,
+            output_path: parsed.output,
+            output_bytes: 0u64,
+            argv: argv,
+            error: .None,
+            dry_run: true,
+        }
+        let line = (try receipt_to_json(receipt)).ok() ?? "{\"dry_run\":true}"
+        write_stdout_line(line)
+        return receipt
+    }
+
+    // Live execution via CodexRunner effect (clean up staged -o temp on error).
+    let outcome = CodexRunner.run_codex(codex_exe, argv, parsed.cwd, prompt_text, parsed.timeout_secs) catch {
+        err => {
+            if staged_out is .Some(staged) {
+                let _ = remove_file_quiet(staged)
+            }
+            fail err
+        },
+    }
+    let combined = "${outcome.stdout}\n${outcome.stderr}"
+    let sid = parse_session_id(combined)
+
+    let out_bytes: u64 = 0u64
+    let final_exit = outcome.exit_code
+    let final_err = outcome.error.clone()
+    match (staged_out, parsed.output) {
+        (.Some(staged), .Some(target)) => {
+            if final_exit == 0i32 {
+                let promoted = promote_staged_output(staged, target, final_exit)
+                if promoted > 0u64 {
+                    out_bytes = promoted
+                } else {
+                    final_exit = 1i32
+                    if final_err.is_none() {
+                        final_err = .Some("empty_output")
+                    }
+                }
+            } else {
+                let _ = remove_file_quiet(staged)
+            }
+        },
+        _ => {
+            if final_exit == 0i32 {
+                out_bytes = outcome.stdout.trim().len()
+            }
+        },
+    }
+
+    let receipt = PortableAstraReceipt {
+        mode: parsed.mode,
+        model: eff_model,
+        effort: parsed.effort,
+        codex_exe: codex_exe,
+        cwd: parsed.cwd,
+        exit_code: final_exit,
+        elapsed_ms: outcome.elapsed_ms,
+        session_id: sid,
+        output_path: parsed.output,
+        output_bytes: out_bytes,
+        argv: argv,
+        error: final_err,
+        dry_run: false,
+    }
+    let _ = emit_receipt_and_return(receipt, eff_ops_dir)
+    receipt
+}
+
+pub fn cmd_astra(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    provide { CodexRunner.Live } {
+        match try run_astra_with_runner(args) {
+            .Ok(receipt) => {
+                if receipt.exit_code == 0i32 {
+                    0u8
+                } else if receipt.exit_code > 0i32 && receipt.exit_code <= 255i32 {
+                    receipt.exit_code.to_u8()
+                } else {
+                    1u8
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(astra_error_msg(err))
+                1u8
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 11. Inline Unit Tests (Zero-Mock Effect Layers & TempDir)
+// ============================================================================
+
+priv layer FakeCodexOk: CodexRunner needs { std.sys.Fs } {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let _ = exe
+        let _ = cwd
+        let _ = stdin_prompt
+        let _ = timeout_secs
+        let i: u64 = 0u64
+        while i + 1u64 < argv.len() {
+            if argv[i] == "-o" {
+                let target = argv[i + 1u64]
+                let b = std.bytes.Bytes.new()
+                b.push_str("# Astra Report\nVERDICT: PASS\n")
+                std.sys.Fs.write_atomic(target, b.view_of()) catch {
+                    ioe => fail AstraError.IoFailure { detail: ioe.path },
+                }
+            }
+            i += 1u64
+        }
+        CodexExecOutcome {
+            exit_code: 0i32,
+            stdout: "session id: 0195f1aa-2233-4455-8899-aabbccddeeff\ndone\n",
+            stderr: "",
+            timed_out: false,
+            elapsed_ms: 42u64,
+            error: .None,
+        }
+    }
+}
+
+priv layer FakeCodexPanicIfCalled: CodexRunner {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let _ = exe
+        let _ = argv
+        let _ = cwd
+        let _ = stdin_prompt
+        let _ = timeout_secs
+        fail AstraError.ProcessFailure { detail: "CodexRunner must not be invoked during --dry-run" }
+    }
+}
+
+priv layer FakeCodexFail: CodexRunner needs { std.sys.Fs } {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let _ = exe
+        let _ = cwd
+        let _ = stdin_prompt
+        let _ = timeout_secs
+        let i: u64 = 0u64
+        while i + 1u64 < argv.len() {
+            if argv[i] == "-o" {
+                let target = argv[i + 1u64]
+                let b = std.bytes.Bytes.new()
+                b.push_str("partial corrupt output")
+                std.sys.Fs.write_atomic(target, b.view_of()) catch {
+                    ioe => fail AstraError.IoFailure { detail: ioe.path },
+                }
+            }
+            i += 1u64
+        }
+        CodexExecOutcome {
+            exit_code: 2i32,
+            stdout: "",
+            stderr: "boom\nsession id: deadbeef-0000-1111-2222-333344445555\n",
+            timed_out: false,
+            elapsed_ms: 17u64,
+            error: .Some("nonzero"),
+        }
+    }
+}
+
+priv fn write_dummy_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = path_dirname(path)
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    std.sys.Fs.write_atomic(path, b.view_of())?
+}
+
+test "discover_codex_exe_precedence" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-disc-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+
+        let exp_bin = join_path_sep(root, "explicit_codex.exe", sep)
+        let env_bin = join_path_sep(root, "env_codex.exe", sep)
+        let path_dir = join_path_sep(root, "path_bin", sep)
+        let path_bin = join_path_sep(path_dir, "codex.exe", sep)
+        let lad = join_path_sep(root, "localappdata", sep)
+        let old_ver = join_path_sep(join_path_sep(join_path_sep(join_path_sep(lad, "OpenAI", sep), "Codex", sep), "bin", sep), "0.10.0", sep)
+        let new_ver = join_path_sep(join_path_sep(join_path_sep(join_path_sep(lad, "OpenAI", sep), "Codex", sep), "bin", sep), "0.20.0", sep)
+        let old_bin = join_path_sep(old_ver, "codex.exe", sep)
+        let new_bin = join_path_sep(new_ver, "codex.exe", sep)
+
+        write_dummy_file(exp_bin, "exp")?
+        write_dummy_file(env_bin, "env")?
+        write_dummy_file(path_bin, "path")?
+        write_dummy_file(old_bin, "old")?
+        write_dummy_file(new_bin, "new")?
+
+        // 1. Explicit missing fails closed.
+        let missing = join_path_sep(root, "missing_codex.exe", sep)
+        let r_missing = try discover_codex_exe_with(.Some(missing), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)
+        assert(r_missing.is_err())
+
+        // 2. Explicit present wins over everything.
+        let r_exp = discover_codex_exe_with(.Some(exp_bin.clone()), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        assert(r_exp == exp_bin)
+
+        // 3. CODEX_CLI_PATH wins over PATH & LOCALAPPDATA.
+        let r_env = discover_codex_exe_with(.None, .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        assert(r_env == env_bin)
+
+        // 4. PATH wins over LOCALAPPDATA.
+        let r_path = discover_codex_exe_with(.None, .None, .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        assert(r_path == path_bin)
+
+        // 5. LOCALAPPDATA picks highest version directory (0.20.0 > 0.10.0).
+        let r_lad = discover_codex_exe_with(.None, .None, .None, .Some(lad), true)?
+        assert(r_lad == new_bin)
+    }
+}
+
+test "validate_forbidden_builtin_and_config" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-forb-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let cfg_path = join_path_sep(join_path_sep(root, ".ops", sep), "fractalpus.json", sep)
+        write_dummy_file(
+            cfg_path,
+            "{\"safety_rails\":{\"forbidden_path_patterns\":[\"secret_vault\",\"^private\\\\.key$\"]}}",
+        )?
+
+        let patterns = load_forbidden_patterns(root)
+        assert(patterns.contains(".env"))
+        assert(patterns.contains("secret_vault"))
+
+        // Clean prompt & path pass.
+        validate_forbidden("Review AGENTS.md cleanly.", [root.clone()], patterns)?
+
+        // Built-in pattern in prompt fails.
+        let r1 = try validate_forbidden("cat .aws/credentials", [root.clone()], patterns)
+        assert(r1.is_err())
+
+        // Built-in pattern in path fails.
+        let r2 = try validate_forbidden("clean prompt", ["/home/user/.ssh/id_rsa"], patterns)
+        assert(r2.is_err())
+
+        // Config pattern in prompt fails.
+        let r3 = try validate_forbidden("inspect secret_vault/token", [root.clone()], patterns)
+        assert(r3.is_err())
+
+        // Escaped config pattern matches normalized path.
+        let r4 = try validate_forbidden("clean", ["C:\\work\\private.key"], patterns)
+        assert(r4.is_err())
+
+        // Case-insensitive Windows path matching (uppercase .ENV and .SSH\ID_RSA).
+        let r5 = try validate_forbidden("clean", ["C:\\repo\\.ENV"], patterns)
+        assert(r5.is_err())
+        let r6 = try validate_forbidden("clean", ["C:\\repo\\.SSH\\ID_RSA"], patterns)
+        assert(r6.is_err())
+    }
+}
+
+test "model_allowlist_and_banned_rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-mod-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let cfg_path = join_path_sep(join_path_sep(root, ".ops", sep), "fractalpus.json", sep)
+        write_dummy_file(
+            cfg_path,
+            "{\"models\":{\"peer_sniper\":\"gpt-6.3-astra\",\"allowed_peer_sniper_models\":[\"gpt-6.3-astra\",\"gpt-6.3-custom\"]},\"banned_models\":{\"universal_substrings\":[\"opus\",\"flash-lite\"]}}",
+        )?
+
+        // Approved default model passes.
+        let ok_argv = build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex",
+            mode: "audit",
+            cwd: root.clone(),
+            model: "gpt-6.3-astra",
+            effort: "xhigh",
+            output_path: .None,
+            images: [],
+            ephemeral: false,
+            no_worktree: false,
+            policy_root: root.clone(),
+            review_base: .None,
+            review_commit: .None,
+            review_uncommitted: false,
+            review_title: .None,
+            has_prompt: true,
+        })?
+        assert(ok_argv.contains("read-only"))
+        assert(!ok_argv.contains("--ephemeral"))
+
+        // Banned model rejected.
+        let r_ban = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex",
+            mode: "audit",
+            cwd: root.clone(),
+            model: "claude-opus-4",
+            effort: "high",
+            output_path: .None,
+            images: [],
+            ephemeral: false,
+            no_worktree: false,
+            policy_root: root.clone(),
+            review_base: .None,
+            review_commit: .None,
+            review_uncommitted: false,
+            review_title: .None,
+            has_prompt: true,
+        })
+        assert(r_ban.is_err())
+
+        // Unapproved model rejected.
+        let r_un = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex",
+            mode: "audit",
+            cwd: root.clone(),
+            model: "random-unapproved-model",
+            effort: "high",
+            output_path: .None,
+            images: [],
+            ephemeral: false,
+            no_worktree: false,
+            policy_root: root,
+            review_base: .None,
+            review_commit: .None,
+            review_uncommitted: false,
+            review_title: .None,
+            has_prompt: true,
+        })
+        assert(r_un.is_err())
+    }
+}
+
+test "mode_effort_review_selectors_and_challenger_worktree" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-mode-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+
+        // Invalid efforts (including auto and skip) rejected.
+        let r_auto = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "audit", cwd: root.clone(), model: "gpt-6.3-astra", effort: "auto",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })
+        assert(r_auto.is_err())
+
+        let r_skip = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "audit", cwd: root.clone(), model: "gpt-6.3-astra", effort: "skip",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })
+        assert(r_skip.is_err())
+
+        // Invalid mode rejected.
+        let r_mode = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "yolo", cwd: root.clone(), model: "gpt-6.3-astra", effort: "high",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })
+        assert(r_mode.is_err())
+
+        // Review with 0 selectors fails.
+        let r_zero = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "review", cwd: root.clone(), model: "gpt-6.3-astra", effort: "high",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: false,
+        })
+        assert(r_zero.is_err())
+
+        // Review with >1 selectors fails.
+        let r_two = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "review", cwd: root.clone(), model: "gpt-6.3-astra", effort: "high",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .Some("main"), review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })
+        assert(r_two.is_err())
+
+        // Review with exactly 1 selector succeeds.
+        let ok_rev = build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "review", cwd: root.clone(), model: "gpt-6.3-astra", effort: "medium",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .Some("main"), review_commit: .None, review_uncommitted: false, review_title: .Some("PR check"), has_prompt: false,
+        })?
+        assert(ok_rev.contains("review"))
+        assert(ok_rev.contains("--base"))
+        assert(ok_rev.contains("--title"))
+
+        // Challenger default includes --worktree -s workspace-write.
+        let ch_def = build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "challenger", cwd: root.clone(), model: "gpt-6.3-astra", effort: "max",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })?
+        assert(ch_def.contains("--worktree"))
+        assert(ch_def.contains("workspace-write"))
+
+        // Challenger --no-worktree omits --worktree while keeping workspace-write.
+        let ch_no_wt = build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "challenger", cwd: root.clone(), model: "gpt-6.3-astra", effort: "low",
+            output_path: .None, images: [], ephemeral: false, no_worktree: true, policy_root: root,
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })?
+        assert(!ch_no_wt.contains("--worktree"))
+        assert(ch_no_wt.contains("workspace-write"))
+    }
+}
+
+test "parse_session_id_cases" {
+    let s1 = parse_session_id("header\nsession id: 0195f1aa-2233-4455-8899-aabbccddeeff\nfooter")
+    assert(s1 == .Some("0195f1aa-2233-4455-8899-aabbccddeeff"))
+    let s2 = parse_session_id("Session ID:   ABCD-1234  \n")
+    assert(s2 == .Some("ABCD-1234"))
+    let s3 = parse_session_id("no session here")
+    assert(s3.is_none())
+}
+
+test "atomic_staged_output_promotion" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-atom-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let target = join_path_sep(root, "report.md", sep)
+        write_dummy_file(target, "CLEAN EXISTING REPORT")?
+
+        // 1. Non-zero exit removes temp and preserves existing target.
+        let sib1 = sibling_temp_output_path(target, "fail1")
+        write_dummy_file(sib1, "CORRUPT")?
+        let n1 = promote_staged_output(sib1, target, 1i32)
+        assert(n1 == 0u64)
+        assert(!path_exists_quiet(sib1))
+        assert(std.sys.Fs.read_text(target)? == "CLEAN EXISTING REPORT")
+
+        // 2. Empty staged output removes temp and preserves existing target.
+        let sib2 = sibling_temp_output_path(target, "empty2")
+        write_dummy_file(sib2, "   \n\t  ")?
+        let n2 = promote_staged_output(sib2, target, 0i32)
+        assert(n2 == 0u64)
+        assert(!path_exists_quiet(sib2))
+        assert(std.sys.Fs.read_text(target)? == "CLEAN EXISTING REPORT")
+
+        // 3. Exit 0 + non-empty staged output promotes atomically and cleans temp.
+        let sib3 = sibling_temp_output_path(target, "ok3")
+        write_dummy_file(sib3, "NEW VALID REPORT")?
+        let n3 = promote_staged_output(sib3, target, 0i32)
+        assert(n3 == 16u64)
+        assert(!path_exists_quiet(sib3))
+        assert(std.sys.Fs.read_text(target)? == "NEW VALID REPORT")
+    }
+}
+
+test "honest_capability_ledger_and_dry_run" {
+    provide { std.sys.Host, FakeCodexPanicIfCalled } {
+        let td = std.r#test.TempDir.with_prefix("astra-dry-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let ops_dir = join_path_sep(root, ".ops", sep)
+        std.sys.Fs.make_dir_all(ops_dir)?
+        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+        write_dummy_file(fake_exe, "bin")?
+        let out_file = join_path_sep(root, "out.md", sep)
+
+        // --dry-run must NOT call CodexRunner and must NOT write ledger rows.
+        let dry_receipt = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--ops-dir", ops_dir.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--output", out_file.clone(),
+            "--prompt", "Inspect AGENTS.md",
+            "--dry-run",
+            "--json",
+        ])?
+        assert(dry_receipt.dry_run)
+        assert(dry_receipt.exit_code == 0i32)
+        assert(dry_receipt.output_bytes == 0u64)
+        let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
+        assert(!path_exists_quiet(ledger_path))
+    }
+}
+
+test "live_runner_flow_ok_and_failure" {
+    provide { std.sys.Host, FakeCodexOk } {
+        let td = std.r#test.TempDir.with_prefix("astra-ok-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let ops_dir = join_path_sep(root, ".ops", sep)
+        std.sys.Fs.make_dir_all(ops_dir)?
+        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+        write_dummy_file(fake_exe, "bin")?
+        let out_file = join_path_sep(root, "report.md", sep)
+
+        let ok_receipt = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--ops-dir", ops_dir.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--output", out_file.clone(),
+            "--prompt", "Review code",
+        ])?
+        assert(!ok_receipt.dry_run)
+        assert(ok_receipt.exit_code == 0i32)
+        assert(ok_receipt.output_bytes > 0u64)
+        assert(ok_receipt.session_id == .Some("0195f1aa-2233-4455-8899-aabbccddeeff"))
+        assert(std.sys.Fs.read_text(out_file)?.contains("VERDICT: PASS"))
+
+        let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
+        let ledger_text = std.sys.Fs.read_text(ledger_path)?
+        assert(ledger_text.contains("\"invoked\":true"))
+        assert(ledger_text.contains("\"effective\":true"))
+    }
+
+    provide { std.sys.Host, FakeCodexFail } {
+        let td = std.r#test.TempDir.with_prefix("astra-fail-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let ops_dir = join_path_sep(root, ".ops", sep)
+        std.sys.Fs.make_dir_all(ops_dir)?
+        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+        write_dummy_file(fake_exe, "bin")?
+        let out_file = join_path_sep(root, "report.md", sep)
+        write_dummy_file(out_file, "PRESERVED")?
+
+        let fail_receipt = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--ops-dir", ops_dir.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--output", out_file.clone(),
+            "--prompt", "Review code",
+        ])?
+        assert(fail_receipt.exit_code == 2i32)
+        assert(fail_receipt.output_bytes == 0u64)
+        assert(fail_receipt.session_id == .Some("deadbeef-0000-1111-2222-333344445555"))
+        assert(std.sys.Fs.read_text(out_file)? == "PRESERVED")
+
+        let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
+        let ledger_text = std.sys.Fs.read_text(ledger_path)?
+        assert(ledger_text.contains("\"invoked\":true"))
+        assert(ledger_text.contains("\"effective\":false"))
+    }
+}

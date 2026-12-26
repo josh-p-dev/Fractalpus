@@ -1293,7 +1293,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Prefer the scanner distributed with this hook when launched as a script.
-    if (_SCRIPTS_DIR.parent / "fractalpus" / "octopus_reflexes").is_dir():
-        sys.path.insert(0, str(_SCRIPTS_DIR.parent))
     raise SystemExit(main())

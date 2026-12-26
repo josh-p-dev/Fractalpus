@@ -1,0 +1,344 @@
+/// Native CLI entrypoint for `fractalpus-architect`.
+/// Provides `scan`, `wave-compile`, and `voi-plan` subcommands with
+/// zero `std.Unsafe` and `std.SecureMap`-backed external-key indexing.
+namespace architect
+
+priv const ARCHITECT_VERSION: str = "fractalpus-architect 0.1.0 (blood 0.0.23)"
+priv const DEFAULT_TOP_N: u64 = 25u64
+priv const ALL_FILES_TOP_N: u64 = 1000000u64
+
+priv fn cli_write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("fractalpus-architect: stdout write failed"),
+    }
+}
+
+priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn cli_usage_text() -> str {
+    "usage: fractalpus-architect <scan|wave-compile|voi-plan> <dir> [options]\n\ncommands:\n  scan <dir> [--json] [--top N] [--include-tests]\n  wave-compile <dir> [--json] [--lock-loc N] [--lock-fan-in N]\n  voi-plan <dir> [--json] [--budget-tokens N] [--observe <path>] [--hazard]\n  --help, -h       show this help message\n  --version, -V    show version information"
+}
+
+priv fn cli_parse_u64(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn cli_elapsed_ms(start_ns: i64, end_ns: i64) -> f64 {
+    if end_ns <= start_ns {
+        return 0.0
+    }
+    let delta_ns: i64 = end_ns - start_ns
+    let ms: f64 = delta_ns.to_f64() / 1000000.0
+    round_2(ms)
+}
+
+priv fn cmd_scan(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let dir: str = ""
+    let emit_json: bool = false
+    let top_n: u64 = DEFAULT_TOP_N
+    let exclude_tests: bool = true
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i = i + 1u64
+        } else if a == "--include-tests" {
+            exclude_tests = false
+            i = i + 1u64
+        } else if a == "--top" && i + 1u64 < n {
+            match cli_parse_u64(args[i + 1u64]) {
+                .Some(v) => { top_n = v },
+                .None => {
+                    cli_write_err("fractalpus-architect: invalid --top value")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if a.starts_with("--") {
+            cli_write_err("fractalpus-architect: unknown flag for scan: $a")
+            return 2u8
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i = i + 1u64
+        } else {
+            cli_write_err("fractalpus-architect: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if dir.is_empty() {
+        cli_write_err("fractalpus-architect: missing required <dir> for scan")
+        return 2u8
+    }
+
+    let t0_ns: i64 = std.sys.Clock.wall().ns
+    let report = try {
+        scan_directory(dir, top_n, exclude_tests)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: scan failed on $dir")
+            return 1u8
+        },
+    }
+    let t1_ns: i64 = std.sys.Clock.wall().ns
+    report.elapsed_ms = cli_elapsed_ms(t0_ns, t1_ns)
+    report.summary = "Scanned ${report.files_scanned} files in ${report.elapsed_ms} ms (git=no, commits=0). Parallelism: ${report.swarm_parallelism_score}/100 (${report.parallelism_band}), estimated serial fraction: ${report.amdahl_serial_fraction_est}."
+
+    if emit_json {
+        cli_write_line(scan_report_to_json(report))
+    } else {
+        cli_write_line(report.summary)
+    }
+    0u8
+}
+
+priv fn cmd_wave_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let dir: str = ""
+    let emit_json: bool = false
+    let cfg = default_wave_compile_config()
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i = i + 1u64
+        } else if a == "--lock-loc" && i + 1u64 < n {
+            match cli_parse_u64(args[i + 1u64]) {
+                .Some(v) => { cfg.lock_loc_threshold = v },
+                .None => {
+                    cli_write_err("fractalpus-architect: invalid --lock-loc value")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if a == "--lock-fan-in" && i + 1u64 < n {
+            match cli_parse_u64(args[i + 1u64]) {
+                .Some(v) => { cfg.lock_fan_in_threshold = v },
+                .None => {
+                    cli_write_err("fractalpus-architect: invalid --lock-fan-in value")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if a.starts_with("--") {
+            cli_write_err("fractalpus-architect: unknown flag for wave-compile: $a")
+            return 2u8
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i = i + 1u64
+        } else {
+            cli_write_err("fractalpus-architect: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if dir.is_empty() {
+        cli_write_err("fractalpus-architect: missing required <dir> for wave-compile")
+        return 2u8
+    }
+
+    let report = try {
+        scan_directory(dir, ALL_FILES_TOP_N, true)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: scan failed on $dir")
+            return 1u8
+        },
+    }
+
+    let wave_files: Vec<WaveFileInput> = []
+    let wave_edges: Vec<WaveCouplingEdge> = []
+    for ri in 0u64..report.top_locks.len() {
+        let rec: view FileScanRecord = report.top_locks[ri]
+        wave_files.push(WaveFileInput {
+            path: rec.path.clone(),
+            lines: rec.lines,
+            import_fan_in: rec.import_fan_in,
+            is_dispatch_hub: rec.is_dispatch_hub,
+        })
+        for ei in 0u64..rec.coupling_edges.len() {
+            wave_edges.push(WaveCouplingEdge {
+                from_path: rec.path.clone(),
+                to_path: rec.coupling_edges[ei].clone(),
+                weight: 1.0,
+            })
+        }
+    }
+
+    let plan = try {
+        compile_wave_plan(wave_files, wave_edges, cfg)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: wave-compile failed on $dir")
+            return 1u8
+        },
+    }
+
+    if emit_json {
+        cli_write_line(wave_plan_to_json(plan))
+    } else {
+        cli_write_line("wave-compile: total_files=${plan.total_files} lanes=${plan.lane_count} stage0_splits=${plan.stage0_strangler_splits.len()} disjoint_verified=${plan.disjoint_verified}")
+    }
+    0u8
+}
+
+priv fn cmd_voi_plan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let dir: str = ""
+    let emit_json: bool = false
+    let budget_tokens: u64 = 0u64
+    let observe_path: str = ""
+    let observe_hazard: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i = i + 1u64
+        } else if a == "--hazard" {
+            observe_hazard = true
+            i = i + 1u64
+        } else if a == "--observe" && i + 1u64 < n {
+            observe_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--budget-tokens" && i + 1u64 < n {
+            match cli_parse_u64(args[i + 1u64]) {
+                .Some(v) => { budget_tokens = v },
+                .None => {
+                    cli_write_err("fractalpus-architect: invalid --budget-tokens value")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if a.starts_with("--") {
+            cli_write_err("fractalpus-architect: unknown flag for voi-plan: $a")
+            return 2u8
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i = i + 1u64
+        } else {
+            cli_write_err("fractalpus-architect: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if dir.is_empty() {
+        cli_write_err("fractalpus-architect: missing required <dir> for voi-plan")
+        return 2u8
+    }
+
+    let report = try {
+        scan_directory(dir, ALL_FILES_TOP_N, true)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: scan failed on $dir")
+            return 1u8
+        },
+    }
+
+    let peak_score: f64 = if report.top_locks.len() > 0u64 && report.top_locks[0u64].contention_score > 0.0 {
+        report.top_locks[0u64].contention_score
+    } else {
+        1.0
+    }
+
+    let targets: Vec<VoiTarget> = []
+    for ri in 0u64..report.top_locks.len() {
+        let rec: view FileScanRecord = report.top_locks[ri]
+        let rel_risk: f64 = clamp_f64(rec.contention_score / peak_score, 0.0, 1.0)
+        let p_prior: f64 = clamp_f64(0.05 + 0.45 * rel_risk, 0.05, 0.50)
+        let alpha: f64 = p_prior * 2.0
+        let beta: f64 = (1.0 - p_prior) * 2.0
+        let hub_weight: f64 = if rec.is_dispatch_hub { 1.5 } else { 0.0 }
+        let impact_weight: f64 = 0.5 + 4.5 * rel_risk + hub_weight
+        let raw_tokens: u64 = rec.lines * 4u64
+        let est_tokens: u64 = if raw_tokens < 100u64 {
+            100u64
+        } else if raw_tokens > 8000u64 {
+            8000u64
+        } else {
+            raw_tokens
+        }
+        let neighbors: Vec<str> = []
+        for ei in 0u64..rec.coupling_edges.len() {
+            neighbors.push(rec.coupling_edges[ei].clone())
+        }
+        targets.push(VoiTarget {
+            target_id: rec.path.clone(),
+            path_or_topic: rec.path.clone(),
+            alpha: alpha,
+            beta: beta,
+            impact_weight: impact_weight,
+            estimated_tokens: est_tokens,
+            observations: 0u64,
+            neighbors: move neighbors,
+        })
+    }
+
+    if !observe_path.is_empty() {
+        voi_update_posterior(mut targets, observe_path, observe_hazard, 0.3)
+    }
+
+    let cfg = VoiConfig {
+        budget_tokens: budget_tokens,
+        cost_per_1k_tokens: 0.05,
+        sensitivity: 0.85,
+        specificity: 0.85,
+        neighbor_coupling: 0.3,
+    }
+    let decision = voi_select_batch(targets, cfg)
+
+    if emit_json {
+        cli_write_line(voi_decision_to_json(decision))
+    } else {
+        cli_write_line("voi-plan: selected=${decision.selected.len()} skipped=${decision.skipped_count} selected_tokens=${decision.selected_tokens}/${decision.total_corpus_tokens} reduction_pct=${decision.token_reduction_pct} reason=${decision.stopped_reason}")
+    }
+    0u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        cli_write_err(cli_usage_text())
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "--help" || cmd == "-h" {
+        cli_write_line(cli_usage_text())
+        0u8
+    } else if cmd == "--version" || cmd == "-V" {
+        cli_write_line(ARCHITECT_VERSION)
+        0u8
+    } else if cmd == "scan" {
+        cmd_scan(args)
+    } else if cmd == "wave-compile" {
+        cmd_wave_compile(args)
+    } else if cmd == "voi-plan" {
+        cmd_voi_plan(args)
+    } else {
+        cli_write_err("fractalpus-architect: unknown command: $cmd")
+        cli_write_err(cli_usage_text())
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

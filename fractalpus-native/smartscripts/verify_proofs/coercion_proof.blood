@@ -1,0 +1,271 @@
+namespace smartscripts_verify
+
+// Formal state-space verification model for smartscript parameter schema coercion,
+// required-field rejection, and Bucket A shell-metacharacter blocking.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ParamType {
+    Str,
+    Int,
+    Bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ValueKind {
+    Unset,
+    Str,
+    Int,
+    Bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CoercionOutcome {
+    Pending,
+    Accepted,
+    Executed,
+    Rejected,
+    BlockedBucketA,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CoercionState {
+    pub param_type: ParamType,
+    pub required: bool,
+    pub provided: bool,
+    pub is_numeric_str: bool,
+    pub has_shell_metachar: bool,
+    pub coerced_kind: ValueKind,
+    pub outcome: CoercionOutcome,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CoercionAct {
+    ProvideNumericStr,
+    ProvideMetacharPayload,
+    OmitRequired,
+    ValidateAndCoerce,
+    Execute,
+}
+
+@derive(Copy)
+pub struct SchemaCoercion {
+    pub inject_str_coerced_to_int: bool,
+    pub inject_missing_required_accepted: bool,
+    pub inject_metachar_executed: bool,
+}
+
+pub fn clean_coercion_model() -> SchemaCoercion {
+    SchemaCoercion {
+        inject_str_coerced_to_int: false,
+        inject_missing_required_accepted: false,
+        inject_metachar_executed: false,
+    }
+}
+
+priv fn make_init_state(param_type: ParamType, required: bool) -> CoercionState {
+    CoercionState {
+        param_type,
+        required,
+        provided: false,
+        is_numeric_str: false,
+        has_shell_metachar: false,
+        coerced_kind: ValueKind.Unset,
+        outcome: CoercionOutcome.Pending,
+    }
+}
+
+priv fn coerce_kind_for(m: SchemaCoercion, param_type: ParamType, is_numeric_str: bool) -> ValueKind {
+    match param_type {
+        ParamType.Str => {
+            if is_numeric_str && m.inject_str_coerced_to_int {
+                ValueKind.Int
+            } else {
+                ValueKind.Str
+            }
+        },
+        ParamType.Int => ValueKind.Int,
+        ParamType.Bool => ValueKind.Bool,
+    }
+}
+
+impl verify.Named<CoercionAct> for SchemaCoercion {
+    fn action_name(_m: Self, a: CoercionAct) -> str {
+        match a {
+            CoercionAct.ProvideNumericStr => "provide_numeric_str",
+            CoercionAct.ProvideMetacharPayload => "provide_metachar_payload",
+            CoercionAct.OmitRequired => "omit_required",
+            CoercionAct.ValidateAndCoerce => "validate_and_coerce",
+            CoercionAct.Execute => "execute",
+        }
+    }
+}
+
+impl verify.Model<CoercionState, CoercionAct> for SchemaCoercion {
+    fn init(_m: Self, mut out: Vec<CoercionState>) {
+        out.push(make_init_state(ParamType.Str, true))
+        out.push(make_init_state(ParamType.Str, false))
+        out.push(make_init_state(ParamType.Int, true))
+    }
+
+    fn actions(_m: Self, s: CoercionState, mut out: Vec<CoercionAct>) {
+        if s.outcome is CoercionOutcome.Pending {
+            if !s.provided && !s.has_shell_metachar {
+                out.push(CoercionAct.ProvideNumericStr)
+                out.push(CoercionAct.ProvideMetacharPayload)
+                if s.required {
+                    out.push(CoercionAct.OmitRequired)
+                }
+            }
+            out.push(CoercionAct.ValidateAndCoerce)
+        } else if s.outcome is CoercionOutcome.Accepted {
+            out.push(CoercionAct.Execute)
+        }
+    }
+
+    fn step(m: Self, s: CoercionState, a: CoercionAct) -> Option<CoercionState> {
+        match a {
+            CoercionAct.ProvideNumericStr => {
+                if !(s.outcome is CoercionOutcome.Pending) || s.provided || s.has_shell_metachar {
+                    return Option<CoercionState>.None
+                }
+                Option.Some(CoercionState {
+                    param_type: s.param_type,
+                    required: s.required,
+                    provided: true,
+                    is_numeric_str: true,
+                    has_shell_metachar: false,
+                    coerced_kind: ValueKind.Unset,
+                    outcome: CoercionOutcome.Pending,
+                })
+            },
+            CoercionAct.ProvideMetacharPayload => {
+                if !(s.outcome is CoercionOutcome.Pending) || s.provided || s.has_shell_metachar {
+                    return Option<CoercionState>.None
+                }
+                Option.Some(CoercionState {
+                    param_type: s.param_type,
+                    required: s.required,
+                    provided: true,
+                    is_numeric_str: false,
+                    has_shell_metachar: true,
+                    coerced_kind: ValueKind.Unset,
+                    outcome: CoercionOutcome.Pending,
+                })
+            },
+            CoercionAct.OmitRequired => {
+                if !(s.outcome is CoercionOutcome.Pending) || !s.required || s.provided || s.has_shell_metachar {
+                    return Option<CoercionState>.None
+                }
+                let next_outcome: CoercionOutcome = if m.inject_missing_required_accepted {
+                    CoercionOutcome.Accepted
+                } else {
+                    CoercionOutcome.Rejected
+                }
+                Option.Some(CoercionState {
+                    param_type: s.param_type,
+                    required: s.required,
+                    provided: false,
+                    is_numeric_str: false,
+                    has_shell_metachar: false,
+                    coerced_kind: ValueKind.Unset,
+                    outcome: next_outcome,
+                })
+            },
+            CoercionAct.ValidateAndCoerce => {
+                if !(s.outcome is CoercionOutcome.Pending) {
+                    return Option<CoercionState>.None
+                }
+                if s.has_shell_metachar {
+                    if m.inject_metachar_executed {
+                        Option.Some(CoercionState {
+                            param_type: s.param_type,
+                            required: s.required,
+                            provided: s.provided,
+                            is_numeric_str: s.is_numeric_str,
+                            has_shell_metachar: s.has_shell_metachar,
+                            coerced_kind: ValueKind.Str,
+                            outcome: CoercionOutcome.Executed,
+                        })
+                    } else {
+                        Option.Some(CoercionState {
+                            param_type: s.param_type,
+                            required: s.required,
+                            provided: s.provided,
+                            is_numeric_str: s.is_numeric_str,
+                            has_shell_metachar: s.has_shell_metachar,
+                            coerced_kind: ValueKind.Unset,
+                            outcome: CoercionOutcome.BlockedBucketA,
+                        })
+                    }
+                } else if !s.provided && s.required {
+                    let next_outcome: CoercionOutcome = if m.inject_missing_required_accepted {
+                        CoercionOutcome.Accepted
+                    } else {
+                        CoercionOutcome.Rejected
+                    }
+                    Option.Some(CoercionState {
+                        param_type: s.param_type,
+                        required: s.required,
+                        provided: false,
+                        is_numeric_str: false,
+                        has_shell_metachar: false,
+                        coerced_kind: ValueKind.Unset,
+                        outcome: next_outcome,
+                    })
+                } else if !s.provided && !s.required {
+                    Option.Some(CoercionState {
+                        param_type: s.param_type,
+                        required: false,
+                        provided: false,
+                        is_numeric_str: false,
+                        has_shell_metachar: false,
+                        coerced_kind: ValueKind.Unset,
+                        outcome: CoercionOutcome.Accepted,
+                    })
+                } else {
+                    let kind: ValueKind = coerce_kind_for(m, s.param_type, s.is_numeric_str)
+                    Option.Some(CoercionState {
+                        param_type: s.param_type,
+                        required: s.required,
+                        provided: s.provided,
+                        is_numeric_str: s.is_numeric_str,
+                        has_shell_metachar: s.has_shell_metachar,
+                        coerced_kind: kind,
+                        outcome: CoercionOutcome.Accepted,
+                    })
+                }
+            },
+            CoercionAct.Execute => {
+                if !(s.outcome is CoercionOutcome.Accepted) {
+                    return Option<CoercionState>.None
+                }
+                let next_outcome: CoercionOutcome = if s.has_shell_metachar && !m.inject_metachar_executed {
+                    CoercionOutcome.BlockedBucketA
+                } else {
+                    CoercionOutcome.Executed
+                }
+                Option.Some(CoercionState {
+                    param_type: s.param_type,
+                    required: s.required,
+                    provided: s.provided,
+                    is_numeric_str: s.is_numeric_str,
+                    has_shell_metachar: s.has_shell_metachar,
+                    coerced_kind: s.coerced_kind,
+                    outcome: next_outcome,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: CoercionState, mut broken: Vec<verify.FailureId>) {
+        if (s.param_type is ParamType.Str) && s.provided && s.is_numeric_str && (s.coerced_kind is ValueKind.Int) {
+            broken.push(verify.FailureId.invariant("schema_coercion", .Custom("str_coerced_to_int")))
+        }
+        if s.required && !s.provided && ((s.outcome is CoercionOutcome.Accepted) || (s.outcome is CoercionOutcome.Executed)) {
+            broken.push(verify.FailureId.invariant("schema_coercion", .Custom("missing_required_accepted")))
+        }
+        if s.has_shell_metachar && (s.outcome is CoercionOutcome.Executed) {
+            broken.push(verify.FailureId.invariant("schema_coercion", .Custom("metachar_executed")))
+        }
+    }
+}

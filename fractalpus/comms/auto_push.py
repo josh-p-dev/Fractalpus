@@ -632,6 +632,7 @@ def handle_auto_push_event(
             triggered = True
 
             if push_heartbeat_alert_on_stop:
+                alert_idem = _sha256_hex(["stop_silence_alert", cid, str(prev_count + 1)])
                 alert_result = send_comms_message(
                     to="@parent",
                     kind=EnvelopeKind.HEARTBEAT_ALERT.value,
@@ -642,6 +643,7 @@ def handle_auto_push_event(
                     ),
                     payload=marker_data,
                     sender_cid=cid,
+                    idempotency_key=alert_idem,
                     ops_dir=resolved_ops,
                     transport=transport,
                 )

@@ -1,0 +1,92 @@
+namespace smartscripts_verify
+
+test "smartscript budget conservation and safety invariants proved exhaustively" {
+    let sp = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(clean_budget_model())
+    let explored = sp.try_explore(.{ name: "smartscript_budget_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 5u64 && edges > 5u64
+    } else {
+        assert false
+    }
+}
+
+test "schema coercion type preservation and shell metachar blocking proved exhaustively" {
+    let sp = verify.spec<SchemaCoercion, CoercionState, CoercionAct>(clean_coercion_model())
+    let explored = sp.try_explore(.{ name: "schema_coercion_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 5u64 && edges > 5u64
+    } else {
+        assert false
+    }
+}
+
+test "scar_contract unified fail-first mutation gate catches all 8 planted mutants" {
+    let budget_leak_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
+        inject_budget_leak: true,
+        inject_nonzero_tokens_jit: false,
+        inject_execute_while_degraded: false,
+        inject_unbounded_retries: false,
+        inject_double_count_effective: false,
+    }).try_explore(.{ name: "scar_budget_leak", deadlock: false })
+
+    let nonzero_tokens_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
+        inject_budget_leak: false,
+        inject_nonzero_tokens_jit: true,
+        inject_execute_while_degraded: false,
+        inject_unbounded_retries: false,
+        inject_double_count_effective: false,
+    }).try_explore(.{ name: "scar_nonzero_tokens_jit", deadlock: false })
+
+    let exec_degraded_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
+        inject_budget_leak: false,
+        inject_nonzero_tokens_jit: false,
+        inject_execute_while_degraded: true,
+        inject_unbounded_retries: false,
+        inject_double_count_effective: false,
+    }).try_explore(.{ name: "scar_execute_while_degraded", deadlock: false })
+
+    let unbounded_retries_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
+        inject_budget_leak: false,
+        inject_nonzero_tokens_jit: false,
+        inject_execute_while_degraded: false,
+        inject_unbounded_retries: true,
+        inject_double_count_effective: false,
+    }).try_explore(.{ name: "scar_unbounded_retries", deadlock: false })
+
+    let double_count_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
+        inject_budget_leak: false,
+        inject_nonzero_tokens_jit: false,
+        inject_execute_while_degraded: false,
+        inject_unbounded_retries: false,
+        inject_double_count_effective: true,
+    }).try_explore(.{ name: "scar_double_count_effective", deadlock: false })
+
+    let str_to_int_mutant = verify.spec<SchemaCoercion, CoercionState, CoercionAct>(SchemaCoercion {
+        inject_str_coerced_to_int: true,
+        inject_missing_required_accepted: false,
+        inject_metachar_executed: false,
+    }).try_explore(.{ name: "scar_str_coerced_to_int", deadlock: false })
+
+    let missing_req_mutant = verify.spec<SchemaCoercion, CoercionState, CoercionAct>(SchemaCoercion {
+        inject_str_coerced_to_int: false,
+        inject_missing_required_accepted: true,
+        inject_metachar_executed: false,
+    }).try_explore(.{ name: "scar_missing_required_accepted", deadlock: false })
+
+    let metachar_exec_mutant = verify.spec<SchemaCoercion, CoercionState, CoercionAct>(SchemaCoercion {
+        inject_str_coerced_to_int: false,
+        inject_missing_required_accepted: false,
+        inject_metachar_executed: true,
+    }).try_explore(.{ name: "scar_metachar_executed", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("budget_leak", budget_leak_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("budget_conservation_violated"))),
+        verify.breaks("nonzero_tokens_jit", nonzero_tokens_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("nonzero_tokens_jit"))),
+        verify.breaks("execute_while_degraded", exec_degraded_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("execute_while_degraded"))),
+        verify.breaks("unbounded_retries", unbounded_retries_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("unbounded_retries"))),
+        verify.breaks("double_count_effective", double_count_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("double_count_effective"))),
+        verify.breaks("str_coerced_to_int", str_to_int_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("str_coerced_to_int"))),
+        verify.breaks("missing_required_accepted", missing_req_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("missing_required_accepted"))),
+        verify.breaks("metachar_executed", metachar_exec_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("metachar_executed"))),
+    ])
+}

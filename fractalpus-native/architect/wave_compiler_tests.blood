@@ -1,0 +1,282 @@
+namespace architect.wave_compiler_tests
+
+priv fn format_idx(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        let d = (v % 10u64).to_u8()
+        digits.push(48u8 + d)
+        v = v / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(digits[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn make_stress_path(dir_idx: u64, file_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("mod_")
+    out.push_str(format_idx(dir_idx))
+    out.push_str("/file_")
+    out.push_str(format_idx(file_idx))
+    out.push_str(".py")
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn plan_has_file_in_lanes(plan: architect.WaveCompilePlan, target: str) -> bool {
+    for lane in plan.lanes {
+        for f in lane.files {
+            if f == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "stage0 lock isolation excludes monolith fan-in and dispatch hub" {
+    provide { std.sys.Random.Fixed } {
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "core/monolith.py",
+                lines: 1800u64,
+                import_fan_in: 3u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "core/types.py",
+                lines: 200u64,
+                import_fan_in: 15u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "core/router.py",
+                lines: 950u64,
+                import_fan_in: 4u64,
+                is_dispatch_hub: true,
+            },
+            architect.WaveFileInput {
+                path: "leaf/a.py",
+                lines: 120u64,
+                import_fan_in: 1u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "leaf/b.py",
+                lines: 140u64,
+                import_fan_in: 2u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = [
+            architect.WaveCouplingEdge {
+                from_path: "core/monolith.py",
+                to_path: "leaf/a.py",
+                weight: 5.0f64,
+            },
+        ]
+        let cfg = architect.default_wave_compile_config()
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+
+        assert plan.total_files == 5u64
+        assert plan.stage0_strangler_splits.len() == 3u64
+        assert plan.lane_count == 2u64
+        assert plan.disjoint_verified
+        assert !plan_has_file_in_lanes(plan, "core/monolith.py")
+        assert !plan_has_file_in_lanes(plan, "core/types.py")
+        assert !plan_has_file_in_lanes(plan, "core/router.py")
+        assert plan_has_file_in_lanes(plan, "leaf/a.py")
+        assert plan_has_file_in_lanes(plan, "leaf/b.py")
+    }
+}
+
+test "120-file stress test produces 60+ disjoint lanes" {
+    provide { std.sys.Random.Fixed } {
+        let files: Vec<architect.WaveFileInput> = []
+        let edges: Vec<architect.WaveCouplingEdge> = []
+
+        // 120 files across 60 directories (2 files each):
+        // Couple pairs in 30 directories (30 lanes) and keep 30 directories
+        // uncoupled (60 lanes) => 90 provably disjoint lanes total!
+        for i in 0u64..120u64 {
+            let dir_idx = i / 2u64
+            let p = make_stress_path(dir_idx, i)
+            files.push(architect.WaveFileInput {
+                path: move p,
+                lines: 80u64 + (i % 50u64),
+                import_fan_in: 1u64,
+                is_dispatch_hub: false,
+            })
+        }
+        for d in 0u64..30u64 {
+            let p_a = make_stress_path(d, d * 2u64)
+            let p_b = make_stress_path(d, d * 2u64 + 1u64)
+            edges.push(architect.WaveCouplingEdge {
+                from_path: move p_a,
+                to_path: move p_b,
+                weight: 3.0f64,
+            })
+        }
+
+        let cfg = architect.default_wave_compile_config()
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+
+        assert plan.total_files == 120u64
+        assert plan.stage0_strangler_splits.is_empty()
+        assert plan.lane_count == 90u64
+        assert plan.lane_count >= 60u64
+        assert plan.max_parallelism == 90u64
+        assert plan.disjoint_verified
+    }
+}
+
+test "shared directory falls back to exact normalized paths" {
+    provide { std.sys.Random.Fixed } {
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "./pkg\\a.py",
+                lines: 50u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "pkg/b.py",
+                lines: 60u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = []
+        let cfg = architect.default_wave_compile_config()
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+
+        assert plan.lane_count == 2u64
+        assert plan.disjoint_verified
+        assert plan.lanes[0u64].owned_globs.len() == 1u64
+        assert plan.lanes[0u64].owned_globs[0u64] == "pkg/a.py"
+        assert plan.lanes[1u64].owned_globs.len() == 1u64
+        assert plan.lanes[1u64].owned_globs[0u64] == "pkg/b.py"
+    }
+}
+
+test "exclusive directory promotes coupled files to recursive glob" {
+    provide { std.sys.Random.Fixed } {
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "sub/x.py",
+                lines: 100u64,
+                import_fan_in: 1u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "sub/y.py",
+                lines: 120u64,
+                import_fan_in: 1u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "other/z.py",
+                lines: 70u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = [
+            architect.WaveCouplingEdge {
+                from_path: "sub/x.py",
+                to_path: "sub/y.py",
+                weight: 2.5f64,
+            },
+        ]
+        let cfg = architect.default_wave_compile_config()
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+
+        assert plan.lane_count == 2u64
+        assert plan.disjoint_verified
+        assert plan.lanes[0u64].owned_globs.len() == 1u64
+        assert plan.lanes[0u64].owned_globs[0u64] == "other/**"
+        assert plan.lanes[1u64].owned_globs.len() == 1u64
+        assert plan.lanes[1u64].owned_globs[0u64] == "sub/**"
+        assert plan.lanes[1u64].total_lines == 220u64
+    }
+}
+
+test "fail-closed overlap detector catches collisions and allows disjoint globs" {
+    // Reject overlapping pairs
+    assert architect.globs_overlap("a/**", "a/b.py")
+    assert architect.globs_overlap("a/**", "a/sub/c.py")
+    assert architect.globs_overlap("a/**", "a/sub/**")
+    assert architect.globs_overlap("a/**", "a/*")
+    assert architect.globs_overlap("a/b.py", "a/b.py")
+    assert architect.globs_overlap("a/*", "a/b.py")
+    assert architect.globs_overlap("a/*", "a/*")
+    assert architect.globs_overlap("a/*", "a/**")
+
+    // Accept non-overlapping pairs
+    assert !architect.globs_overlap("a/**", "ab/b.py")
+    assert !architect.globs_overlap("a/*", "a/sub/b.py")
+    assert !architect.globs_overlap("pkg/a.py", "pkg/b.py")
+    assert !architect.globs_overlap("foo/**", "bar/**")
+
+    // Verify verify_globs_disjoint fails closed on an injected overlap
+    let bad_lanes: Vec<architect.WaveLane> = [
+        architect.WaveLane {
+            lane_id: "lane_001",
+            owned_globs: ["a/**"],
+            files: ["a/x.py"],
+            total_lines: 10u64,
+        },
+        architect.WaveLane {
+            lane_id: "lane_002",
+            owned_globs: ["a/y.py"],
+            files: ["a/y.py"],
+            total_lines: 10u64,
+        },
+    ]
+    assert !architect.verify_globs_disjoint(bad_lanes)
+}
+
+test "wave_plan_to_json contains all required fields" {
+    provide { std.sys.Random.Fixed } {
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "big/lock.py",
+                lines: 2000u64,
+                import_fan_in: 20u64,
+                is_dispatch_hub: true,
+            },
+            architect.WaveFileInput {
+                path: "pkg/one.py",
+                lines: 42u64,
+                import_fan_in: 1u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = []
+        let cfg = architect.default_wave_compile_config()
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+        let json = architect.wave_plan_to_json(plan)
+
+        assert json.contains("\"schema_version\":\"1.0\"")
+        assert json.contains("\"total_files\":2")
+        assert json.contains("\"stage0_strangler_splits\":[")
+        assert json.contains("\"target_path\":\"big/lock.py\"")
+        assert json.contains("\"lanes\":[")
+        assert json.contains("\"lane_id\":\"lane_001\"")
+        assert json.contains("\"owned_globs\":[\"pkg/**\"]")
+        assert json.contains("\"files\":[\"pkg/one.py\"]")
+        assert json.contains("\"total_lines\":42")
+        assert json.contains("\"lane_count\":1")
+        assert json.contains("\"disjoint_verified\":true")
+        assert json.contains("\"max_parallelism\":1")
+    }
+}

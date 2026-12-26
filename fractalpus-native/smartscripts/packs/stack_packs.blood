@@ -1,0 +1,286 @@
+/// Built-in native stack-aware SmartScript pack manifests for the
+/// `smartscripts_packs` Blood package.
+///
+/// Supported stacks: `python`, `rust`, `ts`, `godot`, `blood`.
+namespace smartscripts_packs
+
+fn default_stack_deopt_policy() -> DeoptPolicy {
+    DeoptPolicy {
+        degrade_after: 1u64,
+        max_consecutive_failures: 3u64,
+        rollback_to_previous: true,
+    }
+}
+
+fn stack_param(name: str, param_type: str, required: bool, default_value: str) -> ParamSpec {
+    ParamSpec {
+        name: name.clone(),
+        param_type: param_type.clone(),
+        required: required,
+        default_value: default_value.clone(),
+    }
+}
+
+fn stack_condition(name: str, field_path: str, operator: str, expected: str) -> ConditionSpec {
+    ConditionSpec {
+        name: name.clone(),
+        field_path: field_path.clone(),
+        operator: operator.clone(),
+        expected: expected.clone(),
+    }
+}
+
+fn stack_step(
+    step_index: u64,
+    action: str,
+    command_template: str,
+    timeout_s: u64,
+    optional: bool,
+) -> StepSpec {
+    StepSpec {
+        step_index: step_index,
+        action: action.clone(),
+        step_kind: "cli",
+        modality: "cli",
+        command_template: command_template.clone(),
+        expected_exit_code: 0i64,
+        timeout_s: timeout_s,
+        optional: optional,
+    }
+}
+
+fn make_stack_manifest(
+    skill_id: str,
+    workflow_name: str,
+    stack: str,
+    input_schema: Vec<ParamSpec>,
+    preconditions: Vec<ConditionSpec>,
+    postconditions: Vec<ConditionSpec>,
+    steps: Vec<StepSpec>,
+) -> PackManifest {
+    PackManifest {
+        skill_id: skill_id.clone(),
+        workflow_name: workflow_name.clone(),
+        stack: stack.clone(),
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "builtin_stack_pack",
+        enabled: true,
+        input_schema: input_schema.clone(),
+        preconditions: preconditions.clone(),
+        postconditions: postconditions.clone(),
+        steps: steps.clone(),
+        deopt_policy: default_stack_deopt_policy(),
+    }
+}
+
+fn python_verify_pack() -> PackManifest {
+    let inputs: Vec<ParamSpec> = Vec.new()
+    inputs.push(stack_param("repo_root", "str", true, ""))
+    inputs.push(stack_param("pytest_targets", "str", false, "tests"))
+    inputs.push(stack_param("source_dir", "str", false, "src"))
+    inputs.push(stack_param("package_name", "str", false, ""))
+
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(stack_condition("repo_root_non_empty", "inputs.repo_root", "non_empty", ""))
+
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(stack_condition("checks_passed", "outputs.checks_passed", "equals", "true"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(stack_step(0u64, "python.pytest", "pytest {{pytest_targets}}", 300u64, false))
+    steps.push(stack_step(1u64, "python.ruff_check", "ruff check {{source_dir}}", 120u64, false))
+    steps.push(stack_step(2u64, "python.mypy_check", "mypy {{source_dir}}", 180u64, false))
+    steps.push(stack_step(
+        3u64,
+        "python.wheel_smoke",
+        "python -m build --wheel && python -c \"import {{package_name}}\"",
+        240u64,
+        true,
+    ))
+
+    make_stack_manifest(
+        "stack-python-verify",
+        "Python Stack Verify",
+        "python",
+        inputs,
+        pre,
+        post,
+        steps,
+    )
+}
+
+fn rust_verify_pack() -> PackManifest {
+    let inputs: Vec<ParamSpec> = Vec.new()
+    inputs.push(stack_param("repo_root", "str", true, ""))
+
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(stack_condition("repo_root_non_empty", "inputs.repo_root", "non_empty", ""))
+
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(stack_condition("checks_passed", "outputs.checks_passed", "equals", "true"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(stack_step(0u64, "rust.cargo_check", "cargo check --workspace --all-targets", 300u64, false))
+    steps.push(stack_step(1u64, "rust.cargo_test", "cargo test --workspace", 600u64, false))
+    steps.push(stack_step(
+        2u64,
+        "rust.cargo_clippy",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        300u64,
+        false,
+    ))
+
+    make_stack_manifest(
+        "stack-rust-verify",
+        "Rust Stack Verify",
+        "rust",
+        inputs,
+        pre,
+        post,
+        steps,
+    )
+}
+
+fn ts_verify_pack() -> PackManifest {
+    let inputs: Vec<ParamSpec> = Vec.new()
+    inputs.push(stack_param("repo_root", "str", true, ""))
+    inputs.push(stack_param("test_runner", "str", false, "vitest"))
+
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(stack_condition("repo_root_non_empty", "inputs.repo_root", "non_empty", ""))
+
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(stack_condition("checks_passed", "outputs.checks_passed", "equals", "true"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(stack_step(0u64, "ts.typecheck", "npx tsc --noEmit", 180u64, false))
+    steps.push(stack_step(1u64, "ts.test", "npx {{test_runner}} run", 300u64, false))
+    steps.push(stack_step(2u64, "ts.build", "npm run build", 240u64, false))
+
+    make_stack_manifest(
+        "stack-ts-verify",
+        "TypeScript Stack Verify",
+        "ts",
+        inputs,
+        pre,
+        post,
+        steps,
+    )
+}
+
+fn godot_verify_pack() -> PackManifest {
+    let inputs: Vec<ParamSpec> = Vec.new()
+    inputs.push(stack_param("repo_root", "str", true, ""))
+    inputs.push(stack_param("project_dir", "str", false, "."))
+
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(stack_condition("repo_root_non_empty", "inputs.repo_root", "non_empty", ""))
+
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(stack_condition("checks_passed", "outputs.checks_passed", "equals", "true"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(stack_step(
+        0u64,
+        "godot.headless_quit",
+        "godot --headless --path {{project_dir}} --quit",
+        120u64,
+        false,
+    ))
+    steps.push(stack_step(
+        1u64,
+        "godot.gut_tests",
+        "godot --headless --path {{project_dir}} -s addons/gut/gut_cmdln.gd -gexit",
+        300u64,
+        true,
+    ))
+
+    make_stack_manifest(
+        "stack-godot-verify",
+        "Godot Stack Verify",
+        "godot",
+        inputs,
+        pre,
+        post,
+        steps,
+    )
+}
+
+fn blood_verify_pack() -> PackManifest {
+    let inputs: Vec<ParamSpec> = Vec.new()
+    inputs.push(stack_param("repo_root", "str", true, ""))
+    inputs.push(stack_param("db_path", "str", true, ""))
+
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(stack_condition("repo_root_non_empty", "inputs.repo_root", "non_empty", ""))
+    pre.push(stack_condition("db_path_non_empty", "inputs.db_path", "non_empty", ""))
+
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(stack_condition("checks_passed", "outputs.checks_passed", "equals", "true"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(stack_step(0u64, "blood.check", "blood check --db {{db_path}}", 180u64, false))
+    steps.push(stack_step(1u64, "blood.lint", "blood lint --db {{db_path}}", 180u64, false))
+    steps.push(stack_step(2u64, "blood.test", "blood test --db {{db_path}}", 300u64, false))
+    steps.push(stack_step(
+        3u64,
+        "blood.build_release",
+        "blood build --release --db {{db_path}}",
+        600u64,
+        false,
+    ))
+    steps.push(stack_step(
+        4u64,
+        "blood.cache_prune",
+        "blood cache prune --db {{db_path}}",
+        60u64,
+        true,
+    ))
+
+    make_stack_manifest(
+        "stack-blood-verify",
+        "Blood Stack Verify",
+        "blood",
+        inputs,
+        pre,
+        post,
+        steps,
+    )
+}
+
+/// Returns the canonical ordered list of supported stack identifiers.
+pub fn list_stack_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    names.push("python")
+    names.push("rust")
+    names.push("ts")
+    names.push("godot")
+    names.push("blood")
+    names
+}
+
+/// Returns the built-in SmartScript packs for the given stack name,
+/// or an empty `Vec` if `stack` is unknown.
+pub fn get_stack_packs(stack: str) -> Vec<PackManifest> {
+    let packs: Vec<PackManifest> = Vec.new()
+    if stack == "python" {
+        packs.push(python_verify_pack())
+    } else if stack == "rust" {
+        packs.push(rust_verify_pack())
+    } else if stack == "ts" {
+        packs.push(ts_verify_pack())
+    } else if stack == "godot" {
+        packs.push(godot_verify_pack())
+    } else if stack == "blood" {
+        packs.push(blood_verify_pack())
+    }
+    packs
+}
+
+/// Renders the SmartScript pack manifests for `stack` as a JSON array.
+pub fn render_stack_pack_json(stack: str) -> str {
+    render_pack_list_json(get_stack_packs(stack))
+}

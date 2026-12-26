@@ -25,6 +25,7 @@ from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
+    resolve_default_shifts_dir,
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
 
@@ -95,15 +96,9 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def _resolve_default_shifts_dir(repo_dir: Path) -> Path:
-    """Resolve default shifts_dir, preferring populated .ops/shifts or sibling <repo>-ops/shifts."""
-    repo_shifts = repo_dir / ".ops" / "shifts"
-    if repo_shifts.is_dir() and any(repo_shifts.glob("*.json")):
-        return repo_shifts
-    ext_shifts = repo_dir.parent / f"{repo_dir.name}-ops" / "shifts"
-    if ext_shifts.is_dir():
-        return ext_shifts
-    return repo_shifts
+def _resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
+    """Resolve default shifts_dir via the single config-driven helper in heartbeat_supervisor."""
+    return resolve_default_shifts_dir(repo_dir)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -272,7 +267,7 @@ class AutopilotDaemonSupervisor:
                 )
             self.active_subsystems = tuple(seen)
         self.shifts_dir = (
-            Path(shifts_dir)
+            Path(shifts_dir).expanduser()
             if shifts_dir is not None
             else _resolve_default_shifts_dir(self.repo_dir)
         )

@@ -556,7 +556,7 @@ def test_score_speculative_candidates_sequence_blocks_sycophancy() -> None:
     assert result["calibrator_applied"] is True
     assert 0.0 <= result["winner_probability"] <= 1.0
     apsm_voters = result["apsm_pivot_summary"]["voters"]
-    assert set(apsm_voters.keys()) == {"v1", "v2", "v3", "v4"}
+    assert set(apsm_voters) == {v.voter_id for v in voters}
     assert all("clarke_payment" in v for v in apsm_voters.values())
 
 
@@ -582,7 +582,7 @@ def test_score_speculative_candidates_mapping_mode() -> None:
     assert result["winner_branch_id"] == "branch_alpha"
     assert result["calibrator_applied"] is True
     posteriors = result["branch_posteriors"]
-    assert set(posteriors.keys()) == {"branch_alpha", "branch_beta"}
+    assert set(posteriors) == set(branch_panels)
     assert all(0.0 <= p <= 1.0 for p in posteriors.values())
     assert posteriors["branch_alpha"] > posteriors["branch_beta"]
 

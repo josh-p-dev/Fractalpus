@@ -258,12 +258,13 @@ def test_compile_voi_scout_manifest_emits_unlimited_valid_launch_schema(
 
 def test_real_12_task_paired_voi_compute_benchmark_receipts() -> None:
     """12-task real-repo paired benchmark hits >=25% token reduction with zero recall loss."""
-    report = run_voi_compute_benchmark(num_tasks=12, seed=42)
+    requested_tasks = 12
+    report = run_voi_compute_benchmark(num_tasks=requested_tasks, seed=42)
 
     assert isinstance(report, VoIBenchmarkReport)
-    assert report.num_tasks == 12
+    assert report.num_tasks == requested_tasks
     assert report.seed == 42
-    assert len(report.tasks) == 12
+    assert len(report.tasks) == report.num_tasks
     assert report.receipt_kind == "deterministic_offline_parity"
     assert report.mean_token_reduction_pct >= 25.0
     assert report.mean_recall_delta >= 0.0

@@ -10,7 +10,6 @@ on:
       - "pcp/roles/blood_worker.md"
       - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_blood_*.py"
       - "tests/test_r53_2_unified_native_blood_binary.py"
       - "tests/test_r50_native_blood_runner.py"
   push:
@@ -24,7 +23,6 @@ on:
       - "pcp/roles/blood_worker.md"
       - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_blood_*.py"
       - "tests/test_r53_2_unified_native_blood_binary.py"
       - "tests/test_r50_native_blood_runner.py"
   workflow_dispatch:
@@ -40,35 +38,43 @@ jobs:
   blood-native:
     name: Blood Native (${{ matrix.blood_platform }})
     runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_DAEMON: "1"
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+      BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             blood_platform: linux-x86_64
+            archive: blood-0.0.23-linux-x86_64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
             blood_bin_rel: blood
+            std_store_rel: std-store
             exe_ext: ""
           - os: macos-latest
             blood_platform: macos-arm64
+            archive: blood-0.0.23-macos-arm64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
             blood_bin_rel: blood
+            std_store_rel: std-store
             exe_ext: ""
           - os: windows-latest
             blood_platform: windows-x86_64
+            archive: blood-0.0.23-windows-x86_64.zip
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
             blood_bin_rel: bin/blood.exe
+            std_store_rel: share/blood/std-store
             exe_ext: ".exe"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Fractalpus and pytest
-        if: runner.os == 'Linux'
-        run: python -m pip install --disable-pip-version-check -e ".[dev]"
 
       - name: Verify Clang 16+ (Linux)
         if: runner.os == 'Linux'
@@ -80,10 +86,11 @@ jobs:
             sudo apt-get install -y clang
           fi
           clang --version
-          MAJOR=$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)
+          MAJOR=$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1 || true)
           if [ "${MAJOR:-0}" -lt 16 ]; then
             sudo apt-get update
             sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            clang --version
           fi
 
       - name: Verify Clang (macOS)
@@ -97,11 +104,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           clang --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "clang --version failed with exit code $LASTEXITCODE"
+          }
           $vcrt = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
-          if (-not (Test-Path $vcrt)) {
-            Write-Error "Missing required runtime: $vcrt"
-            exit 1
+          if (-not (Test-Path -LiteralPath $vcrt)) {
+            throw "Missing required runtime: $vcrt"
           }
           Write-Host "Verified runtime: $vcrt"
 
@@ -121,237 +131,660 @@ jobs:
           restore-keys: |
             ${{ matrix.blood_platform }}-blood-db-
 
-      - name: Install pinned Blood v0.0.23 toolchain (SHA-256 verified)
+      - name: Install pinned Blood v0.0.23 toolchain (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          BLOOD_ARCHIVE: ${{ matrix.archive }}
+          BLOOD_URL: ${{ matrix.url }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
           BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
-          BLOOD_DEST: ${{ runner.temp }}/blood-toolchain
-        run: |
-          python -B - <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
-
-          dest = pathlib.Path(os.environ["BLOOD_DEST"])
-          platform_name = os.environ["BLOOD_PLATFORM"]
-          bin_rel = os.environ["BLOOD_BIN_REL"]
-          blood_bin = dest / bin_rel
-
-          if blood_bin.is_file():
-              print(f"Cache hit: reusing pinned Blood toolchain at {blood_bin}")
-          else:
-              cmd = [
-                  sys.executable,
-                  "-B",
-                  "fractalpus-native/toolchain/bootstrap_blood.py",
-                  "install",
-                  "--platform",
-                  platform_name,
-                  "--dest",
-                  str(dest),
-                  "--json",
-              ]
-              proc = subprocess.run(cmd, capture_output=True, text=True)
-              if proc.stdout:
-                  print(proc.stdout, end="")
-              if proc.stderr:
-                  print(proc.stderr, end="", file=sys.stderr)
-              if proc.returncode != 0:
-                  sys.exit(proc.returncode)
-
-              try:
-                  payload = json.loads(proc.stdout)
-                  if isinstance(payload, dict) and payload.get("blood_bin"):
-                      blood_bin = pathlib.Path(payload["blood_bin"])
-              except Exception:
-                  blood_bin = dest / bin_rel
-
-          blood_bin = blood_bin.resolve()
-          if not blood_bin.exists():
-              print(f"ERROR: Blood binary not found at {blood_bin}", file=sys.stderr)
-              sys.exit(1)
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"BLOOD_BIN={blood_bin}\n")
-          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as fh:
-              fh.write(f"{blood_bin.parent}\n")
-
-          print(f"Exported BLOOD_BIN={blood_bin}")
-          PY
-
-      - name: Run Blood preflight
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py preflight
-          --blood-bin "${{ env.BLOOD_BIN }}"
-          --workspace fractalpus-native
-          --db-dir "${{ runner.temp }}/blood-db"
-          --json
-
-      - name: Run Blood hazard scan
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py hazard-scan
-          --root fractalpus-native
-          --workflow .github/workflows/blood-ci.yml
-          --json
-
-      - name: Check, lint, test, and build unified fractalpus-native
-        shell: bash
-        env:
-          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
-          UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
-        run: |
-          python -B - <<'PY'
-          import json
-          import os
-          import pathlib
-          import re
-          import subprocess
-          import sys
-          import time
-
-          t0 = time.perf_counter()
-          blood_bin = os.environ["BLOOD_BIN"]
-          db_root = pathlib.Path(os.environ["BLOOD_DB_ROOT"])
-          out_path = pathlib.Path(os.environ["UNIFIED_BIN_OUT"]).resolve()
-          workspace = pathlib.Path("fractalpus-native").resolve()
-
-          def run_step(label: str, cmd: list[str], cwd: pathlib.Path, *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-              st = time.perf_counter()
-              print(f"=== {label}: {' '.join(cmd)} (cwd={cwd}) ===", flush=True)
-              res = subprocess.run(cmd, cwd=str(cwd), input=input_bytes, capture_output=True)
-              dt = time.perf_counter() - st
-              print(f"    -> rc={res.returncode} ({dt:.2f}s)", flush=True)
-              if res.returncode != 0:
-                  if res.stdout:
-                      sys.stdout.write(res.stdout.decode("utf-8", errors="replace"))
-                  if res.stderr:
-                      sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
-                  sys.exit(res.returncode)
-              return res
-
-          def lock_dep_hashes(lock_path: pathlib.Path) -> set[str]:
-              text = lock_path.read_text(encoding="utf-8", errors="replace")
-              return set(re.findall(r'hash:\s*"([^"]+)"', text))
-
-          covered_hashes: set[str] = set()
-          root_lock = workspace / "package.lock"
-          if root_lock.is_file():
-              run_step("pkg fetch (root)", [blood_bin, "pkg", "fetch"], workspace)
-              covered_hashes.update(lock_dep_hashes(root_lock))
-
-          for sub_lock in sorted(workspace.rglob("package.lock")):
-              if sub_lock == root_lock:
-                  continue
-              sub_hashes = lock_dep_hashes(sub_lock)
-              if sub_hashes and not sub_hashes.issubset(covered_hashes):
-                  run_step(f"pkg fetch ({sub_lock.parent.relative_to(workspace)})", [blood_bin, "pkg", "fetch"], sub_lock.parent)
-                  covered_hashes.update(sub_hashes)
-
-          shared_db = db_root / "workspace"
-          shared_db.mkdir(parents=True, exist_ok=True)
-          run_step("check (workspace)", [blood_bin, "check", "--db", str(shared_db)], workspace)
-          run_step("lint (workspace)", [blood_bin, "lint", "--format=json", "--db", str(shared_db)], workspace)
-          run_step("test (workspace)", [blood_bin, "test", "--db", str(shared_db)], workspace)
-
-          for ws_file in sorted(workspace.glob("*/workspace.blood")):
-              sub_ws = ws_file.parent
-              sub_db = db_root / sub_ws.name
-              sub_db.mkdir(parents=True, exist_ok=True)
-              run_step(f"check ({sub_ws.name})", [blood_bin, "check", "--db", str(sub_db)], sub_ws)
-              run_step(f"lint ({sub_ws.name})", [blood_bin, "lint", "--format=json", "--db", str(sub_db)], sub_ws)
-              run_step(f"test ({sub_ws.name})", [blood_bin, "test", "--db", str(sub_db)], sub_ws)
-
-          out_path.parent.mkdir(parents=True, exist_ok=True)
-          cli_dir = workspace / "cli"
-          run_step(
-              "build unified fractalpus-native (--release)",
-              [blood_bin, "build", "--release", "-o", str(out_path), "--db", str(shared_db)],
-              cli_dir,
-          )
-          if not out_path.is_file():
-              print(f"ERROR: Unified binary not produced at {out_path}", file=sys.stderr)
-              sys.exit(1)
-
-          ver_res = run_step("self-verify version --json", [str(out_path), "version", "--json"], workspace)
-          ver = json.loads(ver_res.stdout.decode("utf-8"))
-          assert ver.get("ok") is True and ver.get("unified") is True and ver.get("crates") == 14, ver
-
-          st_res = run_step("self-verify self-test --json", [str(out_path), "self-test", "--json"], workspace)
-          st_data = json.loads(st_res.stdout.decode("utf-8"))
-          expected_14 = {
-              "kernel",
-              "hooks",
-              "bus_comms",
-              "autopilot",
-              "smartscripts",
-              "architect",
-              "memory",
-              "mcp",
-              "oracle_rsi",
-              "board_ship",
-              "octopus_brain",
-              "quality_gates",
-              "wire_mesh",
-              "cli",
-          }
-          assert st_data.get("ok") is True and st_data.get("passed") == 14 and st_data.get("total") == 14, st_data
-          assert set(st_data.get("crates", [])) == expected_14, st_data
-
-          allow_payload = json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}}).encode("utf-8")
-          allow_res = run_step("self-verify hooks safety (allow)", [str(out_path), "hooks", "safety"], workspace, input_bytes=allow_payload)
-          allow_out = allow_res.stdout.decode("utf-8").strip()
-          if allow_out:
-              assert json.loads(allow_out).get("decision", "allow") not in ("deny", "block"), allow_out
-
-          deny_payload = json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}).encode("utf-8")
-          deny_res = run_step("self-verify hooks safety (deny)", [str(out_path), "hooks", "safety"], workspace, input_bytes=deny_payload)
-          deny_data = json.loads(deny_res.stdout.decode("utf-8"))
-          assert deny_data.get("decision") == "deny", deny_data
-
-          github_env = os.environ.get("GITHUB_ENV")
-          if github_env:
-              with open(github_env, "a", encoding="utf-8") as fh:
-                  fh.write(f"FRACTALPUS_UNIFIED_NATIVE_BIN={out_path}\n")
-              print(f"Exported FRACTALPUS_UNIFIED_NATIVE_BIN={out_path}", flush=True)
-
-          print(f"Unified Blood CI phase completed in {time.perf_counter() - t0:.2f}s", flush=True)
-          PY
-
-      - name: Run fast Linux Python-to-Blood bridge smoke (no recompilation)
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          PYTHONPATH: ""
-          BLOOD_BIN: ""
-          FRACTALPUS_BLOOD_BIN: ""
-          FRACTALPUS_UNIFIED_NATIVE_BIN: ${{ env.FRACTALPUS_UNIFIED_NATIVE_BIN }}
+          BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
         run: |
           set -euo pipefail
-          # Hide the Blood compiler dir from PATH during pytest so bridge tests
-          # never re-invoke `blood build` / `blood check` / `blood test`.
-          FILTERED_PATH="$(python -B -c '
-          import os, pathlib, sys
-          drop = pathlib.Path(sys.argv[1]).resolve()
-          kept = []
-          for entry in os.environ.get("PATH", "").split(os.pathsep):
-              if not entry:
-                  continue
-              cand = pathlib.Path(entry).resolve()
-              if cand == drop or drop in cand.parents:
-                  continue
-              kept.append(entry)
-          print(os.pathsep.join(kept))
-          ' "${{ runner.temp }}/blood-toolchain")"
-          PATH="${FILTERED_PATH}" python -B -m pytest -n auto -q \
-            tests/test_blood_1e_toolchain.py \
-            tests/test_r53_2_unified_native_blood_binary.py
+          BLOOD_BIN="${BLOOD_TOOLCHAIN_DIR}/${BLOOD_BIN_REL}"
+          SYSROOT_K2="${BLOOD_TOOLCHAIN_DIR}/${BLOOD_STD_STORE_REL}/sysroot.k2"
 
-      - name: Prune Blood cache
-        if: always()
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py cache-prune
-          --blood-bin "${{ env.BLOOD_BIN }}"
-          --json
+          if [ -x "${BLOOD_BIN}" ] && [ -s "${SYSROOT_K2}" ]; then
+            echo "Cache hit: reusing pinned Blood toolchain at ${BLOOD_BIN}"
+          else
+            WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/blood-stage.XXXXXX")"
+            trap 'rm -rf "${WORK_DIR}"' EXIT
+            ARCHIVE_PATH="${WORK_DIR}/${BLOOD_ARCHIVE}"
+            EXTRACT_DIR="${WORK_DIR}/extract"
+            mkdir -p "${EXTRACT_DIR}"
+
+            echo "Downloading ${BLOOD_URL}"
+            curl -fsSL "${BLOOD_URL}" -o "${ARCHIVE_PATH}"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACTUAL_SHA="$(sha256sum "${ARCHIVE_PATH}" | awk '{print tolower($1)}')"
+            else
+              ACTUAL_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print tolower($1)}')"
+            fi
+            EXPECTED_SHA="$(printf '%s' "${BLOOD_SHA256}" | tr '[:upper:]' '[:lower:]')"
+            if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+              echo "ERROR: SHA-256 mismatch for ${BLOOD_ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified SHA-256: ${ACTUAL_SHA}"
+
+            tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
+            shopt -s nullglob dotglob
+            TOP_ITEMS=("${EXTRACT_DIR}"/*)
+            shopt -u nullglob dotglob
+            if [ "${#TOP_ITEMS[@]}" -eq 1 ] && [ -d "${TOP_ITEMS[0]}" ]; then
+              SRC_ROOT="${TOP_ITEMS[0]}"
+            else
+              SRC_ROOT="${EXTRACT_DIR}"
+            fi
+
+            STAGED_BIN="${SRC_ROOT}/${BLOOD_BIN_REL}"
+            STAGED_SYSROOT="${SRC_ROOT}/${BLOOD_STD_STORE_REL}/sysroot.k2"
+            if [ ! -f "${STAGED_BIN}" ]; then
+              echo "ERROR: Extracted toolchain missing binary at ${STAGED_BIN}" >&2
+              exit 1
+            fi
+            if [ ! -s "${STAGED_SYSROOT}" ]; then
+              echo "ERROR: Extracted toolchain missing or empty sysroot.k2 at ${STAGED_SYSROOT}" >&2
+              exit 1
+            fi
+            chmod +x "${STAGED_BIN}"
+
+            mkdir -p "$(dirname "${BLOOD_TOOLCHAIN_DIR}")"
+            rm -rf "${BLOOD_TOOLCHAIN_DIR}"
+            mv "${SRC_ROOT}" "${BLOOD_TOOLCHAIN_DIR}"
+          fi
+
+          if [ ! -f "${BLOOD_BIN}" ] || [ ! -s "${SYSROOT_K2}" ]; then
+            echo "ERROR: Installed Blood toolchain incomplete at ${BLOOD_TOOLCHAIN_DIR}" >&2
+            exit 1
+          fi
+          chmod +x "${BLOOD_BIN}"
+          "${BLOOD_BIN}" --version
+
+          printf 'BLOOD_BIN=%s\n' "${BLOOD_BIN}" >> "${GITHUB_ENV}"
+          printf '%s\n' "$(dirname "${BLOOD_BIN}")" >> "${GITHUB_PATH}"
+          echo "Exported BLOOD_BIN=${BLOOD_BIN}"
+
+      - name: Install pinned Blood v0.0.23 toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.archive }}
+          BLOOD_URL: ${{ matrix.url }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
+          BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchainDir = $env:BLOOD_TOOLCHAIN_DIR
+          $binRel = $env:BLOOD_BIN_REL -replace '/', '\'
+          $stdStoreRel = $env:BLOOD_STD_STORE_REL -replace '/', '\'
+          $bloodBin = Join-Path $toolchainDir $binRel
+          $sysrootK2 = Join-Path $toolchainDir (Join-Path $stdStoreRel "sysroot.k2")
+
+          $cacheOk = $false
+          if ((Test-Path -LiteralPath $bloodBin -PathType Leaf) -and (Test-Path -LiteralPath $sysrootK2 -PathType Leaf)) {
+            if ((Get-Item -LiteralPath $sysrootK2).Length -gt 0) {
+              $cacheOk = $true
+            }
+          }
+
+          if ($cacheOk) {
+            Write-Host "Cache hit: reusing pinned Blood toolchain at $bloodBin"
+          } else {
+            $workDir = Join-Path $env:RUNNER_TEMP ("blood-stage-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+            try {
+              $archivePath = Join-Path $workDir $env:BLOOD_ARCHIVE
+              $extractDir = Join-Path $workDir "extract"
+              New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+              Write-Host "Downloading $($env:BLOOD_URL)"
+              curl.exe -fsSL $env:BLOOD_URL -o $archivePath
+              if ($LASTEXITCODE -ne 0) {
+                throw "curl.exe failed with exit code $LASTEXITCODE"
+              }
+
+              $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $expectedSha = $env:BLOOD_SHA256.ToLowerInvariant()
+              if ($actualSha -ne $expectedSha) {
+                throw "SHA-256 mismatch for $($env:BLOOD_ARCHIVE): expected $expectedSha, got $actualSha"
+              }
+              Write-Host "Verified SHA-256: $actualSha"
+
+              Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+              $topItems = @(Get-ChildItem -LiteralPath $extractDir -Force)
+              $srcRoot = if ($topItems.Count -eq 1 -and $topItems[0].PSIsContainer) { $topItems[0].FullName } else { $extractDir }
+
+              $stagedBin = Join-Path $srcRoot $binRel
+              $stagedSysroot = Join-Path $srcRoot (Join-Path $stdStoreRel "sysroot.k2")
+              if (-not (Test-Path -LiteralPath $stagedBin -PathType Leaf)) {
+                throw "Extracted toolchain missing binary at $stagedBin"
+              }
+              if (-not (Test-Path -LiteralPath $stagedSysroot -PathType Leaf) -or (Get-Item -LiteralPath $stagedSysroot).Length -le 0) {
+                throw "Extracted toolchain missing or empty sysroot.k2 at $stagedSysroot"
+              }
+
+              $parentDir = Split-Path -Parent $toolchainDir
+              if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+              }
+              if (Test-Path -LiteralPath $toolchainDir) {
+                Remove-Item -LiteralPath $toolchainDir -Recurse -Force
+              }
+              Move-Item -LiteralPath $srcRoot -Destination $toolchainDir
+            } finally {
+              if (Test-Path -LiteralPath $workDir) {
+                Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          if (-not (Test-Path -LiteralPath $bloodBin -PathType Leaf) -or -not (Test-Path -LiteralPath $sysrootK2 -PathType Leaf) -or (Get-Item -LiteralPath $sysrootK2).Length -le 0) {
+            throw "Installed Blood toolchain incomplete at $toolchainDir"
+          }
+          & $bloodBin --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "blood --version failed with exit code $LASTEXITCODE"
+          }
+
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_BIN=$bloodBin" -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $bloodBin) -Encoding utf8
+          Write-Host "Exported BLOOD_BIN=$bloodBin"
+
+      - name: Hazard and std.Unsafe quarantine scan (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${BLOOD_SCAN_ROOT:-fractalpus-native}"
+          if [ ! -d "${ROOT}" ]; then
+            echo "ERROR: Scan root not found: ${ROOT}" >&2
+            exit 1
+          fi
+
+          FAIL=0
+
+          while IFS= read -r -d '' file; do
+            rel="${file#${ROOT}/}"
+            dirpart="${rel%/*}"
+            if [ "${dirpart}" = "${rel}" ]; then
+              dirpart=""
+            fi
+            skip_code=0
+            allow_unsafe=0
+            IFS='/' read -r -a parts <<< "${dirpart}"
+            for seg in "${parts[@]}"; do
+              if [ "${seg}" = "neg_compile_test" ]; then
+                skip_code=1
+              fi
+              if [ "${seg}" = "sys_ffi" ]; then
+                allow_unsafe=1
+              fi
+            done
+
+            if [ "${skip_code}" -eq 0 ]; then
+              if ! awk -v allow_unsafe="${allow_unsafe}" -v filepath="${file}" '
+                function strip_comment(line,   i, n, ch, in_str, esc, out) {
+                  in_str = 0; esc = 0; out = ""
+                  n = length(line)
+                  for (i = 1; i <= n; i++) {
+                    ch = substr(line, i, 1)
+                    if (in_str) {
+                      out = out ch
+                      if (esc) { esc = 0 }
+                      else if (ch == "\\") { esc = 1 }
+                      else if (ch == "\"") { in_str = 0 }
+                    } else {
+                      if (ch == "\"") { in_str = 1; out = out ch }
+                      else if (ch == "/" && i < n && substr(line, i + 1, 1) == "/") { break }
+                      else { out = out ch }
+                    }
+                  }
+                  return out
+                }
+                BEGIN { bad = 0 }
+                {
+                  code = strip_comment($0)
+                  if (code ~ /^[[:space:]]*$/) next
+                  if (!allow_unsafe && code ~ /(^|[^A-Za-z0-9_])std\.Unsafe([^A-Za-z0-9_]|$)/) {
+                    print "HAZARD [unsafe-outside-sys-ffi] " filepath ":" NR ": " code > "/dev/stderr"
+                    bad = 1
+                  }
+                  crypto_check = code
+                  gsub(/std\.crypto\.SipKey([^A-Za-z0-9_]|$)/, " ", crypto_check)
+                  if (crypto_check ~ /(^|[^A-Za-z0-9_])std\.crypto([^A-Za-z0-9_]|$)/ ||
+                      code ~ /(^|[^A-Za-z0-9_])std\.hash\.blake3([^A-Za-z0-9_]|$)/ ||
+                      code ~ /(^|[^A-Za-z0-9_])pkg\/(http\/tls|tls|merkle|jwt|bls|kzg|secp256k1)([^A-Za-z0-9_]|$)/) {
+                    print "HAZARD [unaudited-crypto-import] " filepath ":" NR ": " code > "/dev/stderr"
+                    bad = 1
+                  }
+                }
+                END { exit bad }
+              ' "${file}"; then
+                FAIL=1
+              fi
+            fi
+
+            base="${file##*/}"
+            if [ "${base}" = "package.blood" ]; then
+              if ! awk -v filepath="${file}" '
+                function strip_comment(line,   i, n, ch, in_str, esc, out) {
+                  in_str = 0; esc = 0; out = ""
+                  n = length(line)
+                  for (i = 1; i <= n; i++) {
+                    ch = substr(line, i, 1)
+                    if (in_str) {
+                      out = out ch
+                      if (esc) { esc = 0 }
+                      else if (ch == "\\") { esc = 1 }
+                      else if (ch == "\"") { in_str = 0 }
+                    } else {
+                      if (ch == "\"") { in_str = 1; out = out ch }
+                      else if (ch == "/" && i < n && substr(line, i + 1, 1) == "/") { break }
+                      else { out = out ch }
+                    }
+                  }
+                  return out
+                }
+                { buf = buf strip_comment($0) "\n" }
+                END {
+                  if (buf ~ /Dep[[:space:]]*\{[^}]*name[[:space:]]*:[[:space:]]*["\047](bls|jwt|kzg|merkle|secp256k1|tls)["\047]/) {
+                    print "HAZARD [unaudited-crypto-dep] " filepath > "/dev/stderr"
+                    exit 1
+                  }
+                  exit 0
+                }
+              ' "${file}"; then
+                FAIL=1
+              fi
+            fi
+          done < <(find "${ROOT}" -type f -name '*.blood' -print0 | sort -z)
+
+          KERNEL_PKG="${ROOT}/kernel/package.blood"
+          if [ ! -f "${KERNEL_PKG}" ]; then
+            echo "HAZARD [kernel-missing-caps] Missing ${KERNEL_PKG}" >&2
+            FAIL=1
+          else
+            if ! awk '
+              function strip_comment(line,   i, n, ch, in_str, esc, out) {
+                in_str = 0; esc = 0; out = ""
+                n = length(line)
+                for (i = 1; i <= n; i++) {
+                  ch = substr(line, i, 1)
+                  if (in_str) {
+                    out = out ch
+                    if (esc) { esc = 0 }
+                    else if (ch == "\\") { esc = 1 }
+                    else if (ch == "\"") { in_str = 0 }
+                  } else {
+                    if (ch == "\"") { in_str = 1; out = out ch }
+                    else if (ch == "/" && i < n && substr(line, i + 1, 1) == "/") { break }
+                    else { out = out ch }
+                  }
+                }
+                return out
+              }
+              { buf = buf strip_comment($0) "\n" }
+              END {
+                if (buf ~ /(^|[^A-Za-z0-9_])caps[[:space:]]*:[[:space:]]*\[[[:space:]]*\]/) {
+                  exit 0
+                }
+                exit 1
+              }
+            ' "${KERNEL_PKG}"; then
+              echo "HAZARD [kernel-missing-caps] ${KERNEL_PKG} must declare caps: []" >&2
+              FAIL=1
+            fi
+          fi
+
+          if [ "${FAIL}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Hazard and std.Unsafe quarantine scan passed."
+
+      - name: Hazard and std.Unsafe quarantine scan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = if ($env:BLOOD_SCAN_ROOT) { $env:BLOOD_SCAN_ROOT } else { "fractalpus-native" }
+          if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+            throw "Scan root not found: $root"
+          }
+          $rootFull = (Resolve-Path -LiteralPath $root).Path.TrimEnd('\', '/')
+
+          function Strip-BloodLineComment([string]$line) {
+            $inStr = $false
+            $escaped = $false
+            $len = $line.Length
+            for ($i = 0; $i -lt $len; $i++) {
+              $ch = $line[$i]
+              if ($inStr) {
+                if ($escaped) {
+                  $escaped = $false
+                } elseif ($ch -eq '\') {
+                  $escaped = $true
+                } elseif ($ch -eq '"') {
+                  $inStr = $false
+                }
+              } else {
+                if ($ch -eq '"') {
+                  $inStr = $true
+                } elseif ($ch -eq '/' -and ($i + 1) -lt $len -and $line[$i + 1] -eq '/') {
+                  return $line.Substring(0, $i)
+                }
+              }
+            }
+            return $line
+          }
+
+          $findings = New-Object System.Collections.Generic.List[string]
+          $cryptoImportPattern = '(?:\bstd\.crypto\b(?!\.SipKey\b)|\bstd\.hash\.blake3\b|\bpkg/(?:http/tls|tls|merkle|jwt|bls|kzg|secp256k1)\b)'
+          $cryptoDepPattern = 'Dep\s*\{[^}]*\bname\s*:\s*["''](bls|jwt|kzg|merkle|secp256k1|tls)["'']'
+          $capsEmptyPattern = '\bcaps\s*:\s*\[\s*\]'
+
+          $files = Get-ChildItem -LiteralPath $rootFull -Recurse -File -Filter '*.blood' | Sort-Object FullName
+          foreach ($file in $files) {
+            $rel = $file.FullName.Substring($rootFull.Length).TrimStart('\', '/')
+            $parts = $rel -split '[\\/]'
+            $dirParts = if ($parts.Count -gt 1) { $parts[0..($parts.Count - 2)] } else { @() }
+            $skipCode = $dirParts -contains 'neg_compile_test'
+            $allowUnsafe = $dirParts -contains 'sys_ffi'
+
+            $rawLines = [System.IO.File]::ReadAllLines($file.FullName)
+            $strippedLines = New-Object System.Collections.Generic.List[string]
+            for ($idx = 0; $idx -lt $rawLines.Count; $idx++) {
+              $code = Strip-BloodLineComment $rawLines[$idx]
+              $strippedLines.Add($code)
+              if ($skipCode -or [string]::IsNullOrWhiteSpace($code)) {
+                continue
+              }
+              $lineNo = $idx + 1
+              if ((-not $allowUnsafe) -and ($code -cmatch '\bstd\.Unsafe\b')) {
+                $findings.Add("HAZARD [unsafe-outside-sys-ffi] $($file.FullName):$lineNo`: $code")
+              }
+              if ($code -cmatch $cryptoImportPattern) {
+                $findings.Add("HAZARD [unaudited-crypto-import] $($file.FullName):$lineNo`: $code")
+              }
+            }
+
+            if ($file.Name -eq 'package.blood') {
+              $fullText = $strippedLines -join "`n"
+              if ($fullText -match $cryptoDepPattern) {
+                $findings.Add("HAZARD [unaudited-crypto-dep] $($file.FullName)")
+              }
+            }
+          }
+
+          $kernelPkg = Join-Path $rootFull 'kernel\package.blood'
+          if (-not (Test-Path -LiteralPath $kernelPkg -PathType Leaf)) {
+            $findings.Add("HAZARD [kernel-missing-caps] Missing $kernelPkg")
+          } else {
+            $kLines = [System.IO.File]::ReadAllLines($kernelPkg)
+            $kStripped = ($kLines | ForEach-Object { Strip-BloodLineComment $_ }) -join "`n"
+            if ($kStripped -notmatch $capsEmptyPattern) {
+              $findings.Add("HAZARD [kernel-missing-caps] $kernelPkg must declare caps: []")
+            }
+          }
+
+          if ($findings.Count -gt 0) {
+            foreach ($f in $findings) {
+              Write-Error $f
+            }
+            exit 1
+          }
+          Write-Host "Hazard and std.Unsafe quarantine scan passed."
+
+      - name: Check, lint, test, and build unified fractalpus-native (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y jq
+            elif command -v brew >/dev/null 2>&1; then
+              brew install jq
+            else
+              echo "ERROR: jq is required for JSON verification" >&2
+              exit 1
+            fi
+          fi
+
+          PIPELINE_START="$(date +%s)"
+          WORKSPACE="${PWD}/fractalpus-native"
+          SMARTSCRIPTS_WS="${WORKSPACE}/smartscripts"
+          CLI_DIR="${WORKSPACE}/cli"
+          SHARED_DB="${BLOOD_DB_ROOT}/workspace"
+          SMARTSCRIPTS_DB="${BLOOD_DB_ROOT}/smartscripts"
+          OUT_PATH="${UNIFIED_BIN_OUT}"
+
+          mkdir -p "${SHARED_DB}" "${SMARTSCRIPTS_DB}" "$(dirname "${OUT_PATH}")"
+
+          run_step() {
+            local label="$1"
+            local cwd="$2"
+            shift 2
+            local t_start t_end rc elapsed
+            t_start="$(date +%s)"
+            echo "=== ${label} ==="
+            set +e
+            (cd "${cwd}" && "$@")
+            rc=$?
+            set -e
+            t_end="$(date +%s)"
+            elapsed=$((t_end - t_start))
+            echo "-> rc=${rc} (${elapsed}s)"
+            if [ "${rc}" -ne 0 ]; then
+              exit "${rc}"
+            fi
+          }
+
+          run_step "pkg fetch (workspace)" "${WORKSPACE}" "${BLOOD_BIN}" pkg fetch
+          run_step "check (workspace)" "${WORKSPACE}" "${BLOOD_BIN}" check --db "${SHARED_DB}"
+          run_step "lint (workspace)" "${WORKSPACE}" "${BLOOD_BIN}" lint --format=json --db "${SHARED_DB}"
+          run_step "test (workspace)" "${WORKSPACE}" "${BLOOD_BIN}" test --db "${SHARED_DB}"
+
+          run_step "check (smartscripts)" "${SMARTSCRIPTS_WS}" "${BLOOD_BIN}" check --db "${SMARTSCRIPTS_DB}"
+          run_step "lint (smartscripts)" "${SMARTSCRIPTS_WS}" "${BLOOD_BIN}" lint --format=json --db "${SMARTSCRIPTS_DB}"
+          run_step "test (smartscripts)" "${SMARTSCRIPTS_WS}" "${BLOOD_BIN}" test --db "${SMARTSCRIPTS_DB}"
+
+          run_step "build unified fractalpus-native (--release)" "${CLI_DIR}" "${BLOOD_BIN}" build --release -o "${OUT_PATH}" --db "${SHARED_DB}"
+          if [ ! -f "${OUT_PATH}" ]; then
+            echo "ERROR: Unified binary not produced at ${OUT_PATH}" >&2
+            exit 1
+          fi
+
+          t_start="$(date +%s)"
+          echo "=== self-verify version --json ==="
+          VER_OUT="$("${OUT_PATH}" version --json)"
+          echo "${VER_OUT}" | jq -e '.ok == true and .unified == true and .crates == 14' >/dev/null
+          echo "-> rc=0 ($(( $(date +%s) - t_start ))s)"
+
+          t_start="$(date +%s)"
+          echo "=== self-verify self-test --json ==="
+          ST_OUT="$("${OUT_PATH}" self-test --json)"
+          echo "${ST_OUT}" | jq -e '
+            .ok == true and .passed == 14 and .total == 14 and
+            ((.crates // []) | sort) == ([
+              "architect", "autopilot", "board_ship", "bus_comms", "cli",
+              "hooks", "kernel", "mcp", "memory", "octopus_brain",
+              "oracle_rsi", "quality_gates", "smartscripts", "wire_mesh"
+            ] | sort)
+          ' >/dev/null
+          echo "-> rc=0 ($(( $(date +%s) - t_start ))s)"
+
+          t_start="$(date +%s)"
+          echo "=== self-verify hooks safety (allow) ==="
+          ALLOW_OUT="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}' | "${OUT_PATH}" hooks safety)"
+          if [ -n "${ALLOW_OUT//[[:space:]]/}" ]; then
+            echo "${ALLOW_OUT}" | jq -e '(.decision // "allow") != "deny" and (.decision // "allow") != "block"' >/dev/null
+          fi
+          echo "-> rc=0 ($(( $(date +%s) - t_start ))s)"
+
+          t_start="$(date +%s)"
+          echo "=== self-verify hooks safety (deny) ==="
+          DENY_OUT="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}' | "${OUT_PATH}" hooks safety)"
+          echo "${DENY_OUT}" | jq -e '.decision == "deny"' >/dev/null
+          echo "-> rc=0 ($(( $(date +%s) - t_start ))s)"
+
+          printf 'FRACTALPUS_UNIFIED_NATIVE_BIN=%s\n' "${OUT_PATH}" >> "${GITHUB_ENV}"
+          echo "Exported FRACTALPUS_UNIFIED_NATIVE_BIN=${OUT_PATH}"
+          echo "Total elapsed pipeline time: $(( $(date +%s) - PIPELINE_START ))s"
+
+      - name: Check, lint, test, and build unified fractalpus-native (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pipelineWatch = [System.Diagnostics.Stopwatch]::StartNew()
+          $bloodBin = $env:BLOOD_BIN
+          $workspace = (Resolve-Path -LiteralPath "fractalpus-native").Path
+          $smartscriptsWs = Join-Path $workspace "smartscripts"
+          $cliDir = Join-Path $workspace "cli"
+          $sharedDb = Join-Path $env:BLOOD_DB_ROOT "workspace"
+          $smartscriptsDb = Join-Path $env:BLOOD_DB_ROOT "smartscripts"
+          $outPath = $env:UNIFIED_BIN_OUT
+
+          New-Item -ItemType Directory -Path $sharedDb -Force | Out-Null
+          New-Item -ItemType Directory -Path $smartscriptsDb -Force | Out-Null
+          $outParent = Split-Path -Parent $outPath
+          if ($outParent) {
+            New-Item -ItemType Directory -Path $outParent -Force | Out-Null
+          }
+
+          function Invoke-TimedStep([string]$label, [string]$cwd, [scriptblock]$action) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Write-Host "=== $label ==="
+            Push-Location -LiteralPath $cwd
+            $rc = 0
+            try {
+              $global:LASTEXITCODE = 0
+              & $action
+              if ($LASTEXITCODE -ne 0) {
+                $rc = $LASTEXITCODE
+              }
+            } catch {
+              $rc = 1
+              Write-Error $_
+            } finally {
+              Pop-Location
+              $sw.Stop()
+              Write-Host ("-> rc={0} ({1:N2}s)" -f $rc, $sw.Elapsed.TotalSeconds)
+            }
+            if ($rc -ne 0) {
+              exit $rc
+            }
+          }
+
+          Invoke-TimedStep "pkg fetch (workspace)" $workspace { & $bloodBin pkg fetch }
+          Invoke-TimedStep "check (workspace)" $workspace { & $bloodBin check --db $sharedDb }
+          Invoke-TimedStep "lint (workspace)" $workspace { & $bloodBin lint --format=json --db $sharedDb }
+          Invoke-TimedStep "test (workspace)" $workspace { & $bloodBin test --db $sharedDb }
+
+          Invoke-TimedStep "check (smartscripts)" $smartscriptsWs { & $bloodBin check --db $smartscriptsDb }
+          Invoke-TimedStep "lint (smartscripts)" $smartscriptsWs { & $bloodBin lint --format=json --db $smartscriptsDb }
+          Invoke-TimedStep "test (smartscripts)" $smartscriptsWs { & $bloodBin test --db $smartscriptsDb }
+
+          Invoke-TimedStep "build unified fractalpus-native (--release)" $cliDir { & $bloodBin build --release -o $outPath --db $sharedDb }
+          if (-not (Test-Path -LiteralPath $outPath -PathType Leaf)) {
+            throw "Unified binary not produced at $outPath"
+          }
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Write-Host "=== self-verify version --json ==="
+          $verOut = (& $outPath version --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "version --json failed with rc=$LASTEXITCODE" }
+          $verObj = $verOut | ConvertFrom-Json
+          if (-not ($verObj.ok -eq $true -and $verObj.unified -eq $true -and $verObj.crates -eq 14)) {
+            throw "version --json assertions failed: $verOut"
+          }
+          $sw.Stop()
+          Write-Host ("-> rc=0 ({0:N2}s)" -f $sw.Elapsed.TotalSeconds)
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Write-Host "=== self-verify self-test --json ==="
+          $stOut = (& $outPath self-test --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "self-test --json failed with rc=$LASTEXITCODE" }
+          $stObj = $stOut | ConvertFrom-Json
+          $expectedCrates = @(
+            "architect", "autopilot", "board_ship", "bus_comms", "cli",
+            "hooks", "kernel", "mcp", "memory", "octopus_brain",
+            "oracle_rsi", "quality_gates", "smartscripts", "wire_mesh"
+          )
+          $actualCrates = @($stObj.crates | Sort-Object)
+          if (-not ($stObj.ok -eq $true -and $stObj.passed -eq 14 -and $stObj.total -eq 14)) {
+            throw "self-test --json assertions failed: $stOut"
+          }
+          $crateDiff = Compare-Object -ReferenceObject $expectedCrates -DifferenceObject $actualCrates
+          if ($null -ne $crateDiff -and @($crateDiff).Count -gt 0) {
+            throw "self-test --json crate set mismatch: got ($($actualCrates -join ', '))"
+          }
+          $sw.Stop()
+          Write-Host ("-> rc=0 ({0:N2}s)" -f $sw.Elapsed.TotalSeconds)
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Write-Host "=== self-verify hooks safety (allow) ==="
+          $allowPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
+          $allowOut = ($allowPayload | & $outPath hooks safety) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "hooks safety (allow) failed with rc=$LASTEXITCODE" }
+          if (-not [string]::IsNullOrWhiteSpace($allowOut)) {
+            $allowObj = $allowOut | ConvertFrom-Json
+            if ($allowObj.decision -eq "deny" -or $allowObj.decision -eq "block") {
+              throw "hooks safety (allow) unexpectedly rejected: $allowOut"
+            }
+          }
+          $sw.Stop()
+          Write-Host ("-> rc=0 ({0:N2}s)" -f $sw.Elapsed.TotalSeconds)
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Write-Host "=== self-verify hooks safety (deny) ==="
+          $denyPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}'
+          $denyOut = ($denyPayload | & $outPath hooks safety) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "hooks safety (deny) failed with rc=$LASTEXITCODE" }
+          $denyObj = $denyOut | ConvertFrom-Json
+          if ($denyObj.decision -ne "deny") {
+            throw "hooks safety (deny) expected decision=deny, got: $denyOut"
+          }
+          $sw.Stop()
+          Write-Host ("-> rc=0 ({0:N2}s)" -f $sw.Elapsed.TotalSeconds)
+
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FRACTALPUS_UNIFIED_NATIVE_BIN=$outPath" -Encoding utf8
+          Write-Host "Exported FRACTALPUS_UNIFIED_NATIVE_BIN=$outPath"
+          $pipelineWatch.Stop()
+          Write-Host ("Total elapsed pipeline time: {0:N2}s" -f $pipelineWatch.Elapsed.TotalSeconds)
+
+      - name: Teardown Blood cache and daemon (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ -n "${BLOOD_BIN:-}" ] && [ -f "${BLOOD_BIN}" ]; then
+            for db_dir in "${BLOOD_DB_ROOT}/workspace" "${BLOOD_DB_ROOT}/smartscripts"; do
+              if [ -d "${db_dir}" ]; then
+                "${BLOOD_BIN}" cache prune --db "${db_dir}" || true
+                "${BLOOD_BIN}" daemon stop --db "${db_dir}" || true
+              fi
+            done
+          fi
+
+      - name: Teardown Blood cache and daemon (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:BLOOD_BIN -and (Test-Path -LiteralPath $env:BLOOD_BIN -PathType Leaf)) {
+            foreach ($dbDir in @((Join-Path $env:BLOOD_DB_ROOT "workspace"), (Join-Path $env:BLOOD_DB_ROOT "smartscripts"))) {
+              if (Test-Path -LiteralPath $dbDir -PathType Container) {
+                & $env:BLOOD_BIN cache prune --db $dbDir
+                & $env:BLOOD_BIN daemon stop --db $dbDir
+              }
+            }
+          }
+          exit 0

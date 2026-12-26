@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import importlib.util
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -23,8 +24,10 @@ __all__ = [
     "get_organs_registry",
 ]
 
+_REGISTRY_LOCK = threading.Lock()
+_RELOAD_LOCK = threading.RLock()
 _MODULE_REGISTRY: list[dict[str, Any]] = []
-_ACTIVE_SCAN_BUFFER: list[dict[str, Any]] | None = None
+_SCAN_STATE = threading.local()
 
 
 def _build_record(
@@ -77,16 +80,22 @@ def register_organ_probe(
             dogfood_fn=dogfood_fn,
         )
         setattr(fn, "_organ_probe_spec", record)
-        target = _ACTIVE_SCAN_BUFFER if _ACTIVE_SCAN_BUFFER is not None else _MODULE_REGISTRY
-        target.append(record)
+        buf = getattr(_SCAN_STATE, "buffer", None)
+        if buf is not None:
+            buf.append(record)
+        else:
+            with _REGISTRY_LOCK:
+                _MODULE_REGISTRY.append(record)
         return fn
 
     return _decorator
 
 
-def _load_default_module(module_name: str) -> Any:
-    if module_name in sys.modules:
-        return importlib.reload(sys.modules[module_name])
+def _load_default_module(module_name: str, *, reload: bool = False) -> Any:
+    if reload:
+        with _RELOAD_LOCK:
+            mod = importlib.import_module(module_name)
+            return importlib.reload(mod)
     return importlib.import_module(module_name)
 
 
@@ -110,10 +119,12 @@ def _load_custom_module(py_file: Path, package_dir: Path) -> Any:
     return module
 
 
-def discover_organ_probes(package_dir: Path | str | None = None) -> tuple[dict[str, Any], ...]:
+def discover_organ_probes(
+    package_dir: Path | str | None = None,
+    *,
+    reload: bool = False,
+) -> tuple[dict[str, Any], ...]:
     """Scan ``package_dir`` for organ probe modules and return sorted records."""
-    global _ACTIVE_SCAN_BUFFER
-
     default_dir = Path(__file__).resolve().parent
     is_default = package_dir is None
     scan_dir = default_dir if is_default else Path(package_dir).resolve()
@@ -127,14 +138,14 @@ def discover_organ_probes(package_dir: Path | str | None = None) -> tuple[dict[s
     )
 
     staging: list[dict[str, Any]] = []
-    prev_buffer = _ACTIVE_SCAN_BUFFER
-    _ACTIVE_SCAN_BUFFER = staging
+    prev_buffer = getattr(_SCAN_STATE, "buffer", None)
+    _SCAN_STATE.buffer = staging
     try:
         for py_file in py_files:
             before_count = len(staging)
             if is_default:
                 module_name = f"{__name__}.{py_file.stem}"
-                module = _load_default_module(module_name)
+                module = _load_default_module(module_name, reload=reload)
                 display_module_name = module_name
             else:
                 module = _load_custom_module(py_file, scan_dir)
@@ -142,10 +153,28 @@ def discover_organ_probes(package_dir: Path | str | None = None) -> tuple[dict[s
 
             # Normalize module_name on any decorator-registered records from this file.
             for rec in staging[before_count:]:
-                if is_default:
+                rec["module_name"] = display_module_name
+
+            # Collect decorator-registered probes already attached to module attributes
+            # (essential when the module was already in sys.modules and reload=False).
+            loaded_mod_name = getattr(module, "__name__", None)
+            for obj in vars(module).values():
+                attached = getattr(obj, "_organ_probe_spec", None)
+                if not isinstance(attached, dict):
+                    continue
+                if loaded_mod_name is not None and getattr(obj, "__module__", None) != loaded_mod_name:
+                    continue
+                audit_fn = attached.get("audit_fn")
+                if not callable(audit_fn):
+                    continue
+                spec_id = str(attached["id"])
+                if not any(
+                    r["id"] == spec_id and r["module_name"] == display_module_name
+                    for r in staging[before_count:]
+                ):
+                    rec = dict(attached)
                     rec["module_name"] = display_module_name
-                else:
-                    rec["module_name"] = display_module_name
+                    staging.append(rec)
 
             # Also support module-level ORGAN_PROBE_SPEC dict protocol.
             raw_spec = getattr(module, "ORGAN_PROBE_SPEC", None)
@@ -171,25 +200,33 @@ def discover_organ_probes(package_dir: Path | str | None = None) -> tuple[dict[s
                             )
                         )
     finally:
-        _ACTIVE_SCAN_BUFFER = prev_buffer
+        _SCAN_STATE.buffer = prev_buffer
 
     staging.sort(key=lambda rec: (int(rec.get("order", 100)), str(rec.get("module_name", "")), str(rec["id"])))
 
     if is_default:
-        _MODULE_REGISTRY.clear()
-        _MODULE_REGISTRY.extend(staging)
+        with _REGISTRY_LOCK:
+            _MODULE_REGISTRY[:] = staging
 
     return tuple(dict(rec) for rec in staging)
 
 
-def get_organ_probe_registry(package_dir: Path | str | None = None) -> tuple[dict[str, Any], ...]:
+def get_organ_probe_registry(
+    package_dir: Path | str | None = None,
+    *,
+    reload: bool = False,
+) -> tuple[dict[str, Any], ...]:
     """Return full discovered organ probe records."""
-    return discover_organ_probes(package_dir=package_dir)
+    return discover_organ_probes(package_dir=package_dir, reload=reload)
 
 
-def get_organs_registry(package_dir: Path | str | None = None) -> tuple[dict[str, Any], ...]:
+def get_organs_registry(
+    package_dir: Path | str | None = None,
+    *,
+    reload: bool = False,
+) -> tuple[dict[str, Any], ...]:
     """Return lightweight organ spec dicts (id, name, required, optional_until_merged)."""
-    records = discover_organ_probes(package_dir=package_dir)
+    records = discover_organ_probes(package_dir=package_dir, reload=reload)
     return tuple(
         {
             "id": rec["id"],

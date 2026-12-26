@@ -59,14 +59,17 @@ def _decode_tool_response(response: dict[str, Any]) -> dict[str, Any]:
 
 @pytest.fixture()
 def registered_octopus_tools() -> list[str]:
-    """Register octopus ledger MCP tools for a test and restore ``_TOOL_REGISTRY`` afterward."""
+    """Restore only ledger tools so lazily bootstrapped defaults survive teardown."""
     snapshot = dict(_TOOL_REGISTRY)
+    names = octopus_ledger_tools.register_octopus_ledger_tools()
     try:
-        names = octopus_ledger_tools.register_octopus_ledger_tools()
         yield names
     finally:
-        _TOOL_REGISTRY.clear()
-        _TOOL_REGISTRY.update(snapshot)
+        for name in names:
+            if name in snapshot:
+                _TOOL_REGISTRY[name] = snapshot[name]
+            else:
+                _TOOL_REGISTRY.pop(name, None)
 
 
 # ---------------------------------------------------------------------------

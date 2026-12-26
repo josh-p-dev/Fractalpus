@@ -6,6 +6,7 @@ import importlib
 import inspect
 import pkgutil
 import sys
+import threading
 import types
 import warnings
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import Any
 _DEFAULT_PRIORITY = 100
 _UNSET = object()
 
+_REGISTRY_LOCK = threading.Lock()
+_RELOAD_LOCK = threading.RLock()
 _CELL_MODULES: list[types.ModuleType] | None = None
 _HELPER_MODULES: list[types.ModuleType] | None = None
 _DISCOVERY_ERRORS: list[dict[str, str]] = []
@@ -22,24 +25,38 @@ _DISCOVERY_ERRORS: list[dict[str, str]] = []
 def clear_cli_cell_cache() -> None:
     """Clear cached cell and helper discovery state."""
     global _CELL_MODULES, _HELPER_MODULES
-    _CELL_MODULES = None
-    _HELPER_MODULES = None
-    _DISCOVERY_ERRORS.clear()
+    with _REGISTRY_LOCK:
+        _CELL_MODULES = None
+        _HELPER_MODULES = None
+        _DISCOVERY_ERRORS.clear()
 
 
-def _record_discovery_error(module_name: str, exc: BaseException, *, strict: bool) -> None:
+def _record_discovery_error(
+    module_name: str,
+    exc: BaseException,
+    *,
+    strict: bool,
+    sink: list[dict[str, str]] | None = None,
+) -> None:
     entry = {
         "module": module_name,
         "type": type(exc).__name__,
         "error": str(exc),
     }
-    _DISCOVERY_ERRORS.append(entry)
+    if sink is not None:
+        sink.append(entry)
+    else:
+        with _REGISTRY_LOCK:
+            _DISCOVERY_ERRORS.append(entry)
     warnings.warn(
         f"Failed to load CLI cell '{module_name}': {type(exc).__name__}: {exc}",
         RuntimeWarning,
         stacklevel=3,
     )
     if strict:
+        if sink is not None:
+            with _REGISTRY_LOCK:
+                _DISCOVERY_ERRORS.append(entry)
         raise exc
 
 
@@ -73,50 +90,63 @@ def _iter_submodule_names(*, include_private: bool) -> list[str]:
 
 def _load_submodule(stem: str, *, reload: bool) -> types.ModuleType:
     full_name = f"{__name__}.{stem}"
-    if reload and full_name in sys.modules:
-        return importlib.reload(sys.modules[full_name])
+    if reload:
+        with _RELOAD_LOCK:
+            mod = importlib.import_module(full_name)
+            return importlib.reload(mod)
     return importlib.import_module(full_name)
 
 
 def discover_cli_cells(reload: bool = False, strict: bool = False) -> list[types.ModuleType]:
     """Discover non-underscore CLI cell modules in deterministic priority order."""
     global _CELL_MODULES
-    if _CELL_MODULES is not None and not reload:
-        return list(_CELL_MODULES)
-
-    if reload:
-        _DISCOVERY_ERRORS.clear()
+    if not reload:
+        with _REGISTRY_LOCK:
+            if _CELL_MODULES is not None:
+                return list(_CELL_MODULES)
 
     loaded: list[types.ModuleType] = []
+    local_errors: list[dict[str, str]] = []
     for stem in _iter_submodule_names(include_private=False):
         full_name = f"{__name__}.{stem}"
         try:
             mod = _load_submodule(stem, reload=reload)
             loaded.append(mod)
         except Exception as exc:
-            _record_discovery_error(full_name, exc, strict=strict)
+            _record_discovery_error(full_name, exc, strict=strict, sink=local_errors)
 
     loaded.sort(key=lambda m: (_cell_priority(m), m.__name__))
-    _CELL_MODULES = loaded
+    with _REGISTRY_LOCK:
+        _CELL_MODULES = loaded
+        if reload:
+            _DISCOVERY_ERRORS[:] = local_errors
+        elif local_errors:
+            _DISCOVERY_ERRORS.extend(local_errors)
     return list(loaded)
 
 
 def _discover_helper_modules(reload: bool = False) -> list[types.ModuleType]:
     """Discover private ``_*.py`` helper modules for backward-compatible attribute resolution."""
     global _HELPER_MODULES
-    if _HELPER_MODULES is not None and not reload:
-        return list(_HELPER_MODULES)
+    if not reload:
+        with _REGISTRY_LOCK:
+            if _HELPER_MODULES is not None:
+                return list(_HELPER_MODULES)
 
     loaded: list[types.ModuleType] = []
+    local_errors: list[dict[str, str]] = []
     for stem in _iter_submodule_names(include_private=True):
         full_name = f"{__name__}.{stem}"
         try:
             mod = _load_submodule(stem, reload=reload)
             loaded.append(mod)
         except Exception as exc:
-            _record_discovery_error(full_name, exc, strict=False)
+            _record_discovery_error(full_name, exc, strict=False, sink=local_errors)
 
-    _HELPER_MODULES = loaded
+    with _REGISTRY_LOCK:
+        _HELPER_MODULES = loaded
+        if local_errors:
+            _DISCOVERY_ERRORS.extend(local_errors)
     return list(loaded)
 
 
@@ -186,7 +216,8 @@ def resolve_cli_cell_attr(name: str) -> Any:
 
 def get_cli_cell_discovery_errors() -> list[dict[str, str]]:
     """Return a copy of recorded CLI cell discovery errors."""
-    return [dict(entry) for entry in _DISCOVERY_ERRORS]
+    with _REGISTRY_LOCK:
+        return [dict(entry) for entry in _DISCOVERY_ERRORS]
 
 
 __all__ = [

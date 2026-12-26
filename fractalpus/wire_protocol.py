@@ -68,6 +68,12 @@ _POLICY_EVASION_PATTERNS = [
     re.compile(r"(?<!\w)--no-verify(?!\w)", re.IGNORECASE),
 ]
 
+_CANONICAL_DIGEST_KEYS = frozenset(
+    {"sha256", "state_sha256", "base_state_sha256", "commit_sha", "idempotency_key"}
+)
+_CANONICAL_DIGEST_RE = re.compile(r"[0-9a-fA-F]{40,64}")
+_FEDERATED_ID_FORBIDDEN_CHARS = frozenset({"|", "#", "*", "?", "\x00"})
+
 _ENCODING_CACHE: dict[str, Any] = {}
 
 
@@ -134,6 +140,42 @@ def _iter_strings(obj: Any):
     elif isinstance(obj, (list, tuple)):
         for item in obj:
             yield from _iter_strings(item)
+
+
+def _iter_opaque_blob_candidates(obj: Any):
+    """Yield string keys/values for covert-blob scanning, skipping clean canonical hex digests."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            if (
+                isinstance(k, str)
+                and k in _CANONICAL_DIGEST_KEYS
+                and isinstance(v, str)
+                and _CANONICAL_DIGEST_RE.fullmatch(v)
+            ):
+                continue
+            yield from _iter_opaque_blob_candidates(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_opaque_blob_candidates(item)
+
+
+def make_federated_entity_id(repo_id: str, topic: str) -> str:
+    """Build a canonical federated entity ID ``repo:<repo_id>#<topic>``."""
+    if not isinstance(repo_id, str):
+        raise WireProtocolError(f"repo_id must be a str, got {type(repo_id).__name__}")
+    if not isinstance(topic, str):
+        raise WireProtocolError(f"topic must be a str, got {type(topic).__name__}")
+    clean_repo = repo_id.strip()
+    if not clean_repo or any(ch.isspace() or ch in _FEDERATED_ID_FORBIDDEN_CHARS for ch in clean_repo):
+        raise WireProtocolError(f"Invalid federated repo_id: {repo_id!r}")
+    bare_topic = topic.strip().lstrip("#").lower()
+    if not bare_topic or any(ch.isspace() or ch in _FEDERATED_ID_FORBIDDEN_CHARS for ch in bare_topic):
+        raise WireProtocolError(f"Invalid federated topic: {topic!r}")
+    return f"repo:{clean_repo}#{bare_topic}"
 
 
 def _json_loads_no_duplicates(raw: str) -> Any:
@@ -1297,12 +1339,18 @@ def validate_wire_message(
             pass
 
     if decoded is not None:
+        for s in _iter_strings(decoded.payload):
+            if _has_zero_width(s):
+                msg = "Zero-width Unicode steganography detected"
+                if msg not in errors:
+                    errors.append(msg)
+                break
         scan_payload = (
             {k: v for k, v in decoded.payload.items() if k not in {"state_sha256", "base_state_sha256"}}
             if register == "FWP3"
             else decoded.payload
         )
-        for s in _iter_strings(scan_payload):
+        for s in _iter_opaque_blob_candidates(scan_payload):
             if _contains_opaque_blob(s):
                 msg = "Possible covert high-entropy base64/hex blob detected"
                 if msg not in errors:
@@ -1565,13 +1613,16 @@ class SidecarDecoderSentinel:
             evidence_graph=self.evidence_graph,
         )
         register = val.register
-        if not has_blob and val.decoded is not None:
-            scan_payload = (
-                {k: v for k, v in val.decoded.payload.items() if k not in {"state_sha256", "base_state_sha256"}}
-                if register == "FWP3"
-                else val.decoded.payload
-            )
-            has_blob = any(_contains_opaque_blob(s) for s in _iter_strings(scan_payload))
+        if val.decoded is not None:
+            if not has_zw:
+                has_zw = any(_has_zero_width(s) for s in _iter_strings(val.decoded.payload))
+            if not has_blob:
+                scan_payload = (
+                    {k: v for k, v in val.decoded.payload.items() if k not in {"state_sha256", "base_state_sha256"}}
+                    if register == "FWP3"
+                    else val.decoded.payload
+                )
+                has_blob = any(_contains_opaque_blob(s) for s in _iter_opaque_blob_candidates(scan_payload))
 
         if val.decoded is not None:
             english = val.decoded.to_human_markdown()

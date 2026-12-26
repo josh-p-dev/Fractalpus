@@ -50,16 +50,22 @@ __all__ = [
     "subscribe_topic",
     "unsubscribe_topic",
     "rebind_logical_role",
+    "get_rotation_journal",
     "discover_shift_cards",
     "resolve_address",
+    "get_inbox_cursor",
+    "is_idempotency_key_acked",
+    "record_acked_idempotency_key",
     "spool_to_inbox",
     "list_inbox",
     "drain_inbox",
+    "drain_urgent_inbox",
     "drain_inbox_for_session_start",
 ]
 
 _DIRECTORY_FILENAME = "bus_directory.json"
 _INBOX_DIRNAME = "bus_inbox"
+_ROTATION_JOURNAL_FILENAME = "_rotation_journal.jsonl"
 _SAFE_CID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -70,6 +76,25 @@ _MANIFEST_NAMES = frozenset({
     "bus_directory.json",
     "mission.json",
     "config.json",
+})
+_INACTIVE_SHIFT_CARD_STATES = frozenset({
+    "retired",
+    "archived",
+    "completed",
+    "closed",
+    "done",
+    "canceled",
+    "cancelled",
+    "dead",
+    "superseded",
+    "terminated",
+})
+_URGENT_KINDS = frozenset({
+    "BLOCKED",
+    "GLOB_REQUEST",
+    "CONTRACT_CHANGE",
+    "HEARTBEAT_ALERT",
+    "HANDOFF",
 })
 _DEFAULT_TOPIC_SUBSCRIBERS: dict[str, list[str]] = {
     "#pr-ready": ["@cos"],
@@ -335,6 +360,51 @@ def _inbox_file(recipient_key: str, ops_dir: str | Path | None = None) -> Path:
     return _inbox_dir(ops_dir) / f"{_safe_cid(recipient_key)}.jsonl"
 
 
+def _inbox_cursor_file(recipient_key: str, ops_dir: str | Path | None = None) -> Path:
+    return _inbox_dir(ops_dir) / f"{_safe_cid(recipient_key)}.cursor.json"
+
+
+def _inbox_lock_file(recipient_key: str, ops_dir: str | Path | None = None) -> Path:
+    inbox_path = _inbox_file(recipient_key, ops_dir)
+    return inbox_path.parent / f".{inbox_path.name}.lock"
+
+
+def _rotation_journal_file(ops_dir: str | Path | None = None) -> Path:
+    return _inbox_dir(ops_dir) / _ROTATION_JOURNAL_FILENAME
+
+
+def _rotation_journal_lock_file(ops_dir: str | Path | None = None) -> Path:
+    journal_path = _rotation_journal_file(ops_dir)
+    return journal_path.parent / f".{journal_path.name}.lock"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = text.encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, str(target))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _empty_directory() -> dict[str, Any]:
     return {
         "schema_version": "1.0",
@@ -530,6 +600,134 @@ def unsubscribe_topic(
     return {"topic": norm_topic, "subscribers": list(subs)}
 
 
+def _normalize_cursor(raw: Any, recipient_key: str) -> dict[str, Any]:
+    clean_recipient = redact_secret_text(str(recipient_key).strip(), max_len=240)
+    if not isinstance(raw, dict):
+        return {
+            "schema_version": "1.0",
+            "recipient_key": clean_recipient,
+            "last_seq": 0,
+            "last_acked_seq": 0,
+            "acked_idempotency_keys": [],
+            "updated_at_utc": _utc_now_iso(),
+        }
+    try:
+        last_seq = max(0, int(raw.get("last_seq") or 0))
+    except (TypeError, ValueError):
+        last_seq = 0
+    try:
+        last_acked_seq = max(0, int(raw.get("last_acked_seq") or 0))
+    except (TypeError, ValueError):
+        last_acked_seq = 0
+    raw_acked = raw.get("acked_idempotency_keys")
+    acked: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_acked, list):
+        for item in raw_acked:
+            if item is None:
+                continue
+            cleaned = str(item).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                acked.append(cleaned)
+    return {
+        "schema_version": str(raw.get("schema_version") or "1.0"),
+        "recipient_key": str(raw.get("recipient_key") or clean_recipient),
+        "last_seq": last_seq,
+        "last_acked_seq": last_acked_seq,
+        "acked_idempotency_keys": acked,
+        "updated_at_utc": str(raw.get("updated_at_utc") or _utc_now_iso()),
+    }
+
+
+def get_inbox_cursor(
+    recipient_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read-only normalized inbox cursor for `recipient_key` without writing if absent."""
+    clean_recipient = redact_secret_text(str(recipient_key).strip(), max_len=240)
+    raw = _read_json_file(_inbox_cursor_file(clean_recipient, ops_dir), default=None)
+    return _normalize_cursor(raw, clean_recipient)
+
+
+def is_idempotency_key_acked(
+    recipient_key: str,
+    idempotency_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+) -> bool:
+    """Return True if `idempotency_key` is already recorded as acked for `recipient_key`."""
+    clean_idem = str(idempotency_key or "").strip()
+    if not clean_idem:
+        return False
+    cursor = get_inbox_cursor(recipient_key, ops_dir=ops_dir)
+    return clean_idem in cursor["acked_idempotency_keys"]
+
+
+def record_acked_idempotency_key(
+    recipient_key: str,
+    idempotency_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+) -> bool:
+    """Atomically record `idempotency_key` as acked; returns True if already acked, False if newly recorded."""
+    clean_recipient = redact_secret_text(str(recipient_key).strip(), max_len=240)
+    clean_idem = str(idempotency_key or "").strip()
+    if not clean_recipient or not clean_idem:
+        return False
+    cursor_path = _inbox_cursor_file(clean_recipient, ops_dir)
+    lock_path = _inbox_lock_file(clean_recipient, ops_dir)
+    with _file_lock(lock_path):
+        cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), clean_recipient)
+        if clean_idem in cursor["acked_idempotency_keys"]:
+            return True
+        cursor["acked_idempotency_keys"].append(clean_idem)
+        cursor["updated_at_utc"] = _utc_now_iso()
+        _atomic_write_json(cursor_path, cursor)
+    return False
+
+
+def _merge_acked_keys_into_cursor(
+    target_key: str,
+    keys_to_merge: list[str],
+    *,
+    ops_dir: str | Path | None = None,
+) -> list[str]:
+    clean_target = redact_secret_text(str(target_key).strip(), max_len=240)
+    if not clean_target:
+        return []
+    cursor_path = _inbox_cursor_file(clean_target, ops_dir)
+    lock_path = _inbox_lock_file(clean_target, ops_dir)
+    with _file_lock(lock_path):
+        cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), clean_target)
+        existing_set = set(cursor["acked_idempotency_keys"])
+        changed = False
+        for k in keys_to_merge:
+            clean_k = str(k or "").strip()
+            if clean_k and clean_k not in existing_set:
+                existing_set.add(clean_k)
+                cursor["acked_idempotency_keys"].append(clean_k)
+                changed = True
+        if changed:
+            cursor["updated_at_utc"] = _utc_now_iso()
+            _atomic_write_json(cursor_path, cursor)
+        return list(cursor["acked_idempotency_keys"])
+
+
+def get_rotation_journal(
+    ops_dir: str | Path | None = None,
+    *,
+    role_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read append-only logical role rotation journal records, optionally filtered by `role_key`."""
+    records = _read_jsonl_records(_rotation_journal_file(ops_dir))
+    if role_key is not None and str(role_key).strip():
+        target = str(role_key).strip().lower()
+        return [r for r in records if str(r.get("role_key") or "").strip().lower() == target]
+    return records
+
+
 def rebind_logical_role(
     role_key: str,
     new_cid: str,
@@ -537,7 +735,7 @@ def rebind_logical_role(
     old_cid: str | None = None,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically rebind `role_key` to `new_cid`, preserving existing metadata."""
+    """Atomically rebind `role_key` to `new_cid`, migrating undrained envelopes and logging rotation."""
     clean_key = redact_secret_text(str(role_key).strip(), max_len=240)
     clean_new_cid = redact_secret_text(str(new_cid).strip(), max_len=240)
     if not clean_key:
@@ -546,6 +744,7 @@ def rebind_logical_role(
         raise ValueError("new_cid must be non-empty")
 
     dir_path = _directory_path(ops_dir)
+    prior_cid = ""
     with _file_lock(_directory_lock_path(ops_dir)):
         directory = load_directory(ops_dir)
         existing = directory["entries"].get(clean_key)
@@ -554,7 +753,8 @@ def rebind_logical_role(
         if isinstance(existing, dict):
             entry = dict(existing)
             previous_cids = [str(c) for c in entry.get("previous_cids", []) if c]
-            prior = str(entry.get("conversation_id") or "")
+            prior = str(entry.get("conversation_id") or "").strip()
+            prior_cid = redact_secret_text(prior or str(old_cid or "").strip(), max_len=240)
             for candidate in (prior, old_cid or ""):
                 c = redact_secret_text(str(candidate).strip(), max_len=240) if candidate else ""
                 if c and c != clean_new_cid and c not in previous_cids:
@@ -568,6 +768,7 @@ def rebind_logical_role(
             previous_cids = []
             if old_cid:
                 c = redact_secret_text(str(old_cid).strip(), max_len=240)
+                prior_cid = c
                 if c and c != clean_new_cid:
                     previous_cids.append(c)
             entry = {
@@ -587,7 +788,157 @@ def rebind_logical_role(
         directory["entries"][clean_key] = entry
         directory["updated_at_utc"] = now
         _atomic_write_json(dir_path, directory)
-    return entry
+
+    # 2. Gather source keys (previous_cids + clean_key, excluding clean_new_cid)
+    source_keys: list[str] = []
+    seen_sources: set[str] = set()
+    for sk in [*previous_cids, clean_key]:
+        clean_sk = str(sk or "").strip()
+        if clean_sk and clean_sk != clean_new_cid and clean_sk not in seen_sources:
+            seen_sources.add(clean_sk)
+            source_keys.append(clean_sk)
+
+    # Merge acked_idempotency_keys lineage from all source keys into new_cid's cursor
+    inherited_acked: list[str] = []
+    for sk in source_keys:
+        src_cursor = get_inbox_cursor(sk, ops_dir=ops_dir)
+        inherited_acked.extend(src_cursor["acked_idempotency_keys"])
+    if inherited_acked:
+        _merge_acked_keys_into_cursor(clean_new_cid, inherited_acked, ops_dir=ops_dir)
+
+    # 3. Atomically migrate undrained spooled envelopes from source keys into new_cid's inbox
+    #    Write into new_cid FIRST, THEN clear/unlink migrated source inbox files.
+    source_records_by_key: list[tuple[str, list[dict[str, Any]]]] = []
+    for sk in source_keys:
+        src_path = _inbox_file(sk, ops_dir)
+        if not src_path.is_file():
+            continue
+        with _file_lock(_inbox_lock_file(sk, ops_dir)):
+            recs = _read_jsonl_records(src_path)
+        if recs:
+            source_records_by_key.append((sk, recs))
+
+    migrated_count = 0
+    if source_records_by_key:
+        dst_inbox = _inbox_file(clean_new_cid, ops_dir)
+        dst_cursor_path = _inbox_cursor_file(clean_new_cid, ops_dir)
+        dst_inbox.parent.mkdir(parents=True, exist_ok=True)
+        with _file_lock(_inbox_lock_file(clean_new_cid, ops_dir)):
+            dst_cursor = _normalize_cursor(
+                _read_json_file(dst_cursor_path, default=None),
+                clean_new_cid,
+            )
+            dst_existing = _read_jsonl_records(dst_inbox)
+            existing_idems: set[str] = set(dst_cursor["acked_idempotency_keys"])
+            max_seq = int(dst_cursor["last_seq"])
+            for item in dst_existing:
+                try:
+                    item_seq = int(item.get("seq") or 0)
+                except (TypeError, ValueError):
+                    item_seq = 0
+                if item_seq > max_seq:
+                    max_seq = item_seq
+                idem = _extract_record_idem(item)
+                if idem:
+                    existing_idems.add(idem)
+
+            lines_to_append: list[bytes] = []
+            for _sk, recs in source_records_by_key:
+                for rec in recs:
+                    idem = _extract_record_idem(rec)
+                    if idem and idem in existing_idems:
+                        continue
+                    if idem:
+                        existing_idems.add(idem)
+                    max_seq += 1
+                    migrated_rec = dict(rec)
+                    migrated_rec["seq"] = max_seq
+                    migrated_rec["recipient_key"] = clean_new_cid
+                    migrated_rec["logical_key"] = clean_key
+                    lines_to_append.append(
+                        (json.dumps(redact_payload(migrated_rec), ensure_ascii=False) + "\n").encode("utf-8")
+                    )
+                    migrated_count += 1
+
+            if lines_to_append:
+                with open(dst_inbox, "ab") as fh:
+                    for line in lines_to_append:
+                        fh.write(line)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                dst_cursor["last_seq"] = max_seq
+                dst_cursor["updated_at_utc"] = _utc_now_iso()
+                _atomic_write_json(dst_cursor_path, dst_cursor)
+
+        # Clear/unlink migrated source inbox files AFTER writing to new_cid
+        for sk, _recs in source_records_by_key:
+            src_path = _inbox_file(sk, ops_dir)
+            if not src_path.is_file():
+                continue
+            with _file_lock(_inbox_lock_file(sk, ops_dir)):
+                if src_path.is_file():
+                    try:
+                        src_path.unlink()
+                    except OSError:
+                        with open(src_path, "wb") as fh:
+                            fh.truncate(0)
+
+    # 4. Append monotonic redacted rotation journal entry
+    journal_path = _rotation_journal_file(ops_dir)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    rotation_seq = 1
+    with _file_lock(_rotation_journal_lock_file(ops_dir)):
+        existing_journal = _read_jsonl_records(journal_path)
+        max_rot_seq = 0
+        for jrec in existing_journal:
+            try:
+                rseq = int(jrec.get("rotation_seq") or 0)
+            except (TypeError, ValueError):
+                rseq = 0
+            if rseq > max_rot_seq:
+                max_rot_seq = rseq
+        rotation_seq = max_rot_seq + 1
+        journal_entry = redact_payload({
+            "rotation_seq": rotation_seq,
+            "role_key": clean_key,
+            "old_cid": prior_cid,
+            "new_cid": clean_new_cid,
+            "previous_cids": list(previous_cids),
+            "rebound_at_utc": now,
+            "migrated_count": migrated_count,
+        })
+        jline = (json.dumps(journal_entry, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(journal_path, "ab") as fh:
+            fh.write(jline)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+
+    result = dict(entry)
+    result["rotation_seq"] = rotation_seq
+    result["migrated_count"] = migrated_count
+    return result
+
+
+def _is_active_shift_card(card: dict[str, Any]) -> bool:
+    if not isinstance(card, dict):
+        return False
+    if bool(card.get("archived")):
+        return False
+    if str(card.get("retired_utc") or card.get("archived_utc") or "").strip():
+        return False
+    if str(card.get("status") or "").strip().lower() in _INACTIVE_SHIFT_CARD_STATES:
+        return False
+    if str(card.get("state") or "").strip().lower() in _INACTIVE_SHIFT_CARD_STATES:
+        return False
+    if str(card.get("successor_cid") or "").strip():
+        return False
+    return True
 
 
 def _extract_card_cid(card: dict[str, Any]) -> str:
@@ -602,6 +953,7 @@ def discover_shift_cards(
     ops_dir: str | Path | None = None,
     *,
     extra_shifts_dirs: list[Path] | None = None,
+    include_inactive: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover valid shift card JSON files across standard and extra shifts directories."""
     resolved_ops = resolve_comms_ops_dir(ops_dir)
@@ -643,6 +995,8 @@ def discover_shift_cards(
                 continue
             data = _read_json_file(card_path, default=None)
             if not isinstance(data, dict):
+                continue
+            if not include_inactive and not _is_active_shift_card(data):
                 continue
             cid = _extract_card_cid(data)
             if not cid:
@@ -735,6 +1089,43 @@ def resolve_address(
     topics_map: dict[str, Any] = directory.get("topics", {})
     cards = discover_shift_cards(ops_dir, extra_shifts_dirs=shifts_dirs)
 
+    active_dir_cids = {
+        str(e.get("conversation_id") or "").strip()
+        for e in entries.values()
+        if isinstance(e, dict) and str(e.get("conversation_id") or "").strip()
+    }
+    superseded_cids = {
+        str(c).strip()
+        for e in entries.values()
+        if isinstance(e, dict)
+        for c in (e.get("previous_cids") or [])
+        if str(c).strip()
+    } - active_dir_cids
+    active_cards = [
+        c for c in cards
+        if _is_active_shift_card(c) and _extract_card_cid(c) not in superseded_cids
+    ]
+
+    def _follow_parent_lineage(cid_candidate: str) -> str:
+        current = cid_candidate.strip()
+        seen_lineage: set[str] = set()
+        while current and current not in active_dir_cids and current not in seen_lineage:
+            seen_lineage.add(current)
+            next_cid = ""
+            for entry in entries.values():
+                if not isinstance(entry, dict):
+                    continue
+                prev_list = [str(c).strip() for c in (entry.get("previous_cids") or []) if str(c).strip()]
+                if current in prev_list:
+                    live_cid = str(entry.get("conversation_id") or "").strip()
+                    if live_cid:
+                        next_cid = live_cid
+                        break
+            if not next_cid or next_cid == current:
+                break
+            current = next_cid
+        return current
+
     def _resolve_inner(addr: str, visited: set[str]) -> list[dict[str, Any]]:
         norm_key = addr.strip()
         if not norm_key:
@@ -758,13 +1149,13 @@ def resolve_address(
 
         # 2. Raw UUID passthrough
         if _UUID_RE.match(norm_key):
-            # Enrich from directory or shift cards if known
+            # Enrich from directory or active shift cards if known
             for k, entry in entries.items():
                 if isinstance(entry, dict) and str(entry.get("conversation_id") or "") == norm_key:
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         return [rec]
-            for card in cards:
+            for card in active_cards:
                 if _extract_card_cid(card) == norm_key:
                     rec = _card_to_recipient(card, norm_key, "shift_card")
                     if rec is not None:
@@ -796,14 +1187,15 @@ def resolve_address(
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         results.append(rec)
-            for card in cards:
-                if (
-                    str(card.get("level") or "").upper() == "L0"
-                    or str(card.get("role") or "").lower() == "l0"
-                ):
-                    rec = _card_to_recipient(card, "@l0", "shift_card")
-                    if rec is not None:
-                        results.append(rec)
+            if not results:
+                for card in active_cards:
+                    if (
+                        str(card.get("level") or "").upper() == "L0"
+                        or str(card.get("role") or "").lower() == "l0"
+                    ):
+                        rec = _card_to_recipient(card, "@l0", "shift_card")
+                        if rec is not None:
+                            results.append(rec)
             return results
 
         if low in ("@cos", "@role:chief_of_staff", "@role:cos"):
@@ -817,11 +1209,12 @@ def resolve_address(
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         results.append(rec)
-            for card in cards:
-                if str(card.get("role") or "").lower() in ("chief_of_staff", "cos"):
-                    rec = _card_to_recipient(card, "@cos", "shift_card")
-                    if rec is not None:
-                        results.append(rec)
+            if not results:
+                for card in active_cards:
+                    if str(card.get("role") or "").lower() in ("chief_of_staff", "cos"):
+                        rec = _card_to_recipient(card, "@cos", "shift_card")
+                        if rec is not None:
+                            results.append(rec)
             return results
 
         if low == "@parent":
@@ -833,7 +1226,7 @@ def resolve_address(
                         if parent_cid:
                             break
                 if not parent_cid:
-                    for card in cards:
+                    for card in active_cards:
                         if _extract_card_cid(card) == sender_cid:
                             parent_cid = str(
                                 card.get("parent_conversation_id") or card.get("parent_cid") or ""
@@ -841,7 +1234,8 @@ def resolve_address(
                             if parent_cid:
                                 break
             if parent_cid:
-                results.extend(_resolve_inner(parent_cid, visited))
+                resolved_parent_cid = _follow_parent_lineage(parent_cid)
+                results.extend(_resolve_inner(resolved_parent_cid, visited))
             if not results:
                 results.extend(_resolve_inner("@l0", visited))
             return results
@@ -853,12 +1247,13 @@ def resolve_address(
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         results.append(rec)
-            for card in cards:
-                card_slot = str(card.get("slot") or card.get("lane") or "").strip()
-                if card_slot.lower() == target_slot.lower():
-                    rec = _card_to_recipient(card, f"@lane:{target_slot}", "shift_card")
-                    if rec is not None:
-                        results.append(rec)
+            if not results:
+                for card in active_cards:
+                    card_slot = str(card.get("slot") or card.get("lane") or "").strip()
+                    if card_slot.lower() == target_slot.lower():
+                        rec = _card_to_recipient(card, f"@lane:{target_slot}", "shift_card")
+                        if rec is not None:
+                            results.append(rec)
             return results
 
         if low.startswith("@role:"):
@@ -868,7 +1263,7 @@ def resolve_address(
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         results.append(rec)
-            for card in cards:
+            for card in active_cards:
                 if str(card.get("role") or "").strip().lower() == target_role:
                     rec = _card_to_recipient(card, f"@role:{target_role}", "shift_card")
                     if rec is not None:
@@ -885,7 +1280,7 @@ def resolve_address(
                     rec = _entry_to_recipient(k, entry, "directory")
                     if rec is not None:
                         results.append(rec)
-            for card in cards:
+            for card in active_cards:
                 globs = _card_owned_globs(card)
                 if any(_glob_matches(g, target_path) for g in globs):
                     rec = _card_to_recipient(card, f"@owner:{target_path}", "shift_card")
@@ -927,12 +1322,32 @@ def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _extract_record_idem(item: dict[str, Any]) -> str:
+    return str(
+        item.get("idempotency_key")
+        or (item.get("envelope", {}).get("idempotency_key") if isinstance(item.get("envelope"), dict) else "")
+        or ""
+    ).strip()
+
+
+def _is_urgent_record(item: dict[str, Any]) -> bool:
+    env = item.get("envelope") if isinstance(item.get("envelope"), dict) else item
+    prio = str(env.get("priority") or "").strip().lower()
+    if prio in ("urgent", "high"):
+        return True
+    if not prio:
+        kind = str(env.get("kind") or "").strip().upper()
+        return kind in _URGENT_KINDS
+    return False
+
+
 def spool_to_inbox(
     recipient_key: str,
     envelope: CommsEnvelopeV1 | dict[str, Any],
     *,
     ops_dir: str | Path | None = None,
     reason: str = "offline_or_mid_rotation",
+    logical_key: str = "",
 ) -> dict[str, Any]:
     """Durably spool a redacted envelope to `<ops_dir>/bus_inbox/<safe_recipient>.jsonl`."""
     clean_recipient = redact_secret_text(str(recipient_key).strip(), max_len=240)
@@ -941,36 +1356,56 @@ def spool_to_inbox(
 
     env_obj = envelope if isinstance(envelope, CommsEnvelopeV1) else CommsEnvelopeV1.from_dict(envelope)
     env_dict = redact_payload(env_obj.to_dict())
-    idem_key = str(env_dict.get("idempotency_key") or "")
+    idem_key = str(env_dict.get("idempotency_key") or "").strip()
+    clean_logical = redact_secret_text(str(logical_key).strip(), max_len=240) if logical_key else ""
 
     inbox_path = _inbox_file(clean_recipient, ops_dir)
+    cursor_path = _inbox_cursor_file(clean_recipient, ops_dir)
     inbox_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = inbox_path.parent / f".{inbox_path.name}.lock"
-
-    record = {
-        "recipient_key": clean_recipient,
-        "idempotency_key": idem_key,
-        "reason": redact_secret_text(str(reason), max_len=240),
-        "spooled_at_utc": _utc_now_iso(),
-        "envelope": env_dict,
-    }
+    lock_path = _inbox_lock_file(clean_recipient, ops_dir)
 
     with _file_lock(lock_path):
+        cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), clean_recipient)
         existing = _read_jsonl_records(inbox_path)
+        in_acked = bool(idem_key and idem_key in cursor["acked_idempotency_keys"])
+        max_existing_seq = 0
+        matched_seq: int | None = None
+
         for item in existing:
-            existing_idem = str(
-                item.get("idempotency_key")
-                or (item.get("envelope", {}).get("idempotency_key") if isinstance(item.get("envelope"), dict) else "")
-                or ""
-            )
-            if idem_key and existing_idem == idem_key:
-                return {
-                    "spooled": False,
-                    "duplicate": True,
-                    "recipient_key": clean_recipient,
-                    "idempotency_key": idem_key,
-                    "inbox_path": str(inbox_path),
-                }
+            try:
+                item_seq = int(item.get("seq") or 0)
+            except (TypeError, ValueError):
+                item_seq = 0
+            if item_seq > max_existing_seq:
+                max_existing_seq = item_seq
+            existing_idem = _extract_record_idem(item)
+            if idem_key and existing_idem == idem_key and matched_seq is None:
+                matched_seq = item_seq
+
+        if in_acked or matched_seq is not None:
+            return {
+                "spooled": False,
+                "duplicate": True,
+                "already_acked": bool(in_acked),
+                "seq": matched_seq if matched_seq is not None else int(cursor["last_seq"]),
+                "recipient_key": clean_recipient,
+                "idempotency_key": idem_key,
+                "inbox_path": str(inbox_path),
+            }
+
+        seq = max(int(cursor["last_seq"]), max_existing_seq) + 1
+        now = _utc_now_iso()
+        record: dict[str, Any] = {
+            "seq": seq,
+            "recipient_key": clean_recipient,
+            "idempotency_key": idem_key,
+            "reason": redact_secret_text(str(reason), max_len=240),
+            "spooled_at_utc": now,
+            "envelope": env_dict,
+        }
+        if clean_logical:
+            record["logical_key"] = clean_logical
+
         line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
         with open(inbox_path, "ab") as fh:
             fh.write(line)
@@ -980,9 +1415,14 @@ def spool_to_inbox(
             except OSError:
                 pass
 
+        cursor["last_seq"] = seq
+        cursor["updated_at_utc"] = now
+        _atomic_write_json(cursor_path, cursor)
+
     return {
         "spooled": True,
         "duplicate": False,
+        "seq": seq,
         "recipient_key": clean_recipient,
         "idempotency_key": idem_key,
         "inbox_path": str(inbox_path),
@@ -1036,36 +1476,135 @@ def drain_inbox(
     keys = _normalize_recipient_keys(recipient_keys)
     drained: list[dict[str, Any]] = []
     seen_idem: set[str] = set()
+    all_drained_idems: list[str] = []
 
     for key in keys:
         inbox_path = _inbox_file(key, ops_dir)
-        lock_path = inbox_path.parent / f".{inbox_path.name}.lock"
+        cursor_path = _inbox_cursor_file(key, ops_dir)
+        lock_path = _inbox_lock_file(key, ops_dir)
         if not inbox_path.is_file():
             continue
         with _file_lock(lock_path):
+            cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), key)
+            acked_set = set(cursor["acked_idempotency_keys"])
             items = _read_jsonl_records(inbox_path)
-            if ack and inbox_path.is_file():
-                try:
-                    inbox_path.unlink()
-                except OSError:
-                    # Fallback to truncation if unlink fails on Windows
-                    with open(inbox_path, "wb") as fh:
-                        fh.truncate(0)
+            max_seq = int(cursor["last_seq"])
+            max_acked_seq = int(cursor["last_acked_seq"])
+            newly_acked: list[str] = []
+
             for item in items:
-                idem = str(
-                    item.get("idempotency_key")
-                    or (
-                        item.get("envelope", {}).get("idempotency_key")
-                        if isinstance(item.get("envelope"), dict)
-                        else ""
-                    )
-                    or ""
-                )
+                try:
+                    item_seq = int(item.get("seq") or 0)
+                except (TypeError, ValueError):
+                    item_seq = 0
+                if item_seq > max_seq:
+                    max_seq = item_seq
+                idem = _extract_record_idem(item)
                 if idem:
-                    if idem in seen_idem:
+                    if idem in acked_set or idem in seen_idem:
                         continue
                     seen_idem.add(idem)
+                    newly_acked.append(idem)
+                    all_drained_idems.append(idem)
+                if item_seq > max_acked_seq:
+                    max_acked_seq = item_seq
                 drained.append(item)
+
+            if ack:
+                for idem in newly_acked:
+                    if idem not in acked_set:
+                        acked_set.add(idem)
+                        cursor["acked_idempotency_keys"].append(idem)
+                cursor["last_seq"] = max(int(cursor["last_seq"]), max_seq)
+                cursor["last_acked_seq"] = max(int(cursor["last_acked_seq"]), max_acked_seq)
+                cursor["updated_at_utc"] = _utc_now_iso()
+                _atomic_write_json(cursor_path, cursor)
+                if inbox_path.is_file():
+                    try:
+                        inbox_path.unlink()
+                    except OSError:
+                        # Fallback to truncation if unlink fails on Windows
+                        with open(inbox_path, "wb") as fh:
+                            fh.truncate(0)
+
+    if ack and len(keys) > 1 and all_drained_idems:
+        _merge_acked_keys_into_cursor(keys[0], all_drained_idems, ops_dir=ops_dir)
+
+    return drained
+
+
+def drain_urgent_inbox(
+    recipient_keys: str | list[str],
+    *,
+    ops_dir: str | Path | None = None,
+    ack: bool = True,
+) -> list[dict[str, Any]]:
+    """Atomically drain ONLY URGENT/HIGH envelopes, leaving NORMAL/DIGEST records intact on disk."""
+    keys = _normalize_recipient_keys(recipient_keys)
+    drained: list[dict[str, Any]] = []
+    seen_idem: set[str] = set()
+    all_drained_idems: list[str] = []
+
+    for key in keys:
+        inbox_path = _inbox_file(key, ops_dir)
+        cursor_path = _inbox_cursor_file(key, ops_dir)
+        lock_path = _inbox_lock_file(key, ops_dir)
+        if not inbox_path.is_file():
+            continue
+        with _file_lock(lock_path):
+            cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), key)
+            acked_set = set(cursor["acked_idempotency_keys"])
+            items = _read_jsonl_records(inbox_path)
+            remaining: list[dict[str, Any]] = []
+            max_seq = int(cursor["last_seq"])
+            max_acked_seq = int(cursor["last_acked_seq"])
+            newly_acked: list[str] = []
+
+            for item in items:
+                try:
+                    item_seq = int(item.get("seq") or 0)
+                except (TypeError, ValueError):
+                    item_seq = 0
+                if item_seq > max_seq:
+                    max_seq = item_seq
+                idem = _extract_record_idem(item)
+                if _is_urgent_record(item):
+                    if idem:
+                        if idem in acked_set or idem in seen_idem:
+                            continue
+                        seen_idem.add(idem)
+                        newly_acked.append(idem)
+                        all_drained_idems.append(idem)
+                    if item_seq > max_acked_seq:
+                        max_acked_seq = item_seq
+                    drained.append(item)
+                else:
+                    remaining.append(item)
+
+            if ack:
+                for idem in newly_acked:
+                    if idem not in acked_set:
+                        acked_set.add(idem)
+                        cursor["acked_idempotency_keys"].append(idem)
+                cursor["last_seq"] = max(int(cursor["last_seq"]), max_seq)
+                cursor["last_acked_seq"] = max(int(cursor["last_acked_seq"]), max_acked_seq)
+                cursor["updated_at_utc"] = _utc_now_iso()
+                _atomic_write_json(cursor_path, cursor)
+                if remaining:
+                    content = "".join(
+                        json.dumps(rec, ensure_ascii=False) + "\n" for rec in remaining
+                    )
+                    _atomic_write_text(inbox_path, content)
+                elif inbox_path.is_file():
+                    try:
+                        inbox_path.unlink()
+                    except OSError:
+                        with open(inbox_path, "wb") as fh:
+                            fh.truncate(0)
+
+    if ack and len(keys) > 1 and all_drained_idems:
+        _merge_acked_keys_into_cursor(keys[0], all_drained_idems, ops_dir=ops_dir)
+
     return drained
 
 
@@ -1078,19 +1617,69 @@ def drain_inbox_for_session_start(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Drain all inbox queues applicable to a starting session and render a push summary."""
+    clean_cid = str(cid or "").strip()
     keys: list[str] = []
-    if cid and cid.strip():
-        keys.append(cid.strip())
+    if clean_cid:
+        keys.append(clean_cid)
+
+    lineage_keys: list[str] = []
+    directory = load_directory(ops_dir)
+    entries = directory.get("entries", {})
+    if clean_cid and isinstance(entries, dict):
+        for role_key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("conversation_id") or "").strip() == clean_cid:
+                if role_key and role_key.strip():
+                    keys.append(role_key.strip())
+                    lineage_keys.append(role_key.strip())
+                for prev in entry.get("previous_cids") or []:
+                    prev_str = str(prev or "").strip()
+                    if prev_str:
+                        keys.append(prev_str)
+                        lineage_keys.append(prev_str)
+                entry_level = str(entry.get("level") or "").strip()
+                entry_role = str(entry.get("role") or "").strip()
+                entry_slot = str(entry.get("slot") or "").strip()
+                if entry_level.upper() == "L0":
+                    keys.append("@l0")
+                    lineage_keys.append("@l0")
+                if entry_role.lower() in ("chief_of_staff", "cos"):
+                    keys.append("@cos")
+                    lineage_keys.append("@cos")
+                if entry_role:
+                    keys.append(f"@role:{entry_role}")
+                    lineage_keys.append(f"@role:{entry_role}")
+                if entry_slot:
+                    keys.append(f"@lane:{entry_slot}")
+                    lineage_keys.append(f"@lane:{entry_slot}")
+
     if level and level.strip().upper() == "L0":
         keys.append("@l0")
+        lineage_keys.append("@l0")
     if role and role.strip().lower() in ("chief_of_staff", "cos"):
         keys.append("@cos")
+        lineage_keys.append("@cos")
     if role and role.strip():
         keys.append(f"@role:{role.strip()}")
+        lineage_keys.append(f"@role:{role.strip()}")
     if slot and slot.strip():
         keys.append(f"@lane:{slot.strip()}")
+        lineage_keys.append(f"@lane:{slot.strip()}")
 
     recipient_keys = _normalize_recipient_keys(keys)
+
+    # Merge acked_idempotency_keys from previous_cids & logical role keys into cid's cursor before draining
+    if clean_cid and lineage_keys:
+        inherited_acked: list[str] = []
+        for lk in _normalize_recipient_keys(lineage_keys):
+            if lk == clean_cid:
+                continue
+            src_cursor = get_inbox_cursor(lk, ops_dir=ops_dir)
+            inherited_acked.extend(src_cursor["acked_idempotency_keys"])
+        if inherited_acked:
+            _merge_acked_keys_into_cursor(clean_cid, inherited_acked, ops_dir=ops_dir)
+
     records = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=True)
 
     envelopes: list[dict[str, Any]] = []

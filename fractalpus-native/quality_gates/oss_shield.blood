@@ -732,6 +732,12 @@ pub fn scan_oss_shield_pure(file_path: str, content: str) -> OssShieldReport {
     }
 }
 
+layer ShieldRead.Inline(content: str): ShieldRead {
+    fn read_source(_path: str) -> str fails { ShieldError } {
+        content.clone()
+    }
+}
+
 /// Scans a source file retrieved strictly through read-only `ShieldRead`.
 /// Compile-time guarantee: cannot invoke network, FsWrite, Process, or Host.
 pub fn scan_oss_shield_via_effect(path: str) -> OssShieldReport needs { ShieldRead } fails { ShieldError } {
@@ -767,43 +773,58 @@ pub fn encode_oss_shield_report_json(report: OssShieldReport) -> str {
 }
 
 /// Parses an untrusted JSON payload into a HashDoS-resistant `std.SecureMap`
-/// (`needs {}`, zero `std.sys.Random`, zero `Host`) and returns the JSON report.
+/// (`needs {}`, using `provide { std.sys.Random.Fixed }`, zero `Host`) and returns the JSON report.
 pub fn scan_oss_shield_json_payload(raw_json: str) -> str {
     let no_bom = oss_strip_utf8_bom(raw_json)
     let cleaned = no_bom.trim()
-    let raw_bytes = std.bytes.of_str(cleaned)
-    let key_bytes: [u8; 16] = [
-        0x46, 0x52, 0x41, 0x43, 0x54, 0x41, 0x4c, 0x50,
-        0x55, 0x53, 0x53, 0x48, 0x49, 0x45, 0x4c, 0x44,
-    ]
-    let sip_key = std.crypto.SipKey.from_bytes(key_bytes)
-    let map_res: Result<std.SecureMap<str, std.json.Value>, std.json.Bad> =
-        try { std.json.decode_secure_map_bytes_with_key<std.json.Value>(raw_bytes, sip_key)? }
-    match map_res {
-        .Err(_) => {
-            let findings: Vec<OssShieldFinding> = []
-            oss_push_finding(
-                mut findings,
-                "OSS_INVALID_JSON",
-                "BLOCK",
-                "",
-                0,
-                "Invalid JSON payload provided to OSS Shield.",
-            )
-            let err_report = OssShieldReport {
-                passed: false,
-                verdict: "BLOCK",
-                file_path: "",
-                findings: findings,
+    provide { std.sys.Random.Fixed } {
+        let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => {
+                let findings: Vec<OssShieldFinding> = []
+                oss_push_finding(
+                    mut findings,
+                    "OSS_INVALID_JSON",
+                    "BLOCK",
+                    "",
+                    0,
+                    "Invalid JSON payload provided to OSS Shield.",
+                )
+                let err_report = OssShieldReport {
+                    passed: false,
+                    verdict: "BLOCK",
+                    file_path: "",
+                    findings: findings,
+                }
+                return encode_oss_shield_report_json(err_report)
+            },
+            std.sys.IoError { .. } => {
+                let findings: Vec<OssShieldFinding> = []
+                oss_push_finding(
+                    mut findings,
+                    "OSS_INVALID_JSON",
+                    "BLOCK",
+                    "",
+                    0,
+                    "Invalid JSON payload provided to OSS Shield.",
+                )
+                let err_report = OssShieldReport {
+                    passed: false,
+                    verdict: "BLOCK",
+                    file_path: "",
+                    findings: findings,
+                }
+                return encode_oss_shield_report_json(err_report)
+            },
+        }
+        let fp1 = oss_map_get_str(m, "file_path")
+        let file_path = if !fp1.is_empty() { fp1 } else { oss_map_get_str(m, "path") }
+        let content = oss_map_get_str(m, "content")
+        let report = provide { ShieldRead.Inline(content) } {
+            try { scan_oss_shield_via_effect(file_path)? } catch {
+                ShieldError.ReadFailed { .. } => scan_oss_shield_pure(file_path, content),
+                ShieldError.NotFound { .. } => scan_oss_shield_pure(file_path, content),
             }
-            encode_oss_shield_report_json(err_report)
-        },
-        .Ok(m) => {
-            let fp1 = oss_map_get_str(m, "file_path")
-            let file_path = if !fp1.is_empty() { fp1 } else { oss_map_get_str(m, "path") }
-            let content = oss_map_get_str(m, "content")
-            let report = scan_oss_shield_pure(file_path, content)
-            encode_oss_shield_report_json(report)
-        },
+        }
+        encode_oss_shield_report_json(report)
     }
 }

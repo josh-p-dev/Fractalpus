@@ -33,7 +33,8 @@ _EXPECTED_PACKAGE_BLOOD = (
     "Package {\n"
     '    name: "fractalpus_quality_gates"\n'
     '    version: "0.1.0"\n'
-    "    caps: []\n"
+    '    entry: "fractalpus_quality_gates.main"\n'
+    "    caps: [.Clock, .Env, .Random, .Stdio]\n"
     "    test_caps: [.Clock, .Fs, .Env]\n"
     "}"
 )
@@ -61,9 +62,8 @@ def _run_blood(subcommand: str) -> subprocess.CompletedProcess[str]:
             "--db",
             _BLOOD_DB,
             subcommand,
-            "fractalpus-native/quality_gates",
         ],
-        cwd=str(_REPO_ROOT),
+        cwd=str(_QUALITY_GATES_DIR),
         capture_output=True,
         text=True,
         timeout=300,

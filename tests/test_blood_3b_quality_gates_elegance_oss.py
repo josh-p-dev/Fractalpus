@@ -103,10 +103,19 @@ def neg_exfil_db_dir() -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_package_blood_contract_zero_ambient_caps() -> None:
+def test_package_blood_contract_minimal_cli_caps() -> None:
     text = PACKAGE_BLOOD.read_text(encoding="utf-8")
     assert 'name: "fractalpus_quality_gates"' in text
-    assert re.search(r"\bcaps\s*:\s*\[\s*\]", text), f"Expected caps: [] in {PACKAGE_BLOOD}"
+    assert 'entry: "fractalpus_quality_gates.main"' in text
+    caps_match = re.search(r"\bcaps\s*:\s*\[([^\]]*)\]", text)
+    assert caps_match is not None, f"Expected explicit caps: [...] in {PACKAGE_BLOOD}"
+    assert caps_match.group(1).strip() == ".Clock, .Env, .Random, .Stdio", (
+        f"Expected minimal CLI caps [.Clock, .Env, .Random, .Stdio], got [{caps_match.group(1)}]"
+    )
+    for forbidden in (".Fs", ".Net", ".Process", ".FFI"):
+        assert forbidden not in caps_match.group(1), (
+            f"Forbidden runtime cap {forbidden} in {PACKAGE_BLOOD}"
+        )
     assert "test_caps: [.Clock, .Fs, .Env]" in text
 
 

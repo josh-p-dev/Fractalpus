@@ -460,7 +460,7 @@ priv fn parse_events_array(m: std.SecureMap<str, std.json.Value>, key: str) -> V
     out
 }
 
-priv fn push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+priv fn pc_push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
     if !first {
         out.push_byte(44u8)
     }
@@ -469,7 +469,7 @@ priv fn push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: s
     std.json.push_str(mut out, val)
 }
 
-priv fn push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+priv fn pc_push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
     if !first {
         out.push_byte(44u8)
     }
@@ -482,7 +482,7 @@ priv fn push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: 
     }
 }
 
-priv fn push_json_u64_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+priv fn pc_push_json_u64_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
     if !first {
         out.push_byte(44u8)
     }
@@ -494,8 +494,8 @@ priv fn push_json_u64_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: u
 priv fn format_json_error(msg: str) -> str {
     let out = std.bytes.Bytes.with_capacity(96u64)
     out.push_byte(123u8)
-    push_json_bool_kv(mut out, true, "ok", false)
-    push_json_str_kv(mut out, false, "error", msg)
+    pc_push_json_bool_kv(mut out, true, "ok", false)
+    pc_push_json_str_kv(mut out, false, "error", msg)
     out.push_byte(125u8)
     out.to_str() ?? "{\"ok\":false,\"error\":\"json_encode_error\"}"
 }
@@ -531,11 +531,11 @@ pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
             }
             first = false
             out.push_str("\"capsule\":{")
-            push_json_bool_kv(mut out, true, "valid", res.valid)
-            push_json_str_kv(mut out, false, "capsule_id", res.capsule_id)
-            push_json_str_kv(mut out, false, "computed_sha256", res.computed_sha256)
-            push_json_str_kv(mut out, false, "expected_sha256", res.expected_sha256)
-            push_json_str_kv(mut out, false, "reason", res.reason)
+            pc_push_json_bool_kv(mut out, true, "valid", res.valid)
+            pc_push_json_str_kv(mut out, false, "capsule_id", res.capsule_id)
+            pc_push_json_str_kv(mut out, false, "computed_sha256", res.computed_sha256)
+            pc_push_json_str_kv(mut out, false, "expected_sha256", res.expected_sha256)
+            pc_push_json_str_kv(mut out, false, "reason", res.reason)
             out.push_byte(125u8)
         }
 
@@ -557,10 +557,10 @@ pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
             }
             first = false
             out.push_str("\"merkle\":{")
-            push_json_bool_kv(mut out, true, "valid", merkle_valid)
-            push_json_str_kv(mut out, false, "computed_root", computed_root)
+            pc_push_json_bool_kv(mut out, true, "valid", merkle_valid)
+            pc_push_json_str_kv(mut out, false, "computed_root", computed_root)
             if !expected_root.is_empty() {
-                push_json_str_kv(mut out, false, "expected_root", expected_root)
+                pc_push_json_str_kv(mut out, false, "expected_root", expected_root)
             }
             out.push_byte(125u8)
         }
@@ -578,14 +578,14 @@ pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
             }
             first = false
             out.push_str("\"causal_diff\":{")
-            push_json_bool_kv(mut out, true, "identical", report.identical)
-            push_json_u64_kv(mut out, false, "left_count", report.left_count)
-            push_json_u64_kv(mut out, false, "right_count", report.right_count)
+            pc_push_json_bool_kv(mut out, true, "identical", report.identical)
+            pc_push_json_u64_kv(mut out, false, "left_count", report.left_count)
+            pc_push_json_u64_kv(mut out, false, "right_count", report.right_count)
             if report.first_divergence_seq is .Some(seq) {
-                push_json_u64_kv(mut out, false, "first_divergence_seq", seq)
+                pc_push_json_u64_kv(mut out, false, "first_divergence_seq", seq)
             }
-            push_json_str_kv(mut out, false, "left_root", report.left_root)
-            push_json_str_kv(mut out, false, "right_root", report.right_root)
+            pc_push_json_str_kv(mut out, false, "left_root", report.left_root)
+            pc_push_json_str_kv(mut out, false, "right_root", report.right_root)
             out.push_str(",\"diffs\":[")
             let dn = report.diffs.len()
             loop (di: u64 = 0u64) {
@@ -597,9 +597,9 @@ pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
                 }
                 let entry = report.diffs[di]
                 out.push_byte(123u8)
-                push_json_u64_kv(mut out, true, "seq", entry.seq)
-                push_json_str_kv(mut out, false, "kind", entry.kind)
-                push_json_str_kv(mut out, false, "detail", entry.detail)
+                pc_push_json_u64_kv(mut out, true, "seq", entry.seq)
+                pc_push_json_str_kv(mut out, false, "kind", entry.kind)
+                pc_push_json_str_kv(mut out, false, "detail", entry.detail)
                 out.push_byte(125u8)
                 continue(di + 1u64)
             }
@@ -609,7 +609,7 @@ pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
         if !first {
             out.push_byte(44u8)
         }
-        push_json_bool_kv(mut out, true, "ok", overall_ok)
+        pc_push_json_bool_kv(mut out, true, "ok", overall_ok)
         out.push_byte(125u8)
         out.to_str() ?? "{\"ok\":false,\"error\":\"json_encode_error\"}"
     }

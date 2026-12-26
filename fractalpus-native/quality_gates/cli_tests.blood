@@ -1,0 +1,244 @@
+namespace fractalpus_quality_gates
+
+priv fn test_join2(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn test_join3(a: str, b: str, c: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out.push(c)
+    out
+}
+
+priv fn test_make_long_fn_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"file_path\":\"src/long.py\",\"content\":\"def too_long(x):\\n")
+    loop (i: u64 = 0) {
+        if i >= 95 { break }
+        out.push_str("    x = x + 1\\n")
+        continue(i + 1)
+    }
+    out.push_str("    return x\\n\"}")
+    out.to_str() ?? "{}"
+}
+
+test "cli: version and --version" {
+    provide { std.sys.Random.Fixed } {
+        let v1 = dispatch_cli_subcommand("version", "")
+        let v2 = dispatch_cli_subcommand("--version", "")
+        assert v1 == v2
+        assert v1.contains("\"crate\":\"fractalpus_quality_gates\"")
+        assert v1.contains("\"version\":\"0.1.0\"")
+        assert v1.contains("\"blood\":\"0.0.23\"")
+    }
+}
+
+test "cli: anti-sandbag clean pass and positive detection" {
+    provide { std.sys.Random.Fixed } {
+        let clean = dispatch_cli_subcommand(
+            "anti-sandbag",
+            "{\"file_path\":\"src/ok.py\",\"content\":\"def run(items):\\n    return [i for i in items]\\n\"}",
+        )
+        assert clean.contains("\"passed\":true")
+        assert clean.contains("\"finding_count\":0")
+
+        let dirty = dispatch_cli_subcommand(
+            "anti-sandbag",
+            "{\"file_path\":\"src/bad.py\",\"content\":\"MAX_TABS = 4\\n\"}",
+        )
+        assert dirty.contains("\"passed\":false")
+        assert dirty.contains("\"INVENTED_PARALLEL_CAP\"")
+    }
+}
+
+test "cli: elegance clean pass and long function issue" {
+    provide { std.sys.Random.Fixed } {
+        let clean = dispatch_cli_subcommand(
+            "elegance",
+            "{\"file_path\":\"src/ok.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\"}",
+        )
+        assert clean.contains("\"passed\":true")
+        assert clean.contains("\"score\":100")
+
+        let long_out = dispatch_cli_subcommand("elegance", test_make_long_fn_json())
+        assert long_out.contains("\"passed\":false")
+        assert long_out.contains("\"function_too_long\"")
+    }
+}
+
+test "cli: oss-shield clean pass and secret/path detection" {
+    provide { std.sys.Random.Fixed } {
+        let clean = dispatch_cli_subcommand(
+            "oss-shield",
+            "{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 42\\n\"}",
+        )
+        assert clean.contains("\"passed\":true")
+        assert clean.contains("\"verdict\":\"ALLOW\"")
+
+        let fake_tok = test_join2("gh", "p_1234567890abcdef")
+        let local_path = test_join3("C:/", "Users/", "alice/secret.txt")
+        let dirty_json = "{\"file_path\":\"$local_path\",\"content\":\"token = '$fake_tok'\\n\"}"
+        let dirty = dispatch_cli_subcommand("oss-shield", dirty_json)
+        assert dirty.contains("\"passed\":false")
+        assert dirty.contains("\"verdict\":\"BLOCK\"")
+        assert dirty.contains("\"OSS_SECRET_GITHUB\"")
+        assert dirty.contains("\"OSS_PATH_LOCAL_USER\"")
+    }
+}
+
+test "cli: conformal-holdout clean pass and contamination detection" {
+    provide { std.sys.Random.Fixed } {
+        let clean = dispatch_cli_subcommand(
+            "conformal-holdout",
+            "{\"residuals\":[0.1,0.2,0.3,0.4,0.5],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.1,\"holdout_ids\":[\"eval_01\"],\"train_ids\":[\"train_01\"]}",
+        )
+        assert clean.contains("\"ok\":true")
+        assert clean.contains("\"clean\":true")
+        assert clean.contains("\"covered\":true")
+
+        let leaked = dispatch_cli_subcommand(
+            "conformal-holdout",
+            "{\"residuals\":[0.1,0.2,0.3],\"alpha\":0.1,\"point_pred\":0.0,\"observed_y\":0.0,\"holdout_ids\":[\"eval_01\"],\"train_ids\":[\"prefix_eval_01\"]}",
+        )
+        assert leaked.contains("\"ok\":true")
+        assert leaked.contains("\"clean\":false")
+        assert leaked.contains("\"leaked_count\":1")
+    }
+}
+
+test "cli: proof-causal valid and tamper detection" {
+    provide { std.sys.Random.Fixed } {
+        let digest = sha256_hex("hello-capsule")
+        let leaves: Vec<str> = ["a", "b"]
+        let root = merkle_root_hex(leaves)
+        let ok_json = "{\"capsule_id\":\"cap1\",\"payload\":\"hello-capsule\",\"expected_sha256\":\"$digest\",\"leaves\":[\"a\",\"b\"],\"expected_merkle_root\":\"$root\",\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
+        let ok_out = dispatch_cli_subcommand("proof-causal", ok_json)
+        assert ok_out.contains("\"ok\":true")
+        assert ok_out.contains("\"valid\":true")
+        assert ok_out.contains("\"identical\":true")
+
+        let bad_json = "{\"capsule_id\":\"cap1\",\"payload\":\"tampered\",\"expected_sha256\":\"$digest\",\"leaves\":[\"a\",\"b\"],\"expected_merkle_root\":\"$root\",\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h2\",\"outcome\":\"ok\"}]}"
+        let bad_out = dispatch_cli_subcommand("proof-causal", bad_json)
+        assert bad_out.contains("\"ok\":false")
+        assert bad_out.contains("\"valid\":false")
+        assert bad_out.contains("\"identical\":false")
+    }
+}
+
+test "cli: all with nested per-gate objects (pass and one-fail)" {
+    provide { std.sys.Random.Fixed } {
+        let digest = sha256_hex("nested-ok")
+        let pass_json = "{\"anti_sandbag\":{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 1\\n\"},\"elegance\":{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 1\\n\"},\"oss_shield\":{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 1\\n\"},\"conformal_holdout\":{\"residuals\":[0.1,0.2,0.3],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.0,\"holdout_ids\":[\"h1\"],\"train_ids\":[\"t1\"]},\"proof_causal\":{\"capsule_id\":\"c1\",\"payload\":\"nested-ok\",\"expected_sha256\":\"$digest\"}}"
+        let pass_out = dispatch_cli_subcommand("all", pass_json)
+        assert pass_out.starts_with("{\"ok\":true,")
+        assert pass_out.contains("\"anti_sandbag\":")
+        assert pass_out.contains("\"elegance\":")
+        assert pass_out.contains("\"oss_shield\":")
+        assert pass_out.contains("\"conformal_holdout\":")
+        assert pass_out.contains("\"proof_causal\":")
+
+        let fail_json = "{\"anti_sandbag\":{\"file_path\":\"src/bad.py\",\"content\":\"MAX_TABS = 2\\n\"},\"elegance\":{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 1\\n\"},\"oss_shield\":{\"file_path\":\"src/ok.py\",\"content\":\"def f():\\n    return 1\\n\"},\"conformal_holdout\":{\"residuals\":[0.1,0.2],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.0,\"holdout_ids\":[\"h1\"],\"train_ids\":[\"t1\"]},\"proof_causal\":{\"capsule_id\":\"c1\",\"payload\":\"nested-ok\",\"expected_sha256\":\"$digest\"}}"
+        let fail_out = dispatch_cli_subcommand("all", fail_json)
+        assert fail_out.starts_with("{\"ok\":false,")
+    }
+}
+
+test "cli: all with flat payload fields" {
+    provide { std.sys.Random.Fixed } {
+        let flat = "{\"file_path\":\"src/flat.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\",\"residuals\":[0.1,0.2,0.3],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.0,\"holdout_ids\":[\"h1\"],\"train_ids\":[\"t1\"]}"
+        let out = dispatch_cli_subcommand("all", flat)
+        assert out.starts_with("{\"ok\":true,")
+        assert out.contains("\"anti_sandbag\":")
+        assert out.contains("\"proof_causal\":")
+    }
+}
+
+test "cli: all fails closed on invalid empty and non-object json" {
+    provide { std.sys.Random.Fixed } {
+        let r1 = run_all_gates_json_payload("")
+        let r2 = run_all_gates_json_payload("{not-json")
+        let r3 = run_all_gates_json_payload("[1, 2, 3]")
+        assert r1 == "{\"ok\":false,\"error\":\"invalid_json\"}"
+        assert r2 == "{\"ok\":false,\"error\":\"invalid_json\"}"
+        assert r3 == "{\"ok\":false,\"error\":\"invalid_json\"}"
+    }
+}
+
+test "cli: unknown subcommand returns structured error" {
+    provide { std.sys.Random.Fixed } {
+        let out = dispatch_cli_subcommand("bogus-cmd", "{}")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"error\":\"unknown_subcommand\"")
+        assert out.contains("\"subcommand\":\"bogus-cmd\"")
+    }
+}
+
+test "cli: in-process latency benchmark under 3ms/5ms over N=50 iterations" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let iters: u64 = 50
+        let sb_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def execute_wave(tasks):\\n    # #unlimited parallelism\\n    return [t.run() for t in tasks]\\n\"}"
+        let el_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\"}"
+        let os_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def greet(name):\\n    return 'hello ' + name\\n\"}"
+        let ch_payload = "{\"residuals\":[0.1,0.2,0.3,0.4,0.5],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.1,\"holdout_ids\":[\"hold_a\"],\"train_ids\":[\"train_b\"]}"
+        let pc_digest = sha256_hex("bench-capsule")
+        let pc_payload = "{\"capsule_id\":\"c1\",\"payload\":\"bench-capsule\",\"expected_sha256\":\"$pc_digest\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
+
+        let t0 = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= iters { break }
+            let out = scan_sandbag_json_payload(sb_payload)
+            assert out.contains("\"passed\":true")
+            continue(i + 1)
+        }
+        let sb_avg = (std.sys.Clock.now() - t0) / iters
+        assert sb_avg < 3000000
+
+        let t1 = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= iters { break }
+            let out = score_elegance_json_payload(el_payload)
+            assert out.contains("\"passed\":true")
+            continue(i + 1)
+        }
+        let el_avg = (std.sys.Clock.now() - t1) / iters
+        assert el_avg < 5000000
+
+        let t2 = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= iters { break }
+            let out = scan_oss_shield_json_payload(os_payload)
+            assert out.contains("\"passed\":true")
+            continue(i + 1)
+        }
+        let os_avg = (std.sys.Clock.now() - t2) / iters
+        assert os_avg < 5000000
+
+        let t3 = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= iters { break }
+            let out = check_conformal_holdout_json_payload(ch_payload)
+            assert out.contains("\"ok\":true")
+            continue(i + 1)
+        }
+        let ch_avg = (std.sys.Clock.now() - t3) / iters
+        assert ch_avg < 5000000
+
+        let t4 = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= iters { break }
+            let out = verify_proof_causal_json_payload(pc_payload)
+            assert out.contains("\"ok\":true")
+            continue(i + 1)
+        }
+        let pc_avg = (std.sys.Clock.now() - t4) / iters
+        assert pc_avg < 5000000
+
+        let bench = run_bench_json()
+        assert bench.contains("\"ok\":true")
+        assert bench.contains("\"iterations\":50")
+        assert bench.contains("\"gates\":{")
+    }
+}

@@ -2,7 +2,7 @@
 
 Verifies `fractalpus-native/quality_gates` (`conformal_holdout.blood` and
 `proof_causal.blood`) with zero mock tautologies and zero @pytest.mark.skip stubs:
-  1. Static Safety & Manifest Audits (exact 6-line `package.blood`, zero
+  1. Static Safety & Manifest Audits (exact 7-line `package.blood`, zero
      `std.Unsafe`, zero `std.crypto`/`pkg/merkle`/`pkg/jwt`/`pkg/tls`,
      zero unseeded maps, `std.SecureMap` in both implementation modules).
   2. Live Blood v0.0.23 Compiler, Lint (0 findings) & Test Suite Gate
@@ -42,7 +42,8 @@ EXPECTED_MANIFEST_LINES: list[str] = [
     "Package {",
     '    name: "fractalpus_quality_gates"',
     '    version: "0.1.0"',
-    "    caps: []",
+    '    entry: "fractalpus_quality_gates.main"',
+    "    caps: [.Clock, .Env, .Random, .Stdio]",
     "    test_caps: [.Clock, .Fs, .Env]",
     "}",
 ]
@@ -300,7 +301,7 @@ def _py_diff_causal_logs(
 
 
 def test_quality_gates_manifest_exact_contract() -> None:
-    """`package.blood` must match the exact 6-line zero-capability contract."""
+    """`package.blood` must match the exact 7-line zero-capability contract."""
     manifest_path = QUALITY_GATES_DIR / "package.blood"
     assert manifest_path.is_file(), f"Missing manifest: {manifest_path}"
     raw_lines = manifest_path.read_text(encoding="utf-8").splitlines()

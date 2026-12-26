@@ -1,11 +1,7 @@
 """Antigravity PreInvocation hook: quantitative shift-staleness watchdog (pure Python stdlib).
 
-Clean separation of alert ownership (zero double-nagging with `pcp_recovery_hook.py`):
-  - `pcp_recovery_hook.py` is the SOLE owner of compaction recovery (`CHECKPOINT #1`) and
-    compaction-driven shift rotation (`CHECKPOINT #2+` `[SHIFT_ROTATION_TRIGGER]`).
-  - `shift_staleness_guard.py` runs strictly at turn start (`invocationNum == 0`) and owns
-    non-compaction staleness signals (strictly real context-load signals — NEVER wall-clock age,
-    so idle/overnight/quota-paused conversations never false-trigger rotation!):
+The PCP recovery hook owns recovery messages. This guard enforces the L0/L1
+rotation threshold at turn start and before tools, alongside these signals:
       1. `initialNumSteps` (`yellow_steps` / `red_steps`)
       2. Transcript byte size (`yellow_transcript_mb` / `red_transcript_mb`)
       3. Hard Red compaction emergency ceiling (`red_compactions`, default >= 4) using exact
@@ -14,6 +10,7 @@ Clean separation of alert ownership (zero double-nagging with `pcp_recovery_hook
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -22,7 +19,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 _HOOKS_DIR = Path(__file__).resolve().parent
 
@@ -53,9 +50,30 @@ except ImportError:
     _shell_split = _load_sibling_module("_shell_split")
 
 config_loader = _hook_envelope.load_script_module("config_loader")
-pcp_engine = _hook_envelope.load_script_module("pcp_engine")
 
-DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
+
+def _with_config_fallback(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Retry PCP without user configuration, keeping workspace tier overrides.
+
+    PCP reads configuration even during import and has no user_config_path
+    argument. Scope its override to the failed call in this hook process.
+    """
+    try:
+        return func(*args, **kwargs)
+    except (OSError, ValueError):
+        key = "FRACTALPUS_USER_CONFIG"
+        previous = os.environ.get(key)
+        os.environ[key] = os.devnull
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
+pcp_engine = _with_config_fallback(_hook_envelope.load_script_module, "pcp_engine")
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
@@ -74,13 +92,13 @@ _ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])CURRENT\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])MISSION\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])bus_directory\.json$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])SHIFT_HANDOFF\.(?:md|json)$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])SHIFT_HANDOFF\.(?:md|json|txt)$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])HANDOFF_ACK\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])brief\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])[^/\\]+_brief\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])DONE\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])deliverable\.md$", re.IGNORECASE),
-    re.compile(r"\.fractalpus_shift_state", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.fractalpus_shift_state\.json$", re.IGNORECASE),
 )
 
 
@@ -99,15 +117,39 @@ def _safe_nonneg_int(val: Any) -> int:
         return 0
 
 
+@contextmanager
+def _state_lock(sf: Path, timeout: float = 0.5) -> Iterator[None]:
+    """Unlike the best-effort envelope lock, never enter unlocked on timeout."""
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with sf.with_suffix(".json.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+        else:
+            import fcntl
+        while True:
+            try:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shift state busy") from exc
+                time.sleep(0.01)
+        yield  # Closing the descriptor releases the OS lock, including on errors.
+
+
 def _load_state_file(sf: Path) -> dict[str, Any]:
     try:
-        if sf.is_file():
-            loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                return loaded
-    except Exception:
-        pass
-    return {}
+        loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError("invalid shift state")
+    return loaded
 
 
 def _update_entry_telemetry(
@@ -137,7 +179,8 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     try:
-        result = pcp_engine.resolve_shift_card(
+        result = _with_config_fallback(
+            pcp_engine.resolve_shift_card,
             conversation_id=conv_id,
             artifact_dir=art_path,
             cwd=cwd,
@@ -152,7 +195,7 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
     except Exception:
         pass
     try:
-        raw_cfg = config_loader.load_config(cwd)
+        raw_cfg = _with_config_fallback(config_loader.load_config, cwd)
         idef = raw_cfg.get("interactive_defaults") if isinstance(raw_cfg, dict) else None
         if isinstance(idef, dict):
             norm = config_loader.normalize_shift_budget_level(idef.get("level"))
@@ -164,7 +207,11 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
 
 
 def _load_thresholds(cwd: str | None, level: str | None = None) -> dict[str, float]:
-    thresholds = dict(config_loader.resolve_shift_budgets(cwd, level=level))
+    try:
+        cfg = _with_config_fallback(config_loader.load_config, cwd)
+    except (OSError, ValueError):
+        cfg = {}  # Built-in budgets, including the defaults for this tier.
+    thresholds = config_loader.resolve_shift_budgets(cfg=cfg, level=level)
     for k, default_val in _EXTRA_BUDGET_DEFAULTS.items():
         thresholds.setdefault(k, default_val)
     return thresholds
@@ -188,8 +235,11 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     cid = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "").strip()
     if cid:
         c = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-        if c.is_file():
-            return str(c)
+        try:
+            if c.is_file():
+                return str(c)
+        except OSError:
+            pass  # An inaccessible home directory must not bypass the step gate.
     return p if isinstance(p, str) and p.strip() else None
 
 
@@ -213,21 +263,13 @@ def _state_path(payload: dict[str, Any]) -> Path:
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps(data, indent=2) + "\n")
-            os.replace(tmp, str(path))
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def _inspect_transcript(
@@ -400,8 +442,7 @@ def evaluate_staleness(
     elif size_mb >= thresholds["yellow_transcript_mb"]:
         yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['yellow_transcript_mb']:.1f}MB")
 
-    # Note: Yellow compaction rotation (CP#2+) is owned solely by `pcp_recovery_hook.py`
-    # so there is zero hook-ordering double-alert race. Watchdog only enforces hard Red ceiling!
+    # The shared shift evaluation also applies the lower PCP limit for L0/L1.
     comp = transcript_stats.get("compactions", 0.0)
     if comp >= thresholds["red_compactions"]:
         red_reasons.append(f"compactions={int(comp)} >= {int(thresholds['red_compactions'])}")
@@ -431,7 +472,7 @@ def _is_allowed_handoff_file(file_path: str) -> bool:
     """Check if the target path is an explicitly allowed handoff or continuity file."""
     if not file_path or not str(file_path).strip():
         return False
-    norm = str(file_path).replace("\\", "/").strip()
+    norm = os.path.normpath(file_path.replace("\\", "/").strip())
     for pat in _ALLOWED_FILE_PATTERNS:
         if pat.search(norm):
             return True
@@ -467,6 +508,19 @@ _LAUNCH_ONE_BOOL_FLAGS = frozenset({
 })
 
 
+def _python_target_index(tokens: list[str]) -> int:
+    """Skip only a real Python launcher and known interpreter flags, never -c or -m."""
+    exe = _basename_lower(_shell_split.strip_shell_quotes(tokens[0]))
+    if not _PYTHON_EXE_RE.fullmatch(exe):
+        return 0
+    idx = 1
+    if exe in ("py", "py.exe") and idx < len(tokens) and _PY_VERSION_FLAG_RE.fullmatch(tokens[idx]):
+        idx += 1
+    while idx < len(tokens) and _PYTHON_SAFE_FLAG_RE.fullmatch(tokens[idx]):
+        idx += 1
+    return idx
+
+
 def _extract_fractalpus_cli_args(segment: str) -> list[tuple[str, str]] | None:
     """Return `(raw, unquoted)` args after `fractalpus` / `python -m fractalpus`, or None."""
     tokens, ok = _shell_split.tokenize_shell_segment(segment)
@@ -477,12 +531,8 @@ def _extract_fractalpus_cli_args(segment: str) -> list[tuple[str, str]] | None:
 
     if exe_base in ("fractalpus", "fractalpus.exe"):
         return pairs[1:]
-    if _PYTHON_EXE_RE.match(exe_base):
-        idx = 1
-        if exe_base in ("py", "py.exe") and idx < len(pairs) and _PY_VERSION_FLAG_RE.match(pairs[idx][1]):
-            idx += 1
-        while idx < len(pairs) and _PYTHON_SAFE_FLAG_RE.match(pairs[idx][1]):
-            idx += 1
+    idx = _python_target_index(tokens)
+    if idx:
         if (
             idx + 1 < len(pairs)
             and pairs[idx][0] == "-m"
@@ -563,15 +613,22 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
 def _is_allowed_command_segment(segment: str) -> bool:
     """Validate a single command segment against safe inspection/rotation allowlist."""
     seg = segment.strip()
-    if not seg:
-        return True
+    if not seg or any(op in seg for op in ("<", ">", "|", "$(", "`")):
+        return False
 
-    # 1. git status, diff, rev-parse, branch, log
-    if re.match(r"^git(?:\.exe)?\s+(?:--?[a-zA-Z0-9_=-]+\s+)*(status|diff|rev-parse|branch|log)(?:\s+.*)?$", seg, re.IGNORECASE):
-        return True
+    tokens, ok = _shell_split.tokenize_shell_segment(seg)
+    if not ok or not tokens:
+        return False
+    # Git can redirect output itself, even with shell redirection disabled.
+    if re.match(r"^git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks)\s+)*(status|diff|rev-parse|branch|log)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return not any(
+            token.replace('"', "").replace("'", "").lower().startswith(("--out", "--ext-diff"))
+            for token in tokens
+        )
 
     # 2. sync_github_board_status.py
-    if re.search(r"sync_github_board_status\.py", seg, re.IGNORECASE):
+    idx = _python_target_index(tokens)
+    if idx < len(tokens) and _basename_lower(_shell_split.strip_shell_quotes(tokens[idx])) == "sync_github_board_status.py":
         return True
 
     # 3. gh issue list, view, comment
@@ -655,9 +712,12 @@ def _has_unquoted_single_ampersand(segment: str) -> bool:
 
 def _is_allowed_command(command: str) -> bool:
     """Ensure every segment of a compound command (split by &&, ;, ||, |, &, \n) is allowlisted."""
-    if not command or not command.strip():
-        return True
+    # Reject pipelines before splitting removes the operator, even between two allowed tools.
+    if not command or not command.strip() or re.search(r"(?<!\|)\|(?!\|)", command):
+        return False
     parts = _shell_split.split_shell_segments(command)
+    if not parts:
+        return False
     for part in parts:
         _, ok = _shell_split.tokenize_shell_segment(part)
         if not ok:
@@ -669,84 +729,62 @@ def _is_allowed_command(command: str) -> bool:
     return True
 
 
-def get_live_staleness_status(
-    payload: dict[str, Any],
-    now: float | None = None,
-) -> tuple[str, list[str]]:
-    """Read-only fast-path live staleness status: returns `(zone, reasons)` (fail-open to green).
+_ZONE_RANK = {"green": 0, "yellow": 1, "red": 2}
 
-    Considers `max(payload_steps, persisted_max_steps)`, real transcript `real_turns`,
-    `size_mb`, `context_pct`, and `compactions` (including `pcp_rotation_compactions` for L0/L1).
-    """
-    try:
-        if not isinstance(payload, dict):
-            return "green", []
-        now_ts = time.time() if now is None else now
-        payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
-        caller_level = _resolve_conversation_level(payload)
-        thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
 
-        conv_id = _resolve_conv_id(payload)
-        sf = _state_path(payload)
+def _evaluate_shift(
+    payload: dict[str, Any], now: float | None = None, *, turn_start: bool = False,
+) -> tuple[str, list[str], str, bool]:
+    """Persist one decision. Only turn starts consume the YELLOW reminder."""
+    tier = _resolve_conversation_level(payload)
+    thresholds = _load_thresholds(payload.get("cwd"), level=tier)
+    cid = _resolve_conv_id(payload)
+    sf = _state_path(payload)
+    tr_path = _find_transcript_path(payload)
+    steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count"))
+
+    with _state_lock(sf):
         state = _load_state_file(sf)
-        raw_entry = state.get(conv_id)
-        entry: dict[str, Any] = dict(raw_entry) if isinstance(raw_entry, dict) else {"level": "green"}
-
-        eff_steps = max(payload_steps, _safe_nonneg_int(entry.get("max_steps")))
-        tr_path = _find_transcript_path(payload)
-        scan_meta = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
-
-        # Fast-path cache check: avoid re-reading transcript if unchanged in size & mtime.
-        tstats: dict[str, float] | None = None
-        if tr_path:
-            p = Path(tr_path)
-            if p.is_file():
-                try:
-                    st = p.stat()
-                    same_tr = str(scan_meta.get("transcript_path") or "") == tr_path
-                    if (
-                        same_tr
-                        and int(scan_meta.get("turns_offset") or -1) == st.st_size
-                        and entry.get("last_zone") in ("green", "yellow", "red")
-                        and eff_steps == _safe_nonneg_int(entry.get("max_steps"))
-                    ):
-                        zone = str(entry["last_zone"])
-                        reasons = [str(r) for r in (entry.get("last_reasons") or []) if str(r).strip()]
-                        if str(entry.get("level") or "").lower() == "red" and zone != "red":
-                            zone = "red"
-                            if not reasons:
-                                reasons = ["persisted_state=red"]
-                        pcp_rot = thresholds.get("pcp_rotation_compactions", 2.0)
-                        comp = _safe_nonneg_int(entry.get("compactions"))
-                        if caller_level in ("L0", "L1") and comp >= pcp_rot and zone != "red":
-                            zone = "red"
-                            reasons = [f"compactions={comp} >= {int(pcp_rot)}", *reasons]
-                        return zone, reasons
-                except OSError:
-                    pass
-        if tstats is None:
-            tstats, _ = _inspect_transcript(tr_path, now_ts, entry)
-
+        entry = state.setdefault(cid, {})
+        stats, scan = _inspect_transcript(tr_path, time.time() if now is None else now, entry)
+        entry["scan"] = scan
+        steps = max(steps, _safe_nonneg_int(entry.get("max_steps")))
         zone, reasons = evaluate_staleness(
-            initial_num_steps=eff_steps,
-            transcript_stats=tstats,
-            thresholds=thresholds,
+            initial_num_steps=steps, transcript_stats=stats, thresholds=thresholds,
         )
-        if str(entry.get("level") or "").strip().lower() == "red" and zone != "red":
+        comp = int(stats["compactions"])
+        limit = thresholds.get("pcp_rotation_compactions", 2.0)
+        if tier in ("L0", "L1") and comp >= limit and zone != "red":
             zone = "red"
-            if not reasons:
-                prev_reasons = entry.get("last_reasons")
-                reasons = [str(r) for r in prev_reasons if str(r).strip()] if isinstance(prev_reasons, list) else []
-                if not reasons:
-                    reasons = ["persisted_state=red"]
-        comp = int(tstats.get("compactions") or 0)
-        pcp_rot = thresholds.get("pcp_rotation_compactions", 2.0)
-        if caller_level in ("L0", "L1") and comp >= pcp_rot and zone != "red":
-            zone = "red"
-            reasons = [f"compactions={comp} >= {int(pcp_rot)}", *reasons]
+            reasons.insert(0, f"compactions={comp} >= {int(limit)}")
+
+        # The prefix fingerprint advances on append. Preserve high-water marks
+        # for the whole conversation, even when the transcript is omitted.
+        for field in ("level", "last_zone"):
+            previous = str(entry.get(field)).lower()
+            if _ZONE_RANK.get(previous, 0) > _ZONE_RANK[zone]:
+                zone = previous
+                reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
+
+        emit = zone == "red"
+        if turn_start and zone == "yellow" and entry.get("yellow_compaction_epoch") != comp:
+            entry["yellow_compaction_epoch"] = comp
+            emit = True
+        entry["level"] = zone
+        _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
+        _atomic_write(sf, state)
+        return zone, reasons, tier, emit
+
+
+def get_live_staleness_status(
+    payload: dict[str, Any], now: float | None = None,
+) -> tuple[str, list[str]]:
+    """Share the enforcement decision without consuming a turn-start reminder."""
+    try:
+        zone, reasons, _, _ = _evaluate_shift(payload, now)
         return zone, reasons
     except Exception:
-        return "green", []
+        return "unknown", []
 
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -762,45 +800,11 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
     tool_name_lower = tool_name.lower()
 
-    caller_level = _resolve_conversation_level(payload)
-    thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
-
-    conv_id = _resolve_conv_id(payload)
-    sf = _state_path(payload)
-    state = _load_state_file(sf)
-
-    entry = state.get(conv_id)
-    if not isinstance(entry, dict):
-        entry = {"level": "green"}
-
-    tr_path = _find_transcript_path(payload)
-    payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
-    eff_steps = max(_safe_nonneg_int(entry.get("max_steps")), payload_steps)
-    now_ts = time.time()
-    tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
-    entry["scan"] = scan_meta
-
-    level, reasons = evaluate_staleness(
-        initial_num_steps=eff_steps,
-        transcript_stats=tstats,
-        thresholds=thresholds,
-    )
-    prev_level = str(entry.get("level") or "green").strip().lower()
-    if level != "red" and prev_level == "red":
-        level = "red"
-        if not reasons:
-            prev_reasons = entry.get("last_reasons")
-            if isinstance(prev_reasons, list) and prev_reasons:
-                reasons = [str(r) for r in prev_reasons if str(r).strip()]
-            else:
-                reasons = ["persisted_state=red"]
-
-    rank = {"green": 0, "yellow": 1, "red": 2}
-    if rank.get(level, 0) > rank.get(prev_level, 0):
-        entry["level"] = level
-    _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
-    state[conv_id] = entry
-    _atomic_write(sf, state)
+    try:
+        level, reasons, _, _ = _evaluate_shift(payload)
+    except (OSError, ValueError):
+        # A busy or unreadable state cannot authorize product work.
+        level, reasons = "red", ["shift state unavailable"]
 
     if level != "red":
         return {}
@@ -840,26 +844,16 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         "multi_replace_file_content",
         "write_to_file",
     ):
-        target_path = (
-            tool_args.get("Path")
-            or tool_args.get("path")
-            or tool_args.get("file_path")
-            or tool_args.get("filePath")
-            or tool_args.get("target_path")
-            or ""
-        )
-        if _is_allowed_handoff_file(str(target_path)):
+        keys = ("TargetFile", "target_file", "Path", "path", "file_path", "filePath", "target_path")
+        targets = [tool_args[key] for key in keys if key in tool_args]
+        if targets and all(isinstance(path, str) and _is_allowed_handoff_file(path) for path in targets):
             return {}
 
     # 7. Safe command execution
-    if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd"):
-        cmd = (
-            tool_args.get("CommandLine")
-            or tool_args.get("command")
-            or tool_args.get("cmd")
-            or ""
-        )
-        if _is_allowed_command(str(cmd)):
+    if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd", "terminal"):
+        keys = ("CommandLine", "command", "cmd", "script", "Script")
+        commands = [tool_args[key] for key in keys if key in tool_args]
+        if commands and all(isinstance(cmd, str) and _is_allowed_command(cmd) for cmd in commands):
             return {}
 
     # Hard block everything else at RED
@@ -887,70 +881,9 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     if int(payload.get("invocationNum") or 0) != 0:
         return {}
-    now_ts = time.time() if now is None else now
-    payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
-    caller_level = _resolve_conversation_level(payload)
-    thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
-
-    conv_id = _resolve_conv_id(payload)
-    sf = _state_path(payload)
-    state = _load_state_file(sf)
-
-    entry = state.get(conv_id)
-    if not isinstance(entry, dict):
-        entry = {"level": "green"}
-
-    eff_steps = max(_safe_nonneg_int(entry.get("max_steps")), payload_steps)
-    tr_path = _find_transcript_path(payload)
-    tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
-    entry["scan"] = scan_meta
-
-    level, reasons = evaluate_staleness(initial_num_steps=eff_steps, transcript_stats=tstats, thresholds=thresholds)
-    comp = int(tstats.get("compactions") or 0)
-    pcp_rot_cp = thresholds.get("pcp_rotation_compactions", 2.0)
-    prev = str(entry.get("level") or "green").strip().lower()
-    rank = {"green": 0, "yellow": 1, "red": 2}
-
-    # Once a shift hits RED, persist RED monotonically so compaction or omitted steps never clear it.
-    if level == "red" or prev == "red":
-        if level != "red":
-            prev_reasons = entry.get("last_reasons")
-            reasons = [str(r) for r in prev_reasons if str(r).strip()] if isinstance(prev_reasons, list) else reasons
-            if not reasons:
-                reasons = ["persisted_state=red"]
-        emit_level = "red"
-        entry["level"] = "red"
-    elif caller_level in ("L0", "L1") and comp >= pcp_rot_cp:
-        # L0/L1 past pcp_rotation_compactions: re-emit concise RED rotation banner on every turn start
-        # so compaction never erases the rotation trigger, while keeping evaluate_staleness() ownership clean.
-        emit_level = "red"
-        reasons = [f"compactions={comp} >= {int(pcp_rot_cp)}", *reasons]
-    elif level == "yellow":
-        prev_yellow_epoch = entry.get("yellow_compaction_epoch")
-        if prev == "yellow" and prev_yellow_epoch == comp:
-            _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
-            state[conv_id] = entry
-            _atomic_write(sf, state)
-            return {}
-        emit_level = "yellow"
-        if rank.get(level, 0) > rank.get(prev, 0):
-            entry["level"] = "yellow"
-        entry["yellow_compaction_epoch"] = comp
-    else:
-        _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
-        state[conv_id] = entry
-        _atomic_write(sf, state)
+    emit_level, reasons, caller_level, emit = _evaluate_shift(payload, now, turn_start=True)
+    if not emit:
         return {}
-
-    _update_entry_telemetry(
-        entry,
-        eff_steps=eff_steps,
-        tstats=tstats,
-        zone="red" if emit_level == "red" else level,
-        reasons=reasons,
-    )
-    state[conv_id] = entry
-    _atomic_write(sf, state)
 
     tag = "RED — SHIFT ROTATION REQUIRED" if emit_level == "red" else "YELLOW — PREPARE SHIFT HANDOFF"
     msg = (
@@ -1032,6 +965,23 @@ def _run_self_test() -> int:
             "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "app.py")}},
         })
         assert ptu_block.get("decision") == "deny", f"Expected RED hard-block with omitted initialNumSteps: {ptu_block}"
+        # -I ignores PYTHONIOENCODING. Force strict cp1252 on the actual CLI
+        # stream so a non-encodable tool name cannot silently turn into {}.
+        import subprocess
+
+        unicode_tool = "edit_\u6587\u4ef6"
+        denial = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c",
+             "import runpy,sys; sys.stdout.reconfigure(encoding='cp1252', errors='strict'); "
+             "runpy.run_path(sys.argv[1], run_name='__main__')", str(Path(__file__).resolve())],
+            input=json.dumps({
+                "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr), "toolCall": {"name": unicode_tool, "args": {}},
+            }).encode("ascii"),
+            cwd=td, capture_output=True, timeout=10, check=True,
+        )
+        decoded = json.loads(denial.stdout.decode("ascii"))
+        assert decoded.get("decision") == "deny" and unicode_tool in decoded["reason"], decoded
         assert handle_pre_tool_use({
             "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
             "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / ".ops" / "bus_directory.json")}},
@@ -1153,7 +1103,7 @@ def _run_self_test() -> int:
         ci_l1 = config_loader.resolve_shift_budgets(cfg={"shift_budgets": {"yellow_turns": 60, "by_level": {"l0": {"yellow_turns": 250}}}}, level="l1")
         assert ci_l1["yellow_turns"] == 60.0, ci_l1
 
-    print("PASS: all shift_staleness_guard checks verified (persisted max_steps, RED re-emission, live status, handoff allowlist, micro-step immunity, Red CP ceiling, debounce, per-tier by_level overrides).")
+    print("PASS: all shift_staleness_guard checks verified (cp1252 Unicode denial, persisted max_steps, RED re-emission, live status, handoff allowlist, micro-step immunity, Red CP ceiling, debounce, per-tier by_level overrides).")
     return 0
 
 
@@ -1170,12 +1120,10 @@ def main() -> None:
         raise SystemExit(_run_self_test())
     try:
         payload = _hook_envelope.read_stdin_json(default=None)
-        if not payload:
-            _hook_envelope.emit_response({})
-            return
-        _hook_envelope.emit_response(handle_payload(payload))
+        response = handle_payload(payload) if payload else {}
     except Exception:
-        _hook_envelope.emit_response({})
+        response = {}
+    print(json.dumps(response, ensure_ascii=True), flush=True)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,62 @@ def _run_dispatcher_isolated(
     return json.loads(out) if out else {}
 
 
+@pytest.fixture
+def red_tool_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.delenv("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", raising=False)
+    _write_repo_shift_config(tmp_path)
+    return {
+        "conversationId": "red-allowlist",
+        "level": "L2",
+        "initialNumSteps": 500,
+        "cwd": str(tmp_path),
+        "artifactDirectoryPath": str(tmp_path / "art"),
+        "transcriptPath": str(_write_transcript(tmp_path / "transcript.jsonl", turns=1)),
+    }
+
+
+@pytest.mark.parametrize("tool", [
+    "powershell", "pwsh", "shell", "cmd", "bash", "run_command", "execute_command", "terminal",
+])
+def test_red_command_aliases_require_safe_command(red_tool_payload: dict[str, Any], tool: str) -> None:
+    def check(args: dict[str, Any]) -> dict[str, Any]:
+        return ssg.handle_pre_tool_use({**red_tool_payload, "toolCall": {"name": tool, "args": args}})
+
+    assert disp._is_deny_response(check({}))
+    assert disp._is_deny_response(check({"command": "git status", "script": "pytest -q"}))
+    for key in ("CommandLine", "command", "cmd", "script", "Script"):
+        assert check({key: "git status"}) == {}
+        for command in ("", "  ", "pytest -q"):
+            assert disp._is_deny_response(check({key: command})), (tool, key, command)
+
+
+def test_red_shell_operators_and_board_invocation(red_tool_payload: dict[str, Any], tmp_path: Path) -> None:
+    for command in (
+        "git status > product.py", "git status >> product.py", "git status | git log",
+        "git status < product.py", "git status 2>&1", "echo sync_github_board_status.py",
+        "git diff --output=product.py", "git log --output product.py",
+        "python other.py sync_github_board_status.py", "python -c sync_github_board_status.py",
+    ):
+        payload = {**red_tool_payload, "toolCall": {"name": "powershell", "args": {"script": command}}}
+        assert disp._is_deny_response(_run_dispatcher_isolated(payload, cwd=tmp_path)), command
+    for command in ("python -B scripts/sync_github_board_status.py --help", "./sync_github_board_status.py"):
+        payload = {**red_tool_payload, "toolCall": {"name": "run_command", "args": {"command": command}}}
+        assert ssg.handle_pre_tool_use(payload) == {}
+
+
+def test_red_canonical_continuity_targets(red_tool_payload: dict[str, Any]) -> None:
+    def check(args: dict[str, str]) -> dict[str, Any]:
+        return ssg.handle_pre_tool_use({**red_tool_payload, "toolCall": {"name": "write_to_file", "args": args}})
+
+    for key in ("TargetFile", "target_file", "Path", "path", "file_path", "filePath", "target_path"):
+        for target in (".ops/CURRENT.md", "SHIFT_HANDOFF.md", "SHIFT_HANDOFF.json", "SHIFT_HANDOFF.txt"):
+            assert check({key: target}) == {}, (key, target)
+        for target in (".fractalpus_shift_state/../product.py", r".fractalpus_shift_state\..\product.py",
+                       ".fractalpus_shift_state_backup.py", "SHIFT_HANDOFF.txt.py"):
+            assert disp._is_deny_response(check({key: target})), (key, target)
+    assert disp._is_deny_response(check({"Path": ".ops/CURRENT.md", "TargetFile": "product.py"}))
+
+
 # ---------------------------------------------------------------------------
 # Root Cause 1: Live pulse zone (never hardcoded GREEN at YELLOW/RED)
 # ---------------------------------------------------------------------------
@@ -284,6 +341,56 @@ def test_pre_invocation_reemits_red_every_turn_and_debounces_yellow_per_epoch(tm
 # ---------------------------------------------------------------------------
 # Root Causes 2 & 3: PreToolUse hard-block through dispatcher under -I -S -B
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tier", ["L0", "L1"])
+def test_compaction_alone_blocks_omitted_step_edit(tmp_path: Path, tier: str) -> None:
+    _write_repo_shift_config(tmp_path, {"pcp_rotation_compactions": 1})
+    payload = {
+        "level": tier, "cwd": str(tmp_path), "conversationId": "compact",
+        "artifactDirectoryPath": str(tmp_path / "art"),
+        "transcriptPath": str(_write_transcript(tmp_path / "tr.jsonl", checkpoints=1)),
+    }
+    edit = {"name": "edit_file", "args": {"Path": "feature.py"}}
+    assert "RED" in _extract_msg_text(ssg.handle_pre_invocation(dict(payload, initialNumSteps=10)))
+    state = ssg._state_path(payload)
+    entry = json.loads(state.read_text())["compact"]
+    assert entry["level"] == entry["last_zone"] == "red"
+    result = _run_dispatcher_isolated(dict(payload, toolCall=edit), cwd=tmp_path)
+    assert disp._is_deny_response(result) and "compactions=1" in result["reason"]
+    # Each consumer must also reach RED independently on a fresh conversation.
+    assert ssg.get_live_staleness_status(dict(payload, conversationId="pulse"))[0] == "red"
+    assert disp._is_deny_response(ssg.handle_pre_tool_use(dict(payload, conversationId="tool", toolCall=edit)))
+    assert ssg.get_live_staleness_status(dict(payload, conversationId="worker", level="L2"))[0] == "green"
+
+
+def test_concurrent_shift_writers_preserve_max_and_zone(red_tool_payload: dict[str, Any]) -> None:
+    payload = red_tool_payload
+    sf = ssg._state_path(payload)
+    def update(steps: int) -> None:
+        ssg.handle_pre_invocation(dict(payload, initialNumSteps=steps))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(update, [20, 58, 3, 12, 4, 8]))
+        entry = json.loads(sf.read_text())["red-allowlist"]
+        assert entry["max_steps"] == 58 and entry["last_zone"] == "green"
+        list(pool.map(update, [701, 30, 402, 1, 2, 3]))
+    entry = json.loads(sf.read_text())["red-allowlist"]
+    assert entry["max_steps"] == 701
+    assert entry["level"] == entry["last_zone"] == "red"
+    with ssg._state_lock(sf):
+        with pytest.raises(TimeoutError):
+            update(900)
+    assert json.loads(sf.read_text())["red-allowlist"] == entry
+
+
+def test_unreadable_state_pulse_is_unknown(red_tool_payload: dict[str, Any]) -> None:
+    sf = ssg._state_path(red_tool_payload)
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text("invalid json")
+    msg = _extract_msg_text(ftg.handle_payload(dict(red_tool_payload, level="L0", invocationNum=0)))
+    assert "| UNKNOWN |" in msg and "| GREEN |" not in msg
+    assert sf.read_text() == "invalid json"
 
 
 def test_dispatcher_hard_blocks_non_handoff_at_red_with_omitted_steps(tmp_path: Path) -> None:
@@ -439,6 +546,40 @@ def test_native_allow_cannot_bypass_red_staleness_block(
     assert disp._is_deny_response(resp), f"Native allow bypassed RED staleness block: {resp}"
 
 
+@pytest.mark.parametrize("script", ["shift_staleness_guard.py", "pre_tool_use_dispatcher.py"])
+def test_unreadable_user_config_preserves_workspace_red_gate(tmp_path: Path, script: str) -> None:
+    _write_repo_shift_config(tmp_path, {"red_steps": 47, "yellow_steps": 30})
+    config = tmp_path / "user.json"
+    config.write_text("{}", encoding="utf-8")
+    # Deny real opens even on Windows and privileged CI where chmod is ineffective.
+    bootstrap = """
+import os, runpy, sys
+def restrict_user_config(event, args):
+    if event == "open" and args[0] == os.environ.get("FRACTALPUS_USER_CONFIG_TEST_PATH"):
+        print("user config access denied", file=sys.stderr)
+        raise PermissionError(args[0])
+sys.addaudithook(restrict_user_config)
+sys.stdout.reconfigure(encoding="cp1252", errors="strict")
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+    env = dict(os.environ, FRACTALPUS_USER_CONFIG=str(config),
+               FRACTALPUS_USER_CONFIG_TEST_PATH=str(config))
+    env.pop("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", None)
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", bootstrap, str(HOOKS_DIR / script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=10,
+        input=json.dumps({
+            "conversationId": "unreadable-config", "initialNumSteps": 47,
+            "cwd": str(tmp_path), "artifactDirectoryPath": str(tmp_path / "art"),
+            "toolCall": {"name": "edit_\u6587\u4ef6", "args": {"Path": "feature.py"}},
+        }).encode("ascii"),
+    )
+    assert proc.returncode == 0 and b"user config access denied" in proc.stderr, proc.stderr
+    response = json.loads(proc.stdout.decode("utf-8"))
+    assert response["decision"] == "deny"
+    assert "edit_\u6587\u4ef6" in response["reason"] and "steps=47 >= 47" in response["reason"]
+
+
 # ---------------------------------------------------------------------------
 # Root Cause 4: HeartbeatSupervisorDaemon proactive rate-limited RED alerts
 # ---------------------------------------------------------------------------
@@ -552,3 +693,59 @@ def test_heartbeat_supervisor_emits_rate_limited_red_rotation_alerts(tmp_path: P
     alerts3 = [a for a in res3["actions"] if a["action"] == "red_zone_rotation_alert"]
     assert {a["cid"] for a in alerts3} == {l0_cid, l1_cid}
     assert len(_read_inbox_records(ops_dir, l1_cid)) == 2
+
+
+@pytest.mark.parametrize("failed", ["child", "parent"])
+def test_red_rotation_retry_survives_restart_and_bucket_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: str,
+) -> None:
+    from fractalpus.comms import directory, router
+
+    shifts = tmp_path / "shifts"
+    shifts.mkdir()
+    card = {"cid": "child", "level": "L1", "parent_cid": "parent", "watchdog_zone": "RED", "status": "active"}
+    (shifts / "child.json").write_text(json.dumps(card), encoding="utf-8")
+    ops = tmp_path / ".ops"
+    other = "child" if failed == "parent" else "parent"
+    spool = directory.spool_to_inbox
+    attempts: list[tuple[str, str]] = []
+
+    def offline(**kwargs: Any) -> None:
+        attempts.append((kwargs["to"], kwargs["idempotency_key"]))
+        raise OSError("router unavailable")
+
+    def lost_ack(recipient: str, envelope: Any, **kwargs: Any) -> dict[str, Any]:
+        result = spool(recipient, envelope, **kwargs)
+        if recipient == failed and result["spooled"]:
+            raise OSError("write completed, acknowledgement lost")
+        return result
+
+    monkeypatch.setattr(router, "send_comms_message", offline)
+    monkeypatch.setattr(directory, "spool_to_inbox", lost_ack)
+
+    def sweep(now: float) -> dict[str, Any]:
+        daemon = HeartbeatSupervisorDaemon(
+            repo_root=tmp_path, shifts_dir=shifts, brain_dir=tmp_path / "brain",
+            use_jev=False, dry_run=False, clock=lambda: now,
+            governor=DynamicResourceGovernor(
+                repo_root=tmp_path, ram_probe=lambda: 32.0, cpu_probe=lambda: 10.0,
+                worktree_probe=lambda: 1, clock=lambda: now,
+            ),
+        )
+        actions = daemon.run_once()["actions"]
+        return next(action for action in actions if action["action"] == "red_zone_rotation_alert")
+
+    first = sweep(899.0)
+    assert first["recipients"] == [other]
+    assert first["errors"] == {failed: "OSError"}
+    first_keys = dict(attempts)
+    assert sweep(901.0)["recipients"] == [failed]
+    assert attempts[2:] == [(failed, first_keys[failed])]
+    for recipient in (failed, other):
+        records = _read_inbox_records(ops, recipient)
+        assert [row["idempotency_key"] for row in records] == [first_keys[recipient]]
+
+    # Only the recipient that succeeded at 899 has completed its cooldown.
+    assert sweep(1799.0)["recipients"] == [other]
+    assert len(_read_inbox_records(ops, other)) == 2
+    assert len(_read_inbox_records(ops, failed)) == 1

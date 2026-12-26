@@ -1031,65 +1031,49 @@ class HeartbeatSupervisorDaemon:
             "Invoke /shift-handoff and rotate cleanly to Shift N+1."
         )
         ops_dir = self.repo_root / ".ops"
-        cooldown_bucket = int(now // RED_ROTATION_ALERT_COOLDOWN_SEC)
-        env_id = f"red-rot-{_safe_inbox_cid(alert_payload['cid'])}-{_safe_inbox_cid(recipient_cid)}-{cooldown_bucket}"
+        # 'now' is the persisted start of this recipient's attempt, including retries.
+        env_id = f"red-rot-{_safe_inbox_cid(sender_cid)}-{_safe_inbox_cid(recipient_cid)}-{now}"
+        message = {
+            "to": recipient_cid,
+            "kind": "HANDOFF",
+            "priority": "URGENT",
+            "message": msg_text,
+            "payload": alert_payload,
+            "sender_cid": sender_cid,
+            "sender_role": "heartbeat_supervisor",
+            "idempotency_key": env_id,
+        }
         try:
-            import importlib
+            from fractalpus.comms.router import send_comms_message
 
-            comms_router = importlib.import_module("fractalpus.comms.router")
-            send_comms_fn = getattr(comms_router, "send_comms_message", None)
-            if callable(send_comms_fn):
-                res = send_comms_fn(
-                    to=recipient_cid,
-                    kind="HANDOFF",
-                    priority="URGENT",
-                    message=msg_text,
-                    payload=alert_payload,
-                    sender_cid=sender_cid,
-                    sender_role="heartbeat_supervisor",
-                    idempotency_key=env_id,
-                    ops_dir=ops_dir,
-                    shifts_dirs=[self.shifts_dir] if self.shifts_dir is not None else None,
-                )
-                if isinstance(res, dict) and (res.get("ok") or res.get("spooled_count", 0) > 0 or res.get("pushed_count", 0) > 0):
-                    # Ensure the durable inbox JSONL actually exists when offline.
-                    inbox_path = ops_dir / "bus_inbox" / f"{_safe_inbox_cid(recipient_cid)}.jsonl"
-                    if inbox_path.is_file() or res.get("pushed_count", 0) > 0:
-                        return "comms_v2"
+            res = send_comms_message(
+                **message,
+                ops_dir=ops_dir,
+                shifts_dirs=[self.shifts_dir] if self.shifts_dir is not None else None,
+            )
+            if res.get("pushed_count", 0) or res.get("spooled_count", 0):
+                return "comms_v2"
         except Exception:
             pass
 
-        # Pure-stdlib durable JSONL inbox fallback (drained by pre_tool_use_dispatcher).
-        inbox_dir = ops_dir / "bus_inbox"
-        inbox_dir.mkdir(parents=True, exist_ok=True)
-        inbox_file = inbox_dir / f"{_safe_inbox_cid(recipient_cid)}.jsonl"
-        record = {
-            "schema_version": "1.0",
-            "idempotency_key": env_id,
-            "envelope": {
-                "envelope_id": env_id,
-                "kind": "HANDOFF",
-                "priority": "URGENT",
-                "to": recipient_cid,
-                "sender_cid": sender_cid,
-                "sender_role": "heartbeat_supervisor",
-                "message": msg_text,
-                "payload": alert_payload,
-                "created_at_utc": _utc_iso(now),
-            },
-        }
-        with inbox_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        # A router failure can occur *after* spooling. The shared JSONL writer
+        # checks both queued and acknowledged keys under the inbox lock.
+        from fractalpus.comms.directory import spool_to_inbox
+        from fractalpus.comms.envelope import make_envelope
+
+        spool_to_inbox(recipient_cid, make_envelope(**message), ops_dir=ops_dir)
         return "inbox_jsonl_fallback"
 
     def _check_red_zone_shift_rotations(
         self,
         all_cards_by_cid: dict[str, dict[str, Any]],
-        lanes: dict[str, Any],
+        state: dict[str, Any],
         now: float,
     ) -> list[dict[str, Any]]:
         """Proactively alert active L0/L1 shifts in RED zone (rate-limited 1 per 15 min per CID)."""
         emitted: list[dict[str, Any]] = []
+        assert self.state_path is not None
+        lanes = state["lanes"]
         for cid, card in sorted(all_cards_by_cid.items()):
             lvl = str(card.get("level") or "").strip().upper()
             if lvl not in ("L0", "L1"):
@@ -1100,16 +1084,27 @@ class HeartbeatSupervisorDaemon:
             if zone != "RED":
                 continue
             lane_state = lanes.setdefault(cid, {})
-            last_alert = lane_state.get("red_rotation_alert_at")
-            if isinstance(last_alert, (int, float)) and (now - float(last_alert)) < RED_ROTATION_ALERT_COOLDOWN_SEC:
-                continue
-
             parent_cid = str(
                 card.get("parent_cid") or card.get("parent_conversation_id") or ""
             ).strip()
             recipients: list[str] = [cid]
             if lvl == "L1" and parent_cid and parent_cid != cid:
                 recipients.append(parent_cid)
+
+            if "red_rotation_delivered_at" not in lane_state:
+                # Legacy timestamps were written only after all recipients succeeded.
+                legacy = lane_state.pop("red_rotation_alert_at", None)
+                lane_state["red_rotation_delivered_at"] = (
+                    dict.fromkeys(recipients, legacy) if isinstance(legacy, (int, float)) else {}
+                )
+            delivered = lane_state["red_rotation_delivered_at"]
+            pending = lane_state.setdefault("red_rotation_pending_since", {})
+            recipients = [
+                rec for rec in recipients
+                if rec not in delivered or now - delivered[rec] >= RED_ROTATION_ALERT_COOLDOWN_SEC
+            ]
+            if not recipients:
+                continue
 
             alert_payload: dict[str, Any] = {
                 "event": "red_zone_rotation_alert",
@@ -1120,16 +1115,24 @@ class HeartbeatSupervisorDaemon:
                 "recommended_action": "invoke /shift-handoff and rotate to Shift N+1",
             }
             transports: dict[str, str] = {}
+            errors: dict[str, str] = {}
             if not self.dry_run:
                 for rec_cid in recipients:
-                    transports[rec_cid] = self._deliver_urgent_handoff_alert(
-                        rec_cid,
-                        alert_payload,
-                        sender_cid=cid,
-                        now=now,
-                    )
-                lane_state["red_rotation_alert_at"] = now
-                lane_state["red_rotation_alert_count"] = int(lane_state.get("red_rotation_alert_count", 0)) + 1
+                    pending.setdefault(rec_cid, now)
+                _write_json_atomic(self.state_path, state)
+                for rec_cid in recipients:
+                    try:
+                        transports[rec_cid] = self._deliver_urgent_handoff_alert(
+                            rec_cid, alert_payload, sender_cid=cid, now=pending[rec_cid],
+                        )
+                    except Exception as exc:
+                        errors[rec_cid] = type(exc).__name__
+                        continue
+                    delivered[rec_cid] = now
+                    del pending[rec_cid]
+                    _write_json_atomic(self.state_path, state)
+                if transports:
+                    lane_state["red_rotation_alert_count"] = int(lane_state.get("red_rotation_alert_count", 0)) + 1
             else:
                 for rec_cid in recipients:
                     transports[rec_cid] = "dry_run"
@@ -1140,7 +1143,8 @@ class HeartbeatSupervisorDaemon:
                 "level": lvl,
                 "watchdog_zone": "RED",
                 "reasons": reasons,
-                "recipients": recipients,
+                "recipients": list(transports),
+                "errors": errors,
                 "transports": transports,
                 "dry_run": self.dry_run,
             }
@@ -1723,7 +1727,7 @@ class HeartbeatSupervisorDaemon:
                 self._emit(event)
                 actions.append(event)
 
-        actions.extend(self._check_red_zone_shift_rotations(all_cards_by_cid, lanes, now))
+        actions.extend(self._check_red_zone_shift_rotations(all_cards_by_cid, state, now))
 
         if not self.dry_run:
             state["updated_at"] = _utc_iso(now)

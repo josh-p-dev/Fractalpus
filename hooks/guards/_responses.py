@@ -21,7 +21,7 @@ def _build_pre_invocation_pulse(
     cap = max(1, int(sniper_max_files))
     norm_zone = str(zone or "GREEN").strip().upper()
     if norm_zone not in ("GREEN", "YELLOW", "RED"):
-        norm_zone = "GREEN"
+        norm_zone = "UNKNOWN"
     clean_reason = " ".join(str(zone_reason or "").splitlines()).strip()
     if norm_zone == "RED":
         zone_tag = f"RED ({clean_reason})" if clean_reason else "RED"
@@ -30,7 +30,7 @@ def _build_pre_invocation_pulse(
         zone_tag = f"YELLOW ({clean_reason})" if clean_reason else "YELLOW"
         action_prefix = "prepare /shift-handoff"
     else:
-        zone_tag = "GREEN"
+        zone_tag = norm_zone
         action_prefix = ""
 
     if level == "L0":

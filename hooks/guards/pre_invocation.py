@@ -20,23 +20,23 @@ from .topology_ceiling import _is_strict_org_bus_law
 
 
 def _get_live_zone(payload: dict[str, Any]) -> tuple[str, str]:
-    """Read live staleness zone and concise reason via sibling shift_staleness_guard (fail-open)."""
+    """Read live staleness zone and concise reason via sibling shift_staleness_guard (UNKNOWN on failure)."""
     try:
         mod = _load_hook_helper("shift_staleness_guard")
         fn = getattr(mod, "get_live_staleness_status", None)
         if not callable(fn):
-            return "GREEN", ""
+            return "UNKNOWN", ""
         zone, reasons = fn(payload)
-        norm_zone = str(zone or "green").strip().upper()
+        norm_zone = str(zone or "unknown").strip().upper()
         if norm_zone not in ("GREEN", "YELLOW", "RED"):
-            norm_zone = "GREEN"
+            norm_zone = "UNKNOWN"
         if isinstance(reasons, (list, tuple)):
             reason_str = ", ".join(str(r).strip() for r in reasons if str(r).strip())
         else:
             reason_str = str(reasons or "").strip()
         return norm_zone, reason_str
     except Exception:
-        return "GREEN", ""
+        return "UNKNOWN", ""
 
 
 @register_guard(priority=10, phases=("PreInvocation",))
@@ -58,7 +58,7 @@ def check_pre_invocation(ctx: GuardContext) -> dict[str, Any] | None:
         live_zone, live_reason = _get_live_zone(payload)
         if post_compact:
             msg = build_guard_message(level, "reminder", level, topo)
-            if live_zone in ("YELLOW", "RED"):
+            if live_zone != "GREEN":
                 msg = (
                     f"{_build_pre_invocation_pulse(level, sniper_max_files=sniper_max_files, zone=live_zone, zone_reason=live_reason)}\n"
                     f"{msg}"
@@ -92,7 +92,7 @@ def check_pre_invocation(ctx: GuardContext) -> dict[str, Any] | None:
             if inv_num == 0 or post_compact:
                 live_zone, live_reason = _get_live_zone(payload)
                 header = _build_l2_pre_invocation_reminder(topo)
-                if live_zone in ("YELLOW", "RED"):
+                if live_zone != "GREEN":
                     header = (
                         f"{_build_pre_invocation_pulse('L2', sniper_max_files=sniper_max_files, zone=live_zone, zone_reason=live_reason)}\n"
                         f"{header}"
@@ -106,7 +106,7 @@ def check_pre_invocation(ctx: GuardContext) -> dict[str, Any] | None:
         if post_compact:
             live_zone, live_reason = _get_live_zone(payload)
             msg = _build_l2_pre_invocation_reminder(topo)
-            if live_zone in ("YELLOW", "RED"):
+            if live_zone != "GREEN":
                 msg = (
                     f"{_build_pre_invocation_pulse('L2', sniper_max_files=sniper_max_files, zone=live_zone, zone_reason=live_reason)}\n"
                     f"{msg}"

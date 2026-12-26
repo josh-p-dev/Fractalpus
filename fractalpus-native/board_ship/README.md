@@ -7,7 +7,7 @@ Native Blood implementations of Fractalpus's board-ship control-plane primitives
 | Crate | Package Name | Purpose |
 |---|---|---|
 | `board_ship/lease` | `board_ship_lease` | Atomic file-backed PR lease claiming, renewal, release, stale-TTL reclaim, and shard autoscale calculation. |
-| `board_ship/disjoint` | `board_ship_disjoint` | Wave-plan and manifest disjointness checker with brace-aware glob overlap analysis (parity-verified against `scripts/gh_board.py`). |
+| `board_ship/disjoint` | `board_ship_disjoint` | Wave-plan and manifest disjointness checker with brace-aware glob overlap analysis. |
 | `board_ship/browser_mcp` | `board_ship_browser_mcp` | SSRF-guarded URL policy enforcement, sensitive auth/cookie header stripping, and fenced MCP browser fetch wrapper. |
 
 ## CLI Reference
@@ -16,16 +16,20 @@ Native Blood implementations of Fractalpus's board-ship control-plane primitives
 
 All subcommands emit single-line JSON to `stdout`.
 
-- `claim --lease-dir <dir> --pr <num> --holder <id> --ttl <sec> [--now <epoch_sec>]`
-  Atomically claims a PR lease (reclaiming stale expired leases when `expires_at <= now`). Exit `0` when claimed, `1` otherwise.
-- `renew --lease-dir <dir> --pr <num> --holder <id> --ttl <sec> [--now <epoch_sec>]`
-  Extends an active lease held by `--holder`. Exit `0` when renewed, `1` otherwise.
-- `release --lease-dir <dir> --pr <num> --holder <id>`
-  Releases a lease owned by `--holder`. Exit `0` when released, `1` otherwise.
-- `status --lease-dir <dir> --pr <num> [--now <epoch_sec>]`
-  Reports current holder, `acquired_at`, `expires_at`, and `stale` status.
+- `claim --lease-dir <dir> --pr <num> --holder <id> --ttl <sec>`
+  Claims a missing or expired lease and returns a fresh random `lease_token`. Save the token for this acquisition. A successful renewal keeps it.
+- `renew --lease-dir <dir> --pr <num> --holder <id> --lease-token <token> --ttl <sec>`
+  Renews only the matching, unexpired acquisition.
+- `release --lease-dir <dir> --pr <num> --holder <id> --lease-token <token>`
+  Releases only the matching acquisition.
+- `status --lease-dir <dir> --pr <num>`
+  Reports holder, timestamps and staleness without exposing the token. An unreadable claim returns failure with `held: true`.
 - `autoscale --queue-depth <n> --active-shards <n> [--prs-per-shard <n>]`
   Computes `desired_shards` and `delta` for shard autoscaling (default `--prs-per-shard 1`).
+
+Use positive TTLs in seconds. Only isolated tests with `BLOOD_LEASE_TEST_MODE=1` can supply `--now <epoch_sec>` to claim, renew or status. Keep this variable unset in production.
+
+Stop all legacy writers before upgrading. Unexpired tokenless leases still block claims until expiry. The OS releases the lock on process exit. Leave the `.pr_<num>.claim.lock` sentinel in place. Claims are published atomically, and the next claimant can repair an incomplete legacy record under the same lock.
 
 ### 2. `board_ship/disjoint` (`board_ship_disjoint`)
 
@@ -36,20 +40,24 @@ All subcommands emit single-line JSON to `stdout`.
 - `check-manifest (--file <path> | --stdin)`
   Validates a manifest JSON document and checks for glob overlaps. Exit `0` when valid with zero overlaps, `1` otherwise.
 - `globs-overlap <glob_a> <glob_b>`
-  Returns `{"overlap":true}` or `{"overlap":false}` for a pair of glob patterns.
+  Returns `{"overlap":true}` or `{"overlap":false}` for a pair of glob patterns. The native checker includes directory prefixes ending in `**`, even where the Python comparison misses a shared descendant. It normalizes `.` after expanding braces.
 
 ### 3. `board_ship/browser_mcp` (`board_ship_browser_mcp`)
 
 - `check-url --url <url>`
-  Evaluates URL against the SSRF policy (blocks loopback, RFC1918 private ranges, link-local/cloud metadata endpoints, non-HTTP(S) schemes, etc.). Exit `0` when allowed, `2` when blocked, `1` on CLI error.
+  Checks the URL and all DNS answers. Unresolved names, mixed public/private answers and blocked IPs exit `2`. A successful check exits `0` and applies only to this lookup.
 - `strip-headers --headers-json <json>`
   Strips sensitive authorization/cookie/credential headers from a JSON header map and emits the sanitized result.
 - `fetch --url <url> [--tool <name>] [--headers-json <json>] [--mcp-cmd <cmd>] [--mcp-arg <arg> ...]`
-  Runs SSRF validation, strips sensitive headers, invokes the configured MCP tool over stdio JSON-RPC, and fences untrusted output.
+  Resolves the host again for this fetch, strips sensitive headers and requires a trusted, single-hop MCP transport. All redirects are blocked. Errors and malformed replies cannot produce fenced content.
+
+For a single HTTP(S) GET, use the included Python standard-library adapter with `--mcp-cmd python --mcp-arg <absolute-path-to-pinned_fetch.py>`. It connects directly to the numeric pin, checks the socket peer and uses the original hostname for Host and TLS verification. It loads no subresources and limits the body to 256 KiB.
+
+Only configure trusted executables. An external server must advertise `capabilities.experimental.board_ship_pinned_fetch_v1: {}` and `tools` at initialization. It must honor `connect_ip` without a second lookup, ignore proxy settings and enforce `follow_redirects: false` before connecting. The client requires a matching `resolved_ip`, unchanged `final_url`, empty `redirects`, numeric `http_status` and one text content item. A legacy server without this capability receives no tool call.
 
 ## Formal Verification (`pkg/verify`)
 
-Both stateful security/concurrency models are exhaustively model-checked with `pkg/verify` and gated by mutation-testing contracts (`verify.assert_all_break` — **6 planted mutants caught** across the suite):
+`pkg/verify` checks the abstract models below. The compiled pytest cases exercise filesystem locking, acquisition tokens and the MCP transport separately.
 
 - **`board_ship/lease/verify_tests.blood`** (`LmModel`):
   - Exhaustively proves mutual exclusion, holder ownership, and stale-TTL reclaim safety.
@@ -64,14 +72,14 @@ Both stateful security/concurrency models are exhaustively model-checked with `p
     2. `auth_header_leak` (`inject_auth_header_leak`)
     3. `unfenced_output` (`inject_unfenced_output_bug`)
 
-## Verified Windows Benchmark Receipts
+## Historical Windows benchmarks (before these fixes)
 
 - **`board_ship/lease`**: `~12.0x` speedup over Python baseline; `0` double-claims across 16 concurrent processes.
-- **`board_ship/disjoint`**: `91.24x` speedup (`657us` native latency) with full head-to-head parity against `scripts/gh_board.py`.
+- **`board_ship/disjoint`**: `91.24x` speedup (`657us` native latency).
 
-## 10 Hazard Guards Compliance (`ZERO_HAZARD_HITS`)
+## Static hazard checks
 
-All `.blood` sources under `fractalpus-native/board_ship/` are statically verified in `tests/test_blood_2f_board_ship_e2e.py`:
+`tests/test_blood_2f_board_ship_e2e.py` checks three source-level hazards across the crates. Each compiled test fixture also allocates and prunes its own Blood store.
 
 - **Zero `std.Unsafe`** across all crates.
 - **Zero unaudited crypto/TLS** (`std.crypto`, `pkg/tls`, `pkg/jwt`, `pkg/merkle`, `pkg/bls`, `pkg/kzg`, `pkg/secp256k1`).

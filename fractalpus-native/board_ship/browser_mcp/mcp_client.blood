@@ -33,7 +33,7 @@ priv fn format_allow_json(
     tool: str,
     stripped: Vec<str>,
     fenced_content: str,
-) -> str {
+) -> Option<str> {
     let out = std.bytes.Bytes.with_capacity(fenced_content.len() + 256)
     out.push_str("{\"decision\":\"ALLOW\",\"url\":")
     std.json.push_str(mut out, url)
@@ -54,7 +54,7 @@ priv fn format_allow_json(
     out.push_str("],\"content\":")
     std.json.push_str(mut out, fenced_content)
     out.push_byte(125)
-    out.to_str() ?? "{\"decision\":\"ALLOW\"}"
+    (try out.to_str()).ok()
 }
 
 priv fn build_initialize_request() -> str {
@@ -65,175 +65,144 @@ priv fn build_initialized_notification() -> str {
     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
 }
 
-priv fn build_tools_call_request(tool: str, url: str, sanitized_headers_json: str) -> str {
+priv fn build_tools_call_request(tool: str, url: str, pin: str, sanitized: HeaderStripResult) -> str {
+    let sanitized_headers_json = format_headers_object_json(sanitized.headers)
     let out = std.bytes.Bytes.with_capacity(sanitized_headers_json.len() + url.len() + tool.len() + 128)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":")
     std.json.push_str(mut out, tool)
     out.push_str(",\"arguments\":{\"url\":")
     std.json.push_str(mut out, url)
-    out.push_str(",\"headers\":")
-    if sanitized_headers_json.trim().is_empty() {
-        out.push_str("{}")
-    } else {
-        out.push_str(sanitized_headers_json)
-    }
+    out.push_str(",\"connect_ip\":")
+    std.json.push_str(mut out, pin)
+    out.push_str(",\"follow_redirects\":false,\"headers\":")
+    out.push_str(sanitized_headers_json)
     out.push_str("}}}\n")
     out.to_str() ?? ""
 }
 
-priv fn strip_utf8_bom_client(s: str) -> str {
-    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
-        let tail: view str = s[3..]
-        return tail.to_owned()
-    }
-    s.clone()
-}
-
-priv fn read_line_from_child(
-    mut child: std.sys.IoChild,
-    mut pending: str,
-) -> Option<str> fails { std.sys.IoError } {
-    loop (iters: u64 = 0) {
-        if iters >= 1024 {
-            break .None
+// One outstanding request at a time. Decode UTF-8 only at a frame boundary:
+// splitting a multibyte scalar across pipe reads must never drop a chunk.
+priv fn read_line_from_child(mut child: std.sys.IoChild) -> Option<str> fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let start = frame.len()
+        let got = child.read_stdout_within(mut frame, 30000000000)?
+        if got == 0 || frame.len() > 4194304 {
+            return .None
         }
-        let found_nl: Option<u64> = try {
-            .Some(pending.find("\n")?)
-        } catch {
-            std.NotFound {} => .None,
-        }
-        if found_nl is .Some(nl_idx) {
-            let raw_line = pending[0..nl_idx].clone()
-            let rest = pending[(nl_idx + 1)..pending.len()].clone()
-            pending = rest
-            break .Some(raw_line.trim())
-        }
-        let chunk = std.bytes.Bytes.with_capacity(4096)
-        let got = child.read_stdout_some(mut chunk)?
-        if got == 0 {
-            let rem = pending.trim()
-            if !rem.is_empty() {
-                pending = ""
-                break .Some(rem)
+        for i in start..frame.len() {
+            if frame.view_of()[i] == 10 {
+                if i + 1 != frame.len() { return .None }
+                return (try frame.to_str()).ok()
             }
-            break .None
         }
-        let text = try {
-            chunk.to_str()?
-        } catch {
-            std.Malformed { .. } => continue(iters + 1),
-        }
-        pending.push(text)
-        continue(iters + 1)
     }
 }
 
-priv fn extract_tools_call_result(
-    resp_line: str,
-) -> RpcExtractResult needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
-    let cleaned = strip_utf8_bom_client(resp_line).trim()
-    let root = std.json.decode_secure_map<std.json.Value>(cleaned)?
+priv fn string_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
 
-    let text: str = ""
-    let http_status: u64 = 200
-
-    if root.get_view_str("result") is .Some(res) {
-        if res.is_object() {
-            let found_text = false
-            if res.get_view("content") is .Some(content_arr) {
-                if content_arr.is_array() && content_arr.len() > 0 {
-                    if content_arr.at_view(0) is .Some(first_item) {
-                        if first_item.is_object() {
-                            if first_item.get_view("text") is .Some(tv) {
-                                if tv.as_str_view() is .Some(sv) {
-                                    text = sv.to_owned()
-                                    found_text = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !found_text {
-                if res.get_view("text") is .Some(tv) {
-                    if tv.as_str_view() is .Some(sv) {
-                        text = sv.to_owned()
-                    }
-                }
-            }
-            if res.get_view("http_status") is .Some(sv) {
-                if sv.as_u64() is .Some(st) {
-                    http_status = st
-                }
-            } else if res.get_view("status") is .Some(sv) {
-                if sv.as_u64() is .Some(st) {
-                    http_status = st
-                }
-            }
-        }
+priv fn rpc_result(
+    line: str, expected_id: u64,
+) -> Option<std.json.Value> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let root = std.json.decode_secure_map<std.json.Value>(line)?
+    // SecureMap replaces duplicate keys. The DOM retains them, so check
+    // both counts before trusting an id, result, or protocol version.
+    if root.len() != 3 || std.json.Value.parse(line)?.len() != 3 || root.contains_str("error") {
+        return .None
     }
-
-    RpcExtractResult {
-        text: text,
-        http_status: http_status,
+    let .Some(version) = root.get_view_str("jsonrpc") else { return .None }
+    let .Some(id) = root.get_view_str("id") else { return .None }
+    let .Some(result) = root.get_view_str("result") else { return .None }
+    if version.as_str() != .Some("2.0") || id.as_u64() != .Some(expected_id) || !result.is_object() {
+        return .None
     }
+    .Some(result.to_owned())
+}
+
+priv fn supports_pinning(init: std.json.Value) -> bool {
+    if string_field(init, "protocolVersion") != .Some("2024-11-05") { return false }
+    let .Some(info) = init.get_view("serverInfo") else { return false }
+    if string_field(info, "name").is_none() || string_field(info, "version").is_none() { return false }
+    let .Some(caps) = init.get_view("capabilities") else { return false }
+    let .Some(tools) = caps.get_view("tools") else { return false }
+    let .Some(ext) = caps.get_view("experimental") else { return false }
+    let .Some(pin) = ext.get_view("board_ship_pinned_fetch_v1") else { return false }
+    tools.is_object() && pin.is_object()
+}
+
+priv fn verified_destination(res: std.json.Value, url: str, pin: str) -> bool {
+    let .Some(hops) = res.get_view("redirects") else { return false }
+    hops.is_array() && hops.len() == 0
+        && string_field(res, "resolved_ip") == .Some(pin.clone())
+        && string_field(res, "final_url") == .Some(url.clone())
+}
+
+priv fn extract_tools_call_result(res: std.json.Value) -> Option<RpcExtractResult> {
+    // The v1 transport has a closed schema. Reject extra or repeated fields,
+    // including ambiguous statuses and unrecognized redirect metadata.
+    if res.get_view("isError") is .Some(flag) {
+        if flag.as_bool() != .Some(false) || res.len() != 6 { return .None }
+    } else if res.len() != 5 {
+        return .None
+    }
+    let .Some(status) = res.get_view("http_status") else { return .None }
+    let .Some(code) = status.as_u64() else { return .None }
+    if code < 200 || code > 599 { return .None }
+    let .Some(content) = res.get_view("content") else { return .None }
+    if !content.is_array() || content.len() != 1 { return .None }
+    let .Some(item) = content.at_view(0) else { return .None }
+    if item.len() != 2 || string_field(item, "type") != .Some("text") { return .None }
+    let .Some(text) = string_field(item, "text") else { return .None }
+    .Some(RpcExtractResult { text, http_status: code })
+}
+
+priv fn exchange_frames(
+    mut child: std.sys.IoChild, call: str,
+) -> Option<std.json.Value> needs { std.sys.Random } fails { std.sys.IoError, std.json.Bad } {
+    child.write_all(std.bytes.of_str(build_initialize_request()).view_of())?
+    let .Some(line) = read_line_from_child(mut child)? else { return .None }
+    let .Some(init) = rpc_result(line, 1)? else { return .None }
+    // Never give the URL or headers to a legacy auto-following transport.
+    if !supports_pinning(init) { return .None }
+    child.write_all(std.bytes.of_str(build_initialized_notification()).view_of())?
+    child.write_all(std.bytes.of_str(call).view_of())?
+    let .Some(reply) = read_line_from_child(mut child)? else { return .None }
+    rpc_result(reply, 2)?
 }
 
 priv fn do_mcp_exchange(
-    move child: std.sys.IoChild,
-    tool: str,
-    url: str,
-    sanitized_headers_json: str,
-) -> Option<str> needs { std.sys.Process } {
-    let pending: str = ""
-    let init_req = build_initialize_request()
-    let notif_req = build_initialized_notification()
-    let call_req = build_tools_call_request(tool, url, sanitized_headers_json)
-
-    let exchange_res: Option<str> = try {
-        child.write_all(std.bytes.of_str(init_req).view_of())?
-        let init_resp = read_line_from_child(mut child, mut pending)?
-        if init_resp is .None {
-            .None
-        } else {
-            child.write_all(std.bytes.of_str(notif_req).view_of())?
-            child.write_all(std.bytes.of_str(call_req).view_of())?
-            read_line_from_child(mut child, mut pending)?
-        }
-    } catch {
-        std.sys.IoError { .. } => .None,
+    move child: std.sys.IoChild, call: str,
+) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Random } {
+    let result = exchange_frames(mut child, call) ?? .None
+    if result.is_none() {
+        child.abort()
+        return .None
     }
-
-    if exchange_res is .Some(call_resp) {
-        child.close_stdin()
-        let _closed_ok: bool = try {
-            let _ = child.close()?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        return .Some(call_resp)
-    }
-
-    child.abort()
-    .None
+    child.close_stdin()
+    let status = child.close_exit() ?? std.sys.Exit.Unknown
+    if status == (std.sys.Exit.Code { code: 0 }) { result } else { .None }
 }
 
-/// Execute a guarded MCP browser fetch:
-/// 1. SSRF check runs BEFORE spawning any MCP subprocess.
-/// 2. Sensitive auth headers are stripped via `strip_auth_headers_from_json`.
-/// 3. Spawn MCP server with `std.sys.spawn_io` and perform JSON-RPC 2.0 handshake.
-/// 4. Parse response via `std.json.decode_secure_map<std.json.Value>`.
-/// 5. Detect escalation triggers (CAPTCHA/MFA/login/SPA/401/403) or fence content.
+priv fn blocked(url: str, reason: str) -> FetchOutcome {
+    FetchOutcome { exit_code: 2u8, output_json: format_blocked_ssrf_json(url, reason) }
+}
+
+priv fn rpc_error() -> FetchOutcome {
+    FetchOutcome { exit_code: 1u8, output_json: "{\"error\":\"invalid or unsuccessful MCP exchange\"}" }
+}
+
+/// Resolve before spawn, negotiate single-hop IP pinning before tools/call,
+/// then verify the actual peer and response before escalation or fencing.
 pub fn execute_guarded_fetch(
     opts: FetchOptions,
-) -> FetchOutcome needs { std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.json.Bad } {
+) -> FetchOutcome needs { std.sys.Process, std.sys.Random, std.sys.Dns } fails { std.sys.IoError, std.json.Bad } {
     let chk = check_url_ssrf(opts.url)
-    if !chk.allowed {
-        return FetchOutcome {
-            exit_code: 2u8,
-            output_json: format_blocked_ssrf_json(opts.url, chk.reason),
-        }
+    if !chk.allowed { return blocked(opts.url, chk.reason) }
+    let .Some(pin) = destination_pin(chk.host) else {
+        return blocked(opts.url, "unsafe_or_unresolved_destination")
     }
 
     let header_res = if opts.headers_json.trim().is_empty() {
@@ -245,7 +214,6 @@ pub fn execute_guarded_fetch(
         strip_auth_headers_from_json(opts.headers_json)?
     }
 
-    let sanitized_headers_json = format_headers_object_json(header_res.headers)
     let effective_tool = if opts.tool.trim().is_empty() { "fetch" } else { opts.tool.clone() }
     let effective_cmd = if opts.mcp_cmd.trim().is_empty() { "blood-browser" } else { opts.mcp_cmd.clone() }
     let effective_args: Vec<str> = if opts.mcp_args.is_empty() {
@@ -273,13 +241,16 @@ pub fn execute_guarded_fetch(
         detached: false,
     }
 
+    let call = build_tools_call_request(effective_tool, opts.url, pin, header_res)
     let child = std.sys.spawn_io(cmd, spawn_opts)?
-    let resp_opt = do_mcp_exchange(move child, effective_tool, opts.url, sanitized_headers_json)
-    let .Some(resp_line) = resp_opt else {
-        fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "" }
+    let .Some(res) = do_mcp_exchange(move child, call) else { return rpc_error() }
+    if !verified_destination(res, opts.url, pin) {
+        return blocked(opts.url, "unverified_destination_or_redirect")
     }
-
-    let extracted = extract_tools_call_result(resp_line)?
+    let .Some(extracted) = extract_tools_call_result(res) else { return rpc_error() }
+    if extracted.http_status >= 300 && extracted.http_status < 400 {
+        return blocked(opts.url, "redirect_not_allowed")
+    }
     let esc = detect_escalation(extracted.text, extracted.http_status)
     if esc.escalate {
         return FetchOutcome {
@@ -288,9 +259,9 @@ pub fn execute_guarded_fetch(
         }
     }
 
+    if extracted.http_status >= 400 { return rpc_error() }
     let fenced = fence_untrusted_content(extracted.text)
-    FetchOutcome {
-        exit_code: 0u8,
-        output_json: format_allow_json(opts.url, effective_tool, header_res.stripped, fenced),
-    }
+    let .Some(output_json) = format_allow_json(opts.url, effective_tool, header_res.stripped, fenced)
+        else { return rpc_error() }
+    FetchOutcome { exit_code: 0u8, output_json }
 }

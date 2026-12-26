@@ -12,30 +12,30 @@ test "lease_claim_duplicate_status_and_release" {
         }
         let dir = td.path().clone()
 
-        let s0 = status_pr(dir, 42, 1000)
+        let s0 = status_pr(dir, 42, .Some(1000))
         assert(s0.ok && !s0.held && !s0.stale)
 
-        let c1 = claim_pr(dir, 42, "shard-a", 60, 1000)
+        let c1 = claim_pr(dir, 42, "shard-a", 60, .Some(1000))
         assert(c1.ok && c1.claimed && !c1.reclaimed_stale)
         assert(c1.acquired_at == 1000 && c1.expires_at == 1060)
 
-        let c2 = claim_pr(dir, 42, "shard-b", 60, 1010)
+        let c2 = claim_pr(dir, 42, "shard-b", 60, .Some(1010))
         assert(!c2.ok && !c2.claimed && c2.error == "lease_held")
         assert(c2.holder == "shard-a")
 
-        let s1 = status_pr(dir, 42, 1059)
+        let s1 = status_pr(dir, 42, .Some(1059))
         assert(s1.ok && s1.held && s1.holder == "shard-a" && !s1.stale)
 
-        let s2 = status_pr(dir, 42, 1060)
+        let s2 = status_pr(dir, 42, .Some(1060))
         assert(s2.ok && s2.held && s2.stale)
 
-        let rel_bad = release_pr(dir, 42, "shard-b")
+        let rel_bad = release_pr(dir, 42, "shard-b", c1.lease_token)
         assert(!rel_bad.ok && !rel_bad.released && rel_bad.error == "holder_mismatch")
 
-        let rel_ok = release_pr(dir, 42, "shard-a")
+        let rel_ok = release_pr(dir, 42, "shard-a", c1.lease_token)
         assert(rel_ok.ok && rel_ok.released)
 
-        let s3 = status_pr(dir, 42, 1065)
+        let s3 = status_pr(dir, 42, .Some(1065))
         assert(s3.ok && !s3.held)
 
         try {
@@ -58,20 +58,29 @@ test "lease_renew_guards" {
         }
         let dir = td.path().clone()
 
-        let missing = renew_pr(dir, 99, "shard-a", 60, 2000)
+        let missing = renew_pr(dir, 99, "shard-a", "invalid", 60, .Some(2000))
         assert(!missing.ok && !missing.renewed && missing.error == "lease_not_found")
 
-        let c1 = claim_pr(dir, 99, "shard-a", 30, 2000)
+        let c1 = claim_pr(dir, 99, "shard-a", 30, .Some(2000))
         assert(c1.ok && c1.claimed)
 
-        let bad_holder = renew_pr(dir, 99, "shard-b", 60, 2010)
+        let bad_holder = renew_pr(dir, 99, "shard-b", c1.lease_token, 60, .Some(2010))
         assert(!bad_holder.ok && !bad_holder.renewed && bad_holder.error == "holder_mismatch")
 
-        let ok_renew = renew_pr(dir, 99, "shard-a", 60, 2020)
+        let ok_renew = renew_pr(dir, 99, "shard-a", c1.lease_token, 60, .Some(2020))
         assert(ok_renew.ok && ok_renew.renewed && ok_renew.acquired_at == 2020 && ok_renew.expires_at == 2080)
 
-        let expired = renew_pr(dir, 99, "shard-a", 60, 2080)
+        let overflow = renew_pr(dir, 99, "shard-a", c1.lease_token, std.i64.MAX, .Some(2021))
+        assert(!overflow.ok && overflow.error == "ttl_overflow")
+
+        let expired = renew_pr(dir, 99, "shard-a", c1.lease_token, 60, .Some(2080))
         assert(!expired.ok && !expired.renewed && expired.error == "lease_expired")
+
+        let next = claim_pr(dir, 99, "shard-a", 60, .Some(2080))
+        assert(next.ok && !next.lease_token.is_empty() && next.lease_token != c1.lease_token)
+        assert(!renew_pr(dir, 99, "shard-a", c1.lease_token, 60, .Some(2081)).ok)
+        assert(!release_pr(dir, 99, "shard-a", c1.lease_token).ok)
+        assert(release_pr(dir, 99, "shard-a", next.lease_token).ok)
 
         try {
             td.close()?
@@ -93,14 +102,14 @@ test "lease_stale_reclaim_boundary" {
         }
         let dir = td.path().clone()
 
-        let c1 = claim_pr(dir, 7, "shard-old", 100, 500)
+        let c1 = claim_pr(dir, 7, "shard-old", 100, .Some(500))
         assert(c1.ok && c1.claimed && c1.expires_at == 600)
 
-        let too_early = claim_pr(dir, 7, "shard-new", 50, 599)
+        let too_early = claim_pr(dir, 7, "shard-new", 50, .Some(599))
         assert(!too_early.ok && !too_early.claimed && !too_early.reclaimed_stale)
         assert(too_early.error == "lease_held")
 
-        let reclaimed = claim_pr(dir, 7, "shard-new", 50, 600)
+        let reclaimed = claim_pr(dir, 7, "shard-new", 50, .Some(600))
         assert(reclaimed.ok && reclaimed.claimed && reclaimed.reclaimed_stale)
         assert(reclaimed.holder == "shard-new" && reclaimed.acquired_at == 600 && reclaimed.expires_at == 650)
 
@@ -114,16 +123,16 @@ test "lease_stale_reclaim_boundary" {
 
 test "lease_invalid_args_rejected" {
     provide { std.sys.Host } {
-        let bad_pr = claim_pr("unused_dir", 0, "h", 10, 100)
+        let bad_pr = claim_pr("unused_dir", 0, "h", 10, .Some(100))
         assert(!bad_pr.ok && !bad_pr.claimed && bad_pr.error == "invalid_args")
 
-        let bad_ttl = claim_pr("unused_dir", 1, "h", 0, 100)
+        let bad_ttl = claim_pr("unused_dir", 1, "h", 0, .Some(100))
         assert(!bad_ttl.ok && !bad_ttl.claimed && bad_ttl.error == "invalid_args")
 
-        let empty_holder = claim_pr("unused_dir", 1, "", 10, 100)
+        let empty_holder = claim_pr("unused_dir", 1, "", 10, .Some(100))
         assert(!empty_holder.ok && !empty_holder.claimed && empty_holder.error == "invalid_args")
 
-        let bad_dir = claim_pr("", 1, "h", 10, 100)
+        let bad_dir = claim_pr("", 1, "h", 10, .Some(100))
         assert(!bad_dir.ok && !bad_dir.claimed && bad_dir.error == "invalid_args")
     }
 }

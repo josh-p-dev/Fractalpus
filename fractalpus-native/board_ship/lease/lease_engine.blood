@@ -4,6 +4,7 @@ namespace board_ship_lease
 priv struct ClaimRecord {
     pub pr: i64,
     pub holder: str,
+    pub lease_token: str,
     pub acquired_at: i64,
     pub expires_at: i64,
 }
@@ -14,6 +15,7 @@ pub struct ClaimResult {
     pub claimed: bool,
     pub pr: i64,
     pub holder: str,
+    pub lease_token: str,
     pub acquired_at: i64,
     pub expires_at: i64,
     pub reclaimed_stale: bool,
@@ -64,21 +66,25 @@ pub struct AutoscaleResult {
 priv enum ReadClaimState {
     Present { rec: ClaimRecord },
     Missing,
+    Corrupt,
     Transient,
-}
-
-priv enum CreateOutcome {
-    Created,
-    AlreadyExists,
-    Failed { msg: str },
 }
 
 pub fn claim_file_path(lease_dir: str, pr: i64) -> str {
     std.path.join(lease_dir, "pr_${pr}.claim")
 }
 
-pub fn reclaim_lock_path(lease_dir: str, pr: i64) -> str {
-    std.path.join(lease_dir, "pr_${pr}.reclaim.lock")
+// Keep a stable sentinel across atomic replacements. The kernel drops the
+// lock on process exit, even if the sentinel has stale or partial contents.
+priv fn lock_claim(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path_within(path, std.time.Duration { ns: 2_000_000_000 })?
+}
+
+priv fn now_epoch_sec(test_now: Option<i64>) -> i64 needs { std.sys.Clock } {
+    match test_now {
+        .Some(now) => now,
+        .None => std.sys.Clock.wall().ns / 1_000_000_000,
+    }
 }
 
 priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
@@ -121,7 +127,7 @@ priv fn map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i
     }
 }
 
-priv fn parse_claim_json(text: str) -> Option<ClaimRecord> needs { std.sys.Random } {
+priv fn parse_claim_json(text: str) -> Option<ClaimRecord> needs { std.sys.Random } fails { std.sys.IoError } {
     let trimmed = text.trim()
     if trimmed.is_empty() {
         return .None
@@ -130,7 +136,7 @@ priv fn parse_claim_json(text: str) -> Option<ClaimRecord> needs { std.sys.Rando
         std.json.decode_secure_map<std.json.Value>(trimmed)?
     } catch {
         std.json.Bad { .. } => return .None,
-        std.sys.IoError { .. } => return .None,
+        err => fail err,
     }
     let pr = match map_get_i64(parsed, "pr") {
         .Some(v) => v,
@@ -148,7 +154,10 @@ priv fn parse_claim_json(text: str) -> Option<ClaimRecord> needs { std.sys.Rando
         .Some(v) => v,
         .None => return .None,
     }
-    .Some(ClaimRecord { pr, holder, acquired_at, expires_at })
+    // Legacy records still exclude other claimants through expiry, but
+    // an empty token can never authorize a renewal or release.
+    let lease_token = map_get_str(parsed, "lease_token")
+    .Some(ClaimRecord { pr, holder, lease_token, acquired_at, expires_at })
 }
 
 priv fn read_claim_once(path: str) -> ReadClaimState needs { std.sys.Fs, std.sys.Random } {
@@ -157,18 +166,16 @@ priv fn read_claim_once(path: str) -> ReadClaimState needs { std.sys.Fs, std.sys
     } catch {
         std.sys.IoError { kind, .. } => match kind {
             .NotFound => return .Missing,
-            _ => {
-                if is_transient_kind(kind) {
-                    return .Transient
-                }
-                return .Transient
-            },
+            _ => return .Transient,
         },
-        std.Malformed { .. } => return .Transient,
+        std.Malformed { .. } => return .Corrupt,
     }
-    match parse_claim_json(text) {
+    let decoded = parse_claim_json(text) catch {
+        std.sys.IoError { .. } => return .Transient,
+    }
+    match decoded {
         .Some(rec) => .Present { rec },
-        .None => .Transient,
+        .None => .Corrupt,
     }
 }
 
@@ -178,6 +185,7 @@ priv fn read_claim_stable(path: str, retries: u64) -> ReadClaimState needs { std
         match read_claim_once(path) {
             .Present { rec } => return .Present { rec },
             .Missing => return .Missing,
+            .Corrupt => return .Corrupt,
             .Transient => {
                 if attempt < retries {
                     sleep_ms(2)
@@ -241,54 +249,11 @@ priv fn remove_retry(path: str, retries: u64) -> bool needs { std.sys.Fs, std.sy
     false
 }
 
-priv fn release_lock(move fd: std.os.Fd, lock_path: str) needs { std.sys.Fs } {
-    std.sys.Fs.close_quiet(move fd)
-    let _ = try {
-        std.sys.Fs.remove(lock_path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn try_create_claim_exclusive(claim_path: str, payload: str) -> CreateOutcome needs { std.sys.Fs } {
-    let fd = try {
-        std.sys.Fs.open(claim_path, .ReadWriteCreateNew)?
-    } catch {
-        std.sys.IoError { kind, .. } => match kind {
-            .Exists => return .AlreadyExists,
-            _ => return .Failed { msg: "claim_open_failed" },
-        },
-    }
-    let bytes = std.bytes.of_str(payload)
-    let wrote = try {
-        std.sys.Fs.write_all(fd, bytes.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = try {
-            std.sys.Fs.remove(claim_path)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        return .Failed { msg: "claim_write_failed" }
-    }
-    try {
-        std.sys.Fs.close(move fd)?
-        .Created
-    } catch {
-        std.sys.IoError { .. } => .Failed { msg: "claim_close_failed" },
-    }
-}
-
 priv fn claim_fail(pr: i64, holder: str, acquired_at: i64, expires_at: i64, err: str) -> ClaimResult {
     ClaimResult {
         ok: false,
         claimed: false,
+        lease_token: "",
         pr,
         holder: holder.clone(),
         acquired_at,
@@ -320,308 +285,203 @@ priv fn release_fail(pr: i64, holder: str, err: str) -> ReleaseResult {
     }
 }
 
-priv fn try_reclaim_locked(
-    move lock_fd: std.os.Fd,
-    claim_path: str,
-    lock_path: str,
-    pr: i64,
-    holder: str,
-    ttl: i64,
-    now_sec: i64,
-    payload: str,
-) -> Option<ClaimResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match read_claim_stable(claim_path, 15) {
-        .Missing => {
-            release_lock(move lock_fd, lock_path)
-            .None
-        },
-        .Transient => {
-            release_lock(move lock_fd, lock_path)
-            .Some(claim_fail(pr, "", 0, 0, "lease_held_or_in_flight"))
-        },
-        .Present { rec } => {
-            if rec.expires_at > now_sec {
-                release_lock(move lock_fd, lock_path)
-                .Some(claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "lease_held"))
-            } else {
-                let replaced = write_atomic_retry(claim_path, payload, 25)
-                release_lock(move lock_fd, lock_path)
-                if replaced {
-                    .Some(ClaimResult {
-                        ok: true,
-                        claimed: true,
-                        pr,
-                        holder: holder.clone(),
-                        acquired_at: now_sec,
-                        expires_at: now_sec + ttl,
-                        reclaimed_stale: true,
-                        error: "",
-                    })
-                } else {
-                    .Some(claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "reclaim_write_failed"))
-                }
-            }
-        },
-    }
-}
-
-priv fn renew_with_lock(
-    move lock_fd: std.os.Fd,
-    claim_path: str,
-    lock_path: str,
-    pr: i64,
-    holder: str,
-    ttl: i64,
-    now_sec: i64,
-) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match read_claim_stable(claim_path, 15) {
-        .Missing => {
-            release_lock(move lock_fd, lock_path)
-            renew_fail(pr, holder, 0, 0, "lease_not_found")
-        },
-        .Transient => {
-            release_lock(move lock_fd, lock_path)
-            renew_fail(pr, holder, 0, 0, "lease_unreadable")
-        },
-        .Present { rec } => {
-            if rec.holder != holder {
-                release_lock(move lock_fd, lock_path)
-                renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "holder_mismatch")
-            } else if rec.expires_at <= now_sec {
-                release_lock(move lock_fd, lock_path)
-                renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "lease_expired")
-            } else {
-                let expires_at = now_sec + ttl
-                let updated = ClaimRecord {
-                    pr,
-                    holder: holder.clone(),
-                    acquired_at: now_sec,
-                    expires_at,
-                }
-                let payload = std.json.encode(updated)
-                let replaced = write_atomic_retry(claim_path, payload, 25)
-                release_lock(move lock_fd, lock_path)
-                if replaced {
-                    RenewResult {
-                        ok: true,
-                        renewed: true,
-                        pr,
-                        holder: holder.clone(),
-                        acquired_at: now_sec,
-                        expires_at,
-                        error: "",
-                    }
-                } else {
-                    renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "renew_write_failed")
-                }
-            }
-        },
-    }
-}
-
-priv fn release_with_lock(
-    move lock_fd: std.os.Fd,
-    claim_path: str,
-    lock_path: str,
-    pr: i64,
-    holder: str,
-) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match read_claim_stable(claim_path, 15) {
-        .Missing => {
-            release_lock(move lock_fd, lock_path)
-            release_fail(pr, holder, "lease_not_found")
-        },
-        .Transient => {
-            release_lock(move lock_fd, lock_path)
-            release_fail(pr, holder, "lease_unreadable")
-        },
-        .Present { rec } => {
-            if rec.holder != holder {
-                release_lock(move lock_fd, lock_path)
-                release_fail(pr, holder, "holder_mismatch")
-            } else {
-                let removed = remove_retry(claim_path, 25)
-                release_lock(move lock_fd, lock_path)
-                if removed {
-                    ReleaseResult {
-                        ok: true,
-                        released: true,
-                        pr,
-                        holder: holder.clone(),
-                        error: "",
-                    }
-                } else {
-                    release_fail(pr, holder, "release_remove_failed")
-                }
-            }
-        },
-    }
-}
-
-pub fn claim_pr(lease_dir: str, pr: i64, holder: str, ttl: i64, now_sec: i64) -> ClaimResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn claim_pr(
+    lease_dir: str, pr: i64, holder: str, ttl: i64, test_now: Option<i64>,
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
         return claim_fail(pr, holder, 0, 0, "invalid_args")
     }
-    let dir_ok = try {
-        std.sys.Fs.make_dir_all(lease_dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    std.sys.Fs.make_dir_all(lease_dir) catch {
+        std.sys.IoError { .. } => return claim_fail(pr, holder, 0, 0, "mkdir_failed"),
     }
-    if !dir_ok {
-        return claim_fail(pr, holder, 0, 0, "mkdir_failed")
+    let path = claim_file_path(lease_dir, pr)
+    let guard = lock_claim(path) catch {
+        std.sys.IoError { .. } => return claim_fail(pr, holder, 0, 0, "lock_busy"),
     }
+    defer guard.release()
 
-    let claim_path = claim_file_path(lease_dir, pr)
-    let lock_path = reclaim_lock_path(lease_dir, pr)
-    let expires_at = now_sec + ttl
+    let current = read_claim_stable(path, 15)
+    let now = now_epoch_sec(test_now)
+    let reclaimed_stale = match current {
+        .Missing => false,
+        // Only a successful read of malformed bytes can reach this case.
+        // Repair incomplete legacy claims without exposing an empty file.
+        .Corrupt => true,
+        .Transient => return claim_fail(pr, "", 0, 0, "lease_unreadable"),
+        .Present { rec } => {
+            if rec.pr != pr {
+                return claim_fail(pr, "", 0, 0, "lease_unreadable")
+            }
+            if rec.expires_at > now {
+                return claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "lease_held")
+            }
+            true
+        },
+    }
+    let expires_at = now.checked_add(ttl) catch {
+        std.Overflow { .. } => return claim_fail(pr, holder, 0, 0, "ttl_overflow"),
+    }
+    let token_bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => return claim_fail(pr, holder, 0, 0, "random_failed"),
+    }
     let rec = ClaimRecord {
         pr,
         holder: holder.clone(),
-        acquired_at: now_sec,
+        lease_token: std.text.to_hex(token_bytes),
+        acquired_at: now,
         expires_at,
     }
-    let payload = std.json.encode(rec)
-
-    let attempt: u64 = 0
-    while attempt < 5 {
-        match try_create_claim_exclusive(claim_path, payload) {
-            .Created => return ClaimResult {
-                ok: true,
-                claimed: true,
-                pr,
-                holder: holder.clone(),
-                acquired_at: now_sec,
-                expires_at,
-                reclaimed_stale: false,
-                error: "",
-            },
-            .Failed { msg } => return claim_fail(pr, holder, 0, 0, msg),
-            .AlreadyExists => (),
-        }
-
-        match read_claim_stable(claim_path, 25) {
-            .Missing => {
-                attempt += 1
-                continue
-            },
-            .Transient => return claim_fail(pr, "", 0, 0, "lease_held_or_in_flight"),
-            .Present { rec: existing } => {
-                if existing.expires_at > now_sec {
-                    return claim_fail(pr, existing.holder, existing.acquired_at, existing.expires_at, "lease_held")
-                }
-                let locked: Option<std.os.Fd> = try {
-                    Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
-                } catch {
-                    std.sys.IoError { .. } => Option.None,
-                }
-                match locked {
-                    .Some(lock_fd) => {
-                        match try_reclaim_locked(move lock_fd, claim_path, lock_path, pr, holder, ttl, now_sec, payload) {
-                            .Some(res) => return res,
-                            .None => {
-                                attempt += 1
-                                continue
-                            },
-                        }
-                    },
-                    .None => return claim_fail(pr, existing.holder, existing.acquired_at, existing.expires_at, "reclaim_in_progress"),
-                }
-            },
-        }
+    if !write_atomic_retry(path, std.json.encode(rec), 25) {
+        return claim_fail(pr, holder, 0, 0, "claim_write_failed")
     }
-
-    claim_fail(pr, "", 0, 0, "lease_contention")
+    ClaimResult {
+        ok: true,
+        claimed: true,
+        pr,
+        holder: holder.clone(),
+        lease_token: rec.lease_token,
+        acquired_at: now,
+        expires_at,
+        reclaimed_stale,
+        error: "",
+    }
 }
 
-pub fn renew_pr(lease_dir: str, pr: i64, holder: str, ttl: i64, now_sec: i64) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn ownership_error(rec: ClaimRecord, pr: i64, holder: str, token: str) -> str {
+    if rec.pr != pr {
+        return "lease_unreadable"
+    }
+    if rec.holder != holder {
+        return "holder_mismatch"
+    }
+    if token.is_empty() || rec.lease_token != token {
+        return "lease_token_mismatch"
+    }
+    ""
+}
+
+priv fn renew_pr(
+    lease_dir: str, pr: i64, holder: str, token: str, ttl: i64, test_now: Option<i64>,
+) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
         return renew_fail(pr, holder, 0, 0, "invalid_args")
     }
-    let claim_path = claim_file_path(lease_dir, pr)
-    let lock_path = reclaim_lock_path(lease_dir, pr)
-    let attempt: u64 = 0
-    while attempt <= 50 {
-        let locked: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if (kind is .Exists || is_transient_kind(kind)) && attempt < 50 {
-                    sleep_ms(2)
-                    Option.None
-                } else {
-                    return renew_fail(pr, holder, 0, 0, "lock_busy")
-                }
-            },
-        }
-        match locked {
-            .Some(lock_fd) => return renew_with_lock(move lock_fd, claim_path, lock_path, pr, holder, ttl, now_sec),
-            .None => attempt += 1,
-        }
+    let path = claim_file_path(lease_dir, pr)
+    let guard = lock_claim(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return renew_fail(pr, holder, 0, 0, "lease_not_found"),
+        std.sys.IoError { .. } => return renew_fail(pr, holder, 0, 0, "lock_busy"),
     }
-    renew_fail(pr, holder, 0, 0, "lock_busy")
+    defer guard.release()
+
+    let rec = match read_claim_stable(path, 15) {
+        .Present { rec } => rec,
+        .Missing => return renew_fail(pr, holder, 0, 0, "lease_not_found"),
+        _ => return renew_fail(pr, holder, 0, 0, "lease_unreadable"),
+    }
+    let err = ownership_error(rec, pr, holder, token)
+    if !err.is_empty() {
+        return renew_fail(pr, holder, rec.acquired_at, rec.expires_at, err)
+    }
+    let now = now_epoch_sec(test_now)
+    if rec.expires_at <= now {
+        return renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "lease_expired")
+    }
+    let expires_at = now.checked_add(ttl) catch {
+        std.Overflow { .. } => return renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "ttl_overflow"),
+    }
+    let updated = ClaimRecord {
+        pr,
+        holder: holder.clone(),
+        lease_token: token.clone(),
+        acquired_at: now,
+        expires_at,
+    }
+    if !write_atomic_retry(path, std.json.encode(updated), 25) {
+        return renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "renew_write_failed")
+    }
+    RenewResult {
+        ok: true,
+        renewed: true,
+        pr,
+        holder: holder.clone(),
+        acquired_at: now,
+        expires_at,
+        error: "",
+    }
 }
 
-pub fn release_pr(lease_dir: str, pr: i64, holder: str) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn release_pr(
+    lease_dir: str, pr: i64, holder: str, token: str,
+) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() {
         return release_fail(pr, holder, "invalid_args")
     }
-    let claim_path = claim_file_path(lease_dir, pr)
-    let lock_path = reclaim_lock_path(lease_dir, pr)
-    let attempt: u64 = 0
-    while attempt <= 50 {
-        let locked: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if (kind is .Exists || is_transient_kind(kind)) && attempt < 50 {
-                    sleep_ms(2)
-                    Option.None
-                } else {
-                    return release_fail(pr, holder, "lock_busy")
-                }
-            },
-        }
-        match locked {
-            .Some(lock_fd) => return release_with_lock(move lock_fd, claim_path, lock_path, pr, holder),
-            .None => attempt += 1,
-        }
+    let path = claim_file_path(lease_dir, pr)
+    let guard = lock_claim(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return release_fail(pr, holder, "lease_not_found"),
+        std.sys.IoError { .. } => return release_fail(pr, holder, "lock_busy"),
     }
-    release_fail(pr, holder, "lock_busy")
+    defer guard.release()
+
+    let rec = match read_claim_stable(path, 15) {
+        .Present { rec } => rec,
+        .Missing => return release_fail(pr, holder, "lease_not_found"),
+        _ => return release_fail(pr, holder, "lease_unreadable"),
+    }
+    let err = ownership_error(rec, pr, holder, token)
+    if !err.is_empty() {
+        return release_fail(pr, holder, err)
+    }
+    if !remove_retry(path, 25) {
+        return release_fail(pr, holder, "release_remove_failed")
+    }
+    ReleaseResult {
+        ok: true,
+        released: true,
+        pr,
+        holder: holder.clone(),
+        error: "",
+    }
 }
 
-pub fn status_pr(lease_dir: str, pr: i64, now_sec: i64) -> StatusResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if lease_dir.is_empty() || pr <= 0 {
-        return StatusResult {
-            ok: false,
-            pr,
-            held: false,
-            holder: "",
-            acquired_at: 0,
-            expires_at: 0,
-            stale: false,
-        }
+// An unknown status is never evidence that a PR is available.
+priv fn empty_status(pr: i64, ok: bool) -> StatusResult {
+    StatusResult {
+        ok,
+        pr,
+        held: !ok,
+        holder: "",
+        acquired_at: 0,
+        expires_at: 0,
+        stale: false,
     }
-    let claim_path = claim_file_path(lease_dir, pr)
-    match read_claim_stable(claim_path, 15) {
-        .Present { rec } => StatusResult {
+}
+
+priv fn status_pr(
+    lease_dir: str, pr: i64, test_now: Option<i64>,
+) -> StatusResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 {
+        return empty_status(pr, false)
+    }
+    let path = claim_file_path(lease_dir, pr)
+    let guard = lock_claim(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return empty_status(pr, true),
+        std.sys.IoError { .. } => return empty_status(pr, false),
+    }
+    defer guard.release()
+
+    match read_claim_stable(path, 15) {
+        .Present { rec } if rec.pr == pr => StatusResult {
             ok: true,
             pr,
             held: true,
             holder: rec.holder,
             acquired_at: rec.acquired_at,
             expires_at: rec.expires_at,
-            stale: rec.expires_at <= now_sec,
+            stale: rec.expires_at <= now_epoch_sec(test_now),
         },
-        _ => StatusResult {
-            ok: true,
-            pr,
-            held: false,
-            holder: "",
-            acquired_at: 0,
-            expires_at: 0,
-            stale: false,
-        },
+        .Missing => empty_status(pr, true),
+        _ => empty_status(pr, false),
     }
 }
 

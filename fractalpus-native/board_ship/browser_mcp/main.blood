@@ -12,7 +12,7 @@ priv fn write_out_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError }
     std.sys.Stdio.write_out("$s\n")?
 }
 
-priv fn run_check_url(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_check_url(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Dns } fails { std.sys.IoError } {
     let url: str = ""
     let has_url = false
     let n = args.len()
@@ -33,6 +33,12 @@ priv fn run_check_url(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys
         return 1u8
     }
     let res = check_url_ssrf(url)
+    if res.allowed && destination_pin(res.host).is_none() {
+        write_out_line(format_url_check_json(UrlCheckResult {
+            allowed: false, reason: "unsafe_or_unresolved_destination", host: res.host,
+        }))?
+        return 2u8
+    }
     write_out_line(format_url_check_json(res))?
     if res.allowed { 0u8 } else { 2u8 }
 }
@@ -77,7 +83,7 @@ priv fn run_strip_headers(
 
 priv fn run_fetch(
     args: [str],
-) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
     let url: str = ""
     let has_url = false
     let tool: str = ""
@@ -146,7 +152,7 @@ priv fn run_fetch(
 
 priv fn run_cli(
     args: [str],
-) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
     if args.is_empty() {
         write_out_line(format_cli_error_json("missing subcommand; expected check-url, strip-headers, or fetch"))?
         return 1u8

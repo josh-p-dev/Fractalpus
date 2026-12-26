@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LEASE_DIR = REPO_ROOT / "fractalpus-native" / "board_ship" / "lease"
 DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-BLOOD_DB_DIR = Path(r"C:\Fractalpus-ops-fast\blood_db\pytest_blood_2f_lease")
 
 
 def _discover_blood_bin() -> Path | None:
@@ -43,9 +43,17 @@ def _run_lease_cli(
     exe: Path,
     args: list[str],
     timeout: float = 15.0,
+    *,
+    test_mode: bool = True,
 ) -> tuple[int, dict[str, Any], str, str]:
+    env = os.environ.copy()
+    if test_mode:
+        env["BLOOD_LEASE_TEST_MODE"] = "1"
+    else:
+        env.pop("BLOOD_LEASE_TEST_MODE", None)
     res = subprocess.run(
         [str(exe), *args],
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -218,17 +226,17 @@ def test_no_lease_model_symbol_collisions() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Module-scoped release build fixture (isolated DB on C:\Fractalpus-ops-fast)
+# 2. Module-scoped release build fixture with a private compiler store
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
-def lease_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def lease_binary(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     blood_bin = _discover_blood_bin()
     if blood_bin is None:
         pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
 
-    BLOOD_DB_DIR.parent.mkdir(parents=True, exist_ok=True)
+    db_dir = tmp_path_factory.mktemp("blood_2f_lease_db")
     build_dir = tmp_path_factory.mktemp("blood_2f_lease_build")
     out_bin = build_dir / ("board_ship_lease.exe" if sys.platform == "win32" else "board_ship_lease")
 
@@ -237,34 +245,31 @@ def lease_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "build",
         "--release",
         "--db",
-        str(BLOOD_DB_DIR),
+        str(db_dir),
         "-o",
         str(out_bin),
     ]
-    res = subprocess.run(
-        build_cmd,
-        cwd=str(LEASE_DIR),
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if res.returncode != 0:
-        pytest.fail(
-            f"blood build --release failed (rc={res.returncode}):\n"
-            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-        )
-    assert out_bin.is_file(), f"Expected built binary at {out_bin}"
-
     try:
-        yield out_bin
-    finally:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(BLOOD_DB_DIR)],
+        res = subprocess.run(
+            build_cmd,
             cwd=str(LEASE_DIR),
             capture_output=True,
             text=True,
+            timeout=180,
+        )
+        if res.returncode != 0:
+            pytest.fail(
+                f"blood build --release failed (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        assert out_bin.is_file(), f"Expected built binary at {out_bin}"
+        yield out_bin
+    finally:
+        subprocess.run(
+            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+            cwd=str(LEASE_DIR),
             timeout=60,
-            check=False,
+            check=True,
         )
 
 
@@ -310,6 +315,7 @@ def test_claim_contention_and_status_lifecycle(lease_binary: Path, tmp_path: Pat
     assert cl["holder"] == "worker-alpha"
     assert cl["acquired_at"] == 1000
     assert cl["expires_at"] == 1060
+    assert cl["lease_token"]
 
     # Duplicate claim rejected while active
     rc, cl2, _, _ = _run_lease_cli(
@@ -331,6 +337,7 @@ def test_claim_contention_and_status_lifecycle(lease_binary: Path, tmp_path: Pat
     assert rc == 1
     assert cl2["ok"] is False
     assert cl2["claimed"] is False
+    assert not cl2.get("lease_token")
 
     # Held & non-stale status
     rc, st_active, _, _ = _run_lease_cli(
@@ -343,6 +350,7 @@ def test_claim_contention_and_status_lifecycle(lease_binary: Path, tmp_path: Pat
     assert st_active["stale"] is False
     assert st_active["holder"] == "worker-alpha"
     assert st_active["expires_at"] == 1060
+    assert not st_active.get("lease_token")
 
     # Held & stale status at exact boundary expires_at == now
     rc, st_stale, _, _ = _run_lease_cli(
@@ -364,6 +372,8 @@ def test_renew_contract(lease_binary: Path, tmp_path: Path) -> None:
         lease_binary,
         [
             "renew",
+            "--lease-token",
+            "missing",
             "--lease-dir",
             str(lease_dir),
             "--pr",
@@ -403,6 +413,8 @@ def test_renew_contract(lease_binary: Path, tmp_path: Path) -> None:
         lease_binary,
         [
             "renew",
+            "--lease-token",
+            cl["lease_token"],
             "--lease-dir",
             str(lease_dir),
             "--pr",
@@ -423,6 +435,8 @@ def test_renew_contract(lease_binary: Path, tmp_path: Path) -> None:
         lease_binary,
         [
             "renew",
+            "--lease-token",
+            cl["lease_token"],
             "--lease-dir",
             str(lease_dir),
             "--pr",
@@ -445,6 +459,8 @@ def test_renew_contract(lease_binary: Path, tmp_path: Path) -> None:
         lease_binary,
         [
             "renew",
+            "--lease-token",
+            cl["lease_token"],
             "--lease-dir",
             str(lease_dir),
             "--pr",
@@ -464,11 +480,12 @@ def test_renew_contract(lease_binary: Path, tmp_path: Path) -> None:
 def test_release_contract(lease_binary: Path, tmp_path: Path) -> None:
     lease_dir = tmp_path / "release_leases"
     pr = 88
+    release = ["release", "--lease-dir", str(lease_dir), "--pr", str(pr)]
 
     # Missing lease rejected
     rc, rel_miss, _, _ = _run_lease_cli(
         lease_binary,
-        ["release", "--lease-dir", str(lease_dir), "--pr", str(pr), "--holder", "owner"],
+        [*release, "--holder", "owner", "--lease-token", "missing"],
     )
     assert rc == 1
     assert rel_miss["ok"] is False
@@ -495,7 +512,7 @@ def test_release_contract(lease_binary: Path, tmp_path: Path) -> None:
     # Non-holder release rejected and lease stays intact
     rc, rel_wrong, _, _ = _run_lease_cli(
         lease_binary,
-        ["release", "--lease-dir", str(lease_dir), "--pr", str(pr), "--holder", "intruder"],
+        [*release, "--holder", "intruder", "--lease-token", cl["lease_token"]],
     )
     assert rc == 1
     assert rel_wrong["ok"] is False
@@ -511,7 +528,7 @@ def test_release_contract(lease_binary: Path, tmp_path: Path) -> None:
     # Holder release succeeds and subsequent status shows held: false
     rc, rel_ok, _, _ = _run_lease_cli(
         lease_binary,
-        ["release", "--lease-dir", str(lease_dir), "--pr", str(pr), "--holder", "owner"],
+        [*release, "--holder", "owner", "--lease-token", cl["lease_token"]],
     )
     assert rc == 0
     assert rel_ok["ok"] is True
@@ -523,6 +540,140 @@ def test_release_contract(lease_binary: Path, tmp_path: Path) -> None:
     )
     assert rc == 0
     assert st_after["held"] is False
+
+
+@pytest.mark.parametrize("expire", [True, False], ids=["expired", "released-same-second"])
+def test_same_holder_cannot_mutate_successor(
+    lease_binary: Path, tmp_path: Path, expire: bool
+) -> None:
+    owner = ["--lease-dir", str(tmp_path), "--pr", "17", "--holder", "worker"]
+    claim = ["claim", *owner, "--ttl", "10", "--now"]
+    release = ["release", *owner]
+    rc, first, _, _ = _run_lease_cli(lease_binary, [*claim, "1000"])
+    assert rc == 0 and first["lease_token"]
+    old = ["--lease-token", first["lease_token"]]
+    if not expire:
+        rc, result, _, _ = _run_lease_cli(lease_binary, [*release, *old])
+        assert rc == 0 and result["released"]
+
+    now = "1010" if expire else "1000"
+    rc, second, _, _ = _run_lease_cli(lease_binary, [*claim, now])
+    assert rc == 0 and second["reclaimed_stale"] is expire
+    assert second["lease_token"] and first["lease_token"] != second["lease_token"]
+    path = tmp_path / "pr_17.claim"
+    successor = path.read_bytes()
+    assert json.loads(successor)["lease_token"] == second["lease_token"]
+
+    renew = ["renew", *owner, "--ttl", "30", "--now", now]
+    for command in (renew, release):
+        for token_args in (old, []):
+            rc, denied, _, _ = _run_lease_cli(lease_binary, [*command, *token_args])
+            assert rc == 1 and denied["ok"] is False
+            assert denied["error"] == "lease_token_mismatch"
+            assert path.read_bytes() == successor
+
+    current = ["--lease-token", second["lease_token"]]
+    rc, renewed, _, _ = _run_lease_cli(lease_binary, [*renew, *current])
+    assert rc == 0 and renewed["expires_at"] == int(now) + 30
+    rc, released, _, _ = _run_lease_cli(lease_binary, [*release, *current])
+    assert rc == 0 and released["released"] and not path.exists()
+
+
+def test_production_rejects_injected_clock(lease_binary: Path, tmp_path: Path) -> None:
+    target = ["--lease-dir", str(tmp_path), "--pr", "18"]
+    owner = [*target, "--holder", "worker", "--ttl", "120"]
+    before = int(time.time())
+    rc, held, _, _ = _run_lease_cli(lease_binary, ["claim", *owner], test_mode=False)
+    assert rc == 0 and before <= held["acquired_at"] <= int(time.time())
+    assert held["expires_at"] == held["acquired_at"] + 120
+    path = tmp_path / "pr_18.claim"
+    original = path.read_bytes()
+    for command in (
+        ["claim", *owner],
+        ["renew", *owner, "--lease-token", held["lease_token"]],
+        ["status", *target],
+    ):
+        rc, denied, _, _ = _run_lease_cli(
+            lease_binary, [*command, "--now", str(held["expires_at"])], test_mode=False
+        )
+        assert rc == 1 and denied["error"] == "test_mode_required"
+        assert path.read_bytes() == original
+
+
+def test_renew_waiting_on_lock_observes_expiry(lease_binary: Path, tmp_path: Path) -> None:
+    owner = ["--lease-dir", str(tmp_path), "--pr", "22", "--holder", "worker"]
+    # Keep the expiry 0.5–1.5 seconds away, inside lock_path_within's timeout.
+    now = time.time()
+    ttl = 1 if now % 1 < 0.5 else 2
+    rc, held, _, _ = _run_lease_cli(
+        lease_binary, ["claim", *owner, "--now", str(int(now)), "--ttl", str(ttl)]
+    )
+    assert rc == 0
+    renew = ["renew", *owner, "--lease-token", held["lease_token"], "--ttl", "60"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with (tmp_path / ".pr_22.claim.lock").open("r+b") as sentinel:
+            if os.name == "nt":
+                import ctypes
+                import msvcrt
+
+                # Blood locks one byte past EOF at WIN_LOCK_OFFSET_HI << 32.
+                handle = ctypes.c_void_p(msvcrt.get_osfhandle(sentinel.fileno()))
+                assert ctypes.windll.kernel32.LockFile(handle, 0, 0x7FFF_FFFF, 1, 0)
+            else:
+                import fcntl
+
+                fcntl.flock(sentinel, fcntl.LOCK_EX)
+            pending = pool.submit(_run_lease_cli, lease_binary, renew, test_mode=False)
+            time.sleep(max(0, held["expires_at"] - time.time()) + 0.05)
+            assert not pending.done(), "Renewal bypassed the held OS lock"
+        rc, denied, _, _ = pending.result()
+    assert rc == 1 and denied["error"] == "lease_expired"
+
+
+def test_expiry_overflow_never_publishes(lease_binary: Path, tmp_path: Path) -> None:
+    limit = 2**63 - 1
+    owner = ["--lease-dir", str(tmp_path), "--pr", "19", "--holder", "worker"]
+    args = [*owner, "--now", str(limit - 10), "--ttl"]
+    path = tmp_path / "pr_19.claim"
+    rc, denied, _, _ = _run_lease_cli(lease_binary, ["claim", *args, "11"])
+    assert rc == 1 and denied["error"] == "ttl_overflow"
+    assert not path.exists()
+    rc, held, _, _ = _run_lease_cli(lease_binary, ["claim", *args, "10"])
+    assert rc == 0 and held["expires_at"] == limit
+    original = path.read_bytes()
+    rc, denied, _, _ = _run_lease_cli(
+        lease_binary, ["renew", *args, "11", "--lease-token", held["lease_token"]]
+    )
+    assert rc == 1 and denied["error"] == "ttl_overflow"
+    assert path.read_bytes() == original
+
+
+def test_recovers_abandoned_lock_and_partial_claim(lease_binary: Path, tmp_path: Path) -> None:
+    target = ["--lease-dir", str(tmp_path), "--pr", "20", "--now", "1000"]
+    path = tmp_path / "pr_20.claim"
+    path.write_bytes(b'{"pr":20,"holder":')
+    (tmp_path / "pr_20.reclaim.lock").write_bytes(b"")
+    (tmp_path / ".pr_20.claim.lock").write_bytes(b"interrupted")
+    rc, unknown, _, _ = _run_lease_cli(lease_binary, ["status", *target])
+    assert rc == 1 and unknown["ok"] is False and unknown["held"] is True
+    rc, result, _, _ = _run_lease_cli(
+        lease_binary, ["claim", *target, "--holder", "worker", "--ttl", "30"]
+    )
+    assert rc == 0 and result["claimed"]
+    assert json.loads(path.read_bytes())["lease_token"] == result["lease_token"]
+
+
+def test_unreadable_claim_never_reports_free(lease_binary: Path, tmp_path: Path) -> None:
+    target = ["--lease-dir", str(tmp_path), "--pr", "21"]
+    # Directories cause read errors even when permission bits are ignored.
+    path = tmp_path / "pr_21.claim"
+    path.mkdir()
+    rc, result, _, _ = _run_lease_cli(lease_binary, ["status", *target])
+    assert rc == 1 and result["ok"] is False and result["held"] is True
+    rc, denied, _, _ = _run_lease_cli(
+        lease_binary, ["claim", *target, "--holder", "worker", "--ttl", "30"]
+    )
+    assert rc == 1 and denied["claimed"] is False and path.is_dir()
 
 
 def test_autoscale_unbounded_math(lease_binary: Path) -> None:

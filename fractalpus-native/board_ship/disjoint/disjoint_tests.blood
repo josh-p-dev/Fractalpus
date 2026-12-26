@@ -133,11 +133,15 @@ test "overlap: globstar zero-segment and multi-segment matches" {
 
 test "overlap: globstar disjoint subtrees and double-star pairs" {
     assert(overlap_opt("src/**", "tests/**") is .Some(false))
-    assert(overlap_opt("a/**/b.py", "a/x/**/c.py") is .Some(false))
+    // These suffixes are disjoint only for strict (non-directory) matching.
+    assert(!strict_glob_segments_overlap(["a", "**", "b.py"], ["a", "x", "**", "c.py"]))
+    assert(!strict_glob_segments_overlap(["a", "**", "b", "*.py"], ["a", "x", "**", "c", "*.py"]))
+    assert(!strict_glob_segments_overlap(["a", "**", "b", "*.py"], ["a", "x", "**", "*.rs"]))
+    assert(overlap_opt("a/**/b.py", "a/x/**/c.py") is .Some(true))
     assert(overlap_opt("a/**/b.py", "a/x/**/b.py") is .Some(true))
-    assert(overlap_opt("a/**/b/*.py", "a/x/**/c/*.py") is .Some(false))
+    assert(overlap_opt("a/**/b/*.py", "a/x/**/c/*.py") is .Some(true))
     assert(overlap_opt("a/**/b/*.py", "a/x/**/b/*.py") is .Some(true))
-    assert(overlap_opt("a/**/b/*.py", "a/x/**/*.rs") is .Some(false))
+    assert(overlap_opt("a/**/b/*.py", "a/x/**/*.rs") is .Some(true))
 }
 
 // =========================================================================
@@ -192,6 +196,9 @@ test "overlap: literal extension and literal prefix disjointness" {
 // =========================================================================
 
 test "overlap: brace expansion alternatives and empty option" {
+    assert(overlap_opt("src/{.,lib}/a.py", "src/a.py") is .Some(true))
+    assert(overlap_opt("src/{.,lib}/a.py", "src/lib/a.py") is .Some(true))
+    assert(overlap_opt("src/{.,lib}/a.py", "src/vendor/a.py") is .Some(false))
     assert(overlap_opt("src/{a,b}.py", "src/b.py") is .Some(true))
     assert(overlap_opt("src/{a,b}.py", "src/{c,d}.py") is .Some(false))
     assert(overlap_opt("src/{a,b}.py", "src/*.py") is .Some(true))
@@ -205,6 +212,8 @@ test "overlap: brace expansion alternatives and empty option" {
 // =========================================================================
 
 test "overlap: directory prefix overlap and sibling boundary" {
+    assert(overlap_opt("src/foo", "src/**/bar.py") is .Some(true))
+    assert(overlap_opt("src/**/bar.py", "src/foo") is .Some(true))
     assert(overlap_opt("src/foo", "src/foo/bar.py") is .Some(true))
     assert(overlap_opt("src/foo", "src/foobar/baz.py") is .Some(false))
     assert(overlap_opt("src/foo*", "src/foobar/baz.py") is .Some(true))

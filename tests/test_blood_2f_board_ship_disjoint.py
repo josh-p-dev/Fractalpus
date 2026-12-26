@@ -24,7 +24,6 @@ _PACKAGE_BLOOD = _NATIVE_PKG_DIR / "package.blood"
 _PLAN_VALIDATOR_BLOOD = _NATIVE_PKG_DIR / "plan_validator.blood"
 _GH_BOARD_PY = _REPO_ROOT / "scripts" / "gh_board.py"
 _FALLBACK_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-_ISOLATED_BLOOD_DB = Path("C:/Fractalpus-ops-fast/blood_db/pytest_blood_2f_disjoint")
 
 
 def _load_gh_board() -> Any:
@@ -112,7 +111,7 @@ def _parse_json_stdout(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]
 
 
 @pytest.fixture(scope="module")
-def disjoint_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def disjoint_bin(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest) -> Path:
     """Compile fractalpus-native/board_ship/disjoint in release mode once per module."""
     blood_bin = _find_blood_bin()
     if blood_bin is None:
@@ -120,7 +119,17 @@ def disjoint_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if not _PACKAGE_BLOOD.is_file():
         pytest.skip(f"Blood package manifest not found: {_PACKAGE_BLOOD}")
 
-    _ISOLATED_BLOOD_DB.mkdir(parents=True, exist_ok=True)
+    db_dir = tmp_path_factory.mktemp("blood_2f_disjoint_db")
+
+    def prune_store() -> None:
+        subprocess.run(
+            [str(blood_bin), "--db", str(db_dir), "cache", "prune"],
+            cwd=_NATIVE_PKG_DIR,
+            timeout=30,
+            check=True,
+        )
+
+    request.addfinalizer(prune_store)
     out_dir = tmp_path_factory.mktemp("blood_2f_bin")
     out_exe = out_dir / ("board_ship_disjoint.exe" if os.name == "nt" else "board_ship_disjoint")
 
@@ -129,7 +138,7 @@ def disjoint_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "build",
         "--release",
         "--db",
-        str(_ISOLATED_BLOOD_DB),
+        str(db_dir),
         "-o",
         str(out_exe),
     ]
@@ -148,17 +157,7 @@ def disjoint_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     assert out_exe.is_file(), f"Expected compiled binary at {out_exe}"
 
-    try:
-        yield out_exe
-    finally:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(_ISOLATED_BLOOD_DB)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-            check=False,
-        )
+    return out_exe
 
 
 # ---------------------------------------------------------------------------
@@ -238,16 +237,12 @@ _GLOB_OVERLAP_PAIRS: list[tuple[str, str]] = [
     ("src/**/foo.py", "src/foo.py"),
     ("src/**/foo.py", "src/a/b/c/foo.py"),
     ("src/**/*.py", "src/a/b/bar.py"),
-    ("src/**/*.py", "src/a/b/bar.rs"),
     ("src/**", "tests/**"),
     ("a/**/x.py", "b/**/x.py"),
-    ("a/**/pre_*.py", "a/b/other_*.py"),
     ("a/**/pre_*.py", "a/b/pre_foo.py"),
-    ("a/**/foo.py", "a/b/foo.rs"),
     # Inline **
     ("src/foo**bar.py", "src/foo/x/bar.py"),
     ("src/foo**bar.py", "src/fooxxxbar.py"),
-    ("src/foo**bar.py", "src/foo/bar.rs"),
     ("src/foo**bar.py", "tests/foo/bar.py"),
     # *, ?, character classes, negated class, literal leading ]
     ("src/*.py", "src/app.py"),
@@ -285,6 +280,31 @@ def test_globs_overlap_parity(disjoint_bin: Path, glob_a: str, glob_b: str) -> N
     assert data.get("overlap") is expected, (
         f"Parity mismatch for ({glob_a!r}, {glob_b!r}): python={expected}, blood={data}"
     )
+
+
+@pytest.mark.parametrize(
+    "directory,pattern,witness",
+    [
+        ("src/foo", "src/**/bar.py", "src/foo/bar.py"),
+        ("src/a/b/bar.rs", "src/**/*.py", "src/a/b/bar.rs/file.py"),
+        ("a/b/other_*.py", "a/**/pre_*.py", "a/b/other_x.py/pre_y.py"),
+        ("a/b/foo.rs", "a/**/foo.py", "a/b/foo.rs/foo.py"),
+        ("src/foo/bar.rs", "src/foo**bar.py", "src/foo/bar.rs/bar.py"),
+    ],
+)
+def test_globstar_prefix_witness(
+    disjoint_bin: Path, directory: str, pattern: str, witness: str
+) -> None:
+    # Python excludes cuts ending in **. A directory can have a file-like name.
+    for left, right in (
+        (directory, witness),
+        (pattern, witness),
+        (directory, pattern),
+        (pattern, directory),
+    ):
+        proc = _run_bin(disjoint_bin, ["globs-overlap", left, right])
+        assert proc.returncode == 0, proc.stderr
+        assert _parse_json_stdout(proc)["overlap"] is True, (left, right, witness)
 
 
 _INVALID_GLOBS: list[str] = [
@@ -658,6 +678,10 @@ def test_check_plan_schema_parity(
 @pytest.mark.parametrize(
     "glob_a,glob_b,expected",
     [
+        ("src/{.,lib}/a.py", "src/a.py", True),
+        ("src/a.py", "src/{.,lib}/a.py", True),
+        ("src/{.,lib}/a.py", "src/lib/a.py", True),
+        ("src/{.,lib}/a.py", "src/vendor/a.py", False),
         ("src/{a,b}.py", "src/b.py", True),
         ("src/{a,b}.py", "src/{c,d}.py", False),
         ("src/{a,b}.py", "src/*.py", True),

@@ -18,11 +18,7 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
-    std.sys.Clock.wall().ns / 1_000_000_000
-}
-
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
     if args.len() == 0 {
         write_stdout_line("{\"ok\":false,\"error\":\"missing_subcommand\"}")
         return 1
@@ -30,213 +26,66 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
     let cmd = args[0]
 
-    if cmd == "claim" {
+    if cmd == "claim" || cmd == "renew" || cmd == "release" || cmd == "status" {
         let lease_dir: str = ""
         let pr: i64 = 0
         let holder: str = ""
+        let token: str = ""
         let ttl: i64 = 0
-        let now_sec: i64 = now_epoch_sec()
-        let bad_num: bool = false
-
+        let test_now: Option<i64> = .None
         let i: u64 = 1
         while i < args.len() {
             let flag = args[i]
-            if i + 1 < args.len() {
-                let val = args[i + 1]
-                if flag == "--lease-dir" {
-                    lease_dir = val.clone()
-                    i += 2
-                    continue
-                } else if flag == "--pr" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { pr = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                } else if flag == "--holder" {
-                    holder = val.clone()
-                    i += 2
-                    continue
+            if i + 1 >= args.len() {
+                write_stdout_line("{\"ok\":false,\"error\":\"missing_flag_value\"}")
+                return 1
+            }
+            let val = args[i + 1]
+            if flag == "--lease-dir" {
+                lease_dir = val.clone()
+            } else if flag == "--holder" && cmd != "status" {
+                holder = val.clone()
+            } else if flag == "--lease-token" && (cmd == "renew" || cmd == "release") {
+                token = val.clone()
+            } else if flag == "--pr" || (flag == "--ttl" && (cmd == "claim" || cmd == "renew")) || (flag == "--now" && cmd != "release") {
+                let .Some(n) = parse_i64_opt(val) else {
+                    write_stdout_line("{\"ok\":false,\"error\":\"invalid_numeric_arg\"}")
+                    return 1
+                }
+                if flag == "--pr" {
+                    pr = n
                 } else if flag == "--ttl" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { ttl = v },
-                        .None => { bad_num = true },
+                    ttl = n
+                } else {
+                    if (std.sys.Env.var("BLOOD_LEASE_TEST_MODE") ?? "") != "1" {
+                        write_stdout_line("{\"ok\":false,\"error\":\"test_mode_required\"}")
+                        return 1
                     }
-                    i += 2
-                    continue
-                } else if flag == "--now" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { now_sec = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
+                    test_now = .Some(n)
                 }
+            } else {
+                write_stdout_line("{\"ok\":false,\"error\":\"invalid_flag\"}")
+                return 1
             }
-            i += 1
+            i += 2
         }
 
-        if bad_num {
-            let res = claim_fail(pr, holder, 0, 0, "invalid_numeric_arg")
+        if cmd == "claim" {
+            let res = claim_pr(lease_dir, pr, holder, ttl, test_now)
             write_stdout_line(std.json.encode(res))
-            return 1
+            return if res.ok && res.claimed { 0 } else { 1 }
         }
-
-        let res = claim_pr(lease_dir, pr, holder, ttl, now_sec)
-        write_stdout_line(std.json.encode(res))
-        return if res.ok && res.claimed { 0 } else { 1 }
-    }
-
-    if cmd == "renew" {
-        let lease_dir: str = ""
-        let pr: i64 = 0
-        let holder: str = ""
-        let ttl: i64 = 0
-        let now_sec: i64 = now_epoch_sec()
-        let bad_num: bool = false
-
-        let i: u64 = 1
-        while i < args.len() {
-            let flag = args[i]
-            if i + 1 < args.len() {
-                let val = args[i + 1]
-                if flag == "--lease-dir" {
-                    lease_dir = val.clone()
-                    i += 2
-                    continue
-                } else if flag == "--pr" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { pr = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                } else if flag == "--holder" {
-                    holder = val.clone()
-                    i += 2
-                    continue
-                } else if flag == "--ttl" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { ttl = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                } else if flag == "--now" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { now_sec = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                }
-            }
-            i += 1
-        }
-
-        if bad_num {
-            let res = renew_fail(pr, holder, 0, 0, "invalid_numeric_arg")
+        if cmd == "renew" {
+            let res = renew_pr(lease_dir, pr, holder, token, ttl, test_now)
             write_stdout_line(std.json.encode(res))
-            return 1
+            return if res.ok && res.renewed { 0 } else { 1 }
         }
-
-        let res = renew_pr(lease_dir, pr, holder, ttl, now_sec)
-        write_stdout_line(std.json.encode(res))
-        return if res.ok && res.renewed { 0 } else { 1 }
-    }
-
-    if cmd == "release" {
-        let lease_dir: str = ""
-        let pr: i64 = 0
-        let holder: str = ""
-        let bad_num: bool = false
-
-        let i: u64 = 1
-        while i < args.len() {
-            let flag = args[i]
-            if i + 1 < args.len() {
-                let val = args[i + 1]
-                if flag == "--lease-dir" {
-                    lease_dir = val.clone()
-                    i += 2
-                    continue
-                } else if flag == "--pr" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { pr = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                } else if flag == "--holder" {
-                    holder = val.clone()
-                    i += 2
-                    continue
-                }
-            }
-            i += 1
-        }
-
-        if bad_num {
-            let res = release_fail(pr, holder, "invalid_numeric_arg")
+        if cmd == "release" {
+            let res = release_pr(lease_dir, pr, holder, token)
             write_stdout_line(std.json.encode(res))
-            return 1
+            return if res.ok && res.released { 0 } else { 1 }
         }
-
-        let res = release_pr(lease_dir, pr, holder)
-        write_stdout_line(std.json.encode(res))
-        return if res.ok && res.released { 0 } else { 1 }
-    }
-
-    if cmd == "status" {
-        let lease_dir: str = ""
-        let pr: i64 = 0
-        let now_sec: i64 = now_epoch_sec()
-        let bad_num: bool = false
-
-        let i: u64 = 1
-        while i < args.len() {
-            let flag = args[i]
-            if i + 1 < args.len() {
-                let val = args[i + 1]
-                if flag == "--lease-dir" {
-                    lease_dir = val.clone()
-                    i += 2
-                    continue
-                } else if flag == "--pr" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { pr = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                } else if flag == "--now" {
-                    match parse_i64_opt(val) {
-                        .Some(v) => { now_sec = v },
-                        .None => { bad_num = true },
-                    }
-                    i += 2
-                    continue
-                }
-            }
-            i += 1
-        }
-
-        if bad_num {
-            let res = StatusResult {
-                ok: false,
-                pr,
-                held: false,
-                holder: "",
-                acquired_at: 0,
-                expires_at: 0,
-                stale: false,
-            }
-            write_stdout_line(std.json.encode(res))
-            return 1
-        }
-
-        let res = status_pr(lease_dir, pr, now_sec)
+        let res = status_pr(lease_dir, pr, test_now)
         write_stdout_line(std.json.encode(res))
         return if res.ok { 0 } else { 1 }
     }

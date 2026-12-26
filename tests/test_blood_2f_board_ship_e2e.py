@@ -74,6 +74,7 @@ def _all_board_ship_blood_files() -> list[Path]:
 
 
 def _build_release_binary(
+    request: pytest.FixtureRequest,
     blood_bin: Path,
     crate_name: str,
     bin_name: str,
@@ -82,6 +83,14 @@ def _build_release_binary(
     pkg_dir = BOARD_SHIP_ROOT / crate_name
     assert (pkg_dir / "package.blood").is_file(), f"Missing package.blood in {pkg_dir}"
     db_dir = tmp_path_factory.mktemp(f"blood_db_{crate_name}")
+    request.addfinalizer(
+        lambda: subprocess.run(
+            [str(blood_bin), "--db", str(db_dir), "cache", "prune"],
+            cwd=pkg_dir,
+            timeout=120,
+            check=True,
+        )
+    )
     out_dir = tmp_path_factory.mktemp(f"blood_bin_{crate_name}")
     suffix = ".exe" if os.name == "nt" else ""
     out_bin = out_dir / f"{bin_name}{suffix}"
@@ -190,21 +199,16 @@ def test_static_unified_readme_documents_all_crates() -> None:
 
 
 @pytest.fixture(scope="module")
-def board_ship_binaries(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def board_ship_binaries(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
     """Compile all 3 board_ship release binaries once per module."""
     blood_bin = _find_blood_bin()
     if blood_bin is None:
         pytest.skip("Blood compiler (BLOOD_BIN / FRACTALPUS_BLOOD_BIN / blood on PATH) unavailable.")
     return {
-        "disjoint": _build_release_binary(
-            blood_bin, "disjoint", "board_ship_disjoint", tmp_path_factory
-        ),
-        "lease": _build_release_binary(
-            blood_bin, "lease", "board_ship_lease", tmp_path_factory
-        ),
-        "browser_mcp": _build_release_binary(
-            blood_bin, "browser_mcp", "board_ship_browser_mcp", tmp_path_factory
-        ),
+        name: _build_release_binary(request, blood_bin, name, f"board_ship_{name}", tmp_path_factory)
+        for name in CRATES
     }
 
 
@@ -263,8 +267,6 @@ def test_combined_cross_crate_board_ship_e2e_workflow(
             "worker-a",
             "--ttl",
             "300",
-            "--now",
-            "1700000000",
         ],
     )
     assert rc_claim == 0, f"Initial claim failed: {claim_res}"
@@ -284,8 +286,6 @@ def test_combined_cross_crate_board_ship_e2e_workflow(
             "worker-b",
             "--ttl",
             "300",
-            "--now",
-            "1700000010",
         ],
     )
     assert rc_double != 0, f"Double-claim should be rejected: {double_res}"
@@ -301,6 +301,8 @@ def test_combined_cross_crate_board_ship_e2e_workflow(
             "2393",
             "--holder",
             "worker-a",
+            "--lease-token",
+            claim_res["lease_token"],
         ],
     )
     assert rc_release == 0, f"Release failed: {release_res}"
@@ -309,7 +311,7 @@ def test_combined_cross_crate_board_ship_e2e_workflow(
 
     # Step C: board_ship_browser_mcp enforces SSRF URL policy and strips sensitive headers.
     rc_pub, pub_res = _run_json_cli(
-        browser_exe, ["check-url", "--url", "https://example.com/docs"]
+        browser_exe, ["check-url", "--url", "https://8.8.8.8/docs"]
     )
     assert rc_pub == 0, f"Public HTTPS URL should be allowed: {pub_res}"
     assert pub_res["allowed"] is True

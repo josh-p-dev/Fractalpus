@@ -1,6 +1,6 @@
 // Pure POSIX glob normalizer, brace/globstar expander, and conservative
 // segment-overlap matcher for board_ship_disjoint.
-// 100% parity with scripts/gh_board.py (lines 1106-1255) plus {a,b} brace expansion.
+// Extends scripts/gh_board.py with brace expansion and globstar prefix cuts.
 // Pure (needs {}): zero std.Unsafe, zero unseeded maps/sets.
 
 namespace board_ship_disjoint
@@ -416,7 +416,7 @@ priv fn expand_brace_segments(segs: Vec<str>) -> Vec<Vec<str>> {
                 for item in v {
                     nv.push(item.clone())
                 }
-                if !sv.is_empty() {
+                if !sv.is_empty() && sv != "." {
                     nv.push(sv.clone())
                 }
                 next_variants.push(move nv)
@@ -637,12 +637,14 @@ priv fn glob_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
     if strict_glob_segments_overlap(sa, sb) {
         return true
     }
+    // A globstar can absorb the entire directory prefix before its suffix
+    // matches a descendant, e.g. src/foo and src/**/bar.py.
     let last_a = sa[la - 1]
     if last_a != "**" {
         let k: u64 = 1
         while k < lb {
             let prev_b = sb[k - 1]
-            if prev_b != "**" && segments_may_overlap(last_a, prev_b) {
+            if prev_b == "**" || segments_may_overlap(last_a, prev_b) {
                 if strict_glob_segments_overlap(sa, sb[0..k]) {
                     return true
                 }
@@ -655,7 +657,7 @@ priv fn glob_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
         let k: u64 = 1
         while k < la {
             let prev_a = sa[k - 1]
-            if prev_a != "**" && segments_may_overlap(last_b, prev_a) {
+            if prev_a == "**" || segments_may_overlap(last_b, prev_a) {
                 if strict_glob_segments_overlap(sb, sa[0..k]) {
                     return true
                 }

@@ -9,6 +9,7 @@ recording.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -22,10 +23,24 @@ from fractalpus.architect import (
     format_wave_compile_summary,
     partition_epic_wave,
 )
-from scripts.gh_board import find_epic_glob_overlaps, validate_wave_plan
-from scripts.org_bus import _validate_launch_manifest_schema
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_script_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, WORKTREE_ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_gh_board = _load_script_module("_r47_4_core_gh_board", "scripts/gh_board.py")
+_org_bus = _load_script_module("_r47_4_core_org_bus", "scripts/org_bus.py")
+find_epic_glob_overlaps = _gh_board.find_epic_glob_overlaps
+validate_wave_plan = _gh_board.validate_wave_plan
+_validate_launch_manifest_schema = _org_bus._validate_launch_manifest_schema
 
 
 def _write_text(path: Path, content: str) -> None:

@@ -60,6 +60,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 ### Diagnostics, Verification, CI & Governance
 - `fractalpus v3-status` | `fractalpus v3-doctor` | `fractalpus live-probes` — v3 status, diagnostics, and live probes.
 - `fractalpus capabilities` — machine-readable capability manifest (`--verify-live`, `--repo`, `--json`, `--out`).
+- `fractalpus octopus-census` — live 110-organ activation census & capability ledger report.
 - `fractalpus vitals` — anti-dormancy & `borax_stub_audit.py` gate (`--assert-live`, `--strict-advisory`, `--json`).
 - `fractalpus metrics` — RSI & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML via `rsi_metrics.py`).
 - `fractalpus ci` (`affected|local|graph`) | `fractalpus ci-local` — unified CI routing & AST-incremental local checks.

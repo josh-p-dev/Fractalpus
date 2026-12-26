@@ -187,6 +187,7 @@ Key nested v3 surfaces:
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
+| `fractalpus octopus-census` | `[args...]` | Live 110-organ activation census & capability ledger report |
 | `fractalpus onboard` | `[--repo <dir>] [options]` | Guided `<30s` cold onboarding and repository readiness workflow |
 | `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
 | `fractalpus peer-review` | `enable\|disable\|status\|run [--harness claude-code\|codex] [--pr <num>] [--json]` | Run unified cross-harness PR peer reviews (`scripts/peer_reviewer.py`) |

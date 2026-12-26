@@ -94,9 +94,14 @@ def _write_env_safety_config(workspace: Path) -> None:
 
 
 def _init_mini_plugin_repo(repo_dir: Path, *, branch: str = "main", version: str = "3.9.9") -> str:
-    """Create a real minimal git repo carrying real hooks/ scripts for upgrade & canary tests."""
+    """Create a real minimal git repo carrying real hooks/scripts/pcp for upgrade & canary tests."""
     repo_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(HOOKS_DIR, repo_dir / "hooks", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for subdir in ("hooks", "scripts", "pcp"):
+        shutil.copytree(
+            REPO_ROOT / subdir,
+            repo_dir / subdir,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
     (repo_dir / "plugin.json").write_text(
         json.dumps({"name": "fractalpus", "version": version}) + "\n",
         encoding="utf-8",
@@ -135,7 +140,8 @@ def _init_mini_plugin_repo(repo_dir: Path, *, branch: str = "main", version: str
 
 def _copy_known_good_plugin(source_repo: Path, live_plugin: Path, *, marker_text: str) -> None:
     live_plugin.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source_repo / "hooks", live_plugin / "hooks")
+    for subdir in ("hooks", "scripts", "pcp"):
+        shutil.copytree(source_repo / subdir, live_plugin / subdir)
     (live_plugin / "plugin.json").write_text(
         json.dumps({"name": "fractalpus", "version": "3.9.0"}) + "\n",
         encoding="utf-8",
@@ -406,6 +412,9 @@ def test_upgrade_cli_parser_accepts_local_main_flags(tmp_path: Path) -> None:
     args2 = parser.parse_args(["upgrade", "--local-main", "--rebuild-native"])
     assert args2.rebuild_native is True
 
+    args_conflict = parser.parse_args(["upgrade", "--local-main", "--check"])
+    assert upgrade_cmd.cmd_upgrade(args_conflict) == 2
+
 
 def test_discover_local_python_interpreters_dedups_and_filters_windowsapps(
     tmp_path: Path,
@@ -434,7 +443,8 @@ def test_native_deny_parity_canary_passes_even_with_allow_all_native_and_fails_w
     )
     ok_res = lsu.run_native_deny_parity_canary(REPO_ROOT, native_bin=shim, native_sha256=digest)
     assert ok_res["ok"] is True
-    assert ok_res["native_enabled"] is True
+    assert ok_res["native_bin_requested"] is True
+    assert ok_res["native_fallback_detected"] is False
     assert {p["name"] for p in ok_res["probes"]} == {
         "benign_command",
         "secret_command",
@@ -442,6 +452,13 @@ def test_native_deny_parity_canary_passes_even_with_allow_all_native_and_fails_w
         "forbidden_read",
     }
     assert all(p["ok"] for p in ok_res["probes"])
+
+    # Missing explicit native_bin must FAIL via native_fallback_detected instead of passing on Python fallback.
+    missing_bin = tmp_path / "does_not_exist" / "fractalpus-native.exe"
+    missing_res = lsu.run_native_deny_parity_canary(REPO_ROOT, native_bin=missing_bin)
+    assert missing_res["ok"] is False
+    assert missing_res["native_bin_requested"] is True
+    assert missing_res["native_fallback_detected"] is True
 
     # Broken plugin whose dispatcher always allows must FAIL deny-parity canary.
     broken_root = tmp_path / "broken_plugin"
@@ -475,7 +492,9 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
         {"pid": 11111, "cmdline": "python -m fractalpus mcp serve --version 3.8.0"},
         {"pid": 22222, "cmdline": "python -m fractalpus mcp serve --version 3.9.9"},
         {"pid": 33333, "cmdline": "python -m http.server 8080"},
-        {"pid": 44444, "cmdline": "fractalpus mcp serve"},  # unknown older spawn
+        {"pid": 44444, "cmdline": "fractalpus mcp serve"},  # unversioned: preserve
+        {"pid": 55555, "cmdline": "python -m fractalpus mcp serve --version 3.10.0"},  # newer: preserve
+        {"pid": 66666, "cmdline": "code --title 'notes about fractalpus mcp serve'"},  # unrelated: preserve
         {"pid": os.getpid(), "cmdline": "python -m fractalpus mcp serve --version 1.0.0"},
     ]
 
@@ -490,11 +509,12 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
     )
     assert receipt["ok"] is True, receipt
     assert receipt["merge_commit_sha"] == repo
+    assert receipt["dirty_checkout"] is False
     assert receipt["canary_5of5_ok"] is True
     assert receipt["native_deny_parity_ok"] is True
     assert receipt["rolled_back"] is False
-    assert receipt["mcp_recycled_pids"] == [11111, 44444]
-    assert killed == [11111, 44444]
+    assert receipt["mcp_recycled_pids"] == [11111]
+    assert killed == [11111]
 
     # Live plugin upgraded, previous known-good preserved, staging cleaned up.
     assert json.loads((live_plugin / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.9"
@@ -514,12 +534,15 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
         "elapsed_s",
         "interpreters_verified",
         "native_rebuilt",
+        "dirty_checkout",
         "canary_5of5_ok",
         "native_deny_parity_ok",
         "rolled_back",
         "mcp_recycled_pids",
     }
     assert required.issubset(rows[0].keys())
+    # A --skip-native receipt must NOT advance the native rebuild baseline.
+    assert lsu._read_last_receipt_sha(tmp_path / "repo_main", require_native_rebuilt=True) is None
 
 
 def test_local_self_upgrade_preflight_failure_leaves_live_intact_and_post_swap_failure_rolls_back(

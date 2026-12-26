@@ -474,6 +474,13 @@ def _format_day0_line(info: dict[str, Any]) -> str:
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
     if getattr(args, "local_main", False):
+        if getattr(args, "check", False):
+            msg = "--local-main cannot be combined with --check."
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"[local-upgrade] ERROR: {msg}", file=sys.stderr)
+            return 2
         from fractalpus.local_self_upgrade import run_local_self_upgrade_cli
 
         return int(run_local_self_upgrade_cli(args))

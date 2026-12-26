@@ -799,6 +799,135 @@ def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) ->
     return line[:220]
 
 
+def build_epistemic_turn0_hint(
+    ws_root: Path | None,
+    *,
+    budget_ms: float = 5.0,
+    max_chars: int = 480,
+    lane_context: dict[str, Any] | None = None,
+) -> str:
+    """Return concise Turn-0 epistemic diffs/capability pings (<5ms warm, fail-open).
+
+    Strictly optional under ``python -I`` (pure-stdlib safe): if ``fractalpus.epistemic``
+    is unavailable on ``sys.path``, returns ``""`` without crashing or blocking SessionStart.
+    Emits output ONLY when non-empty ``FalsificationDiff`` alerts or matched radar pings exist.
+    """
+    if ws_root is None or budget_ms <= 0.0 or max_chars <= 0:
+        return ""
+    if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") == "1":
+        return ""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir():
+        return ""
+
+    t0 = time.perf_counter()
+    lines: list[str] = []
+
+    # 1. C5 Arrival Tablets — emit only non-CONFIRMED FalsificationDiff alerts.
+    try:
+        from fractalpus.epistemic.arrival_tablets import run_arrival_tablets
+    except ImportError:
+        return ""
+
+    try:
+        is_fractalpus_repo = (Path(ws_root) / "fractalpus" / "smartscripts").is_dir() or (
+            Path(ws_root) / "fractalpus" / "epistemic"
+        ).is_dir()
+        report = run_arrival_tablets(ws_root)
+        if getattr(report, "checked", 0) > 0:
+            for diff in getattr(report, "diffs", ()):
+                verdict = str(getattr(diff, "verdict", ""))
+                if verdict and verdict != "CONFIRMED":
+                    evidence = getattr(diff, "evidence", ()) or ()
+                    if (
+                        not is_fractalpus_repo
+                        and verdict == "BLOCKED_P0"
+                        and evidence
+                        and all(
+                            "Cannot inspect source:" in str(e)
+                            and "No such file or directory" in str(e)
+                            for e in evidence
+                        )
+                    ):
+                        continue
+                    tid = str(getattr(diff, "tablet_id", "unknown"))
+                    assumption = " ".join(str(getattr(diff, "falsifies_assumption", "")).split())
+                    lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("epistemic_arrival_tablets", exc, context="turn0_hint", ops_dir=ops_dir)
+
+    # 2. Stigmergic Capability Radar — emit matched pings only within remaining budget.
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    radar_path = ops_dir / "capability_radar.jsonl"
+    if elapsed_ms < float(budget_ms) and radar_path.is_file():
+        lane_data = lane_context
+        if lane_data is None:
+            lane_file = ops_dir / "active_lane.json"
+            if lane_file.is_file():
+                try:
+                    raw_lane = json.loads(lane_file.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_lane, dict):
+                        lane_data = raw_lane
+                except Exception:  # noqa: BLE001
+                    lane_data = None
+
+        if isinstance(lane_data, dict):
+            try:
+                from fractalpus.epistemic.capability_radar import (
+                    ActiveLaneContext,
+                    CapabilityRadar,
+                )
+            except ImportError:
+                CapabilityRadar = None  # type: ignore[assignment,misc]
+                ActiveLaneContext = None  # type: ignore[assignment,misc]
+
+            if CapabilityRadar is not None and ActiveLaneContext is not None:
+                try:
+                    reopen_registry = None
+                    reopen_path = ops_dir / "reopen_triggers.jsonl"
+                    if reopen_path.is_file():
+                        try:
+                            from fractalpus.epistemic.reopen_triggers import (
+                                ReopenTriggerRegistry,
+                            )
+
+                            reopen_registry = ReopenTriggerRegistry(reopen_path)
+                        except ImportError:
+                            reopen_registry = None
+
+                    radar = CapabilityRadar(radar_path)
+                    lane = ActiveLaneContext(
+                        lane_id=str(lane_data.get("lane_id") or "turn0"),
+                        open_files=tuple(str(x) for x in (lane_data.get("open_files") or ())),
+                        open_domains=tuple(str(x) for x in (lane_data.get("open_domains") or ())),
+                        abstraction_tags=tuple(
+                            str(x) for x in (lane_data.get("abstraction_tags") or ())
+                        ),
+                        open_decision_ids=tuple(
+                            str(x) for x in (lane_data.get("open_decision_ids") or ())
+                        ),
+                        active_implementations=tuple(
+                            str(x) for x in (lane_data.get("active_implementations") or ())
+                        ),
+                    )
+                    pings, _ = radar.match_lane(lane, reopen_registry=reopen_registry)
+                    for ping in pings[:3]:
+                        one_line = " ".join(str(getattr(ping, "one_line_ping", "")).split())
+                        if one_line:
+                            lines.append(f"[EPISTEMIC-RADAR] {one_line}"[:220])
+                except Exception as exc:  # noqa: BLE001
+                    _record_degraded_organ(
+                        "epistemic_capability_radar", exc, context="turn0_hint", ops_dir=ops_dir
+                    )
+
+    if not lines:
+        return ""
+    block = "\n".join(lines)
+    if len(block) > max_chars:
+        block = block[: max(0, max_chars - 3)].rstrip() + "..."
+    return block
+
+
 def build_autopilot_readiness_hint(ws_root: Path | None) -> str:
     """Read `.ops/autopilot_daemon.json` if present (<2ms, pure stdlib, fail-open)."""
     if ws_root is None:
@@ -2215,6 +2344,9 @@ def _build_session_injection_with_pending(
         header_bits.append(pareto_hint)
     elif autopilot_hint:
         header_bits.append(autopilot_hint)
+    epistemic_hint = build_epistemic_turn0_hint(ws_root)
+    if epistemic_hint:
+        header_bits.append(epistemic_hint)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":

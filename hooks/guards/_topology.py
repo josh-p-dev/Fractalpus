@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -105,6 +106,8 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         id(cfg_loader),
         id(load_fn),
         id(resolver),
+        os.environ.get("FRACTALPUS_OPS_DIR", ""),
+        os.environ.get("FRACTALPUS_SPILLOVER_OPS_DIR", ""),
         _stat_mtime_ns(_PLUGIN_CONFIG_PATH),
         _stat_mtime_ns(_USER_CONFIG_PATH),
         _stat_mtime_ns(ws_root / ".ops" / "fractalpus.json") if ws_root is not None else None,
@@ -114,11 +117,13 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     if cached is not None:
         return _clone_topology(cached)
     raw: dict[str, Any] = {}
+    cfg: dict[str, Any] | None = None
     raw_cfg_topo: dict[str, Any] = {}
     raw_cfg_adaptive: dict[str, Any] = {}
     try:
-        cfg = cfg_loader.load_config(cwd_arg)
-        if isinstance(cfg, dict):
+        loaded_cfg = cfg_loader.load_config(cwd_arg)
+        if isinstance(loaded_cfg, dict):
+            cfg = loaded_cfg
             topo = cfg.get("topology")
             if isinstance(topo, dict):
                 raw_cfg_topo = topo
@@ -126,6 +131,7 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
             if isinstance(adaptive, dict):
                 raw_cfg_adaptive = adaptive
     except Exception:
+        cfg = None
         raw_cfg_topo = {}
         raw_cfg_adaptive = {}
 
@@ -346,6 +352,265 @@ def _extract_level_contract_from_payload(payload: dict[str, Any]) -> str | None:
     return None
 
 
+_CANONICAL_ONLY_KEYS: frozenset[str] = frozenset(
+    {"$ref", "custom_pins", "updated_utc", "created_utc", "conversation_id", "workspace_root"}
+)
+
+
+def _default_card_hints_path() -> Path:
+    """Resolve the default per-user card_hints.json pointer file path."""
+    override = os.environ.get("FRACTALPUS_CARD_HINTS_PATH")
+    if override and override.strip():
+        return Path(override.strip())
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
+        return base / "fractalpus" / "card_hints.json"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return base / "fractalpus" / "card_hints.json"
+
+
+def _load_verified_shift_card(
+    path: Path,
+    conv_id: str,
+    *,
+    _max_depth: int = 2,
+) -> dict[str, Any] | None:
+    """Load and verify an on-disk shift card (following `$ref` up to `_max_depth`).
+
+    Fails closed (returns None) on missing/corrupt JSON, non-dict, cycles,
+    excessive `$ref` depth, mismatched `conversation_id`, or empty `level`.
+    """
+    if not conv_id:
+        return None
+    cur_path = path
+    visited: set[str] = set()
+    pointers: list[dict[str, Any]] = []
+    for depth in range(_max_depth + 1):
+        try:
+            norm_key = os.path.normcase(os.path.normpath(str(cur_path.resolve(strict=False))))
+        except (OSError, ValueError):
+            return None
+        if norm_key in visited:
+            return None
+        visited.add(norm_key)
+        try:
+            raw_text = cur_path.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        ref_val = data.get("$ref")
+        if isinstance(ref_val, str) and ref_val.strip():
+            if depth >= _max_depth:
+                return None
+            pointers.append(data)
+            ref_path = Path(ref_val.strip())
+            if not ref_path.is_absolute():
+                ref_path = cur_path.parent / ref_path
+            cur_path = ref_path
+            continue
+        final_card = dict(data)
+        for ptr in reversed(pointers):
+            for k, v in ptr.items():
+                if k not in _CANONICAL_ONLY_KEYS:
+                    final_card[k] = v
+        if str(final_card.get("conversation_id") or "").strip() != conv_id:
+            return None
+        if not str(final_card.get("level") or "").strip():
+            return None
+        return final_card
+    return None
+
+
+def _resolve_non_central_shift_card(
+    payload: dict[str, Any],
+    ws_root: Path | None,
+    conv_id: str,
+    art_path: Path | None,
+) -> dict[str, Any] | None:
+    """Resolve a verified on-disk shift card from non-central locations (pure stdlib)."""
+    if not conv_id:
+        return None
+
+    seen_files: set[str] = set()
+
+    def _try_file(cand: Path) -> dict[str, Any] | None:
+        try:
+            key = os.path.normcase(os.path.normpath(str(cand.resolve(strict=False))))
+        except (OSError, ValueError):
+            return None
+        if key in seen_files:
+            return None
+        seen_files.add(key)
+        return _load_verified_shift_card(cand, conv_id)
+
+    def _try_glob_children(parent: Path, filename: str) -> dict[str, Any] | None:
+        try:
+            if not parent.is_dir():
+                return None
+            entries = sorted(parent.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None
+        for child in entries:
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            card = _try_file(child / filename)
+            if card is not None:
+                return card
+        return None
+
+    def _try_shifts_dir(sdir: Path) -> dict[str, Any] | None:
+        card = _try_file(sdir / f"{conv_id}.json")
+        if card is not None:
+            return card
+        card = _try_glob_children(sdir, f"{conv_id}.json")
+        if card is not None:
+            return card
+        return _try_glob_children(sdir, "pcp_card.json")
+
+    def _try_ops_dir(ops_dir: Path) -> dict[str, Any] | None:
+        card = _try_shifts_dir(ops_dir / "shifts")
+        if card is not None:
+            return card
+        runs_dir = ops_dir / "runs"
+        card = _try_glob_children(runs_dir, f"{conv_id}.json")
+        if card is not None:
+            return card
+        return _try_glob_children(runs_dir, "pcp_card.json")
+
+    # 1. Explicit card file
+    for raw_card in (
+        payload.get("pcp_card_path"),
+        payload.get("pcpCardPath"),
+        os.environ.get("FRACTALPUS_PCP_CARD"),
+    ):
+        if isinstance(raw_card, str) and raw_card.strip():
+            card = _try_file(Path(raw_card.strip()))
+            if card is not None:
+                return card
+
+    # 2. Explicit output dir
+    for raw_out in (
+        payload.get("output_dir"),
+        payload.get("outputDir"),
+        os.environ.get("FRACTALPUS_OUTPUT_DIR"),
+    ):
+        if isinstance(raw_out, str) and raw_out.strip():
+            out_dir = Path(raw_out.strip())
+            for name in ("pcp_card.json", f"{conv_id}.json"):
+                card = _try_file(out_dir / name)
+                if card is not None:
+                    return card
+
+    # 3. Explicit shifts dir
+    for raw_sdir in (
+        payload.get("shifts_dir"),
+        payload.get("shiftsDir"),
+        os.environ.get("FRACTALPUS_SHIFTS_DIR"),
+        os.environ.get("PCP_SHIFTS_DIR"),
+    ):
+        if isinstance(raw_sdir, str) and raw_sdir.strip():
+            card = _try_shifts_dir(Path(raw_sdir.strip()))
+            if card is not None:
+                return card
+
+    # 4. Card-hint pointer file
+    hints_path = _default_card_hints_path()
+    try:
+        if hints_path.is_file():
+            hints_data = json.loads(hints_path.read_text(encoding="utf-8"))
+            if isinstance(hints_data, dict):
+                entries = (
+                    hints_data.get("entries")
+                    if isinstance(hints_data.get("entries"), dict)
+                    else hints_data
+                )
+                entry = entries.get(conv_id) if isinstance(entries, dict) else None
+                if isinstance(entry, dict):
+                    h_card = entry.get("card_path")
+                    if isinstance(h_card, str) and h_card.strip():
+                        card = _try_file(Path(h_card.strip()))
+                        if card is not None:
+                            return card
+                    h_out = entry.get("output_dir")
+                    if isinstance(h_out, str) and h_out.strip():
+                        out_p = Path(h_out.strip())
+                        for name in ("pcp_card.json", f"{conv_id}.json"):
+                            card = _try_file(out_p / name)
+                            if card is not None:
+                                return card
+                    h_sdir = entry.get("shifts_dir")
+                    if isinstance(h_sdir, str) and h_sdir.strip():
+                        card = _try_file(Path(h_sdir.strip()) / f"{conv_id}.json")
+                        if card is not None:
+                            return card
+                    h_ws = entry.get("workspace_root")
+                    if isinstance(h_ws, str) and h_ws.strip():
+                        card = _try_file(Path(h_ws.strip()) / ".ops" / "shifts" / f"{conv_id}.json")
+                        if card is not None:
+                            return card
+    except (OSError, ValueError):
+        pass
+
+    # 5. Artifact scratch pcp_card.json
+    if art_path is not None:
+        card = _try_file(art_path / "scratch" / "pcp_card.json")
+        if card is not None:
+            return card
+
+    # 6. Additional local roots (repo/workspace roots + ops dirs)
+    repo_roots: list[Path] = []
+    for raw_root in (
+        payload.get("repo_root"),
+        payload.get("repoRoot"),
+        os.environ.get("FRACTALPUS_REPO_ROOT"),
+    ):
+        if isinstance(raw_root, str) and raw_root.strip():
+            repo_roots.append(Path(raw_root.strip()))
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                repo_roots.append(Path(item.strip()))
+    if ws_root is not None:
+        repo_roots.append(ws_root)
+
+    for root in repo_roots:
+        card = _try_ops_dir(root / ".ops")
+        if card is not None:
+            return card
+
+    ops_dirs: list[Path] = []
+    for env_key in ("FRACTALPUS_OPS_DIR", "FRACTALPUS_SPILLOVER_OPS_DIR"):
+        raw_ops = os.environ.get(env_key)
+        if raw_ops and raw_ops.strip():
+            ops_dirs.append(Path(raw_ops.strip()))
+    try:
+        resolver = getattr(_get_config_loader(), "resolve_paths", None)
+        if callable(resolver):
+            cwd_arg = str(ws_root) if ws_root is not None else None
+            paths_cfg = resolver(cwd=cwd_arg)
+            if isinstance(paths_cfg, dict):
+                ops_rt = paths_cfg.get("ops_runtime_dir")
+                if isinstance(ops_rt, str) and ops_rt.strip():
+                    ops_dirs.append(Path(ops_rt.strip()))
+    except Exception:
+        pass
+
+    for ops_dir in ops_dirs:
+        card = _try_ops_dir(ops_dir)
+        if card is not None:
+            return card
+
+    return None
+
+
 def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
     """Resolve caller level from payload keys, environment, or PCP shift card."""
     for key in ("level", "pcpLevel", "shiftLevel"):
@@ -364,13 +629,42 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
 
+    explicit_shifts_dir: str | None = None
+    for raw_sdir in (
+        payload.get("shifts_dir"),
+        payload.get("shiftsDir"),
+        os.environ.get("FRACTALPUS_SHIFTS_DIR"),
+        os.environ.get("PCP_SHIFTS_DIR"),
+    ):
+        if isinstance(raw_sdir, str) and raw_sdir.strip():
+            explicit_shifts_dir = raw_sdir.strip()
+            break
+
     def _call_resolve_shift_card() -> tuple[dict[str, Any] | None, str]:
-        result = _get_pcp_engine().resolve_shift_card(
-            conversation_id=conv_id,
-            artifact_dir=art_path,
-            cwd=cwd,
-            workspace_paths=ws_paths,
-        )
+        pcp = _get_pcp_engine()
+        if explicit_shifts_dir is not None:
+            try:
+                result = pcp.resolve_shift_card(
+                    conversation_id=conv_id,
+                    artifact_dir=art_path,
+                    cwd=cwd,
+                    workspace_paths=ws_paths,
+                    shifts_dir=Path(explicit_shifts_dir),
+                )
+            except TypeError:
+                result = pcp.resolve_shift_card(
+                    conversation_id=conv_id,
+                    artifact_dir=art_path,
+                    cwd=cwd,
+                    workspace_paths=ws_paths,
+                )
+        else:
+            result = pcp.resolve_shift_card(
+                conversation_id=conv_id,
+                artifact_dir=art_path,
+                cwd=cwd,
+                workspace_paths=ws_paths,
+            )
         if isinstance(result, tuple):
             c = result[0] if len(result) > 0 else None
             s = str(result[1]) if len(result) > 1 else ""
@@ -381,10 +675,20 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
 
     try:
         card, source = _call_resolve_shift_card()
-        if source != "interactive_default" and card is not None and card.get("level"):
+        if (
+            source != "interactive_default"
+            and card is not None
+            and card.get("level")
+            and (not conv_id or str(card.get("conversation_id") or "").strip() == conv_id)
+        ):
             return _normalize_level(card.get("level"))
     except Exception:
         return "L0"
+
+    if conv_id:
+        non_central = _resolve_non_central_shift_card(payload, ws_root, conv_id, art_path)
+        if non_central is not None and non_central.get("level"):
+            return _normalize_level(non_central.get("level"))
 
     # Cold-start race fix: on invocationNum == 0 with a non-empty conversationId,
     # perform ONE bounded 40ms retry before inspecting prompt/message fallback.
@@ -397,10 +701,18 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
             time.sleep(0.04)
             try:
                 retry_card, retry_source = _call_resolve_shift_card()
-                if retry_source != "interactive_default" and retry_card is not None and retry_card.get("level"):
+                if (
+                    retry_source != "interactive_default"
+                    and retry_card is not None
+                    and retry_card.get("level")
+                    and (not conv_id or str(retry_card.get("conversation_id") or "").strip() == conv_id)
+                ):
                     return _normalize_level(retry_card.get("level"))
             except Exception:
                 return "L0"
+            retry_non_central = _resolve_non_central_shift_card(payload, ws_root, conv_id, art_path)
+            if retry_non_central is not None and retry_non_central.get("level"):
+                return _normalize_level(retry_non_central.get("level"))
             fallback_lvl = _extract_level_contract_from_payload(payload)
             if fallback_lvl is not None:
                 return fallback_lvl

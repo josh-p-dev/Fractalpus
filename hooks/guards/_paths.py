@@ -111,31 +111,24 @@ def _path_is_within(child: Path, parent: Path) -> bool:
 
 
 def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | None) -> list[Path]:
-    """Dynamically resolve allowed coordinator runtime dirs (excluding `ws_root` and its ancestors)."""
-    raw_dirs: list[str] = []
-    cwd_arg = str(ws_root) if ws_root is not None else None
-    resolver = getattr(_get_config_loader(), "resolve_paths", None)
-    if callable(resolver):
-        try:
-            paths_cfg = resolver(cwd=cwd_arg)
-            if isinstance(paths_cfg, dict):
-                for key in ("ops_runtime_dir", "shifts_dir"):
-                    val = paths_cfg.get(key)
-                    if isinstance(val, str) and val.strip():
-                        raw_dirs.append(val.strip())
-        except Exception:
-            pass
-
-    art_dir = payload.get("artifactDirectoryPath")
-    if isinstance(art_dir, str) and art_dir.strip():
-        raw_dirs.append(art_dir.strip())
-
+    """Only trusted config can grant access outside the workspace."""
+    if ws_root is None:
+        return []
+    try:
+        paths = _get_config_loader().resolve_paths(cwd=str(ws_root))
+    except Exception:
+        return []
+    if not isinstance(paths, dict):
+        return []
     allowed: list[Path] = []
-    for raw in raw_dirs:
-        resolved = _resolve_target_path(raw, ws_root)
-        if resolved is None:
+    for key in ("ops_runtime_dir", "shifts_dir"):
+        raw = paths.get(key)
+        if not isinstance(raw, str) or not raw.strip():
             continue
-        if ws_root is not None and _path_is_within(ws_root, resolved):
+        resolved = _resolve_target_path(raw, ws_root)
+        if resolved is None or resolved.parent == resolved or _path_is_within(ws_root, resolved):
+            continue
+        if _path_is_within(resolved, ws_root) and not _path_is_within(resolved, ws_root / ".ops"):
             continue
         allowed.append(resolved)
     return allowed
@@ -178,21 +171,16 @@ def is_allowed_coordinator_path(
     allowed_dirs: list[Path] | None = None,
 ) -> bool:
     """Return True if `path_str` matches an allowed glob or runtime coordinator directory."""
-    if allowed_dirs:
-        target_path = _resolve_target_path(path_str, ws_root)
-        if target_path is not None:
-            for d in allowed_dirs:
-                if _path_is_within(target_path, d):
-                    return True
-    candidates = _candidate_paths(path_str, ws_root)
-    if not candidates:
+    target = _resolve_target_path(path_str, ws_root)
+    if target is None:
         return False
-    compiled = [_compile_glob(g) for g in allowed_globs]
-    for pat in compiled:
-        for cand in candidates:
-            if pat.match(cand):
-                return True
-    return False
+    if any(root in target.parents for root in allowed_dirs or ()):
+        return True
+    # Workspace globs must never match an external repo's relative path or a
+    # filename such as DONE.json outside the configured runtime directories.
+    if ws_root is None or not _path_is_within(target, ws_root):
+        return False
+    return _matches_any_glob(path_str, allowed_globs, ws_root)
 
 
 def _matches_any_glob(

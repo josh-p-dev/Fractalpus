@@ -1,7 +1,7 @@
 {
   "name": "fractalpus",
   "displayName": "Fractalpus Org OS",
-  "version": "3.9.3",
+  "version": "3.9.4",
   "description": "Octopus v4 Dual-Scale (Solo 1-agent + #unlimited L0->L3 /swarm conversations & atomic subagents) with Day-0 zero-friction awakening and Living MCP (fractalpus mcp serve). Portable Org OS featuring single-source-of-truth config, DRY 5x8 Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, depth/verifier RSI telemetry, and cross-harness peer sniper red-teaming for any repository.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

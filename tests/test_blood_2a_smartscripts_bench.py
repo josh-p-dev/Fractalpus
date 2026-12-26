@@ -171,6 +171,88 @@ def _prepare_python_store(store_dir: Path) -> Path:
     return store_dir
 
 
+def _run_and_measure_rss_psutil(
+    cmd: list[str], psutil_mod: Any, cwd: Path | None = None
+) -> tuple[float, float, str]:
+    """Run subprocess and sample RSS via psutil."""
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    peak_rss_bytes = 0
+    ps_proc = psutil_mod.Process(proc.pid)
+    while proc.poll() is None:
+        try:
+            rss = ps_proc.memory_info().rss
+            if rss > peak_rss_bytes:
+                peak_rss_bytes = rss
+        except (psutil_mod.NoSuchProcess, psutil_mod.AccessDenied):
+            break
+        time.sleep(0.002)
+    stdout, stderr = proc.communicate(timeout=60)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert proc.returncode == 0, (
+        f"Benchmark subprocess failed (rc={proc.returncode}): {cmd}\n"
+        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    return elapsed_ms, peak_rss_bytes / (1024.0 * 1024.0), "psutil"
+
+
+def _run_and_measure_rss_win32_psapi(
+    cmd: list[str], cwd: Path | None = None
+) -> tuple[float, float, str]:
+    """Windows fallback via a private WinDLL('psapi') GetProcessMemoryInfo call."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    # Use a fresh WinDLL instance with c_void_p argtypes so we never collide
+    # with another module's global ctypes.windll.psapi.GetProcessMemoryInfo.argtypes.
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    get_process_memory_info = psapi.GetProcessMemoryInfo
+    get_process_memory_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    get_process_memory_info.restype = wintypes.BOOL
+
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(_ProcessMemoryCounters)
+    handle = int(proc._handle)  # type: ignore[attr-defined]
+    stdout, stderr = proc.communicate(timeout=60)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    peak_rss_mb = 0.0
+    if get_process_memory_info(ctypes.c_void_p(handle), ctypes.byref(counters), counters.cb):
+        peak_rss_mb = counters.PeakWorkingSetSize / (1024.0 * 1024.0)
+    assert proc.returncode == 0, (
+        f"Benchmark subprocess failed (rc={proc.returncode}): {cmd}\n"
+        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    return elapsed_ms, peak_rss_mb, "win32_psapi"
+
+
 def _run_and_measure_rss(cmd: list[str], cwd: Path | None = None) -> tuple[float, float, str]:
     """Run subprocess, returning (elapsed_ms, peak_rss_mb, rss_source)."""
     psutil_mod: Any = None
@@ -181,76 +263,15 @@ def _run_and_measure_rss(cmd: list[str], cwd: Path | None = None) -> tuple[float
     except ImportError:
         psutil_mod = None
 
-    t0 = time.perf_counter()
     if psutil_mod is not None:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        peak_rss_bytes = 0
-        ps_proc = psutil_mod.Process(proc.pid)
-        while proc.poll() is None:
-            try:
-                rss = ps_proc.memory_info().rss
-                if rss > peak_rss_bytes:
-                    peak_rss_bytes = rss
-            except (psutil_mod.NoSuchProcess, psutil_mod.AccessDenied):
-                break
-            time.sleep(0.002)
-        stdout, stderr = proc.communicate(timeout=60)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert proc.returncode == 0, (
-            f"Benchmark subprocess failed (rc={proc.returncode}): {cmd}\n"
-            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-        )
-        return elapsed_ms, peak_rss_bytes / (1024.0 * 1024.0), "psutil"
+        return _run_and_measure_rss_psutil(cmd, psutil_mod, cwd=cwd)
 
     if os.name == "nt":
-        # Windows fallback via ctypes GetProcessMemoryInfo (PeakWorkingSetSize).
-        import ctypes
-        from ctypes import wintypes
-
-        class _ProcessMemoryCounters(ctypes.Structure):
-            _fields_ = [
-                ("cb", wintypes.DWORD),
-                ("PageFaultCount", wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        counters = _ProcessMemoryCounters()
-        counters.cb = ctypes.sizeof(_ProcessMemoryCounters)
-        handle = int(proc._handle)  # type: ignore[attr-defined]
-        stdout, stderr = proc.communicate(timeout=60)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        peak_rss_mb = 0.0
-        psapi = ctypes.windll.psapi
-        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
-            peak_rss_mb = counters.PeakWorkingSetSize / (1024.0 * 1024.0)
-        assert proc.returncode == 0, (
-            f"Benchmark subprocess failed (rc={proc.returncode}): {cmd}\n"
-            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-        )
-        return elapsed_ms, peak_rss_mb, "win32_psapi"
+        return _run_and_measure_rss_win32_psapi(cmd, cwd=cwd)
 
     import resource
 
+    t0 = time.perf_counter()
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -409,3 +430,48 @@ def test_bench_head_to_head_cold_startup_and_rss(built_cli: BuiltCli, tmp_path: 
 
     assert blood_stats.median_ms > 0.0
     assert py_stats.median_ms > 0.0
+
+
+def test_measure_rss_psutil_path() -> None:
+    """Verify the psutil RSS measurement path directly when psutil is installed."""
+    psutil_mod = pytest.importorskip("psutil")
+    elapsed_ms, peak_rss_mb, rss_source = _run_and_measure_rss_psutil(
+        [sys.executable, "-c", "import time; time.sleep(0.02)"],
+        psutil_mod,
+    )
+    assert elapsed_ms > 0.0
+    assert peak_rss_mb > 0.0
+    assert rss_source == "psutil"
+
+
+def test_measure_rss_win32_psapi_fallback() -> None:
+    """Verify the Win32 ctypes psapi fallback directly, even with polluted global windll argtypes."""
+    if os.name != "nt":
+        pytest.skip("Windows-only Win32 psapi ctypes fallback")
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _ForeignProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD)]
+
+    global_fn = ctypes.windll.psapi.GetProcessMemoryInfo
+    prev_argtypes = global_fn.argtypes
+    prev_restype = global_fn.restype
+    try:
+        # Simulate another module/test mutating global ctypes.windll.psapi.GetProcessMemoryInfo.
+        global_fn.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ForeignProcessMemoryCounters),
+            wintypes.DWORD,
+        ]
+        elapsed_ms, peak_rss_mb, rss_source = _run_and_measure_rss_win32_psapi(
+            [sys.executable, "-c", "print('win32_psapi_ok')"]
+        )
+    finally:
+        global_fn.argtypes = prev_argtypes
+        global_fn.restype = prev_restype
+
+    assert elapsed_ms > 0.0
+    assert peak_rss_mb > 0.0
+    assert rss_source == "win32_psapi"

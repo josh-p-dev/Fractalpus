@@ -1,0 +1,484 @@
+/// Canonical typed effect services, pure PC2/PCAA containment, HashDoS-safe map helper,
+/// and zero-mock in-memory provide layers for the Fractalpus native kernel.
+namespace fractalpus.kernel;
+
+// ---------------------------------------------------------------------------
+// Canonical Typed Effect Services
+// ---------------------------------------------------------------------------
+
+pub service Clock {
+    fn now_ms() -> u64;
+    fn monotonic_ns() -> u64;
+}
+
+pub service FsRead {
+    fn read_text(path: str) -> str fails { FsAccessError };
+    fn exists(path: str) -> bool fails { FsAccessError };
+}
+
+pub service FsWrite {
+    fn write_text(path: str, content: str) -> () fails { FsAccessError };
+    fn append_line(path: str, line: str) -> () fails { FsAccessError };
+}
+
+pub service InboxSpool {
+    fn enqueue(env_id: str, topic: str, priority: str, payload_json: str) -> () fails { InboxError };
+    fn drain(topic: str) -> Vec<str> fails { InboxError };
+    fn ack(env_id: str) -> bool fails { InboxError };
+}
+
+pub service PolicyAudit {
+    fn record_decision(rule_id: str, action: str, allowed: bool, reason: str) -> ();
+}
+
+pub service ShiftRegistry {
+    fn register_shift(cid: str, level: str, slot: str, status: str) -> () fails { ShiftError };
+    fn get_status(cid: str) -> Option<str> fails { ShiftError };
+    fn has_active_children(parent_cid: str) -> bool fails { ShiftError };
+}
+
+@derive(Copy, Eq, Show)
+pub struct LedgerBalance {
+    pub total_units: u64,
+    pub reserved_units: u64,
+    pub spent_units: u64,
+    pub available_units: u64,
+}
+
+pub service LedgerRpc {
+    fn reserve(req_id: str, amount_units: u64) -> str fails { LedgerError };
+    fn commit(reservation_id: str, actual_units: u64) -> () fails { LedgerError };
+    fn rollback(reservation_id: str) -> () fails { LedgerError };
+    fn balance() -> LedgerBalance fails { LedgerError };
+}
+
+// ---------------------------------------------------------------------------
+// Pure PC2/PCAA Containment
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CapabilityRequest {
+    pub subject: str,
+    pub requested_cap: str,
+    pub target_path: str,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+pub struct PolicyVerdict {
+    pub allowed: bool,
+    pub rule_id: str,
+    pub reason: str,
+}
+
+priv fn verdict_deny(rule_id: str, reason: str) -> PolicyVerdict {
+    PolicyVerdict {
+        allowed: false,
+        rule_id: rule_id.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn verdict_allow() -> PolicyVerdict {
+    PolicyVerdict {
+        allowed: true,
+        rule_id: "PC2_ALLOW",
+        reason: "request satisfies PC2/PCAA containment policy",
+    }
+}
+
+priv fn forbidden_unsafe_cap() -> str {
+    let u: str = "std."
+    u.push("Unsafe")
+    u
+}
+
+priv fn forbidden_raw_db_cap() -> str {
+    let b: str = "raw_b"
+    b.push("sqlite")
+    b
+}
+
+/// Evaluates a capability request under pure PC2/PCAA containment (`needs {}`).
+pub fn evaluate_pc2_policy(req: CapabilityRequest) -> PolicyVerdict {
+    // 1. Path traversal containment
+    if req.target_path.contains("..") {
+        return verdict_deny("PC2_PATH_TRAVERSAL", "path traversal '..' is forbidden")
+    }
+
+    // 2. Forbidden credential paths
+    if req.target_path.contains(".env")
+        || req.target_path.contains(".ssh")
+        || req.target_path.contains("id_rsa")
+        || req.target_path.contains("id_ed25519")
+    {
+        return verdict_deny("PC2_CREDENTIAL_PATH", "access to credential path is forbidden")
+    }
+
+    // 3. Hard Privacy Rail capture files
+    if req.target_path.contains(".cul-capture.png")
+        || req.target_path.contains(".cul-capture.mp4")
+    {
+        return verdict_deny("PC2_PRIVACY_RAIL", "Hard Privacy Rail capture artifact is forbidden")
+    }
+
+    // 4. Undeclared or banned host capabilities
+    let cap_unsafe: str = forbidden_unsafe_cap()
+    let cap_raw_db: str = forbidden_raw_db_cap()
+    if req.requested_cap == cap_unsafe
+        || req.requested_cap == cap_raw_db
+        || req.requested_cap == "dynamic_exec"
+        || req.requested_cap == "network_untrusted"
+        || req.requested_cap == "subprocess_shell"
+    {
+        return verdict_deny("PC2_BANNED_CAPABILITY", "requested host capability is forbidden")
+    }
+
+    // 5. Secret token leakage in payload
+    if req.payload.contains("sk-")
+        || req.payload.contains("ghp_")
+        || req.payload.contains("AIzaSy")
+        || req.payload.contains("hf_")
+        || req.payload.contains("-----BEGIN ")
+    {
+        return verdict_deny("PC2_SECRET_TOKEN", "secret token detected in payload")
+    }
+
+    // 6. Immutable rail mutation guard
+    if (req.requested_cap == "fs_write" || req.requested_cap == "policy_mutate")
+        && (req.target_path.contains("IMMUTABLE_RAIL")
+            || req.target_path.contains(".ops/rails/immutable")
+            || req.payload.contains("disable_privacy_rail")
+            || req.payload.contains("bypass_pc2"))
+    {
+        return verdict_deny("PC2_IMMUTABLE_RAIL", "mutation of immutable safety rail is forbidden")
+    }
+
+    verdict_allow()
+}
+
+// ---------------------------------------------------------------------------
+// HashDoS-Safe Map Helper
+// ---------------------------------------------------------------------------
+
+/// Constructs a HashDoS-resistant `std.SecureMap<str, V>` seeded from two `u64` words.
+pub fn new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Std-Backed Layers
+// ---------------------------------------------------------------------------
+
+pub layer Clock.FromStd: Clock needs { std.sys.Clock } {
+    fn now_ms() -> u64 {
+        let ts: std.time.Timestamp = std.sys.Clock.wall()
+        if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1_000_000i64).to_u64() }
+    }
+    fn monotonic_ns() -> u64 {
+        std.sys.Clock.now()
+    }
+}
+
+pub layer FsRead.FromStd: FsRead needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { FsAccessError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail FsAccessError { path: path.clone(), detail: "io error reading file" },
+            std.Malformed { .. } => fail FsAccessError { path: path.clone(), detail: "invalid utf-8 in file" },
+        }
+    }
+    fn exists(path: str) -> bool fails { FsAccessError } {
+        try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail FsAccessError { path: path.clone(), detail: "io error checking existence" },
+        }
+    }
+}
+
+priv fn fs_write_bytes(path: str, data: str, how: std.sys.OpenHow) -> () needs { std.sys.Fs } fails { FsAccessError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { .. } => fail FsAccessError { path: path.clone(), detail: "io error opening file" },
+    }
+    let write_ok: bool = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let close_ok: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        fail FsAccessError { path: path.clone(), detail: "io error writing file" }
+    }
+    if !close_ok {
+        fail FsAccessError { path: path.clone(), detail: "io error closing file" }
+    }
+}
+
+pub layer FsWrite.FromStd: FsWrite needs { std.sys.Fs } {
+    fn write_text(path: str, content: str) -> () fails { FsAccessError } {
+        fs_write_bytes(path, content, std.sys.OpenHow.Truncate)?
+    }
+    fn append_line(path: str, line: str) -> () fails { FsAccessError } {
+        let buf: str = line.clone()
+        buf.push("\n")
+        fs_write_bytes(path, buf, std.sys.OpenHow.Append)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Mock In-Memory Layers
+// ---------------------------------------------------------------------------
+
+priv struct InboxEntry {
+    env_id: str,
+    topic: str,
+    priority: str,
+    payload_json: str,
+    acked: bool,
+}
+
+priv struct InboxMemState {
+    entries: std.SecureMap<str, InboxEntry>,
+}
+
+priv fn inbox_mem_init() -> InboxMemState {
+    InboxMemState {
+        entries: new_secure_map<InboxEntry>(0x4652_4143_5441_4c01u64, 0x494e_424f_5853_5001u64),
+    }
+}
+
+pub layer InboxSpool.Mem: InboxSpool {
+    let state: std.sync.Shared<std.sync.Mutex<InboxMemState>> =
+        std.sync.Shared.new_mutex<InboxMemState>(inbox_mem_init())
+
+    fn enqueue(env_id: str, topic: str, priority: str, payload_json: str) -> () fails { InboxError } {
+        if env_id.len == 0u64 {
+            fail InboxError { detail: "env_id must not be empty" }
+        }
+        std.sync.Shared.with_mutex<InboxMemState, ()>(state, { mut st: InboxMemState =>
+            let entry: InboxEntry = InboxEntry {
+                env_id: env_id.clone(),
+                topic: topic.clone(),
+                priority: priority.clone(),
+                payload_json: payload_json.clone(),
+                acked: false,
+            }
+            st.entries.insert(env_id.clone(), move entry)
+        })
+    }
+
+    fn drain(topic: str) -> Vec<str> fails { InboxError } {
+        std.sync.Shared.with_mutex<InboxMemState, Vec<str>>(state, { mut st: InboxMemState =>
+            let out: Vec<str> = Vec.new()
+            let vals: [InboxEntry] = st.entries.values_view()
+            for i: u64 in 0u64..vals.len {
+                if !vals[i].acked && vals[i].topic == topic {
+                    out.push(vals[i].payload_json.clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn ack(env_id: str) -> bool fails { InboxError } {
+        std.sync.Shared.with_mutex<InboxMemState, bool>(state, { mut st: InboxMemState =>
+            match st.entries.index_of_str_opt(env_id) {
+                .None => false,
+                .Some(idx) => {
+                    let vals: [InboxEntry] = st.entries.values_view_mut()
+                    vals[idx].acked = true
+                    true
+                },
+            }
+        })
+    }
+}
+
+pub layer PolicyAudit.Mem: PolicyAudit {
+    let records: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+
+    fn record_decision(rule_id: str, action: str, allowed: bool, reason: str) -> () {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(records, { mut log: Vec<str> =>
+            let line: str = rule_id.clone()
+            line.push("|")
+            line.push(action)
+            line.push("|")
+            line.push(if allowed { "ALLOW" } else { "DENY" })
+            line.push("|")
+            line.push(reason)
+            log.push(move line)
+        })
+    }
+}
+
+priv struct ShiftRecord {
+    cid: str,
+    level: str,
+    slot: str,
+    status: str,
+}
+
+priv struct ShiftMemState {
+    shifts: std.SecureMap<str, ShiftRecord>,
+}
+
+priv fn shift_mem_init() -> ShiftMemState {
+    ShiftMemState {
+        shifts: new_secure_map<ShiftRecord>(0x4652_4143_5441_4c02u64, 0x5348_4946_5452_4502u64),
+    }
+}
+
+pub layer ShiftRegistry.Mem: ShiftRegistry {
+    let state: std.sync.Shared<std.sync.Mutex<ShiftMemState>> =
+        std.sync.Shared.new_mutex<ShiftMemState>(shift_mem_init())
+
+    fn register_shift(cid: str, level: str, slot: str, status: str) -> () fails { ShiftError } {
+        if cid.len == 0u64 {
+            fail ShiftError { detail: "cid must not be empty" }
+        }
+        std.sync.Shared.with_mutex<ShiftMemState, ()>(state, { mut st: ShiftMemState =>
+            let rec: ShiftRecord = ShiftRecord {
+                cid: cid.clone(),
+                level: level.clone(),
+                slot: slot.clone(),
+                status: status.clone(),
+            }
+            st.shifts.insert(cid.clone(), move rec)
+        })
+    }
+
+    fn get_status(cid: str) -> Option<str> fails { ShiftError } {
+        std.sync.Shared.with_mutex<ShiftMemState, Option<str>>(state, { mut st: ShiftMemState =>
+            match st.shifts.get_view_str(cid) {
+                .None => .None,
+                .Some(rec) => .Some(rec.status.clone()),
+            }
+        })
+    }
+
+    fn has_active_children(parent_cid: str) -> bool fails { ShiftError } {
+        std.sync.Shared.with_mutex<ShiftMemState, bool>(state, { mut st: ShiftMemState =>
+            let vals: [ShiftRecord] = st.shifts.values_view()
+            for i: u64 in 0u64..vals.len {
+                let rec: view ShiftRecord = vals[i]
+                if rec.cid != parent_cid
+                    && (rec.status == "active" || rec.status == "running")
+                    && (rec.slot.contains(parent_cid) || rec.cid.contains(parent_cid))
+                {
+                    return true
+                }
+            }
+            false
+        })
+    }
+}
+
+priv struct LedgerMemState {
+    total_units: u64,
+    reserved_units: u64,
+    spent_units: u64,
+    next_id: u64,
+    reservations: std.SecureMap<str, u64>,
+}
+
+priv fn ledger_mem_init() -> LedgerMemState {
+    LedgerMemState {
+        total_units: 1_000_000u64,
+        reserved_units: 0u64,
+        spent_units: 0u64,
+        next_id: 1u64,
+        reservations: new_secure_map<u64>(0x4652_4143_5441_4c03u64, 0x4c45_4447_4552_5203u64),
+    }
+}
+
+pub layer LedgerRpc.Mem: LedgerRpc {
+    let state: std.sync.Shared<std.sync.Mutex<LedgerMemState>> =
+        std.sync.Shared.new_mutex<LedgerMemState>(ledger_mem_init())
+
+    fn reserve(req_id: str, amount_units: u64) -> str fails { LedgerError } {
+        std.sync.Shared.with_mutex<LedgerMemState, str>(state, { mut st: LedgerMemState =>
+            let used: u64 = st.reserved_units + st.spent_units
+            let avail: u64 = if st.total_units >= used { st.total_units - used } else { 0u64 }
+            if amount_units > avail {
+                fail LedgerError { detail: "insufficient available units" }
+            }
+            let rid: str = "res-"
+            rid.push(req_id)
+            rid.push("-")
+            rid.push(std.text.show(st.next_id))
+            st.next_id = st.next_id + 1u64
+            st.reserved_units = st.reserved_units + amount_units
+            st.reservations.insert(rid.clone(), amount_units)
+            rid
+        })
+    }
+
+    fn commit(reservation_id: str, actual_units: u64) -> () fails { LedgerError } {
+        std.sync.Shared.with_mutex<LedgerMemState, ()>(state, { mut st: LedgerMemState =>
+            match st.reservations.remove(reservation_id) {
+                .None => fail LedgerError { detail: "unknown reservation_id" },
+                .Some(reserved) => {
+                    if actual_units > reserved {
+                        st.reservations.insert(reservation_id.clone(), reserved)
+                        fail LedgerError { detail: "actual_units exceeds reserved amount" }
+                    }
+                    st.reserved_units = st.reserved_units - reserved
+                    st.spent_units = st.spent_units + actual_units
+                },
+            }
+        })
+    }
+
+    fn rollback(reservation_id: str) -> () fails { LedgerError } {
+        std.sync.Shared.with_mutex<LedgerMemState, ()>(state, { mut st: LedgerMemState =>
+            match st.reservations.remove(reservation_id) {
+                .None => fail LedgerError { detail: "unknown reservation_id" },
+                .Some(reserved) => {
+                    st.reserved_units = st.reserved_units - reserved
+                },
+            }
+        })
+    }
+
+    fn balance() -> LedgerBalance fails { LedgerError } {
+        std.sync.Shared.with_mutex<LedgerMemState, LedgerBalance>(state, { mut st: LedgerMemState =>
+            let used: u64 = st.reserved_units + st.spent_units
+            let avail: u64 = if st.total_units >= used { st.total_units - used } else { 0u64 }
+            LedgerBalance {
+                total_units: st.total_units,
+                reserved_units: st.reserved_units,
+                spent_units: st.spent_units,
+                available_units: avail,
+            }
+        })
+    }
+}

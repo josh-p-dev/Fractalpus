@@ -10,6 +10,8 @@ from .ledger import (
     ReservationHandle,
     ReservationNotFoundError,
     ReservationStateError,
+    settle_expired,
+    settle_reservation,
 )
 
 __all__ = [
@@ -22,4 +24,6 @@ __all__ = [
     "ReservationHandle",
     "ReservationNotFoundError",
     "ReservationStateError",
+    "settle_expired",
+    "settle_reservation",
 ]

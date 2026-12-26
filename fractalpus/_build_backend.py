@@ -73,6 +73,7 @@ def prepare_metadata_for_build_editable(
 ROOT_FILES: tuple[str, ...] = (
     "LICENSE",
     "plugin.json",
+    "mcp_config.json",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",
     "hooks.json",

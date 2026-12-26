@@ -1,0 +1,98 @@
+"""CLI for disjoint headless Astra missions."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+from fractalpus.commands import CommandSpec
+
+COMMAND_NAME = "astra-pool"
+HELP = "Run disjoint headless Astra missions"
+
+
+def register_parser(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(COMMAND_NAME, help=HELP)
+    actions = parser.add_subparsers(dest="action", required=True)
+    status = actions.add_parser("status", help="Report local Codex availability and CPU/RAM headroom")
+    run = actions.add_parser(
+        "run", help="Dispatch a JSON manifest",
+        description='Supply a JSON list or {"missions": [...], "max_concurrency": N}. '
+                    'Each entry needs slot, mode, cwd and prompt. Writable challenger missions '
+                    'also need owned_globs. Relative cwd and output_path use the current directory.',
+    )
+    run.add_argument("--manifest", type=Path, required=True)
+    run.add_argument("--dry-run", action="store_true", help="Validate without dispatching or writing receipts")
+    audit = actions.add_parser("audit-pr", help="Audit the branch diff in a read-only sandbox")
+    audit.add_argument("--cwd", type=Path, required=True)
+    audit.add_argument("--base", default="origin/main")
+    audit.add_argument("--effort", default="medium")
+    for action in (status, run, audit):
+        action.add_argument("--json", action="store_true")
+        action.set_defaults(func=cmd_astra_pool)
+    return parser
+
+
+def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    from fractalpus._paths import load_plugin_script
+    from fractalpus.astra_pool import AstraMissionSpec, run_astra_pool
+    from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
+
+    if args.action == "status":
+        portable = load_plugin_script("invoke_astra_portable")
+        try:
+            exe = str(portable.discover_codex_exe())
+        except FileNotFoundError:
+            exe = None
+        return {"ok": True, "codex_available": bool(exe), "codex_exe": exe,
+                **resolve_adaptive_concurrency()}
+
+    if args.action == "audit-pr":
+        if not re.fullmatch(r"\w[\w./-]*", args.base) or ".." in args.base:
+            raise ValueError("Invalid base ref")
+        base = subprocess.run(
+            ["git", "merge-base", args.base, "HEAD"], cwd=args.cwd, capture_output=True,
+        )
+        if base.returncode:
+            raise ValueError(f"No merge base for {args.base} and HEAD in {args.cwd}")
+        audit = AstraMissionSpec(
+            slot="audit-pr", mode="audit", cwd=".", effort=args.effort,
+            prompt=f"Run git diff {args.base}...HEAD -- and audit the PR for correctness, "
+                   "regressions and missing tests. Cite exact file:line evidence. "
+                   "Report a failed diff explicitly.",
+        )
+        return run_astra_pool([audit], repo_root=args.cwd)
+
+    data = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
+    if isinstance(data, list):
+        data = {"missions": data}
+    if not isinstance(data, dict) or not isinstance(data.get("missions"), list):
+        raise ValueError("Expected a JSON array of missions or an object with a missions array")
+    return run_astra_pool(
+        [AstraMissionSpec(**m) for m in data["missions"]], repo_root=Path.cwd(),
+        dry_run=args.dry_run, max_concurrency=data.get("max_concurrency"),
+    )
+
+
+def cmd_astra_pool(args: argparse.Namespace) -> int:
+    try:
+        report = _dispatch(args)
+    except (OSError, ValueError, TypeError) as exc:
+        report = {"ok": False, "error": str(exc)}
+    if args.json or "missions" not in report:
+        print(json.dumps(report, indent=None if args.json else 2))
+    else:
+        for item in report["missions"]:
+            state = "planned" if report["dry_run"] else "completed"
+            print(f"{item['slot']}  {item.get('error', state)}  {item.get('output_path', '')}")
+    return 0 if report["ok"] else 1
+
+
+COMMAND_SPEC = CommandSpec(
+    name=COMMAND_NAME, help=HELP,
+    register_parser=register_parser, handler=cmd_astra_pool, group="orchestration",
+)

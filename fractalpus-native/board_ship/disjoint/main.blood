@@ -1,0 +1,135 @@
+namespace board_ship_disjoint
+
+priv const MAX_STDIN_BYTES: u64 = 16777216u64
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        run_cli()
+    }
+}
+
+priv fn cli_write_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_format_error_result(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"valid\":false,\"errors\":[")
+    std.json.push_str(mut out, msg)
+    out.push_str("],\"overlaps\":[],\"elapsed_us\":0}")
+    out.to_str() ?? "{\"ok\":false,\"valid\":false,\"errors\":[\"error\"],\"overlaps\":[],\"elapsed_us\":0}"
+}
+
+priv fn cli_format_simple_error(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"error\"}"
+}
+
+priv fn cli_read_input(args: Vec<str>) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2u64 {
+        return .Err("missing input flag: expected --file <path> or --stdin")
+    }
+    let flag = args[1u64]
+    if flag == "--stdin" {
+        return try {
+            let raw = std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)?
+            let text = raw.to_str()?
+            .Ok(text)
+        } catch {
+            std.sys.IoError { .. } => .Err("stdin read error"),
+            std.Malformed { .. } => .Err("stdin is not valid UTF-8"),
+        }
+    }
+    if flag == "--file" {
+        if args.len() < 3u64 {
+            return .Err("missing path after --file")
+        }
+        let path = args[2u64]
+        return try {
+            let text = std.sys.Fs.read_text(path)?
+            .Ok(text)
+        } catch {
+            std.sys.IoError { .. } => .Err("file read error"),
+            std.Malformed { .. } => .Err("file is not valid UTF-8"),
+        }
+    }
+    .Err("unknown flag '$flag': expected --file <path> or --stdin")
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        let _ok = cli_write_line(cli_format_simple_error("usage: board_ship_disjoint <check-plan|check-manifest> (--file <path>|--stdin) | globs-overlap <glob_a> <glob_b>"))
+        return 1u8
+    }
+
+    let subcmd = args[0u64]
+    if subcmd == "--version" {
+        let _ok = cli_write_line("board-ship-disjoint 0.1.0 (blood-native)")
+        return 0u8
+    }
+
+    if subcmd == "check-plan" {
+        let raw = match cli_read_input(args) {
+            .Ok(text) => text,
+            .Err(err) => {
+                let _ok = cli_write_line(cli_format_error_result(err))
+                return 1u8
+            }
+        }
+        let timer = std.time.Timer.start()
+        let res = check_plan_json(raw)
+        let elapsed_us = timer.elapsed_ns() / 1000u64
+        let ok = res.valid && res.overlaps.is_empty()
+        let _ok = cli_write_line(format_plan_result_json(res, elapsed_us))
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "check-manifest" {
+        let raw = match cli_read_input(args) {
+            .Ok(text) => text,
+            .Err(err) => {
+                let _ok = cli_write_line(cli_format_error_result(err))
+                return 1u8
+            }
+        }
+        let timer = std.time.Timer.start()
+        let res = check_manifest_json(raw)
+        let elapsed_us = timer.elapsed_ns() / 1000u64
+        let ok = res.valid && res.overlaps.is_empty()
+        let _ok = cli_write_line(format_manifest_result_json(res, elapsed_us))
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "globs-overlap" {
+        if args.len() < 3u64 {
+            let _ok = cli_write_line(cli_format_simple_error("usage: board_ship_disjoint globs-overlap <glob_a> <glob_b>"))
+            return 1u8
+        }
+        return try {
+            let hit = globs_may_overlap(args[1u64], args[2u64])?
+            if hit {
+                let _ok = cli_write_line("{\"overlap\":true}")
+            } else {
+                let _ok = cli_write_line("{\"overlap\":false}")
+            }
+            0u8
+        } catch {
+            GlobError { message } => {
+                let _ok = cli_write_line(cli_format_simple_error(message))
+                1u8
+            }
+        }
+    }
+
+    let _ok = cli_write_line(cli_format_simple_error("usage: board_ship_disjoint <check-plan|check-manifest> (--file <path>|--stdin) | globs-overlap <glob_a> <glob_b>"))
+    1u8
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "board_ship_disjoint"
+    version: "0.1.0"
+    entry: "board_ship_disjoint.main"
+}

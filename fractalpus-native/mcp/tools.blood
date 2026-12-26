@@ -2,7 +2,14 @@ namespace fractalpus.mcp
 
 pub struct ToolCallOutcome {
     pub ok: bool,
+    pub effective: bool,
     pub payload_json: str,
+}
+
+pub enum LedgerAppendResult {
+    Written,
+    Skipped,
+    Failed(str),
 }
 
 priv struct HotspotEntry {
@@ -482,15 +489,21 @@ pub fn append_capability_ledger_entry(
     tool_name: str,
     effective: bool,
     latency_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock } {
+) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock } {
     if repo_root.trim().is_empty() || is_unsafe_root_or_path(repo_root) || is_plugin_install_dir(repo_root) {
-        return
+        return .Skipped
     }
     let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
-    if !path_exists_safe(ops_dir) {
-        return
+    let ops_exists = try {
+        std.sys.Fs.exists(ops_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed("ops_dir_stat_failed"),
+    }
+    if !ops_exists {
+        return .Skipped
     }
     let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
+    let lock_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl.lock"))
     let ts_epoch_ms = std.sys.Clock.wall().ns / 1_000_000
 
     let line = std.bytes.Bytes.with_capacity(192u64)
@@ -505,32 +518,90 @@ pub fn append_capability_ledger_entry(
     line.push_str("}\n")
     let line_str = line.to_str() ?? ""
     if line_str.is_empty() {
-        return
+        return .Failed("ledger_encode_failed")
     }
 
-    let combined = std.bytes.Bytes.with_capacity(line_str.len() + 256u64)
-    match read_file_text_opt(ledger_path) {
-        .Some(prev) => {
-            if !prev.is_empty() {
-                combined.push_str(prev)
-                if prev.byte(prev.len() - 1u64) != 10u8 {
-                    combined.push_byte(10u8)
+    let lock = try {
+        std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed("ledger_lock_failed"),
+    }
+
+    let need_leading_nl = false
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(ledger_path)
+    match stat_res {
+        .Ok(st) => {
+            if st.len > 0u64 {
+                let rfd = try {
+                    std.sys.Fs.open(ledger_path, .Read)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Fs.Lock.release(move lock)
+                        return .Failed("ledger_read_failed")
+                    },
+                }
+                let tail = std.bytes.Bytes.with_capacity(1u64)
+                let read_ok = try {
+                    let _n = std.sys.Fs.read_at(rfd, st.len - 1u64, 1u64, mut tail)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _closed = try {
+                    std.sys.Fs.close(move rfd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !read_ok {
+                    std.sys.Fs.Lock.release(move lock)
+                    return .Failed("ledger_read_failed")
+                }
+                let tv = tail.view_of()
+                if tv.len > 0u64 && tv[tv.len - 1u64] != 10u8 {
+                    need_leading_nl = true
                 }
             }
         },
-        .None => (),
+        .Err(err) => {
+            if err.kind != .NotFound {
+                std.sys.Fs.Lock.release(move lock)
+                return .Failed("ledger_stat_failed")
+            }
+        },
     }
-    combined.push_str(line_str)
-    let payload = combined.to_str() ?? ""
-    if payload.is_empty() {
-        return
+
+    let rec = std.bytes.Bytes.with_capacity(line_str.len() + 2u64)
+    if need_leading_nl {
+        rec.push_byte(10u8)
     }
-    let _wrote: bool = try {
-        std.sys.Fs.write_atomic(ledger_path, std.bytes.of_str(payload).view_of())?
+    rec.push_str(line_str)
+
+    let wfd = try {
+        std.sys.Fs.open(ledger_path, .Append)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Failed("ledger_open_append_failed")
+        },
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(wfd, rec.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
+    let closed = try {
+        std.sys.Fs.close(move wfd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.Lock.release(move lock)
+    if !wrote || !closed {
+        return .Failed("ledger_write_failed")
+    }
+    .Written
 }
 
 priv fn walk_memory_dir(
@@ -765,7 +836,7 @@ priv fn tool_status(repo_root: str, args: std.SecureMap<str, std.json.Value>) ->
     out.push_str(",\"mission_raw\":")
     push_json_str(mut out, mission_raw)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
 }
 
 priv fn tool_memory_query(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
@@ -773,11 +844,14 @@ priv fn tool_memory_query(repo_root: str, args: std.SecureMap<str, std.json.Valu
     let glob = secure_get_str(args, "glob", "")
     let ops_dir_arg = secure_get_str(args, "ops_dir", ".ops")
     let max_raw = secure_get_i64(args, "max_results", 10)
-    let max_clamped: u64 = if max_raw < 1 { 1u64 } else if max_raw > 100 { 100u64 } else { max_raw.to_u64() }
+    if max_raw < 1 || max_raw > 100 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_max_results\",\"minimum\":1,\"maximum\":100}" }
+    }
+    let max_clamped: u64 = max_raw.to_u64()
 
     let safe_dir = match validate_safe_repo_path(repo_root, ops_dir_arg) {
         .Some(p) => p,
-        .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
     }
 
     let match_paths: Vec<str> = Vec.new()
@@ -803,19 +877,25 @@ priv fn tool_memory_query(repo_root: str, args: std.SecureMap<str, std.json.Valu
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"matches\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"matches\":[]}" }
 }
 
 priv fn tool_architect_scan(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
     let subpath = secure_get_str(args, "subpath", "")
     let top_raw = secure_get_i64(args, "top_n", 10)
-    let top_n: u64 = if top_raw < 1 { 1u64 } else if top_raw > 100 { 100u64 } else { top_raw.to_u64() }
+    if top_raw < 1 || top_raw > 100 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_top_n\",\"minimum\":1,\"maximum\":100}" }
+    }
+    let top_n: u64 = top_raw.to_u64()
     let threshold_raw = secure_get_i64(args, "line_threshold", 400)
-    let line_threshold: u64 = if threshold_raw < 1 { 1u64 } else { threshold_raw.to_u64() }
+    if threshold_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_line_threshold\",\"minimum\":1}" }
+    }
+    let line_threshold: u64 = threshold_raw.to_u64()
 
     let safe_target = match validate_safe_repo_path(repo_root, subpath) {
         .Some(p) => p,
-        .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
     }
 
     let total_files: Vec<u64> = Vec.new()
@@ -851,7 +931,7 @@ priv fn tool_architect_scan(repo_root: str, args: std.SecureMap<str, std.json.Va
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"hotspot_count\":0,\"hotspots\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"hotspot_count\":0,\"hotspots\":[]}" }
 }
 
 priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
@@ -862,13 +942,14 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
     if mode != "status" && mode != "dry_run" {
         return ToolCallOutcome {
             ok: false,
+            effective: false,
             payload_json: "{\"ok\":false,\"error\":\"read_only_mode_only\",\"message\":\"Only status and dry_run modes are supported; arbitrary execution is disabled.\"}",
         }
     }
 
     let safe_store = match validate_safe_repo_path(repo_root, store_dir) {
         .Some(p) => p,
-        .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
     }
 
     let store_present = path_exists_safe(safe_store)
@@ -902,7 +983,7 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
 }
 
 priv fn comms_hex_nibble_lower(n: u8) -> u8 {
@@ -912,7 +993,7 @@ priv fn comms_hex_nibble_lower(n: u8) -> u8 {
 priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let topic = secure_get_str(args, "topic", "")
     if topic.trim().is_empty() {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"missing_topic\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"missing_topic\"}" }
     }
     let priority = secure_get_str(args, "priority", "NORMAL")
     let sender = secure_get_str(args, "sender", "mcp")
@@ -941,7 +1022,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     try {
         std.sys.Fs.make_dir_all(inbox_dir)?
     } catch {
-        std.sys.IoError { .. } => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"inbox_mkdir_failed\"}" },
+        std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"inbox_mkdir_failed\"}" },
     }
 
     let fname_buf = std.bytes.Bytes.new()
@@ -980,7 +1061,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     try {
         std.sys.Fs.write_atomic(target_path, std.bytes.of_str(env_text).view_of())?
     } catch {
-        std.sys.IoError { .. } => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"spool_write_failed\"}" },
+        std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"spool_write_failed\"}" },
     }
 
     let out = std.bytes.Bytes.new()
@@ -995,13 +1076,13 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     out.push_str(",\"id\":")
     push_json_str(mut out, id)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"spooled\":true}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"spooled\":true}" }
 }
 
 priv fn tool_federation_status(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let action = secure_get_str(args, "action", "status")
     if action == "status" {
-        return ToolCallOutcome { ok: true, payload_json: format_consent_status_json(repo_root) }
+        return ToolCallOutcome { ok: true, effective: true, payload_json: format_consent_status_json(repo_root) }
     }
     if action == "grant" {
         let peers = extract_str_list_arg(args, "peers")
@@ -1009,25 +1090,263 @@ priv fn tool_federation_status(repo_root: str, args: std.SecureMap<str, std.json
         let allow_publish = secure_get_bool(args, "allow_publish", true)
         let payload = grant_consent_json(repo_root, PeerScope { peers: move peers, allow_read: allow_read, allow_publish: allow_publish })
         let ok = !payload.contains("\"ok\":false")
-        return ToolCallOutcome { ok, payload_json: payload }
+        return ToolCallOutcome { ok, effective: ok, payload_json: payload }
     }
     if action == "decline" {
         let payload = decline_consent_json(repo_root)
         let ok = !payload.contains("\"ok\":false")
-        return ToolCallOutcome { ok, payload_json: payload }
+        return ToolCallOutcome { ok, effective: ok, payload_json: payload }
     }
     if action == "publish_preview" {
         let peer = secure_get_str(args, "peer", "")
         let content = secure_get_str(args, "content", "")
         let source_path = secure_get_str(args, "source_path", "")
         if !source_path.is_empty() && is_unsafe_path_syntax(source_path) {
-            return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
         }
         let payload = build_publish_preview_json(repo_root, PublishPreviewRequest { peer: move peer, content: move content, source_path: move source_path })
         let allowed = payload.contains("\"allowed\":true")
-        return ToolCallOutcome { ok: allowed, payload_json: payload }
+        return ToolCallOutcome { ok: allowed, effective: allowed, payload_json: payload }
     }
-    ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_federation_action\"}" }
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_federation_action\"}" }
+}
+
+priv fn check_opt_str_arg(args: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(_) => .None,
+            .None => .Some("Argument '${key}' must be a string"),
+        },
+        .None => .None,
+    }
+}
+
+priv fn check_req_str_arg(args: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => {
+                if sv.to_owned().trim().is_empty() {
+                    .Some("Argument '${key}' must be a non-empty string")
+                } else {
+                    .None
+                }
+            },
+            .None => .Some("Argument '${key}' must be a string"),
+        },
+        .None => .Some("Missing required argument '${key}'"),
+    }
+}
+
+priv fn check_opt_bool_arg(args: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(_) => .None,
+            .None => .Some("Argument '${key}' must be a boolean"),
+        },
+        .None => .None,
+    }
+}
+
+priv fn check_opt_int_arg(
+    args: std.SecureMap<str, std.json.Value>,
+    key: str,
+    min_val: i64,
+    max_val: i64,
+    has_max: bool,
+) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                let parsed = try {
+                    std.num.parse_i64(value.text)?
+                } catch {
+                    std.Malformed { .. } => return .Some("Argument '${key}' must be an integer"),
+                    std.Overflow { .. } => return .Some("Argument '${key}' is out of integer range"),
+                }
+                if parsed < min_val {
+                    return .Some("Argument '${key}' must be >= $min_val")
+                }
+                if has_max && parsed > max_val {
+                    return .Some("Argument '${key}' must be <= $max_val")
+                }
+                .None
+            },
+            _ => .Some("Argument '${key}' must be an integer"),
+        },
+        .None => .None,
+    }
+}
+
+priv fn check_str_array_val(v: std.json.Value, label: str) -> Option<str> {
+    if !v.is_array() {
+        return .Some("Argument '${label}' must be an array of strings")
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break .None }
+        match v.at_view(i) {
+            .Some(item) => {
+                if item.as_str_view() is .None {
+                    break .Some("Argument '${label}' must contain only strings")
+                }
+            },
+            .None => break .Some("Argument '${label}' must contain only strings"),
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn check_opt_str_array_arg(args: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => check_str_array_val(v, key),
+        .None => .None,
+    }
+}
+
+priv fn check_opt_lanes_arg(args: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match args.get_view_str(key) {
+        .Some(v) => {
+            if !v.is_array() {
+                return .Some("Argument '${key}' must be an array of lane objects")
+            }
+            let n = v.len()
+            loop (i: u64 = 0) {
+                if i >= n { break .None }
+                match v.at_view(i) {
+                    .Some(lv) => {
+                        if !lv.is_object() {
+                            break .Some("Each entry in '${key}' must be an object")
+                        }
+                        if lv.get_view("id") is .Some(idv) {
+                            if idv.as_str_view() is .None {
+                                break .Some("Lane 'id' must be a string")
+                            }
+                        }
+                        if lv.get_view("name") is .Some(nv) {
+                            if nv.as_str_view() is .None {
+                                break .Some("Lane 'name' must be a string")
+                            }
+                        }
+                        if lv.get_view("targets") is .Some(tv) {
+                            if check_str_array_val(tv, "lanes[].targets") is .Some(e) {
+                                break .Some(e)
+                            }
+                        }
+                        if lv.get_view("globs") is .Some(gv) {
+                            if check_str_array_val(gv, "lanes[].globs") is .Some(e) {
+                                break .Some(e)
+                            }
+                        }
+                        if lv.get_view("files") is .Some(fv) {
+                            if check_str_array_val(fv, "lanes[].files") is .Some(e) {
+                                break .Some(e)
+                            }
+                        }
+                    },
+                    .None => break .Some("Each entry in '${key}' must be an object"),
+                }
+                continue(i + 1u64)
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn validate_tool_arguments(tool_name: str, args: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    if check_opt_str_arg(args, "repo_root") is .Some(e) { return .Some(e) }
+    if check_opt_str_arg(args, "path") is .Some(e) { return .Some(e) }
+
+    if tool_name == "fractalpus_status" {
+        return check_opt_bool_arg(args, "include_excerpt")
+    }
+    if tool_name == "fractalpus_architect_scan" || tool_name == "fractalpus_exorcise" {
+        if check_opt_str_arg(args, "subpath") is .Some(e) { return .Some(e) }
+        if check_opt_int_arg(args, "top_n", 1, 100, true) is .Some(e) { return .Some(e) }
+        return check_opt_int_arg(args, "line_threshold", 1, 0, false)
+    }
+    if tool_name == "fractalpus_memory_query" {
+        if check_opt_str_arg(args, "query") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "glob") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "ops_dir") is .Some(e) { return .Some(e) }
+        return check_opt_int_arg(args, "max_results", 1, 100, true)
+    }
+    if tool_name == "fractalpus_smartscript_run" || tool_name == "fractalpus_smartscripts_run" {
+        if check_opt_str_arg(args, "skill_id") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "mode") is .Some(e) { return .Some(e) }
+        return check_opt_str_arg(args, "store_dir")
+    }
+    if tool_name == "bus_inbox" {
+        if check_opt_str_arg(args, "topic") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "recipient") is .Some(e) { return .Some(e) }
+        return check_opt_int_arg(args, "limit", 1, 100, true)
+    }
+    if tool_name == "bus_send" || tool_name == "fractalpus_comms_send" {
+        if check_req_str_arg(args, "topic") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "priority") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "sender") is .Some(e) { return .Some(e) }
+        return check_opt_str_arg(args, "recipient")
+    }
+    if tool_name == "federation_status" || tool_name == "fractalpus_federation_status" {
+        if check_opt_str_arg(args, "action") is .Some(e) { return .Some(e) }
+        if check_opt_str_array_arg(args, "peers") is .Some(e) { return .Some(e) }
+        if check_opt_bool_arg(args, "allow_read") is .Some(e) { return .Some(e) }
+        if check_opt_bool_arg(args, "allow_publish") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "peer") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "content") is .Some(e) { return .Some(e) }
+        return check_opt_str_arg(args, "source_path")
+    }
+    if tool_name == "federation_publish" {
+        if check_opt_str_arg(args, "peer") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "content") is .Some(e) { return .Some(e) }
+        return check_opt_str_arg(args, "source_path")
+    }
+    if tool_name == "wave_compile" {
+        if check_opt_str_arg(args, "manifest_path") is .Some(e) { return .Some(e) }
+        if check_opt_str_array_arg(args, "targets") is .Some(e) { return .Some(e) }
+        if check_opt_str_array_arg(args, "globs") is .Some(e) { return .Some(e) }
+        return check_opt_lanes_arg(args, "lanes")
+    }
+    if tool_name == "blood_bench" {
+        return check_opt_str_arg(args, "subpath")
+    }
+    if tool_name == "octopus_brain" || tool_name == "octopus_mesh" {
+        return check_opt_str_arg(args, "action")
+    }
+    if tool_name == "octopus_quality" {
+        if check_opt_str_arg(args, "action") is .Some(e) { return .Some(e) }
+        if check_opt_str_array_arg(args, "paths") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "content") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "schema") is .Some(e) { return .Some(e) }
+        return check_opt_str_arg(args, "source_path")
+    }
+    if tool_name == "astra_sniper" {
+        return check_opt_str_arg(args, "mode")
+    }
+    if tool_name == "epistemic_tablets" {
+        return check_opt_int_arg(args, "limit", 1, 100, true)
+    }
+    .None
+}
+
+priv fn surface_ledger_failure(outcome: ToolCallOutcome, reason: str) -> ToolCallOutcome {
+    let out = std.bytes.Bytes.with_capacity(outcome.payload_json.len() + 128u64)
+    out.push_str("{\"ok\":false,\"error\":\"ledger_persistence_failed\",\"ledger_persisted\":false,\"ledger_error\":")
+    push_json_str(mut out, reason)
+    out.push_str(",\"tool_ok\":")
+    push_bool(mut out, outcome.ok)
+    out.push_str(",\"original_result\":")
+    let orig = outcome.payload_json.trim()
+    if !orig.is_empty() && (orig.byte(0u64) == 123u8 || orig.byte(0u64) == 91u8) {
+        out.push_str(orig)
+    } else {
+        push_json_str(mut out, outcome.payload_json)
+    }
+    out.push_byte(125u8)
+    ToolCallOutcome {
+        ok: false,
+        effective: false,
+        payload_json: out.to_str() ?? "{\"ok\":false,\"error\":\"ledger_persistence_failed\",\"ledger_persisted\":false}",
+    }
 }
 
 pub fn tools_list_json() -> str {
@@ -1037,12 +1356,12 @@ pub fn tools_list_json() -> str {
     out.push_str("{\"name\":\"fractalpus_vitals\",\"description\":\"Read repo .ops vitals, manifest presence, ledger counts, and federation consent state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"fractalpus_doctor\",\"description\":\"Validate fractalpus configs, MISSION.json authority, CURRENT.md, hooks/plugin manifests, and consent state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"fractalpus_capabilities\",\"description\":\"List all 23 enabled native MCP tools and ledger activation summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
-    out.push_str("{\"name\":\"fractalpus_architect_scan\",\"description\":\"Scan repo files for line-count hotspots while skipping build/VCS/secret paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"default\":10},\"line_threshold\":{\"type\":\"integer\",\"default\":400}}}},")
-    out.push_str("{\"name\":\"fractalpus_memory_query\",\"description\":\"Query intra-repo .ops markdown and JSON memory files with substring and glob filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"query\":{\"type\":\"string\",\"default\":\"\"},\"glob\":{\"type\":\"string\",\"default\":\"\"},\"ops_dir\":{\"type\":\"string\",\"default\":\".ops\"},\"max_results\":{\"type\":\"integer\",\"default\":10}}}},")
+    out.push_str("{\"name\":\"fractalpus_architect_scan\",\"description\":\"Scan repo files for line-count hotspots while skipping build/VCS/secret paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":10},\"line_threshold\":{\"type\":\"integer\",\"minimum\":1,\"default\":400}}}},")
+    out.push_str("{\"name\":\"fractalpus_memory_query\",\"description\":\"Query intra-repo .ops markdown and JSON memory files with substring and glob filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"query\":{\"type\":\"string\",\"default\":\"\"},\"glob\":{\"type\":\"string\",\"default\":\"\"},\"ops_dir\":{\"type\":\"string\",\"default\":\".ops\"},\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":10}}}},")
     out.push_str("{\"name\":\"fractalpus_smartscript_run\",\"description\":\"Inspect and dry-run validate SmartScripts metadata files (read-only, no execution).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},")
-    out.push_str("{\"name\":\"fractalpus_exorcise\",\"description\":\"Read-only brownfield hygiene, monolith hotspot, cruft, and .ops artifact scan.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"default\":15},\"line_threshold\":{\"type\":\"integer\",\"default\":400}}}},")
+    out.push_str("{\"name\":\"fractalpus_exorcise\",\"description\":\"Read-only brownfield hygiene, monolith hotspot, cruft, and .ops artifact scan.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":15},\"line_threshold\":{\"type\":\"integer\",\"minimum\":1,\"default\":400}}}},")
     out.push_str("{\"name\":\"bus_directory\",\"description\":\"Read .ops/bus_directory.json logical role and topic directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
-    out.push_str("{\"name\":\"bus_inbox\",\"description\":\"List and inspect spooled envelopes in .ops/bus_inbox with optional filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\",\"default\":\"\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"limit\":{\"type\":\"integer\",\"default\":20}}}},")
+    out.push_str("{\"name\":\"bus_inbox\",\"description\":\"List and inspect spooled envelopes in .ops/bus_inbox with optional filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\",\"default\":\"\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
     out.push_str("{\"name\":\"bus_send\",\"description\":\"Atomically spool a typed push-comms envelope into .ops/bus_inbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"payload\":{}},\"required\":[\"topic\"]}},")
     out.push_str("{\"name\":\"federation_status\",\"description\":\"Inspect, grant, decline, or preview cross-repo federation sharing consent.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
     out.push_str("{\"name\":\"federation_registry\",\"description\":\"Read .ops/federation_registry.json only when federation consent is granted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
@@ -1054,7 +1373,7 @@ pub fn tools_list_json() -> str {
     out.push_str("{\"name\":\"octopus_quality\",\"description\":\"Unified dispatcher for reflex path/secret checks, capsule verification, and causal replay inspection.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"reflex\",\"verify_capsule\",\"causal_replay\"],\"default\":\"reflex\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"content\":{\"type\":\"string\",\"default\":\"\"},\"schema\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
     out.push_str("{\"name\":\"octopus_mesh\",\"description\":\"Unified dispatcher for mesh routing, wire dispatch, quorum, arena eval, polyglot onboarding, and probe status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"route_task\",\"wire_dispatch\",\"quorum_decide\",\"arena_eval\",\"polyglot_onboard\",\"live_probes\"],\"default\":\"route_task\"}}}},")
     out.push_str("{\"name\":\"astra_sniper\",\"description\":\"Read-only fail-closed status check for peer sniper and codex reviewer opt-in flags.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"}}}},")
-    out.push_str("{\"name\":\"epistemic_tablets\",\"description\":\"Read active arrival tablets from .ops/epistemic_tablets/ (fallback .ops/tablets/).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":20}}}},")
+    out.push_str("{\"name\":\"epistemic_tablets\",\"description\":\"Read active arrival tablets from .ops/epistemic_tablets/ (fallback .ops/tablets/).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
     out.push_str("{\"name\":\"reopen_radar\",\"description\":\"Scan .ops/graveyard.jsonl and .ops/reopen_radar.json for recurring scar and reopen signals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}}")
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
@@ -1069,13 +1388,22 @@ pub fn dispatch_tool_call(
 
     // Never touch unsafe or plugin install dirs at all (including no ledger write).
     if is_unsafe_root_or_path(repo_root) {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
     }
     if is_plugin_install_dir(repo_root) {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"plugin_install_dir_forbidden\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"plugin_install_dir_forbidden\"}" }
     }
 
-    let outcome = dispatch_tool_call_inner(repo_root, tool_name, args)
+    let outcome = match validate_tool_arguments(tool_name, args) {
+        .Some(err_msg) => {
+            let eb = std.bytes.Bytes.with_capacity(err_msg.len() + 64u64)
+            eb.push_str("{\"ok\":false,\"error\":\"invalid_params\",\"detail\":")
+            push_json_str(mut eb, err_msg)
+            eb.push_byte(125u8)
+            ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_params\"}" }
+        },
+        .None => dispatch_tool_call_inner(repo_root, tool_name, args),
+    }
 
     let t1_ns = std.sys.Clock.wall().ns
     let latency_ms: u64 = if t1_ns > t0_ns {
@@ -1083,11 +1411,12 @@ pub fn dispatch_tool_call(
     } else {
         0u64
     }
-    let effective = outcome.ok
-        && !outcome.payload_json.trim().is_empty()
-        && !outcome.payload_json.contains("\"ok\":false")
-    append_capability_ledger_entry(repo_root, tool_name, effective, latency_ms)
-    outcome
+    let effective = outcome.ok && outcome.effective
+    match append_capability_ledger_entry(repo_root, tool_name, effective, latency_ms) {
+        .Written => outcome,
+        .Skipped => outcome,
+        .Failed(reason) => surface_ledger_failure(outcome, reason),
+    }
 }
 
 priv fn dispatch_tool_call_inner(
@@ -1100,7 +1429,7 @@ priv fn dispatch_tool_call_inner(
     if !path_arg.is_empty() {
         match validate_safe_repo_path(repo_root, path_arg) {
             .Some(_) => (),
-            .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
         }
     }
 
@@ -1177,5 +1506,5 @@ priv fn dispatch_tool_call_inner(
         return tool_reopen_radar(repo_root, args)
     }
 
-    ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_tool\"}" }
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_tool\"}" }
 }

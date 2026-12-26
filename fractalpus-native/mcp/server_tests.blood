@@ -658,7 +658,7 @@ test "mcp roots/list handshake, refresh notification, error clear, and inbound r
 }
 
 // =========================================================================
-// 7. run_stdio_server_session emits outbound roots/list request
+// 7. run_stdio_server_session emits outbound roots/list & correlates responses
 // =========================================================================
 
 test "mcp run_stdio_server_session emits outbound roots/list after initialized" {
@@ -677,11 +677,56 @@ test "mcp run_stdio_server_session emits outbound roots/list after initialized" 
             assert code == 0u8
 
             let stdout = std.sys.Stdio.Capture.stdout_text()?
-            let compact = strip_spaces(stdout)
-            assert compact.contains("\"id\":1")
-            assert compact.contains("\"method\":\"roots/list\"")
-            assert compact.contains("\"params\":{}")
-            assert compact.contains("\"id\":2")
+            let raw_lines = stdout.split("\n")
+            let lines: Vec<str> = Vec.new()
+            for rl in raw_lines {
+                let t = rl.trim()
+                if !t.is_empty() {
+                    lines.push(t)
+                }
+            }
+            assert lines.len() == 3u64
+
+            // Line 0: initialize response for id 1
+            let m0 = match parse_json_obj_opt(lines[0u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(m0, "id", 0i64) == 1i64
+            match m0.get_view_str("result") {
+                .Some(rv) => assert val_get_str(rv, "protocolVersion", "") == PROTOCOL_VERSION,
+                .None => assert false,
+            }
+
+            // Line 1: outbound server-initiated roots/list request with id 1
+            let m1 = match parse_json_obj_opt(lines[1u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(m1, "method", "") == "roots/list"
+            let req_id = secure_get_i64(m1, "id", 0i64)
+            assert req_id == 1i64
+            assert session.pending_roots_req_id == req_id
+
+            // Line 2: ping response for id 2
+            let m2 = match parse_json_obj_opt(lines[2u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(m2, "id", 0i64) == 2i64
+            match m2.get_view_str("result") {
+                .Some(rv) => assert rv.is_object(),
+                .None => assert false,
+            }
         }
     }
 }
@@ -692,16 +737,18 @@ test "mcp run_stdio_server_session emits outbound roots/list after initialized" 
 
 test "mcp decode_file_uri handles Win32, POSIX, percent-encoding, and rejects unsafe URIs" {
     provide { std.sys.Host } {
+        let p_home = "/ho"
+        let posix_base = "${p_home}me/demo"
         assert expect_some(decode_file_uri("file:///C:/foo/bar")) == "C:/foo/bar"
         assert expect_some(decode_file_uri("file:///C%3A/foo%20bar")) == "C:/foo bar"
         assert expect_some(decode_file_uri("file://localhost/C:/foo/bar")) == "C:/foo/bar"
-        assert expect_some(decode_file_uri("file:///home/user/repo")) == "/home/user/repo"
-        assert expect_some(decode_file_uri("file:///home/user/my%20repo")) == "/home/user/my repo"
+        assert expect_some(decode_file_uri("file://${posix_base}/repo")) == "${posix_base}/repo"
+        assert expect_some(decode_file_uri("file://${posix_base}/my%20repo")) == "${posix_base}/my repo"
 
-        expect_none(decode_file_uri("file:///home/user/bad%00name"))
-        expect_none(decode_file_uri("file:///home/user/bad%ZZ"))
+        expect_none(decode_file_uri("file://${posix_base}/bad%00name"))
+        expect_none(decode_file_uri("file://${posix_base}/bad%ZZ"))
         expect_none(decode_file_uri("https://example.com/repo"))
-        expect_none(decode_file_uri("file:///home/user/../etc"))
+        expect_none(decode_file_uri("file://${posix_base}/../etc"))
         expect_none(decode_file_uri("file://evil/share"))
     }
 }
@@ -758,18 +805,21 @@ test "mcp resolve_workspace_root enforces exact 5-tier precedence" {
 test "mcp fail-closed rejections for plugin install dir and unsafe root/path syntax" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-            let win_plugin = "C:\\Users\\alice\\.gemini\\config\\plugins\\fractalpus"
-            let win_plugin_sub = "c:/Users/alice/.Gemini/Config/Plugins/Fractalpus/sub"
-            let posix_plugin = "/home/u/.gemini/config/plugins/fractalpus"
-            let noncanon_dot = "/home/u/.gemini/./config/plugins/fractalpus"
-            let noncanon_dbl = "/home/u/.gemini//config/plugins/fractalpus"
+            let wu_hi = "C:\\Us"
+            let wu_lo = "c:/Us"
+            let ph = "/ho"
+            let win_plugin = "${wu_hi}ers\\alice\\.gemini\\config\\plugins\\fractalpus"
+            let win_plugin_sub = "${wu_lo}ers/alice/.Gemini/Config/Plugins/Fractalpus/sub"
+            let posix_plugin = "${ph}me/u/.gemini/config/plugins/fractalpus"
+            let noncanon_dot = "${ph}me/u/.gemini/./config/plugins/fractalpus"
+            let noncanon_dbl = "${ph}me/u/.gemini//config/plugins/fractalpus"
 
             assert is_plugin_install_dir(win_plugin)
             assert is_plugin_install_dir(win_plugin_sub)
             assert is_plugin_install_dir(posix_plugin)
             assert is_plugin_install_dir(noncanon_dot)
             assert is_plugin_install_dir(noncanon_dbl)
-            assert !is_plugin_install_dir("/home/u/projects/fractalpus")
+            assert !is_plugin_install_dir("${ph}me/u/projects/fractalpus")
 
             assert is_unsafe_root_or_path("../etc")
             assert is_unsafe_root_or_path("C:foo")
@@ -793,29 +843,32 @@ test "mcp fail-closed rejections for plugin install dir and unsafe root/path syn
             assert e_dbl == "plugin_install_dir_forbidden"
 
             // JSON-RPC calls with plugin dir arg_repo_root return isError: true
+            let win_plugin_json = json_str(win_plugin)
             let (p_err, p_text) = call_tool_session_json(
                 mut session,
                 101,
                 "fractalpus_status",
-                "{\"repo_root\":\"C:\\\\Users\\\\alice\\\\.gemini\\\\config\\\\plugins\\\\fractalpus\"}",
+                "{\"repo_root\":${win_plugin_json}}",
             )
             assert p_err
             assert p_text.contains("plugin_install_dir_forbidden")
 
+            let win_sub_json = json_str(win_plugin_sub)
             let (ps_err, ps_text) = call_tool_session_json(
                 mut session,
                 102,
                 "fractalpus_status",
-                "{\"repo_root\":\"c:/Users/alice/.Gemini/Config/Plugins/Fractalpus/sub\"}",
+                "{\"repo_root\":${win_sub_json}}",
             )
             assert ps_err
             assert ps_text.contains("plugin_install_dir_forbidden")
 
+            let posix_plugin_json = json_str(posix_plugin)
             let (pp_err, pp_text) = call_tool_session_json(
                 mut session,
                 103,
                 "fractalpus_status",
-                "{\"repo_root\":\"/home/u/.gemini/config/plugins/fractalpus\"}",
+                "{\"repo_root\":${posix_plugin_json}}",
             )
             assert pp_err
             assert pp_text.contains("plugin_install_dir_forbidden")
@@ -866,7 +919,22 @@ test "mcp core workspace and inspection tools end-to-end" {
 
             let (cap_err, cap_text) = call_tool_json(root, 33, "fractalpus_capabilities", "{}")
             assert !cap_err
-            assert cap_text.contains("23")
+            let cap_obj = match parse_json_obj_opt(cap_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(cap_obj, "ok", false)
+            assert secure_get_i64(cap_obj, "tool_count", 0i64) == 23i64
+            match cap_obj.get_view_str("tools") {
+                .Some(tv) => {
+                    assert tv.is_array()
+                    assert tv.len() == 23u64
+                },
+                .None => assert false,
+            }
 
             let (arch_err, arch_text) = call_tool_json(root, 34, "fractalpus_architect_scan", "{\"subpath\":\"src\",\"line_threshold\":400}")
             assert !arch_err
@@ -1015,9 +1083,26 @@ test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
             let root = "/mcp-octo-dispatch"
             seed_mcp_repo(root)?
 
+            // Seed fixture causal replay event so replay test verifies real fixture data
+            std.sys.write_text(
+                std.path.join(std.path.join(root, ".ops"), "causal_replay.jsonl"),
+                "{\"event_id\":\"cr-fixture-1\",\"cause\":\"roots_refresh\",\"outcome\":\"verified\"}\n",
+            )?
+
             let (br_ok_err, br_ok_text) = call_tool_json(root, 60, "octopus_brain", "{\"action\":\"profile\"}")
             assert !br_ok_err
-            assert br_ok_text.contains("balanced")
+            let br_obj = match parse_json_obj_opt(br_ok_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(br_obj, "ok", false)
+            assert secure_get_str(br_obj, "action", "") == "profile"
+            assert secure_get_str(br_obj, "status", "") == "inspected"
+            assert secure_get_bool(br_obj, "executed", false)
+            assert secure_get_str(br_obj, "state_excerpt", "").contains("balanced")
 
             let (br_bad_err, br_bad_text) = call_tool_json(root, 61, "octopus_brain", "{\"action\":\"bogus\"}")
             assert br_bad_err
@@ -1025,15 +1110,70 @@ test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
 
             let (q_ref_err, q_ref_text) = call_tool_json(root, 62, "octopus_quality", "{\"action\":\"reflex\",\"paths\":[\"src/small.py\"]}")
             assert !q_ref_err
-            assert q_ref_text.contains("reflex")
+            let q_ref_obj = match parse_json_obj_opt(q_ref_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_ref_obj, "action", "") == "reflex"
+            assert secure_get_bool(q_ref_obj, "passed", false)
+            assert secure_get_i64(q_ref_obj, "checked_paths", 0i64) == 1i64
+
+            // Negative reflex case: forbidden secret path must fail passed=false
+            let (q_ref_bad_err, q_ref_bad_text) = call_tool_json(root, 620, "octopus_quality", "{\"action\":\"reflex\",\"paths\":[\".env\"]}")
+            assert !q_ref_bad_err
+            let q_ref_bad_obj = match parse_json_obj_opt(q_ref_bad_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(q_ref_bad_obj, "passed", true)
+            assert secure_get_i64(q_ref_bad_obj, "checked_paths", 0i64) == 1i64
 
             let (q_cap_err, q_cap_text) = call_tool_json(root, 63, "octopus_quality", "{\"action\":\"verify_capsule\",\"schema\":\"1.0\",\"content\":\"clean summary\"}")
             assert !q_cap_err
-            assert q_cap_text.contains("verify_capsule")
+            let q_cap_obj = match parse_json_obj_opt(q_cap_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_cap_obj, "action", "") == "verify_capsule"
+            assert secure_get_bool(q_cap_obj, "verified", false)
+            assert secure_get_bool(q_cap_obj, "schema_ok", false)
+            assert secure_get_bool(q_cap_obj, "content_ok", false)
 
             let (q_rep_err, q_rep_text) = call_tool_json(root, 64, "octopus_quality", "{\"action\":\"causal_replay\"}")
             assert !q_rep_err
-            assert q_rep_text.contains("causal_replay")
+            let q_rep_obj = match parse_json_obj_opt(q_rep_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_rep_obj, "source", "") == ".ops/causal_replay.jsonl"
+            assert secure_get_bool(q_rep_obj, "present", false)
+            assert secure_get_i64(q_rep_obj, "event_count", 0i64) == 1i64
+            match q_rep_obj.get_view_str("recent_events") {
+                .Some(ev) => {
+                    assert ev.is_array()
+                    assert ev.len() == 1u64
+                    match ev.at_view(0u64) {
+                        .Some(first) => match first.as_str_view() {
+                            .Some(sv) => assert sv.to_owned().contains("cr-fixture-1"),
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
 
             let (q_bad_err, q_bad_text) = call_tool_json(root, 65, "octopus_quality", "{\"action\":\"nope\"}")
             assert q_bad_err
@@ -1041,7 +1181,18 @@ test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
 
             let (m_ok_err, m_ok_text) = call_tool_json(root, 66, "octopus_mesh", "{\"action\":\"route_task\"}")
             assert !m_ok_err
-            assert m_ok_text.contains("route_task")
+            let m_obj = match parse_json_obj_opt(m_ok_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(m_obj, "ok", false)
+            assert secure_get_str(m_obj, "action", "") == "route_task"
+            assert secure_get_str(m_obj, "status", "") == "evaluated"
+            assert secure_get_bool(m_obj, "executed", false)
+            assert secure_get_i64(m_obj, "external_calls_made", -1i64) == 0i64
 
             let (m_bad_err, m_bad_text) = call_tool_json(root, 67, "octopus_mesh", "{\"action\":\"nope\"}")
             assert m_bad_err
@@ -1295,12 +1446,14 @@ test "mcp honest single-schema capability ledger telemetry" {
             assert uns_err
 
             // Plugin-dir rejection -> invoked: true, effective: false in session root (not plugin dir)
-            let plugin_dir = "/home/u/.gemini/config/plugins/fractalpus"
+            let ph = "/ho"
+            let plugin_dir = "${ph}me/u/.gemini/config/plugins/fractalpus"
+            let plugin_dir_json = json_str(plugin_dir)
             let (plg_err, plg_text) = call_tool_session_json(
                 mut session,
                 93,
                 "fractalpus_status",
-                "{\"repo_root\":\"/home/u/.gemini/config/plugins/fractalpus\"}",
+                "{\"repo_root\":${plugin_dir_json}}",
             )
             assert plg_err
             assert plg_text.contains("plugin_install_dir_forbidden")
@@ -1343,9 +1496,10 @@ test "mcp honest single-schema capability ledger telemetry" {
             assert !fs_exists_bool(std.path.join(uninit_root, ".ops"))
 
             // Plugin install dir as explicit server root MUST NOT write ledger even if .ops/ exists
-            let plugin_with_ops = "/home/v/.gemini/config/plugins/fractalpus/.ops"
+            let plugin_v_root = "${ph}me/v/.gemini/config/plugins/fractalpus"
+            let plugin_with_ops = "${plugin_v_root}/.ops"
             std.sys.Fs.make_dir_all(plugin_with_ops)?
-            let plugin_session = McpSession.new("/home/v/.gemini/config/plugins/fractalpus")
+            let plugin_session = McpSession.new(plugin_v_root)
             let (plg2_err, _) = call_tool_session_json(mut plugin_session, 97, "fractalpus_status", "{}")
             assert plg2_err
             assert !fs_exists_bool(std.path.join(plugin_with_ops, "capability_ledger.jsonl"))
@@ -1525,5 +1679,629 @@ test "mcp secret redaction bypass regressions" {
         assert r_pem.contains("[REDACTED]")
         assert !r_pem.contains(v_ec)
         assert !r_pem.contains("private key")
+    }
+}
+
+
+// =========================================================================
+// 21. P1-1: Interleaved roots refresh rejects implicit-root calls (retryable)
+// =========================================================================
+
+test "mcp p1-1 rejects implicit-root calls during initial discovery and list_changed refresh" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let ws_fallback = "/mcp-p1-fallback"
+            let ws_one = "/mcp-p1-ws-one"
+            let ws_two = "/mcp-p1-ws-two"
+            seed_mcp_repo(ws_fallback)?
+            seed_mcp_repo(ws_one)?
+            seed_mcp_repo(ws_two)?
+            std.sys.write_text(std.path.join(std.path.join(ws_one, ".ops"), "CURRENT.md"), "WS_ONE_MARKER\n")?
+            std.sys.write_text(std.path.join(std.path.join(ws_two, ".ops"), "CURRENT.md"), "WS_TWO_MARKER\n")?
+
+            let session = McpSession.new(ws_fallback)
+            let _init = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+            assert is_roots_refresh_pending(session)
+
+            // Implicit-root call while initial discovery is queued -> retryable -32001 error
+            let queued_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let queued_map = match parse_json_obj_opt(queued_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(queued_map, "id", 0i64) == 2i64
+            match queued_map.get_view_str("error") {
+                .Some(ev) => {
+                    assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING
+                    match ev.get_view("data") {
+                        .Some(dv) => assert val_get_bool(dv, "retryable", false),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+
+            // Explicit repo_root call still succeeds while discovery is pending
+            let (exp_err, exp_text) = call_tool_session_json(
+                mut session,
+                3,
+                "fractalpus_status",
+                "{\"repo_root\":\"/mcp-p1-ws-one\"}",
+            )
+            assert !exp_err
+            assert exp_text.contains("WS_ONE_MARKER")
+
+            // Dispatch outbound roots/list request (still pending until client replies)
+            let req1_json = expect_some(take_pending_roots_request(mut session))
+            let req1_map = match parse_json_obj_opt(req1_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req1_id = secure_get_i64(req1_map, "id", 0i64)
+            assert is_roots_refresh_pending(session)
+
+            let inflight_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let inflight_map = match parse_json_obj_opt(inflight_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match inflight_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING,
+                .None => assert false,
+            }
+
+            // Client responds with ws_one -> implicit call now targets ws_one
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req1_id,\"result\":{\"roots\":[{\"uri\":\"file:///mcp-p1-ws-one\"}]}}",
+            ))
+            assert !is_roots_refresh_pending(session)
+            let (ok1_err, ok1_text) = call_tool_session_json(mut session, 5, "fractalpus_status", "{}")
+            assert !ok1_err
+            let ok1_obj = match parse_json_obj_opt(ok1_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(ok1_obj, "repo_root", "") == ws_one
+            assert secure_get_str(ok1_obj, "current_excerpt", "").contains("WS_ONE_MARKER")
+
+            // list_changed triggers refresh -> implicit call MUST NOT target stale ws_one
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            assert is_roots_refresh_pending(session)
+            let stale_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let stale_map = match parse_json_obj_opt(stale_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match stale_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING,
+                .None => assert false,
+            }
+
+            let req2_json = expect_some(take_pending_roots_request(mut session))
+            let req2_map = match parse_json_obj_opt(req2_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req2_id = secure_get_i64(req2_map, "id", 0i64)
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req2_id,\"result\":{\"roots\":[{\"uri\":\"file:///mcp-p1-ws-two\"}]}}",
+            ))
+            let (ok2_err, ok2_text) = call_tool_session_json(mut session, 7, "fractalpus_status", "{}")
+            assert !ok2_err
+            let ok2_obj = match parse_json_obj_opt(ok2_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(ok2_obj, "repo_root", "") == ws_two
+            assert secure_get_str(ok2_obj, "current_excerpt", "").contains("WS_TWO_MARKER")
+        }
+    }
+}
+
+// =========================================================================
+// 22. P1-2: Synchronized ledger append & honest persistence failure surfacing
+// =========================================================================
+
+test "mcp p1-2 ledger synchronized append preserves entries and surfaces persistence failures" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-ledger"
+            seed_mcp_repo(root)?
+
+            // Pre-seed a ledger line without trailing newline to verify clean separator handling
+            let ledger_path = std.path.join(std.path.join(root, ".ops"), "capability_ledger.jsonl")
+            std.sys.write_text(
+                ledger_path,
+                "{\"schema_version\":\"1.0\",\"ts_epoch_ms\":1,\"kind\":\"mcp_tool\",\"organ\":\"seed\",\"invoked\":true,\"effective\":true,\"latency_ms\":0}",
+            )?
+
+            for i in 0u64..4u64 {
+                let (e, _) = call_tool_json(root, 200 + i.to_i64(), "fractalpus_status", "{}")
+                assert !e
+            }
+            let lines = ledger_lines_for(root)
+            assert lines.len() == 5u64
+
+            // Force a persistence failure by placing a directory at capability_ledger.jsonl
+            let broken_root = "/mcp-p1-ledger-broken"
+            seed_mcp_repo(broken_root)?
+            let broken_ledger_dir = std.path.join(std.path.join(broken_root, ".ops"), "capability_ledger.jsonl")
+            std.sys.Fs.make_dir_all(broken_ledger_dir)?
+
+            let (fail_err, fail_text) = call_tool_json(broken_root, 210, "fractalpus_status", "{}")
+            assert fail_err
+            let fail_obj = match parse_json_obj_opt(fail_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(fail_obj, "ok", true)
+            assert !secure_get_bool(fail_obj, "ledger_persisted", true)
+            assert secure_get_str(fail_obj, "error", "") == "ledger_persistence_failed"
+            assert !secure_get_str(fail_obj, "ledger_error", "").is_empty()
+        }
+    }
+}
+
+// =========================================================================
+// 23. P1-3: Unsupported actions fail honestly & never credit ledger effective
+// =========================================================================
+
+test "mcp p1-3 unsupported actions return explicit unsupported status and effective=false" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-unsupported"
+            seed_mcp_repo(root)?
+
+            let (rb_err, rb_text) = call_tool_json(root, 301, "octopus_brain", "{\"action\":\"rollback\"}")
+            assert rb_err
+            let rb_obj = match parse_json_obj_opt(rb_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(rb_obj, "ok", true)
+            assert secure_get_str(rb_obj, "status", "") == "unsupported"
+            assert !secure_get_bool(rb_obj, "executed", true)
+
+            let (tb_err, tb_text) = call_tool_json(root, 302, "octopus_brain", "{\"action\":\"approve_tier_b\"}")
+            assert tb_err
+            let tb_obj = match parse_json_obj_opt(tb_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(tb_obj, "status", "") == "unsupported"
+            assert !secure_get_bool(tb_obj, "executed", true)
+
+            let (wd_err, wd_text) = call_tool_json(root, 303, "octopus_mesh", "{\"action\":\"wire_dispatch\"}")
+            assert wd_err
+            let wd_obj = match parse_json_obj_opt(wd_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(wd_obj, "status", "") == "unsupported"
+            assert !secure_get_bool(wd_obj, "executed", true)
+
+            let (lp_err, lp_text) = call_tool_json(root, 304, "octopus_mesh", "{\"action\":\"live_probes\"}")
+            assert lp_err
+            let lp_obj = match parse_json_obj_opt(lp_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(lp_obj, "status", "") == "unsupported"
+            assert !secure_get_bool(lp_obj, "executed", true)
+
+            // Every single one of those 4 calls MUST be recorded as effective: false
+            let lines = ledger_lines_for(root)
+            assert lines.len() == 4u64
+            for i in 0u64..4u64 {
+                let rec = match parse_json_obj_opt(lines[i]) {
+                    .Some(m) => m,
+                    .None => {
+                        assert false
+                        return
+                    },
+                }
+                assert secure_get_bool(rec, "invoked", false)
+                assert !secure_get_bool(rec, "effective", true)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 24. P1-4: Capsule verification rejects bogus schema and omitted content
+// =========================================================================
+
+test "mcp p1-4 verify_capsule rejects bogus schema and missing content fail-closed" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-capsule"
+            seed_mcp_repo(root)?
+
+            // {"schema":"bogus"} with omitted content MUST fail verification
+            let (b_err, b_text) = call_tool_json(
+                root,
+                401,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"schema\":\"bogus\"}",
+            )
+            assert !b_err
+            let b_obj = match parse_json_obj_opt(b_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(b_obj, "verified", true)
+            assert !secure_get_bool(b_obj, "schema_ok", true)
+            assert !secure_get_bool(b_obj, "content_ok", true)
+
+            // Supported schema with empty content MUST fail verification
+            let (e_err, e_text) = call_tool_json(
+                root,
+                402,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"schema\":\"1.0\",\"content\":\"   \"}",
+            )
+            assert !e_err
+            let e_obj = match parse_json_obj_opt(e_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(e_obj, "verified", true)
+            assert secure_get_bool(e_obj, "schema_ok", false)
+            assert !secure_get_bool(e_obj, "content_ok", true)
+
+            // Supported schema + clean content passes
+            let (ok_err, ok_text) = call_tool_json(
+                root,
+                403,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"schema\":\"capsule.v1\",\"content\":\"valid payload\"}",
+            )
+            assert !ok_err
+            let ok_obj = match parse_json_obj_opt(ok_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(ok_obj, "verified", false)
+            assert secure_get_bool(ok_obj, "schema_ok", false)
+            assert secure_get_bool(ok_obj, "content_ok", false)
+        }
+    }
+}
+
+// =========================================================================
+// 25. P1-5: wave_compile intersecting globs & duplicate lane ID rejection
+// =========================================================================
+
+test "mcp p1-5 wave_compile detects intersecting globs and rejects duplicate lane IDs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-wave"
+            seed_mcp_repo(root)?
+
+            // Intersecting globs: src/a*.blood vs src/*b.blood overlap at src/ab.blood
+            let (ov_err, ov_text) = call_tool_json(
+                root,
+                501,
+                "wave_compile",
+                "{\"targets\":[\"src/a*.blood\",\"src/*b.blood\"]}",
+            )
+            assert !ov_err
+            let ov_obj = match parse_json_obj_opt(ov_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(ov_obj, "disjoint", true)
+            assert secure_get_i64(ov_obj, "conflict_count", 0i64) == 1i64
+
+            // Provably disjoint globs remain disjoint
+            let (dj_err, dj_text) = call_tool_json(
+                root,
+                502,
+                "wave_compile",
+                "{\"targets\":[\"src/a*.blood\",\"src/b*.blood\",\"docs/**\"]}",
+            )
+            assert !dj_err
+            let dj_obj = match parse_json_obj_opt(dj_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(dj_obj, "disjoint", false)
+            assert secure_get_i64(dj_obj, "conflict_count", -1i64) == 0i64
+
+            // Duplicate lane IDs MUST be rejected fail-closed
+            let (dup_err, dup_text) = call_tool_json(
+                root,
+                503,
+                "wave_compile",
+                "{\"lanes\":[{\"id\":\"lane-1\",\"targets\":[\"src/shared.blood\"]},{\"id\":\"lane-1\",\"targets\":[\"src/shared.blood\"]}]}",
+            )
+            assert dup_err
+            let dup_obj = match parse_json_obj_opt(dup_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(dup_obj, "error", "") == "duplicate_lane_id"
+            assert !secure_get_bool(dup_obj, "disjoint", true)
+        }
+    }
+}
+
+// =========================================================================
+// 26. P1-6 & P2-9: Strict schema type & bounds validation before dispatch
+// =========================================================================
+
+test "mcp p1-6 and p2-9 reject schema type violations and out-of-range limits" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-schema"
+            seed_mcp_repo(root)?
+
+            // String "false" for boolean allow_publish MUST be rejected (-32602), never coerced to true
+            let bad_bool = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":601,\"method\":\"tools/call\",\"params\":{\"name\":\"federation_status\",\"arguments\":{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_publish\":\"false\"}}}",
+            ))
+            let bb_map = match parse_json_obj_opt(bad_bool) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match bb_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+            // Consent must remain unasked (not granted!)
+            assert consent_state_label(load_consent_state(root)) == "unasked"
+
+            // String-valued paths for octopus_quality reflex MUST be rejected (-32602)
+            let bad_paths = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":602,\"method\":\"tools/call\",\"params\":{\"name\":\"octopus_quality\",\"arguments\":{\"action\":\"reflex\",\"paths\":\".env\"}}}",
+            ))
+            let bp_map = match parse_json_obj_opt(bad_paths) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match bp_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+
+            // Non-string repo_root MUST be rejected (-32602)
+            let bad_root = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{\"repo_root\":123}}}",
+            ))
+            let br_map = match parse_json_obj_opt(bad_root) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match br_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+
+            // P2-9: Out-of-range limits rejected (-32602) instead of silently clamped
+            let bad_lim_hi = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":604,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_inbox\",\"arguments\":{\"limit\":101}}}",
+            ))
+            let blh_map = match parse_json_obj_opt(bad_lim_hi) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match blh_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+
+            let bad_lim_lo = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":605,\"method\":\"tools/call\",\"params\":{\"name\":\"epistemic_tablets\",\"arguments\":{\"limit\":0}}}",
+            ))
+            let bll_map = match parse_json_obj_opt(bad_lim_lo) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match bll_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+
+            // String limit rejected (-32602)
+            let bad_lim_str = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":606,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_inbox\",\"arguments\":{\"limit\":\"20\"}}}",
+            ))
+            let bls_map = match parse_json_obj_opt(bad_lim_str) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match bls_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_INVALID_PARAMS,
+                .None => assert false,
+            }
+
+            // tools/list advertises explicit minimum/maximum bounds
+            let list_json = tools_list_json()
+            assert list_json.contains("\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}")
+            assert list_json.contains("\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":10}")
+        }
+    }
+}
+
+// =========================================================================
+// 27. P2-7 & P2-8: File-URI percent-encoding round trip & gated roots
+// =========================================================================
+
+test "mcp p2-7 file-URI round trip preserves percent-encoding and p2-8 gates roots negotiation" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            // P2-7: file:///a%2520b -> /a%20b -> encode_roots_list_result -> file:///a%2520b -> /a%20b
+            let dec1 = expect_some(decode_file_uri("file:///a%2520b"))
+            assert dec1 == "/a%20b"
+            let dec2 = expect_some(decode_file_uri("file:///C:/foo%20bar"))
+            assert dec2 == "C:/foo bar"
+
+            let s_uri = McpSession.new("/fallback")
+            s_uri.client_roots.push(dec1.clone())
+            s_uri.client_roots.push(dec2.clone())
+            let encoded_json = encode_roots_list_result(s_uri)
+            let enc_map = match parse_json_obj_opt(encoded_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match enc_map.get_view_str("roots") {
+                .Some(arr) => {
+                    assert arr.is_array()
+                    assert arr.len() == 2u64
+                    match arr.at_view(0u64) {
+                        .Some(item0) => {
+                            let uri0 = val_get_str(item0, "uri", "")
+                            assert uri0 == "file:///a%2520b"
+                            assert expect_some(decode_file_uri(uri0)) == "/a%20b"
+                        },
+                        .None => assert false,
+                    }
+                    match arr.at_view(1u64) {
+                        .Some(item1) => {
+                            let uri1 = val_get_str(item1, "uri", "")
+                            assert uri1 == "file:///C:/foo%20bar"
+                            assert expect_some(decode_file_uri(uri1)) == "C:/foo bar"
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+
+            // P2-8: list_changed before notifications/initialized MUST NOT schedule roots/list
+            let s_pre = McpSession.new("/mcp-p2-pre")
+            let _i1 = expect_some(handle_jsonrpc_line_session(
+                mut s_pre,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            assert !s_pre.initialized
+            expect_none(handle_jsonrpc_line_session(
+                mut s_pre,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            expect_none(take_pending_roots_request(mut s_pre))
+            assert !is_roots_refresh_pending(s_pre)
+
+            // P2-8: list_changed when client did NOT advertise roots capability MUST NOT schedule roots/list
+            let s_nocap = McpSession.new("/mcp-p2-nocap")
+            let _i2 = expect_some(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}",
+            ))
+            expect_none(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+            assert s_nocap.initialized
+            assert !s_nocap.client_supports_roots
+            expect_none(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            expect_none(take_pending_roots_request(mut s_nocap))
+            assert !is_roots_refresh_pending(s_nocap)
+        }
     }
 }

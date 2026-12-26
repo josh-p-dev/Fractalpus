@@ -24,6 +24,7 @@ priv struct OrganStat {
 
 priv struct WaveTarget {
     lane: str,
+    lane_index: u64,
     pattern: str,
 }
 
@@ -226,7 +227,7 @@ pub fn tool_vitals(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
     out.push_str(",\"federation_consent\":")
     push_json_str(mut out, consent_label)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
 }
 
 // =========================================================================
@@ -384,7 +385,7 @@ pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"healthy\":false}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"healthy\":false}" }
 }
 
 // =========================================================================
@@ -442,7 +443,7 @@ pub fn tool_capabilities(repo_root: str, _args: std.SecureMap<str, std.json.Valu
     out.push_str(",\"ledger_effective\":")
     push_u64(mut out, total_effective)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"tool_count\":23}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"tool_count\":23}" }
 }
 
 // =========================================================================
@@ -559,13 +560,19 @@ priv fn sort_exorcise_desc(mut items: Vec<ExorciseEntry>) {
 pub fn tool_exorcise(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
     let subpath = secure_get_str(args, "subpath", "")
     let top_raw = secure_get_i64(args, "top_n", 15)
-    let top_n: u64 = if top_raw < 1 { 1u64 } else if top_raw > 100 { 100u64 } else { top_raw.to_u64() }
+    if top_raw < 1 || top_raw > 100 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_top_n\",\"minimum\":1,\"maximum\":100}" }
+    }
+    let top_n: u64 = top_raw.to_u64()
     let thr_raw = secure_get_i64(args, "line_threshold", 400)
-    let line_threshold: u64 = if thr_raw < 1 { 1u64 } else { thr_raw.to_u64() }
+    if thr_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_line_threshold\",\"minimum\":1}" }
+    }
+    let line_threshold: u64 = thr_raw.to_u64()
 
     let safe_target = match validate_safe_repo_path(repo_root, subpath) {
         .Some(p) => p,
-        .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
     }
 
     let counters: Vec<u64> = Vec.new()
@@ -614,7 +621,7 @@ pub fn tool_exorcise(repo_root: str, args: std.SecureMap<str, std.json.Value>) -
     out.push_str(",\"ops_artifact_count\":")
     push_u64(mut out, ops_artifacts)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"monolith_count\":0}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"monolith_count\":0}" }
 }
 
 // =========================================================================
@@ -626,12 +633,14 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
     match read_file_text_opt(dir_path) {
         .None => return ToolCallOutcome {
             ok: true,
+            effective: true,
             payload_json: "{\"ok\":true,\"directory_present\":false,\"valid_json\":true,\"roles\":[],\"topics\":[],\"entry_count\":0}",
         },
         .Some(raw) => {
             match decode_json_map_opt(raw) {
                 .None => return ToolCallOutcome {
                     ok: false,
+                    effective: false,
                     payload_json: "{\"ok\":false,\"error\":\"invalid_bus_directory_json\",\"directory_present\":true,\"valid_json\":false}",
                 },
                 .Some(m) => {
@@ -669,7 +678,7 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
                     out.push_str(",\"raw\":")
                     push_json_str(mut out, redacted_raw)
                     out.push_byte(125u8)
-                    return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"directory_present\":true}" }
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"directory_present\":true}" }
                 },
             }
         },
@@ -684,12 +693,20 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
     let topic_filter = secure_get_str(args, "topic", "").trim()
     let recip_filter = secure_get_str(args, "recipient", "").trim()
     let limit_raw = secure_get_i64(args, "limit", 20)
-    let limit: u64 = if limit_raw < 1 { 1u64 } else if limit_raw > 100 { 100u64 } else { limit_raw.to_u64() }
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
 
     let inbox_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_inbox"))
     if !is_dir_safe(inbox_dir) {
         return ToolCallOutcome {
             ok: true,
+            effective: true,
             payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
         }
     }
@@ -699,6 +716,7 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
     } catch {
         std.sys.IoError { .. } => return ToolCallOutcome {
             ok: true,
+            effective: true,
             payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
         },
     }
@@ -788,7 +806,7 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
     out.push_str(",\"messages\":")
     out.push_str(msgs.to_str() ?? "[]")
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"messages\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"messages\":[]}" }
 }
 
 // =========================================================================
@@ -843,16 +861,19 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
     match state {
         .Unasked => return ToolCallOutcome {
             ok: false,
+            effective: false,
             payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"unasked\"}",
         },
         .Declined => return ToolCallOutcome {
             ok: false,
+            effective: false,
             payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"declined\"}",
         },
         .Granted(scope) => {
             if !scope.allow_read {
                 return ToolCallOutcome {
                     ok: false,
+                    effective: false,
                     payload_json: "{\"ok\":false,\"error\":\"read_not_allowed\",\"consent_state\":\"granted\"}",
                 }
             }
@@ -867,7 +888,7 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
                     out.push_str(",\"approved_peers\":")
                     push_str_vec_json(mut out, scope.peers)
                     out.push_str(",\"peers\":[]}")
-                    return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false}" }
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false}" }
                 },
                 .Some(raw) => {
                     let parsed_opt = decode_json_map_opt(raw)
@@ -893,7 +914,7 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
                         .None => out.push_str("[]"),
                     }
                     out.push_byte(125u8)
-                    return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true}" }
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true}" }
                 },
             }
         },
@@ -909,16 +930,19 @@ pub fn tool_federation_publish(repo_root: str, args: std.SecureMap<str, std.json
     match state {
         .Unasked => return ToolCallOutcome {
             ok: false,
+            effective: false,
             payload_json: "{\"ok\":false,\"error\":\"consent_unasked\",\"allowed\":false,\"consent_state\":\"unasked\"}",
         },
         .Declined => return ToolCallOutcome {
             ok: false,
+            effective: false,
             payload_json: "{\"ok\":false,\"error\":\"consent_declined\",\"allowed\":false,\"consent_state\":\"declined\"}",
         },
         .Granted(scope) => {
             if !scope.allow_publish {
                 return ToolCallOutcome {
                     ok: false,
+                    effective: false,
                     payload_json: "{\"ok\":false,\"error\":\"publish_not_allowed\",\"allowed\":false,\"consent_state\":\"granted\"}",
                 }
             }
@@ -926,7 +950,7 @@ pub fn tool_federation_publish(repo_root: str, args: std.SecureMap<str, std.json
             let content = secure_get_str(args, "content", "")
             let source_path = secure_get_str(args, "source_path", "")
             if !source_path.is_empty() && is_unsafe_path_syntax(source_path) {
-                return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+                return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
             }
             let payload = build_publish_preview_json(repo_root, PublishPreviewRequest {
                 peer: move peer,
@@ -934,7 +958,7 @@ pub fn tool_federation_publish(repo_root: str, args: std.SecureMap<str, std.json
                 source_path: move source_path,
             })
             let allowed = payload.contains("\"allowed\":true")
-            return ToolCallOutcome { ok: allowed, payload_json: payload }
+            return ToolCallOutcome { ok: allowed, effective: allowed, payload_json: payload }
         },
     }
 }
@@ -1055,7 +1079,7 @@ pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Va
     out.push_str(",\"autophagy_candidates\":")
     push_str_vec_json(mut out, autophagy)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"total_events\":0}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"total_events\":0}" }
 }
 
 // =========================================================================
@@ -1093,6 +1117,82 @@ priv fn strip_glob_suffix(pat: str) -> str {
     pat.clone()
 }
 
+priv fn wave_has_glob_meta(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_first_star_idx(s: str) -> Option<u64> {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == 42u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wave_last_star_idx(s: str) -> Option<u64> {
+    let n = s.len()
+    let found: Option<u64> = .None
+    for i in 0u64..n {
+        if s.byte(i) == 42u8 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn wave_segment_may_overlap(sa: str, sb: str) -> bool {
+    if sa == sb {
+        return true
+    }
+    let a_meta = wave_has_glob_meta(sa)
+    let b_meta = wave_has_glob_meta(sb)
+    if !a_meta && !b_meta {
+        return false
+    }
+    if wildcard_match_ci(sa, sb) || wildcard_match_ci(sb, sa) {
+        return true
+    }
+
+    // Conservative intersection for single-segment globs:
+    // Only declare provably disjoint when fixed prefixes (before first '*')
+    // or fixed suffixes (after last '*') disagree on a literal character.
+    let pa_end = match wave_first_star_idx(sa) { .Some(idx) => idx, .None => sa.len() }
+    let pb_end = match wave_first_star_idx(sb) { .Some(idx) => idx, .None => sb.len() }
+    let p_min = if pa_end < pb_end { pa_end } else { pb_end }
+    for i in 0u64..p_min {
+        let ca = sa.byte(i)
+        let cb = sb.byte(i)
+        if ca != 63u8 && cb != 63u8 && ca != cb {
+            return false
+        }
+    }
+
+    let sa_start = match wave_last_star_idx(sa) { .Some(idx) => idx + 1u64, .None => 0u64 }
+    let sb_start = match wave_last_star_idx(sb) { .Some(idx) => idx + 1u64, .None => 0u64 }
+    let sa_suf = sa.len() - sa_start
+    let sb_suf = sb.len() - sb_start
+    let s_min = if sa_suf < sb_suf { sa_suf } else { sb_suf }
+    for i in 0u64..s_min {
+        let ca = sa.byte(sa.len() - 1u64 - i)
+        let cb = sb.byte(sb.len() - 1u64 - i)
+        if ca != 63u8 && cb != 63u8 && ca != cb {
+            return false
+        }
+    }
+
+    // Unresolved glob intersection: conservatively report as potentially conflicting.
+    true
+}
+
 priv fn wave_patterns_overlap(a: str, b: str) -> bool {
     let na = norm_wave_pattern(a)
     let nb = norm_wave_pattern(b)
@@ -1118,10 +1218,68 @@ priv fn wave_patterns_overlap(a: str, b: str) -> bool {
     if starts_with_str(bb, ba_dir) || starts_with_str(ba, bb_dir) {
         return true
     }
+
+    if !wave_has_glob_meta(na) && !wave_has_glob_meta(nb) {
+        return false
+    }
+
+    let segs_a = na.split("/")
+    let segs_b = nb.split("/")
+    let has_dbl_a = for i in 0u64..segs_a.len() {
+        if segs_a[i] == "**" {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_dbl_b = for i in 0u64..segs_b.len() {
+        if segs_b[i] == "**" {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if has_dbl_a || has_dbl_b {
+        let min_len = if segs_a.len() < segs_b.len() { segs_a.len() } else { segs_b.len() }
+        for i in 0u64..min_len {
+            if segs_a[i] == "**" || segs_b[i] == "**" {
+                return true
+            }
+            if !wave_segment_may_overlap(segs_a[i], segs_b[i]) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if segs_a.len() != segs_b.len() {
+        return false
+    }
+    for i in 0u64..segs_a.len() {
+        if !wave_segment_may_overlap(segs_a[i], segs_b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
     false
 }
 
-priv fn collect_lane_targets_from_val(lanes_val: std.json.Value, mut targets: Vec<WaveTarget>, mut lane_count: Vec<u64>) {
+priv fn collect_lane_targets_from_val(
+    lanes_val: std.json.Value,
+    mut targets: Vec<WaveTarget>,
+    mut lane_count: Vec<u64>,
+    mut seen_lanes: Vec<str>,
+    mut duplicate_lanes: Vec<str>,
+) {
     if !lanes_val.is_array() {
         return
     }
@@ -1129,19 +1287,27 @@ priv fn collect_lane_targets_from_val(lanes_val: std.json.Value, mut targets: Ve
     for i in 0u64..n {
         match lanes_val.at_view(i) {
             .Some(lv) => {
-                lane_count[0u64] = lane_count[0u64] + 1u64
-                let lane_name = val_get_str(lv, "id", val_get_str(lv, "name", "lane-$i"))
+                let lidx = lane_count[0u64]
+                lane_count[0u64] = lidx + 1u64
+                let lane_name = val_get_str(lv, "id", val_get_str(lv, "name", "lane-$lidx"))
+                if vec_contains_str(seen_lanes, lane_name) {
+                    if !vec_contains_str(duplicate_lanes, lane_name) {
+                        duplicate_lanes.push(lane_name.clone())
+                    }
+                } else {
+                    seen_lanes.push(lane_name.clone())
+                }
                 let tlist = val_get_str_list(lv, "targets")
                 for j in 0u64..tlist.len() {
-                    targets.push(WaveTarget { lane: lane_name.clone(), pattern: tlist[j].clone() })
+                    targets.push(WaveTarget { lane: lane_name.clone(), lane_index: lidx, pattern: tlist[j].clone() })
                 }
                 let glist = val_get_str_list(lv, "globs")
                 for j in 0u64..glist.len() {
-                    targets.push(WaveTarget { lane: lane_name.clone(), pattern: glist[j].clone() })
+                    targets.push(WaveTarget { lane: lane_name.clone(), lane_index: lidx, pattern: glist[j].clone() })
                 }
                 let flist = val_get_str_list(lv, "files")
                 for j in 0u64..flist.len() {
-                    targets.push(WaveTarget { lane: lane_name.clone(), pattern: flist[j].clone() })
+                    targets.push(WaveTarget { lane: lane_name.clone(), lane_index: lidx, pattern: flist[j].clone() })
                 }
             },
             .None => (),
@@ -1154,57 +1320,75 @@ pub fn tool_wave_compile(repo_root: str, args: std.SecureMap<str, std.json.Value
     let targets: Vec<WaveTarget> = Vec.new()
     let lane_count: Vec<u64> = Vec.new()
     lane_count.push(0u64)
+    let seen_lanes: Vec<str> = Vec.new()
+    let duplicate_lanes: Vec<str> = Vec.new()
     let source = "args"
 
     if !manifest_path.is_empty() {
         let safe_manifest = match validate_safe_repo_path(repo_root, manifest_path) {
             .Some(p) => p,
-            .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
         }
         source = manifest_path.clone()
         match read_file_text_opt(safe_manifest) {
-            .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"manifest_not_found\"}" },
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"manifest_not_found\"}" },
             .Some(raw) => match decode_json_map_opt(raw) {
-                .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"invalid_manifest_json\"}" },
+                .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_manifest_json\"}" },
                 .Some(mm) => {
                     match mm.get_view_str("lanes") {
-                        .Some(lv) => collect_lane_targets_from_val(lv, mut targets, mut lane_count),
+                        .Some(lv) => collect_lane_targets_from_val(lv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes),
                         .None => (),
                     }
                     let mt = extract_str_list_arg(mm, "targets")
                     for i in 0u64..mt.len() {
-                        lane_count[0u64] = lane_count[0u64] + 1u64
-                        targets.push(WaveTarget { lane: "target-$i", pattern: mt[i].clone() })
+                        let lidx = lane_count[0u64]
+                        lane_count[0u64] = lidx + 1u64
+                        targets.push(WaveTarget { lane: "target-$i", lane_index: lidx, pattern: mt[i].clone() })
                     }
                     let mg = extract_str_list_arg(mm, "globs")
                     for i in 0u64..mg.len() {
-                        lane_count[0u64] = lane_count[0u64] + 1u64
-                        targets.push(WaveTarget { lane: "glob-$i", pattern: mg[i].clone() })
+                        let lidx = lane_count[0u64]
+                        lane_count[0u64] = lidx + 1u64
+                        targets.push(WaveTarget { lane: "glob-$i", lane_index: lidx, pattern: mg[i].clone() })
                     }
                 },
             },
         }
     } else {
         match args.get_view_str("lanes") {
-            .Some(lv) => collect_lane_targets_from_val(lv, mut targets, mut lane_count),
+            .Some(lv) => collect_lane_targets_from_val(lv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes),
             .None => (),
         }
         let at = extract_str_list_arg(args, "targets")
         for i in 0u64..at.len() {
-            lane_count[0u64] = lane_count[0u64] + 1u64
-            targets.push(WaveTarget { lane: "target-$i", pattern: at[i].clone() })
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "target-$i", lane_index: lidx, pattern: at[i].clone() })
         }
         let ag = extract_str_list_arg(args, "globs")
         for i in 0u64..ag.len() {
-            lane_count[0u64] = lane_count[0u64] + 1u64
-            targets.push(WaveTarget { lane: "glob-$i", pattern: ag[i].clone() })
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "glob-$i", lane_index: lidx, pattern: ag[i].clone() })
+        }
+    }
+
+    if !duplicate_lanes.is_empty() {
+        let dup_out = std.bytes.Bytes.with_capacity(256u64)
+        dup_out.push_str("{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false,\"duplicate_lanes\":")
+        push_str_vec_json(mut dup_out, duplicate_lanes)
+        dup_out.push_byte(125u8)
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: dup_out.to_str() ?? "{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false}",
         }
     }
 
     let conflicts: Vec<WaveConflict> = Vec.new()
     for i in 0u64..targets.len() {
         for j in (i + 1u64)..targets.len() {
-            if targets[i].lane == targets[j].lane {
+            if targets[i].lane_index == targets[j].lane_index {
                 continue
             }
             if wave_patterns_overlap(targets[i].pattern, targets[j].pattern) {
@@ -1246,7 +1430,7 @@ pub fn tool_wave_compile(repo_root: str, args: std.SecureMap<str, std.json.Value
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"disjoint\":true,\"conflict_count\":0}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"disjoint\":true,\"conflict_count\":0}" }
 }
 
 // =========================================================================
@@ -1369,7 +1553,7 @@ pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>
     let subpath = secure_get_str(args, "subpath", "fractalpus-native")
     let safe_root = match validate_safe_repo_path(repo_root, subpath) {
         .Some(p) => p,
-        .None => return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
     }
 
     let crates: Vec<CrateStat> = Vec.new()
@@ -1415,7 +1599,7 @@ pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"crate_count\":0}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"crate_count\":0}" }
 }
 
 // =========================================================================
@@ -1430,7 +1614,18 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
         || action == "autophagy"
         || action == "approve_tier_b"
     if !valid_action {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_brain_action\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_brain_action\"}" }
+    }
+    if action == "rollback" || action == "approve_tier_b" {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"read_only\",\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false}",
+        }
     }
 
     let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
@@ -1446,8 +1641,6 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
 
     let target_raw = if action == "autophagy" {
         read_file_text_opt(autophagy_path) ?? ""
-    } else if action == "approve_tier_b" {
-        read_file_text_opt(tier_b_path) ?? ""
     } else {
         read_file_text_opt(profile_path) ?? ""
     }
@@ -1456,7 +1649,7 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"ok\":true,\"action\":")
     push_json_str(mut out, action)
-    out.push_str(",\"mode\":\"read_only\",\"profile_present\":")
+    out.push_str(",\"status\":\"inspected\",\"executed\":true,\"mode\":\"read_only\",\"profile_present\":")
     push_bool(mut out, profile_present)
     out.push_str(",\"profile_valid\":")
     push_bool(mut out, profile_valid)
@@ -1477,12 +1670,16 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
     out.push_str(",\"state_excerpt\":")
     push_json_str(mut out, redacted_state)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
 }
 
 // =========================================================================
 // Unified Octopus Tool 19: octopus_quality
 // =========================================================================
+
+priv fn is_supported_capsule_schema(schema: str) -> bool {
+    schema == "1.0" || schema == "capsule.v1" || schema == "fractalpus.capsule.v1"
+}
 
 pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
     let action = secure_get_str(args, "action", "reflex")
@@ -1511,7 +1708,7 @@ pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Va
         out.push_str(",\"redacted_content\":")
         push_json_str(mut out, redacted)
         out.push_byte(125u8)
-        return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"reflex\"}" }
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"reflex\"}" }
     }
 
     if action == "verify_capsule" {
@@ -1520,9 +1717,15 @@ pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Va
         let source_path = secure_get_str(args, "source_path", "").trim()
         let issues: Vec<str> = Vec.new()
 
-        let schema_ok = !schema.is_empty()
-        if !schema_ok {
+        let schema_ok = is_supported_capsule_schema(schema)
+        if schema.is_empty() {
             issues.push("missing_schema")
+        } else if !schema_ok {
+            issues.push("unsupported_schema")
+        }
+        let content_ok = !content.trim().is_empty()
+        if !content_ok {
+            issues.push("missing_content")
         }
         let source_safe = source_path.is_empty()
             || (!is_unsafe_path_syntax(source_path) && !is_forbidden_secret_path(source_path))
@@ -1534,13 +1737,15 @@ pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Va
         if !secret_free {
             issues.push("unredacted_sensitive_content")
         }
-        let verified = schema_ok && source_safe && secret_free
+        let verified = schema_ok && content_ok && source_safe && secret_free
 
         let out = std.bytes.Bytes.with_capacity(512u64)
         out.push_str("{\"ok\":true,\"action\":\"verify_capsule\",\"verified\":")
         push_bool(mut out, verified)
         out.push_str(",\"schema_ok\":")
         push_bool(mut out, schema_ok)
+        out.push_str(",\"content_ok\":")
+        push_bool(mut out, content_ok)
         out.push_str(",\"source_safe\":")
         push_bool(mut out, source_safe)
         out.push_str(",\"secret_free\":")
@@ -1552,7 +1757,7 @@ pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Va
         out.push_str(",\"redacted_content\":")
         push_json_str(mut out, redacted)
         out.push_byte(125u8)
-        return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"verify_capsule\"}" }
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"verify_capsule\"}" }
     }
 
     if action == "causal_replay" {
@@ -1601,10 +1806,10 @@ pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Va
             emitted = emitted + 1u64
         }
         out.push_str("]}")
-        return ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"causal_replay\"}" }
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"causal_replay\"}" }
     }
 
-    ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_quality_action\"}" }
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_quality_action\"}" }
 }
 
 // =========================================================================
@@ -1620,7 +1825,18 @@ pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value
         || action == "polyglot_onboard"
         || action == "live_probes"
     if !valid_action {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_mesh_action\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_mesh_action\"}" }
+    }
+    if action == "wire_dispatch" || action == "live_probes" {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"external_calls_made\":0}",
+        }
     }
 
     let ops_cfg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/fractalpus.json"))
@@ -1638,7 +1854,7 @@ pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"ok\":true,\"action\":")
     push_json_str(mut out, action)
-    out.push_str(",\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"config_present\":")
+    out.push_str(",\"status\":\"evaluated\",\"executed\":true,\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"config_present\":")
     push_bool(mut out, ops_cfg_present || base_cfg_present)
     out.push_str(",\"config_valid\":")
     push_bool(mut out, (!ops_cfg_present || ops_cfg_valid) && (!base_cfg_present || base_cfg_valid))
@@ -1655,7 +1871,7 @@ pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value
     out.push_str(",\"ledger_effective\":")
     push_u64(mut out, ledger_effective)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
 }
 
 // =========================================================================
@@ -1665,7 +1881,7 @@ pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value
 pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
     let mode = secure_get_str(args, "mode", "status")
     if mode != "status" && mode != "dry_run" {
-        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"read_only_mode_only\"}" }
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"read_only_mode_only\"}" }
     }
 
     let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
@@ -1718,7 +1934,7 @@ pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value
     out.push_str(",\"ready_for_dispatch\":")
     push_bool(mut out, ready)
     out.push_str(",\"external_calls_made\":0}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"external_calls_made\":0}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"external_calls_made\":0}" }
 }
 
 // =========================================================================
@@ -1727,7 +1943,14 @@ pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value
 
 pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
     let limit_raw = secure_get_i64(args, "limit", 20)
-    let limit: u64 = if limit_raw < 1 { 1u64 } else if limit_raw > 100 { 100u64 } else { limit_raw.to_u64() }
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
 
     let rel_dir = ".ops/epistemic_tablets"
     let abs_dir = canonicalize_path_lex(std.path.join(repo_root, rel_dir))
@@ -1738,6 +1961,7 @@ pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.
     if !is_dir_safe(abs_dir) {
         return ToolCallOutcome {
             ok: true,
+            effective: true,
             payload_json: "{\"ok\":true,\"dir\":\".ops/epistemic_tablets\",\"present\":false,\"count\":0,\"tablets\":[]}",
         }
     }
@@ -1747,6 +1971,7 @@ pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.
     } catch {
         std.sys.IoError { .. } => return ToolCallOutcome {
             ok: true,
+            effective: true,
             payload_json: "{\"ok\":true,\"dir\":\".ops/epistemic_tablets\",\"present\":false,\"count\":0,\"tablets\":[]}",
         },
     }
@@ -1803,7 +2028,7 @@ pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"present\":true,\"count\":0,\"tablets\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"present\":true,\"count\":0,\"tablets\":[]}" }
 }
 
 // =========================================================================
@@ -1894,5 +2119,5 @@ pub fn tool_reopen_radar(repo_root: str, _args: std.SecureMap<str, std.json.Valu
     out.push_str(",\"signals\":")
     out.push_str(signals_buf.to_str() ?? "[]")
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"reopen_count\":0,\"signals\":[]}" }
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"reopen_count\":0,\"signals\":[]}" }
 }

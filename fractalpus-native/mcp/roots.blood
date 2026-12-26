@@ -393,7 +393,15 @@ pub fn build_roots_list_request(mut session: McpSession) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"roots/list\",\"params\":{}}"
 }
 
+pub fn is_roots_refresh_pending(session: McpSession) -> bool {
+    session.needs_roots_refresh || session.pending_roots_req_id != 0
+}
+
 pub fn take_pending_roots_request(mut session: McpSession) -> Option<str> {
+    if !session.initialized || !session.client_supports_roots {
+        session.needs_roots_refresh = false
+        return .None
+    }
     if session.needs_roots_refresh && session.pending_roots_req_id == 0 {
         session.needs_roots_refresh = false
         return .Some(build_roots_list_request(mut session))
@@ -500,15 +508,49 @@ pub fn apply_roots_list_response(
     true
 }
 
+priv fn roots_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn roots_is_uri_path_unreserved(b: u8) -> bool {
+    roots_is_ascii_alpha(b)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+        || b == 47u8
+}
+
+priv fn roots_percent_encode_path(norm: str) -> str {
+    let n = norm.len()
+    let has_drive = roots_has_windows_drive_prefix(norm)
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = norm.byte(i)
+        if roots_is_uri_path_unreserved(b) || (has_drive && i == 1u64 && b == 58u8) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(roots_hex_upper((b >> 4u8) & 0x0Fu8))
+            out.push_byte(roots_hex_upper(b & 0x0Fu8))
+        }
+        continue(i + 1u64)
+    }
+    out.to_str() ?? norm.clone()
+}
+
 priv fn roots_path_to_file_uri(path: str) -> str {
     let norm = roots_normalize_slashes(path)
     if roots_starts_with_ci(norm, "file://") {
         return norm
     }
-    if norm.len() >= 1u64 && norm.byte(0u64) == 47u8 {
-        return "file://${norm}"
+    let encoded = roots_percent_encode_path(norm)
+    if encoded.len() >= 1u64 && encoded.byte(0u64) == 47u8 {
+        return "file://${encoded}"
     }
-    "file:///${norm}"
+    "file:///${encoded}"
 }
 
 pub fn encode_roots_list_result(session: McpSession) -> str {
@@ -551,6 +593,10 @@ pub fn resolve_workspace_root_with_env(
     let arg = arg_repo_root.trim()
     if !arg.is_empty() {
         return roots_validate_candidate(arg)
+    }
+
+    if is_roots_refresh_pending(session) {
+        return .Err("roots_refresh_pending")
     }
 
     let n = session.client_roots.len()

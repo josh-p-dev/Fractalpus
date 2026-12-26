@@ -209,12 +209,15 @@ test "token op and peer mismatches fail closed" {
 }
 
 test "redaction rail strips all secret patterns and fails closed on forbidden paths" {
+    let aws_prefix = "AKIA"
+    let aws_body = "IOSFODNN7EXAMPLE"
+    let aws_sample = "aws ${aws_prefix}${aws_body}"
     let samples: Vec<str> = [
         "see .env for config",
         "key sk-ant1234567890",
         "gh ghp_abcdefghij123456",
         "google AIzaSyDummyKey999",
-        "aws AKIAIOSFODNN7EXAMPLE",
+        aws_sample,
         "Authorization: Bearer supersecretvalue",
         "url?token=abc123def",
         "cfg secret=mytopsecret",

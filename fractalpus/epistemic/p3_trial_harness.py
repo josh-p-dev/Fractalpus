@@ -1,0 +1,505 @@
+"""Prediction P3 Randomized A/B Trial Harness.
+
+Tests whether executable demos beat standing perception reviews (>= 2x
+beneficial decision-change rate) AND broadcast announcements underperform
+silent control (lower mean net benefit), using deterministic stratified
+permuted-block randomization and a fail-closed effectiveness gate.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import random
+from typing import Any
+
+from fractalpus.epistemic.reopen_triggers import utc_now_iso
+
+ARMS: tuple[str, ...] = (
+    "executable_demo",
+    "standing_perception_review",
+    "broadcast_announcement",
+    "silent_control",
+)
+
+
+@dataclass(frozen=True)
+class TrialOpportunity:
+    """An eligible opportunity randomized into one of the four P3 trial arms."""
+
+    opportunity_id: str
+    opportunity_class: str
+    summary: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not str(self.opportunity_id).strip():
+            raise ValueError("opportunity_id must be non-empty")
+        if not str(self.opportunity_class).strip():
+            raise ValueError("opportunity_class must be non-empty")
+        object.__setattr__(self, "metadata", dict(self.metadata))
+
+
+@dataclass(frozen=True)
+class TrialAssignment:
+    """Immutable deterministic assignment of an opportunity to an arm."""
+
+    opportunity_id: str
+    opportunity_class: str
+    arm: str
+    block_index: int
+    assigned_utc: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "opportunity_id": self.opportunity_id,
+            "opportunity_class": self.opportunity_class,
+            "arm": self.arm,
+            "block_index": self.block_index,
+            "assigned_utc": self.assigned_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TrialAssignment:
+        arm = str(data["arm"])
+        if arm not in ARMS:
+            raise ValueError(f"Unknown arm {arm!r}; expected one of {ARMS}")
+        return cls(
+            opportunity_id=str(data["opportunity_id"]),
+            opportunity_class=str(data["opportunity_class"]),
+            arm=arm,
+            block_index=int(data["block_index"]),
+            assigned_utc=str(data.get("assigned_utc", utc_now_iso())),
+        )
+
+
+@dataclass(frozen=True)
+class TrialOutcome:
+    """Verified outcome accounting for one assigned opportunity."""
+
+    opportunity_id: str
+    opportunity_class: str
+    arm: str
+    decision_changed: bool
+    beneficial_outcome_verified: bool
+    gross_benefit: float
+    interruption_cost: float
+    dry_run: bool
+    credited_gross: float
+    net_benefit: float
+    effective: bool
+    null_work_rejected_reason: str | None
+    notes: str = ""
+    recorded_utc: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "opportunity_id": self.opportunity_id,
+            "opportunity_class": self.opportunity_class,
+            "arm": self.arm,
+            "decision_changed": self.decision_changed,
+            "beneficial_outcome_verified": self.beneficial_outcome_verified,
+            "gross_benefit": self.gross_benefit,
+            "interruption_cost": self.interruption_cost,
+            "dry_run": self.dry_run,
+            "credited_gross": self.credited_gross,
+            "net_benefit": self.net_benefit,
+            "effective": self.effective,
+            "null_work_rejected_reason": self.null_work_rejected_reason,
+            "notes": self.notes,
+            "recorded_utc": self.recorded_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TrialOutcome:
+        return cls(
+            opportunity_id=str(data["opportunity_id"]),
+            opportunity_class=str(data["opportunity_class"]),
+            arm=str(data["arm"]),
+            decision_changed=bool(data["decision_changed"]),
+            beneficial_outcome_verified=bool(data["beneficial_outcome_verified"]),
+            gross_benefit=float(data["gross_benefit"]),
+            interruption_cost=float(data["interruption_cost"]),
+            dry_run=bool(data["dry_run"]),
+            credited_gross=float(data["credited_gross"]),
+            net_benefit=float(data["net_benefit"]),
+            effective=bool(data["effective"]),
+            null_work_rejected_reason=data.get("null_work_rejected_reason"),
+            notes=str(data.get("notes", "")),
+            recorded_utc=str(data.get("recorded_utc", utc_now_iso())),
+        )
+
+
+@dataclass(frozen=True)
+class ArmSummary:
+    """Aggregate statistics for a single P3 trial arm."""
+
+    arm: str
+    n_assigned: int
+    n_outcomes: int
+    n_effective: int
+    beneficial_decision_change_rate: float
+    mean_net_benefit: float
+    total_net_benefit: float
+    total_interruption_cost: float
+
+
+@dataclass(frozen=True)
+class P3Verdict:
+    """Joint statistical evaluation verdict for Prediction P3."""
+
+    verdict: str  # "CONFIRMED" | "FALSIFIED" | "UNDERPOWERED"
+    min_n_per_arm: int
+    arm_summaries: dict[str, ArmSummary]
+    condition_1_passed: bool | None
+    condition_2_passed: bool | None
+    condition_1_detail: str
+    condition_2_detail: str
+    effective_total: int
+    evaluated_utc: str = field(default_factory=utc_now_iso)
+
+
+def _block_permutation(seed: int, opportunity_class: str, block_index: int) -> list[str]:
+    digest = hashlib.sha256(f"{seed}|{opportunity_class}|{block_index}".encode("utf-8")).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    arms = list(ARMS)
+    rng.shuffle(arms)
+    return arms
+
+
+class P3TrialHarness:
+    """Deterministic stratified permuted-block A/B harness persisted as JSONL."""
+
+    def __init__(self, ledger_path: Path, *, seed: int = 51) -> None:
+        self.ledger_path = Path(ledger_path)
+        self.seed = int(seed)
+        self._assignments: dict[str, TrialAssignment] = {}
+        self._outcomes: dict[str, TrialOutcome] = {}
+        self._class_blocks: dict[str, dict[int, set[str]]] = {}
+        self._global_arm_counts: dict[str, int] = {arm: 0 for arm in ARMS}
+        self.reload()
+
+    def reload(self) -> None:
+        self._assignments = {}
+        self._outcomes = {}
+        self._class_blocks = {}
+        self._global_arm_counts = {arm: 0 for arm in ARMS}
+        if not self.ledger_path.exists():
+            return
+        with self.ledger_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                entry = json.loads(stripped)
+                event = entry.get("event")
+                if event == "assign":
+                    asg = TrialAssignment.from_dict(entry["record"])
+                    if asg.opportunity_id not in self._assignments:
+                        self._register_assignment_state(asg)
+                elif event == "outcome":
+                    out = TrialOutcome.from_dict(entry["record"])
+                    self._outcomes[out.opportunity_id] = out
+
+    def _register_assignment_state(self, asg: TrialAssignment) -> None:
+        self._assignments[asg.opportunity_id] = asg
+        blocks = self._class_blocks.setdefault(asg.opportunity_class, {})
+        used = blocks.setdefault(asg.block_index, set())
+        used.add(asg.arm)
+        self._global_arm_counts[asg.arm] = self._global_arm_counts.get(asg.arm, 0) + 1
+
+    def _append_event(self, event: str, record: dict[str, Any]) -> None:
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": event, "record": record}, sort_keys=True) + "\n")
+
+    def assign(
+        self,
+        opportunity: TrialOpportunity,
+        *,
+        assigned_utc: str | None = None,
+    ) -> TrialAssignment:
+        """Idempotently assign an opportunity using stratified permuted-block randomization."""
+        existing = self._assignments.get(opportunity.opportunity_id)
+        if existing is not None:
+            return existing
+
+        cls_name = opportunity.opportunity_class
+        blocks = self._class_blocks.setdefault(cls_name, {})
+        block_index = 0
+        while len(blocks.get(block_index, ())) >= len(ARMS):
+            block_index += 1
+        used = blocks.setdefault(block_index, set())
+        perm = _block_permutation(self.seed, cls_name, block_index)
+        remaining = [arm for arm in perm if arm not in used]
+        # Preserve exact per-class block balance while balancing partial blocks globally.
+        chosen_arm = min(remaining, key=lambda arm: (self._global_arm_counts[arm], perm.index(arm)))
+
+        asg = TrialAssignment(
+            opportunity_id=opportunity.opportunity_id,
+            opportunity_class=cls_name,
+            arm=chosen_arm,
+            block_index=block_index,
+            assigned_utc=assigned_utc or utc_now_iso(),
+        )
+        self._append_event("assign", asg.to_dict())
+        self._register_assignment_state(asg)
+        return asg
+
+    def get_assignment(self, opportunity_id: str) -> TrialAssignment | None:
+        return self._assignments.get(opportunity_id)
+
+    def get_outcome(self, opportunity_id: str) -> TrialOutcome | None:
+        return self._outcomes.get(opportunity_id)
+
+    def list_assignments(self) -> list[TrialAssignment]:
+        return list(self._assignments.values())
+
+    def list_outcomes(self) -> list[TrialOutcome]:
+        return list(self._outcomes.values())
+
+    def record_outcome(
+        self,
+        opportunity_id: str,
+        *,
+        decision_changed: bool,
+        beneficial_outcome_verified: bool,
+        gross_benefit: float,
+        interruption_cost: float = 0.0,
+        dry_run: bool = False,
+        notes: str = "",
+        recorded_utc: str | None = None,
+    ) -> TrialOutcome:
+        """Record an opportunity outcome under the fail-closed epistemic rule.
+
+        ``dry_run=True``, ``decision_changed=False``, ``beneficial_outcome_verified=False``,
+        or non-positive gross/net benefit ALWAYS yields ``effective=False`` and
+        ``credited_gross=0.0``, while still charging ``interruption_cost`` into
+        ``net_benefit = credited_gross - interruption_cost``.
+        """
+        asg = self._assignments.get(opportunity_id)
+        if asg is None:
+            raise KeyError(f"Unassigned opportunity_id: {opportunity_id}")
+
+        gross = float(gross_benefit)
+        cost = float(interruption_cost)
+
+        rejected_reason: str | None = None
+        if dry_run:
+            rejected_reason = "dry_run_only"
+        elif not decision_changed:
+            rejected_reason = "unacted_ping"
+        elif not beneficial_outcome_verified:
+            rejected_reason = "outcome_unverified"
+        elif gross <= 0.0 or (gross - cost) <= 0.0:
+            rejected_reason = "non_positive_net_benefit"
+
+        if rejected_reason is None:
+            effective = True
+            credited_gross = gross
+        else:
+            effective = False
+            credited_gross = 0.0
+
+        net_benefit = credited_gross - cost
+
+        outcome = TrialOutcome(
+            opportunity_id=opportunity_id,
+            opportunity_class=asg.opportunity_class,
+            arm=asg.arm,
+            decision_changed=bool(decision_changed),
+            beneficial_outcome_verified=bool(beneficial_outcome_verified),
+            gross_benefit=gross,
+            interruption_cost=cost,
+            dry_run=bool(dry_run),
+            credited_gross=credited_gross,
+            net_benefit=net_benefit,
+            effective=effective,
+            null_work_rejected_reason=rejected_reason,
+            notes=notes,
+            recorded_utc=recorded_utc or utc_now_iso(),
+        )
+        self._append_event("outcome", outcome.to_dict())
+        self._outcomes[opportunity_id] = outcome
+        return outcome
+
+    def evaluate_p3(self, min_n_per_arm: int = 10) -> P3Verdict:
+        """Evaluate joint P3 conditions across the four canonical arms."""
+        summaries: dict[str, ArmSummary] = {}
+        for arm in ARMS:
+            n_assigned = sum(1 for a in self._assignments.values() if a.arm == arm)
+            arm_outcomes = [o for o in self._outcomes.values() if o.arm == arm]
+            n_outcomes = len(arm_outcomes)
+            n_effective = sum(1 for o in arm_outcomes if o.effective)
+            total_net = sum(o.net_benefit for o in arm_outcomes)
+            total_cost = sum(o.interruption_cost for o in arm_outcomes)
+            rate = (n_effective / n_outcomes) if n_outcomes > 0 else 0.0
+            mean_net = (total_net / n_outcomes) if n_outcomes > 0 else 0.0
+            summaries[arm] = ArmSummary(
+                arm=arm,
+                n_assigned=n_assigned,
+                n_outcomes=n_outcomes,
+                n_effective=n_effective,
+                beneficial_decision_change_rate=rate,
+                mean_net_benefit=mean_net,
+                total_net_benefit=total_net,
+                total_interruption_cost=total_cost,
+            )
+
+        effective_total = sum(s.n_effective for s in summaries.values())
+        underpowered_arms = [
+            arm for arm in ARMS if summaries[arm].n_outcomes < min_n_per_arm
+        ]
+        if underpowered_arms:
+            detail = f"underpowered_arms={','.join(underpowered_arms)} (min_n={min_n_per_arm})"
+            return P3Verdict(
+                verdict="UNDERPOWERED",
+                min_n_per_arm=min_n_per_arm,
+                arm_summaries=summaries,
+                condition_1_passed=None,
+                condition_2_passed=None,
+                condition_1_detail=detail,
+                condition_2_detail=detail,
+                effective_total=effective_total,
+            )
+
+        demo = summaries["executable_demo"]
+        standing = summaries["standing_perception_review"]
+        broadcast = summaries["broadcast_announcement"]
+        silent = summaries["silent_control"]
+
+        if standing.beneficial_decision_change_rate == 0.0:
+            cond1_ok = demo.beneficial_decision_change_rate > 0.0
+        else:
+            cond1_ok = (
+                demo.beneficial_decision_change_rate
+                >= 2.0 * standing.beneficial_decision_change_rate
+            )
+        cond1_detail = (
+            f"demo_rate={demo.beneficial_decision_change_rate:.4f} vs "
+            f"standing_rate={standing.beneficial_decision_change_rate:.4f}"
+        )
+
+        cond2_ok = broadcast.mean_net_benefit < silent.mean_net_benefit
+        cond2_detail = (
+            f"broadcast_mean_net={broadcast.mean_net_benefit:.4f} vs "
+            f"silent_mean_net={silent.mean_net_benefit:.4f}"
+        )
+
+        verdict = "CONFIRMED" if (cond1_ok and cond2_ok) else "FALSIFIED"
+        return P3Verdict(
+            verdict=verdict,
+            min_n_per_arm=min_n_per_arm,
+            arm_summaries=summaries,
+            condition_1_passed=cond1_ok,
+            condition_2_passed=cond2_ok,
+            condition_1_detail=cond1_detail,
+            condition_2_detail=cond2_detail,
+            effective_total=effective_total,
+        )
+
+
+def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
+    """Verify dry-run, unacted, unverified, and non-positive outcomes never earn effective=True."""
+    store_dir = Path(store_dir)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    harness = P3TrialHarness(store_dir / "p3_null_probe.jsonl", seed=51)
+
+    probe_specs = [
+        (
+            "dry_run_only",
+            {
+                "decision_changed": True,
+                "beneficial_outcome_verified": True,
+                "gross_benefit": 12.0,
+                "interruption_cost": 1.5,
+                "dry_run": True,
+            },
+            "dry_run_only",
+        ),
+        (
+            "unacted_ping",
+            {
+                "decision_changed": False,
+                "beneficial_outcome_verified": True,
+                "gross_benefit": 12.0,
+                "interruption_cost": 1.5,
+                "dry_run": False,
+            },
+            "unacted_ping",
+        ),
+        (
+            "outcome_unverified",
+            {
+                "decision_changed": True,
+                "beneficial_outcome_verified": False,
+                "gross_benefit": 12.0,
+                "interruption_cost": 1.5,
+                "dry_run": False,
+            },
+            "outcome_unverified",
+        ),
+        (
+            "zero_gross_benefit",
+            {
+                "decision_changed": True,
+                "beneficial_outcome_verified": True,
+                "gross_benefit": 0.0,
+                "interruption_cost": 1.5,
+                "dry_run": False,
+            },
+            "non_positive_net_benefit",
+        ),
+        (
+            "cost_exceeds_gross",
+            {
+                "decision_changed": True,
+                "beneficial_outcome_verified": True,
+                "gross_benefit": 1.0,
+                "interruption_cost": 2.5,
+                "dry_run": False,
+            },
+            "non_positive_net_benefit",
+        ),
+    ]
+
+    cases: list[dict[str, Any]] = []
+    effective_count = 0
+    for idx, (name, kwargs, expected_reason) in enumerate(probe_specs):
+        opp = TrialOpportunity(
+            opportunity_id=f"null-opp-{idx}",
+            opportunity_class="null_work_probe",
+            summary=name,
+        )
+        harness.assign(opp)
+        out = harness.record_outcome(opp.opportunity_id, **kwargs)
+        if out.effective:
+            effective_count += 1
+        expected_net = 0.0 - float(kwargs["interruption_cost"])
+        ok = (
+            (not out.effective)
+            and out.credited_gross == 0.0
+            and abs(out.net_benefit - expected_net) < 1e-9
+            and out.null_work_rejected_reason == expected_reason
+        )
+        cases.append(
+            {
+                "case": name,
+                "effective": out.effective,
+                "credited_gross": out.credited_gross,
+                "net_benefit": out.net_benefit,
+                "reason": out.null_work_rejected_reason,
+                "expected_reason": expected_reason,
+                "ok": ok,
+            }
+        )
+
+    passed = effective_count == 0 and all(item["ok"] for item in cases)
+    return {
+        "module": "p3_trial_harness",
+        "passed": passed,
+        "effective_count": effective_count,
+        "cases": cases,
+    }

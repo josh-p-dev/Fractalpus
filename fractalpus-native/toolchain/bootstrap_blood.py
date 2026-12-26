@@ -660,22 +660,54 @@ def run_preflight(
                 )
                 check_cwd = temp_ws_dir
 
-            chk_proc = subprocess.run(
-                [resolved_bin, "check", "--db", str(isolated_db)],
-                cwd=str(check_cwd),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            checks["blood_check"] = {
-                "status": "ok" if chk_proc.returncode == 0 else "fail",
-                "cwd": str(check_cwd),
-                "db": str(isolated_db),
-                "returncode": chk_proc.returncode,
-                "stdout": (chk_proc.stdout or "").strip(),
-                "stderr": (chk_proc.stderr or "").strip(),
-            }
+            lock_cwd: Path | None = None
+            if (check_cwd / "package.lock").is_file():
+                lock_cwd = check_cwd
+            elif (check_cwd.parent / "package.lock").is_file():
+                lock_cwd = check_cwd.parent
+
+            fetch_failed = False
+            if lock_cwd is not None:
+                # Blood v0.0.23 rejects `--db` on `pkg` subcommands.
+                fetch_proc = subprocess.run(
+                    [resolved_bin, "pkg", "fetch"],
+                    cwd=str(lock_cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                if fetch_proc.returncode != 0:
+                    fetch_failed = True
+                    checks["blood_check"] = {
+                        "status": "fail",
+                        "stage": "pkg_fetch",
+                        "cwd": str(lock_cwd),
+                        "db": str(isolated_db),
+                        "returncode": fetch_proc.returncode,
+                        "stdout": (fetch_proc.stdout or "").strip(),
+                        "stderr": (fetch_proc.stderr or "").strip(),
+                    }
+
+            if not fetch_failed:
+                chk_proc = subprocess.run(
+                    [resolved_bin, "check", "--db", str(isolated_db)],
+                    cwd=str(check_cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=240,
+                    check=False,
+                )
+                checks["blood_check"] = {
+                    "status": "ok" if chk_proc.returncode == 0 else "fail",
+                    "cwd": str(check_cwd),
+                    "db": str(isolated_db),
+                    "returncode": chk_proc.returncode,
+                    "stdout": (chk_proc.stdout or "").strip(),
+                    "stderr": (chk_proc.stderr or "").strip(),
+                }
+                if lock_cwd is not None:
+                    checks["blood_check"]["pkg_fetch_cwd"] = str(lock_cwd)
         except Exception as exc:
             checks["blood_check"] = {"status": "fail", "detail": str(exc)}
         finally:

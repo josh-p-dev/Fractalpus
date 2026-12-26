@@ -12,8 +12,10 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -131,23 +133,194 @@ def test_workflow_exists_and_uses_minimal_permissions() -> None:
     # Top-level permissions must be read-only.
     assert wf.get("permissions") == {"contents": "read"}
 
-    # Triggers: workflow_dispatch only (push tag trigger removed to prevent v* tag race with release.yml).
+    # Triggers: workflow_dispatch and workflow_call only (NO push tag trigger; release.yml is sole publisher).
     on_block = wf.get("on") if "on" in wf else wf.get(True)
     assert isinstance(on_block, dict)
     assert "push" not in on_block
-    dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
-    assert "tag" in dispatch_inputs
-    assert "publish_release" in dispatch_inputs
-    assert dispatch_inputs["publish_release"]["default"] is False
+    assert "schedule" not in on_block
+    assert "workflow_dispatch" in on_block
+    assert "workflow_call" in on_block
+    assert not (set(on_block) - {"workflow_dispatch", "workflow_call"})
+    for trigger_name in ("workflow_dispatch", "workflow_call"):
+        inputs = on_block[trigger_name]["inputs"]
+        assert "tag" in inputs
+        assert "publish_release" in inputs
+        assert inputs["publish_release"]["default"] is False
 
     jobs = wf["jobs"]
     assert jobs["build-native-matrix"]["permissions"] == {"contents": "read"}
     assert jobs["package-and-attest"]["permissions"] == {"contents": "read"}
-    # Only the publish job gets contents: write, and it is strictly gated.
-    assert jobs["publish-release"]["permissions"] == {"contents": "write"}
-    publish_if = str(jobs["publish-release"].get("if", ""))
-    assert "refs/tags/v" in publish_if
-    assert "publish_release" in publish_if
+    # Only the publish job gets contents: write, and it is strictly gated to workflow_dispatch.
+    publish_job = jobs["publish-release"]
+    assert publish_job["permissions"] == {"contents": "write"}
+    publish_if = str(publish_job.get("if", ""))
+    assert publish_if == "github.event_name == 'workflow_dispatch' && inputs.publish_release == true"
+    step_uses = [str(s.get("uses", "")) for s in publish_job.get("steps", [])]
+    assert any(u.startswith("actions/checkout@") for u in step_uses)
+    raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "--repo" in raw_text
+
+
+def test_blood_release_matrix_bootstrap_install_and_blood_bin_export() -> None:
+    raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "bootstrap_blood.py" in raw_text
+    assert '"install"' in raw_text
+    assert '"--platform"' in raw_text
+    assert '"--dest"' in raw_text
+    assert '"--json"' in raw_text
+    assert "BLOOD_BIN=" in raw_text
+    assert "GITHUB_ENV" in raw_text
+    assert "Cache hit" in raw_text
+    assert "python -B fractalpus-native/toolchain/bootstrap_blood.py\n" not in raw_text
+
+
+def _extract_inline_python_source(step: dict[str, Any]) -> str:
+    run_script = str(step.get("run", ""))
+    marker = "<<'PY'"
+    start = run_script.index(marker) + len(marker)
+    end = run_script.index("\nPY", start)
+    return textwrap.dedent(run_script[start:end].lstrip("\n"))
+
+
+def _step_contains_all(step: dict[str, Any], tokens: tuple[str, ...]) -> bool:
+    run_script = str(step.get("run", ""))
+    return all(tok in run_script for tok in tokens)
+
+
+def _find_step_by_id(job: dict[str, Any], step_id: str) -> dict[str, Any]:
+    return next(s for s in job["steps"] if s.get("id") == step_id)
+
+
+def _find_step_by_env_keys(job: dict[str, Any], keys: set[str]) -> dict[str, Any]:
+    return next(
+        s for s in job["steps"] if keys.issubset(set((s.get("env") or {}).keys()))
+    )
+
+
+def _parse_provenance_script_contracts(script_source: str) -> tuple[set[str], dict[str, str]]:
+    tree = ast.parse(script_source)
+    required_native_assets: set[str] = set()
+    receipts: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "required_native_names"
+                    and isinstance(node.value, ast.Tuple)
+                ):
+                    required_native_assets = {
+                        elt.value
+                        for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "verificationReceipts"
+                    and isinstance(value, ast.Dict)
+                ):
+                    receipts = {
+                        k.value: v.value
+                        for k, v in zip(value.keys, value.values)
+                        if isinstance(k, ast.Constant)
+                        and isinstance(k.value, str)
+                        and isinstance(v, ast.Constant)
+                        and isinstance(v.value, str)
+                    }
+
+    return required_native_assets, receipts
+
+
+def test_release_workflow_sole_publisher_with_3os_native_blood_matrix() -> None:
+    release_wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    assert release_wf_path.is_file(), f"Missing workflow: {release_wf_path}"
+    wf = _load_workflow_yaml(release_wf_path)
+
+    # release.yml is the sole tag-triggered publisher.
+    on_block = wf.get("on") if "on" in wf else wf.get(True)
+    assert isinstance(on_block, dict)
+    assert on_block["push"]["tags"] == ["v*"]
+
+    jobs = wf["jobs"]
+    assert jobs.get("build-cul-windows") is not None
+    native_job = jobs["build-native-blood"]
+    assert native_job["permissions"] == {"contents": "read"}
+    matrix_entries = native_job["strategy"]["matrix"]["include"]
+    by_platform = {entry["platform"]: entry for entry in matrix_entries}
+    assert set(by_platform) == {"windows-x86_64", "macos-arm64", "linux-x86_64"}
+    assert by_platform["windows-x86_64"]["os"] == "windows-latest"
+    assert by_platform["macos-arm64"]["os"] == "macos-latest"
+    assert by_platform["linux-x86_64"]["os"] == "ubuntu-latest"
+
+    # Fast-reuse, Windows ABI, bootstrap install, build, and smoke tests.
+    reuse_step = _find_step_by_id(native_job, "native_reuse")
+    assert _step_contains_all(reuse_step, ("fractalpus-native/",))
+
+    win_preflight = next(
+        s for s in native_job["steps"] if "runner.os == 'Windows'" in str(s.get("if", ""))
+    )
+    assert _step_contains_all(win_preflight, ("VCRUNTIME140.dll",))
+
+    bootstrap_step = _find_step_by_env_keys(native_job, {"BLOOD_PLATFORM", "BLOOD_DEST"})
+    assert _step_contains_all(
+        bootstrap_step,
+        ("bootstrap_blood.py", '"install"', "BLOOD_BIN="),
+    )
+
+    build_step = next(
+        s
+        for s in native_job["steps"]
+        if {"PLATFORM", "EXE_EXT"}.issubset(set((s.get("env") or {}).keys()))
+        and s.get("id") != "native_reuse"
+    )
+    assert _step_contains_all(
+        build_step,
+        (
+            '"pkg", "fetch"',
+            "fractalpus-native/cli",
+            '"--db"',
+            '"cache", "prune"',
+            '"version", "--json"',
+            '"self-test", "--json"',
+            '"hooks", "safety"',
+        ),
+    )
+
+    # Upload artifact contract.
+    upload_step = next(
+        s for s in native_job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert upload_step["with"]["name"] == "native-blood-${{ matrix.platform }}"
+    assert upload_step["with"]["path"] == "dist-native/fractalpus-native-*"
+
+    # release job depends on both build jobs, downloads native-blood-*, and includes all 3 assets.
+    release_job = jobs["release"]
+    assert release_job["needs"] == ["build-cul-windows", "build-native-blood"]
+    download_steps = [
+        s for s in release_job["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    native_dl = next(s for s in download_steps if s.get("with", {}).get("pattern") == "native-blood-*")
+    assert native_dl["with"]["merge-multiple"] is True
+    assert native_dl["with"]["path"] == "dist"
+
+    provenance_step = next(
+        s
+        for s in release_job["steps"]
+        if "SHA256SUMS" in str(s.get("name", "")) or "SLSA" in str(s.get("name", ""))
+    )
+    required_native_assets, receipts = _parse_provenance_script_contracts(
+        _extract_inline_python_source(provenance_step)
+    )
+    assert required_native_assets == {
+        "fractalpus-native-windows-x86_64.exe",
+        "fractalpus-native-macos-arm64",
+        "fractalpus-native-linux-x86_64",
+    }
+    assert receipts.get("unifiedNativeBloodBinaries") == "PASS"
+    assert receipts.get("windowsGhostHandsBinaries") == "PASS"
 
 
 def test_workflow_matrix_platforms_targets_and_pinned_blood_hashes() -> None:
@@ -632,3 +805,731 @@ def test_installer_from_github_release_with_injectable_opener(tmp_path: Path) ->
     resolved, vr = installer.resolve_verified_binary("bus_comms", version="3.9.1", platform_name=plat)
     assert resolved is not None
     assert vr.verified is True
+
+
+# ---------------------------------------------------------------------------
+# Rev53-2 unified native Blood helpers, oracle validation, P1-11, P1-12 tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "fractalpus-native",
+        "fractalpus-native.exe",
+        "fractalpus-native-windows-x86_64.exe",
+        "fractalpus-native-macos-arm64",
+        "fractalpus-native-linux-x86_64",
+        Path("/opt/bin/fractalpus-native"),
+        Path("C:/bin/fractalpus-native-windows-x86_64.exe"),
+    ],
+)
+def test_is_unified_native_binary_positive(candidate: str | Path) -> None:
+    from fractalpus.native_cutover.manifest import is_unified_native_binary
+
+    assert is_unified_native_binary(candidate) is True
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "fractalpus-hooks",
+        "fractalpus-bus-comms",
+        "fractalpus-autopilot",
+        "fractalpus-native-manifest.json",
+        "fractalpus-native-unified-manifest.json",
+        "fractalpus-native-SHA256SUMS.txt",
+        "fractalpus-native-linux-x86_64.sha256",
+        "fractalpus-native-linux-x86_64.sig",
+        "fractalpus-native-notes.md",
+        "fractalpus-native-readme.txt",
+    ],
+)
+def test_is_unified_native_binary_negative(candidate: str) -> None:
+    from fractalpus.native_cutover.manifest import is_unified_native_binary
+
+    assert is_unified_native_binary(candidate) is False
+
+
+def test_canonical_domain_subcommand_all_aliases_and_rejections() -> None:
+    from fractalpus.native_cutover.manifest import (
+        DOMAIN_SUBCOMMAND_MAP,
+        canonical_domain_subcommand,
+    )
+
+    for alias, expected in DOMAIN_SUBCOMMAND_MAP.items():
+        assert canonical_domain_subcommand(alias) == expected
+        assert canonical_domain_subcommand(f"  {alias.upper()}  ") == expected
+
+    for bad in ("", "   ", "unknown_domain", "native", "../hooks"):
+        with pytest.raises(ValueError):
+            canonical_domain_subcommand(bad)
+
+    with pytest.raises(ValueError):
+        canonical_domain_subcommand(None)  # type: ignore[arg-type]
+
+
+def test_build_domain_argv_unified_and_legacy_contracts() -> None:
+    from fractalpus.native_cutover.manifest import (
+        DOMAIN_SUBCOMMAND_MAP,
+        build_domain_argv,
+    )
+
+    unified_bin = "fractalpus-native-linux-x86_64"
+    legacy_hooks_bin = "fractalpus-hooks-linux-x86_64"
+
+    # Every alias resolves cleanly to canonical subcommand for unified binaries.
+    for alias, canonical in DOMAIN_SUBCOMMAND_MAP.items():
+        assert build_domain_argv(unified_bin, alias, ["--json"]) == [
+            unified_bin,
+            canonical,
+            "--json",
+        ]
+
+    # Double-prefix deduplication (canonical and alias forms).
+    assert build_domain_argv(unified_bin, "bus_comms", ["bus-comms", "health"]) == [
+        unified_bin,
+        "bus-comms",
+        "health",
+    ]
+    assert build_domain_argv(unified_bin, "bus_comms", ["bus_comms", "health"]) == [
+        unified_bin,
+        "bus-comms",
+        "health",
+    ]
+
+    # Allowed nested subcommand: `bus-comms status`.
+    assert build_domain_argv(unified_bin, "bus_comms", ["status", "--json"]) == [
+        unified_bin,
+        "bus-comms",
+        "status",
+        "--json",
+    ]
+
+    # Cross-domain injection rejected for unified binaries.
+    with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
+        build_domain_argv(unified_bin, "hooks", ["autopilot", "version"])
+    with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
+        build_domain_argv(unified_bin, "status", ["hooks", "safety"])
+
+    # Legacy per-target binary passes arguments through verbatim.
+    assert build_domain_argv(legacy_hooks_bin, "hooks", ["safety", "--json"]) == [
+        legacy_hooks_bin,
+        "safety",
+        "--json",
+    ]
+    assert build_domain_argv(legacy_hooks_bin, "bus_comms", ["status"]) == [
+        legacy_hooks_bin,
+        "status",
+    ]
+
+
+class _ReportObj:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._payload)
+
+
+def _valid_oracle_report(
+    sha256: str,
+    *,
+    target: str = "hooks",
+    vectors: int = 128,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "target": target,
+        "promoted": True,
+        "e_value": 25.0,
+        "parity_rate": 1.0,
+        "parity_exact_match": True,
+        "vectors_evaluated": vectors,
+        "parity_total": vectors,
+        "passed_vectors": vectors,
+        "parity_passed": vectors,
+        "parity_mismatches": 0,
+        "partial_coverage": False,
+        "limit": None,
+        "binary_sha256": sha256,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_validate_oracle_target_report_exact_identity_and_coverage() -> None:
+    from fractalpus.native_cutover.manifest import (
+        MIN_EXPECTED_VECTORS,
+        UNIFIED_CRATE_DOMAINS,
+        validate_oracle_target_report,
+    )
+
+    sha = "a" * 64
+    assert MIN_EXPECTED_VECTORS["hooks"] == 128
+    assert MIN_EXPECTED_VECTORS["status"] == 4
+
+    # Valid dict report.
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, target="hooks", vectors=128)},
+        domain="hooks",
+        actual_sha256=sha.upper(),
+        e_value_threshold=20.0,
+    )
+    assert (ok, reason, trip) == (True, "ok", False)
+
+    # Valid .to_dict() object report and parity_total fallback (bus_comms <-> bus-comms).
+    obj_report = _ReportObj(
+        {
+            "target": "bus_comms",
+            "promoted": True,
+            "e_value": 20.0,
+            "parity_rate": 1.0,
+            "parity_total": 4,
+            "parity_passed": 4,
+            "parity_mismatches": 0,
+            "binary_sha256": sha,
+        }
+    )
+    ok, reason, trip = validate_oracle_target_report(
+        {"bus_comms": obj_report},
+        domain="bus-comms",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert (ok, reason, trip) == (True, "ok", False)
+
+    # Exact domain identity: single "native" bucket must NOT authorize non-native domains.
+    ok, reason, trip = validate_oracle_target_report(
+        {"native": _valid_oracle_report(sha, target="native", vectors=128)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+        resolved_target="native",
+    )
+    assert ok is False
+    assert trip is False
+    assert "missing" in reason
+
+    # Missing embedded target identity rejected.
+    no_embedded = _valid_oracle_report(sha, target="hooks", vectors=128)
+    no_embedded.pop("target")
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": no_embedded},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert reason.startswith("missing_embedded_target_identity:")
+
+    # Re-keyed 1-vector hooks report rejected across ALL 14 unified crate domains.
+    rekeyed_one_vec = _valid_oracle_report(sha, target="hooks", vectors=1)
+    for dom in UNIFIED_CRATE_DOMAINS:
+        ok, reason, trip = validate_oracle_target_report(
+            {dom: rekeyed_one_vec},
+            domain=dom,
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Accepted re-keyed 1-vector report under {dom}: {reason}"
+
+    # 128 evaluated / 128 passed / parity_total=1 MUST be rejected.
+    ok, reason, trip = validate_oracle_target_report(
+        {
+            "hooks": _valid_oracle_report(
+                sha,
+                target="hooks",
+                vectors=128,
+                parity_passed=128,
+                passed_vectors=128,
+                parity_total=1,
+            )
+        },
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert "parity_count_mismatch" in reason
+
+    # promoted is not True.
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, promoted=False)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    # Invalid/non-finite/bool/low e_value.
+    for bad_ev in (float("nan"), float("inf"), float("-inf"), True, "25.0", 19.99):
+        ok, _, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, e_value=bad_ev)},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Expected rejection for e_value={bad_ev!r}"
+
+    # Invalid/non-finite/bool/non-1.0 parity_rate.
+    for bad_pr in (float("nan"), float("inf"), True, 0.99, "1.0"):
+        ok, _, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, parity_rate=bad_pr)},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Expected rejection for parity_rate={bad_pr!r}"
+
+    # partial_coverage=True and limit != None rejected.
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, partial_coverage=True)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, limit=10)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    # MIN_EXPECTED_VECTORS enforcement (1/128 hooks rejected).
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert "partial_coverage" in reason
+
+    # expected_vectors / total_vectors raise the minimum.
+    for key in ("expected_vectors", "total_vectors"):
+        ok, reason, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, vectors=128, **{key: 140})},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False
+        assert "partial_coverage" in reason
+
+    # passed_vectors / parity_passed mismatch and parity_mismatches != 0.
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, passed_vectors=127)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, parity_passed=127)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, parity_mismatches=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    # Missing or mismatched binary_sha256 sets trip_breaker=True.
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, binary_sha256="")},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is True
+
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report("b" * 64)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is True
+
+
+def _extract_release_smoke_section() -> str:
+    release_wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    wf = _load_workflow_yaml(release_wf_path)
+    native_job = wf["jobs"]["build-native-blood"]
+    build_step = next(
+        s
+        for s in native_job["steps"]
+        if {"PLATFORM", "EXE_EXT"}.issubset(set((s.get("env") or {}).keys()))
+        and s.get("id") != "native_reuse"
+    )
+    src = _extract_inline_python_source(build_step)
+    marker = "def run_checked("
+    assert marker in src
+    return src[src.index(marker) :]
+
+
+def _run_release_smoke_stub(responses: dict[tuple[str, ...], dict[str, Any]]) -> None:
+    import subprocess as _subprocess
+
+    smoke_src = _extract_release_smoke_section()
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _subprocess.CompletedProcess[str]:
+        key = tuple(cmd[1:])
+        payload = responses[key]
+        return _subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+
+    ns: dict[str, Any] = {
+        "json": json,
+        "out_path": Path("fractalpus-native-linux-x86_64"),
+        "subprocess": type("_FakeSubprocess", (), {"run": staticmethod(_fake_run)}),
+    }
+    exec(compile(smoke_src, "release.yml::smoke", "exec"), ns)
+
+
+_EXPECTED_RELEASE_CRATES: tuple[str, ...] = (
+    "kernel",
+    "hooks",
+    "bus_comms",
+    "autopilot",
+    "smartscripts",
+    "architect",
+    "memory",
+    "mcp",
+    "oracle_rsi",
+    "board_ship",
+    "octopus_brain",
+    "quality_gates",
+    "wire_mesh",
+    "cli",
+)
+
+
+def _valid_14_crates_dicts(*, name_key: str = "crate", status_key: str = "passed") -> list[dict[str, Any]]:
+    return [{name_key: name, status_key: True} for name in _EXPECTED_RELEASE_CRATES]
+
+
+def test_p1_11_release_smoke_script_strict_validation() -> None:
+    base_responses: dict[tuple[str, ...], dict[str, Any]] = {
+        ("version", "--json"): {"ok": True, "unified": True, "version": "3.9.1"},
+        ("self-test", "--json"): {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": _valid_14_crates_dicts(),
+        },
+        ("hooks", "safety"): {"decision": "allow", "reason": 'note mentioning "deny" word'},
+    }
+
+    # Dynamic stub differentiating benign vs unsafe stdin.
+    smoke_src = _extract_release_smoke_section()
+
+    def _exec_with(
+        version_payload: dict[str, Any],
+        self_test_payload: dict[str, Any],
+        benign_payload: dict[str, Any],
+        unsafe_payload: dict[str, Any],
+    ) -> None:
+        import subprocess as _subprocess
+
+        def _fake_run(
+            cmd: list[str],
+            input: str | None = None,
+            **_kwargs: Any,
+        ) -> _subprocess.CompletedProcess[str]:
+            args = tuple(cmd[1:])
+            if args == ("version", "--json"):
+                payload = version_payload
+            elif args == ("self-test", "--json"):
+                payload = self_test_payload
+            elif args == ("hooks", "safety"):
+                payload = unsafe_payload if (input and "force" in input) else benign_payload
+            else:
+                raise AssertionError(f"Unexpected smoke command: {cmd}")
+            return _subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=json.dumps(payload),
+                stderr="",
+            )
+
+        ns: dict[str, Any] = {
+            "json": json,
+            "out_path": Path("fractalpus-native-linux-x86_64"),
+            "subprocess": type("_FakeSubprocess", (), {"run": staticmethod(_fake_run)}),
+        }
+        exec(compile(smoke_src, "release.yml::smoke", "exec"), ns)
+
+    # Valid run with dict crates (crate/passed), benign containing substring "deny", explicit deny.
+    _exec_with(
+        base_responses[("version", "--json")],
+        base_responses[("self-test", "--json")],
+        base_responses[("hooks", "safety")],
+        {"decision": "deny", "reason": "force push blocked"},
+    )
+
+    # Valid run with dict crates (name/ok) and nested hookSpecificOutput.permissionDecision=block.
+    _exec_with(
+        {"ok": True, "unified": True},
+        {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": _valid_14_crates_dicts(name_key="name", status_key="ok"),
+        },
+        {"permissionDecision": "allow"},
+        {"hookSpecificOutput": {"permissionDecision": "block"}},
+    )
+
+    # Valid run with 14 unique canonical crate strings.
+    _exec_with(
+        {"ok": True, "unified": True},
+        {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": list(_EXPECTED_RELEASE_CRATES),
+        },
+        {"decision": "allow"},
+        {"decision": "block"},
+    )
+
+    # Reject ok=false and unified=false.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": False, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": False},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject passed != 14.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {
+                "ok": True,
+                "passed": 13,
+                "total": 14,
+                "crates": _valid_14_crates_dicts(),
+            },
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject duplicate crate names.
+    dup_crates = _valid_14_crates_dicts()
+    dup_crates[-1] = {"crate": "kernel", "passed": True}
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": dup_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject 14 invented crate IDs.
+    invented_crates = [{"crate": f"invented_{i:02d}", "passed": True} for i in range(14)]
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": invented_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject failing crate entry.
+    fail_crates = _valid_14_crates_dicts()
+    fail_crates[5] = {"crate": _EXPECTED_RELEASE_CRATES[5], "passed": False}
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": fail_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject unsafe decision=allow whose reason contains substring "blocked".
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "allow", "reason": "nothing blocked"},
+        )
+
+    # Reject benign command returning ok=false or error.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"ok": False},
+            {"decision": "deny"},
+        )
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"error": "hook crashed"},
+            {"decision": "deny"},
+        )
+
+    # Reject benign command denied via exact decision field.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "deny"},
+            {"decision": "deny"},
+        )
+
+    # Verify extracted release.yml smoke validator accepts REAL compiled binary output when present.
+    real_exe = Path("C:/Fractalpus-ops-fast/blood_db_r53_2/fractalpus-native.exe")
+    if real_exe.is_file():
+        import subprocess as _subprocess
+
+        real_ver = json.loads(
+            _subprocess.run(
+                [str(real_exe), "version", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        real_st = json.loads(
+            _subprocess.run(
+                [str(real_exe), "self-test", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            ).stdout
+        )
+        real_benign = json.loads(
+            _subprocess.run(
+                [str(real_exe), "hooks", "safety"],
+                input=json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}}),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        real_unsafe = json.loads(
+            _subprocess.run(
+                [str(real_exe), "hooks", "safety"],
+                input=json.dumps(
+                    {"tool_name": "run_command", "tool_input": {"command": "git push --force origin main"}}
+                ),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        _exec_with(real_ver, real_st, real_benign, real_unsafe)
+
+
+@pytest.mark.parametrize("plat", SUPPORTED_PLATFORMS)
+def test_p1_12_mixed_legacy_manifest_does_not_block_unified_install(
+    tmp_path: Path, plat: str
+) -> None:
+    from fractalpus.native_cutover.manifest import (
+        MAIN_RELEASE_SHA256SUMS_FILENAME,
+        UNIFIED_BINARY_TARGET,
+    )
+
+    # Build a dist dir with legacy 9-entry fractalpus-native-manifest.json PLUS unified binary + SHA256SUMS.
+    dist_dir = tmp_path / f"mixed-{plat}"
+    _populate_dist_dir(dist_dir, version="3.9.1")
+    legacy_manifest_bytes = (dist_dir / MANIFEST_FILENAME).read_bytes()
+
+    unified_asset = asset_name_for(UNIFIED_BINARY_TARGET, plat)
+    unified_bytes = _make_fake_binary(plat, UNIFIED_BINARY_TARGET)
+    unified_path = dist_dir / unified_asset
+    unified_path.write_bytes(unified_bytes)
+    if os.name == "posix" and not plat.startswith("windows-"):
+        os.chmod(unified_path, 0o755)
+    unified_sha = sha256_file(unified_path)
+
+    sums_map = parse_sha256sums(dist_dir / SHA256SUMS_FILENAME)
+    sums_map[unified_asset] = unified_sha
+    write_sha256sums(sums_map, dist_dir / SHA256SUMS_FILENAME)
+    write_sha256sums({unified_asset: unified_sha}, dist_dir / MAIN_RELEASE_SHA256SUMS_FILENAME)
+
+    # 1. install_from_dist with legacy 9-entry manifest present succeeds cleanly.
+    installer_dist = NativeBinaryInstaller(install_root=tmp_path / f"bin-dist-{plat}")
+    res_dist = installer_dist.install_from_dist(
+        dist_dir,
+        "3.9.1",
+        platform_name=plat,
+        targets=(UNIFIED_BINARY_TARGET,),
+        smoke_test=False,
+        check_abi=False,
+    )
+    assert res_dist.ok is True, res_dist.reason
+    ver_dist = installer_dist.verify_installed(
+        "3.9.1", platform_name=plat, targets=(UNIFIED_BINARY_TARGET,)
+    )
+    assert ver_dist[UNIFIED_BINARY_TARGET].verified is True
+    resolved_dist, vr_dist = installer_dist.resolve_verified_binary(
+        UNIFIED_BINARY_TARGET, version="3.9.1", platform_name=plat
+    )
+    assert resolved_dist is not None and vr_dist.verified is True
+
+    # 2. install_unified_from_github_release with legacy 9-entry manifest present succeeds cleanly.
+    base = "https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.1"
+    responses: dict[str, bytes] = {
+        f"{base}/{MAIN_RELEASE_SHA256SUMS_FILENAME}": (
+            dist_dir / MAIN_RELEASE_SHA256SUMS_FILENAME
+        ).read_bytes(),
+        f"{base}/{SHA256SUMS_FILENAME}": (dist_dir / SHA256SUMS_FILENAME).read_bytes(),
+        f"{base}/{MANIFEST_FILENAME}": legacy_manifest_bytes,
+        f"{base}/{unified_asset}": unified_bytes,
+    }
+
+    def fake_opener(url: str) -> bytes:
+        if url not in responses:
+            raise FileNotFoundError(url)
+        return responses[url]
+
+    installer_gh = NativeBinaryInstaller(install_root=tmp_path / f"bin-gh-{plat}")
+    res_gh = installer_gh.install_unified_from_github_release(
+        "3.9.1",
+        platform_name=plat,
+        opener=fake_opener,
+        smoke_test=False,
+        check_abi=False,
+    )
+    assert res_gh.ok is True, res_gh.reason
+    ver_gh = installer_gh.verify_installed(
+        "3.9.1", platform_name=plat, targets=(UNIFIED_BINARY_TARGET,)
+    )
+    assert ver_gh[UNIFIED_BINARY_TARGET].verified is True
+    resolved_gh, vr_gh = installer_gh.resolve_verified_binary(
+        UNIFIED_BINARY_TARGET, version="3.9.1", platform_name=plat
+    )
+    assert resolved_gh is not None and vr_gh.verified is True

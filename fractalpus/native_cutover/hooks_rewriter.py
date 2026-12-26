@@ -12,17 +12,23 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Mapping
 
 NATIVE_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
     "fractalpus-pre-tool-use": ("pre-tool-use", "./hooks/pre_tool_use_dispatcher.py"),
-    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
     "fractalpus-pre-invocation": ("pre-invocation", "./hooks/pre_invocation_dispatcher.py"),
+}
+
+PRESERVED_PYTHON_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
+    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
 }
 
 VALID_HOOK_MODES = frozenset({"native_direct", "native_shim", "python_fallback"})
 VALID_HOOK_SUBCOMMANDS = frozenset({"pre-tool-use", "post-tool-use", "pre-invocation", "safety"})
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _PYTHON_DISPATCHERS: dict[str, str] = {
     "pre-tool-use": "./hooks/pre_tool_use_dispatcher.py",
@@ -34,6 +40,14 @@ _PYTHON_DISPATCHERS: dict[str, str] = {
 _PYTHON_FALLBACK_MARKERS: tuple[str, ...] = tuple(
     sorted({Path(rel).name for rel in _PYTHON_DISPATCHERS.values()})
 )
+_PYTHON_FALLBACK_MARKERS_LOWER: frozenset[str] = frozenset(
+    name.lower() for name in _PYTHON_FALLBACK_MARKERS
+)
+
+_OWNED_NATIVE_BASENAMES: frozenset[str] = frozenset({"fractalpus-hooks", "fractalpus-native"})
+_OWNED_SHIM_SCRIPT_RE = re.compile(r"(?:^|[/\\])native_hook_shim\.py$", re.IGNORECASE)
+_CMD_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
+_PYTHON_SAFE_FLAGS_RE = re.compile(r"^-[ISBuEsO3qv]+$")
 
 _FORBIDDEN_SHELL_CHARS = frozenset(
     {";", "|", "&", "`", "$", "\n", "\r", "\x00", "<", ">", "(", ")", '"', "'"}
@@ -76,6 +90,16 @@ def _validate_shell_safe(value: str, *, label: str) -> str:
     return value.strip()
 
 
+def _validate_sha256_hex(digest: str, *, label: str = "expected_sha256") -> str:
+    if not isinstance(digest, str):
+        raise ValueError(f"{label} must be a string")
+    if not _SHA256_HEX_RE.match(digest):
+        raise ValueError(
+            f"Invalid {label} digest {digest!r}: expected exact 64 lowercase hex characters"
+        )
+    return digest
+
+
 def _validate_subcommand(subcommand: str) -> str:
     cleaned = _validate_shell_safe(subcommand, label="subcommand")
     if cleaned not in VALID_HOOK_SUBCOMMANDS:
@@ -104,12 +128,24 @@ def format_shim_hook_command(
     *,
     shim_relpath: str = "./hooks/native_hook_shim.py",
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> str:
     """Format a Python shim hook command string."""
     cmd = _validate_subcommand(subcommand)
     py = _validate_shell_safe(python_exe, label="python_exe")
     shim = _validate_shell_safe(shim_relpath, label="shim_relpath")
-    return f"{_quote_if_whitespace(py)} {_quote_if_whitespace(shim)} {cmd}"
+    parts = [_quote_if_whitespace(py), _quote_if_whitespace(shim), cmd]
+    if native_bin is not None:
+        raw_native = str(native_bin) if isinstance(native_bin, Path) else native_bin
+        parts.extend(["--native-bin", _quote_if_whitespace(_validate_shell_safe(raw_native, label="native_bin"))])
+    if expected_sha256 is not None:
+        parts.extend(["--expected-sha256", _validate_sha256_hex(expected_sha256)])
+    if breaker_path is not None:
+        raw_breaker = str(breaker_path) if isinstance(breaker_path, Path) else breaker_path
+        parts.extend(["--breaker-path", _quote_if_whitespace(_validate_shell_safe(raw_breaker, label="breaker_path"))])
+    return " ".join(parts)
 
 
 def format_python_hook_command(subcommand: str, *, python_exe: str = "python") -> str:
@@ -126,13 +162,22 @@ def _command_for_mode(
     mode: str,
     native_hooks_exe: Path | str | None,
     python_exe: str,
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> str:
     if mode == "native_direct":
         if native_hooks_exe is None:
             raise ValueError("native_hooks_exe is required when mode is 'native_direct'")
         return format_native_hook_command(native_hooks_exe, subcommand)
     if mode == "native_shim":
-        return format_shim_hook_command(subcommand, python_exe=python_exe)
+        return format_shim_hook_command(
+            subcommand,
+            python_exe=python_exe,
+            native_bin=native_bin if native_bin is not None else native_hooks_exe,
+            expected_sha256=expected_sha256,
+            breaker_path=breaker_path,
+        )
     if mode == "python_fallback":
         return format_python_hook_command(subcommand, python_exe=python_exe)
     raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
@@ -159,9 +204,12 @@ def _iter_section_command_entries(section_obj: Mapping[str, Any]) -> list[dict[s
 def _render_hooks_config_with_count(
     base_config: Mapping[str, Any],
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> tuple[dict[str, Any], int]:
     if mode not in VALID_HOOK_MODES:
         raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
@@ -172,6 +220,9 @@ def _render_hooks_config_with_count(
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
 
     rendered: dict[str, Any] = copy.deepcopy(dict(base_config))
@@ -186,9 +237,34 @@ def _render_hooks_config_with_count(
             mode=mode,
             native_hooks_exe=native_hooks_exe,
             python_exe=python_exe,
+            native_bin=native_bin,
+            expected_sha256=expected_sha256,
+            breaker_path=breaker_path,
         )
         for entry in _iter_section_command_entries(section_obj):
+            cmd = entry.get("command")
+            if not isinstance(cmd, str):
+                continue
+            if not (
+                _is_owned_native_or_shim_command(cmd)
+                or _is_owned_python_dispatcher_command(cmd)
+            ):
+                continue
             entry["command"] = new_command
+            commands_rewritten += 1
+
+    for section_name, (subcommand, _fallback) in PRESERVED_PYTHON_HOOK_SECTIONS.items():
+        section_obj = rendered.get(section_name)
+        if not isinstance(section_obj, dict):
+            continue
+        python_command = format_python_hook_command(subcommand, python_exe=python_exe)
+        for entry in _iter_section_command_entries(section_obj):
+            cmd = entry.get("command")
+            if not isinstance(cmd, str):
+                continue
+            if not _is_owned_native_or_shim_command(cmd):
+                continue
+            entry["command"] = python_command
             commands_rewritten += 1
 
     return rendered, commands_rewritten
@@ -197,20 +273,28 @@ def _render_hooks_config_with_count(
 def render_hooks_config(
     base_config: Mapping[str, Any],
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return a deep copy of ``base_config`` rewritten for ``mode``.
 
-    Leaves ``fractalpus-session-mission`` and all unrelated keys, matchers,
-    and timeouts untouched.
+    Leaves ``fractalpus-session-mission``, custom user-defined hooks, and all
+    unrelated keys, matchers, and timeouts untouched. Any owned legacy native
+    or shim commands found in ``PRESERVED_PYTHON_HOOK_SECTIONS`` are always
+    migrated back to Python.
     """
     rendered, _count = _render_hooks_config_with_count(
         base_config,
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
     return rendered
 
@@ -248,11 +332,14 @@ def _atomic_write_text_lf(path: Path, text: str) -> None:
 def rewrite_hooks_json(
     hooks_json_path: Path | str,
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     template_path: Path | str | None = None,
     python_exe: str = "python",
     backup_path: Path | str | None = None,
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> HooksRewriteResult:
     """Atomically rewrite ``hooks_json_path`` for the requested hook ``mode``."""
     target = Path(hooks_json_path)
@@ -267,7 +354,21 @@ def rewrite_hooks_json(
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
+
+    if commands_rewritten == 0:
+        return HooksRewriteResult(
+            ok=False,
+            mode=mode,
+            hooks_json_path=str(target),
+            commands_rewritten=0,
+            native_binary_path=str(native_hooks_exe) if native_hooks_exe is not None else None,
+            backup_path=None,
+            reason="zero_hooks_rewritten",
+        )
 
     if backup_path is not None and target.exists():
         _atomic_write_bytes(Path(backup_path), target.read_bytes())
@@ -295,7 +396,86 @@ def _extract_executable(command: str) -> str:
         if end_quote != -1:
             return stripped[1:end_quote]
         return stripped[1:]
+    if stripped.startswith("'"):
+        end_quote = stripped.find("'", 1)
+        if end_quote != -1:
+            return stripped[1:end_quote]
+        return stripped[1:]
     return stripped.split(None, 1)[0]
+
+
+def _path_basename_lower(token: str) -> str:
+    normalized = token.replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1].lower()
+
+
+def _executable_basename(command: str) -> str:
+    exe = _extract_executable(command)
+    if not exe:
+        return ""
+    base = _path_basename_lower(exe)
+    if base.endswith(".exe"):
+        return base[:-4]
+    return base
+
+
+def _split_command_tokens(command: str) -> list[str]:
+    tokens: list[str] = []
+    for match in _CMD_TOKEN_RE.finditer(command):
+        if match.group(1) is not None:
+            tokens.append(match.group(1))
+        elif match.group(2) is not None:
+            tokens.append(match.group(2))
+        else:
+            tokens.append(match.group(3))
+    return tokens
+
+
+def _extract_script_token(command: str) -> str:
+    tokens = _split_command_tokens(command)
+    if len(tokens) < 2:
+        return ""
+    for tok in tokens[1:]:
+        if _PYTHON_SAFE_FLAGS_RE.match(tok):
+            continue
+        if tok.startswith("-"):
+            return ""
+        return tok
+    return ""
+
+
+def _is_owned_native_command(command: str) -> bool:
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if "fractalpus-session-mission" in command:
+        return False
+    return _executable_basename(command) in _OWNED_NATIVE_BASENAMES
+
+
+def _is_owned_shim_command(command: str) -> bool:
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if "fractalpus-session-mission" in command:
+        return False
+    script = _extract_script_token(command)
+    if not script:
+        return False
+    return bool(_OWNED_SHIM_SCRIPT_RE.search(script))
+
+
+def _is_owned_native_or_shim_command(command: str) -> bool:
+    return _is_owned_native_command(command) or _is_owned_shim_command(command)
+
+
+def _is_owned_python_dispatcher_command(command: str) -> bool:
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if "fractalpus-session-mission" in command:
+        return False
+    script = _extract_script_token(command)
+    if not script:
+        return False
+    return _path_basename_lower(script) in _PYTHON_FALLBACK_MARKERS_LOWER
 
 
 def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
@@ -318,24 +498,31 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
 
     commands_by_section: dict[str, list[str]] = {}
     modes_seen: set[str] = set()
+    preserved_python_seen = False
     native_binary_paths: list[str] = []
     seen_binaries: set[str] = set()
 
-    for section_name in NATIVE_HOOK_SECTIONS:
+    for section_name in (*NATIVE_HOOK_SECTIONS, *PRESERVED_PYTHON_HOOK_SECTIONS):
         section_obj = data.get(section_name)
         if not isinstance(section_obj, dict):
             continue
+        is_preserved = section_name in PRESERVED_PYTHON_HOOK_SECTIONS
         section_cmds: list[str] = []
         for entry in _iter_section_command_entries(section_obj):
             cmd = entry.get("command")
             if not isinstance(cmd, str):
                 continue
-            section_cmds.append(cmd)
-            if "native_hook_shim.py" in cmd:
+            if _is_owned_shim_command(cmd):
+                section_cmds.append(cmd)
                 modes_seen.add("native_shim")
-            elif any(marker in cmd for marker in _PYTHON_FALLBACK_MARKERS):
-                modes_seen.add("python_fallback")
-            else:
+            elif _is_owned_python_dispatcher_command(cmd):
+                section_cmds.append(cmd)
+                if is_preserved:
+                    preserved_python_seen = True
+                else:
+                    modes_seen.add("python_fallback")
+            elif _is_owned_native_command(cmd):
+                section_cmds.append(cmd)
                 modes_seen.add("native_direct")
                 binary = _extract_executable(cmd)
                 if binary and binary not in seen_binaries:
@@ -343,6 +530,9 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
                     native_binary_paths.append(binary)
         if section_cmds:
             commands_by_section[section_name] = section_cmds
+
+    if not modes_seen and preserved_python_seen:
+        modes_seen.add("python_fallback")
 
     if not modes_seen:
         mode = "missing"

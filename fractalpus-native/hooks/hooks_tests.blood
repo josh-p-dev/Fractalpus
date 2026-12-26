@@ -409,7 +409,7 @@ test "post_policy: done target redact_secrets safe_cid and is_urgent_record" {
 test "integration: --version and empty payload via run_cli" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Env.Test.push_arg("--version")
-        let rc = run_cli()
+        let rc = run_cli_args(std.os.args().view_of())
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert rc == 0
         assert out.contains("fractalpus-hooks 0.1.0 (blood-native)")
@@ -417,7 +417,7 @@ test "integration: --version and empty payload via run_cli" {
 
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{}")
-        let rc = run_cli()
+        let rc = run_cli_args(std.os.args().view_of())
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert rc == 0
         assert out.contains("{}")

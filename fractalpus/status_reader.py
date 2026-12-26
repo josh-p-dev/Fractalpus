@@ -1303,6 +1303,43 @@ def _render(view: dict[str, Any], args: Any) -> str:
     return format_dad(view)
 
 
+def _try_dispatch_native_status(
+    repo_root: str | os.PathLike[str] | None,
+    *,
+    shifts_dir: str | os.PathLike[str] | None = None,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+) -> dict[str, Any]:
+    """Attempt native status dispatch in CLI mode with silent fail-open Python fallback."""
+    def _py_fallback() -> dict[str, Any]:
+        return read_status(repo_root, shifts_dir=shifts_dir, cache=cache)
+
+    if os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD") == "1":
+        return _py_fallback()
+
+    resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    native_args: list[str] = ["--repo", str(resolved_root)]
+    if shifts_dir is not None:
+        native_args.extend(["--shifts-dir", str(shifts_dir)])
+    native_args.append("--json")
+
+    try:
+        from fractalpus.native_cutover.manager import NativeCutoverManager
+
+        manager = NativeCutoverManager(resolved_root)
+        result = manager.dispatch_hot_path(
+            "status",
+            native_args,
+            fallback_fn=_py_fallback,
+        )
+        payload = getattr(result, "value", None)
+        if isinstance(payload, dict) and payload.get("schema_version") == SCHEMA_VERSION:
+            return payload
+    except Exception:
+        pass
+
+    return _py_fallback()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1327,7 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 0
 
-    view = read_status(
+    view = _try_dispatch_native_status(
         args.repo,
         shifts_dir=args.shifts_dir,
         cache=cache,

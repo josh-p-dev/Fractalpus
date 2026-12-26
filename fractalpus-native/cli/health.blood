@@ -6,6 +6,8 @@ priv struct VersionReceipt {
     pub binary: str,
     pub version: str,
     pub blood_toolchain: str,
+    pub crates: u64,
+    pub unified: bool,
 }
 
 @derive(Eq, Show, std.Json)
@@ -26,16 +28,35 @@ priv struct CapabilitiesReceipt {
     pub binary: str,
     pub version: str,
     pub native_commands: Vec<str>,
+    pub linked_crates: Vec<str>,
     pub fallback_commands: Vec<str>,
 }
 
 @derive(Eq, Show, std.Json)
-priv struct NotLinkedReceipt {
+priv struct SelfTestReceipt {
     pub ok: bool,
-    pub status: str,
-    pub command: str,
-    pub fallback: str,
-    pub target_lane: str,
+    pub passed: u64,
+    pub total: u64,
+    pub crates: Vec<str>,
+}
+
+priv fn canonical_crates() -> Vec<str> needs {} {
+    [
+        "kernel",
+        "hooks",
+        "bus_comms",
+        "autopilot",
+        "smartscripts",
+        "architect",
+        "memory",
+        "mcp",
+        "oracle_rsi",
+        "board_ship",
+        "octopus_brain",
+        "quality_gates",
+        "wire_mesh",
+        "cli",
+    ]
 }
 
 priv fn version_json() -> str needs {} {
@@ -44,6 +65,8 @@ priv fn version_json() -> str needs {} {
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
+        crates: 14u64,
+        unified: true,
     }
     std.json.encode(receipt)
 }
@@ -54,9 +77,9 @@ priv fn health_json() -> str needs {} {
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
-        mode: "native_standalone",
-        linked_modules: ["cli"],
-        pending_modules: ["kernel", "hooks", "bus_comms", "autopilot"],
+        mode: "native_unified",
+        linked_modules: canonical_crates(),
+        pending_modules: [],
         unsafe_free: true,
     }
     std.json.encode(receipt)
@@ -67,28 +90,47 @@ priv fn capabilities_json() -> str needs {} {
         ok: true,
         binary: "fractalpus-native",
         version: "0.1.0",
-        native_commands: ["--version", "version", "health", "capabilities", "help"],
-        fallback_commands: [
+        native_commands: [
+            "--version",
+            "version",
+            "health",
+            "capabilities",
+            "self-test",
+            "help",
+            "kernel",
+            "hooks",
             "hook-pre",
             "hook-post",
             "hook-pre-invocation",
             "status",
+            "bus-comms",
             "bus",
             "comms",
             "autopilot",
             "heartbeat",
+            "smartscripts",
+            "architect",
+            "memory",
+            "mcp",
+            "oracle",
+            "oracle-rsi",
+            "board",
+            "octopus-brain",
+            "quality-gates",
+            "wire-mesh",
         ],
+        linked_crates: canonical_crates(),
+        fallback_commands: [],
     }
     std.json.encode(receipt)
 }
 
-priv fn not_linked_json(cmd: str, target_lane: str) -> str needs {} {
-    let receipt = NotLinkedReceipt {
-        ok: false,
-        status: "not_yet_linked",
-        command: cmd.clone(),
-        fallback: "python",
-        target_lane: target_lane.clone(),
+priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> str needs {} {
+    let receipt = SelfTestReceipt {
+        ok,
+        passed,
+        total,
+        crates: crates.clone(),
     }
     std.json.encode(receipt)
 }

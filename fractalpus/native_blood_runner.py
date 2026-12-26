@@ -22,7 +22,11 @@ from typing import Any
 _PROJECT = Path(__file__).resolve().parents[1]
 _TOOLCHAIN = _PROJECT / "fractalpus-native" / "toolchain"
 _LITERALS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_BLOOD_DEP_SOURCE = re.compile(r"source\s*:\s*\.Blood\b")
 _HAZARDS = re.compile(r"\bstd\s*\.\s*(Unsafe|SecureMap)\b")
+_MANIFEST_FILES = ("package.blood", "blood.toml", "main.blood")
+_NEGATIVE_FIXTURE_DIRS = {"neg_compile_test", "negative_compile"}
 
 
 def discover_crates(repo_root: Path | str) -> list[Path]:
@@ -147,18 +151,140 @@ def _measure(argv: list[str], cwd: Path) -> dict[str, Any]:
     }
 
 
+def _is_negative_fixture_dir(path: Path) -> bool:
+    """Return True if any path segment is a negative-compile fixture directory."""
+    return any(part in _NEGATIVE_FIXTURE_DIRS for part in path.parts)
+
+
+def _has_blood_deps(pkg_dir: Path) -> bool:
+    """Return True if pkg_dir has a package.lock or declares .Blood dependencies."""
+    if (pkg_dir / "package.lock").is_file():
+        return True
+    manifest = pkg_dir / "package.blood"
+    if manifest.is_file():
+        text = _COMMENTS.sub("", manifest.read_text(encoding="utf-8"))
+        return bool(_BLOOD_DEP_SOURCE.search(text))
+    return False
+
+
+def _find_fetch_targets(crate: Path) -> list[Path]:
+    """Return sorted package directories in crate requiring `blood pkg fetch`."""
+    candidates: set[Path] = set()
+    for marker in ("package.blood", "package.lock"):
+        for path in crate.rglob(marker):
+            if path.is_file():
+                candidates.add(path.parent)
+    targets = []
+    for pkg_dir in sorted(candidates, key=lambda p: p.relative_to(crate).as_posix()):
+        rel = pkg_dir.relative_to(crate)
+        if rel.parts and _is_negative_fixture_dir(rel):
+            continue
+        if _has_blood_deps(pkg_dir):
+            targets.append(pkg_dir)
+    return targets
+
+
+def _discover_child_packages(crate: Path) -> list[Path]:
+    """Return direct child packages when crate has no top-level manifest/main."""
+    if any((crate / name).is_file() for name in _MANIFEST_FILES):
+        return []
+    return sorted(
+        child
+        for child in crate.iterdir()
+        if child.is_dir()
+        and child.name not in _NEGATIVE_FIXTURE_DIRS
+        and (child / "package.blood").is_file()
+    )
+
+
+def _self_test_args(crate: Path) -> list[str] | None:
+    """Return self-test CLI args supported by crate's main.blood/router.blood, or None."""
+    combined = "\n".join(
+        (crate / name).read_text(encoding="utf-8")
+        for name in ("main.blood", "router.blood")
+        if (crate / name).is_file()
+    )
+    if "self-test takes no arguments" in combined:
+        return ["self-test"]
+    if '"self-test"' in combined:
+        return ["self-test", "--json"]
+    return None
+
+
+def _supports_self_test(crate: Path) -> bool:
+    """Return True if crate's main.blood or router.blood advertises self-test."""
+    return _self_test_args(crate) is not None
+
+
 def _startup_args(main: Path) -> list[str]:
     """Use advertised read-only commands for dispatchers without --version."""
     source = main.read_text(encoding="utf-8")
+    router_path = main.parent / "router.blood"
+    router = router_path.read_text(encoding="utf-8") if router_path.is_file() else ""
+    combined = f"{source}\n{router}"
+    if main.parent.name == "cli" or ("version_json" in combined and '"version"' in combined):
+        return ["version", "--json"]
     if 'cmd == "version"' in source:
         return ["version"]
     if 'cmd == "packs"' in source:
         return ["packs", "list"]
+    if 'sub == "strip-headers"' in source:
+        return ["strip-headers", "--headers-json", "{}"]
+    if 'cmd == "claim"' in source and '"autoscale"' in source:
+        return ["autoscale", "--queue-depth", "0", "--active-shards", "1", "--prs-per-shard", "1"]
+    if 'cmd == "decay"' in source and 'cmd == "benchmark"' in source:
+        return [
+            "decay",
+            "--strength",
+            "1.0",
+            "--created-at",
+            "0",
+            "--now",
+            "0",
+            "--ttl",
+            "60",
+            "--json",
+        ]
     return ["--version"]
 
 
-def _exercise(
-    crate: Path,
+def _aggregate_steps(subpackages: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate step dictionaries across child packages of a container crate."""
+    step_names: list[str] = []
+    for sub in subpackages.values():
+        for name in sub["steps"]:
+            if name not in step_names:
+                step_names.append(name)
+    aggregated: dict[str, Any] = {}
+    for step_name in step_names:
+        child_steps = [
+            (name, sub["steps"][step_name])
+            for name, sub in subpackages.items()
+            if step_name in sub["steps"]
+        ]
+        returncode = next(
+            (s["returncode"] for _, s in child_steps if s["returncode"] != 0),
+            0,
+        )
+        latencies = [s["latency_ms"] for _, s in child_steps if s.get("latency_ms") is not None]
+        ok_count = sum(1 for _, s in child_steps if s["returncode"] == 0)
+        stderr_parts = []
+        for name, s in child_steps:
+            detail = s.get("stderr") or (s.get("stdout", "") if s["returncode"] != 0 else "")
+            if detail:
+                stderr_parts.append(f"{name}: {detail}")
+        aggregated[step_name] = {
+            "argv": [s.get("argv") for _, s in child_steps],
+            "returncode": returncode,
+            "latency_ms": sum(latencies) if latencies else None,
+            "stdout": f"{ok_count}/{len(child_steps)} subpackages ok",
+            "stderr": "; ".join(stderr_parts),
+        }
+    return aggregated
+
+
+def _exercise_package(
+    pkg_dir: Path,
     blood: Path,
     db: Path,
     output: Path,
@@ -173,30 +299,100 @@ def _exercise(
     steps: dict[str, Any] = {}
 
     def run(name: str, *args: str) -> bool:
-        steps[name] = _measure([str(blood), "--db", str(db), *args], crate)
+        steps[name] = _measure([str(blood), "--db", str(db), *args], pkg_dir)
         return steps[name]["returncode"] == 0
 
     try:
+        fetch_targets = _find_fetch_targets(pkg_dir)
+        if fetch_targets:
+            # `blood pkg fetch` rejects `--db` because it does not open a store.
+            if len(fetch_targets) == 1:
+                steps["fetch"] = _measure([str(blood), "pkg", "fetch"], fetch_targets[0])
+            else:
+                target_results: dict[str, dict[str, Any]] = {}
+                for target in fetch_targets:
+                    rel = target.relative_to(pkg_dir).as_posix()
+                    target_results[rel] = _measure([str(blood), "pkg", "fetch"], target)
+                returncode = next(
+                    (r["returncode"] for r in target_results.values() if r["returncode"] != 0),
+                    0,
+                )
+                latencies = [
+                    r["latency_ms"]
+                    for r in target_results.values()
+                    if r.get("latency_ms") is not None
+                ]
+                steps["fetch"] = {
+                    "argv": [str(blood), "pkg", "fetch"],
+                    "returncode": returncode,
+                    "latency_ms": sum(latencies) if latencies else None,
+                    "stdout": "\n".join(
+                        f"{rel}: {r['stdout']}" for rel, r in target_results.items() if r.get("stdout")
+                    ),
+                    "stderr": "\n".join(
+                        f"{rel}: {r['stderr']}" for rel, r in target_results.items() if r.get("stderr")
+                    ),
+                    "targets": target_results,
+                }
+            if steps["fetch"]["returncode"] != 0:
+                return steps
         if not run("check", "check"):
             return steps
         if verify and not run("test", "test"):
             return steps
-        main = crate / "main.blood"
+        main = pkg_dir / "main.blood"
         if compile and main.is_file():
             output.mkdir(parents=True, exist_ok=True)
-            dest = output / (crate.name + (".exe" if os.name == "nt" else ""))
+            dest = output / (pkg_dir.name + (".exe" if os.name == "nt" else ""))
             # Never benchmark a stale artifact or publish a partial build.
             with tempfile.TemporaryDirectory(dir=output) as staging:
                 binary = Path(staging) / dest.name
                 if run("build", "build", "--release", "-o", str(binary)):
-                    steps["execute"] = _measure([str(binary), *_startup_args(main)], crate)
-                    if steps["execute"]["returncode"] == 0:
+                    steps["execute"] = _measure([str(binary), *_startup_args(main)], pkg_dir)
+                    st_args = _self_test_args(pkg_dir)
+                    if steps["execute"]["returncode"] == 0 and st_args is not None:
+                        st = _measure([str(binary), *st_args], pkg_dir)
+                        try:
+                            parsed = json.loads(st.get("stdout", ""))
+                        except (json.JSONDecodeError, TypeError):
+                            parsed = None
+                        st["ok"] = (
+                            st["returncode"] == 0
+                            and isinstance(parsed, dict)
+                            and parsed.get("ok") is True
+                        )
+                        if not st["ok"] and st["returncode"] == 0:
+                            st["returncode"] = 1
+                            st["stderr"] = (
+                                f"{st['stderr']}; self-test JSON ok != true"
+                                if st.get("stderr")
+                                else "self-test JSON ok != true"
+                            )
+                        steps["self_test"] = st
+                    if steps["execute"]["returncode"] == 0 and (
+                        "self_test" not in steps or steps["self_test"]["returncode"] == 0
+                    ):
                         binary.replace(dest)
                         steps["build"]["artifact"] = str(dest)
     finally:
         if prune_cache:
             run("prune", "cache", "prune")
     return steps
+
+
+def _exercise(
+    crate: Path,
+    blood: Path,
+    db: Path,
+    output: Path,
+    *,
+    verify: bool,
+    compile: bool,
+    prune_cache: bool,
+) -> dict[str, Any]:
+    return _exercise_package(
+        crate, blood, db, output, verify=verify, compile=compile, prune_cache=prune_cache
+    )
 
 
 def _record(path: Path, report: dict[str, Any]) -> None:
@@ -258,18 +454,47 @@ def run_blood_bench(
             elif blood is None:
                 row["status"] = "blood_unavailable"
             else:
-                steps = row["steps"] = _exercise(
-                    crate,
-                    blood,
-                    db,
-                    ops / "native_bin",
-                    verify=verify,
-                    compile=compile,
-                    prune_cache=prune_cache,
-                )
-                row["status"] = (
-                    "ok" if all(s["returncode"] == 0 for s in steps.values()) else "failed"
-                )
+                children = _discover_child_packages(crate)
+                if children:
+                    subpackages: dict[str, dict[str, Any]] = {}
+                    for child in children:
+                        child_db = db / child.name
+                        child_steps = _exercise_package(
+                            child,
+                            blood,
+                            child_db,
+                            ops / "native_bin" / crate.name,
+                            verify=verify,
+                            compile=compile,
+                            prune_cache=prune_cache,
+                        )
+                        child_ok = all(s["returncode"] == 0 for s in child_steps.values())
+                        subpackages[child.name] = {
+                            "db": str(child_db),
+                            "status": "ok" if child_ok else "failed",
+                            "steps": child_steps,
+                        }
+                    row["subpackages"] = subpackages
+                    steps = row["steps"] = _aggregate_steps(subpackages)
+                    row["status"] = (
+                        "ok"
+                        if all(s["returncode"] == 0 for s in steps.values())
+                        and all(sp["status"] == "ok" for sp in subpackages.values())
+                        else "failed"
+                    )
+                else:
+                    steps = row["steps"] = _exercise(
+                        crate,
+                        blood,
+                        db,
+                        ops / "native_bin",
+                        verify=verify,
+                        compile=compile,
+                        prune_cache=prune_cache,
+                    )
+                    row["status"] = (
+                        "ok" if all(s["returncode"] == 0 for s in steps.values()) else "failed"
+                    )
         except (OSError, ValueError) as exc:
             row.update(status="failed", error=str(exc))
     baseline = None

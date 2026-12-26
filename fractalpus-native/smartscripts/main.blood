@@ -486,6 +486,10 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
         return 2
     }
     let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        write_stdout_line("fractalpus-smartscripts 0.1.0 (blood 0.0.23)")
+        return 0
+    }
     if cmd == "run" {
         return cmd_run(args)
     }
@@ -503,6 +507,14 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sy
     }
     write_error_json("unknown_command", "unknown command: ${cmd}")
     2
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    dispatch(owned)
 }
 
 pub fn main() -> u8 {

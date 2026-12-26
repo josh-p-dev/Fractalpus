@@ -12,6 +12,7 @@ import datetime as _dt
 import hmac
 import hashlib
 import json
+import math
 import os
 import platform as _platform
 import re
@@ -26,9 +27,298 @@ SCHEMA_VERSION: str = "1.0"
 BLOOD_TOOLCHAIN_VERSION: str = "0.0.23"
 BLOOD_TOOLCHAIN_TAG: str = "v0.0.23"
 NATIVE_TARGETS: tuple[str, ...] = ("hooks", "bus_comms", "autopilot")
+UNIFIED_BINARY_TARGET: str = "native"
+ALL_NATIVE_TARGETS: tuple[str, ...] = ("native", "hooks", "bus_comms", "autopilot")
+UNIFIED_CRATE_DOMAINS: tuple[str, ...] = (
+    "hooks",
+    "status",
+    "bus-comms",
+    "autopilot",
+    "smartscripts",
+    "architect",
+    "memory",
+    "mcp",
+    "oracle",
+    "board",
+    "octopus-brain",
+    "quality-gates",
+    "wire-mesh",
+    "kernel",
+)
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("windows-x86_64", "macos-arm64", "linux-x86_64")
 SHA256SUMS_FILENAME: str = "fractalpus-native-SHA256SUMS.txt"
+MAIN_RELEASE_SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
 MANIFEST_FILENAME: str = "fractalpus-native-manifest.json"
+UNIFIED_MANIFEST_FILENAME: str = "fractalpus-native-unified-manifest.json"
+
+DOMAIN_SUBCOMMAND_MAP: dict[str, str] = {
+    "hooks": "hooks",
+    "bus_comms": "bus-comms",
+    "bus-comms": "bus-comms",
+    "status": "status",
+    "autopilot": "autopilot",
+    "smartscripts": "smartscripts",
+    "architect": "architect",
+    "memory": "memory",
+    "mcp": "mcp",
+    "oracle": "oracle",
+    "oracle_rsi": "oracle",
+    "oracle-rsi": "oracle",
+    "board": "board",
+    "board_ship": "board",
+    "board-ship": "board",
+    "octopus_brain": "octopus-brain",
+    "octopus-brain": "octopus-brain",
+    "quality_gates": "quality-gates",
+    "quality-gates": "quality-gates",
+    "wire_mesh": "wire-mesh",
+    "wire-mesh": "wire-mesh",
+    "kernel": "kernel",
+}
+
+DEFAULT_MIN_EXPECTED_VECTORS: int = 4
+
+MIN_EXPECTED_VECTORS: dict[str, int] = {
+    "hooks": 128,
+    "bus_comms": 4,
+    "bus-comms": 4,
+    "status": 4,
+    "autopilot": 3,
+}
+
+_ALLOWED_NESTED: dict[str, frozenset[str]] = {
+    "bus-comms": frozenset({"status"}),
+}
+
+_NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".sig")
+
+
+def is_unified_native_binary(binary_path: Path | str) -> bool:
+    name = Path(binary_path).name.lower()
+    if name in ("fractalpus-native", "fractalpus-native.exe"):
+        return True
+    if name.startswith("fractalpus-native-"):
+        if name.endswith(_NON_BINARY_SUFFIXES):
+            return False
+        if "manifest" in name or "sha256sums" in name:
+            return False
+        return True
+    return False
+
+
+def canonical_domain_subcommand(domain: str) -> str:
+    if not isinstance(domain, str):
+        raise ValueError(f"Unsupported domain {domain!r}: expected non-empty string")
+    key = domain.strip().lower()
+    if not key or key not in DOMAIN_SUBCOMMAND_MAP:
+        raise ValueError(f"Unsupported domain {domain!r}")
+    return DOMAIN_SUBCOMMAND_MAP[key]
+
+
+def build_domain_argv(
+    binary_path: Path | str,
+    domain: str,
+    args: Sequence[str] = (),
+) -> list[str]:
+    subcmd = canonical_domain_subcommand(domain)
+    args_list = [str(a) for a in args]
+    if is_unified_native_binary(binary_path):
+        if args_list:
+            first = args_list[0].strip().lower()
+            if (
+                first in DOMAIN_SUBCOMMAND_MAP
+                and DOMAIN_SUBCOMMAND_MAP[first] != subcmd
+                and first not in _ALLOWED_NESTED.get(subcmd, frozenset())
+            ):
+                raise ValueError(f"cross_domain_argv_rejected:{domain}:{args_list[0]}")
+            if first == subcmd or DOMAIN_SUBCOMMAND_MAP.get(first) == subcmd:
+                return [str(binary_path), subcmd, *args_list[1:]]
+        return [str(binary_path), subcmd, *args_list]
+    return [str(binary_path), *args_list]
+
+
+def _canonical_target_identity(name: str) -> str:
+    key = name.strip().lower()
+    if key in DOMAIN_SUBCOMMAND_MAP:
+        return DOMAIN_SUBCOMMAND_MAP[key]
+    return key.replace("_", "-")
+
+
+def validate_oracle_target_report(
+    targets_map: Mapping[str, Any],
+    *,
+    domain: str,
+    actual_sha256: str,
+    e_value_threshold: float,
+    resolved_target: str | None = None,
+) -> tuple[bool, str, bool]:
+    if not isinstance(targets_map, Mapping):
+        return (False, f"oracle_target_missing:{domain}", False)
+
+    candidate_keys: list[str] = []
+    for key in (domain, domain.replace("-", "_"), domain.replace("_", "-")):
+        if key not in candidate_keys:
+            candidate_keys.append(key)
+    if resolved_target is not None and not (
+        resolved_target == "native" and domain != "native"
+    ):
+        if resolved_target not in candidate_keys:
+            candidate_keys.append(resolved_target)
+
+    raw_report: Any = None
+    for key in candidate_keys:
+        if key in targets_map and targets_map[key] is not None:
+            raw_report = targets_map[key]
+            break
+
+    if raw_report is None:
+        return (False, f"oracle_target_missing:{domain}", False)
+
+    if hasattr(raw_report, "to_dict") and callable(raw_report.to_dict):
+        report = raw_report.to_dict()
+    elif isinstance(raw_report, Mapping):
+        report = raw_report
+    else:
+        return (False, f"oracle_report_invalid:{domain}", False)
+
+    if not isinstance(report, Mapping):
+        return (False, f"oracle_report_invalid:{domain}", False)
+
+    # Enforce embedded target/domain identity matches the requested domain.
+    raw_embedded_target = report.get("target")
+    if raw_embedded_target is None:
+        raw_embedded_target = report.get("domain")
+    if not isinstance(raw_embedded_target, str) or not raw_embedded_target.strip():
+        return (False, f"missing_embedded_target_identity:{domain}", False)
+    if _canonical_target_identity(raw_embedded_target) != _canonical_target_identity(domain):
+        return (
+            False,
+            f"target_identity_mismatch:{domain}:{raw_embedded_target.strip()}",
+            False,
+        )
+
+    if report.get("promoted") is not True:
+        return (False, f"oracle_not_promoted:{domain}", False)
+
+    raw_e_value = report.get("e_value")
+    if (
+        isinstance(raw_e_value, bool)
+        or not isinstance(raw_e_value, (int, float))
+        or not math.isfinite(float(raw_e_value))
+    ):
+        return (False, f"oracle_invalid_e_value:{domain}", False)
+    if float(raw_e_value) < float(e_value_threshold):
+        return (False, f"oracle_e_value_below_threshold:{domain}", False)
+
+    raw_parity_rate = report.get("parity_rate")
+    if (
+        isinstance(raw_parity_rate, bool)
+        or not isinstance(raw_parity_rate, (int, float))
+        or not math.isfinite(float(raw_parity_rate))
+    ):
+        return (False, f"oracle_invalid_parity_rate:{domain}", False)
+    if float(raw_parity_rate) != 1.0:
+        return (False, f"oracle_parity_below_100pct:{domain}", False)
+
+    if "parity_exact_match" in report and report["parity_exact_match"] is not True:
+        return (False, f"oracle_parity_not_exact:{domain}", False)
+
+    has_vectors = "vectors_evaluated" in report and report["vectors_evaluated"] is not None
+    has_parity_total = "parity_total" in report and report["parity_total"] is not None
+    if not has_vectors and not has_parity_total:
+        return (False, f"oracle_invalid_vectors:{domain}", False)
+
+    raw_vectors = report.get("vectors_evaluated") if has_vectors else None
+    raw_parity_total = report.get("parity_total") if has_parity_total else None
+    if has_vectors and (
+        isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0
+    ):
+        return (False, f"oracle_invalid_vectors:{domain}", False)
+    if has_parity_total and (
+        isinstance(raw_parity_total, bool)
+        or not isinstance(raw_parity_total, int)
+        or raw_parity_total <= 0
+    ):
+        return (False, f"oracle_invalid_parity_total:{domain}", False)
+    if has_vectors and has_parity_total and raw_vectors != raw_parity_total:
+        return (
+            False,
+            f"oracle_parity_count_mismatch:{domain}:vectors_vs_parity_total",
+            False,
+        )
+
+    vectors_evaluated = int(raw_vectors if has_vectors else raw_parity_total)
+    parity_total = int(raw_parity_total if has_parity_total else raw_vectors)
+
+    if (
+        ("partial_coverage" in report and report["partial_coverage"] is not False)
+        or report.get("limit") is not None
+    ):
+        return (False, f"oracle_partial_coverage:{domain}:flagged", False)
+
+    dom_lower = domain.strip().lower()
+    min_required = MIN_EXPECTED_VECTORS.get(
+        dom_lower,
+        MIN_EXPECTED_VECTORS.get(
+            dom_lower.replace("-", "_"),
+            MIN_EXPECTED_VECTORS.get(
+                dom_lower.replace("_", "-"),
+                DEFAULT_MIN_EXPECTED_VECTORS,
+            ),
+        ),
+    )
+    for exp_key in ("expected_vectors", "total_vectors"):
+        expected = report.get(exp_key)
+        if expected is not None:
+            if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
+                return (False, f"oracle_invalid_{exp_key}:{domain}", False)
+            min_required = max(min_required, expected)
+    if vectors_evaluated < min_required:
+        return (
+            False,
+            f"oracle_partial_coverage:{domain}:{vectors_evaluated}<{min_required}",
+            False,
+        )
+
+    has_passed_vectors = "passed_vectors" in report and report["passed_vectors"] is not None
+    has_parity_passed = "parity_passed" in report and report["parity_passed"] is not None
+    if not has_passed_vectors and not has_parity_passed:
+        return (False, f"oracle_missing_passed_count:{domain}", False)
+
+    if has_passed_vectors:
+        pv = report["passed_vectors"]
+        if (
+            isinstance(pv, bool)
+            or not isinstance(pv, int)
+            or pv != vectors_evaluated
+            or pv != parity_total
+        ):
+            return (False, f"oracle_parity_count_mismatch:{domain}:passed_vectors", False)
+    if has_parity_passed:
+        pp = report["parity_passed"]
+        if (
+            isinstance(pp, bool)
+            or not isinstance(pp, int)
+            or pp != vectors_evaluated
+            or pp != parity_total
+        ):
+            return (False, f"oracle_parity_count_mismatch:{domain}:parity_passed", False)
+    if "parity_mismatches" in report and report["parity_mismatches"] is not None:
+        pm = report["parity_mismatches"]
+        if isinstance(pm, bool) or not isinstance(pm, int) or pm != 0:
+            return (False, f"oracle_parity_mismatches:{domain}:{pm}", False)
+
+    raw_bin_sha = report.get("binary_sha256")
+    if not isinstance(raw_bin_sha, str) or not raw_bin_sha.strip():
+        return (False, f"oracle_missing_binary_sha256:{domain}", True)
+    expected_sha = raw_bin_sha.strip().lower()
+    actual_norm = (
+        actual_sha256.strip().lower() if isinstance(actual_sha256, str) else ""
+    )
+    if not actual_norm or not hmac.compare_digest(expected_sha, actual_norm):
+        return (False, f"oracle_binary_sha256_mismatch:{domain}", True)
+
+    return (True, "ok", False)
 
 PINNED_BLOOD_TOOLCHAIN_SHA256: dict[str, dict[str, str]] = {
     "windows-x86_64": {
@@ -74,9 +364,9 @@ _CHUNK_SIZE = 65536
 
 
 def _validate_target(target: str) -> str:
-    if not isinstance(target, str) or target not in NATIVE_TARGETS:
+    if not isinstance(target, str) or target not in ALL_NATIVE_TARGETS:
         raise ValueError(
-            f"Unsupported native target {target!r}; expected one of {NATIVE_TARGETS}"
+            f"Unsupported native target {target!r}; expected one of {ALL_NATIVE_TARGETS}"
         )
     return target
 
@@ -551,6 +841,7 @@ def verify_binary_sha256(
     expected_sha256: str | None = None,
     *,
     sha256sums_path: Path | str | None = None,
+    fallback_sha256sums_path: Path | str | None = None,
     manifest_path: Path | str | None = None,
     asset_name: str | None = None,
     target: str | None = None,
@@ -595,21 +886,7 @@ def verify_binary_sha256(
     resolved_platform = platform_name
     resolved_asset = lookup_name
 
-    if sha256sums_path is not None:
-        try:
-            sums = parse_sha256sums(Path(sha256sums_path))
-        except Exception as exc:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=None,
-                actual_sha256=None,
-                reason=f"invalid_sha256sums: {exc}",
-            )
+    if sha256sums_path is not None or fallback_sha256sums_path is not None:
         candidate_keys: list[str] = []
         if asset_name is not None:
             candidate_keys.append(lookup_name)
@@ -624,12 +901,72 @@ def verify_binary_sha256(
                         candidate_keys.append(k)
             except ValueError:
                 pass
-        for key in candidate_keys:
-            if key in sums:
-                sums_expected = sums[key]
-                resolved_asset = key
-                break
-        if sums_expected is None:
+
+        primary_path = Path(sha256sums_path) if sha256sums_path is not None else None
+        fb_path = Path(fallback_sha256sums_path) if fallback_sha256sums_path is not None else None
+        checked_any = False
+
+        if primary_path is not None and primary_path.is_file():
+            checked_any = True
+            try:
+                sums = parse_sha256sums(primary_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+            for key in candidate_keys:
+                if key in sums:
+                    sums_expected = sums[key]
+                    resolved_asset = key
+                    break
+
+        if sums_expected is None and fb_path is not None and fb_path.is_file():
+            checked_any = True
+            try:
+                fb_sums = parse_sha256sums(fb_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+            for key in candidate_keys:
+                if key in fb_sums:
+                    sums_expected = fb_sums[key]
+                    resolved_asset = key
+                    break
+
+        if not checked_any and primary_path is not None:
+            try:
+                parse_sha256sums(primary_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+
+        if checked_any and sums_expected is None:
             return BinaryVerificationResult(
                 verified=False,
                 tampered=True,

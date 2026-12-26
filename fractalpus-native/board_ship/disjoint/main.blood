@@ -4,8 +4,17 @@ priv const MAX_STDIN_BYTES: u64 = 16777216u64
 
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
-        run_cli()
+        let args = std.os.args()
+        run_cli(args)
     }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 priv fn cli_write_line(s: str) -> bool needs { std.sys.Stdio } {
@@ -64,15 +73,14 @@ priv fn cli_read_input(args: Vec<str>) -> Result<str, str> needs { std.sys.Stdio
     .Err("unknown flag '$flag': expected --file <path> or --stdin")
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
-    let args = std.os.args()
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if args.is_empty() {
         let _ok = cli_write_line(cli_format_simple_error("usage: board_ship_disjoint <check-plan|check-manifest> (--file <path>|--stdin) | globs-overlap <glob_a> <glob_b>"))
         return 1u8
     }
 
     let subcmd = args[0u64]
-    if subcmd == "--version" {
+    if subcmd == "--version" || subcmd == "-V" || subcmd == "version" {
         let _ok = cli_write_line("board-ship-disjoint 0.1.0 (blood-native)")
         return 0u8
     }

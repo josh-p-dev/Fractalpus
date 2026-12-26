@@ -158,6 +158,10 @@ priv fn run_cli(
         return 1u8
     }
     let sub = args[0]
+    if sub == "--version" || sub == "-V" || sub == "version" {
+        write_out_line("board-ship-browser-mcp 0.1.0 (blood-native)")?
+        return 0u8
+    }
     if sub == "check-url" {
         return run_check_url(args)?
     }
@@ -169,6 +173,17 @@ priv fn run_cli(
     }
     write_out_line(format_cli_error_json("unknown subcommand; expected check-url, strip-headers, or fetch"))?
     1u8
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Dns } {
+    try {
+        run_cli(args)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"error\":\"stdio error\"}")
+            1u8
+        }
+    }
 }
 
 pub fn main() -> u8 {

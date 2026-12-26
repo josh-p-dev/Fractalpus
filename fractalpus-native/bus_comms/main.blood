@@ -864,7 +864,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys
         return 2u8
     }
     let cmd = args[0u64]
-    if cmd == "--version" || cmd == "-V" {
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
         write_line(VERSION_STR)
         0u8
     } else if cmd == "health" {
@@ -890,6 +890,14 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys
         write_err("unknown command: $cmd")
         2u8
     }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {

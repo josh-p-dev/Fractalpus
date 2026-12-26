@@ -61,6 +61,49 @@ priv fn cli_true_field(report: std.json.Value, key: str) -> bool {
     v.as_bool() ?? false
 }
 
+priv fn cli_str_field_eq(report: std.json.Value, key: str, expected: str) -> bool {
+    let .Some(v) = report.get_view(key) else { return false }
+    let .Some(s) = v.as_str_view() else { return false }
+    s.to_owned() == expected
+}
+
+priv fn cli_array_has_code(report: std.json.Value, list_key: str, expected: str) -> bool {
+    let .Some(list) = report.get_view(list_key) else { return false }
+    if !list.is_array() {
+        return false
+    }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if cli_str_field_eq(item, "code", expected) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cli_is_invalid_json_output(subcmd: str, output: str) -> bool {
+    if subcmd == "anti-sandbag" {
+        return false
+    }
+    let report = std.json.Value.parse(output) catch {
+        std.json.Bad { .. } => return true
+    }
+    if subcmd == "conformal-holdout" {
+        return cli_str_field_eq(report, "error", "invalid_json_payload")
+    }
+    if subcmd == "proof-causal" || subcmd == "all" {
+        return cli_str_field_eq(report, "error", "invalid_json")
+    }
+    if subcmd == "elegance" {
+        return cli_array_has_code(report, "issues", "invalid_json")
+    }
+    if subcmd == "oss-shield" {
+        return cli_array_has_code(report, "findings", "OSS_INVALID_JSON")
+    }
+    false
+}
+
 // Require affirmative verdicts from the generated reports. A missing or
 // malformed result must never count as a passing gate or a benchmark sample.
 priv fn cli_gate_output_ok(gate: str, gate_json: str) -> bool {
@@ -236,7 +279,7 @@ pub fn dispatch_cli_subcommand(subcmd: str, raw_json: str) -> str needs { std.sy
     if subcmd == "all" {
         return run_all_gates_json_payload(raw_json)
     }
-    if subcmd == "version" || subcmd == "--version" {
+    if subcmd == "version" || subcmd == "--version" || subcmd == "-V" {
         return cli_version_json()
     }
     cli_unknown_subcommand_json(subcmd)
@@ -296,14 +339,13 @@ priv fn cli_bench_report(iters: u64) -> str needs { std.sys.Clock, std.sys.Rando
     out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
 }
 
-priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
-    let args = std.os.args()
+priv fn cli_run_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     if args.is_empty() {
         let _ok = cli_write_line(cli_unknown_subcommand_json(""))
         return 1
     }
     let subcmd = args[0].clone()
-    if subcmd == "version" || subcmd == "--version" {
+    if subcmd == "version" || subcmd == "--version" || subcmd == "-V" {
         let _ok = cli_write_line(cli_version_json())
         return 0
     }
@@ -326,8 +368,21 @@ priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.
         let _ok = cli_write_line("{\"ok\":false,\"error\":\"invalid_stdin\"}")
         return 1
     }
-    let _ok = cli_write_line(dispatch_cli_subcommand(subcmd, raw_json))
+    let output = dispatch_cli_subcommand(subcmd, raw_json)
+    let wrote = cli_write_line(output)
+    if !wrote || cli_is_invalid_json_output(subcmd, output) {
+        return 1
+    }
     0
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    cli_run_args(args)
+}
+
+priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let args = std.os.args()
+    cli_run_args(args.view_of())
 }
 
 pub fn main() -> u8 {

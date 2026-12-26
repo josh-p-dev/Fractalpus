@@ -2,5 +2,22 @@ Package {
     name: "fractalpus_cli"
     version: "0.1.0"
     entry: "fractalpus_cli.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "fractalpus_kernel", source: .Path { path: "../kernel" }, caps: [] }
+        Dep { name: "fractalpus_hooks", source: .Path { path: "../hooks" }, caps: [.Fs, .Random, .Stdio] }
+        Dep { name: "bus_comms", source: .Path { path: "../bus_comms" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }
+        Dep { name: "autopilot", source: .Path { path: "../autopilot" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "smartscripts", source: .Path { path: "../smartscripts" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "architect", source: .Path { path: "../architect" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "memory", source: .Path { path: "../memory" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "fractalpus_mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "oracle_rsi", source: .Path { path: "../oracle_rsi" }, caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "board_ship_lease", source: .Path { path: "../board_ship/lease" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "board_ship_disjoint", source: .Path { path: "../board_ship/disjoint" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "board_ship_browser_mcp", source: .Path { path: "../board_ship/browser_mcp" }, caps: [.Net, .Process, .Random, .Stdio] }
+        Dep { name: "fractalpus_octopus_brain", source: .Path { path: "../octopus_brain" }, caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "fractalpus_quality_gates", source: .Path { path: "../quality_gates" }, caps: [.Clock, .Env, .Random, .Stdio] }
+        Dep { name: "wire_mesh", source: .Path { path: "../wire_mesh" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+    ]
 }

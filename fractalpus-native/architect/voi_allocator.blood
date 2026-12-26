@@ -1,0 +1,395 @@
+/// Pure-Blood Value-of-Information (VoI) Scout Allocator.
+/// Parity with `fractalpus/voi_planner/allocator.py`.
+/// Uses `std.SecureMap` for all string-keyed lookups.
+namespace architect
+
+priv const INV_LN_2: f64 = 1.4426950408889634
+priv const SQRT_2: f64 = 1.4142135623730951
+priv const PROB_EPS: f64 = 0.000001
+priv const ZERO_EPS: f64 = 0.000000000001
+
+@derive(Copy)
+pub struct VoiConfig {
+    pub budget_tokens: u64,
+    pub cost_per_1k_tokens: f64,
+    pub sensitivity: f64,
+    pub specificity: f64,
+    pub neighbor_coupling: f64,
+}
+
+pub struct VoiTarget {
+    pub target_id: str,
+    pub path_or_topic: str,
+    pub alpha: f64,
+    pub beta: f64,
+    pub impact_weight: f64,
+    pub estimated_tokens: u64,
+    pub observations: u64,
+    pub neighbors: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct VoiRankedTarget {
+    pub target_id: str,
+    pub path_or_topic: str,
+    pub posterior_risk_prob: f64,
+    pub entropy_bits: f64,
+    pub eig_bits: f64,
+    pub evsi: f64,
+    pub observation_cost: f64,
+    pub net_voi: f64,
+    pub voi_per_1k_tokens: f64,
+    pub estimated_tokens: u64,
+    pub impact_weight: f64,
+    pub observations: u64,
+}
+
+@derive(std.Json)
+pub struct VoiAllocationDecision {
+    pub schema_version: str,
+    pub selected: Vec<VoiRankedTarget>,
+    pub skipped_count: u64,
+    pub selected_tokens: u64,
+    pub total_corpus_tokens: u64,
+    pub token_reduction_pct: f64,
+    pub total_expected_evsi: f64,
+    pub stopped_reason: str,
+}
+
+priv fn voi_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn voi_min_f64(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+/// Pure-Blood base-2 logarithm using range reduction into [1/sqrt(2), sqrt(2)]
+/// and the atanh series 2 * sum_{j=0}^{10} t^{2j+1} / (2j+1).
+/// Accurate to < 1e-14 for all finite x > 0.0.
+priv fn log2_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let k: i64 = 0
+    while m >= 2.0 {
+        m = m * 0.5
+        k = k + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        k = k - 1
+    }
+    if m > SQRT_2 {
+        m = m * 0.5
+        k = k + 1
+    }
+    let t: f64 = (m - 1.0) / (m + 1.0)
+    let t2: f64 = t * t
+    let term: f64 = t
+    let sum: f64 = t
+    let denom: f64 = 3.0
+    let i: u64 = 0
+    while i < 11u64 {
+        term = term * t2
+        sum = sum + term / denom
+        denom = denom + 2.0
+        i = i + 1u64
+    }
+    let ln_m: f64 = 2.0 * sum
+    ln_m * INV_LN_2 + k.to_f64()
+}
+
+/// Exact binary Shannon entropy H(p) = -(p*log2(p) + (1-p)*log2(1-p)) in bits.
+/// Returns 0.0 at or outside boundaries p <= 0.0 or p >= 1.0.
+pub fn voi_shannon_entropy(p: f64) -> f64 {
+    if p <= 0.0 || p >= 1.0 {
+        return 0.0
+    }
+    let q: f64 = 1.0 - p
+    -(p * log2_f64(p) + q * log2_f64(q))
+}
+
+/// Exact Beta-Bernoulli mutual information I(Z; Y) = H(Y) - H(Y|Z) in bits.
+pub fn voi_expected_information_gain(p: f64, sensitivity: f64, specificity: f64) -> f64 {
+    let p_c: f64 = voi_clamp_f64(p, 0.0, 1.0)
+    if p_c <= 0.0 || p_c >= 1.0 {
+        return 0.0
+    }
+    let s: f64 = voi_clamp_f64(sensitivity, PROB_EPS, 1.0 - PROB_EPS)
+    let c: f64 = voi_clamp_f64(specificity, PROB_EPS, 1.0 - PROB_EPS)
+    let p_y1: f64 = p_c * s + (1.0 - p_c) * (1.0 - c)
+    let h_y: f64 = voi_shannon_entropy(p_y1)
+    let h_y_given_z: f64 = p_c * voi_shannon_entropy(s) + (1.0 - p_c) * voi_shannon_entropy(1.0 - c)
+    max_f64(0.0, h_y - h_y_given_z)
+}
+
+/// Exact Expected Value of Sample Information (EVSI) for a binary decision.
+pub fn voi_evsi(p: f64, impact_weight: f64, sensitivity: f64, specificity: f64) -> f64 {
+    let p_c: f64 = voi_clamp_f64(p, 0.0, 1.0)
+    let w: f64 = max_f64(0.0, impact_weight)
+    if w <= 0.0 || p_c <= 0.0 || p_c >= 1.0 {
+        return 0.0
+    }
+    let s: f64 = voi_clamp_f64(sensitivity, PROB_EPS, 1.0 - PROB_EPS)
+    let c: f64 = voi_clamp_f64(specificity, PROB_EPS, 1.0 - PROB_EPS)
+    let prior_loss: f64 = voi_min_f64(p_c, 1.0 - p_c)
+    let q1: f64 = p_c * s + (1.0 - p_c) * (1.0 - c)
+    let q0: f64 = 1.0 - q1
+    let p1: f64 = if q1 > ZERO_EPS { (p_c * s) / q1 } else { p_c }
+    let p0: f64 = if q0 > ZERO_EPS { (p_c * (1.0 - s)) / q0 } else { p_c }
+    let post_loss: f64 = q1 * voi_min_f64(p1, 1.0 - p1) + q0 * voi_min_f64(p0, 1.0 - p0)
+    max_f64(0.0, w * (prior_loss - post_loss))
+}
+
+priv fn new_secure_index_map(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, u64> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, u64>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+priv fn compare_ranked(a: VoiRankedTarget, b: VoiRankedTarget) -> std.Ordering {
+    if a.voi_per_1k_tokens > b.voi_per_1k_tokens {
+        std.Ordering.Less
+    } else if a.voi_per_1k_tokens < b.voi_per_1k_tokens {
+        std.Ordering.Greater
+    } else if a.evsi > b.evsi {
+        std.Ordering.Less
+    } else if a.evsi < b.evsi {
+        std.Ordering.Greater
+    } else if a.target_id < b.target_id {
+        std.Ordering.Less
+    } else if a.target_id > b.target_id {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Rank candidate targets by EVSI per 1k tokens and greedily select targets
+/// while marginal net VoI is strictly positive and within `cfg.budget_tokens`.
+pub fn voi_select_batch(targets: Vec<VoiTarget>, cfg: VoiConfig) -> VoiAllocationDecision {
+    let n: u64 = targets.len()
+    if n == 0u64 {
+        return VoiAllocationDecision {
+            schema_version: "voi.v1",
+            selected: [],
+            skipped_count: 0u64,
+            selected_tokens: 0u64,
+            total_corpus_tokens: 0u64,
+            token_reduction_pct: 0.0,
+            total_expected_evsi: 0.0,
+            stopped_reason: "empty_corpus",
+        }
+    }
+
+    let ranked: Vec<VoiRankedTarget> = Vec.with_capacity<VoiRankedTarget>(n)
+    let total_corpus_tokens: u64 = 0u64
+    let cost_rate: f64 = max_f64(0.0, cfg.cost_per_1k_tokens)
+
+    let i: u64 = 0u64
+    while i < n {
+        let t = targets.get_view(i)
+        if t is .Some(tv) {
+            let total_ab: f64 = tv.alpha + tv.beta
+            let p: f64 = if total_ab > 0.0 {
+                voi_clamp_f64(tv.alpha / total_ab, 0.0, 1.0)
+            } else {
+                0.5
+            }
+            let ent: f64 = voi_shannon_entropy(p)
+            let eig: f64 = voi_expected_information_gain(p, cfg.sensitivity, cfg.specificity)
+            let evsi_val: f64 = voi_evsi(p, tv.impact_weight, cfg.sensitivity, cfg.specificity)
+            let k_tok: f64 = tv.estimated_tokens.to_f64() / 1000.0
+            let obs_cost: f64 = k_tok * cost_rate
+            let net_voi: f64 = evsi_val - obs_cost
+            let voi_per_1k: f64 = evsi_val / max_f64(k_tok, 0.001)
+            total_corpus_tokens = total_corpus_tokens + tv.estimated_tokens
+            ranked.push(VoiRankedTarget {
+                target_id: tv.target_id.clone(),
+                path_or_topic: tv.path_or_topic.clone(),
+                posterior_risk_prob: p,
+                entropy_bits: ent,
+                eig_bits: eig,
+                evsi: evsi_val,
+                observation_cost: obs_cost,
+                net_voi: net_voi,
+                voi_per_1k_tokens: voi_per_1k,
+                estimated_tokens: tv.estimated_tokens,
+                impact_weight: tv.impact_weight,
+                observations: tv.observations,
+            })
+        }
+        i = i + 1u64
+    }
+
+    ranked.sort_by(|a: VoiRankedTarget, b: VoiRankedTarget| compare_ranked(a, b))
+
+    let selected: Vec<VoiRankedTarget> = Vec.new<VoiRankedTarget>()
+    let selected_tokens: u64 = 0u64
+    let total_expected_evsi: f64 = 0.0
+    let stopped_by_margin: bool = false
+    let stopped_by_budget: bool = false
+
+    let j: u64 = 0u64
+    while j < ranked.len() {
+        if ranked.get_view(j) is .Some(rv) {
+            if rv.net_voi <= 0.0 {
+                stopped_by_margin = true
+            } else if cfg.budget_tokens > 0u64 && (selected_tokens + rv.estimated_tokens) > cfg.budget_tokens {
+                stopped_by_budget = true
+            } else {
+                selected_tokens = selected_tokens + rv.estimated_tokens
+                total_expected_evsi = total_expected_evsi + rv.evsi
+                selected.push(rv.to_owned())
+            }
+        }
+        j = j + 1u64
+    }
+
+    let skipped_count: u64 = n - selected.len()
+    let stopped_reason: str = if stopped_by_budget {
+        "budget_exhausted"
+    } else if stopped_by_margin {
+        "marginal_voi_below_cost"
+    } else {
+        "all_targets_selected"
+    }
+    let token_reduction_pct: f64 = if total_corpus_tokens > 0u64 {
+        (1.0 - (selected_tokens.to_f64() / total_corpus_tokens.to_f64())) * 100.0
+    } else {
+        0.0
+    }
+
+    VoiAllocationDecision {
+        schema_version: "voi.v1",
+        selected: selected,
+        skipped_count: skipped_count,
+        selected_tokens: selected_tokens,
+        total_corpus_tokens: total_corpus_tokens,
+        token_reduction_pct: token_reduction_pct,
+        total_expected_evsi: total_expected_evsi,
+        stopped_reason: stopped_reason,
+    }
+}
+
+/// Update Beta(alpha, beta) posterior on `observed_id` and propagate attenuated
+/// evidence to its neighbors using a HashDoS-resistant `std.SecureMap` index.
+pub fn voi_update_posterior(
+    mut targets: Vec<VoiTarget>,
+    observed_id: str,
+    hazard_found: bool,
+    neighbor_coupling: f64,
+) {
+    let index: std.SecureMap<str, u64> = new_secure_index_map(
+        0x4f76695f616c6c6fu64,
+        0x6361746f725f7631u64,
+    )
+    let n: u64 = targets.len()
+    let i: u64 = 0u64
+    while i < n {
+        if targets.get_view(i) is .Some(tv) {
+            index.insert(tv.target_id.clone(), i)
+        }
+        i = i + 1u64
+    }
+
+    let obs_opt: Option<u64> = index.get_cloned_str(observed_id)
+    let .Some(obs_idx) = obs_opt else {
+        return
+    }
+
+    let neighbors_copy: Vec<str> = Vec.new<str>()
+    if targets.get_view(obs_idx) is .Some(obs_view) {
+        let updated_obs = obs_view.to_owned()
+        if hazard_found {
+            updated_obs.alpha = updated_obs.alpha + 1.0
+        } else {
+            updated_obs.beta = updated_obs.beta + 1.0
+        }
+        updated_obs.observations = updated_obs.observations + 1u64
+        let nb_len: u64 = updated_obs.neighbors.len()
+        let k: u64 = 0u64
+        while k < nb_len {
+            if updated_obs.neighbors.get_view(k) is .Some(nb_id) {
+                neighbors_copy.push(nb_id.to_owned())
+            }
+            k = k + 1u64
+        }
+        let _replaced: bool = try {
+            let _old = std.Vec.replace(mut targets, obs_idx, move updated_obs)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if !_replaced {
+            return
+        }
+    }
+
+    let coupling: f64 = voi_clamp_f64(neighbor_coupling, 0.0, 1.0)
+    if coupling <= 0.0 {
+        return
+    }
+
+    let j: u64 = 0u64
+    while j < neighbors_copy.len() {
+        if neighbors_copy.get_view(j) is .Some(nb_name) {
+            if index.get_cloned_str(nb_name.to_owned()) is .Some(nb_idx) {
+                if nb_idx != obs_idx {
+                    if targets.get_view(nb_idx) is .Some(nb_view) {
+                        let updated_nb = nb_view.to_owned()
+                        if hazard_found {
+                            updated_nb.alpha = updated_nb.alpha + coupling
+                        } else {
+                            updated_nb.beta = updated_nb.beta + coupling
+                        }
+                        let _nb_replaced: bool = try {
+                            let _old_nb = std.Vec.replace(mut targets, nb_idx, move updated_nb)?
+                            true
+                        } catch {
+                            std.NotFound { .. } => false
+                        }
+                        if !_nb_replaced {
+                            j = j + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+}
+
+/// Serialize a `VoiAllocationDecision` to deterministic JSON.
+pub fn voi_decision_to_json(d: VoiAllocationDecision) -> str {
+    std.json.encode(d)
+}

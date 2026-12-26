@@ -794,13 +794,17 @@ test "live_spawn_breakaway_linux" {
             }
             if mode == "grand_dies_inherited_reader" {
                 // Concurrent inherited reader held open across parent's send('G') while grand
-                // dies early: parent MUST require grandchild-only 'A' ACK and fail with EPIPE (32).
-                let res = try spawn_breakaway(
-                    "/bin/sh",
-                    ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
-                    probe_cwd,
-                )
-                assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 32 })
+                // dies early: parent MUST require grandchild-only 'A' ACK, clear pre-seeded
+                // out_pid[0] to 0, and return EPIPE (32) (normalizing Linux ACK-side ECONNRESET).
+                let prog = std.bytes.of_str("/bin/sh")
+                let packed = pack_args(["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()])?
+                let cwd_bytes = std.bytes.of_str(probe_cwd)
+                let out_pid: Vec<u32> = Vec.filled(1, 99999)
+                let out_err: Vec<i64> = Vec.filled(1, 0)
+                let rc = RawSys.spawn_breakaway(prog, packed, 4, cwd_bytes, mut out_pid, mut out_err)
+                assert rc != 0
+                assert out_pid[0] == 0
+                assert out_err[0] == 32
                 assert !(std.sys.Fs.exists(report_path) ?? true)
                 std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("GRAND_INH_EPIPE"))?
                 return
@@ -962,7 +966,6 @@ exec "$$exe" $${1+"$$@"}
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if_alg.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -995,6 +998,8 @@ static int g_in_grand = 0;
 static int g_after_grand_fork = 0;
 static int g_foreign_cloexec_fd = -1;
 static int g_held_reader_once = 0;
+static int g_held_reader_fd = -1;
+static int g_go_writer_fd = -1;
 static int g_fake_tfm = -1;
 static int g_fake_op = -1;
 static int g_fake_peer = -1;
@@ -1003,13 +1008,6 @@ static char g_obs_path[512];
 static void load_sym(const char *name, void *dst) {
     void *sym = dlsym(RTLD_NEXT, name);
     memcpy(dst, &sym, sizeof(sym));
-}
-
-static void *delayed_close_reader(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    usleep(50000);
-    if (real_close) real_close(fd);
-    return NULL;
 }
 
 __attribute__((constructor))
@@ -1059,17 +1057,14 @@ int socketpair(int domain, int type, int protocol, int sv[2]) {
     int rc = real_socketpair(domain, type, protocol, sv);
     if (rc == 0 && g_grand_dies_inherited_reader && !g_in_mid && !g_in_grand &&
         !g_held_reader_once && domain == AF_UNIX) {
-        /* Simulate a concurrent fork B briefly holding A's go_sock[0] reader
-           open across A's send('G'), then closing it without writing 'A'. */
+        /* Hold a duplicate of go_sock[0] open across parent's send('G') so send('G')
+           deterministically succeeds even after grand died early, then close it inside
+           the send() hook without writing 'A'. */
         g_held_reader_once = 1;
         int dup_r = fcntl(sv[0], F_DUPFD_CLOEXEC, 3);
         if (dup_r < 0) real_exit(92);
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, delayed_close_reader, (void *)(intptr_t)dup_r) != 0) {
-            real_close(dup_r);
-            real_exit(93);
-        }
-        pthread_detach(tid);
+        g_held_reader_fd = dup_r;
+        g_go_writer_fd = sv[1];
     }
     return rc;
 }
@@ -1130,7 +1125,26 @@ ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
         errno = EPIPE;
         return -1;
     }
-    return real_send(sockfd, buf, len, flags);
+    ssize_t rc = real_send(sockfd, buf, len, flags);
+    if (g_grand_dies_inherited_reader && !g_in_mid && !g_in_grand &&
+        g_held_reader_fd >= 0 && sockfd == g_go_writer_fd &&
+        rc == 1 && len == 1 && buf && *(const uint8_t *)buf == 'G') {
+        int saved_errno = errno;
+        if (!real_close) load_sym("close", &real_close);
+        int fd = g_held_reader_fd;
+        g_held_reader_fd = -1;
+        real_close(fd);
+        if (g_obs_path[0] != '\0') {
+            int ofd = open(g_obs_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+            if (ofd >= 0) {
+                static const char obs_msg[] = "CLOSED_AFTER_G_SEND";
+                (void)write(ofd, obs_msg, sizeof(obs_msg) - 1);
+                real_close(ofd);
+            }
+        }
+        errno = saved_errno;
+    }
+    return rc;
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
@@ -1153,6 +1167,7 @@ ssize_t read(int fd, void *buf, size_t count) {
 
 int close(int fd) {
     if (!real_close) load_sym("close", &real_close);
+    if (fd >= 0 && fd == g_go_writer_fd) g_go_writer_fd = -1;
     if (fd >= 0 && fd == g_fake_tfm) g_fake_tfm = -1;
     if (fd >= 0 && fd == g_fake_op) {
         g_fake_op = -1;
@@ -1216,6 +1231,7 @@ void _exit(int status) {
         let grand_early_out = td.join("grand_early_ok.txt")?
         let grand_inh_marker = td.join("grand_inh_orphan.marker")?
         let grand_inh_out = td.join("grand_inh_ok.txt")?
+        let grand_inh_obs = td.join("grand_inh_obs.txt")?
         let fault_driver = td.join("linux_fault_driver.sh")?
         let fault_src = """
 #!/bin/sh
@@ -1236,7 +1252,8 @@ ge_marker="$$3"
 ge_out="$$4"
 gi_marker="$$5"
 gi_out="$$6"
-shift 6
+gi_obs="$$7"
+shift 7
 cc_bin=""
 for cand in "$${CC:-}" cc gcc clang; do
   if [ -n "$$cand" ] && command -v "$$cand" >/dev/null 2>&1; then
@@ -1245,16 +1262,16 @@ for cand in "$${CC:-}" cc gcc clang; do
   fi
 done
 [ -n "$$cc_bin" ]
-"$$cc_bin" -shared -fPIC -O2 -o "$$so" "$$src" -ldl -lpthread
+"$$cc_bin" -shared -fPIC -O2 -o "$$so" "$$src" -ldl
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_ok FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_ok_out" "$$exe" $${1+"$$@"}
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_short_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_short_out" "$$exe" $${1+"$$@"}
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_neg_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_neg_out" "$$exe" $${1+"$$@"}
-LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_OBS_OUT="$$km_obs" FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_OBS_OUT="$$km_obs" FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
 sleep 0.2
 [ ! -e "$$km_marker" ]
-LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_early FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$ge_marker" FP_SYS_FFI_PROBE_OUT="$$ge_out" "$$exe" $${1+"$$@"}
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_early FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$ge_marker" FP_SYS_FFI_PROBE_OUT="$$ge_out" "$$exe" $${1+"$$@"}
 [ ! -e "$$ge_marker" ]
-LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_inherited_reader FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$gi_marker" FP_SYS_FFI_PROBE_OUT="$$gi_out" "$$exe" $${1+"$$@"}
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_inherited_reader FP_SYS_FFI_OBS_OUT="$$gi_obs" FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$gi_marker" FP_SYS_FFI_PROBE_OUT="$$gi_out" "$$exe" $${1+"$$@"}
 [ ! -e "$$gi_marker" ]
 """
         std.sys.write_text(fault_driver, fault_src)?
@@ -1275,6 +1292,7 @@ LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_inherited_reader FP_SYS_FFI_P
         fault_cmd.args.push(grand_early_out.clone())
         fault_cmd.args.push(grand_inh_marker)
         fault_cmd.args.push(grand_inh_out.clone())
+        fault_cmd.args.push(grand_inh_obs.clone())
         for i in 0..orig_args.len() {
             fault_cmd.args.push(orig_args[i].clone())
         }
@@ -1287,6 +1305,7 @@ LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_inherited_reader FP_SYS_FFI_P
         assert (std.sys.Fs.read_text(kill_mid_obs)?).trim() == "CLOSED_BEFORE_WAIT"
         assert (std.sys.Fs.read_text(grand_early_out)?).trim() == "GRAND_EARLY_EPIPE"
         assert (std.sys.Fs.read_text(grand_inh_out)?).trim() == "GRAND_INH_EPIPE"
+        assert (std.sys.Fs.read_text(grand_inh_obs)?).trim() == "CLOSED_AFTER_G_SEND"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
         let no_shebang = td.join("no_shebang_script")?

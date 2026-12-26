@@ -669,7 +669,9 @@ int32_t fp_sys_spawn_breakaway(
             int ack_err = (rn_ack < 0) ? errno : 0;
             if (rn_ack != (ssize_t)sizeof(ack) || ack != 'A') {
                 mid_ok = 0;
-                pre_err = (rn_ack < 0 && ack_err) ? ack_err : EPIPE;
+                /* Linux af_unix.c sets ECONNRESET when the last peer closes with 'G'
+                   unread; normalize ACK-side ECONNRESET to EPIPE. */
+                pre_err = (rn_ack < 0 && ack_err && ack_err != ECONNRESET) ? ack_err : EPIPE;
             }
         }
     }

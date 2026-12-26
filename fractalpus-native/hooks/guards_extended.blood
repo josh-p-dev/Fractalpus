@@ -284,7 +284,23 @@ priv fn ge_normalize_path_lower(raw_path: str, cwd: str) -> str {
         continue(i + 1)
     }
     let s0 = slash_out.to_str() ?? ""
-    let combined: str = if !cwd.is_empty() && !is_abs_path(s0) && !s0.starts_with("/") {
+    let combined: str = if !cwd.is_empty() && is_drive_relative_path(s0) {
+        let cwd_clean = ge_strip_win_device_prefix(ge_trim(cwd))
+        let cb = std.bytes.Bytes.with_capacity(cwd_clean.len())
+        loop (j: u64 = 0) {
+            if j >= cwd_clean.len() { break }
+            let ch = cwd_clean.byte(j)
+            cb.push_byte(if ch == 92 { 47 } else { ascii_lower_byte(ch) })
+            continue(j + 1)
+        }
+        let cstr = cb.to_str() ?? ""
+        if cstr.len() >= 3 && cstr.byte(0) == s0.byte(0) && cstr.byte(1) == 58 && cstr.byte(2) == 47 {
+            let tail = ge_slice(s0, 2, s0.len())
+            if tail.is_empty() { cstr } else { "$cstr/$tail" }
+        } else {
+            s0
+        }
+    } else if !cwd.is_empty() && !is_abs_path(s0) && !s0.starts_with("/") {
         let cwd_clean = ge_strip_win_device_prefix(ge_trim(cwd))
         let cb = std.bytes.Bytes.with_capacity(cwd_clean.len())
         loop (j: u64 = 0) {
@@ -305,22 +321,30 @@ priv fn ge_normalize_path_lower(raw_path: str, cwd: str) -> str {
     let stack: Vec<str> = []
     loop (idx: u64 = 0) {
         if idx >= raw_segs.len() { break }
-        let seg = ge_strip_trailing_dots_spaces(raw_segs[idx])
-        if seg.is_empty() || seg == "." {
+        // Resolve dot segments before Win32 suffix cleanup can erase them.
+        let raw = ge_trim(raw_segs[idx])
+        if raw.is_empty() || raw == "." {
             continue(idx + 1)
         }
-        if seg == ".." {
-            if !stack.is_empty() {
+        if raw == ".." {
+            if stack.is_empty() || stack[stack.len() - 1] == ".." {
+                if !leading_slash && !leading_unc {
+                    stack.push("..")
+                }
+            } else {
                 let last_idx = stack.len() - 1
                 let last_seg = stack[last_idx]
                 let is_drive = last_seg.len() == 2 && is_ascii_alpha(last_seg.byte(0)) && last_seg.byte(1) == 58
-                if !is_drive {
+                if !is_drive && !(leading_unc && stack.len() <= 2) {
                     stack.truncate(last_idx)
                 }
             }
             continue(idx + 1)
         }
-        stack.push(move seg)
+        let seg = ge_strip_trailing_dots_spaces(raw)
+        if !seg.is_empty() {
+            stack.push(move seg)
+        }
         continue(idx + 1)
     }
     let out = std.bytes.Bytes.new()
@@ -410,7 +434,7 @@ priv fn ge_find_args_object(root: std.SecureMap<str, std.json.Value>) -> Option<
             }
         }
     }
-    let keys = ["tool_input", "input", "parameters", "args"]
+    let keys = ["tool_input", "input", "parameters", "args", "arguments"]
     for k in keys {
         if root.get_view_str(k) is .Some(v) {
             if v.is_object() {
@@ -493,6 +517,31 @@ priv fn ge_is_non_exec_segment(seg_tokens: Vec<str>) -> bool {
         || base == "pytest"
 }
 
+priv fn ge_is_env_assignment_tok(t: str) -> bool {
+    if t.starts_with("$$env:") {
+        return true
+    }
+    if ge_contains_byte(t, 61) && !t.starts_with("-") && !t.starts_with("/") && !t.starts_with("\\") {
+        let eq_pos: u64 = loop (k: u64 = 0) {
+            if k >= t.len() { break 0 }
+            if t.byte(k) == 61 { break k }
+            continue(k + 1)
+        }
+        if eq_pos > 0 {
+            let lhs = ge_slice(t, 0, eq_pos)
+            return loop (j: u64 = 0) {
+                if j >= lhs.len() { break true }
+                let ch = lhs.byte(j)
+                if !is_word_byte(ch) && ch != 36 && ch != 58 {
+                    break false
+                }
+                continue(j + 1)
+            }
+        }
+    }
+    false
+}
+
 priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
     let n = tokens.len()
     let i: u64 = 0
@@ -502,27 +551,100 @@ priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
             i += 1
             continue
         }
-        if t.starts_with("$$env:") || (ge_contains_byte(t, 61) && !t.starts_with("-") && !t.starts_with("/") && !t.starts_with("\\")) {
-            let eq_pos: u64 = loop (k: u64 = 0) {
-                if k >= t.len() { break 0 }
-                if t.byte(k) == 61 { break k }
-                continue(k + 1)
-            }
-            if eq_pos > 0 {
-                let lhs = ge_slice(t, 0, eq_pos)
-                let lhs_ok: bool = loop (j: u64 = 0) {
-                    if j >= lhs.len() { break true }
-                    let ch = lhs.byte(j)
-                    if !is_word_byte(ch) && ch != 36 && ch != 58 {
-                        break false
-                    }
-                    continue(j + 1)
+        if ge_is_env_assignment_tok(t) {
+            i += 1
+            continue
+        }
+        let base = cmd_basename(t)
+        if base == "env" {
+            i += 1
+            while i < n {
+                let et = ge_trim(strip_shell_quotes(tokens[i]))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
                 }
-                if lhs_ok {
+                if et == "-u" || et == "-C" || et == "-S" || elo == "--unset" || elo == "--chdir" || elo == "--split-string" {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") {
                     i += 1
                     continue
                 }
+                if ge_is_env_assignment_tok(et) {
+                    i += 1
+                    continue
+                }
+                break
             }
+            continue
+        }
+        if base == "command" || base == "exec" || base == "nohup" || base == "time" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if base == "exec" && wt == "-a" {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "nice" || base == "stdbuf" || base == "sudo" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if (base == "nice" && (wt == "-n" || wt == "--adjustment"))
+                    || (base == "stdbuf" && (wt == "-i" || wt == "-o" || wt == "-e"))
+                    || (base == "sudo" && (wt == "-u" || wt == "-g" || wt == "-C" || wt == "-p" || wt == "-h"))
+                {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "timeout" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if wt == "-s" || wt == "-k" || wt == "--signal" || wt == "--kill-after" {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                // Skip duration argument
+                i += 1
+                break
+            }
+            continue
         }
         break
     }
@@ -929,73 +1051,142 @@ priv fn ge_is_short_flag_with_f(tok: str) -> bool {
     }
 }
 
-priv fn ge_check_git_push_safe(args: Vec<str>, start_idx: u64) -> Option<str> {
-    let n = args.len()
+priv struct GeGitPush {
+    pos_args: Vec<str>,
+    has_delete: bool,
+    has_mirror_or_prune: bool,
+    violation: Option<str>,
+}
+
+priv fn ge_parse_git_push(args: Vec<str>, start_idx: u64) -> GeGitPush {
+    let positional: Vec<str> = []
+    let repo = ""
+    let has_delete = false
+    let has_mirror_or_prune = false
     let after_dd = false
-    loop (i: u64 = start_idx) {
-        if i >= n { break .None }
-        let raw = strip_shell_quotes(args[i])
-        let low = ascii_lower(ge_trim(raw))
+    let violation: Option<str> = loop (i: u64 = start_idx) {
+        if i >= args.len() { break .None }
+        let raw = ge_trim(strip_shell_quotes(args[i]))
+        let low = ascii_lower(raw)
         if !after_dd && low == "--" {
             after_dd = true
             continue(i + 1)
         }
-        if !after_dd {
+        if !after_dd && low.starts_with("-") {
+            if low == "--repo" || low == "--receive-pack" || low == "--exec" || raw == "-o" || low == "--push-option" {
+                if i + 1 >= args.len() { break .Some("missing value for $raw") }
+                if low == "--repo" {
+                    repo = ascii_lower(ge_trim(strip_shell_quotes(args[i + 1])))
+                    if repo.is_empty() { break .Some("empty --repo") }
+                }
+                continue(i + 2)
+            }
+            if low.starts_with("--repo=") {
+                repo = ascii_lower(ge_slice(raw, 7, raw.len()))
+                if repo.is_empty() { break .Some("empty --repo") }
+                continue(i + 1)
+            }
+            // --signed[=mode] has no separate required argument. An attached
+            // -o value is data, even when it contains the letter f.
+            if low == "--signed" || low.starts_with("--signed=") || raw.starts_with("-o") {
+                continue(i + 1)
+            }
             if low == "--force" || low == "--force-with-lease" || low == "--force-if-includes"
                 || low.starts_with("--force-with-lease=") || low.starts_with("--force-if-includes=")
                 || low == "-f" || ge_is_short_flag_with_f(low)
             {
                 break .Some("force push flag is forbidden ($raw)")
             }
-            if low == "--no-verify" {
-                break .Some("--no-verify is forbidden")
+            if low == "--no-verify" { break .Some("--no-verify is forbidden") }
+            if low == "--delete" || raw == "-d" { has_delete = true }
+            if low == "--mirror" || low == "--prune" || low == "--all" || low == "--tags" {
+                has_mirror_or_prune = true
             }
+            continue(i + 1)
         }
-        if !low.starts_with("-") {
-            if low.starts_with("+") {
-                break .Some("force refspec (+ref) is forbidden ($raw)")
-            }
-            if ge_is_protected_branch_ref(low) {
-                break .Some("direct push to protected branch is forbidden ($raw)")
-            }
-        }
+        positional.push(move low)
         continue(i + 1)
+    }
+    // Normalize --repo to the same remote slot as a positional repository.
+    if !repo.is_empty() {
+        let with_repo: Vec<str> = [repo]
+        for arg in positional {
+            with_repo.push(arg.clone())
+        }
+        return GeGitPush {
+            pos_args: with_repo,
+            has_delete: has_delete,
+            has_mirror_or_prune: has_mirror_or_prune,
+            violation: violation,
+        }
+    }
+    GeGitPush {
+        pos_args: positional,
+        has_delete: has_delete,
+        has_mirror_or_prune: has_mirror_or_prune,
+        violation: violation,
     }
 }
 
+priv fn ge_check_git_push_safe(push: GeGitPush) -> Option<str> {
+    if push.violation is .Some(why) { return .Some(why.clone()) }
+    // With explicit refs, slot zero is the repository (including --repo).
+    // Retain the conservative check for a lone positional argument.
+    let first: u64 = if push.pos_args.len() > 1 { 1 } else { 0 }
+    loop (idx: u64 = first) {
+        if idx >= push.pos_args.len() { break .None }
+        let refspec = push.pos_args[idx]
+        if refspec.starts_with("+") {
+            break .Some("force refspec (+ref) is forbidden ($refspec)")
+        }
+        // Check the destination even when the source before ':' is empty.
+        if ge_is_protected_branch_ref(refspec) {
+            break .Some("direct push to protected branch is forbidden ($refspec)")
+        }
+        continue(idx + 1)
+    }
+}
+
+priv fn ge_is_cos_release_ref(refspec: str) -> bool {
+    refspec.starts_with("v") || refspec.starts_with("refs/tags/v")
+        || refspec.starts_with("release/") || refspec.starts_with("chore/release-")
+}
+
+priv fn ge_is_tag_ref(refspec: str) -> bool {
+    let r = if refspec.starts_with(":") { ge_slice(refspec, 1, refspec.len()) } else { refspec.clone() }
+    r.starts_with("refs/tags/") || (r.starts_with("v") && r.len() >= 2 && is_ascii_digit(r.byte(1)))
+}
+
 priv fn ge_is_allowed_cos_git_push(args: Vec<str>, start_idx: u64) -> bool {
-    if ge_check_git_push_safe(args, start_idx) is .Some(_) {
-        return false
-    }
-    let pos_args: Vec<str> = []
-    let has_delete = false
-    loop (i: u64 = start_idx) {
-        if i >= args.len() { break }
-        let low = ascii_lower(ge_trim(strip_shell_quotes(args[i])))
-        if low == "--delete" || low == "-d" {
-            has_delete = true
-            continue(i + 1)
+    let push = ge_parse_git_push(args, start_idx)
+    if push.has_mirror_or_prune { return false }
+    if ge_check_git_push_safe(push) is .Some(_) { return false }
+    let pos_args = push.pos_args
+    if pos_args.len() < 2 || pos_args[0] != "origin" { return false }
+    loop (idx: u64 = 1) {
+        if idx >= pos_args.len() { break true }
+        let refspec = pos_args[idx]
+        if refspec.is_empty() || refspec.starts_with(":") { break false }
+        if push.has_delete {
+            if ge_is_protected_branch_ref(refspec) || ge_is_tag_ref(refspec) { break false }
+            // Also reject refspec with ':' under --delete
+            if ge_contains_byte(refspec, 58) { break false }
+        } else {
+            if !ge_is_cos_release_ref(refspec) { break false }
+            // A release source cannot grant access to an unrelated destination.
+            loop (j: u64 = 0) {
+                if j >= refspec.len() { break }
+                if refspec.byte(j) == 58 {
+                    let dst = ge_slice(refspec, j + 1, refspec.len())
+                    if dst.is_empty() || !ge_is_cos_release_ref(dst) {
+                        return false
+                    }
+                }
+                continue(j + 1)
+            }
         }
-        if low.starts_with("-") {
-            continue(i + 1)
-        }
-        pos_args.push(move low)
-        continue(i + 1)
+        continue(idx + 1)
     }
-    if pos_args.len() < 2 {
-        return false
-    }
-    let refspec = pos_args[1]
-    if refspec.starts_with("v") || refspec.starts_with("refs/tags/v") {
-        return true
-    }
-    if refspec.starts_with("release/") || refspec.starts_with("chore/release-") {
-        return true
-    }
-    if has_delete && !ge_is_protected_branch_ref(refspec) {
-        return true
-    }
-    false
 }
 
 priv fn ge_is_cos_nav_or_read_cmd(base: str) -> bool {
@@ -1088,19 +1279,7 @@ priv fn ge_is_cos_segment_allowed(seg: str) -> bool {
         return false
     }
     if base == "git" {
-        let gi = start + 1
-        while gi < tk.tokens.len() {
-            let gt = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
-            if gt == "-c" || gt == "-C" {
-                gi += 2
-                continue
-            }
-            if tk.tokens[gi] == "-C" || tk.tokens[gi] == "-c" {
-                gi += 2
-                continue
-            }
-            break
-        }
+        let gi = ge_git_subcommand_index(tk.tokens, start)
         if gi >= tk.tokens.len() {
             return false
         }
@@ -1656,6 +1835,9 @@ priv fn ge_target_has_valid_unlock(
 ) -> GeUnlockState needs { std.sys.Fs, std.sys.Clock } {
     // Always use trusted wall clock; never trust caller-supplied JSON `now_utc`.
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    if now_ts.ns < 0 {
+        return GeUnlockState { unlocked: false, saw_corrupt: true }
+    }
     let saw_corrupt = false
     let root_keys = ["contractUnlock", "contract_unlock"]
     for rk in root_keys {
@@ -1732,6 +1914,18 @@ priv fn ge_is_pinned_by_any_manifest(target_raw: str, norm_target: str, cwd: str
     }
 }
 
+priv fn ge_is_ambiguous_drive_relative(fp: str, cwd: str) -> bool {
+    let trimmed = ge_strip_win_device_prefix(ge_trim(fp))
+    if !is_drive_relative_path(trimmed) {
+        return false
+    }
+    let cwd_norm = ge_normalize_path_lower(cwd, "")
+    !(cwd_norm.len() >= 3
+        && cwd_norm.byte(0) == ascii_lower_byte(trimmed.byte(0))
+        && cwd_norm.byte(1) == 58
+        && cwd_norm.byte(2) == 47)
+}
+
 priv fn ge_check_contract_lock(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
@@ -1745,6 +1939,12 @@ priv fn ge_check_contract_lock(
         return dec
     }
     for fp in event.file_paths {
+        if ge_is_ambiguous_drive_relative(fp, event.cwd) {
+            return deny_decision(
+                "contract_lock_drive_relative_ambiguous",
+                "[CONTRACT-LOCK] Ambiguous Windows drive-relative path '$fp' rejected (fail-closed); use canonical workspace-relative or absolute path.",
+            )
+        }
         let norm_t = ge_normalize_path_lower(fp, event.cwd)
         if norm_t.is_empty() {
             continue
@@ -1779,6 +1979,239 @@ priv fn ge_load_fractalpus_cfg(cwd: str) -> Option<std.SecureMap<str, std.json.V
     ge_read_json_file_map(p2)
 }
 
+priv struct GeGitDirs {
+    git_dir: str,
+    common_dir: str,
+}
+
+priv fn ge_resolve_git_dirs(cwd: str) -> Option<GeGitDirs> needs { std.sys.Fs } {
+    if cwd.is_empty() { return .None }
+    let dot_git = join_path(cwd, ".git")
+    let git_dir = dot_git.clone()
+    // Linked worktrees use a `.git` file containing `gitdir: <path>`.
+    if fs_read_text(dot_git) is .Some(raw_dot) {
+        let line = ge_trim(raw_dot)
+        let lo = ascii_lower(line)
+        if lo.starts_with("gitdir:") {
+            let target = ge_trim(ge_slice(line, 7, line.len()))
+            if target.is_empty() { return .None }
+            git_dir = if is_abs_path(target) {
+                target
+            } else {
+                join_path(cwd, target)
+            }
+        }
+    }
+    let common_dir = git_dir.clone()
+    if fs_read_text(join_path(git_dir, "commondir")) is .Some(raw_common) {
+        let cline = ge_trim(raw_common)
+        if !cline.is_empty() {
+            common_dir = if is_abs_path(cline) {
+                cline
+            } else {
+                join_path(git_dir, cline)
+            }
+        }
+    }
+    .Some(GeGitDirs { git_dir: git_dir, common_dir: common_dir })
+}
+
+priv fn ge_is_hex_sha(s: str) -> bool {
+    if s.len() < 7 { return false }
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        if !ge_is_hex_byte(s.byte(i)) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_lookup_packed_ref(packed_path: str, ref_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_text(packed_path) else { return .None }
+    for line in raw.lines() {
+        let t = ge_trim(line)
+        if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+        let sp: u64 = loop (k: u64 = 0) {
+            if k >= t.len() { break 0 }
+            if t.byte(k) == 32 || t.byte(k) == 9 { break k }
+            continue(k + 1)
+        }
+        if sp >= 7 && sp + 1 < t.len() {
+            let sha = ge_slice(t, 0, sp)
+            let name = ge_trim(ge_slice(t, sp + 1, t.len()))
+            if name == ref_path && ge_is_hex_sha(sha) {
+                return .Some(sha)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ge_read_git_head_raw(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(cwd) else { return .None }
+    let .Some(raw) = fs_read_text(join_path(dirs.git_dir, "HEAD")) else { return .None }
+    let ht = ge_trim(raw)
+    if ht.is_empty() { .None } else { .Some(ht) }
+}
+
+priv fn ge_resolve_git_head_sha(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(cwd) else { return .None }
+    let .Some(raw) = fs_read_text(join_path(dirs.git_dir, "HEAD")) else { return .None }
+    let ht = ge_trim(raw)
+    if ht.starts_with("ref: ") {
+        let ref_path = ge_trim(ge_slice(ht, 5, ht.len()))
+        if !ref_path.starts_with("refs/") || ref_path.contains("..") || ref_path.contains("\\") || ref_path.contains(":") {
+            return .None
+        }
+        if fs_read_text(join_path(dirs.git_dir, ref_path)) is .Some(content) {
+            let sha = ge_trim(content)
+            if ge_is_hex_sha(sha) { return .Some(sha) }
+        }
+        if dirs.common_dir != dirs.git_dir {
+            if fs_read_text(join_path(dirs.common_dir, ref_path)) is .Some(content2) {
+                let sha2 = ge_trim(content2)
+                if ge_is_hex_sha(sha2) { return .Some(sha2) }
+            }
+        }
+        if ge_lookup_packed_ref(join_path(dirs.common_dir, "packed-refs"), ref_path) is .Some(psha) {
+            return .Some(psha)
+        }
+        if dirs.common_dir != dirs.git_dir {
+            if ge_lookup_packed_ref(join_path(dirs.git_dir, "packed-refs"), ref_path) is .Some(psha2) {
+                return .Some(psha2)
+            }
+        }
+        return .None
+    }
+    if ge_is_hex_sha(ht) { .Some(ht) } else { .None }
+}
+
+priv struct GeMergeTarget {
+    pr_number: Option<str>,
+    repo: str,
+}
+
+priv fn ge_extract_pr_merge_target(tokens: Vec<str>, merge_idx: u64) -> GeMergeTarget {
+    let after_dd = false
+    let cmd_repo = ""
+    let pr_num: Option<str> = .None
+    loop (i: u64 = merge_idx + 1) {
+        if i >= tokens.len() { break }
+        let tok = ge_trim(strip_shell_quotes(tokens[i]))
+        if !after_dd && tok.starts_with("-") {
+            if tok == "--" {
+                after_dd = true
+                continue(i + 1)
+            }
+            if tok == "-R" || tok == "--repo" {
+                if i + 1 < tokens.len() {
+                    cmd_repo = ascii_lower(ge_trim(strip_shell_quotes(tokens[i + 1])))
+                }
+                continue(i + 2)
+            }
+            if tok.starts_with("--repo=") {
+                cmd_repo = ascii_lower(ge_trim(ge_slice(tok, 7, tok.len())))
+                continue(i + 1)
+            }
+            if tok == "-t" || tok == "--subject"
+                || tok == "-b" || tok == "--body" || tok == "-F" || tok == "--body-file"
+                || tok == "--match-head-commit" || tok == "--author-email"
+            {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if pr_num is .None {
+            let pull_start: u64 = loop (j: u64 = 0) {
+                if j >= tok.len() { break 0 }
+                if ge_starts_with_at_exact(tok, j, "/pull/") { break j + 6 }
+                continue(j + 1)
+            }
+            // Also extract owner/repo from https://github.com/owner/repo/pull/N
+            if pull_start > 6 && cmd_repo.is_empty() {
+                let lo_tok = ascii_lower(tok)
+                if lo_tok.starts_with("https://github.com/") && pull_start > 19 + 6 {
+                    cmd_repo = ge_slice(lo_tok, 19, pull_start - 6)
+                }
+            }
+            let start: u64 = if pull_start == 0 && tok.starts_with("#") { 1 } else { pull_start }
+            let end: u64 = loop (j: u64 = start) {
+                if j >= tok.len() || !is_ascii_digit(tok.byte(j)) { break j }
+                continue(j + 1)
+            }
+            if start < end && (pull_start > 0 || end == tok.len()) {
+                pr_num = .Some(ge_slice(tok, start, end))
+            }
+        }
+        continue(i + 1)
+    }
+    GeMergeTarget { pr_number: pr_num, repo: cmd_repo }
+}
+
+priv fn ge_validate_pr_receipt(
+    rec: std.SecureMap<str, std.json.Value>,
+    cwd: str,
+    target: GeMergeTarget,
+    is_merge: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let decision = ascii_lower(ge_trim(map_get_str(rec, "decision")))
+    if map_get_bool(rec, "blocked") || decision == "block" || decision == "deny"
+        || decision == "fail" || decision == "failed" || decision == "error"
+    {
+        return .Some("receipt indicates a failed or blocked verification")
+    }
+    if !map_get_bool(rec, "passed") {
+        return .Some("receipt requires boolean passed=true")
+    }
+    if !map_get_bool(rec, "verified") {
+        if is_merge || rec.get_view_str("verified") is .Some(_) || (decision != "allow" && decision != "pass") {
+            return .Some("receipt lacks affirmative verification")
+        }
+    }
+    let .Some(head) = ge_resolve_git_head_sha(cwd) else {
+        return .Some("unable to resolve current git HEAD SHA (fail-closed)")
+    }
+    let head_lo = ascii_lower(head)
+    let has_sha = false
+    let sha_keys = ["head_sha", "sha", "commit_sha"]
+    for key in sha_keys {
+        let sha = ascii_lower(ge_trim(map_get_str(rec, key)))
+        if sha.is_empty() { continue }
+        has_sha = true
+        if head_lo != sha && !(sha.len() >= 7 && head_lo.starts_with(sha)) {
+            return .Some("receipt commit does not match HEAD")
+        }
+    }
+    if !has_sha { return .Some("receipt is missing a commit SHA") }
+    let rec_repo = ascii_lower(ge_trim(first_non_empty(map_get_str(rec, "repo"), map_get_str(rec, "repository"))))
+    if !target.repo.is_empty() && (rec_repo.is_empty() || rec_repo != target.repo) {
+        return .Some("receipt repository '$rec_repo' does not match '${target.repo}'")
+    }
+    if is_merge {
+        let .Some(cmd_pr) = target.pr_number else {
+            return .Some("missing PR number in gh pr merge command")
+        }
+        let pr_keys = ["pr_number", "pr"]
+        let matched_pr = false
+        for key in pr_keys {
+            if rec.get_view_str(key) is .Some(value) {
+                let pr = if value.as_str_view() is .Some(sv) {
+                    ge_trim(sv.to_owned())
+                } else if value.as_u64() is .Some(num) {
+                    topo_u64_to_str(num)
+                } else {
+                    return .Some("invalid receipt PR number")
+                }
+                if pr != cmd_pr { return .Some("receipt does not match PR #$cmd_pr") }
+                matched_pr = true
+            }
+        }
+        if !matched_pr {
+            return .Some("receipt is missing PR identity for PR #$cmd_pr")
+        }
+    }
+    .None
+}
+
 priv fn ge_check_pr_verify_gate(
     _root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
@@ -1787,10 +2220,12 @@ priv fn ge_check_pr_verify_gate(
     if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
         return allow_decision()
     }
-    let scrubbed = ge_scrub_msg_flags(event.command_line)
+    // Inspect original tokens. The generic message scrubber treats -m as a
+    // value-taking option, but gh pr merge -m 42 selects merge mode for PR 42.
     let is_pr_create = false
-    let is_pr_merge = false
-    let segs = ge_split_cmd_segments(scrubbed)
+    let create_repo = ""
+    let merge_targets: Vec<GeMergeTarget> = []
+    let segs = ge_split_cmd_segments(event.command_line)
     for seg in segs {
         let tk = tokenize_shell_segment(seg)
         if !tk.ok || tk.tokens.is_empty() {
@@ -1804,44 +2239,47 @@ priv fn ge_check_pr_verify_gate(
                 let t2 = ascii_lower(strip_shell_quotes(tk.tokens[ti + 1]))
                 if t1 == "pr" && t2 == "create" {
                     is_pr_create = true
+                    let ct = ge_extract_pr_merge_target(tk.tokens, ti + 1)
+                    if !ct.repo.is_empty() { create_repo = ct.repo }
                     break
                 }
                 if t1 == "pr" && t2 == "merge" {
-                    is_pr_merge = true
+                    merge_targets.push(ge_extract_pr_merge_target(tk.tokens, ti + 1))
                     break
                 }
                 continue(ti + 1)
             }
         }
     }
+    let is_pr_merge = !merge_targets.is_empty()
     if !is_pr_create && !is_pr_merge {
         return allow_decision()
     }
-    let require_merge_receipt = false
+    // Fail-closed default: require verified receipts for BOTH create and merge unless explicitly disabled.
+    let require_create_receipt = true
+    let require_merge_receipt = true
     if ge_load_fractalpus_cfg(event.cwd) is .Some(cfg) {
-        if cfg.get_view_str("pr_verify_gate") is .Some(pg) {
-            if pg.is_object() {
-                if !val_get_bool_or(pg, "enabled", true) {
-                    return allow_decision()
+        let sections = ["pr_verify_gate", "bon_mav"]
+        for section in sections {
+            if cfg.get_view_str(section) is .Some(pg) {
+                if !pg.is_object() { continue }
+                if !val_get_bool_or(pg, "enabled", true) { return allow_decision() }
+                if pg.get_view("require_create_receipt") is .Some(v) {
+                    if v.as_bool() is .Some(b) { require_create_receipt = b }
                 }
-                if val_get_bool_or(pg, "require_merge_receipt", false)
-                    || val_get_bool_or(pg, "block_unverified_merge", false)
-                    || val_get_bool_or(pg, "require_receipt", false)
-                {
-                    require_merge_receipt = true
+                if pg.get_view("require_merge_receipt") is .Some(v) {
+                    if v.as_bool() is .Some(b) { require_merge_receipt = b }
                 }
-            }
-        }
-        if cfg.get_view_str("bon_mav") is .Some(bm) {
-            if bm.is_object() {
-                if !val_get_bool_or(bm, "enabled", true) {
-                    return allow_decision()
+                if pg.get_view("require_receipt") is .Some(v) {
+                    if v.as_bool() is .Some(b) {
+                        require_create_receipt = b
+                        require_merge_receipt = b
+                    }
                 }
-                if val_get_bool_or(bm, "require_merge_receipt", false)
-                    || val_get_bool_or(bm, "block_unverified_merge", false)
-                    || val_get_bool_or(bm, "require_receipt", false)
-                {
-                    require_merge_receipt = true
+                if pg.get_view("block_unverified_merge") is .Some(v) {
+                    if v.as_bool() is .Some(b) && b {
+                        require_merge_receipt = true
+                    }
                 }
             }
         }
@@ -1849,9 +2287,7 @@ priv fn ge_check_pr_verify_gate(
     let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
     if is_pr_create {
         if !event.cwd.is_empty() {
-            let head_path = join_path(event.cwd, ".git/HEAD")
-            if fs_read_text(head_path) is .Some(head_raw) {
-                let ht = ge_trim(head_raw)
+            if ge_read_git_head_raw(event.cwd) is .Some(ht) {
                 if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
                     return deny_decision(
                         "pr_verify_gate_main_branch",
@@ -1867,51 +2303,35 @@ priv fn ge_check_pr_verify_gate(
                 "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
             )
         }
-        if fs_exists(receipt_path) {
-            let .Some(rec) = ge_read_json_file_map(receipt_path) else {
-                return deny_decision(
-                    "pr_verify_gate_receipt",
-                    "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json (fail-closed).",
-                )
-            }
-            let dec_lo = ascii_lower(ge_trim(map_get_str(rec, "decision")))
-            let passed_false = if rec.get_view_str("passed") is .Some(pv) {
-                match pv.as_bool() { .Some(b) => !b, .None => false }
-            } else { false }
-            if map_get_bool(rec, "blocked") || dec_lo == "block" || dec_lo == "deny" || passed_false {
-                return deny_decision(
-                    "pr_verify_gate_receipt",
-                    "[PR-VERIFY-GATE] .ops/pr_verify_receipt.json indicates blocked/failed verification.",
-                )
-            }
-        }
     }
-    if is_pr_merge {
-        if fs_exists(receipt_path) {
-            let .Some(rec) = ge_read_json_file_map(receipt_path) else {
-                return deny_decision(
-                    "pr_verify_gate_merge",
-                    "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json blocks `gh pr merge`.",
-                )
-            }
-            let dec_lo = ascii_lower(ge_trim(map_get_str(rec, "decision")))
-            let passed_false = if rec.get_view_str("passed") is .Some(pv) {
-                match pv.as_bool() { .Some(b) => !b, .None => false }
-            } else { false }
-            let verified_false = if rec.get_view_str("verified") is .Some(vv) {
-                match vv.as_bool() { .Some(b) => !b, .None => false }
-            } else { false }
-            if map_get_bool(rec, "blocked") || dec_lo == "block" || dec_lo == "deny" || passed_false || verified_false {
-                return deny_decision(
-                    "pr_verify_gate_merge",
-                    "[PR-VERIFY-GATE] .ops/pr_verify_receipt.json indicates blocked/unverified PR; `gh pr merge` denied.",
-                )
-            }
-        } else if require_merge_receipt {
+    if !fs_exists(receipt_path) {
+        if is_pr_create && require_create_receipt {
+            return deny_decision(
+                "pr_verify_gate_create_missing",
+                "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr create`.",
+            )
+        }
+        if is_pr_merge && require_merge_receipt {
             return deny_decision(
                 "pr_verify_gate_merge_missing",
                 "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr merge`.",
             )
+        }
+        return allow_decision()
+    }
+    let .Some(rec) = ge_read_json_file_map(receipt_path) else {
+        let code = if is_pr_create { "pr_verify_gate_receipt" } else { "pr_verify_gate_merge" }
+        return deny_decision(code, "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
+    }
+    if is_pr_create {
+        let ct = GeMergeTarget { pr_number: .None, repo: create_repo }
+        if ge_validate_pr_receipt(rec, event.cwd, ct, false) is .Some(why) {
+            return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] PR creation denied because $why.")
+        }
+    }
+    for target in merge_targets {
+        if ge_validate_pr_receipt(rec, event.cwd, target, true) is .Some(why) {
+            return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
         }
     }
     allow_decision()
@@ -1920,6 +2340,75 @@ priv fn ge_check_pr_verify_gate(
 // ============================================================================
 // 6. Guard 5: Narrowed SmartScript Ad-Hoc Guard
 // ============================================================================
+
+priv fn ge_git_subcommand_index(tokens: Vec<str>, git_idx: u64) -> u64 {
+    loop (i: u64 = git_idx + 1) {
+        if i >= tokens.len() { break tokens.len() }
+        let raw = strip_shell_quotes(tokens[i])
+        let lo = ascii_lower(raw)
+        if raw == "-C" || lo == "-c" || lo == "--git-dir" || lo == "--work-tree"
+            || lo == "--namespace" || lo == "--super-prefix" || lo == "--config-env"
+            || lo == "--list-cmds"
+        {
+            continue(i + 2)
+        }
+        if raw.starts_with("-") {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+priv fn ge_is_readonly_git_branch(tokens: Vec<str>, branch_idx: u64) -> bool {
+    let has_list_flag = false
+    loop (i: u64 = branch_idx + 1) {
+        if i >= tokens.len() { break true }
+        let tok = strip_shell_quotes(tokens[i])
+        if tok.starts_with("--") {
+            let end: u64 = loop (j: u64 = 2) {
+                if j >= tok.len() || tok.byte(j) == 61 { break j }
+                continue(j + 1)
+            }
+            let flag = ge_slice(tok, 0, end)
+            if flag == "--list" {
+                has_list_flag = true
+            } else if flag == "--contains" || flag == "--no-contains" || flag == "--merged"
+                || flag == "--no-merged" || flag == "--points-at" || flag == "--sort"
+                || flag == "--format"
+            {
+                if end == tok.len() && i + 1 < tokens.len() && !strip_shell_quotes(tokens[i + 1]).starts_with("-") {
+                    continue(i + 2)
+                }
+            } else if flag == "--color" || flag == "--column" || flag == "--abbrev" {
+                // Optional-value flags in git branch accept values INLINE ONLY (--flag=val).
+                // Never consume the next positional token (which creates a branch!).
+            } else if flag != "--all" && flag != "--remotes" && flag != "--verbose"
+                && flag != "--show-current" && flag != "--ignore-case" && flag != "--no-abbrev"
+                && flag != "--no-color" && flag != "--no-column"
+            {
+                // Mutating options (including =value forms) and unknown flags fail closed.
+                break false
+            }
+        } else if tok.starts_with("-") {
+            if tok.len() == 1 { break false }
+            // Only -l, -a, -r, -v, -i are safe, including in short flag clusters.
+            loop (j: u64 = 1) {
+                if j >= tok.len() { break }
+                let b = tok.byte(j)
+                if b == 108 {
+                    has_list_flag = true
+                } else if b != 97 && b != 114 && b != 118 && b != 105 {
+                    return false
+                }
+                continue(j + 1)
+            }
+        } else if !has_list_flag {
+            // A positional name without --list creates a new branch.
+            break false
+        }
+        continue(i + 1)
+    }
+}
 
 priv fn ge_is_readonly_probe_segment(seg: str) -> bool {
     let tk = tokenize_shell_segment(seg)
@@ -1939,10 +2428,15 @@ priv fn ge_is_readonly_probe_segment(seg: str) -> bool {
     {
         return true
     }
-    if base == "git" && start + 1 < tk.tokens.len() {
-        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+    if base == "git" {
+        let gi = ge_git_subcommand_index(tk.tokens, start)
+        if gi >= tk.tokens.len() { return false }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
+        if sub == "branch" {
+            return ge_is_readonly_git_branch(tk.tokens, gi)
+        }
         return sub == "status" || sub == "log" || sub == "diff"
-            || sub == "show" || sub == "rev-parse" || sub == "branch"
+            || sub == "show" || sub == "rev-parse"
     }
     if base == "blood" && start + 1 < tk.tokens.len() {
         let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
@@ -2242,6 +2736,28 @@ priv fn ge_is_l4_plus_value(raw_val: str) -> bool {
     false
 }
 
+priv fn ge_bus_launch_op(tokens: Vec<str>, start: u64) -> Option<str> {
+    let sub_start = if start + 1 < tokens.len() && cmd_basename(tokens[start]) == "fractalpus"
+        && ascii_lower(strip_shell_quotes(tokens[start + 1])) == "bus"
+    {
+        start + 2
+    } else {
+        loop (ti: u64 = start) {
+            if ti >= tokens.len() { return .None }
+            if cmd_basename(tokens[ti]) == "org_bus.py" { break ti + 1 }
+            continue(ti + 1)
+        }
+    }
+    loop (i: u64 = sub_start) {
+        if i >= tokens.len() { break .None }
+        let tok = ascii_lower(strip_shell_quotes(tokens[i]))
+        if tok == "launch" || tok == "launch-one" || tok == "launch-sniper" || tok == "rotate-shift" {
+            break .Some(tok)
+        }
+        continue(i + 1)
+    }
+}
+
 priv fn ge_check_l2_delegation_and_topology(
     _root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
@@ -2285,8 +2801,10 @@ priv fn ge_check_l2_delegation_and_topology(
     if topo_is_direct_edit_tool(tool) {
         let block_edits = lvl == "L0" || lvl == "L1" || (lvl == "L2" && cfg.l2_strict && cfg.l2_direct_edit_soft_limit == 0)
         if block_edits {
+            let norm_cwd = ge_normalize_path_lower(event.cwd, "")
             for fp in event.file_paths {
-                if !topo_is_coordinator_allowed_path(fp) {
+                let norm_fp = ge_normalize_path_lower(fp, event.cwd)
+                if !topo_is_coordinator_allowed_path(ge_rel_to_cwd(norm_fp, norm_cwd)) {
                     return deny_decision(
                         "topology_coordinator_direct_edit",
                         "[FRACTAL-TOPOLOGY GUARD] Direct source edit on '$fp' is blocked at $lvl; delegate via fractalpus bus.",
@@ -2330,59 +2848,47 @@ priv fn ge_check_l2_delegation_and_topology(
             let tk = tokenize_shell_segment(segs[si])
             if tk.ok && !tk.tokens.is_empty() && !ge_is_non_exec_segment(tk.tokens) {
                 let start = ge_skip_leading_env_and_call_op(tk.tokens)
-                if start < tk.tokens.len() {
-                    let b = cmd_basename(tk.tokens[start])
-                    let seg_lo = ascii_lower(segs[si])
-                    let is_bus_launch = (b == "fractalpus" && seg_lo.contains(" bus "))
-                        || (seg_lo.contains("org_bus.py"))
-                    if is_bus_launch {
-                        let is_launch_op = seg_lo.contains("launch-one")
-                            || seg_lo.contains("launch-sniper")
-                            || seg_lo.contains("launch ")
-                            || seg_lo.contains("rotate-shift")
-                        let is_rotate = seg_lo.contains("rotate-shift")
-                        if is_launch_op {
-                            if lvl == "L3" || nr == "worker" {
-                                return deny_decision(
-                                    "topology_tier_skip",
-                                    "[FRACTAL-TOPOLOGY GUARD] L3/worker cannot launch bus shifts or rotate-shift.",
-                                )
-                            }
-                            let target_lvl = ge_normalize_level_auth(ge_extract_level_flag_value(tk.tokens, start))
-                            if lvl == "L0" && (target_lvl == "L2" || target_lvl == "L3") {
-                                return deny_decision(
-                                    "topology_tier_skip",
-                                    "[FRACTAL-TOPOLOGY GUARD] L0 cannot skip tiers to launch --level $target_lvl (launch L1).",
-                                )
-                            }
-                            if lvl == "L1" {
-                                if target_lvl == "L0" || target_lvl == "L3" {
-                                    return deny_decision(
-                                        "topology_tier_skip",
-                                        "[FRACTAL-TOPOLOGY GUARD] L1 cannot launch --level $target_lvl (launch L2).",
-                                    )
-                                }
-                                if target_lvl == "L1" && !is_rotate {
-                                    return deny_decision(
-                                        "topology_tier_skip",
-                                        "[FRACTAL-TOPOLOGY GUARD] L1 launching --level L1 requires rotate-shift.",
-                                    )
-                                }
-                            }
-                            if lvl == "L2" {
-                                if target_lvl == "L0" || target_lvl == "L1" {
-                                    return deny_decision(
-                                        "topology_tier_skip",
-                                        "[FRACTAL-TOPOLOGY GUARD] L2 cannot launch --level $target_lvl (launch L3).",
-                                    )
-                                }
-                                if target_lvl == "L2" && !is_rotate {
-                                    return deny_decision(
-                                        "topology_tier_skip",
-                                        "[FRACTAL-TOPOLOGY GUARD] L2 launching --level L2 requires rotate-shift.",
-                                    )
-                                }
-                            }
+                if ge_bus_launch_op(tk.tokens, start) is .Some(op) {
+                    let is_rotate = op == "rotate-shift"
+                    if lvl == "L3" || nr == "worker" {
+                        return deny_decision(
+                            "topology_tier_skip",
+                            "[FRACTAL-TOPOLOGY GUARD] L3/worker cannot launch bus shifts or rotate-shift.",
+                        )
+                    }
+                    let target_lvl = ge_normalize_level_auth(ge_extract_level_flag_value(tk.tokens, start))
+                    if lvl == "L0" && (target_lvl == "L2" || target_lvl == "L3") {
+                        return deny_decision(
+                            "topology_tier_skip",
+                            "[FRACTAL-TOPOLOGY GUARD] L0 cannot skip tiers to launch --level $target_lvl (launch L1).",
+                        )
+                    }
+                    if lvl == "L1" {
+                        if target_lvl == "L0" || target_lvl == "L3" {
+                            return deny_decision(
+                                "topology_tier_skip",
+                                "[FRACTAL-TOPOLOGY GUARD] L1 cannot launch --level $target_lvl (launch L2).",
+                            )
+                        }
+                        if target_lvl == "L1" && !is_rotate {
+                            return deny_decision(
+                                "topology_tier_skip",
+                                "[FRACTAL-TOPOLOGY GUARD] L1 launching --level L1 requires rotate-shift.",
+                            )
+                        }
+                    }
+                    if lvl == "L2" {
+                        if target_lvl == "L0" || target_lvl == "L1" {
+                            return deny_decision(
+                                "topology_tier_skip",
+                                "[FRACTAL-TOPOLOGY GUARD] L2 cannot launch --level $target_lvl (launch L3).",
+                            )
+                        }
+                        if target_lvl == "L2" && !is_rotate {
+                            return deny_decision(
+                                "topology_tier_skip",
+                                "[FRACTAL-TOPOLOGY GUARD] L2 launching --level L2 requires rotate-shift.",
+                            )
                         }
                     }
                 }
@@ -2404,15 +2910,6 @@ priv fn ge_check_l2_delegation_and_topology(
 // ============================================================================
 // 8. Bucket-A Supplemental Gap Checks (NEVER bypassed by CoS/readonly!)
 // ============================================================================
-
-priv fn ge_is_file_tool_including_view(tool_lower: str) -> bool {
-    topo_is_direct_edit_tool(tool_lower)
-        || tool_lower == "view_file"
-        || tool_lower == "read_file"
-        || tool_lower == "read"
-        || tool_lower == "cat"
-        || tool_lower == "delete_file"
-}
 
 priv fn ge_bucket_a_supplement_check_path(raw_path: str, cwd: str) -> Option<PolicyDecision> {
     let trimmed = ge_trim(raw_path)
@@ -2442,10 +2939,13 @@ priv fn ge_bucket_a_supplement_check_path(raw_path: str, cwd: str) -> Option<Pol
             ))
         }
     }
-    let norm = ge_normalize_path_lower(raw_path, cwd)
+    let norm = ge_normalize_path_lower(after_drive, cwd)
     let base = ge_path_basename(norm)
-    let base_clean = ge_strip_trailing_dots_spaces(base)
-    if base_clean == ".env"
+    let filename = if base.len() >= 2 && is_ascii_alpha(base.byte(0)) && base.byte(1) == 58 {
+        ge_slice(base, 2, base.len())
+    } else { base }
+    let base_clean = ge_strip_trailing_dots_spaces(filename)
+    if base_clean == ".env" || base_clean.starts_with(".env.")
         || base_clean == "id_rsa"
         || base_clean == "id_ed25519"
         || base_clean == "id_ecdsa"
@@ -2556,16 +3056,9 @@ priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
             continue
         }
         if cmd_basename(tk.tokens[start]) == "git" {
-            let gi = start + 1
-            while gi < tk.tokens.len() {
-                if tk.tokens[gi] == "-C" || tk.tokens[gi] == "-c" {
-                    gi += 2
-                    continue
-                }
-                break
-            }
-            if gi + 1 <= tk.tokens.len() && ascii_lower(strip_shell_quotes(tk.tokens[gi])) == "push" {
-                if ge_check_git_push_safe(tk.tokens, gi + 1) is .Some(why) {
+            let gi = ge_git_subcommand_index(tk.tokens, start)
+            if gi < tk.tokens.len() && ascii_lower(strip_shell_quotes(tk.tokens[gi])) == "push" {
+                if ge_check_git_push_safe(ge_parse_git_push(tk.tokens, gi + 1)) is .Some(why) {
                     return .Some(deny_decision(
                         "safety_git_push_supplement",
                         "[SAFETY-SUPPLEMENT] Unsafe git push blocked: $why.",
@@ -2579,11 +3072,9 @@ priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
 
 priv fn ge_bucket_a_supplement_check(event: HookEvent) -> PolicyDecision {
     let tool = ascii_lower(ge_trim(event.tool_name))
-    if ge_is_file_tool_including_view(tool) {
-        for fp in event.file_paths {
-            if ge_bucket_a_supplement_check_path(fp, event.cwd) is .Some(dec) {
-                return dec
-            }
+    for fp in event.file_paths {
+        if ge_bucket_a_supplement_check_path(fp, event.cwd) is .Some(dec) {
+            return dec
         }
     }
     for wc in event.write_contents {

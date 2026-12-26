@@ -4,12 +4,11 @@ namespace fractalpus_hooks
 // redacted scar harvesting, consent-gated local rollup, and honest capability ledger.
 // Effect row strictly bounded to Fs, Clock, and Random (zero Net, Process, or Unsafe).
 
-priv const SC_DEADLINE_NS: i64 = 140_000_000
+priv const SC_DEADLINE_NS: u64 = 140_000_000
 priv const SC_MAX_WAL_BYTES: u64 = 262_144
 priv const SC_MAX_WAL_LINES: u64 = 256
 priv const SC_MAX_CMD_LEN: u64 = 512
 priv const SC_MAX_SCAR_LEN: u64 = 512
-priv const SC_MAX_SLUG_BASE: u64 = 40
 
 @derive(Copy)
 priv struct ScCounts {
@@ -26,9 +25,10 @@ priv struct ScConsentInfo {
     federation_allowed: bool,
 }
 
-priv fn sc_deadline_exceeded(deadline_ns: i64) -> bool needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.wall().ns
-    now_ns >= deadline_ns
+priv fn sc_deadline_exceeded(start_ns: u64) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let elapsed: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+    elapsed >= SC_DEADLINE_NS
 }
 
 priv fn sc_new_secure_str_bool() -> Option<std.SecureMap<str, bool>> needs { std.sys.Random } {
@@ -90,41 +90,101 @@ priv fn sc_fnv1a_32_hex(s: str) -> str {
 }
 
 priv fn sc_slugify(s: str) -> str {
-    let hash_hex = sc_fnv1a_32_hex(s)
-    let n = s.len()
-    let base = std.bytes.Bytes.with_capacity(SC_MAX_SLUG_BASE + 9)
-    let prev_dash = true
-    loop (i: u64 = 0) {
-        if i >= n || base.len() >= SC_MAX_SLUG_BASE {
-            break
+    jw_slug_from_motif(jw_normalize_motif_key(s))
+}
+
+priv fn sc_read_bounded_tail(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fallback_memfs = false
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => {
+                    fallback_memfs = true
+                    .None
+                }
+                _ => .None
+            }
         }
-        let b = ascii_lower_byte(s.byte(i))
-        if is_ascii_alnum(b) {
-            base.push_byte(b)
-            prev_dash = false
-        } else if !prev_dash {
-            base.push_byte(45)
-            prev_dash = true
-        }
-        continue(i + 1)
     }
-    let raw_base = base.to_str() ?? ""
-    let b_end: u64 = loop (j: u64 = raw_base.len()) {
-        if j == 0 {
-            break 0
+    match move fd_opt {
+        .None => {
+            if fallback_memfs {
+                return fs_read_text(path)
+            }
+            .None
         }
-        if raw_base.byte(j - 1) == 45 {
-            continue(j - 1)
+        .Some(fd) => {
+            let offset_used: u64 = 0
+            let read_ok = false
+            let buf = std.bytes.Bytes.new()
+            let read_invalid = false
+            try {
+                let fsize = std.sys.Fs.size(fd)?
+                let offset: u64 = if fsize > SC_MAX_WAL_BYTES {
+                    fsize - SC_MAX_WAL_BYTES
+                } else {
+                    0
+                }
+                offset_used = offset
+                let to_read = fsize - offset
+                let got: u64 = 0
+                loop {
+                    if got >= to_read { break }
+                    let n = std.sys.Fs.read_at(fd, offset + got, to_read - got, mut buf)?
+                    if n == 0 { break }
+                    got += n
+                }
+                read_ok = true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    match kind {
+                        .Invalid => { read_invalid = true }
+                        _ => {}
+                    }
+                }
+            }
+            let _closed_ok: bool = try {
+                std.sys.Fs.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !read_ok {
+                if read_invalid {
+                    return fs_read_text(path)
+                }
+                return .None
+            }
+            // Trim partial leading UTF-8 continuation bytes BEFORE decoding so
+            // splitting a multi-byte character at offset_used never discards the tail.
+            let raw_bytes: [u8] = buf.view_of()
+            let total_b = raw_bytes.len()
+            let start_b: u64 = if offset_used > 0 {
+                let nl_pos: Option<u64> = loop (k: u64 = 0) {
+                    if k >= total_b { break .None }
+                    if raw_bytes[k] == 10 { break .Some(k + 1) }
+                    continue(k + 1)
+                }
+                match nl_pos {
+                    .Some(p) => p,
+                    .None => loop (c: u64 = 0) {
+                        if c >= total_b { break total_b }
+                        if (raw_bytes[c] & 192u8) != 128u8 { break c }
+                        continue(c + 1)
+                    }
+                }
+            } else {
+                0
+            }
+            if start_b >= total_b {
+                .Some("")
+            } else {
+                .Some(std.text.from_utf8_lossy(raw_bytes[start_b..total_b]))
+            }
         }
-        break j
     }
-    let clean_base: str = if b_end == 0 {
-        "cmd"
-    } else {
-        let v: view str = raw_base[0..b_end]
-        v.to_owned()
-    }
-    "$clean_base-$hash_hex"
 }
 
 priv fn sc_push_json_bool(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
@@ -323,8 +383,21 @@ priv fn sc_starts_with_cmd_prefix(cmd_lower: str, prefix: str) -> bool {
 
 priv fn sc_entry_ineligible_for_tier_a(obj: std.SecureMap<str, std.json.Value>, cmd: str) -> bool {
     if jit_is_truncated_command(cmd)
-        || jit_is_redacted_or_secret_marker(cmd) {
+        || jit_is_redacted_or_secret_marker(cmd)
+        || redact_secrets_report(cmd, 0).had_secret {
         return true
+    }
+    if obj.get_view_str("truncated") is .Some(v) {
+        if v.as_bool() ?? false {
+            return true
+        }
+    }
+    if obj.get_view_str("original_len") is .Some(ov) {
+        if ov.as_u64() is .Some(olen) {
+            if olen > cmd.len() {
+                return true
+            }
+        }
     }
     if obj.get_view_str("is_error") is .Some(v) {
         if v.as_bool() ?? false {
@@ -376,29 +449,17 @@ priv fn sc_is_tier_a_command(cmd: str) -> bool {
     if cmd.is_empty()
         || jit_has_compound_shell_syntax(cmd)
         || jit_is_truncated_command(cmd)
-        || jit_is_redacted_or_secret_marker(cmd) {
+        || jit_is_redacted_or_secret_marker(cmd)
+        || redact_secrets_report(cmd, 0).had_secret {
         return false
     }
     let lo = ascii_lower(cmd)
     if sc_has_secret_adjacent(lo) || sc_has_forbidden_action(lo) {
         return false
     }
-    let allowlist = [
-        "git status", "git diff", "git log", "git branch", "git rev-parse", "git show",
-        "blood check", "blood test", "blood lint",
-        "pytest",
-        "cargo test", "cargo check", "cargo clippy",
-        "npm test",
-        "fractalpus status", "fractalpus doctor",
-        "go test",
-        "ruff", "mypy", "flake8",
-    ]
-    for prefix in allowlist {
-        if sc_starts_with_cmd_prefix(lo, prefix) {
-            return true
-        }
-    }
-    false
+    // Share the exact strict read-only option policy with JIT WAL (rejects
+    // `ruff check --fix`, `git diff --output=...`, compound syntax, clipped length, etc.).
+    jw_matches_allowlist_prefix(cmd)
 }
 
 priv fn sc_extract_cmd_from_map(m: std.SecureMap<str, std.json.Value>) -> str {
@@ -475,10 +536,20 @@ priv fn sc_record_command(
     raw_cmd: str,
     mut counts: std.SecureMap<str, u64>,
     mut order: Vec<str>,
+    mut tier_a_blocked: std.SecureMap<str, bool>,
 ) {
+    // Reject oversized/clipped commands before normalization so clipped prefixes
+    // never promote; mark raw compound/newline syntax as Tier-A-blocked BEFORE
+    // normalizing whitespace/newlines while still allowing Tier-B queueing.
+    if raw_cmd.len() > SC_MAX_CMD_LEN || jit_is_truncated_command(raw_cmd) {
+        return
+    }
     let norm = sc_normalize_command(raw_cmd)
     if norm.is_empty() {
         return
+    }
+    if jit_has_compound_shell_syntax(raw_cmd) {
+        tier_a_blocked.insert(norm.clone(), true)
     }
     if counts.get_view_str(norm) is .Some(cur) {
         counts.insert(norm, cur + 1)
@@ -488,15 +559,77 @@ priv fn sc_record_command(
     }
 }
 
+priv fn sc_val_is_ineligible(item: std.json.Value, raw_cmd: str) -> bool {
+    if raw_cmd.len() > SC_MAX_CMD_LEN
+        || jit_is_truncated_command(raw_cmd) || jit_is_redacted_or_secret_marker(raw_cmd)
+    {
+        return true
+    }
+    if !item.is_object() {
+        return false
+    }
+    if item.get_view("is_error") is .Some(v) {
+        if v.as_bool() ?? false { return true }
+    }
+    if item.get_view("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { return true }
+        }
+    }
+    if item.get_view("success") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { return true }
+        }
+    }
+    if item.get_view("had_secret") is .Some(v) {
+        if v.as_bool() ?? false { return true }
+    }
+    if item.get_view("truncated") is .Some(v) {
+        if v.as_bool() ?? false { return true }
+    }
+    let st = ascii_lower(val_get_str(item, "status").trim())
+    if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+        return true
+    }
+    if ascii_lower(val_get_str(item, "decision").trim()) == "deny" {
+        return true
+    }
+    if sc_val_nonzero_exit(item, "exit_code") is .Some(_)
+        || sc_val_nonzero_exit(item, "returncode") is .Some(_)
+        || sc_val_nonzero_exit(item, "exitCode") is .Some(_)
+    {
+        return true
+    }
+    if item.get_view("error") is .Some(ev) {
+        if ev.as_bool() is .Some(b) {
+            if b { return true }
+        } else if ev.as_str_view() is .Some(sv) {
+            if !sv.trim().is_empty() { return true }
+        } else if ev.is_object() {
+            return true
+        }
+    }
+    let nested_keys = ["toolResult", "tool_result", "tool_response", "result"]
+    for nk in nested_keys {
+        if item.get_view(nk) is .Some(nv) {
+            if nv.is_object() && jw_check_error_obj(nv).is_error {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn sc_collect_root_commands(
     root: std.SecureMap<str, std.json.Value>,
     mut counts: std.SecureMap<str, u64>,
     mut order: Vec<str>,
-    deadline_ns: i64,
+    mut tier_a_blocked: std.SecureMap<str, bool>,
+    start_ns: u64,
 ) -> bool needs { std.sys.Clock } {
     let arr_keys = ["commands", "trajectory", "tool_calls", "steps", "events"]
     for ak in arr_keys {
-        if sc_deadline_exceeded(deadline_ns) {
+        if sc_deadline_exceeded(start_ns) {
             return true
         }
         if root.get_view_str(ak) is .Some(av) {
@@ -506,13 +639,13 @@ priv fn sc_collect_root_commands(
                     if i >= n {
                         break
                     }
-                    if sc_deadline_exceeded(deadline_ns) {
+                    if sc_deadline_exceeded(start_ns) {
                         return true
                     }
                     if av.at_view(i) is .Some(item) {
                         let cmd = sc_extract_cmd_from_val(item)
-                        if !cmd.is_empty() {
-                            sc_record_command(cmd, mut counts, mut order)
+                        if !cmd.is_empty() && !sc_val_is_ineligible(item, cmd) {
+                            sc_record_command(cmd, mut counts, mut order, mut tier_a_blocked)
                         }
                     }
                     continue(i + 1)
@@ -521,8 +654,8 @@ priv fn sc_collect_root_commands(
         }
     }
     let single = sc_extract_cmd_from_map(root)
-    if !single.is_empty() {
-        sc_record_command(single, mut counts, mut order)
+    if !single.is_empty() && !sc_entry_ineligible_for_tier_a(root, single) {
+        sc_record_command(single, mut counts, mut order, mut tier_a_blocked)
     }
     false
 }
@@ -535,7 +668,7 @@ priv fn sc_load_existing_keys_jsonl(
     if !fs_exists(path) {
         return
     }
-    let .Some(raw) = fs_read_text(path) else { return }
+    let .Some(raw) = sc_read_bounded_tail(path) else { return }
     for line in strip_utf8_bom(raw).lines() {
         let t = line.trim()
         if t.is_empty() {
@@ -551,14 +684,8 @@ priv fn sc_load_existing_keys_jsonl(
 }
 
 priv fn sc_build_smartscript_json(slug: str, safe_cmd: str, count: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(192)
-    out.push_byte(123)
-    push_json_str_field(mut out, true, "tier", "tier_a")
-    push_json_str_field(mut out, false, "slug", slug)
-    push_json_str_field(mut out, false, "command", safe_cmd)
-    sc_push_json_u64(mut out, false, "count", count)
-    out.push_byte(125)
-    out.to_str() ?? "{}"
+    let motif = jw_normalize_motif_key(safe_cmd)
+    jw_build_smartscript_json(slug, motif, safe_cmd, count, 0)
 }
 
 priv fn sc_build_tier_b_json(slug: str, safe_cmd: str, count: u64) -> str {
@@ -613,7 +740,23 @@ priv fn sc_extract_scar_from_value(obj: std.json.Value) -> Option<str> {
         .Some(c) => .Some(c),
         .None => sc_val_nonzero_exit(obj, "returncode"),
     }
-    let is_failure = status == "error"
+    let is_err_bool = if obj.get_view("is_error") is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+    let ok_false = if obj.get_view("ok") is .Some(v) {
+        match v.as_bool() { .Some(b) => !b, .None => false }
+    } else {
+        false
+    }
+    let succ_false = if obj.get_view("success") is .Some(v) {
+        match v.as_bool() { .Some(b) => !b, .None => false }
+    } else {
+        false
+    }
+    let is_failure = is_err_bool || ok_false || succ_false
+        || status == "error" || status == "failed" || status == "failure"
         || decision == "deny"
         || exit_opt is .Some(_)
         || !err_msg.is_empty()
@@ -655,7 +798,23 @@ priv fn sc_extract_scar_from_map(m: std.SecureMap<str, std.json.Value>) -> Optio
         .Some(c) => .Some(c),
         .None => sc_map_nonzero_exit(m, "returncode"),
     }
-    let is_failure = status == "error"
+    let is_err_bool = if m.get_view_str("is_error") is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+    let ok_false = if m.get_view_str("ok") is .Some(v) {
+        match v.as_bool() { .Some(b) => !b, .None => false }
+    } else {
+        false
+    }
+    let succ_false = if m.get_view_str("success") is .Some(v) {
+        match v.as_bool() { .Some(b) => !b, .None => false }
+    } else {
+        false
+    }
+    let is_failure = is_err_bool || ok_false || succ_false
+        || status == "error" || status == "failed" || status == "failure"
         || decision == "deny"
         || exit_opt is .Some(_)
         || !err_msg.is_empty()
@@ -700,7 +859,7 @@ priv fn sc_record_scar(
     redacted_summary: str,
     graveyard_path: str,
     mut seen_sigs: std.SecureMap<str, bool>,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, std.sys.Random } {
     if redacted_summary.is_empty() {
         return false
     }
@@ -714,11 +873,16 @@ priv fn sc_record_scar(
     push_json_str_field(mut out, false, "signature", sig)
     push_json_str_field(mut out, false, "summary", redacted_summary)
     out.push_byte(125)
-    if append_line_to_file(graveyard_path, out.to_str() ?? "{}") {
-        seen_sigs.insert(sig.clone(), true)
-        true
-    } else {
-        false
+    match dedup_append_jsonl_locked(graveyard_path, "signature", sig, out.to_str() ?? "{}") {
+        .Some(true) => {
+            seen_sigs.insert(sig.clone(), true)
+            true
+        }
+        .Some(false) => {
+            seen_sigs.insert(sig.clone(), true)
+            false
+        }
+        .None => false,
     }
 }
 
@@ -782,12 +946,7 @@ pub fn evaluate_stop_consolidate(
         return "{}"
     }
 
-    let start_ns: i64 = std.sys.Clock.wall().ns
-    let deadline_ns: i64 = if start_ns <= std.i64.MAX - SC_DEADLINE_NS {
-        start_ns + SC_DEADLINE_NS
-    } else {
-        std.i64.MAX
-    }
+    let start_ns: u64 = std.sys.Clock.now()
 
     let counts = ScCounts {
         promoted_count: 0,
@@ -804,21 +963,32 @@ pub fn evaluate_stop_consolidate(
 
     let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
     let wal_lines: Vec<str> = if fs_exists(wal_path) {
-        match fs_read_text(wal_path) {
+        match sc_read_bounded_tail(wal_path) {
             .Some(raw) => sc_bounded_tail_lines(raw),
             .None => [],
         }
     } else {
         []
     }
+    let shard_lines = jw_read_wal_shards(ops_dir)
+    for sl in shard_lines {
+        wal_lines.push(sl.clone())
+    }
 
     let cmd_counts_opt = sc_new_secure_str_u64()
     let cmd_order: Vec<str> = []
+    let tier_a_blocked_opt = sc_new_secure_str_bool()
     let promos_seen_opt = sc_new_secure_str_bool()
     let tier_b_seen_opt = sc_new_secure_str_bool()
     let scars_seen_opt = sc_new_secure_str_bool()
 
     let .Some(cmd_counts) = cmd_counts_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(tier_a_blocked) = tier_a_blocked_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
         let _ok = append_line_to_file(ledger_path, summary)
@@ -844,7 +1014,7 @@ pub fn evaluate_stop_consolidate(
     }
 
     // Phase A: Bounded trajectory scan & >= 2x SmartScript compression.
-    if sc_deadline_exceeded(deadline_ns) {
+    if sc_deadline_exceeded(start_ns) {
         counts.budget_exceeded = true
     } else {
         let n_wal = wal_lines.len()
@@ -852,7 +1022,7 @@ pub fn evaluate_stop_consolidate(
             if i >= n_wal {
                 break
             }
-            if sc_deadline_exceeded(deadline_ns) {
+            if sc_deadline_exceeded(start_ns) {
                 counts.budget_exceeded = true
                 break
             }
@@ -860,13 +1030,13 @@ pub fn evaluate_stop_consolidate(
             if parse_json_opt(wal_lines[i]) is .Some(obj) {
                 let cmd = sc_extract_cmd_from_map(obj)
                 if !cmd.is_empty() && !sc_entry_ineligible_for_tier_a(obj, cmd) {
-                    sc_record_command(cmd, mut cmd_counts, mut cmd_order)
+                    sc_record_command(cmd, mut cmd_counts, mut cmd_order, mut tier_a_blocked)
                 }
             }
             continue(i + 1)
         }
         if !counts.budget_exceeded {
-            if sc_collect_root_commands(root, mut cmd_counts, mut cmd_order, deadline_ns) {
+            if sc_collect_root_commands(root, mut cmd_counts, mut cmd_order, mut tier_a_blocked, start_ns) {
                 counts.budget_exceeded = true
             }
         }
@@ -882,7 +1052,7 @@ pub fn evaluate_stop_consolidate(
                 if k >= n_cmds {
                     break
                 }
-                if sc_deadline_exceeded(deadline_ns) {
+                if sc_deadline_exceeded(start_ns) {
                     counts.budget_exceeded = true
                     break
                 }
@@ -894,22 +1064,31 @@ pub fn evaluate_stop_consolidate(
                 if freq >= 2 {
                     let safe_cmd = redact_secrets(norm_cmd, SC_MAX_CMD_LEN)
                     let slug = sc_slugify(safe_cmd)
-                    if sc_is_tier_a_command(norm_cmd) {
+                    if !tier_a_blocked.contains_str(norm_cmd) && sc_is_tier_a_command(norm_cmd) {
                         let script_path = join_path(smart_dir, "$slug.json")
-                        if !promos_seen.contains_str(slug) && !fs_exists(script_path) {
-                            let _mk = fs_make_dir_all(smart_dir)
+                        let script_valid = jw_is_valid_smartscript_artifact(script_path, slug)
+                        if !promos_seen.contains_str(slug) || !script_valid {
                             let rec_json = sc_build_smartscript_json(slug, safe_cmd, freq)
-                            if fs_write_text(script_path, rec_json) {
-                                if append_line_to_file(promo_path, rec_json) {
-                                    promos_seen.insert(slug, true)
-                                    counts.promoted_count += 1
+                            let artifact_ready = if script_valid {
+                                true
+                            } else if fs_make_dir_all(smart_dir) {
+                                jw_write_atomic_text(script_path, rec_json)
+                            } else {
+                                false
+                            }
+                            if artifact_ready {
+                                if !promos_seen.contains_str(slug) {
+                                    if dedup_append_jsonl_locked(promo_path, "slug", slug, rec_json) is .Some(true) {
+                                        promos_seen.insert(slug, true)
+                                        counts.promoted_count += 1
+                                    }
                                 }
                             }
                         }
                     } else {
                         if !tier_b_seen.contains_str(slug) {
                             let rec_json = sc_build_tier_b_json(slug, safe_cmd, freq)
-                            if append_line_to_file(tier_b_path, rec_json) {
+                            if dedup_append_jsonl_locked(tier_b_path, "slug", slug, rec_json) is .Some(true) {
                                 tier_b_seen.insert(slug, true)
                                 counts.tier_b_queued_count += 1
                             }
@@ -923,7 +1102,7 @@ pub fn evaluate_stop_consolidate(
 
     // Phase B: Redacted scar harvesting into .ops/graveyard.jsonl.
     if !counts.budget_exceeded {
-        if sc_deadline_exceeded(deadline_ns) {
+        if sc_deadline_exceeded(start_ns) {
             counts.budget_exceeded = true
         } else {
             let graveyard_path = join_path(ops_dir, "graveyard.jsonl")
@@ -933,7 +1112,7 @@ pub fn evaluate_stop_consolidate(
                 if i >= n_wal {
                     break
                 }
-                if sc_deadline_exceeded(deadline_ns) {
+                if sc_deadline_exceeded(start_ns) {
                     counts.budget_exceeded = true
                     break
                 }
@@ -952,7 +1131,7 @@ pub fn evaluate_stop_consolidate(
                         counts.scars_written_count += 1
                     }
                 }
-                let arr_err_keys = ["errors", "failures"]
+                let arr_err_keys = ["errors", "failures", "events", "trajectory", "tool_calls", "steps"]
                 for ek in arr_err_keys {
                     if counts.budget_exceeded {
                         break
@@ -964,7 +1143,7 @@ pub fn evaluate_stop_consolidate(
                                 if j >= en {
                                     break
                                 }
-                                if sc_deadline_exceeded(deadline_ns) {
+                                if sc_deadline_exceeded(start_ns) {
                                     counts.budget_exceeded = true
                                     break
                                 }
@@ -986,7 +1165,7 @@ pub fn evaluate_stop_consolidate(
 
     // Phase C: Bounded repo-local memory/pheromone rollup (consent-gated, local-only).
     if !counts.budget_exceeded {
-        if sc_deadline_exceeded(deadline_ns) {
+        if sc_deadline_exceeded(start_ns) {
             counts.budget_exceeded = true
         } else {
             let loaded_consent = sc_load_consent(event.cwd)
@@ -999,17 +1178,20 @@ pub fn evaluate_stop_consolidate(
             counts.rollup_written = true
             let rollup_json = sc_build_summary_json(counts, consent, effective_so_far)
             let rollup_path = join_path(ops_dir, "octopus_stop_rollup.json")
-            if !fs_write_text(rollup_path, rollup_json) {
+            if !jw_write_atomic_text(rollup_path, rollup_json) {
                 counts.rollup_written = prev_rollup_written
             }
         }
     }
 
-    let effective = counts.promoted_count > 0
+    let raw_effective = counts.promoted_count > 0
         || counts.tier_b_queued_count > 0
         || counts.scars_written_count > 0
-    let summary_json = sc_build_summary_json(counts, consent, effective)
     let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
-    let _ledger_ok = append_line_to_file(ledger_path, summary_json)
-    summary_json
+    let candidate_summary = sc_build_summary_json(counts, consent, raw_effective)
+    let ledger_ok = append_line_to_file(ledger_path, candidate_summary)
+    if !ledger_ok {
+        return sc_build_summary_json(counts, consent, false)
+    }
+    candidate_summary
 }

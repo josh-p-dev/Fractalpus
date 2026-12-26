@@ -40,18 +40,6 @@ priv fn jw_is_hex_byte(b: u8) -> bool {
     is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
 }
 
-priv fn jw_is_aws_key_char(b: u8) -> bool {
-    (b >= 65 && b <= 90) || is_ascii_digit(b)
-}
-
-priv fn jw_is_slack_token_char(b: u8) -> bool {
-    is_ascii_alnum(b) || b == 45
-}
-
-priv fn jw_is_hf_token_char(b: u8) -> bool {
-    is_ascii_alnum(b) || b == 95
-}
-
 priv fn jw_is_path_stop(b: u8) -> bool {
     is_ascii_space(b) || b == 34 || b == 39 || b == 59 || b == 44
         || b == 41 || b == 93 || b == 125 || b == 60 || b == 62 || b == 124
@@ -63,124 +51,12 @@ priv fn jw_is_num_delim(b: u8) -> bool {
         || b == 123 || b == 125 || b == 34 || b == 39 || b == 45 || b == 46
 }
 
-priv fn jw_try_match_aws_key(s: str, pos: u64) -> Option<u64> {
-    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
-        return .None
-    }
-    let n = s.len()
-    if pos + 20 > n {
-        return .None
-    }
-    if !post_match_at(s, pos, "AKIA") && !post_match_at(s, pos, "ASIA") {
-        return .None
-    }
-    let start = pos + 4
-    let end: u64 = loop (i: u64 = start) {
-        if i >= n { break i }
-        if !jw_is_aws_key_char(s.byte(i)) { break i }
-        continue(i + 1)
-    }
-    if end >= pos + 20 {
-        return .Some(end)
-    }
-    .None
-}
-
-priv fn jw_try_match_slack_token(s: str, pos: u64) -> Option<u64> {
-    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
-        return .None
-    }
-    let prefixes = ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"]
-    let n = s.len()
-    for pref in prefixes {
-        if post_match_at(s, pos, pref) {
-            let after = pos + pref.len()
-            let end: u64 = loop (i: u64 = after) {
-                if i >= n { break i }
-                if !jw_is_slack_token_char(s.byte(i)) { break i }
-                continue(i + 1)
-            }
-            if end >= after + 8 {
-                return .Some(end)
-            }
-        }
-    }
-    .None
-}
-
-priv fn jw_try_match_hf_token(s: str, pos: u64) -> Option<u64> {
-    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
-        return .None
-    }
-    if !post_match_at(s, pos, "hf_") {
-        return .None
-    }
-    let after = pos + 3
-    let n = s.len()
-    let end: u64 = loop (i: u64 = after) {
-        if i >= n { break i }
-        if !jw_is_hf_token_char(s.byte(i)) { break i }
-        continue(i + 1)
-    }
-    if end >= after + 16 {
-        return .Some(end)
-    }
-    .None
-}
-
-/// Belt-and-suspenders secret redaction wrapper calling existing `redact_secrets`
-/// and additionally redacting AWS (`AKIA`/`ASIA`), Slack (`xox[baprs]-`), and
-/// HuggingFace (`hf_`) tokens while tracking `had_secret: bool`.
+/// Shared secret redaction wrapper delegating to `redact_secrets_report` in `policy_post.blood`.
 priv fn jw_redact_secrets(text: str, max_len: u64) -> JwRedacted {
-    let n = text.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let matched_extra = false
-
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        if jw_try_match_aws_key(text, i) is .Some(next_i) {
-            out.push_str("[REDACTED_AWS_KEY]")
-            matched_extra = true
-            continue(next_i)
-        }
-        if jw_try_match_slack_token(text, i) is .Some(next_i) {
-            out.push_str("[REDACTED_SLACK_TOKEN]")
-            matched_extra = true
-            continue(next_i)
-        }
-        if jw_try_match_hf_token(text, i) is .Some(next_i) {
-            out.push_str("[REDACTED_HF_TOKEN]")
-            matched_extra = true
-            continue(next_i)
-        }
-        out.push_byte(text.byte(i))
-        continue(i + 1)
-    }
-
-    let pass1 = out.to_str() ?? ""
-    let pass2_untrunc = redact_secrets(pass1, 0)
-    let had_secret = matched_extra || pass2_untrunc != pass1
-
-    let final_text: str = if max_len > 0 && pass2_untrunc.len() > max_len {
-        if max_len > 3 {
-            let cut = pass2_untrunc.floor_char_boundary(max_len - 3)
-            let head: view str = pass2_untrunc[0..cut]
-            let trunc = std.bytes.Bytes.with_capacity(max_len)
-            trunc.push_str(head)
-            trunc.push_str("...")
-            trunc.to_str() ?? ""
-        } else {
-            let cut = pass2_untrunc.floor_char_boundary(max_len)
-            let head: view str = pass2_untrunc[0..cut]
-            head.to_owned()
-        }
-    } else {
-        pass2_untrunc
-    }
-
+    let rep = redact_secrets_report(text, max_len)
     JwRedacted {
-        text: final_text,
-        had_secret: had_secret,
+        text: rep.text,
+        had_secret: rep.had_secret,
     }
 }
 
@@ -530,6 +406,16 @@ priv fn jw_check_error_obj(obj: std.json.Value) -> JwErrorInfo {
             err_flag = true
         }
     }
+    if obj.get_view("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { err_flag = true }
+        }
+    }
+    if obj.get_view("success") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { err_flag = true }
+        }
+    }
     let code_keys = ["exit_code", "returncode", "exitCode"]
     for ck in code_keys {
         if obj.get_view(ck) is .Some(v) {
@@ -583,6 +469,16 @@ priv fn jw_detect_error(root: std.SecureMap<str, std.json.Value>) -> JwErrorInfo
     if root.get_view_str("is_error") is .Some(v) {
         if v.as_bool() ?? false {
             err_flag = true
+        }
+    }
+    if root.get_view_str("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { err_flag = true }
+        }
+    }
+    if root.get_view_str("success") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { err_flag = true }
         }
     }
     let code_keys = ["exit_code", "returncode", "exitCode"]
@@ -693,26 +589,184 @@ priv fn jw_has_word_token(lo: str, tok: str) -> bool {
     }
 }
 
-priv fn jw_matches_allowlist_prefix(lo: str) -> bool {
+priv fn jw_split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if is_ascii_space(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        loop {
+            if i >= n || is_ascii_space(s.byte(i)) { break }
+            i += 1
+        }
+        let tok: view str = s[start..i]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+/// Strictly read-only `git branch` validator shared by JIT and Stop.
+/// Rejects mutating flags (`-f`, `--force`, `-d`, `-D`, `--delete`, `-m`, `-M`, `--move`,
+/// `-c`, `-C`, `--copy`, `-u`, `--set-upstream-to`, `--unset-upstream`, `--edit-description`)
+/// and positional branch creation (`git branch new-name`).
+pub fn jit_is_read_only_git_branch(lo: str) -> bool {
+    let tokens = jw_split_ws_tokens(lo)
+    let n = tokens.len()
+    if n < 2 || tokens[0] != "git" || tokens[1] != "branch" {
+        return false
+    }
+    let expect_value = false
+    loop (i: u64 = 2) {
+        if i >= n { break true }
+        let tok = tokens[i].clone()
+        if expect_value {
+            expect_value = false
+            continue(i + 1)
+        }
+        if tok == "--show-current"
+            || tok == "-a" || tok == "--all"
+            || tok == "-l" || tok == "--list"
+            || tok == "-r" || tok == "--remotes"
+            || tok == "-v" || tok == "-vv" || tok == "--verbose"
+            || tok == "-i" || tok == "--ignore-case"
+            || tok == "--color" || tok == "--no-color"
+            || tok == "--column" || tok == "--no-column"
+            || tok == "--no-abbrev"
+            || tok.starts_with("--format=")
+            || tok.starts_with("--sort=")
+            || tok.starts_with("--color=")
+            || tok.starts_with("--abbrev=")
+            || tok.starts_with("--merged=")
+            || tok.starts_with("--no-merged=")
+            || tok.starts_with("--contains=")
+            || tok.starts_with("--no-contains=")
+            || tok.starts_with("--points-at=") {
+            continue(i + 1)
+        }
+        if tok == "--merged" || tok == "--no-merged"
+            || tok == "--contains" || tok == "--no-contains"
+            || tok == "--points-at" {
+            // Optional commit/ref argument follows if next token is not a flag.
+            if i + 1 < n && !tokens[i + 1].starts_with("-") {
+                expect_value = true
+            }
+            continue(i + 1)
+        }
+        if tok == "--format" || tok == "--sort" {
+            if i + 1 >= n {
+                break false
+            }
+            expect_value = true
+            continue(i + 1)
+        }
+        // Any other flag (including -f, -d, -m, -c, -u, --delete, --force, etc.)
+        // OR any positional branch-creation argument is rejected.
+        break false
+    }
+}
+
+priv fn jit_has_mutating_option(tokens: Vec<str>, cmd_lo: str) -> bool {
+    let n = tokens.len()
+    let is_ruff = cmd_lo == "ruff" || cmd_lo.starts_with("ruff ")
+    let is_git_ro = cmd_lo.starts_with("git diff") || cmd_lo.starts_with("git log")
+        || cmd_lo.starts_with("git show") || cmd_lo.starts_with("git status")
+        || cmd_lo.starts_with("git rev-parse")
+    let is_rg_grep = cmd_lo == "rg" || cmd_lo.starts_with("rg ")
+        || cmd_lo == "grep" || cmd_lo.starts_with("grep ")
+    if is_ruff {
+        // Only read-only ruff subcommands: `ruff check`, `ruff format --check`, `ruff --version`.
+        let sub = if n >= 2 { ascii_lower(strip_shell_quotes(tokens[1])) } else { "" }
+        if sub == "format" {
+            let has_check = false
+            loop (k: u64 = 2) {
+                if k >= n { break }
+                let a = ascii_lower(strip_shell_quotes(tokens[k]))
+                if a == "--check" || a == "--diff" { has_check = true }
+                continue(k + 1)
+            }
+            if !has_check { return true }
+        } else if sub != "check" && sub != "--version" && sub != "-v" && sub != "version" && sub != "rule" {
+            return true
+        }
+    }
+    loop (i: u64 = 1) {
+        if i >= n { break false }
+        let raw = strip_shell_quotes(tokens[i])
+        let lo = ascii_lower(raw)
+        if lo == "--fix" || lo == "--fix-only" || lo == "--unsafe-fixes" || lo == "--add-noqa"
+            || lo == "--write" || lo == "--in-place" || lo == "--apply"
+            || lo == "--fix-dirty" || lo == "--allow-dirty" || lo == "--auto-upgrade"
+            || lo == "--output" || lo.starts_with("--output=")
+            || lo == "--output-file" || lo.starts_with("--output-file=")
+            || lo == "--junitxml" || lo.starts_with("--junitxml=")
+            || lo == "--junit-xml" || lo.starts_with("--junit-xml=")
+            || lo == "--txt-report" || lo.starts_with("--txt-report=")
+            || lo == "--html-report" || lo.starts_with("--html-report=")
+            || lo == "--xml-report" || lo.starts_with("--xml-report=")
+            || lo == "--cobertura-xml-report" || lo.starts_with("--cobertura-xml-report=")
+            || lo == "--linecount-report" || lo.starts_with("--linecount-report=")
+            || lo == "--linecoverage-report" || lo.starts_with("--linecoverage-report=")
+            || lo == "--lineprecision-report" || lo.starts_with("--lineprecision-report=")
+            || lo == "--cov-report" || lo.starts_with("--cov-report=")
+            || lo == "--exec" || lo.starts_with("--exec=")
+            || (is_git_ro && (lo == "--ext-diff" || lo == "--textconv" || lo == "-o" || lo.starts_with("-o=")))
+            || (is_ruff && (lo == "-o" || lo.starts_with("-o=") || lo == "--diff-only"))
+            || (is_rg_grep && (lo == "--pre" || lo.starts_with("--pre=")))
+            || (!is_rg_grep && (lo == "-i" || lo == "-o" || lo.starts_with("-o=")))
+        {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn jw_matches_allowlist_prefix(raw_cmd: str) -> bool {
+    let trimmed = raw_cmd.trim()
+    if trimmed.is_empty() || trimmed.len() > JW_CMD_MAX_LEN {
+        return false
+    }
+    if jit_has_compound_shell_syntax(raw_cmd) || jit_is_truncated_command(raw_cmd) {
+        return false
+    }
+    let tk = tokenize_shell_segment(trimmed)
+    if !tk.ok || tk.tokens.is_empty() {
+        return false
+    }
+    let lo = ascii_lower(trimmed)
+    if lo == "git branch" || lo.starts_with("git branch ") {
+        return ge_is_readonly_git_branch(tk.tokens, 1)
+    }
     let prefixes = [
-        "git status", "git diff", "git log", "pytest",
+        "git status", "git diff", "git log", "git rev-parse", "git show",
+        "pytest",
         "blood check", "blood lint", "blood test", "blood build",
         "cargo check", "cargo test", "cargo clippy",
         "npm test", "pnpm test", "go test",
-        "ruff check", "mypy",
+        "fractalpus status", "fractalpus doctor",
+        "ruff", "mypy", "flake8",
         "ls", "dir", "get-childitem", "get-content",
         "cat", "head", "tail", "rg", "grep", "select-string",
     ]
     let n = lo.len()
-    for p in prefixes {
+    let prefix_ok = for p in prefixes {
         if lo.starts_with(p) {
             let plen = p.len()
             if n == plen || is_ascii_space(lo.byte(plen)) {
-                return true
+                break true
             }
         }
+    } else {
+        false
     }
-    false
+    if !prefix_ok {
+        return false
+    }
+    !jit_has_mutating_option(tk.tokens, lo)
 }
 
 /// Reject ALL compound shell syntax: `&&`, `||`, `;`, `|`, backtick, `$(`, `${`, `>`, `<`, `\n`, `\r`.
@@ -821,7 +875,7 @@ priv fn jw_is_tier_a_safe(
         }
     }
 
-    jw_matches_allowlist_prefix(lo)
+    jw_matches_allowlist_prefix(trimmed)
 }
 
 priv fn jw_trim_wal_if_needed(existing: str) -> str {
@@ -865,16 +919,114 @@ priv fn jw_tail_slice(wal: str) -> view str {
     wal[cut..n]
 }
 
-priv fn jw_count_motif_in_wal(wal: str, target_motif: str) -> u64 needs { std.sys.Random } {
-    if target_motif.is_empty() {
-        return 0
+@derive(Copy)
+priv struct JwMotifCounts {
+    total: u64,
+    eligible: u64,
+}
+
+priv const JW_MAX_SHARDS_SCAN: u64 = 64
+priv const JW_MAX_SHARD_TOTAL_BYTES: u64 = 524288
+
+priv fn jw_read_wal_shards(ops_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let shards_dir = join_path(ops_dir, "trajectory_wal_shards")
+    if !fs_exists(shards_dir) {
+        return out
     }
-    let counts_res: Option<std.SecureMap<str, u64>> = try {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(shards_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let files_scanned: u64 = 0
+    let bytes_read: u64 = 0
+    for entry in entries {
+        if files_scanned >= JW_MAX_SHARDS_SCAN || bytes_read >= JW_MAX_SHARD_TOTAL_BYTES {
+            break
+        }
+        let name = entry.name.clone()
+        if !name.ends_with(".jsonl") {
+            continue
+        }
+        files_scanned += 1
+        let sp = join_path(shards_dir, name)
+        if fs_read_text(sp) is .Some(raw) {
+            bytes_read += raw.len()
+            for line in strip_utf8_bom(raw).lines() {
+                let t = line.trim()
+                if !t.is_empty() {
+                    out.push(move t)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jw_line_is_eligible_tier_a(obj: std.json.Value) -> bool {
+    if obj.get_view("is_error") is .Some(v) {
+        if v.as_bool() ?? false {
+            return false
+        }
+    }
+    if obj.get_view("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { return false }
+        }
+    }
+    if obj.get_view("success") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b { return false }
+        }
+    }
+    if obj.get_view("had_secret") is .Some(v) {
+        if v.as_bool() ?? false {
+            return false
+        }
+    }
+    if obj.get_view("truncated") is .Some(v) {
+        if v.as_bool() ?? false {
+            return false
+        }
+    }
+    if obj.get_view("exit_code") is .Some(v) {
+        if v.as_i64() is .Some(c) {
+            if c != 0 {
+                return false
+            }
+        }
+    }
+    let tool = val_get_str(obj, "tool")
+    let is_shell = if tool.is_empty() { true } else { jw_is_shell_tool(tool) }
+    let cmd = val_get_str(obj, "command")
+    jw_is_tier_a_safe(is_shell, cmd, false, false)
+}
+
+priv fn jw_count_motif_in_wal_and_shards(
+    ops_dir: str,
+    wal: str,
+    target_motif: str,
+) -> JwMotifCounts needs { std.sys.Fs, std.sys.Random } {
+    if target_motif.is_empty() {
+        return JwMotifCounts { total: 0, eligible: 0 }
+    }
+    let total_counts_res: Option<std.SecureMap<str, u64>> = try {
         .Some(std.SecureMap.new<str, u64>()?)
     } catch {
         std.sys.IoError { .. } => .None
     }
-    let .Some(counts) = counts_res else { return 0 }
+    let elig_counts_res: Option<std.SecureMap<str, u64>> = try {
+        .Some(std.SecureMap.new<str, u64>()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(total_counts) = total_counts_res else {
+        return JwMotifCounts { total: 0, eligible: 0 }
+    }
+    let .Some(elig_counts) = elig_counts_res else {
+        return JwMotifCounts { total: 0, eligible: 0 }
+    }
 
     let tail_v: view str = jw_tail_slice(wal)
     let lines = tail_v.to_owned().lines()
@@ -898,8 +1050,12 @@ priv fn jw_count_motif_in_wal(wal: str, target_motif: str) -> u64 needs { std.sy
                 if obj.is_object() {
                     let mk = val_get_str(obj, "motif_key")
                     if !mk.is_empty() {
-                        let prev = counts.get_cloned_str(mk) ?? 0
-                        counts.insert(move mk, prev + 1)
+                        let prev = total_counts.get_cloned_str(mk) ?? 0
+                        total_counts.insert(mk.clone(), prev + 1)
+                        if jw_line_is_eligible_tier_a(obj) {
+                            let eprev = elig_counts.get_cloned_str(mk) ?? 0
+                            elig_counts.insert(move mk, eprev + 1)
+                        }
                     }
                 }
             }
@@ -907,7 +1063,32 @@ priv fn jw_count_motif_in_wal(wal: str, target_motif: str) -> u64 needs { std.sy
         continue(i + 1)
     }
 
-    counts.get_cloned_str(target_motif) ?? 0
+    let shard_lines = jw_read_wal_shards(ops_dir)
+    for sline in shard_lines {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(sline)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(obj) {
+            if obj.is_object() {
+                let mk = val_get_str(obj, "motif_key")
+                if !mk.is_empty() {
+                    let prev = total_counts.get_cloned_str(mk) ?? 0
+                    total_counts.insert(mk.clone(), prev + 1)
+                    if jw_line_is_eligible_tier_a(obj) {
+                        let eprev = elig_counts.get_cloned_str(mk) ?? 0
+                        elig_counts.insert(move mk, eprev + 1)
+                    }
+                }
+            }
+        }
+    }
+
+    JwMotifCounts {
+        total: total_counts.get_cloned_str(target_motif) ?? 0,
+        eligible: elig_counts.get_cloned_str(target_motif) ?? 0,
+    }
 }
 
 priv fn jw_candidates_contains(path: str, slug: str, motif_key: str) -> bool needs { std.sys.Fs } {
@@ -960,9 +1141,10 @@ priv fn jw_build_wal_line(
     is_error: bool,
     exit_code: i64,
     had_secret: bool,
+    truncated: bool,
     conversation_id: str,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + command.len() + motif_key.len())
+    let out = std.bytes.Bytes.with_capacity(288 + command.len() + motif_key.len())
     out.push_str("{\"ts_ns\":")
     out.push_u64(ts_ns)
     push_json_str_field(mut out, false, "tool", tool)
@@ -975,6 +1157,8 @@ priv fn jw_build_wal_line(
     out.push_i64(exit_code)
     out.push_str(",\"had_secret\":")
     out.push_str(if had_secret { "true" } else { "false" })
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
     push_json_str_field(mut out, false, "conversation_id", conversation_id)
     out.push_byte(125)
     out.to_str() ?? "{}"
@@ -987,20 +1171,64 @@ priv fn jw_build_smartscript_json(
     occurrences: u64,
     created_ts_ns: u64,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + command_template.len() + motif_key.len())
-    out.push_byte(123)
-    push_json_str_field(mut out, true, "slug", slug)
+    let out = std.bytes.Bytes.with_capacity(320 + command_template.len() * 2 + motif_key.len())
+    out.push_str("{\"schema_version\":1")
+    push_json_str_field(mut out, false, "slug", slug)
     push_json_str_field(mut out, false, "motif_key", motif_key)
+    push_json_str_field(mut out, false, "command", command_template)
     push_json_str_field(mut out, false, "command_template", command_template)
     push_json_str_field(mut out, false, "tier", "A")
     out.push_str(",\"occurrences\":")
     out.push_u64(occurrences)
+    out.push_str(",\"count\":")
+    out.push_u64(occurrences)
     push_json_str_field(mut out, false, "status", "active")
     push_json_str_field(mut out, false, "source", "jit_wal_post")
+    out.push_str(",\"steps\":[{\"cmd\":")
+    std.json.push_str(mut out, command_template)
+    out.push_str("}]")
     out.push_str(",\"created_ts_ns\":")
     out.push_u64(created_ts_ns)
     out.push_byte(125)
     out.to_str() ?? "{}"
+}
+
+priv fn jw_is_valid_smartscript_artifact(path: str, expected_slug: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if fs_presence(path) != .Present {
+        return false
+    }
+    let .Some(raw) = fs_read_text(path) else { return false }
+    let .Some(obj) = parse_json_opt(raw) else { return false }
+    if map_get_str(obj, "slug") != expected_slug { return false }
+    let tier = ascii_lower(map_get_str(obj, "tier").trim())
+    if tier != "a" && tier != "tier_a" { return false }
+    let cmd = first_non_empty(map_get_str(obj, "command").trim(), map_get_str(obj, "command_template").trim())
+    if cmd.is_empty() { return false }
+    if obj.get_view_str("steps") is .Some(sv) {
+        if sv.is_array() && sv.len() > 0 {
+            if sv.at_view(0) is .Some(st0) {
+                if st0.is_object() && !val_get_str(st0, "cmd").trim().is_empty() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn jw_ledger_has_distilled(ledger_path: str, slug: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if fs_presence(ledger_path) != .Present { return false }
+    let .Some(raw) = fs_read_text(ledger_path) else { return false }
+    for line in strip_utf8_bom(raw).lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if parse_json_opt(t) is .Some(obj) {
+            if map_get_str(obj, "slug") == slug && map_get_str(obj, "event") == "jit_smartscript_distilled" {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn jw_build_candidate_jsonl(
@@ -1097,15 +1325,17 @@ priv fn jw_write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } 
 }
 
 priv fn jw_append_wal_locked_body(wal_path: str, wal_line: str) -> Option<str> needs { std.sys.Fs } {
-    let existing_wal: str = if !fs_exists(wal_path) {
-        ""
-    } else {
-        match fs_read_text(wal_path) {
+    let existing_wal: str = match fs_presence(wal_path) {
+        .Absent => "",
+        .Present => match fs_read_text(wal_path) {
             .Some(s) => s,
             .None => {
                 // Distinguish absent from unreadable: NEVER overwrite an existing unreadable WAL.
                 return .None
             }
+        }
+        .Unknown => {
+            return .None
         }
     }
     let trimmed_wal = jw_trim_wal_if_needed(existing_wal)
@@ -1117,44 +1347,129 @@ priv fn jw_append_wal_locked_body(wal_path: str, wal_line: str) -> Option<str> n
     }
 }
 
-priv fn jw_append_wal_locked(wal_path: str, wal_line: str) -> Option<str> needs { std.sys.Fs } {
-    let lock_path = "$wal_path.lock"
-    let fallback_memfs = false
-
-    let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
-        let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
-        .Some(ml)
+priv fn jw_prune_shards_if_needed(shards_dir: str) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(shards_dir)?
     } catch {
-        std.sys.IoError { kind, .. } => {
-            match kind {
-                .Invalid => {
-                    fallback_memfs = true
-                    .None
+        std.sys.IoError { .. } => []
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".jsonl") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.len() < JW_MAX_SHARDS_SCAN {
+        return
+    }
+    // Remove oldest excess shards lexicographically to keep shard directory bounded.
+    let excess = names.len() - (JW_MAX_SHARDS_SCAN - 1)
+    loop (i: u64 = 0) {
+        if i >= excess { break }
+        let _rm = fs_remove(join_path(shards_dir, names[i]))
+        continue(i + 1)
+    }
+}
+
+priv fn jw_write_wal_shard(
+    ops_dir: str,
+    wal_line: str,
+    cid_str: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let shards_dir = join_path(ops_dir, "trajectory_wal_shards")
+    if !fs_make_dir_all(shards_dir) {
+        return false
+    }
+    jw_prune_shards_if_needed(shards_dir)
+    let scid = safe_cid(cid_str)
+    let (pid, seed_nonce) = std.sys.Fs.temp_seed("wal_shard")
+    let now_ns = std.sys.Clock.now()
+    let shard_name = "$scid.$pid.$seed_nonce.$now_ns.jsonl"
+    let shard_path = join_path(shards_dir, shard_name)
+    let payload = "$wal_line\n"
+    jw_write_atomic_text(shard_path, payload)
+}
+
+priv fn jw_append_wal_locked(
+    ops_dir: str,
+    wal_path: str,
+    wal_line: str,
+    cid_str: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    // If primary WAL exists but is unreadable (e.g., directory/permission error), fail closed.
+    match fs_presence(wal_path) {
+        .Present => {
+            if fs_read_text(wal_path) is .None {
+                return .None
+            }
+        }
+        .Unknown => {
+            return .None
+        }
+        .Absent => {}
+    }
+
+    let lock_path = "$wal_path.lock"
+    let lock_unsupported = false
+    let contended = false
+
+    loop (attempt: u64 = 0) {
+        if attempt >= 5 {
+            contended = true
+            break
+        }
+        let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
+            let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+            .Some(ml)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .Invalid => {
+                        lock_unsupported = true
+                        .None
+                    }
+                    _ => .None
                 }
-                _ => .None
+            }
+        }
+
+        match move lock_attempt {
+            .Some(ml) => {
+                match move ml {
+                    .Some(lock) => {
+                        let res = jw_append_wal_locked_body(wal_path, wal_line)
+                        std.sys.Fs.Lock.release(move lock)
+                        return res
+                    }
+                    .None => {
+                        let wait_ns: i64 = ((attempt + 1) * 2_000_000).to_i64()
+                        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns })
+                        continue(attempt + 1)
+                    }
+                }
+            }
+            .None => {
+                if lock_unsupported {
+                    // Locking is unsupported on this FS: persist to per-writer shard
+                    // instead of performing an unlocked rewrite of the shared primary WAL.
+                    contended = true
+                    break
+                }
+                let wait_ns: i64 = ((attempt + 1) * 2_000_000).to_i64()
+                std.sys.Clock.sleep(std.time.Duration { ns: wait_ns })
+                continue(attempt + 1)
             }
         }
     }
 
-    match move lock_attempt {
-        .Some(ml) => {
-            match move ml {
-                .Some(lock) => {
-                    let res = jw_append_wal_locked_body(wal_path, wal_line)
-                    std.sys.Fs.Lock.release(move lock)
-                    res
-                }
-                .None => .None,
-            }
-        }
-        .None => {
-            if fallback_memfs {
-                jw_append_wal_locked_body(wal_path, wal_line)
-            } else {
-                .None
-            }
+    if contended {
+        // Primary WAL lock is contended or unsupported: persist to per-writer shard so zero rows are lost.
+        if jw_write_wal_shard(ops_dir, wal_line, cid_str) {
+            let primary_wal = fs_read_text(wal_path) ?? ""
+            return .Some(primary_wal)
         }
     }
+    .None
 }
 
 /// Exported PostToolUse JIT SmartScript WAL capture and >=2x motif distiller.
@@ -1174,6 +1489,10 @@ pub fn run_post_tool_jit_wal(
     let err_info = jw_detect_error(root)
     let is_shell = jw_is_shell_tool(event.tool_name)
     let raw_summary = jw_extract_raw_summary(event)
+    let red_full = jw_redact_secrets(raw_summary, 0)
+    let was_truncated = raw_summary.len() > JW_CMD_MAX_LEN
+        || red_full.text.len() > JW_CMD_MAX_LEN
+        || jit_is_truncated_command(raw_summary)
     let red_cmd = jw_redact_secrets(raw_summary, JW_CMD_MAX_LEN)
     let red_tool = jw_redact_secrets(event.tool_name.trim(), 128)
     let raw_cid: str = if !event.conversation_id.is_empty() {
@@ -1185,8 +1504,16 @@ pub fn run_post_tool_jit_wal(
     let motif_raw = jw_normalize_motif_key(red_cmd.text)
     let red_motif = jw_redact_secrets(motif_raw, JW_MOTIF_MAX_LEN)
     let motif_key = red_motif.text
-    let had_secret = red_cmd.had_secret || red_motif.had_secret || red_tool.had_secret || red_cid.had_secret
+    let had_secret = red_full.had_secret
+        || red_cmd.had_secret
+        || red_motif.had_secret
+        || red_tool.had_secret
+        || red_cid.had_secret
     let slug = jw_slug_from_motif(motif_key)
+
+    // Validate complete original command BEFORE any truncation or promotion.
+    let orig_tier_a_safe = !was_truncated
+        && jw_is_tier_a_safe(is_shell, raw_summary, err_info.is_error, had_secret)
 
     let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
     let wal_line = jw_build_wal_line(
@@ -1198,17 +1525,18 @@ pub fn run_post_tool_jit_wal(
         err_info.is_error,
         err_info.exit_code,
         had_secret,
+        was_truncated,
         red_cid.text,
     )
-    let .Some(updated_wal) = jw_append_wal_locked(wal_path, wal_line) else {
+    let .Some(updated_wal) = jw_append_wal_locked(ops_dir, wal_path, wal_line, red_cid.text) else {
         return ""
     }
 
     if motif_key.is_empty() {
         return ""
     }
-    let count = jw_count_motif_in_wal(updated_wal, motif_key)
-    if count < 2 {
+    let motif_counts = jw_count_motif_in_wal_and_shards(ops_dir, updated_wal, motif_key)
+    if motif_counts.total < 2 {
         return ""
     }
 
@@ -1217,35 +1545,55 @@ pub fn run_post_tool_jit_wal(
     let candidates_path = join_path(ops_dir, "jit_candidates.jsonl")
     let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
 
-    if fs_exists(smartscript_path) || jw_candidates_contains(candidates_path, slug, motif_key) {
+    // Require TWO INDEPENDENTLY ELIGIBLE SUCCESSES before promoting to Tier A.
+    // Separate candidate deduplication from Tier-A promotion so a `success -> failure -> success`
+    // sequence can STILL promote cleanly, and idempotently repair incomplete artifacts or missing ledger receipts.
+    if orig_tier_a_safe && motif_counts.eligible >= 2 {
+        let valid_existing = jw_is_valid_smartscript_artifact(smartscript_path, slug)
+        if valid_existing && jw_ledger_has_distilled(ledger_path, slug) {
+            return ""
+        }
+        if !valid_existing {
+            if !fs_make_dir_all(smartscripts_dir) {
+                return ""
+            }
+            let ss_json = jw_build_smartscript_json(slug, motif_key, red_cmd.text, motif_counts.eligible, ts_ns)
+            if !jw_write_atomic_text(smartscript_path, ss_json) {
+                return ""
+            }
+        }
+        let ledger_line = jw_build_ledger_distilled(slug, motif_key, motif_counts.eligible, ts_ns)
+        if dedup_append_jsonl_locked(ledger_path, "slug", slug, ledger_line) is .Some(true) {
+            return "[JIT-SMARTSCRIPT] Distilled '$slug' (${motif_counts.eligible}x motif)"
+        }
+        // If slug already had a queued ledger entry, still record the distilled event idempotently!
+        if !jw_ledger_has_distilled(ledger_path, slug) {
+            if append_line_to_file(ledger_path, ledger_line) {
+                return "[JIT-SMARTSCRIPT] Distilled '$slug' (${motif_counts.eligible}x motif)"
+            }
+        }
         return ""
     }
 
-    if jw_is_tier_a_safe(is_shell, red_cmd.text, err_info.is_error, had_secret) {
-        let _mk = fs_make_dir_all(smartscripts_dir)
-        let ss_json = jw_build_smartscript_json(slug, motif_key, red_cmd.text, count, ts_ns)
-        if !jw_write_atomic_text(smartscript_path, ss_json) {
+    // Queue to Tier-B candidates ONLY when this event is ineligible for Tier A
+    // and not already validly promoted or already queued.
+    if !orig_tier_a_safe && !jw_is_valid_smartscript_artifact(smartscript_path, slug) {
+        if jw_candidates_contains(candidates_path, slug, motif_key) {
             return ""
         }
-        let ledger_line = jw_build_ledger_distilled(slug, motif_key, count, ts_ns)
-        if !append_line_to_file(ledger_path, ledger_line) {
-            return ""
+        let cand_line = jw_build_candidate_jsonl(
+            slug,
+            motif_key,
+            red_cmd.text,
+            motif_counts.total,
+            had_secret,
+            err_info.is_error,
+            ts_ns,
+        )
+        if dedup_append_jsonl_locked(candidates_path, "slug", slug, cand_line) is .Some(true) {
+            let ledger_line = jw_build_ledger_queued(slug, motif_key, motif_counts.total, ts_ns)
+            let _ledger_ok = append_line_to_file(ledger_path, ledger_line)
         }
-        return "[JIT-SMARTSCRIPT] Distilled '$slug' (${count}x motif)"
-    }
-
-    let cand_line = jw_build_candidate_jsonl(
-        slug,
-        motif_key,
-        red_cmd.text,
-        count,
-        had_secret,
-        err_info.is_error,
-        ts_ns,
-    )
-    if append_line_to_file(candidates_path, cand_line) {
-        let ledger_line = jw_build_ledger_queued(slug, motif_key, count, ts_ns)
-        let _ledger_ok = append_line_to_file(ledger_path, ledger_line)
     }
     ""
 }

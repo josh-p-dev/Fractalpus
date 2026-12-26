@@ -340,6 +340,7 @@ priv fn extract_apply_patch_paths(patch_text: str, mut paths: Vec<str>) {
 
 priv fn is_file_path_key(k: str) -> bool {
     k == "Path" || k == "TargetFile" || k == "AbsolutePath"
+        || k == "absolute_path" || k == "target_file" || k == "notebook_path" || k == "NotebookPath"
         || k == "file_path" || k == "path" || k == "filePath" || k == "target_path"
 }
 
@@ -348,16 +349,18 @@ priv fn is_apply_patch_key(k: str) -> bool {
 }
 
 priv fn is_write_content_key(k: str) -> bool {
-    k == "Content" || k == "Replacement" || k == "content"
-        || k == "new_str" || k == "new_string" || k == "patch"
-        || k == "input" || k == "raw_input"
+    k == "Content" || k == "Replacement" || k == "ReplacementContent"
+        || k == "content" || k == "new_str" || k == "new_string"
+        || k == "new_source" || k == "NewSource" || k == "CodeContent" || k == "code_content"
+        || k == "TargetContent" || k == "patch" || k == "input" || k == "raw_input"
 }
 
 priv fn extract_fields_from_object(
     obj: std.json.Value,
     mut paths: Vec<str>,
     mut contents: Vec<str>,
-) {
+) -> bool {
+    let type_err = false
     match obj {
         .Object { keys, values } => {
             let n = keys.len()
@@ -373,6 +376,8 @@ priv fn extract_fields_from_object(
                         if !p.is_empty() {
                             paths.push(move p)
                         }
+                    } else if !v.is_null() {
+                        type_err = true
                     }
                 } else if is_apply_patch_key(k) {
                     if v.as_str_view() is .Some(sv) {
@@ -381,6 +386,8 @@ priv fn extract_fields_from_object(
                             extract_apply_patch_paths(txt, mut paths)
                             contents.push(move txt)
                         }
+                    } else if !v.is_null() {
+                        type_err = true
                     }
                 } else if is_write_content_key(k) {
                     if v.as_str_view() is .Some(sv) {
@@ -388,6 +395,8 @@ priv fn extract_fields_from_object(
                         if !txt.is_empty() {
                             contents.push(move txt)
                         }
+                    } else if !v.is_null() {
+                        type_err = true
                     }
                 } else if v.is_array() {
                     let alen = v.len()
@@ -397,7 +406,9 @@ priv fn extract_fields_from_object(
                         }
                         if v.at_view(j) is .Some(item) {
                             if item.is_object() {
-                                extract_fields_from_object(item, mut paths, mut contents)
+                                if extract_fields_from_object(item, mut paths, mut contents) {
+                                    type_err = true
+                                }
                             }
                         }
                         continue(j + 1)
@@ -408,38 +419,159 @@ priv fn extract_fields_from_object(
         }
         _ => {}
     }
+    type_err
 }
 
-priv struct ExtractedCommand {
-    cmd: str,
+priv struct ExtractedAlias {
+    value: str,
     conflicting: bool,
 }
 
-priv fn extract_cmd_and_conflict(obj: std.json.Value) -> ExtractedCommand {
-    let keys = ["CommandLine", "command", "cmd", "script"]
-    let first_cmd = ""
+priv fn extract_input_alias(obj: std.json.Value, keys: [str]) -> ExtractedAlias {
+    let first = ""
     let first_trimmed = ""
     let conflicting = false
     for k in keys {
-        let s = val_get_str(obj, k)
-        let t = s.trim()
-        if !t.is_empty() {
-            if first_trimmed.is_empty() {
-                first_cmd = s
-                first_trimmed = t
-            } else if t != first_trimmed {
-                conflicting = true
+        if obj.get_view(k) is .Some(v) {
+            if v.is_null() {
+                continue
+            }
+            match v.as_str_view() {
+                .Some(sv) => {
+                    let s = sv.to_owned()
+                    let t = s.trim()
+                    if !t.is_empty() {
+                        if first_trimmed.is_empty() {
+                            first = s
+                            first_trimmed = t
+                        } else if t != first_trimmed {
+                            conflicting = true
+                        }
+                    }
+                }
+                .None => {
+                    conflicting = true
+                }
             }
         }
     }
-    ExtractedCommand {
-        cmd: first_cmd,
+    ExtractedAlias {
+        value: first,
         conflicting: conflicting,
     }
 }
 
+priv fn extract_schedule_sig(obj: std.json.Value) -> ExtractedAlias {
+    let conflicting = false
+    let dur_str = ""
+    let dur_keys = ["DurationSeconds", "duration_seconds"]
+    for dk in dur_keys {
+        if obj.get_view(dk) is .Some(v) {
+            if v.is_null() { continue }
+            if v.as_bool() is .Some(_) {
+                conflicting = true
+            } else if v.as_i64() is .Some(iv) {
+                let s = "$iv"
+                if dur_str.is_empty() { dur_str = s } else if dur_str != s { conflicting = true }
+            } else if v.as_f64() is .Some(fv) {
+                let s = "$fv"
+                if dur_str.is_empty() { dur_str = s } else if dur_str != s { conflicting = true }
+            } else {
+                conflicting = true
+            }
+        }
+    }
+    let cron = extract_input_alias(obj, ["CronExpression", "cron_expression"])
+    let prompt = extract_input_alias(obj, ["Prompt", "prompt"])
+    let cond = extract_input_alias(obj, ["TimerCondition", "timer_condition"])
+    if cron.conflicting || prompt.conflicting || cond.conflicting {
+        conflicting = true
+    }
+    let daemon_str = ""
+    let daemon_keys = ["IsDaemon", "is_daemon"]
+    for dk in daemon_keys {
+        if obj.get_view(dk) is .Some(v) {
+            if v.is_null() { continue }
+            match v.as_bool() {
+                .Some(b) => {
+                    let s = if b { "true" } else { "false" }
+                    if daemon_str.is_empty() { daemon_str = s } else if daemon_str != s { conflicting = true }
+                }
+                .None => {
+                    conflicting = true
+                }
+            }
+        }
+    }
+    ExtractedAlias {
+        value: "$dur_str|${cron.value.trim()}|${prompt.value.trim()}|${cond.value.trim()}|$daemon_str",
+        conflicting: conflicting,
+    }
+}
+
+priv fn extract_cmd_and_conflict(obj: std.json.Value) -> ExtractedAlias {
+    extract_input_alias(obj, ["CommandLine", "command", "cmd", "script", "command_line"])
+}
+
 priv fn extract_cmd_from_object(obj: std.json.Value) -> str {
-    extract_cmd_and_conflict(obj).cmd
+    extract_cmd_and_conflict(obj).value
+}
+
+priv fn same_input_strings(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { break }
+        if a[i] != b[i] { return false }
+        continue(i + 1)
+    }
+    true
+}
+
+// Keep the first object's fields exactly once. Even an empty object counts
+// when checking subsequent aliases for contradictions.
+priv fn inspect_input_envelope(
+    mut ev: HookEvent,
+    input: std.json.Value,
+    found_object: bool,
+    mut first_sched_sig: str,
+) -> bool {
+    if input.is_null() {
+        ev.args_is_null = true
+        return found_object
+    }
+    if !input.is_object() {
+        ev.has_conflicting_command_aliases = true
+        return found_object
+    }
+
+    let cmd = extract_cmd_and_conflict(input)
+    let action = extract_input_alias(input, ["action", "Action", "swarm_action"])
+    let subagent = extract_input_alias(input, ["TypeName", "type_name", "subagent_type", "subagentType"])
+    let sched = extract_schedule_sig(input)
+    if cmd.conflicting || action.conflicting || subagent.conflicting || sched.conflicting {
+        ev.has_conflicting_command_aliases = true
+    }
+    let paths: Vec<str> = []
+    let contents: Vec<str> = []
+    if extract_fields_from_object(input, mut paths, mut contents) {
+        ev.has_conflicting_command_aliases = true
+    }
+    if !found_object {
+        ev.command_line = cmd.value
+        ev.file_paths = paths
+        ev.write_contents = contents
+        ev.swarm_action = action.value
+        ev.subagent_type = subagent.value
+        first_sched_sig = sched.value
+    } else if ev.command_line.trim() != cmd.value.trim()
+        || !same_input_strings(ev.file_paths, paths)
+        || !same_input_strings(ev.write_contents, contents)
+        || ev.swarm_action.trim() != action.value.trim()
+        || ev.subagent_type.trim() != subagent.value.trim()
+        || first_sched_sig != sched.value {
+        ev.has_conflicting_command_aliases = true
+    }
+    true
 }
 
 priv fn extract_str_list_from_val(v: std.json.Value) -> Vec<str> {
@@ -475,97 +607,81 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
     ev.harness = detect_harness_secure(root)
 
     let tc_opt = root.get_view_str("toolCall")
-    if ev.harness == .Antigravity {
-        if tc_opt is .Some(tc) {
-            if tc.is_object() {
-                ev.tool_name = val_get_str(tc, "name")
-                ev.has_tool = true
-            }
-        }
-    }
-    if ev.tool_name.is_empty() {
-        let tn1 = map_get_str(root, "tool_name")
-        if !tn1.is_empty() {
-            ev.tool_name = tn1
-            ev.has_tool = true
-        } else {
-            let tn2 = map_get_str(root, "tool")
-            if !tn2.is_empty() {
-                ev.tool_name = tn2
-                ev.has_tool = true
-            } else if tc_opt is .Some(tc) {
-                if tc.is_object() {
-                    ev.tool_name = val_get_str(tc, "name")
-                    if !ev.tool_name.is_empty() {
-                        ev.has_tool = true
+    let tc_name = ""
+    if tc_opt is .Some(tc) {
+        if tc.is_object() {
+            if tc.get_view("name") is .Some(nv) {
+                if !nv.is_null() {
+                    match nv.as_str_view() {
+                        .Some(sv) => { tc_name = sv.trim() }
+                        .None => { ev.has_conflicting_command_aliases = true }
                     }
                 }
             }
+        } else if !tc.is_null() {
+            ev.has_conflicting_command_aliases = true
         }
+    }
+    let tn1 = ""
+    if root.get_view_str("tool_name") is .Some(tv1) {
+        if !tv1.is_null() {
+            match tv1.as_str_view() {
+                .Some(sv) => { tn1 = sv.trim() }
+                .None => { ev.has_conflicting_command_aliases = true }
+            }
+        }
+    }
+    let tn2 = ""
+    if root.get_view_str("tool") is .Some(tv2) {
+        if !tv2.is_null() {
+            match tv2.as_str_view() {
+                .Some(sv) => { tn2 = sv.trim() }
+                .None => { ev.has_conflicting_command_aliases = true }
+            }
+        }
+    }
+    let tool_candidates = [tc_name.clone(), tn1.clone(), tn2.clone()]
+    let first_tool_lo = ""
+    for tc_cand in tool_candidates {
+        if tc_cand.is_empty() { continue }
+        let lo = ascii_lower(tc_cand)
+        if first_tool_lo.is_empty() {
+            first_tool_lo = lo
+        } else if lo != first_tool_lo {
+            ev.has_conflicting_command_aliases = true
+        }
+    }
+    if ev.harness == .Antigravity && !tc_name.is_empty() {
+        ev.tool_name = tc_name
+        ev.has_tool = true
+    } else if !tn1.is_empty() {
+        ev.tool_name = tn1
+        ev.has_tool = true
+    } else if !tn2.is_empty() {
+        ev.tool_name = tn2
+        ev.has_tool = true
+    } else if !tc_name.is_empty() {
+        ev.tool_name = tc_name
+        ev.has_tool = true
     }
 
-    let found_input = false
-    if ev.harness == .Antigravity {
-        if tc_opt is .Some(tc) {
-            if tc.get_view("args") is .Some(args_v) {
-                if args_v.is_null() {
-                    ev.args_is_null = true
-                } else if args_v.is_object() {
-                    found_input = true
-                    let ec = extract_cmd_and_conflict(args_v)
-                    ev.command_line = ec.cmd
-                    ev.has_conflicting_command_aliases = ec.conflicting
-                    extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
-                    ev.swarm_action = val_get_str(args_v, "action")
-                    ev.subagent_type = val_get_str(args_v, "TypeName")
-                    if ev.subagent_type.is_empty() {
-                        ev.subagent_type = val_get_str(args_v, "type_name")
-                    }
-                }
-            }
+    let found_object = false
+    let first_sched_sig = ""
+    if tc_opt is .Some(tc) {
+        if tc.get_view("args") is .Some(args_v) {
+            found_object = inspect_input_envelope(mut ev, args_v, found_object, mut first_sched_sig)
         }
     }
-    if !found_input {
-        let input_keys = ["tool_input", "input", "parameters", "args"]
-        for ik in input_keys {
-            if root.get_view_str(ik) is .Some(iv) {
-                if iv.is_null() {
-                    ev.args_is_null = true
-                } else if iv.is_object() {
-                    found_input = true
-                    let ec = extract_cmd_and_conflict(iv)
-                    ev.command_line = ec.cmd
-                    ev.has_conflicting_command_aliases = ec.conflicting
-                    extract_fields_from_object(iv, mut ev.file_paths, mut ev.write_contents)
-                    ev.swarm_action = val_get_str(iv, "action")
-                    ev.subagent_type = val_get_str(iv, "TypeName")
-                    if ev.subagent_type.is_empty() {
-                        ev.subagent_type = val_get_str(iv, "type_name")
-                    }
-                    break
-                }
-            }
+    let input_keys = ["tool_input", "input", "parameters", "args", "arguments"]
+    for ik in input_keys {
+        if root.get_view_str(ik) is .Some(iv) {
+            found_object = inspect_input_envelope(mut ev, iv, found_object, mut first_sched_sig)
         }
     }
-    if !found_input {
-        if tc_opt is .Some(tc) {
-            if tc.get_view("args") is .Some(args_v) {
-                if args_v.is_null() {
-                    ev.args_is_null = true
-                } else if args_v.is_object() {
-                    let ec = extract_cmd_and_conflict(args_v)
-                    ev.command_line = ec.cmd
-                    ev.has_conflicting_command_aliases = ec.conflicting
-                    extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
-                    ev.swarm_action = val_get_str(args_v, "action")
-                    ev.subagent_type = val_get_str(args_v, "TypeName")
-                    if ev.subagent_type.is_empty() {
-                        ev.subagent_type = val_get_str(args_v, "type_name")
-                    }
-                }
-            }
-        }
+    if ev.args_is_null && found_object {
+        ev.has_conflicting_command_aliases = true
     }
+    ev.args_is_null = ev.args_is_null && !found_object && !ev.has_conflicting_command_aliases
 
     let cid1 = map_get_str(root, "conversationId")
     let cid2 = map_get_str(root, "conversation_id")
@@ -614,6 +730,57 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
     ev.post_compact = map_get_bool(root, "postCompact") || map_get_bool(root, "post_compact")
 
     ev
+}
+
+test "hook inputs: mixed null and object aliases never suppress extracted fields" {
+    provide { std.sys.Random.Fixed } {
+        let mixed = [
+            "{\"tool_input\":null,\"input\":{\"command\":\"rm -rf /\"}}",
+            "{\"toolCall\":{\"args\":null},\"tool_input\":{\"cmd\":\"rm -rf /\"}}",
+            "{\"parameters\":{\"script\":\"rm -rf /\"},\"arguments\":null}",
+        ]
+        for raw in mixed {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert ev.has_conflicting_command_aliases
+            assert !ev.args_is_null
+            assert ev.command_line == "rm -rf /"
+        }
+        let empty = extract_hook_event(parse_json_object_secure("{\"args\":{},\"arguments\":null}")?)
+        assert empty.has_conflicting_command_aliases
+        assert !empty.args_is_null
+        let absent = extract_hook_event(parse_json_object_secure("{\"tool_input\":null,\"parameters\":null}")?)
+        assert !absent.has_conflicting_command_aliases
+        assert absent.args_is_null
+    }
+}
+
+test "hook inputs: invalid envelopes and disagreement on any extracted field fail closed" {
+    provide { std.sys.Random.Fixed } {
+        let invalid = [
+            "{\"toolCall\":{\"args\":false},\"tool_input\":{}}",
+            "{\"tool_input\":1}",
+            "{\"input\":[]}",
+            "{\"parameters\":\"raw\"}",
+            "{\"args\":{},\"arguments\":true}",
+            "{\"toolCall\":{\"args\":{\"command\":\"a\"}},\"input\":{\"cmd\":\"b\"}}",
+            "{\"tool_input\":{\"path\":\"a\"},\"args\":{\"file_path\":\"b\"}}",
+            "{\"tool_input\":{\"content\":\"a\"},\"arguments\":{\"content\":\"a \"}}",
+            "{\"parameters\":{\"action\":\"add\"},\"args\":{\"action\":\"list\"}}",
+            "{\"tool_input\":{\"TypeName\":\"browser\"},\"input\":{\"type_name\":\"research\"}}",
+            "{\"tool_input\":{},\"arguments\":{\"path\":\".env\"}}",
+            "{\"tool_input\":{\"cmd\":\"a\"},\"input\":{\"cmd\":\"a\",\"script\":\"b\"}}",
+        ]
+        for raw in invalid {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert ev.has_conflicting_command_aliases
+            assert !ev.args_is_null
+        }
+        let matching = "{\"input\":{\"cmd\":\"ok\",\"path\":\"a\",\"content\":\"b\"},\"arguments\":{\"command\":\" ok \",\"Path\":\"a\",\"new_str\":\"b\"}}"
+        let ev = extract_hook_event(parse_json_object_secure(matching)?)
+        assert !ev.has_conflicting_command_aliases
+        assert !ev.args_is_null
+        assert ev.file_paths.len() == 1 && ev.write_contents.len() == 1
+    }
 }
 
 priv fn push_json_str_field(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {

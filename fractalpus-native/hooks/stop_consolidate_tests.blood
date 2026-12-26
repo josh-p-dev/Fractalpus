@@ -48,7 +48,7 @@ test "stop_consolidate: repeated tier_a commands promote idempotently" {
         std.sys.Fs.make_dir_all("/repo/.ops")?
         std.sys.write_text(
             "/repo/.ops/trajectory_wal.jsonl",
-            "{\"command\":\"git status\"}\n{\"command\":\"  git   status;  \"}\n{\"command\":\"blood test\"}\n{\"command\":\"blood test\"}\n",
+            "{\"command\":\"git status\"}\n{\"command\":\"  git   status  \"}\n{\"command\":\"blood test\"}\n{\"command\":\"blood test\"}\n",
         )?
         let root = std.SecureMap.new<str, std.json.Value>()?
         let out1 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
@@ -57,7 +57,8 @@ test "stop_consolidate: repeated tier_a commands promote idempotently" {
         assert out1.contains("\"tier_b_queued_count\":0")
 
         let promos = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
-        assert promos.contains("\"tier\":\"tier_a\"")
+        assert promos.contains("\"tier\":\"A\"")
+        assert promos.contains("\"steps\"")
         assert promos.contains("git status")
         assert promos.contains("blood test")
 
@@ -277,5 +278,96 @@ test "stop_consolidate: failed graveyard and tier_b appends report zero credit" 
         assert out.contains("\"effective\":false")
         assert out.contains("\"tier_b_queued_count\":0")
         assert out.contains("\"scars_written_count\":0")
+    }
+}
+
+// Cure #4: 2 failed git status -> Stop writes scar (scars_written_count > 0), ZERO Tier A promotion
+test "stop_consolidate: 2 failed git status writes scar and zero tier_a promotion" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let wal = "{\"command\":\"git status\",\"is_error\":true}\n{\"command\":\"git status\",\"is_error\":true}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", wal)?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"scars_written_count\":1")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+    }
+}
+
+// Cure #3: Mutating git branch rejected; read-only git branch --show-current & -a qualify in Stop
+test "stop_consolidate: mutating git branch rejected and read-only forms qualify" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let wal = "{\"command\":\"git branch -f topic HEAD\"}\n{\"command\":\"git branch -f topic HEAD\"}\n{\"command\":\"git branch -D main\"}\n{\"command\":\"git branch -D main\"}\n{\"command\":\"git branch new-name\"}\n{\"command\":\"git branch new-name\"}\n{\"command\":\"git status && touch marker\"}\n{\"command\":\"git status && touch marker\"}\n{\"command\":\"git branch --show-current\"}\n{\"command\":\"git branch --show-current\"}\n{\"command\":\"git branch -a\"}\n{\"command\":\"git branch -a\"}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", wal)?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":2")
+        let promos = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
+        assert promos.contains("git branch --show-current")
+        assert promos.contains("git branch -a")
+        assert !promos.contains("git branch -f")
+        assert !promos.contains("git branch -D")
+        assert !promos.contains("git branch new-name")
+    }
+}
+
+// Cure #8 + #17/#22: Identical canonical slug, incomplete stub repair (NOT rubber-stamped), and failed root events rejected
+test "stop_consolidate: identical canonical slug with JIT and crash reconciliation" {
+    let jit_slug = jw_slug_from_motif(jw_normalize_motif_key("git status"))
+    let stop_slug = sc_slugify("git status")
+    assert jit_slug == stop_slug
+
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops/smartscripts")?
+        // Pre-create an INCOMPLETE stub script (only slug + tier): Stop MUST repair it to a valid spec!
+        let script_path = "/repo/.ops/smartscripts/$jit_slug.json"
+        std.sys.write_text(script_path, "{\"slug\":\"$jit_slug\",\"tier\":\"A\"}")?
+        assert !jw_is_valid_smartscript_artifact(script_path, jit_slug)
+        std.sys.write_text(
+            "/repo/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status\"}\n{\"command\":\"git status\"}\n",
+        )?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":1")
+        // Verify the incomplete stub was actually repaired into a valid complete SmartScript!
+        assert jw_is_valid_smartscript_artifact(script_path, jit_slug)
+        let repaired = std.sys.Fs.read_text(script_path)?
+        assert repaired.contains("\"steps\"") && repaired.contains("\"command\":\"git status\"")
+        let promos = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
+        assert promos.contains(jit_slug)
+
+        // Failed root `events` MUST NOT promote AND MUST harvest scars!
+        std.sys.Fs.make_dir_all("/repo_fail/.ops")?
+        let fail_root = parse_json_object_secure("{\"events\":[{\"command\":\"git status\",\"ok\":false,\"error\":\"boom1\"},{\"command\":\"git status\",\"exit_code\":1,\"error\":\"boom2\"}]}")?
+        let out_fail = evaluate_stop_consolidate(fail_root, sc_test_event("/repo_fail"))
+        assert out_fail.contains("\"promoted_count\":0")
+        assert out_fail.contains("\"scars_written_count\":2")
+        assert !std.sys.Fs.exists("/repo_fail/.ops/smartscripts")?
+    }
+}
+
+// Cure #2: Quoted secrets & token families redacted in Stop scars
+test "stop_consolidate: quoted secrets and json password redacted in scars" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let p_akia = "AK"
+        let fake_aws = "${p_akia}IAIOSFODNN7EXAMPLE"
+        let wal = "{\"status\":\"error\",\"error\":\"PASSWORD=\\\"canary value\\\" API_KEY='secret with spaces' $fake_aws\"}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", wal)?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"scars_written_count\":1")
+        let gy = std.sys.Fs.read_text("/repo/.ops/graveyard.jsonl")?
+        assert !gy.contains("canary value")
+        assert !gy.contains("secret with spaces")
+        assert !gy.contains(fake_aws)
+        assert gy.contains("[REDACTED")
     }
 }

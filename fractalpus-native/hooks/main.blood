@@ -24,10 +24,8 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
     2
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
-    provide { std.sys.Clock.Fixed } {
-        run_cli_args_with_clock(args)
-    }
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    run_cli_args_with_clock(args)
 }
 
 pub fn main() -> u8 {

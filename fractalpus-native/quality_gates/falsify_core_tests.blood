@@ -423,5 +423,33 @@ test "falsify: pass-4 regressions (compound comparison tautology, unreachable re
 """
         let r11 = evaluate_falsify_payload(real_1eq1)
         assert test_has_pack_code(r11.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        // P1 #9a: `return# early` MUST terminate block so dead assertions earn 0/3 kills!
+        let ret_comment = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_ret_comment():\\n    return# early\\n    assert gate(2)\\n    assert not gate(12)\\n"}
+"""
+        let rc_rep = evaluate_falsify_payload(ret_comment)
+        assert rc_rep.mutants_generated >= 3u64
+        assert rc_rep.mutants_killed == 0u64
+        assert rc_rep.tdd_theater_detected
+        assert !rc_rep.ok
+
+        // P1 #9b: Python floor division `//` before `"""` MUST NOT hide multiline string opening!
+        let floor_div_str = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_floor_str():\\n    doc = (5 // 2, \\"\\"\\"\\n    assert gate(2)\\n    assert not gate(12)\\n    \\"\\"\\")\\n    assert len(doc) == 2\\n"}
+"""
+        let fd_rep = evaluate_falsify_payload(floor_div_str)
+        assert fd_rep.mutants_generated >= 3u64
+        assert fd_rep.mutants_killed == 0u64
+        assert fd_rep.tdd_theater_detected
+        assert !fd_rep.ok
+
+        // P2 #12: Arithmetic comparison `assert x + 1 == 1` MUST NOT trigger tautology false positive!
+        let arith_cmp = """
+{"test_code":"def test_arith():\\n    assert x + 1 == 1\\n    assert 1 == 1 + y\\n"}
+"""
+        let ac_rep = evaluate_falsify_payload(arith_cmp)
+        assert ac_rep.null_work_findings == 0u64
+        assert ac_rep.ok
     }
 }

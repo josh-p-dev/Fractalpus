@@ -714,3 +714,50 @@ test "witness: pass-4 regressions (evidence-free replay, two-run purge, incoming
         assert r_del_only.ok && r_del_only.total_caught == 0u64
     }
 }
+
+test "witness: pass-4b regressions (pathless +++ hunk header, mixed postimage+diff, --no-prefix collision, multi-value numeric, empty tags dedup, unicode dot)" {
+    provide { std.sys.Random.Fixed } {
+        // P1 #1: Pathless hunk `@@ -0,0 +1,2 @@\n+++ counter;\n+BAD` MUST NOT fabricate file header evidence!
+        let pathless_hunk = "@@ -0,0 +1,2 @@\n+++ counter;\n+BAD\n"
+        assert !diff_has_file_headers(pathless_hunk)
+        let valid_hunk = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+y = 2\n"
+        assert diff_has_file_headers(valid_hunk)
+
+        // P1 #6a: Clean `src/a.py` postimage MUST NOT suppress `docs/**` substring or numeric catches in accompanying diff!
+        let mixed_diff = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+ok = 2\ndiff --git a/docs/b.md b/docs/b.md\n--- a/docs/b.md\n+++ b/docs/b.md\n@@ -1,1 +1,2 @@\n note\n+BAD duration=9\n"
+        let w_docs_sub = wct_make_witness("mx00111111111111", "P0", "substring", "BAD", "docs/**", "Docs sub", 0, 0, true)
+        let w_docs_num = wct_make_witness("mx00222222222222", "P0", "numeric_invariant", "duration > 1", "docs/**", "Docs num", 0, 0, true)
+        let w_src_sub = wct_make_witness("mx00333333333333", "P0", "substring", "BAD", "src/**", "Src sub", 0, 0, true)
+        let mixed_res = replay_witnesses_split([w_docs_sub, w_docs_num, w_src_sub], "src/a.py", "x = 1\nok = 2\n", mixed_diff)
+        assert !mixed_res.ok && mixed_res.total_caught == 2u64
+        assert mixed_res.catches[0].target_path == "docs/b.md"
+        assert mixed_res.catches[1].target_path == "docs/b.md"
+
+        // P1 #6b: `--no-prefix` diff with `src/a.py` and `b/src/a.py` MUST NOT collide!
+        let no_prefix_diff = "diff --git src/a.py src/a.py\n--- src/a.py\n+++ src/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+ok = 2\ndiff --git b/src/a.py b/src/a.py\n--- b/src/a.py\n+++ b/src/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+BAD\n"
+        let w_src_only = wct_make_witness("np99111111111111", "P0", "diff_pattern", "BAD", "src/**", "Src only", 0, 0, true)
+        let np_clean = replay_witnesses_diff([w_src_only], "src/a.py", no_prefix_diff)
+        assert np_clean.ok && np_clean.total_caught == 0u64
+        let w_b_src = wct_make_witness("np99222222222222", "P0", "diff_pattern", "BAD", "b/src/**", "B src", 0, 0, true)
+        let np_hit = replay_witnesses_diff([w_b_src], "src/a.py", no_prefix_diff)
+        assert !np_hit.ok && np_hit.total_caught == 1u64
+        assert np_hit.catches[0].target_path == "b/src/a.py"
+
+        // P1 #7: Earlier benign value `duration=0` MUST NOT mask later violation `duration=9`!
+        let w_multi_num = wct_make_witness("mn00111111111111", "P0", "numeric_invariant", "duration > 1", "*", "MultiDur", 0, 0, true)
+        let mn_hit = replay_witnesses([w_multi_num], "m.txt", "duration=0\nduration=9\n")
+        assert !mn_hit.ok && mn_hit.total_caught == 1u64
+
+        // P2 #4: Identical stored & incoming rows containing `tags:[]` and `trigger_matcher:""` MUST deduplicate without false conflict!
+        let empty_meta_row = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"EMPTY_META_PAT\",\"target_globs\":[\"src/**\"],\"title\":\"Same\",\"trigger_matcher\":\"\",\"tags\":[]}\n"
+        let dedup_ok = compile_astra_receipts_jsonl(empty_meta_row, empty_meta_row) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert dedup_ok.len() == 1u64
+
+        // P2 #10: `^src/a.b$` MUST match Unicode scalar `src/aéb`!
+        let w_uni = wct_make_witness("un00111111111111", "P0", "path_regex", "^src/a.b$", "*", "UniDot", 0, 0, true)
+        let uni_hit = replay_witnesses([w_uni], "src/aéb", "")
+        assert !uni_hit.ok && uni_hit.total_caught == 1u64
+    }
+}

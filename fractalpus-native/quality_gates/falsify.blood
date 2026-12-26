@@ -620,6 +620,24 @@ priv fn fl_contains_ident_call(haystack: str, needle: str) -> bool {
     }
 }
 
+priv fn fl_is_expr_continuation_op(b: u8) -> bool {
+    b == 43 // +
+        || b == 45 // -
+        || b == 42 // *
+        || b == 47 // /
+        || b == 37 // %
+        || b == 38 // &
+        || b == 124 // |
+        || b == 94 // ^
+        || b == 126 // ~
+        || b == 60 // <
+        || b == 62 // >
+        || b == 61 // =
+        || b == 33 // !
+        || b == 46 // .
+        || b == 91 // [
+}
+
 priv fn fl_contains_tautology_one_eq_one(low: str) -> bool {
     let n = low.len()
     loop (i: u64 = 0) {
@@ -627,20 +645,48 @@ priv fn fl_contains_tautology_one_eq_one(low: str) -> bool {
         if low.byte(i) == 49 {
             let left_ok = i == 0 || (!fl_is_word(low.byte(i - 1)) && low.byte(i - 1) != 46)
             if left_ok {
-                let k = i + 1
-                while k < n && fl_is_space(low.byte(k)) {
-                    k += 1
-                }
-                if k + 1 < n && low.byte(k) == 61 && low.byte(k + 1) == 61 {
-                    let m = k + 2
-                    while m < n && fl_is_space(low.byte(m)) {
-                        m += 1
+                // Ensure the left `1` is a complete operand (not `x + 1 == 1` or `a - 1 == 1`)!
+                let prev_non_space_ok = true
+                if i > 0 {
+                    let p = i - 1
+                    while p > 0 && (low.byte(p) == 32 || low.byte(p) == 9) {
+                        p -= 1
                     }
-                    if m < n && low.byte(m) == 49 {
-                        let after = m + 1
-                        let right_ok = after >= n || (!fl_is_word(low.byte(after)) && low.byte(after) != 46)
-                        if right_ok {
-                            return true
+                    let pb = low.byte(p)
+                    if pb != 32 && pb != 9 && fl_is_expr_continuation_op(pb) {
+                        prev_non_space_ok = false
+                    }
+                }
+                if prev_non_space_ok {
+                    let k = i + 1
+                    while k < n && (low.byte(k) == 32 || low.byte(k) == 9) {
+                        k += 1
+                    }
+                    if k + 1 < n && low.byte(k) == 61 && low.byte(k + 1) == 61 {
+                        let m = k + 2
+                        while m < n && (low.byte(m) == 32 || low.byte(m) == 9) {
+                            m += 1
+                        }
+                        if m < n && low.byte(m) == 49 {
+                            let after = m + 1
+                            let right_ok = after >= n || (!fl_is_word(low.byte(after)) && low.byte(after) != 46)
+                            if right_ok {
+                                // Ensure the right `1` is a complete operand (not `1 == 1 + x`)!
+                                let next_non_space_ok = true
+                                let q = after
+                                while q < n && (low.byte(q) == 32 || low.byte(q) == 9) {
+                                    q += 1
+                                }
+                                if q < n {
+                                    let qb = low.byte(q)
+                                    if fl_is_expr_continuation_op(qb) || qb == 40 {
+                                        next_non_space_ok = false
+                                    }
+                                }
+                                if next_non_space_ok {
+                                    return true
+                                }
+                            }
                         }
                     }
                 }
@@ -2365,6 +2411,92 @@ priv fn fl_indent_width(raw_line: str) -> u64 {
     i
 }
 
+priv fn fl_starts_with_keyword(low: str, kw: str) -> bool {
+    let kn = kw.len()
+    if low.len() < kn || !low.starts_with(kw) {
+        return false
+    }
+    low.len() == kn || !fl_is_word(low.byte(kn))
+}
+
+priv fn fl_strip_line_comment_lang(raw: str, is_python: bool) -> str {
+    let n = raw.len()
+    let in_sq = false
+    let in_dq = false
+    let escaped = false
+    loop (i: u64 = 0) {
+        if i >= n { return raw.clone() }
+        let b = raw.byte(i)
+        if in_sq || in_dq {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if in_sq && b == 39 {
+                in_sq = false
+            } else if in_dq && b == 34 {
+                in_dq = false
+            }
+            continue(i + 1)
+        }
+        if b == 39 {
+            in_sq = true
+            continue(i + 1)
+        }
+        if b == 34 {
+            in_dq = true
+            continue(i + 1)
+        }
+        if is_python && b == 35 {
+            return fl_slice_owned(raw, 0, i).trim()
+        }
+        if !is_python && b == 47 && i + 1 < n && raw.byte(i + 1) == 47 {
+            return fl_slice_owned(raw, 0, i).trim()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_test_code_is_python(test_code: str) -> bool {
+    let saw_py = false
+    let saw_c_like = false
+    for raw_line in test_code.lines() {
+        let t = raw_line.trim()
+        if t.is_empty() { continue }
+        let low = fl_lower(t)
+        if low.starts_with("def ")
+            || low.starts_with("async def ")
+            || low.starts_with("@pytest")
+            || low.starts_with("@unittest")
+            || low.starts_with("self.assert")
+            || low.starts_with("import ")
+            || low.starts_with("from ")
+        {
+            saw_py = true
+        }
+        if low.starts_with("fn ")
+            || low.starts_with("pub fn ")
+            || low.starts_with("test \"")
+            || low.starts_with("function ")
+            || low.starts_with("#[test]")
+            || low.starts_with("#[ignore]")
+            || low.starts_with("assert_eq!(")
+            || low.starts_with("//")
+            || low.starts_with("/*")
+        {
+            saw_c_like = true
+        }
+    }
+    if saw_py && !saw_c_like {
+        return true
+    }
+    if saw_c_like && !saw_py {
+        return false
+    }
+    // Ambiguous / bare snippet: default to Python unless C-like braces/semicolons dominate.
+    !saw_c_like
+}
+
 priv fn fl_is_unreachable_if_header(low: str) -> bool {
     low == "if false:"
         || low == "if 0:"
@@ -2379,20 +2511,11 @@ priv fn fl_is_unreachable_if_header(low: str) -> bool {
 }
 
 priv fn fl_is_unconditional_terminator(low: str) -> bool {
-    low == "return"
-        || low.starts_with("return ")
-        || low.starts_with("return(")
-        || low.starts_with("return;")
-        || low == "raise"
-        || low.starts_with("raise ")
-        || low.starts_with("raise(")
-        || low == "break"
-        || low.starts_with("break ")
-        || low.starts_with("break;")
-        || low == "continue"
-        || low.starts_with("continue ")
-        || low.starts_with("continue;")
-        || low.starts_with("throw ")
+    fl_starts_with_keyword(low, "return")
+        || fl_starts_with_keyword(low, "raise")
+        || fl_starts_with_keyword(low, "break")
+        || fl_starts_with_keyword(low, "continue")
+        || fl_starts_with_keyword(low, "throw")
         || low.starts_with("pytest.skip(")
         || low.starts_with("self.skiptest(")
         || low.starts_with("sys.exit(")
@@ -2409,11 +2532,12 @@ priv fn fl_is_skip_decorator(low: str) -> bool {
         || low == "#[ignore]"
 }
 
-// Scans a line updating multiline string literals (`"""`, `'''`, `` ` ``),
-// block comments (`/* ... */`), and brace depth (ignoring delimiters inside strings/comments).
-// Returns true if the line started inside a multiline string or block comment.
+// Language-aware lexical state scanner: tracks multiline strings (`"""`, `'''`, and `` ` `` in JS),
+// block comments (`/* ... */` in non-Python), and brace depth. In Python mode, `//` is floor
+// division (NEVER terminates line scanning!), so `doc = (5 // 2, """` opens multiline string cleanly!
 priv fn fl_scan_test_line_state(
     raw: str,
+    is_python: bool,
     mut in_tdq: bool,
     mut in_tsq: bool,
     mut in_bt: bool,
@@ -2507,11 +2631,14 @@ priv fn fl_scan_test_line_state(
             }
             continue(i + 1)
         }
-        // Line comment (`#` or `//`) ends scanning of this line
-        if b == 35 || (b == 47 && i + 1 < n && raw.byte(i + 1) == 47) {
+        // Language-aware comments: `#` only in Python; `//` and `/*` only in non-Python!
+        if is_python && b == 35 {
             break
         }
-        if b == 47 && i + 1 < n && raw.byte(i + 1) == 42 {
+        if !is_python && b == 47 && i + 1 < n && raw.byte(i + 1) == 47 {
+            break
+        }
+        if !is_python && b == 47 && i + 1 < n && raw.byte(i + 1) == 42 {
             in_bc = true
             continue(i + 2)
         }
@@ -2523,7 +2650,7 @@ priv fn fl_scan_test_line_state(
             in_tsq = true
             continue(i + 3)
         }
-        if b == 96 {
+        if !is_python && b == 96 {
             in_bt = true
             continue(i + 1)
         }
@@ -2648,6 +2775,7 @@ priv fn fl_extract_anchored_paren_inner(clean: str, open_idx: u64) -> Option<str
 priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
     let out: Vec<FlParsedAssert> = []
     let empty_env: Vec<FlBinding> = []
+    let is_python = fl_test_code_is_python(test_code)
     let skip_indent_active = false
     let skip_indent_level: u64 = 0u64
     let skip_brace_depth: u64 = 0u64
@@ -2666,6 +2794,7 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
         let brace_before = brace_depth
         let started_in_literal = fl_scan_test_line_state(
             raw_line,
+            is_python,
             mut in_tdq,
             mut in_tsq,
             mut in_bt,
@@ -2677,7 +2806,7 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
         }
 
         let t = raw_line.trim()
-        if t.is_empty() || is_comment_line(t) || t.starts_with("/*") { continue }
+        if t.is_empty() || is_comment_line(t) || (!is_python && t.starts_with("/*")) { continue }
         let indent = fl_indent_width(raw_line)
 
         if skip_brace_depth > 0u64 {
@@ -2708,7 +2837,9 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
             dead_indent_active = false
         }
 
-        let clean = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        let no_comment = fl_strip_line_comment_lang(t, is_python)
+        if no_comment.is_empty() { continue }
+        let clean = if no_comment.ends_with(";") { fl_slice_owned(no_comment, 0, no_comment.len() - 1).trim() } else { no_comment }
         let low = fl_lower(clean)
 
         if fl_is_skip_decorator(low) {

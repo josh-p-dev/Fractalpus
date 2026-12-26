@@ -570,6 +570,17 @@ test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, ta
         assert ft_get_bool(m_ro, "ok") == .Some(false)
         assert ft_get_bool(m_ro, "persisted_to_repo") == .Some(false)
         assert ft_get_str(m_ro, "error") == .Some("missing_evidence")
+
+        // P1 #1c: Pathless hunk with `+++ counter;` MUST NOT fabricate file header evidence!
+        let r_pathless = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"diff\":\"@@ -0,0 +1,2 @@\\n+++ counter;\\n+BAD\\n\"}",
+        )
+        assert r_pathless.code == 1u8
+        let .Some(m_pl) = ft_parse_root(r_pathless.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_pl, "ok") == .Some(false)
+        assert ft_get_bool(m_pl, "persisted_to_repo") == .Some(false)
+        assert ft_get_str(m_pl, "error") == .Some("missing_evidence")
         let disk_after_ro = std.sys.Fs.read_text(witness_path) catch {
             std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
             std.Malformed { .. } => { tmp.close_quiet(); assert false; return }

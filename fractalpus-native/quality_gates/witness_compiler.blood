@@ -561,30 +561,29 @@ priv fn wc_sort_extra_fields(mut xs: Vec<WitnessExtraField>) {
     }
 }
 
+priv fn wc_push_empty_meta_extra_fields(
+    m: std.SecureMap<str, std.json.Value>,
+    mut out: Vec<WitnessExtraField>,
+) {
+    if m.get_view_str("trigger_matcher") is .Some(v) {
+        if v.as_str_view() is .Some(sv) {
+            if sv.to_owned().is_empty() {
+                out.push(WitnessExtraField { key: "trigger_matcher", raw_json: v.encode() })
+            }
+        }
+    }
+    if m.get_view_str("tags") is .Some(v) {
+        if v.is_array() && v.len() == 0u64 {
+            out.push(WitnessExtraField { key: "tags", raw_json: v.encode() })
+        }
+    }
+}
+
 priv fn wc_extract_extra_fields(m: std.SecureMap<str, std.json.Value>) -> Vec<WitnessExtraField> {
     let out: Vec<WitnessExtraField> = []
+    wc_push_empty_meta_extra_fields(m, mut out)
     let keys = m.keys_view()
     for k in keys {
-        if k == "trigger_matcher" {
-            // Preserve explicit empty `"trigger_matcher":""` losslessly on rewrite.
-            if m.get_view_str(k) is .Some(v) {
-                if v.as_str_view() is .Some(sv) {
-                    if sv.to_owned().is_empty() {
-                        out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
-                    }
-                }
-            }
-            continue
-        }
-        if k == "tags" {
-            // Preserve explicit empty `"tags":[]` losslessly on rewrite.
-            if m.get_view_str(k) is .Some(v) {
-                if v.is_array() && v.len() == 0u64 {
-                    out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
-                }
-            }
-            continue
-        }
         if wc_is_known_witness_key(k) {
             continue
         }
@@ -613,6 +612,7 @@ priv fn wc_is_known_receipt_key(k: str) -> bool {
 
 priv fn wc_extract_receipt_extra_fields(m: std.SecureMap<str, std.json.Value>) -> Vec<WitnessExtraField> {
     let out: Vec<WitnessExtraField> = []
+    wc_push_empty_meta_extra_fields(m, mut out)
     let keys = m.keys_view()
     for k in keys {
         if wc_is_known_receipt_key(k) {
@@ -629,28 +629,28 @@ priv fn wc_extract_receipt_extra_fields(m: std.SecureMap<str, std.json.Value>) -
 @derive(Copy)
 priv struct WcRegexTok {
     pub is_any: bool,
-    pub lit: u8,
+    pub lit: u32,
     pub quant: u8, // 0 = exact 1, 1 = ?, 2 = *, 3 = +
 }
 
-priv fn wc_is_allowed_regex_escape(b: u8) -> bool {
-    b == 46 // .
-        || b == 47 // /
-        || b == 92 // \
-        || b == 45 // -
-        || b == 95 // _
-        || b == 42 // *
-        || b == 43 // +
-        || b == 63 // ?
-        || b == 94 // ^
-        || b == 36 // $
-        || b == 124 // |
-        || b == 40 // (
-        || b == 41 // )
-        || b == 91 // [
-        || b == 93 // ]
-        || b == 123 // {
-        || b == 125 // }
+priv fn wc_is_allowed_regex_escape(ch: u32) -> bool {
+    ch == 46u32 // .
+        || ch == 47u32 // /
+        || ch == 92u32 // \
+        || ch == 45u32 // -
+        || ch == 95u32 // _
+        || ch == 42u32 // *
+        || ch == 43u32 // +
+        || ch == 63u32 // ?
+        || ch == 94u32 // ^
+        || ch == 36u32 // $
+        || ch == 124u32 // |
+        || ch == 40u32 // (
+        || ch == 41u32 // )
+        || ch == 91u32 // [
+        || ch == 93u32 // ]
+        || ch == 123u32 // {
+        || ch == 125u32 // }
 }
 
 priv fn wc_split_regex_branches(pattern: str) -> Vec<str> {
@@ -693,6 +693,46 @@ priv fn wc_ends_with_unescaped_dollar(b: str) -> bool {
     (bs_count % 2) == 0
 }
 
+priv fn wc_decode_utf8_scalars(s: str) -> Vec<u32> {
+    let n = s.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u32())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            let b1 = s.byte(i + 1)
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            let b3 = s.byte(i + 3)
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
 priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fails { WitnessDecodeError } {
     let b = raw_b.trim()
     if b.is_empty() {
@@ -720,15 +760,16 @@ priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fai
 
     let toks: Vec<WcRegexTok> = Vec.with_capacity(core.len() + 2)
     if !anchored_start {
-        toks.push(WcRegexTok { is_any: true, lit: 0u8, quant: 2u8 })
+        toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 2u8 })
     }
 
-    let cn = core.len()
+    let core_chars = wc_decode_utf8_scalars(core)
+    let cn = core_chars.len()
     let prev_can_quant = false
     loop (i: u64 = 0) {
         if i >= cn { break }
-        let ch = core.byte(i)
-        if ch == 92 {
+        let ch = core_chars[i]
+        if ch == 92u32 {
             if i + 1 >= cn {
                 fail WitnessDecodeError {
                     line: line_no,
@@ -736,7 +777,7 @@ priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fai
                     detail: "trailing backslash in path_regex on line $line_no",
                 }
             }
-            let next = core.byte(i + 1)
+            let next = core_chars[i + 1]
             if !wc_is_allowed_regex_escape(next) {
                 fail WitnessDecodeError {
                     line: line_no,
@@ -748,12 +789,12 @@ priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fai
             prev_can_quant = true
             continue(i + 2)
         }
-        if ch == 46 {
-            toks.push(WcRegexTok { is_any: true, lit: 0u8, quant: 0u8 })
+        if ch == 46u32 {
+            toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 0u8 })
             prev_can_quant = true
             continue(i + 1)
         }
-        if ch == 42 || ch == 43 || ch == 63 {
+        if ch == 42u32 || ch == 43u32 || ch == 63u32 {
             if !prev_can_quant || toks.is_empty() {
                 fail WitnessDecodeError {
                     line: line_no,
@@ -762,13 +803,13 @@ priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fai
                 }
             }
             let last_idx = toks.len() - 1
-            let q: u8 = if ch == 63 { 1u8 } else if ch == 42 { 2u8 } else { 3u8 }
+            let q: u8 = if ch == 63u32 { 1u8 } else if ch == 42u32 { 2u8 } else { 3u8 }
             let prev_tok = toks[last_idx]
             toks[last_idx] = WcRegexTok { is_any: prev_tok.is_any, lit: prev_tok.lit, quant: q }
             prev_can_quant = false
             continue(i + 1)
         }
-        if ch == 91 || ch == 93 || ch == 40 || ch == 41 || ch == 123 || ch == 125 || ch == 94 || ch == 36 {
+        if ch == 91u32 || ch == 93u32 || ch == 40u32 || ch == 41u32 || ch == 123u32 || ch == 125u32 || ch == 94u32 || ch == 36u32 {
             fail WitnessDecodeError {
                 line: line_no,
                 code: "invalid_matcher_syntax",
@@ -781,7 +822,7 @@ priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fai
     }
 
     if !anchored_end {
-        toks.push(WcRegexTok { is_any: true, lit: 0u8, quant: 2u8 })
+        toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 2u8 })
     }
     if toks.len() > 512u64 {
         fail WitnessDecodeError {
@@ -1072,8 +1113,8 @@ priv fn wc_globs_match(w: GraveyardWitness, target_path: str) -> bool {
     wc_glob_match(w.target_glob, target_path)
 }
 
-priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text: str) -> bool {
-    let tn = text.len()
+priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text_chars: [u32]) -> bool {
+    let tn = text_chars.len()
     if tn > 4096u64 {
         return false
     }
@@ -1090,7 +1131,7 @@ priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text: str) -> bool {
         }
         if tok.quant == 0u8 {
             for j in 1u64..=tn {
-                let ch = text.byte(j - 1)
+                let ch = text_chars[j - 1]
                 if prev[j - 1] && (tok.is_any || ch == tok.lit) {
                     curr[j] = true
                 }
@@ -1099,7 +1140,7 @@ priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text: str) -> bool {
             for j in 0u64..=tn {
                 if prev[j] {
                     curr[j] = true
-                } else if j > 0 && prev[j - 1] && (tok.is_any || text.byte(j - 1) == tok.lit) {
+                } else if j > 0 && prev[j - 1] && (tok.is_any || text_chars[j - 1] == tok.lit) {
                     curr[j] = true
                 }
             }
@@ -1108,13 +1149,13 @@ priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text: str) -> bool {
             for j in 1u64..=tn {
                 if prev[j] {
                     curr[j] = true
-                } else if curr[j - 1] && (tok.is_any || text.byte(j - 1) == tok.lit) {
+                } else if curr[j - 1] && (tok.is_any || text_chars[j - 1] == tok.lit) {
                     curr[j] = true
                 }
             }
         } else {
             for j in 1u64..=tn {
-                if (prev[j - 1] || curr[j - 1]) && (tok.is_any || text.byte(j - 1) == tok.lit) {
+                if (prev[j - 1] || curr[j - 1]) && (tok.is_any || text_chars[j - 1] == tok.lit) {
                     curr[j] = true
                 }
             }
@@ -1133,23 +1174,27 @@ priv fn wc_path_regex_match(pattern: str, target_path: str) -> bool {
         WitnessDecodeError { .. } => return false
     }
     let norm_path = wc_normalize_slashes(target_path)
+    if norm_path.len() > 4096u64 {
+        return false
+    }
+    let text_chars = wc_decode_utf8_scalars(norm_path)
     for branch_toks in compiled {
-        if wc_dp_regex_branch_match(branch_toks.view_of(), norm_path) {
+        if wc_dp_regex_branch_match(branch_toks.view_of(), text_chars.view_of()) {
             return true
         }
     }
     false
 }
 
-// Extract numeric value bound to `field_name` (e.g. `duration=-3`, `duration = 1e-3`, `"duration": 12`).
-// Uses the exact same complete delimiter-bounded token extraction as standalone numbers so
-// trailing units or fractions like `duration=9µs` and `duration=9/100` NEVER earn prefix catches!
-priv fn wc_extract_named_f64(text: str, field_name: str) -> Option<f64> {
+// Compare EVERY valid delimiter-bounded numeric value bound to `field_name` so an earlier
+// benign occurrence (`duration=0`) NEVER masks a later violation (`duration=9`), and trailing
+// units/fractions (`duration=9µs`, `duration=9/100`) NEVER earn prefix catches!
+priv fn wc_named_f64_any_matches(text: str, field_name: str, op: str, threshold: f64) -> bool {
     let n = text.len()
     let fn_len = field_name.len()
-    if fn_len == 0 || fn_len > n { return .None }
+    if fn_len == 0 || fn_len > n { return false }
     loop (i: u64 = 0) {
-        if i + fn_len > n { return .None }
+        if i + fn_len > n { return false }
         if text.byte(i) == field_name.byte(0) {
             let matched = true
             loop (j: u64 = 1) {
@@ -1184,7 +1229,9 @@ priv fn wc_extract_named_f64(text: str, field_name: str) -> Option<f64> {
                         if tok_end > k {
                             let tok = wc_slice_owned(text, k, tok_end)
                             if wc_parse_f64_exact(tok) is .Some(val) {
-                                return .Some(val)
+                                if wc_compare_f64(val, op, threshold) {
+                                    return true
+                                }
                             }
                         }
                     }
@@ -1254,30 +1301,9 @@ priv fn wc_parse_f64_exact(tok: str) -> Option<f64> {
     .Some(val)
 }
 
-priv fn wc_extract_standalone_f64(text: str) -> Option<f64> {
+priv fn wc_standalone_f64_any_matches(text: str, op: str, threshold: f64) -> bool {
     let n = text.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let b = text.byte(i)
-        if b == 61 || b == 58 {
-            let k = i + 1
-            while k < n && wc_is_space(text.byte(k)) {
-                k += 1
-            }
-            let tok_end = k
-            while tok_end < n && !wc_is_token_delim(text.byte(tok_end)) {
-                tok_end += 1
-            }
-            if tok_end > k {
-                let tok = wc_slice_owned(text, k, tok_end)
-                if wc_parse_f64_exact(tok) is .Some(val) {
-                    return .Some(val)
-                }
-            }
-        }
-        continue(i + 1)
-    }
-    // Scan delimiter-bounded tokens without ever rescanning inside malformed tokens like `1.2.3`.
+    // Scan every delimiter-bounded numeric token without ever rescanning inside malformed tokens like `1.2.3`.
     let idx: u64 = 0
     while idx < n {
         while idx < n && wc_is_token_delim(text.byte(idx)) {
@@ -1290,11 +1316,13 @@ priv fn wc_extract_standalone_f64(text: str) -> Option<f64> {
         if idx > start {
             let tok = wc_slice_owned(text, start, idx)
             if wc_parse_f64_exact(tok) is .Some(val) {
-                return .Some(val)
+                if wc_compare_f64(val, op, threshold) {
+                    return true
+                }
             }
         }
     }
-    .None
+    false
 }
 
 priv fn wc_compare_f64(observed: f64, op: str, threshold: f64) -> bool {
@@ -1377,16 +1405,10 @@ priv fn wc_numeric_invariant_match(pattern: str, target_content: str) -> bool {
         return false
     }
 
-    let observed_opt = if !spec.field_name.is_empty() {
-        wc_extract_named_f64(target_content, spec.field_name)
-    } else {
-        wc_extract_standalone_f64(target_content)
+    if !spec.field_name.is_empty() {
+        return wc_named_f64_any_matches(target_content, spec.field_name, spec.op, spec.threshold)
     }
-
-    let .Some(observed) = observed_opt else {
-        return false
-    }
-    wc_compare_f64(observed, spec.op, spec.threshold)
+    wc_standalone_f64_any_matches(target_content, spec.op, spec.threshold)
 }
 
 // Shared hunk-aware unified diff parser used by BOTH witness_compiler and falsify!
@@ -1397,8 +1419,12 @@ pub struct UnifiedDiffLine {
     pub file_path: str,
 }
 
-priv fn wc_strip_diff_path_prefix(raw_p: str, prefix: str) -> str {
-    let t = raw_p.trim()
+priv fn wc_extract_raw_diff_header_path(raw_line: str) -> str {
+    if raw_line.len() <= 4 {
+        return ""
+    }
+    let tail: view str = raw_line[4..]
+    let t = tail.to_owned().trim()
     let cut = try {
         let tab_i = t.find("\t")?
         wc_slice_owned(t, 0, tab_i).trim()
@@ -1410,37 +1436,46 @@ priv fn wc_strip_diff_path_prefix(raw_p: str, prefix: str) -> str {
     } else {
         cut
     }
-    if unq == "/dev/null" {
+    wc_normalize_slashes(unq)
+}
+
+// Parse `+++ <path>` respecting paired `---` / `diff --git` prefixes so `--no-prefix` diffs
+// for `src/a.py` and `b/src/a.py` NEVER collide!
+priv fn wc_resolve_diff_plus_path(raw_line: str, last_minus_raw: str, git_has_ab: bool) -> str {
+    let plus_raw = wc_extract_raw_diff_header_path(raw_line)
+    if plus_raw.is_empty() || plus_raw == "/dev/null" {
         return ""
     }
-    let norm = wc_normalize_slashes(unq)
-    if norm.starts_with(prefix) {
-        let tail: view str = norm[prefix.len()..]
+    let paired_ab = git_has_ab || last_minus_raw.starts_with("a/")
+    if paired_ab && plus_raw.starts_with("b/") {
+        let tail: view str = plus_raw[2..]
         return tail.to_owned()
     }
-    norm
+    plus_raw
 }
 
-priv fn wc_parse_diff_plus_path(raw_line: str) -> str {
-    if raw_line.len() <= 4 {
-        return ""
-    }
-    let tail: view str = raw_line[4..]
-    wc_strip_diff_path_prefix(tail.to_owned(), "b/")
-}
-
-priv fn wc_parse_diff_git_path(raw_line: str) -> Option<str> {
+// Returns `(uses_ab_prefix, fallback_path)` for a `diff --git ...` line.
+priv fn wc_parse_diff_git_header(raw_line: str) -> (bool, str) {
     if !raw_line.starts_with("diff --git ") {
-        return .None
+        return (false, "")
     }
-    try {
-        let bi = raw_line.find(" b/")?
-        let tail: view str = raw_line[bi + 3..]
-        let path = wc_normalize_slashes(tail.to_owned().trim())
-        if path.is_empty() { .None } else { .Some(path) }
-    } catch {
-        NotFound { .. } => .None
+    let rest_v: view str = raw_line[11..]
+    let rest = rest_v.to_owned().trim()
+    if rest.starts_with("a/") {
+        let b_pos_opt: Option<u64> = try {
+            let bi = rest.find(" b/")?
+            .Some(bi)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if b_pos_opt is .Some(bi) {
+            let tail: view str = rest[bi + 3..]
+            return (true, wc_normalize_slashes(tail.to_owned().trim()))
+        }
     }
+    // `--no-prefix` (e.g. `diff --git src/a.py src/a.py` or `diff --git b/src/a.py b/src/a.py`):
+    // do not strip `b/`; let the paired `---` / `+++` headers set exact path!
+    (false, "")
 }
 
 priv fn wc_is_diff_plus_header(raw_line: str) -> bool {
@@ -1515,6 +1550,8 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
     let old_rem: u64 = 0u64
     let new_rem: u64 = 0u64
     let current_file = ""
+    let last_minus_raw = ""
+    let git_has_ab = false
 
     for raw_line in diff_text.lines() {
         if in_hunk {
@@ -1545,11 +1582,19 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
         }
 
         if raw_line.starts_with("diff --git") {
-            current_file = wc_parse_diff_git_path(raw_line) ?? ""
+            let parsed_git = wc_parse_diff_git_header(raw_line)
+            git_has_ab = parsed_git.0
+            current_file = parsed_git.1
+            last_minus_raw = ""
+            continue
+        }
+        if wc_is_diff_minus_header(raw_line) {
+            last_minus_raw = wc_extract_raw_diff_header_path(raw_line)
             continue
         }
         if wc_is_diff_plus_header(raw_line) {
-            current_file = wc_parse_diff_plus_path(raw_line)
+            current_file = wc_resolve_diff_plus_path(raw_line, last_minus_raw, git_has_ab)
+            last_minus_raw = ""
             continue
         }
         if raw_line.starts_with("@@ ") {
@@ -1566,9 +1611,7 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
             }
             continue
         }
-        if wc_is_diff_meta_header(raw_line)
-            || wc_is_diff_minus_header(raw_line)
-        {
+        if wc_is_diff_meta_header(raw_line) {
             continue
         }
         if !saw_hunk {
@@ -1584,18 +1627,21 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
     out
 }
 
-/// Returns true if `diff_text` contains at least one explicit non-empty file path header
-/// (`diff --git ... b/<path>` or `+++ b/<path>`).
+/// Returns true iff `diff_text` has parsed diff lines bound to real non-empty file paths
+/// (and zero unbound pathless added/removed lines), derived strictly from hunk-aware parsing
+/// so added code like `+++ counter;` inside a pathless hunk NEVER masquerades as a file header!
 pub fn diff_has_file_headers(diff_text: str) -> bool {
-    for raw_line in diff_text.lines() {
-        if raw_line.starts_with("diff --git") && wc_parse_diff_git_path(raw_line).is_some() {
-            return true
-        }
-        if wc_is_diff_plus_header(raw_line) && !wc_parse_diff_plus_path(raw_line).is_empty() {
-            return true
+    let parsed = qg_parse_unified_diff_lines(diff_text)
+    let saw_bound = false
+    for dl in parsed {
+        if dl.kind == 1u8 || dl.kind == 2u8 {
+            if dl.file_path.is_empty() {
+                return false
+            }
+            saw_bound = true
         }
     }
-    false
+    saw_bound
 }
 
 /// Extract added (`+`) line bodies from a unified diff (hunk-aware; handles `+++counter` & `+++ counter`).
@@ -1667,14 +1713,17 @@ priv fn wc_witness_match_split(
     if w.pattern.is_empty() {
         return .None
     }
+    let norm_target = wc_normalize_slashes(target_path)
     if w.kind == "substring" {
         if !postimage_content.is_empty() {
             if wc_globs_match(w, target_path) && postimage_content.contains(w.pattern) {
                 return .Some(target_path.clone())
             }
-            return .None
         }
         for fa in file_additions {
+            if !postimage_content.is_empty() && wc_normalize_slashes(fa.path) == norm_target {
+                continue
+            }
             if wc_globs_match(w, fa.path) && fa.added_text.contains(w.pattern) {
                 return .Some(fa.path.clone())
             }
@@ -1725,9 +1774,11 @@ priv fn wc_witness_match_split(
             if wc_globs_match(w, target_path) && wc_numeric_invariant_match(w.pattern, postimage_content) {
                 return .Some(target_path.clone())
             }
-            return .None
         }
         for fa in file_additions {
+            if !postimage_content.is_empty() && wc_normalize_slashes(fa.path) == norm_target {
+                continue
+            }
             if wc_globs_match(w, fa.path) && wc_numeric_invariant_match(w.pattern, fa.added_text) {
                 return .Some(fa.path.clone())
             }

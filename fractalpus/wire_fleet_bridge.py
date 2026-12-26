@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 import uuid
 
 from fractalpus import wire_protocol
@@ -27,6 +27,7 @@ from fractalpus.wire_protocol import (
     EvidenceGraph,
     LexiconRegistry,
     SidecarDecoderSentinel,
+    StigmergicTrigger,
     SubscriptionRule,
     WireProtocolError,
     count_tokens,
@@ -220,6 +221,127 @@ def default_fractalpus_standing_rules() -> list[SubscriptionRule]:
             action_trigger="collect_done_and_retire_lane",
         ),
     ]
+
+
+def default_federation_standing_rules() -> list[SubscriptionRule]:
+    """Return the 3 standing deterministic federation stigmergic rules."""
+    return [
+        SubscriptionRule(
+            rule_id="federation_repo_release",
+            entity_pattern="repo:*#release",
+            predicate_spec={"event": "release"},
+            action_trigger="wake_downstream_federation_repos",
+        ),
+        SubscriptionRule(
+            rule_id="federation_repo_contract_change",
+            entity_pattern="repo:*#contract-change",
+            predicate_spec={"event": "contract-change"},
+            action_trigger="propagate_contract_change",
+        ),
+        SubscriptionRule(
+            rule_id="federation_repo_blocker",
+            entity_pattern="repo:*#blocker",
+            predicate_spec={"event": "blocker"},
+            action_trigger="escalate_federated_blocker",
+        ),
+    ]
+
+
+class FederatedTransitionResult(NamedTuple):
+    """Result of evaluating a federated transition through Gen-3/4 FractalWire."""
+
+    fwp3_wire_ref: str
+    triggers: list[StigmergicTrigger]
+    llm_tokens_used: int = 0
+
+
+def evaluate_federated_transition(
+    entity_id: str,
+    state_delta: dict[str, Any],
+    *,
+    rules: Sequence[SubscriptionRule] | None = None,
+    graph: EvidenceGraph | None = None,
+    msg_type: str = "FEDERATION_EVENT",
+) -> FederatedTransitionResult:
+    """Evaluate a federated state transition with fail-closed !FWP3 and safety checks."""
+    if not isinstance(entity_id, str) or not entity_id.strip():
+        raise ValueError("entity_id must be a non-empty string")
+    if not isinstance(state_delta, dict):
+        raise TypeError("state_delta must be a dict")
+    if not isinstance(msg_type, str) or not msg_type.strip():
+        raise ValueError("msg_type must be a non-empty string")
+
+    eid = entity_id.strip()
+    mt = msg_type.strip().upper()
+    lex_reg = _default_lexicon_registry()
+    concept_reg = default_concept_registry()
+    active_rules = list(default_federation_standing_rules() if rules is None else rules)
+
+    if graph is not None:
+        probe_graph = EvidenceGraph()
+        probe_bus = EventSubscriptionBus(probe_graph)
+        for rule in active_rules:
+            probe_bus.subscribe(rule)
+        probe_triggers = probe_bus.publish_state_transition(eid, state_delta)
+        for trig in probe_triggers:
+            if trig.llm_tokens_used != 0:
+                raise WireProtocolError(
+                    f"Non-zero LLM token usage ({trig.llm_tokens_used}) in trigger {trig.rule_id!r}"
+                )
+        probe_wire_ref = encode_delta_ref(mt, eid, probe_graph)
+        probe_decoded = decode_delta_ref(probe_wire_ref, probe_graph, concept_registry=concept_reg)
+        probe_state = probe_decoded.payload.get("state", {})
+        if not isinstance(probe_state, dict) or not all(
+            k in probe_state and probe_state[k] == v for k, v in state_delta.items()
+        ):
+            raise WireProtocolError("Pre-flight !FWP3 state roundtrip mismatch")
+        probe_sentinel = SidecarDecoderSentinel(lex_reg, concept_reg, probe_graph)
+        probe_flatten = probe_sentinel.flatten_to_english(probe_wire_ref)
+        if (
+            not probe_flatten.roundtrip_ok
+            or probe_flatten.used_sidecar_llm
+            or probe_flatten.sidecar_decode_tokens != 0
+            or len(probe_flatten.alerts) > 0
+        ):
+            reasons = "; ".join(a.reason for a in probe_flatten.alerts) or "safety/roundtrip check failed"
+            raise WireProtocolError(f"Federated transition rejected fail-closed: {reasons}")
+
+    active_graph = graph if graph is not None else EvidenceGraph()
+    bus = EventSubscriptionBus(active_graph)
+    for rule in active_rules:
+        bus.subscribe(rule)
+
+    triggers = bus.publish_state_transition(eid, state_delta)
+    for trig in triggers:
+        if trig.llm_tokens_used != 0:
+            raise WireProtocolError(
+                f"Non-zero LLM token usage ({trig.llm_tokens_used}) in trigger {trig.rule_id!r}"
+            )
+
+    fwp3_wire_ref = encode_delta_ref(mt, eid, active_graph)
+    decoded = decode_delta_ref(fwp3_wire_ref, active_graph, concept_registry=concept_reg)
+    decoded_state = decoded.payload.get("state", {})
+    if not isinstance(decoded_state, dict) or not all(
+        k in decoded_state and decoded_state[k] == v for k, v in state_delta.items()
+    ):
+        raise WireProtocolError("!FWP3 state roundtrip mismatch")
+
+    sentinel = SidecarDecoderSentinel(lex_reg, concept_reg, active_graph)
+    flatten_res = sentinel.flatten_to_english(fwp3_wire_ref)
+    if (
+        not flatten_res.roundtrip_ok
+        or flatten_res.used_sidecar_llm
+        or flatten_res.sidecar_decode_tokens != 0
+        or len(flatten_res.alerts) > 0
+    ):
+        reasons = "; ".join(a.reason for a in flatten_res.alerts) or "safety/roundtrip check failed"
+        raise WireProtocolError(f"Federated transition rejected fail-closed: {reasons}")
+
+    return FederatedTransitionResult(
+        fwp3_wire_ref=fwp3_wire_ref,
+        triggers=triggers,
+        llm_tokens_used=0,
+    )
 
 
 # ---------------------------------------------------------------------------

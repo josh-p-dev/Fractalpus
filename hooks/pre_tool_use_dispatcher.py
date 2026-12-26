@@ -9,15 +9,42 @@ Reads stdin once and runs active PreToolUse hooks in deterministic fail-closed o
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import tempfile
 import types
 from typing import Any
 
 _HOOKS_DIR = Path(__file__).resolve().parent
 _MODULE_CACHE: dict[str, Any] = {}
+_NATIVE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_NATIVE_HASH_CHUNK_SIZE: int = 65536
+_NATIVE_HANDOFF_TIMEOUT_S: float = 2.0
+
+_URGENT_PRIORITIES: frozenset[str] = frozenset({"urgent", "high"})
+_URGENT_KINDS: frozenset[str] = frozenset({
+    "BLOCKED",
+    "HEARTBEAT_ALERT",
+    "HANDOFF",
+    "CONTRACT_CHANGE",
+    "GLOB_REQUEST",
+})
+_LEGACY_URGENT_SUBJECT_TOKENS: tuple[str, ...] = ("urgent", "heartbeat", "escalat", "blocked")
+_INBOX_CONTEXT_MAX_CHARS: int = 2500
+_INBOX_MARKER: str = "[COMMS-V2-INBOX]"
+_CURSOR_SCHEMA_VERSION: str = "1.0"
 
 
 def _ensure_hooks_package() -> None:
@@ -198,6 +225,641 @@ def _collect_advisories(
         extras["symbolGuard"] = resp["symbolGuard"]
 
 
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _validate_sha256_hex(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _SHA256_HEX_RE.match(cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _extract_workspace_candidates(payload: dict[str, Any] | None, event: Any | None = None) -> list[str]:
+    candidates: list[str] = []
+    if isinstance(payload, dict):
+        for key in ("cwd", "workspace_root", "repo_root"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        for list_key in ("workspacePaths", "workspace_paths"):
+            vals = payload.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+    if event is not None:
+        ev_cwd = getattr(event, "cwd", "")
+        if isinstance(ev_cwd, str) and ev_cwd.strip():
+            candidates.append(ev_cwd.strip())
+        for item in getattr(event, "workspace_paths", ()) or ():
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        if raw not in seen:
+            seen.add(raw)
+            deduped.append(raw)
+    return deduped
+
+
+def _lookup_expected_sha256_from_sums(bin_path: Path) -> str | None:
+    sums_path = bin_path.parent / "SHA256SUMS.txt"
+    try:
+        if not sums_path.is_file():
+            return None
+        text = sums_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    target_name = bin_path.name
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _SHA256SUM_LINE_RE.match(stripped)
+        if not match:
+            continue
+        digest_hex = match.group(1).lower()
+        raw_entry = match.group(2).strip()
+        entry_base = Path(raw_entry.replace("\\", "/")).name
+        if raw_entry == target_name or entry_base == target_name:
+            return digest_hex
+    return None
+
+
+def _lookup_expected_sha256_from_manifest(bin_path: Path) -> str | None:
+    manifest_path = bin_path.parent / "native_manifest.json"
+    try:
+        if not manifest_path.is_file():
+            return None
+        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    direct = _validate_sha256_hex(data.get("sha256"))
+    if direct is not None:
+        return direct
+    binaries = data.get("binaries")
+    if isinstance(binaries, dict):
+        entry = binaries.get(bin_path.name)
+        if isinstance(entry, dict):
+            return _validate_sha256_hex(entry.get("sha256"))
+        return _validate_sha256_hex(entry)
+    return None
+
+
+def _lookup_expected_sha256(bin_path: Path, *, allow_env: bool) -> str | None:
+    if allow_env:
+        env_sha = os.environ.get("FRACTALPUS_NATIVE_HOOK_SHA256", "").strip()
+        if env_sha:
+            valid = _validate_sha256_hex(env_sha)
+            if valid is None:
+                _log_stderr("native hook rejected", "malformed FRACTALPUS_NATIVE_HOOK_SHA256 (must be 64-hex)")
+            return valid
+    from_sums = _lookup_expected_sha256_from_sums(bin_path)
+    if from_sums is not None:
+        return from_sums
+    return _lookup_expected_sha256_from_manifest(bin_path)
+
+
+def _compute_cached_sha256(resolved_path: Path) -> str:
+    st = resolved_path.stat()
+    cache_key = (str(resolved_path), st.st_mtime_ns, st.st_size)
+    cached = _NATIVE_SHA256_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    hasher = hashlib.sha256()
+    with open(resolved_path, "rb") as fh:
+        while True:
+            chunk = fh.read(_NATIVE_HASH_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    digest = hasher.hexdigest().lower()
+    if len(_NATIVE_SHA256_CACHE) > 64:
+        _NATIVE_SHA256_CACHE.clear()
+    _NATIVE_SHA256_CACHE[cache_key] = digest
+    return digest
+
+
+def _verify_native_candidate(bin_path: Path, *, allow_env: bool) -> Path | None:
+    try:
+        resolved = bin_path.resolve()
+    except OSError as exc:
+        _log_stderr("native hook path error", f"{type(exc).__name__}: {exc}")
+        return None
+    expected_sha256 = _lookup_expected_sha256(bin_path, allow_env=allow_env)
+    if expected_sha256 is None and bin_path != resolved:
+        expected_sha256 = _lookup_expected_sha256(resolved, allow_env=False)
+    if expected_sha256 is None:
+        _log_stderr("native hook rejected", f"missing or invalid expected SHA-256 for {resolved.name}")
+        return None
+    try:
+        actual_sha256 = _compute_cached_sha256(resolved)
+    except OSError as exc:
+        _log_stderr("native hook hash error", f"{type(exc).__name__}: {exc}")
+        return None
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        _log_stderr("native hook rejected", f"SHA-256 mismatch for {resolved.name}")
+        return None
+    return resolved
+
+
+def _auto_probe_candidates(ws_root: Path) -> list[Path]:
+    is_win = os.name == "nt"
+    suffixes = (".exe", "") if is_win else ("", ".exe")
+    rel_bases = (
+        (".ops", "native", "fractalpus-native"),
+        ("fractalpus-native", "hooks", "target", "release", "fractalpus-native-hooks"),
+        ("fractalpus-native", "target", "release", "fractalpus-native"),
+    )
+    out: list[Path] = []
+    for parts in rel_bases:
+        for suf in suffixes:
+            out.append(ws_root.joinpath(*parts[:-1], parts[-1] + suf))
+    return out
+
+
+def resolve_verified_native_hook_binary(
+    payload: dict[str, Any] | None = None,
+    event: Any | None = None,
+) -> Path | None:
+    """Resolve and SHA-256-verify the optional `fractalpus-native` hook binary."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS"):
+        return None
+
+    explicit_raw = os.environ.get("FRACTALPUS_NATIVE_HOOK_BIN", "").strip()
+    if explicit_raw:
+        bin_path = Path(explicit_raw).expanduser()
+        if not bin_path.is_file():
+            _log_stderr("native hook rejected", f"FRACTALPUS_NATIVE_HOOK_BIN not found: {bin_path.name}")
+            return None
+        return _verify_native_candidate(bin_path, allow_env=True)
+
+    ws_strs = _extract_workspace_candidates(payload, event=event)
+    ws_roots: list[Path] = [Path(w) for w in ws_strs]
+    ws_roots.append(_HOOKS_DIR.parent)
+
+    seen_roots: set[str] = set()
+    for ws_root in ws_roots:
+        key = str(ws_root)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        for candidate in _auto_probe_candidates(ws_root):
+            try:
+                if candidate.is_file():
+                    return _verify_native_candidate(candidate, allow_env=False)
+            except OSError:
+                continue
+    return None
+
+
+def _response_has_inbox_marker(resp: dict[str, Any]) -> bool:
+    ac = resp.get("additionalContext")
+    if isinstance(ac, str) and _INBOX_MARKER in ac:
+        return True
+    hso = resp.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        hac = hso.get("additionalContext")
+        if isinstance(hac, str) and _INBOX_MARKER in hac:
+            return True
+    return False
+
+
+def _merge_inbox_context_into_response(
+    resp: dict[str, Any],
+    inbox_ctx: str,
+    event: Any | None = None,
+) -> dict[str, Any]:
+    existing_ac = resp.get("additionalContext")
+    if isinstance(existing_ac, str) and existing_ac.strip():
+        merged_ac = existing_ac.rstrip() + "\n" + inbox_ctx
+    else:
+        merged_ac = inbox_ctx
+    resp["additionalContext"] = merged_ac
+
+    env = _get_envelope()
+    harness = getattr(event, "harness", None) if event is not None else None
+    is_codex_or_claude = harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
+    existing_hso = resp.get("hookSpecificOutput")
+    if is_codex_or_claude or isinstance(existing_hso, dict):
+        hso = dict(existing_hso) if isinstance(existing_hso, dict) else {}
+        if "hookEventName" not in hso:
+            hso["hookEventName"] = env.EventType.PRE_TOOL_USE.value
+        existing_hac = hso.get("additionalContext")
+        if isinstance(existing_hac, str) and existing_hac.strip():
+            hso["additionalContext"] = existing_hac.rstrip() + "\n" + inbox_ctx
+        else:
+            hso["additionalContext"] = merged_ac
+        resp["hookSpecificOutput"] = hso
+    return resp
+
+
+def _extract_inbox_conv_id(payload: dict[str, Any], event: Any) -> str:
+    """Extract conversation/session ID from payload or parsed HookEvent."""
+    for candidate in (
+        getattr(event, "conversation_id", ""),
+        getattr(event, "session_id", ""),
+        payload.get("conversation_id"),
+        payload.get("conversationId"),
+        payload.get("session_id"),
+        payload.get("sessionId"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    for container_key in ("metadata", "context"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _resolve_inbox_dir(payload: dict[str, Any], event: Any) -> Path | None:
+    """Resolve `<workspace>/.ops/bus_inbox` with zero heavy imports; returns None if absent."""
+    for raw in _extract_workspace_candidates(payload, event=event):
+        base = Path(raw)
+        direct = base / ".ops" / "bus_inbox"
+        if direct.is_dir():
+            return direct
+        cur = base
+        for _ in range(4):
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+            up = cur / ".ops" / "bus_inbox"
+            if up.is_dir():
+                return up
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        fallback = Path(env_ops).expanduser() / "bus_inbox"
+        if fallback.is_dir():
+            return fallback
+    return None
+
+
+def _is_urgent_jsonl_record(record: dict[str, Any]) -> bool:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else record
+    prio = str(env_obj.get("priority") or record.get("priority") or "").strip().lower()
+    if prio in _URGENT_PRIORITIES:
+        return True
+    if not prio:
+        kind = str(env_obj.get("kind") or record.get("kind") or "").strip().upper()
+        if kind in _URGENT_KINDS:
+            return True
+    return False
+
+
+def _is_urgent_legacy_message(data: dict[str, Any]) -> bool:
+    status = str(data.get("status") or "").strip().lower()
+    if status in {"delivered", "acknowledged"}:
+        return False
+    prio = str(data.get("priority") or "").strip().lower()
+    if prio in _URGENT_PRIORITIES:
+        return True
+    if not prio:
+        kind = str(data.get("kind") or "").strip().upper()
+        if kind in _URGENT_KINDS:
+            return True
+        subj = str(data.get("subject") or "").strip().lower()
+        if subj and any(tok in subj for tok in _LEGACY_URGENT_SUBJECT_TOKENS):
+            return True
+    return False
+
+
+def _extract_record_idem(record: dict[str, Any]) -> str:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else {}
+    for val in (
+        record.get("idempotency_key"),
+        env_obj.get("idempotency_key"),
+        record.get("envelope_id"),
+        env_obj.get("envelope_id"),
+        record.get("id"),
+        env_obj.get("id"),
+    ):
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_record_seq(record: dict[str, Any]) -> int | None:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else {}
+    for val in (record.get("seq"), env_obj.get("seq")):
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return None
+
+
+def _default_cursor(recipient_key: str) -> dict[str, Any]:
+    return {
+        "schema_version": _CURSOR_SCHEMA_VERSION,
+        "recipient_key": recipient_key,
+        "last_seq": 0,
+        "last_acked_seq": 0,
+        "acked_idempotency_keys": [],
+        "updated_at_utc": "",
+    }
+
+
+def _load_cursor(cursor_path: Path, recipient_key: str, env: Any) -> dict[str, Any]:
+    raw = env.read_json_file(cursor_path, default=None)
+    cursor = _default_cursor(recipient_key)
+    if not isinstance(raw, dict):
+        return cursor
+    if isinstance(raw.get("recipient_key"), str) and raw["recipient_key"].strip():
+        cursor["recipient_key"] = raw["recipient_key"].strip()
+    last_seq = raw.get("last_seq")
+    if isinstance(last_seq, int) and not isinstance(last_seq, bool) and last_seq >= 0:
+        cursor["last_seq"] = last_seq
+    last_acked = raw.get("last_acked_seq")
+    if isinstance(last_acked, int) and not isinstance(last_acked, bool) and last_acked >= 0:
+        cursor["last_acked_seq"] = last_acked
+    if cursor["last_seq"] < cursor["last_acked_seq"]:
+        cursor["last_seq"] = cursor["last_acked_seq"]
+    raw_keys = raw.get("acked_idempotency_keys")
+    if isinstance(raw_keys, list):
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in raw_keys:
+            if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                key = item.strip()
+                seen.add(key)
+                deduped.append(key)
+        cursor["acked_idempotency_keys"] = deduped
+    updated = raw.get("updated_at_utc")
+    if isinstance(updated, str):
+        cursor["updated_at_utc"] = updated
+    return cursor
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    data = text.encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _format_urgent_jsonl_entry(record: dict[str, Any]) -> str:
+    env_obj = record.get("envelope") if isinstance(record.get("envelope"), dict) else record
+    prio = str(env_obj.get("priority") or record.get("priority") or "URGENT").strip().upper()
+    kind = str(env_obj.get("kind") or record.get("kind") or "ALERT").strip().upper()
+    sender_parts = [
+        str(env_obj.get(k) or "").strip()
+        for k in ("sender_role", "sender_slot", "sender_cid")
+        if str(env_obj.get(k) or "").strip()
+    ]
+    sender = "/".join(sender_parts) if sender_parts else "bus"
+    env_id = str(env_obj.get("envelope_id") or record.get("idempotency_key") or "").strip()
+    msg = str(env_obj.get("message") or record.get("message") or "").strip()
+    header = f"[COMMS:{prio}:{kind}] from={sender}" + (f" id={env_id}" if env_id else "")
+    parts = [header]
+    if msg:
+        parts.append(msg)
+    payload_obj = env_obj.get("payload")
+    if isinstance(payload_obj, dict) and payload_obj:
+        compact = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        if len(compact) > 320:
+            compact = compact[:317] + "..."
+        parts.append(f"payload={compact}")
+    return " | ".join(parts)
+
+
+def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) -> str:
+    """Fast-path (<5ms no-op) mid-session drainer for URGENT/HIGH bus inbox envelopes.
+
+    Drains ONLY URGENT/HIGH records (or empty-priority records with urgent kind) from
+    `.ops/bus_inbox/<safe_cid>.jsonl` and legacy `<safe_cid>_*.json` files, preserving
+    NORMAL/DIGEST records completely untouched on disk. Synchronizes acks and seqs into
+    the shared `<safe_cid>.cursor.json` under `.<safe_cid>.jsonl.lock`. Fail-open on errors.
+    """
+    try:
+        env = _get_envelope()
+        if event is None:
+            event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+        conv_id = _extract_inbox_conv_id(payload, event)
+        if not conv_id:
+            return ""
+        inbox_dir = _resolve_inbox_dir(payload, event)
+        if inbox_dir is None:
+            return ""
+
+        safe_id = env.safe_cid(conv_id)
+        jsonl_path = inbox_dir / f"{safe_id}.jsonl"
+        has_jsonl = False
+        try:
+            st = jsonl_path.stat()
+            has_jsonl = st.st_size > 0
+        except OSError:
+            has_jsonl = False
+
+        legacy_prefix = f"{safe_id}_"
+        legacy_files: list[Path] = []
+        try:
+            with os.scandir(inbox_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(legacy_prefix) and name.endswith(".json") and entry.is_file():
+                        legacy_files.append(Path(entry.path))
+        except OSError:
+            legacy_files = []
+
+        if not has_jsonl and not legacy_files:
+            return ""
+
+        lock_path = inbox_dir / f".{safe_id}.jsonl.lock"
+        cursor_path = inbox_dir / f"{safe_id}.cursor.json"
+        rendered_entries: list[str] = []
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with env.file_lock(lock_path, timeout_s=0.5):
+            cursor = _load_cursor(cursor_path, conv_id, env)
+            acked_keys: list[str] = list(cursor["acked_idempotency_keys"])
+            acked_set: set[str] = set(acked_keys)
+            max_drained_seq = int(cursor["last_acked_seq"])
+            cursor_dirty = False
+
+            # 1. Comms v2 JSONL spool: drain ONLY URGENT/HIGH, preserve NORMAL/DIGEST.
+            if has_jsonl:
+                try:
+                    raw_text = jsonl_path.read_text(encoding="utf-8-sig")
+                except OSError:
+                    raw_text = ""
+                if raw_text:
+                    urgent_recs: list[dict[str, Any]] = []
+                    remaining_lines: list[str] = []
+                    jsonl_changed = False
+                    for line in raw_text.splitlines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except (json.JSONDecodeError, ValueError):
+                            remaining_lines.append(line)
+                            continue
+                        if isinstance(obj, dict) and _is_urgent_jsonl_record(obj):
+                            jsonl_changed = True
+                            idem = _extract_record_idem(obj)
+                            if idem and idem in acked_set:
+                                continue
+                            if idem:
+                                acked_set.add(idem)
+                                acked_keys.append(idem)
+                                cursor_dirty = True
+                            seq_val = _extract_record_seq(obj)
+                            if seq_val is not None and seq_val > max_drained_seq:
+                                max_drained_seq = seq_val
+                                cursor_dirty = True
+                            urgent_recs.append(obj)
+                        else:
+                            remaining_lines.append(line)
+                    if jsonl_changed:
+                        if remaining_lines:
+                            _atomic_write_text(jsonl_path, "\n".join(remaining_lines) + "\n")
+                        else:
+                            try:
+                                jsonl_path.unlink()
+                            except OSError:
+                                with open(jsonl_path, "wb") as fh:
+                                    fh.truncate(0)
+                    for rec in urgent_recs:
+                        rendered_entries.append(_format_urgent_jsonl_entry(rec))
+
+            # 2. Legacy `<safe_cid>_*.json` urgent messages.
+            if legacy_files:
+                legacy_files.sort(key=lambda p: p.name)
+                for msg_path in legacy_files:
+                    data = env.read_json_file(msg_path, default=None)
+                    if not isinstance(data, dict) or not _is_urgent_legacy_message(data):
+                        continue
+                    idem = _extract_record_idem(data)
+                    already_acked = bool(idem and idem in acked_set)
+                    data["status"] = "delivered"
+                    data["delivered_utc"] = now_utc
+                    data["delivery_attempts"] = int(data.get("delivery_attempts") or 0) + 1
+                    data["last_surfaced_utc"] = now_utc
+                    data["last_surfaced_by"] = "pre_tool_use_dispatcher"
+                    try:
+                        env.atomic_write_json(msg_path, data)
+                    except OSError:
+                        continue
+                    if already_acked:
+                        continue
+                    if idem:
+                        acked_set.add(idem)
+                        acked_keys.append(idem)
+                        cursor_dirty = True
+                    seq_val = _extract_record_seq(data)
+                    if seq_val is not None and seq_val > max_drained_seq:
+                        max_drained_seq = seq_val
+                        cursor_dirty = True
+                    sender = str(data.get("from") or data.get("sender") or "bus").strip()
+                    subj = str(data.get("subject") or data.get("kind") or msg_path.name).strip()
+                    body = str(data.get("body") or data.get("message") or "").strip()
+                    entry_line = f"- [{sender}] {subj}: {body}" if body else f"- [{sender}] {subj}"
+                    rendered_entries.append(entry_line)
+
+            if cursor_dirty:
+                cursor["schema_version"] = _CURSOR_SCHEMA_VERSION
+                cursor["last_acked_seq"] = max(int(cursor["last_acked_seq"]), max_drained_seq)
+                cursor["last_seq"] = max(int(cursor["last_seq"]), cursor["last_acked_seq"])
+                cursor["acked_idempotency_keys"] = acked_keys
+                cursor["updated_at_utc"] = now_utc
+                env.atomic_write_json(cursor_path, cursor)
+
+        if not rendered_entries:
+            return ""
+
+        prefix = f"{_INBOX_MARKER}\n"
+        body_text = "\n".join(rendered_entries)
+        redacted_body = str(
+            env.redact_secret_text(body_text, max_len=max(64, _INBOX_CONTEXT_MAX_CHARS - len(prefix)))
+        )
+        return prefix + redacted_body
+    except Exception as exc:
+        _log_stderr("urgent_bus_inbox degraded", f"{type(exc).__name__}: {exc}")
+        return ""
+
+
+def try_native_pre_tool_use_handoff(
+    payload: dict[str, Any],
+    event: Any | None = None,
+    *,
+    raw_json: bytes | None = None,
+) -> dict[str, Any] | None:
+    """Attempt dual-mode handoff to verified `fractalpus-native pre-tool-use` binary."""
+    bin_path = resolve_verified_native_hook_binary(payload, event=event)
+    if bin_path is None:
+        return None
+    stdin_bytes = (
+        raw_json
+        if raw_json is not None
+        else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "pre-tool-use"],
+            input=stdin_bytes,
+            capture_output=True,
+            shell=False,
+            timeout=_NATIVE_HANDOFF_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _log_stderr("native hook execution failed", f"{type(exc).__name__}: {exc}")
+        return None
+
+    if proc.returncode != 0:
+        _log_stderr("native hook non-zero exit", f"rc={proc.returncode}")
+        return None
+
+    try:
+        stdout_text = proc.stdout.decode("utf-8-sig").strip()
+        native_resp = json.loads(stdout_text)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        _log_stderr("native hook invalid JSON stdout", f"{type(exc).__name__}: {exc}")
+        return None
+
+    if not isinstance(native_resp, dict):
+        _log_stderr("native hook invalid response type", f"expected dict, got {type(native_resp).__name__}")
+        return None
+
+    if _is_deny_response(native_resp):
+        return native_resp
+
+    if not _response_has_inbox_marker(native_resp):
+        urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+        if urgent_inbox_ctx:
+            _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
+    return native_resp
+
+
 def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
@@ -205,6 +867,10 @@ def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    native_resp = try_native_pre_tool_use_handoff(payload, event=event)
+    if native_resp is not None:
+        return native_resp
+
     tool_lower = str(event.tool_name or "").strip().lower()
 
     additional_contexts: list[str] = []
@@ -277,6 +943,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 _collect_advisories(parsed_adv, additional_contexts, system_messages, extras)
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
+
+    # 5. Durable file-inbox mid-session URGENT/HIGH drain (all tools, <5ms no-op fast path)
+    urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+    if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
+        additional_contexts.append(urgent_inbox_ctx)
 
     merged_ac = "\n".join(additional_contexts)
     merged_sm = "\n".join(system_messages)

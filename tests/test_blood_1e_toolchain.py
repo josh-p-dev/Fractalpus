@@ -1,0 +1,711 @@
+"""Behavioral test suite for Blood 1E toolchain bootstrap, lockfile, hazard-scan, upgrade-diff, and CI workflow."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOLCHAIN_DIR = REPO_ROOT / "fractalpus-native" / "toolchain"
+BOOTSTRAP = TOOLCHAIN_DIR / "bootstrap_blood.py"
+LOCKFILE_PATH = TOOLCHAIN_DIR / "toolchain.lock.json"
+SHA256SUMS_PATH = TOOLCHAIN_DIR / "SHA256SUMS.txt"
+BLOOD_VERSION_PATH = TOOLCHAIN_DIR / "BLOOD_VERSION"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "blood-ci.yml"
+NATIVE_ROOT = REPO_ROOT / "fractalpus-native"
+
+
+def load_bootstrap_module() -> Any:
+    """Dynamically load bootstrap_blood.py without mutating sys.path."""
+    assert BOOTSTRAP.is_file(), f"Missing bootstrap script: {BOOTSTRAP}"
+    spec = importlib.util.spec_from_file_location("bootstrap_blood_1e", BOOTSTRAP)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run bootstrap_blood.py via subprocess with -B (no bytecode)."""
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        [sys.executable, "-B", str(BOOTSTRAP), *args],
+        capture_output=True,
+        text=True,
+        env=merged_env,
+        cwd=str(REPO_ROOT),
+        check=False,
+    )
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        assert len(parts) == 2, f"Malformed SHA256SUMS line: {line!r}"
+        digest, filename = parts
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"Invalid SHA-256 hex: {digest!r}"
+        mapping[filename] = digest
+    return mapping
+
+
+def write_synthetic_lock_and_sums(
+    tmp_path: Path,
+    platform_key: str,
+    archive_name: str,
+    archive_path: Path,
+    binary_relpath: str,
+    std_store_relpath: str,
+    override_lock_sha: str | None = None,
+    override_sums_sha: str | None = None,
+) -> tuple[Path, Path]:
+    """Create deterministic temp toolchain.lock.json and SHA256SUMS.txt fixtures."""
+    digest = sha256_file(archive_path)
+    lock_sha = override_lock_sha or digest
+    sums_sha = override_sums_sha or digest
+
+    lock_data = {
+        "schema_version": "1.0",
+        "version": "0.0.23",
+        "tag": "v0.0.23",
+        "repo": "anomalyco/blood",
+        "license": "MIT",
+        "cache_format": 36,
+        "oldest_checkout_pin": "0.0.23",
+        "platforms": {
+            platform_key: {
+                "archive": archive_name,
+                "url": f"https://github.com/anomalyco/blood/releases/download/v0.0.23/{archive_name}",
+                "size_bytes": archive_path.stat().st_size,
+                "sha256": lock_sha,
+                "binary_relpath": binary_relpath,
+                "std_store_relpath": std_store_relpath,
+            }
+        },
+        "release_metadata": {},
+    }
+    lock_path = tmp_path / "toolchain.lock.json"
+    sums_path = tmp_path / "SHA256SUMS.txt"
+    lock_path.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
+    sums_path.write_text(f"{sums_sha}  {archive_name}\n", encoding="utf-8")
+    return lock_path, sums_path
+
+
+def make_synthetic_windows_zip(path: Path) -> Path:
+    """Create a valid synthetic Windows Blood zip archive."""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bin/blood.exe", b"MZ\x90\x00synthetic-blood-exe")
+        zf.writestr("share/blood/std-store/sysroot.k2", b"synthetic-sysroot-k2")
+    return path
+
+
+def make_synthetic_posix_targz(path: Path) -> Path:
+    """Create a valid synthetic POSIX Blood tar.gz archive."""
+    with tarfile.open(path, "w:gz") as tf:
+        bin_data = b"#!/bin/sh\necho blood 0.0.23\n"
+        ti_bin = tarfile.TarInfo(name="blood")
+        ti_bin.size = len(bin_data)
+        ti_bin.mode = 0o644  # Intentionally non-executable to verify bootstrap chmod +x
+        tf.addfile(ti_bin, io.BytesIO(bin_data))
+
+        sysroot_data = b"synthetic-sysroot-k2"
+        ti_sys = tarfile.TarInfo(name="std-store/sysroot.k2")
+        ti_sys.size = len(sysroot_data)
+        ti_sys.mode = 0o644
+        tf.addfile(ti_sys, io.BytesIO(sysroot_data))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 1. Lockfile integrity
+# ---------------------------------------------------------------------------
+
+
+def test_lockfile_checksums_and_version_agreement() -> None:
+    """Verify toolchain.lock.json <-> SHA256SUMS.txt <-> BLOOD_VERSION exact agreement."""
+    assert BLOOD_VERSION_PATH.is_file(), f"Missing {BLOOD_VERSION_PATH}"
+    assert SHA256SUMS_PATH.is_file(), f"Missing {SHA256SUMS_PATH}"
+    assert LOCKFILE_PATH.is_file(), f"Missing {LOCKFILE_PATH}"
+
+    version_text = BLOOD_VERSION_PATH.read_text(encoding="utf-8").strip()
+    assert version_text == "0.0.23"
+
+    sums = parse_sha256sums(SHA256SUMS_PATH.read_text(encoding="utf-8"))
+    lock = json.loads(LOCKFILE_PATH.read_text(encoding="utf-8"))
+
+    assert lock["version"] == version_text
+    assert lock["tag"] == f"v{version_text}"
+
+    expected_platforms = ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64")
+    assert set(lock["platforms"].keys()) == set(expected_platforms)
+
+    for plat in expected_platforms:
+        entry = lock["platforms"][plat]
+        archive = entry["archive"]
+        assert version_text in archive
+        assert archive in sums, f"{archive} missing from SHA256SUMS.txt"
+        assert entry["sha256"] == sums[archive], f"SHA-256 mismatch for {plat}"
+        assert entry["url"].startswith("https://")
+        assert entry["url"].endswith(f"/{archive}")
+        assert entry["size_bytes"] > 0
+
+    expected_metadata = ("UPGRADE.md", "api-diff.txt", "api-sigs.tar.gz")
+    release_meta = lock["release_metadata"]
+    for meta_name in expected_metadata:
+        assert meta_name in release_meta, f"{meta_name} missing from release_metadata"
+        assert meta_name in sums, f"{meta_name} missing from SHA256SUMS.txt"
+        assert release_meta[meta_name]["sha256"] == sums[meta_name], (
+            f"SHA-256 mismatch for release metadata {meta_name}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Real SHA-256 verification + offline install round-trip + 1-byte tamper
+# ---------------------------------------------------------------------------
+
+
+def test_verify_archive_pass_and_tamper_rejection(tmp_path: Path) -> None:
+    """verify-archive passes on intact archive and fails closed on 1-byte tamper."""
+    archive = make_synthetic_windows_zip(tmp_path / "blood-0.0.23-windows-x86_64.zip")
+    lock_path, sums_path = write_synthetic_lock_and_sums(
+        tmp_path,
+        platform_key="windows-x86_64",
+        archive_name=archive.name,
+        archive_path=archive,
+        binary_relpath="bin/blood.exe",
+        std_store_relpath="share/blood/std-store",
+    )
+
+    ok_res = run_cli(
+        "verify-archive",
+        "--archive",
+        str(archive),
+        "--platform",
+        "windows-x86_64",
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert ok_res.returncode == 0, f"verify-archive failed: {ok_res.stdout}\n{ok_res.stderr}"
+    payload = json.loads(ok_res.stdout)
+    assert payload.get("ok") is True or payload.get("verified") is True
+
+    # Flip 1 byte in the archive
+    raw = bytearray(archive.read_bytes())
+    raw[-1] ^= 0x01
+    tampered = tmp_path / "blood-0.0.23-windows-x86_64-tampered.zip"
+    tampered.write_bytes(bytes(raw))
+
+    bad_res = run_cli(
+        "verify-archive",
+        "--archive",
+        str(tampered),
+        "--platform",
+        "windows-x86_64",
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert bad_res.returncode != 0, "1-byte tampered archive must fail closed"
+
+
+def test_offline_install_windows_zip_roundtrip_and_tamper(tmp_path: Path) -> None:
+    """Offline install --archive works for Windows .zip layout and rejects 1-byte tamper before extraction."""
+    archive = make_synthetic_windows_zip(tmp_path / "blood-0.0.23-windows-x86_64.zip")
+    lock_path, sums_path = write_synthetic_lock_and_sums(
+        tmp_path,
+        platform_key="windows-x86_64",
+        archive_name=archive.name,
+        archive_path=archive,
+        binary_relpath="bin/blood.exe",
+        std_store_relpath="share/blood/std-store",
+    )
+
+    dest = tmp_path / "installed-win"
+    res = run_cli(
+        "install",
+        "--platform",
+        "windows-x86_64",
+        "--archive",
+        str(archive),
+        "--dest",
+        str(dest),
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert res.returncode == 0, f"install failed: {res.stdout}\n{res.stderr}"
+    assert (dest / "bin" / "blood.exe").is_file()
+    assert (dest / "share" / "blood" / "std-store" / "sysroot.k2").is_file()
+
+    # 1-byte tamper must fail closed BEFORE extraction
+    raw = bytearray(archive.read_bytes())
+    raw[0] ^= 0xFF
+    tampered = tmp_path / "tampered.zip"
+    tampered.write_bytes(bytes(raw))
+
+    tamper_dest = tmp_path / "installed-win-tampered"
+    bad_res = run_cli(
+        "install",
+        "--platform",
+        "windows-x86_64",
+        "--archive",
+        str(tampered),
+        "--dest",
+        str(tamper_dest),
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert bad_res.returncode != 0, "Tampered zip install must fail closed"
+    assert not (tamper_dest / "bin" / "blood.exe").exists()
+
+
+def test_offline_install_posix_targz_roundtrip_and_executable_bit(tmp_path: Path) -> None:
+    """Offline install --archive works for POSIX .tar.gz layout and sets executable bit on POSIX."""
+    archive = make_synthetic_posix_targz(tmp_path / "blood-0.0.23-linux-x86_64.tar.gz")
+    lock_path, sums_path = write_synthetic_lock_and_sums(
+        tmp_path,
+        platform_key="linux-x86_64",
+        archive_name=archive.name,
+        archive_path=archive,
+        binary_relpath="blood",
+        std_store_relpath="std-store",
+    )
+
+    dest = tmp_path / "installed-linux"
+    res = run_cli(
+        "install",
+        "--platform",
+        "linux-x86_64",
+        "--archive",
+        str(archive),
+        "--dest",
+        str(dest),
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert res.returncode == 0, f"install failed: {res.stdout}\n{res.stderr}"
+    blood_bin = dest / "blood"
+    assert blood_bin.is_file()
+    assert (dest / "std-store" / "sysroot.k2").is_file()
+    if os.name != "nt":
+        mode = blood_bin.stat().st_mode
+        assert mode & stat.S_IXUSR, "Installed POSIX blood binary must be executable"
+
+
+# ---------------------------------------------------------------------------
+# 3. ZipSlip and TarSlip path traversal / symlink rejection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("malicious_member", ["../../evil.txt", "/tmp/evil.txt"])
+def test_zipslip_rejection(tmp_path: Path, malicious_member: str) -> None:
+    """ZipSlip relative traversal and absolute paths must fail closed and not write outside --dest."""
+    archive = tmp_path / "zipslip.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("bin/blood.exe", b"MZ")
+        zf.writestr("share/blood/std-store/sysroot.k2", b"k2")
+        zf.writestr(malicious_member, b"pwned")
+
+    lock_path, sums_path = write_synthetic_lock_and_sums(
+        tmp_path,
+        platform_key="windows-x86_64",
+        archive_name=archive.name,
+        archive_path=archive,
+        binary_relpath="bin/blood.exe",
+        std_store_relpath="share/blood/std-store",
+    )
+
+    dest = tmp_path / "sandbox" / "dest"
+    res = run_cli(
+        "install",
+        "--platform",
+        "windows-x86_64",
+        "--archive",
+        str(archive),
+        "--dest",
+        str(dest),
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert res.returncode != 0, f"ZipSlip member {malicious_member!r} must be rejected"
+    assert not (tmp_path / "evil.txt").exists()
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("mode", ["traversal", "symlink"])
+def test_tarslip_and_symlink_rejection(tmp_path: Path, mode: str) -> None:
+    """TarSlip ../evil.txt and symlink members must fail closed and not write outside --dest."""
+    archive = tmp_path / f"tarslip-{mode}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        bdata = b"#!/bin/sh\n"
+        ti_bin = tarfile.TarInfo(name="blood")
+        ti_bin.size = len(bdata)
+        tf.addfile(ti_bin, io.BytesIO(bdata))
+
+        sdata = b"k2"
+        ti_sys = tarfile.TarInfo(name="std-store/sysroot.k2")
+        ti_sys.size = len(sdata)
+        tf.addfile(ti_sys, io.BytesIO(sdata))
+
+        if mode == "traversal":
+            edata = b"pwned"
+            ti_evil = tarfile.TarInfo(name="../evil.txt")
+            ti_evil.size = len(edata)
+            tf.addfile(ti_evil, io.BytesIO(edata))
+        else:
+            ti_sym = tarfile.TarInfo(name="evil-link")
+            ti_sym.type = tarfile.SYMTYPE
+            ti_sym.linkname = "/etc/passwd"
+            tf.addfile(ti_sym)
+
+    lock_path, sums_path = write_synthetic_lock_and_sums(
+        tmp_path,
+        platform_key="linux-x86_64",
+        archive_name=archive.name,
+        archive_path=archive,
+        binary_relpath="blood",
+        std_store_relpath="std-store",
+    )
+
+    dest = tmp_path / "sandbox" / "dest"
+    res = run_cli(
+        "install",
+        "--platform",
+        "linux-x86_64",
+        "--archive",
+        str(archive),
+        "--dest",
+        str(dest),
+        "--lockfile",
+        str(lock_path),
+        "--checksums",
+        str(sums_path),
+        "--json",
+    )
+    assert res.returncode != 0, f"TarSlip ({mode}) must be rejected"
+    assert not (tmp_path / "sandbox" / "evil.txt").exists()
+    assert not dest.exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. resolve_isolated_db per-worker isolation and traversal rejection
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_isolated_db_isolation_and_rejection(tmp_path: Path) -> None:
+    """resolve_isolated_db gives distinct paths per worker and rejects traversal/empty slots."""
+    mod = load_bootstrap_module()
+    db_a = mod.resolve_isolated_db("worker-alpha", base_dir=tmp_path)
+    db_b = mod.resolve_isolated_db("worker-beta", base_dir=tmp_path)
+
+    assert isinstance(db_a, Path)
+    assert isinstance(db_b, Path)
+    assert db_a != db_b
+    assert db_a.resolve().parent == tmp_path.resolve()
+    assert db_b.resolve().parent == tmp_path.resolve()
+
+    for bad_slot in ("../escape", "a/b", r"a\b", "", "   ", ".."):
+        with pytest.raises(ValueError):
+            mod.resolve_isolated_db(bad_slot, base_dir=tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 5. Real preflight execution
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_platform_checks_and_live_blood(tmp_path: Path) -> None:
+    """Preflight exercises VCRUNTIME140.dll + Clang 16+ and live blood --version/check without blood doctor."""
+    mod = load_bootstrap_module()
+
+    # Verify bootstrap_blood.py never invokes `blood doctor` as a command
+    src = BOOTSTRAP.read_text(encoding="utf-8")
+    assert '["blood", "doctor"]' not in src
+    assert "'blood', 'doctor'" not in src
+
+    blood_bin = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+    db_dir = tmp_path / "preflight-db"
+
+    args = [
+        "preflight",
+        "--workspace",
+        str(NATIVE_ROOT),
+        "--db-dir",
+        str(db_dir),
+        "--json",
+    ]
+    if blood_bin:
+        args.extend(["--blood-bin", blood_bin])
+
+    res = run_cli(*args)
+    payload = json.loads(res.stdout) if res.stdout.strip() else {}
+
+    # Check VCRUNTIME140.dll status by platform
+    checks = payload.get("checks", payload)
+    vcruntime = checks.get("vcruntime", {})
+    if platform.system() == "Windows":
+        assert vcruntime.get("ok") is True or vcruntime.get("status") == "ok", (
+            f"Expected VCRUNTIME140.dll check to pass on Windows, got: {payload}"
+        )
+    else:
+        assert vcruntime.get("status") == "not_applicable", (
+            f"Expected vcruntime not_applicable on non-Windows, got: {payload}"
+        )
+
+    # Clang check must be present and exercised
+    assert "clang" in checks, f"Clang check missing from preflight output: {payload}"
+
+    # If a real blood binary is available on this machine, assert full preflight pass
+    if blood_bin and Path(blood_bin).is_file():
+        assert res.returncode == 0, f"Live preflight failed: {res.stdout}\n{res.stderr}"
+        serialized = json.dumps(payload)
+        assert "0.0.23" in serialized, f"Expected pinned version 0.0.23 in preflight: {payload}"
+        assert "doctor" not in serialized.lower() or "never" in serialized.lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Real hazard-scan behavioral tests
+# ---------------------------------------------------------------------------
+
+
+def _write_clean_workspace(root: Path) -> None:
+    (root / "kernel" / "src").mkdir(parents=True, exist_ok=True)
+    (root / "cli" / "src").mkdir(parents=True, exist_ok=True)
+    (root / "bus_comms" / "src").mkdir(parents=True, exist_ok=True)
+
+    (root / "kernel" / "package.blood").write_text(
+        'Package {\n  name: "kernel",\n  version: "0.1.0",\n  caps: [],\n}\n',
+        encoding="utf-8",
+    )
+    (root / "kernel" / "src" / "main.blood").write_text(
+        "fn main() -> Int { 0 }\n",
+        encoding="utf-8",
+    )
+    (root / "cli" / "src" / "main.blood").write_text(
+        "import std.SecureMap\n"
+        "// blood-hazard-allow: unseeded-map: bounded static lookup table\n"
+        "let m = std.Map.new()\n",
+        encoding="utf-8",
+    )
+    (root / "bus_comms" / "src" / "net.blood").write_text(
+        "fn ping() -> Int { 1 }\n",
+        encoding="utf-8",
+    )
+
+
+def test_hazard_scan_passes_clean_and_real_repo(tmp_path: Path) -> None:
+    """hazard-scan exits 0 on clean synthetic workspace and on real fractalpus-native + blood-ci.yml."""
+    clean_root = tmp_path / "clean"
+    _write_clean_workspace(clean_root)
+
+    res_clean = run_cli("hazard-scan", "--root", str(clean_root), "--json")
+    assert res_clean.returncode == 0, f"Clean workspace failed hazard-scan: {res_clean.stdout}\n{res_clean.stderr}"
+
+    res_real = run_cli(
+        "hazard-scan",
+        "--root",
+        str(NATIVE_ROOT),
+        "--workflow",
+        str(WORKFLOW_PATH),
+        "--json",
+    )
+    assert res_real.returncode == 0, f"Real repo failed hazard-scan: {res_real.stdout}\n{res_real.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "rel_path", "bad_content", "is_workflow"),
+    [
+        ("std_unsafe_in_kernel", "kernel/src/main.blood", "import std.Unsafe\nfn main() {}\n", False),
+        ("unseeded_map_in_cli", "cli/src/main.blood", "let m = std.Map.new()\n", False),
+        ("crypto_in_bus_comms", "bus_comms/src/net.blood", "import std.crypto\nfn hash() {}\n", False),
+        ("tls_in_bus_comms", "bus_comms/src/net.blood", 'import pkg/tls\nfn connect() {}\n', False),
+        (
+            "missing_caps_in_kernel",
+            "kernel/package.blood",
+            'Package {\n  name: "kernel",\n  version: "0.1.0",\n}\n',
+            False,
+        ),
+        (
+            "forbidden_blood_doctor_in_workflow",
+            "bad-ci.yml",
+            "jobs:\n  test:\n    steps:\n      - run: blood doctor\n",
+            True,
+        ),
+    ],
+)
+def test_hazard_scan_fails_closed_on_hazards(
+    tmp_path: Path,
+    case_name: str,
+    rel_path: str,
+    bad_content: str,
+    is_workflow: bool,
+) -> None:
+    """hazard-scan exits 1 with structured JSON findings on each forbidden hazard."""
+    ws = tmp_path / case_name
+    _write_clean_workspace(ws)
+
+    target = ws / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(bad_content, encoding="utf-8")
+
+    args = ["hazard-scan", "--root", str(ws), "--json"]
+    if is_workflow:
+        args.extend(["--workflow", str(target)])
+
+    res = run_cli(*args)
+    assert res.returncode == 1, f"Expected exit 1 for {case_name}, got {res.returncode}: {res.stdout}"
+    payload = json.loads(res.stdout)
+    findings = payload.get("findings", [])
+    assert len(findings) >= 1, f"Expected >=1 finding for {case_name}, got: {payload}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Real upgrade-diff behavioral test
+# ---------------------------------------------------------------------------
+
+
+def test_upgrade_diff_generates_summary_and_migration_guide(tmp_path: Path) -> None:
+    """upgrade-diff parses api-diff.txt, finds impacted symbols, and writes api-diff.txt + UPGRADE.md."""
+    diff_file = tmp_path / "upstream-api-diff.txt"
+    diff_file.write_text(
+        "# api-diff: 0.0.23 -> 0.0.24\n"
+        "## Removed\n"
+        "- fn old_helper()\n"
+        "## Changed\n"
+        "- struct Config\n",
+        encoding="utf-8",
+    )
+
+    src_root = tmp_path / "src-ws"
+    (src_root / "cli" / "src").mkdir(parents=True, exist_ok=True)
+    (src_root / "cli" / "src" / "app.blood").write_text(
+        "fn run(cfg: Config) -> Int {\n  old_helper()\n}\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "upgrade-out"
+    res = run_cli(
+        "upgrade-diff",
+        "--diff-file",
+        str(diff_file),
+        "--source-root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--json",
+    )
+    assert res.returncode == 0, f"upgrade-diff failed: {res.stdout}\n{res.stderr}"
+
+    summary_path = out_dir / "api-diff.txt"
+    guide_path = out_dir / "UPGRADE.md"
+    assert summary_path.is_file(), "Missing generated api-diff.txt summary"
+    assert guide_path.is_file(), "Missing generated UPGRADE.md migration guide"
+
+    summary_text = summary_path.read_text(encoding="utf-8")
+    guide_text = guide_path.read_text(encoding="utf-8")
+
+    assert "old_helper" in summary_text or "old_helper" in guide_text
+    assert "Config" in summary_text or "Config" in guide_text
+    assert "blood rewrite" in guide_text
+    assert "blood pkg update" in guide_text
+
+
+# ---------------------------------------------------------------------------
+# 8. .github/workflows/blood-ci.yml behavioral validation
+# ---------------------------------------------------------------------------
+
+
+def test_blood_ci_workflow_structure_and_guards() -> None:
+    """Validate .github/workflows/blood-ci.yml triggers, 3-OS matrix, bootstrap steps, and zero blood doctor."""
+    assert WORKFLOW_PATH.is_file(), f"Missing workflow: {WORKFLOW_PATH}"
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    # Zero real `blood doctor` invocations
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        assert not re.search(r"\bblood(?:\.exe)?\s+doctor\b", stripped), (
+            f"Forbidden blood doctor invocation in workflow: {line!r}"
+        )
+
+    # Required commands/flags
+    assert re.search(
+        r'bootstrap_blood\.py["\']?,\s*["\']install["\']|bootstrap_blood\.py\s+install',
+        text,
+    ), "Workflow must invoke bootstrap_blood.py install"
+    assert "bootstrap_blood.py preflight" in text
+    assert "bootstrap_blood.py hazard-scan" in text
+    assert "bootstrap_blood.py cache-prune" in text
+    assert "--db" in text
+
+    # 3-OS matrix
+    for runner in ("ubuntu-latest", "macos-latest", "windows-latest"):
+        assert runner in text, f"Missing runner {runner} in blood-ci.yml"
+
+    # Parse YAML if PyYAML is available
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        doc = yaml.safe_load(text)
+        assert isinstance(doc, dict)
+        assert doc.get("name") == "Blood Native CI"
+        triggers = doc.get("on") or doc.get(True)  # PyYAML 1.1 parses bare `on:` as True
+        assert isinstance(triggers, dict)
+        assert "pull_request" in triggers
+        assert "push" in triggers
+        assert "workflow_dispatch" in triggers
+        assert doc.get("permissions") == {"contents": "read"}
+        jobs = doc.get("jobs", {})
+        assert "blood-native" in jobs
+        matrix_include = jobs["blood-native"]["strategy"]["matrix"]["include"]
+        runners = {item["os"] for item in matrix_include if "os" in item}
+        assert {"ubuntu-latest", "macos-latest", "windows-latest"}.issubset(runners)

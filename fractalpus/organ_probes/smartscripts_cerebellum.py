@@ -51,12 +51,67 @@ def _run_smartscripts_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         return False, f"SmartScripts runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
+def dogfood_smartscripts_cerebellum(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Run real zero-mock SmartScriptStore + SmartScriptRuntime dogfood check."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.smartscripts.runtime import SmartScriptRuntime, SmartScriptStore
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        return {
+            "ok": False,
+            "detail": f"Failed to import fractalpus.smartscripts.runtime: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+    try:
+        store_dir = sandbox_root / ".ops" / "dogfood_smartscripts"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        store = SmartScriptStore(store_dir=store_dir)
+        runtime = SmartScriptRuntime(store_dir=store_dir)
+        skills = store.list_skills()
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        builtin_count = len(skills) if isinstance(skills, list) else 0
+        ok = runtime is not None and isinstance(skills, list) and builtin_count >= 1
+        evidence: dict[str, Any] = {
+            "dogfood": "SmartScriptStore + SmartScriptRuntime + list_skills",
+            "builtin_skills_count": builtin_count,
+            "store_dir": str(store_dir),
+            "elapsed_ms": elapsed_ms,
+        }
+        detail = (
+            f"SmartScriptStore/Runtime dogfood passed ({builtin_count} built-in skill(s) in {elapsed_ms}ms)."
+            if ok
+            else "SmartScripts dogfood assertions failed."
+        )
+        return {
+            "ok": ok,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+            "evidence": evidence,
+        }
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        return {
+            "ok": False,
+            "detail": f"SmartScripts dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc), "elapsed_ms": elapsed_ms},
+        }
+
+
 @register_organ_probe(
     id="smartscripts_cerebellum",
     name="Procedural Cerebellum / SmartScripts",
     required=True,
     optional_until_merged=False,
     order=70,
+    dogfood_fn=dogfood_smartscripts_cerebellum,
 )
 def audit_smartscripts_cerebellum(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

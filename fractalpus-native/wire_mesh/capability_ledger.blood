@@ -254,49 +254,183 @@ pub fn serialize_event_jsonl(event: CapabilityEvent) -> str fails { LedgerError 
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
-/// Validates, serializes, and appends `event` as one JSONL line to `path`.
-/// Creates parent directories if they do not exist.
-pub fn append_event(path: str, event: CapabilityEvent) needs { std.sys.Fs } fails { LedgerError } {
-    let line: str = serialize_event_jsonl(event)?
-    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
-    payload.push_str(line)
-    payload.push_byte('\n')
-
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(path)?)
-    } catch {
-        std.NotFound => .None,
-    }
-    if parent_opt is .Some(parent_dir) {
-        if !parent_dir.is_empty() {
-            try {
-                std.sys.Fs.make_dir_all(parent_dir)?
-            } catch {
-                err => {
-                    fail LedgerError.IoFailed { detail: "make_dir_all failed for '${parent_dir}': ${err.path}" }
+/// Create a stable sibling sentinel with O_CREAT|O_EXCL. Both creator and
+/// waiters lock the same handle (LockFileEx on Windows). Process death releases
+/// the lock, so a stale sentinel can be reused without stealing a live lock.
+priv fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sentinel = "$path.lock"
+    std.sys.Fs.open(sentinel, .ReadWriteNoFollow) catch {
+        err => {
+            if !(err.kind is .NotFound) { fail err }
+            let parent = std.path.parent(path) ?? ""
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.open(sentinel, .ReadWriteCreateNew) catch {
+                race => {
+                    if !(race.kind is .Exists) { fail race }
+                    std.sys.Fs.open(sentinel, .ReadWriteNoFollow)?
                 },
             }
-        }
-    }
-
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, .Append)?
-    } catch {
-        err => {
-            fail LedgerError.IoFailed { detail: "open append failed for '${path}': ${err.path}" }
         },
     }
+}
 
-    let write_res: Option<str> = try {
-        std.sys.Fs.write_all(fd, payload.view_of())?
-        .None
+priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = open_lock(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+    let pause = 1u64
+    loop {
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok(_) => break,
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) { fail err }
+                if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+                pause = std.num.min(pause * 2u64, 32u64)
+            },
+        }
+    }
+    fd
+}
+
+/// Recover at byte boundaries even when a crash split a UTF-8 character.
+/// Preserve a complete JSON object that lacks only its line terminator.
+priv fn complete_tail(bytes: [u8]) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _obj = std.json.decode_secure_map_bytes<std.json.Value>(bytes)?
+        true
     } catch {
-        err => .Some("write_all failed for '${path}': ${err.path}"),
+        std.json.Bad { .. } => false,
+        err => fail err,
     }
-    std.sys.Fs.close_quiet(move fd)
-    if write_res is .Some(detail) {
-        fail LedgerError.IoFailed { detail }
+}
+
+priv fn write_record(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = 0u64
+    while written < data.len {
+        let n = std.sys.Fs.write_at(fd, at + written, data[written..data.len])?
+        if n == 0u64 { fail std.sys.io(.BrokenPipe, "") }
+        written += n
     }
+}
+
+priv fn repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size == 0u64 { return size }
+    let last = std.sys.Fs.read_exact_at(fd, size - 1u64, 1u64)?
+    if last[0u64] == '\n' { return size }
+
+    let end = size
+    while end > 0u64 {
+        let count = std.num.min(end, 4096u64)
+        let chunk = std.sys.Fs.read_exact_at(fd, end - count, count)?
+        let i = count
+        while i > 0u64 && chunk[i - 1u64] != '\n' { i -= 1u64 }
+        end -= count - i
+        if i > 0u64 { break }
+    }
+    let tail = std.sys.Fs.read_exact_at(fd, end, size - end)?
+    if complete_tail(tail.view_of())? {
+        write_record(fd, size, std.bytes.of_str("\n").view_of())?
+        return size + 1u64
+    }
+    std.sys.Fs.truncate(fd, end)?
+    end
+}
+
+pub const DEFAULT_ROTATE_BYTES: u64 = 8_388_608u64
+
+/// Reuse only the file handle. Every append independently acquires the lock,
+/// checks for rotation by other writers, repairs the tail and writes one line.
+pub linear struct LedgerWriter {
+    priv path: str,
+    priv rotate_bytes: u64,
+    priv active: Option<std.os.Fd>,
+}
+
+pub fn writer(path: str, rotate_bytes: u64 = DEFAULT_ROTATE_BYTES) -> LedgerWriter {
+    LedgerWriter { path: path.clone(), rotate_bytes, active: .None }
+}
+
+priv fn close_active(move active: Option<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move active {
+        .Some(fd) => std.sys.Fs.close(move fd)?,
+        .None => (),
+    }
+}
+
+pub fn close_writer(move w: LedgerWriter) needs { std.sys.Fs } fails { LedgerError } {
+    let LedgerWriter { active, .. } = move w
+    close_active(move active) catch {
+        err => fail LedgerError.IoFailed { detail: "ledger close failed: ${err.kind}" },
+    }
+}
+
+priv fn still_current(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let identity = std.sys.Fs.stat_fd(fd)?.file_id()
+    if identity is .None { return false }
+    try {
+        std.sys.Fs.stat(path)?.file_id() == identity
+    } catch {
+        err => {
+            if err.kind is .NotFound { return false }
+            fail err
+        },
+    }
+}
+
+/// Segments are numbered from 1 in creation order and never overwritten.
+/// A crash after rename leaves the last segment visible without an active file.
+priv fn append_locked(mut w: LedgerWriter, data: [u8])
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let path = w.path.clone()
+    let guard = acquire(path)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let current = match w.active {
+        .Some(fd) => still_current(path, fd)?,
+        .None => false,
+    }
+    if !current {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+        close_active(std.mem.replace(mut w.active, .Some(move fd)))?
+    }
+    let size = match w.active {
+        .Some(fd) => repair_tail(fd)?,
+        .None => fail std.sys.io(.Invalid, path),
+    }
+    let offset = size
+    if size > 0u64 && size + data.len > w.rotate_bytes {
+        close_active(std.mem.replace(mut w.active, .None))?
+        let part = 1u64
+        while std.sys.Fs.exists("$path.$part")? { part += 1u64 }
+        std.sys.Fs.rename(path, "$path.$part")?
+        let next = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        close_active(std.mem.replace(mut w.active, .Some(move next)))?
+        offset = 0u64
+    }
+    match w.active {
+        .Some(fd) => write_record(fd, offset, data)?,
+        .None => fail std.sys.io(.Invalid, path),
+    }
+}
+
+pub fn append(mut w: LedgerWriter, event: CapabilityEvent)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LedgerError } {
+    let line = serialize_event_jsonl(event)?
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte('\n')
+    append_locked(mut w, payload.view_of()) catch {
+        err => fail LedgerError.IoFailed { detail: "append '${w.path}' failed: ${err.kind} ${err.path}" },
+    }
+}
+
+pub fn append_event(path: str, event: CapabilityEvent, rotate_bytes: u64 = DEFAULT_ROTATE_BYTES)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LedgerError } {
+    let w = writer(path, rotate_bytes)
+    let result = try append(mut w, event)
+    close_writer(move w)?
+    result?
 }
 
 /// Pure in-memory JSONL rollup using `std.SecureMap` for both parsing and aggregation.
@@ -400,21 +534,43 @@ pub fn rollup_jsonl_text(content: str) -> LedgerSummary needs { std.sys.Random }
     }
 }
 
-/// Reads the JSONL ledger file at `path` and aggregates it via `rollup_jsonl_text`.
-/// Returns an empty `LedgerSummary` if the file does not exist.
-pub fn rollup_ledger(path: str) -> LedgerSummary needs { std.sys.Fs, std.sys.Random } fails { LedgerError } {
-    let content: str = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { kind, path: ep, .. } => {
-            if kind is .NotFound {
-                return empty_summary()
-            }
-            fail LedgerError.IoFailed { detail: "read_text failed for '${path}': ${ep}" }
+/// Snapshot all completed segments and the active file under the writer lock.
+/// Only an incomplete final line in the active file may be ignored.
+priv fn snapshot(path: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let guard = acquire(path)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let buf = std.bytes.Bytes.new()
+    let part = 1u64
+    while std.sys.Fs.exists("$path.$part")? {
+        let segment = std.sys.Fs.read("$path.$part")?
+        buf.push_bytes(segment.view_of())
+        buf.push_byte('\n')
+        part += 1u64
+    }
+    let active = std.sys.Fs.read(path) catch {
+        err => {
+            if err.kind is .NotFound { return buf }
+            fail err
         },
-        std.Malformed => {
-            fail LedgerError.IoFailed { detail: "ledger file '${path}' is not valid UTF-8" }
-        },
+    }
+    let end = active.len()
+    while end > 0u64 && active[end - 1u64] != '\n' { end -= 1u64 }
+    if end == active.len() || complete_tail(active.view_of()[end..active.len()])? {
+        buf.push_bytes(active.view_of())
+    } else {
+        buf.push_bytes(active.view_of()[0u64..end])
+    }
+    buf
+}
+
+pub fn rollup_ledger(path: str) -> LedgerSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LedgerError } {
+    let raw = snapshot(path) catch {
+        err => fail LedgerError.IoFailed { detail: "snapshot '$path' failed: ${err.kind} ${err.path}" },
+    }
+    let content = std.bytes.Bytes.into_str(move raw) catch {
+        std.Malformed => fail LedgerError.IoFailed { detail: "ledger file '$path' is not valid UTF-8" },
     }
     rollup_jsonl_text(content)?
 }

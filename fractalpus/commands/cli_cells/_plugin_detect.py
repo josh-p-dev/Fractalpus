@@ -61,12 +61,14 @@ _TEMP_PLUGIN_DIR_RE = re.compile(r"^\..*\.(?:staging|backup)-", re.IGNORECASE)
 
 
 def _is_temp_plugin_dir(name: str) -> bool:
-    """Return True if *name* is a dot-prefixed installer staging or backup directory."""
+    """Return True for installer staging, backup and watchdog quarantine directories."""
     if not name:
         return False
     lower = name.lower()
     return (
-        lower.startswith(".fractalpus.staging-")
+        lower == ".fractalpus.prev_known_good"
+        or lower.startswith(".fractalpus.quarantined.")
+        or lower.startswith(".fractalpus.staging-")
         or lower.startswith(".fractalpus.backup-")
         or bool(_TEMP_PLUGIN_DIR_RE.match(name))
     )

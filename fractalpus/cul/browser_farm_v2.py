@@ -26,6 +26,7 @@ from email.utils import parsedate_to_datetime
 import html
 import logging
 import os
+from pathlib import Path
 import random
 import re
 import time
@@ -35,7 +36,7 @@ from urllib.parse import urlparse
 import uuid
 from typing import Any, Protocol
 
-from fractalpus.cul.errors import BridgeError
+from fractalpus.cul.errors import BridgeError, KillSwitchError, PermissionDeniedError, TerminalUIError
 from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 from fractalpus.cul.real_browser_bridge import (
     DEFAULT_SWARM_TAB_GROUP_COLOR,
@@ -46,9 +47,12 @@ from fractalpus.cul.real_browser_bridge import (
     acquire_real_browser,
 )
 from fractalpus.cul.tier_policy import (
+    AuthCredentialRejectedError,
     PolicyDecision,
     TierPolicy,
     fence_untrusted_web_content,
+    validate_headless_browse_url,
+    validate_unauthenticated_headers,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +62,31 @@ TAB_STATUS_RUNNING = "RUNNING"
 TAB_STATUS_COMPLETED = "COMPLETED"
 TAB_STATUS_FAILED = "FAILED"
 TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF = "PAUSED_FOR_HUMAN_HANDOFF"
+
+TIER01_PER_TAB_RAM_MB: float = 32.0
+TIER2_PER_TAB_RAM_MB: float = 180.0
+
+try:
+    from fractalpus.cul.blood_browser_installer import (
+        BloodBrowserConfig,
+        load_blood_browser_config,
+    )
+except ImportError:
+    BloodBrowserConfig = None  # type: ignore[assignment,misc]
+    load_blood_browser_config = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.cul.blood_browser_adapter import (
+        BloodBrowserFetchResult,
+        BloodBrowserSwarmAdapter,
+        EscalationReason,
+        TierAffinityCache,
+    )
+except ImportError:
+    BloodBrowserFetchResult = None  # type: ignore[assignment,misc]
+    BloodBrowserSwarmAdapter = None  # type: ignore[assignment,misc]
+    EscalationReason = None  # type: ignore[assignment,misc]
+    TierAffinityCache = None  # type: ignore[assignment,misc]
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _CHALLENGE_BODY_MARKERS: tuple[tuple[str, str], ...] = (
@@ -160,7 +189,7 @@ class DynamicFarmGovernor:
         self,
         *,
         min_free_ram_gb: float = 10.0,
-        per_tab_ram_mb: float = 180.0,
+        per_tab_ram_mb: float = TIER2_PER_TAB_RAM_MB,
         cpu_pressure_threshold: float = 0.85,
         aimd_additive_step: float = 1.0,
         aimd_multiplicative_decrease: float = 0.5,
@@ -194,6 +223,17 @@ class DynamicFarmGovernor:
         self._admissible_samples: list[int] = []
         self._total_429_backoffs: int = 0
         self._lock = asyncio.Lock()
+
+    @classmethod
+    def for_tier(cls, engine_tier: str, **kwargs: Any) -> DynamicFarmGovernor:
+        """Create a governor parameterized for Tier-0/1 (32 MB/tab) or Tier-2 (180 MB/tab)."""
+        tier_norm = (engine_tier or "").strip().lower()
+        if tier_norm in {"tier0", "tier1", "tier01", "blood", "blood_tier0", "blood_tier1"}:
+            per_tab = TIER01_PER_TAB_RAM_MB
+        else:
+            per_tab = TIER2_PER_TAB_RAM_MB
+        kwargs.setdefault("per_tab_ram_mb", per_tab)
+        return cls(**kwargs)
 
     def _origin_state(self, origin: str) -> OriginRateState:
         key = origin.lower().strip() or "unknown"
@@ -610,6 +650,8 @@ class CDPReconnectSupervisor:
 
     @staticmethod
     def is_reconnectable_error(exc: BaseException) -> bool:
+        if isinstance(exc, (TerminalUIError, PermissionError)):
+            return False
         if isinstance(exc, (BridgeError, ConnectionError, OSError)):
             return True
         msg = str(exc).lower()
@@ -931,55 +973,576 @@ class RealBrowserBridgeBackend:
         channel = getattr(session, "channel", None)
         title = ""
         body = ""
+        http_status: int | None = None
+        response_headers: dict[str, str] = {}
+
+        def _normalize_headers(raw_headers: Any) -> dict[str, str]:
+            if not isinstance(raw_headers, Mapping):
+                return {}
+            return {str(k).lower(): str(v) for k, v in raw_headers.items()}
+
+        def _consume_network_event(event: Any) -> None:
+            nonlocal http_status
+            if not isinstance(event, Mapping):
+                return
+            if event.get("method") != "Network.responseReceived":
+                return
+            ev_session = event.get("sessionId")
+            if ev_session and str(ev_session) != str(handle.session_id):
+                return
+            params = event.get("params") or {}
+            if not isinstance(params, Mapping):
+                return
+            if params.get("type") not in (None, "Document"):
+                return
+            resp = params.get("response") or {}
+            if not isinstance(resp, Mapping):
+                return
+            raw_status = resp.get("status")
+            if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool):
+                status_int = int(raw_status)
+                if status_int > 0:
+                    http_status = status_int
+            hdrs = _normalize_headers(resp.get("headers"))
+            if hdrs:
+                response_headers.update(hdrs)
+
+        def _drain_channel_events(ch: Any) -> None:
+            for attr in ("poll_events", "drain_events"):
+                fn = getattr(ch, attr, None)
+                if callable(fn):
+                    try:
+                        events = fn(handle.session_id)
+                    except TypeError:
+                        try:
+                            events = fn()
+                        except Exception:
+                            events = ()
+                    except Exception:
+                        events = ()
+                    if isinstance(events, Sequence) and not isinstance(events, (str, bytes)):
+                        for ev in events:
+                            _consume_network_event(ev)
+            queued = getattr(ch, "events", None)
+            if isinstance(queued, Sequence) and not isinstance(queued, (str, bytes)):
+                for ev in list(queued):
+                    _consume_network_event(ev)
+
         if channel is not None:
             import json
 
-            eval_expr = (
-                "JSON.stringify({"
-                "ready: document.readyState || '', "
-                "title: document.title || '', "
-                "text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''"
-                "})"
-            )
-            deadline = time.monotonic() + min(self._timeout_s, 5.0)
-            while True:
-                eval_resp = await channel.send_command(
-                    handle.session_id,
-                    "Runtime.evaluate",
-                    {
-                        "expression": eval_expr,
-                        "returnByValue": True,
-                    },
-                    timeout=self._timeout_s,
-                )
-                raw_val = (
-                    (eval_resp or {})
-                    .get("result", {})
-                    .get("result", {})
-                    .get("value", "")
-                )
-                if not raw_val and isinstance(eval_resp, dict):
-                    raw_val = (eval_resp.get("result") or {}).get("value", "")
-                ready_state = ""
-                if isinstance(raw_val, str) and raw_val:
+            unsub: Callable[[], Any] | None = None
+            remove_fn: Callable[[Any], Any] | None = None
+            for reg_attr, rem_attr in (
+                ("on_event", "off_event"),
+                ("add_event_listener", "remove_event_listener"),
+                ("add_event_callback", "remove_event_callback"),
+                ("subscribe", "unsubscribe"),
+            ):
+                reg_fn = getattr(channel, reg_attr, None)
+                if callable(reg_fn):
                     try:
-                        parsed = json.loads(raw_val)
-                        ready_state = str(parsed.get("ready", ""))
-                        title = str(parsed.get("title", ""))
-                        body = str(parsed.get("text", ""))
-                    except Exception:
-                        body = raw_val
-                        break
-                if ready_state == "complete" or title or body or time.monotonic() >= deadline:
+                        maybe_unsub = reg_fn(_consume_network_event)
+                        if callable(maybe_unsub):
+                            unsub = maybe_unsub
+                        else:
+                            cand_rem = getattr(channel, rem_attr, None)
+                            if callable(cand_rem):
+                                remove_fn = cand_rem
+                    except Exception as exc:
+                        logger.debug("CDP event listener registration failed: %s", exc)
                     break
-                await asyncio.sleep(0.05)
+
+            try:
+                try:
+                    await channel.send_command(
+                        handle.session_id,
+                        "Network.enable",
+                        {},
+                        timeout=min(self._timeout_s, 5.0),
+                    )
+                except Exception as exc:
+                    logger.debug("Best-effort Network.enable failed: %s", exc)
+
+                _drain_channel_events(channel)
+
+                eval_expr = (
+                    "(() => {"
+                    "const nav = (typeof performance !== 'undefined' && performance.getEntriesByType) "
+                    "? (performance.getEntriesByType('navigation')[0] || {}) : {};"
+                    "return JSON.stringify({"
+                    "ready: document.readyState || '', "
+                    "title: document.title || '', "
+                    "text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : '', "
+                    "responseStatus: typeof nav.responseStatus === 'number' ? nav.responseStatus : null, "
+                    "transferSize: typeof nav.transferSize === 'number' ? nav.transferSize : null"
+                    "});"
+                    "})()"
+                )
+                deadline = time.monotonic() + min(self._timeout_s, 5.0)
+                perf_status: int | None = None
+                while True:
+                    eval_resp = await channel.send_command(
+                        handle.session_id,
+                        "Runtime.evaluate",
+                        {
+                            "expression": eval_expr,
+                            "returnByValue": True,
+                        },
+                        timeout=self._timeout_s,
+                    )
+                    _drain_channel_events(channel)
+                    if isinstance(eval_resp, Mapping):
+                        ev_list = eval_resp.get("events")
+                        if isinstance(ev_list, Sequence) and not isinstance(ev_list, (str, bytes)):
+                            for ev in ev_list:
+                                _consume_network_event(ev)
+                        resp_hdrs = _normalize_headers(eval_resp.get("headers"))
+                        if resp_hdrs:
+                            response_headers.update(resp_hdrs)
+                        for status_key in ("http_status", "status"):
+                            raw_st = eval_resp.get(status_key)
+                            if (
+                                http_status is None
+                                and isinstance(raw_st, (int, float))
+                                and not isinstance(raw_st, bool)
+                                and int(raw_st) > 0
+                            ):
+                                http_status = int(raw_st)
+
+                    raw_val = (
+                        (eval_resp or {})
+                        .get("result", {})
+                        .get("result", {})
+                        .get("value", "")
+                    )
+                    if not raw_val and isinstance(eval_resp, dict):
+                        raw_val = (eval_resp.get("result") or {}).get("value", "")
+                    ready_state = ""
+                    if isinstance(raw_val, str) and raw_val:
+                        try:
+                            parsed = json.loads(raw_val)
+                            ready_state = str(parsed.get("ready", ""))
+                            title = str(parsed.get("title", ""))
+                            body = str(parsed.get("text", ""))
+                            raw_perf_status = parsed.get("responseStatus")
+                            if (
+                                isinstance(raw_perf_status, (int, float))
+                                and not isinstance(raw_perf_status, bool)
+                                and int(raw_perf_status) > 0
+                            ):
+                                perf_status = int(raw_perf_status)
+                            parsed_hdrs = _normalize_headers(parsed.get("headers"))
+                            if parsed_hdrs:
+                                response_headers.update(parsed_hdrs)
+                        except Exception:
+                            body = raw_val
+                            break
+                    if ready_state == "complete" or title or body or time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.05)
+
+                if http_status is None and perf_status is not None:
+                    http_status = perf_status
+            finally:
+                if unsub is not None:
+                    try:
+                        unsub()
+                    except Exception:
+                        pass
+                elif remove_fn is not None:
+                    try:
+                        remove_fn(_consume_network_event)
+                    except Exception:
+                        pass
+
         return TabFetchOutcome(
             target_id=handle.target_id,
-            http_status=200,
+            http_status=int(http_status) if http_status is not None else 200,
             title=title,
             body=body,
-            headers={},
+            headers=response_headers,
         )
+
+
+def _normalize_escalation_reason(reason: Any) -> Any:
+    """Normalize reason values for ``TierAffinityCache.record()``."""
+    if EscalationReason is None:
+        if reason is None:
+            return "NONE"
+        val = getattr(reason, "value", None)
+        if isinstance(val, str):
+            return "NONE" if val.strip().upper() in {"", "NONE"} else val
+        s = str(reason).strip()
+        return "NONE" if s.upper() in {"", "NONE"} else s
+    if isinstance(reason, EscalationReason):
+        return reason
+    if reason is None:
+        return EscalationReason.NONE
+    raw = str(getattr(reason, "value", reason) or "").strip()
+    if not raw or raw.upper() == "NONE":
+        return EscalationReason.NONE
+    lower = raw.lower()
+    for member in EscalationReason:
+        if member.value == lower or member.name.lower() == lower:
+            return member
+    return raw
+
+
+class _FallbackTierAffinityCache:
+    """Lightweight fallback origin-level tier affinity cache when L2-B is not installed."""
+
+    def __init__(self, *, default_ttl_sec: float = 300.0) -> None:
+        self._default_ttl_sec = max(1.0, float(default_ttl_sec))
+        self._entries: dict[tuple[str, str], tuple[str, Any, float]] = {}
+
+    @staticmethod
+    def _key(origin: str, route_pattern: str = "/") -> tuple[str, str]:
+        norm_route = (route_pattern or "/").strip() or "/"
+        if not norm_route.startswith("/"):
+            norm_route = "/" + norm_route
+        return _origin_of(origin), norm_route
+
+    def lookup(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        now: float | None = None,
+    ) -> tuple[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        key = self._key(origin, route_pattern)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        tier, reason, expires_at = entry
+        if ts >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        return tier, reason
+
+    def record(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        tier: str,
+        reason: Any = None,
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        ttl = self._default_ttl_sec if ttl_sec is None else max(0.0, float(ttl_sec))
+        norm_reason = _normalize_escalation_reason(reason)
+        self._entries[self._key(origin, route_pattern)] = (
+            str(tier),
+            norm_reason,
+            ts + ttl,
+        )
+
+    def should_route_tier2(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, Any]:
+        found = self.lookup(origin, route_pattern, now=now)
+        if found is None:
+            return False, None
+        tier, reason = found
+        tier_norm = str(tier).strip().lower()
+        reason_norm = str(getattr(reason, "value", reason) or "").strip().upper()
+        if tier_norm in {"tier2", "tier_2", "chromium_tier2", "chrome_tier2"} or (
+            reason_norm not in {"", "NONE"}
+        ):
+            return True, reason
+        return False, reason
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+class TieredBrowserFarmBackend:
+    """Default-ON 2-tier composite ``BrowserFarmBackend`` (Tier-0/1 Blood -> Tier-2 Chrome/Edge)."""
+
+    def __init__(
+        self,
+        *,
+        tier01_adapter: Any | None = None,
+        tier2_backend: BrowserFarmBackend | None = None,
+        affinity_cache: Any | None = None,
+        config: Any | None = None,
+        repo_root: str | Path | None = None,
+    ) -> None:
+        self._repo_root = Path(repo_root) if repo_root is not None else None
+        self._config = config
+        if self._config is None and callable(load_blood_browser_config):
+            self._config = load_blood_browser_config(repo_root=self._repo_root)
+
+        if affinity_cache is not None:
+            self._affinity_cache = affinity_cache
+        elif TierAffinityCache is not None:
+            try:
+                self._affinity_cache = TierAffinityCache()
+            except Exception:
+                self._affinity_cache = _FallbackTierAffinityCache()
+        else:
+            self._affinity_cache = _FallbackTierAffinityCache()
+
+        self._tier01_adapter = tier01_adapter
+        if (
+            self._tier01_adapter is None
+            and not self._is_blood_browser_disabled()
+            and BloodBrowserSwarmAdapter is not None
+        ):
+            self._tier01_adapter = BloodBrowserSwarmAdapter(config=self._config)
+
+        self._tier2_backend: BrowserFarmBackend | None = tier2_backend
+        self._policy = TierPolicy()
+        self._handoff_detector = TabHandoffState(policy=self._policy)
+
+        self._tier01_hits: int = 0
+        self._tier2_preflight_routes: int = 0
+        self._tier2_escalations: int = 0
+        self._tier_b_escalations: int = 0
+        self._affinity_hits: int = 0
+        self._last_route_by_job: dict[str, str] = {}
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        return {
+            "tier01_hits": self._tier01_hits,
+            "tier2_preflight_routes": self._tier2_preflight_routes,
+            "tier2_escalations": self._tier2_escalations,
+            "tier_b_escalations": self._tier_b_escalations,
+            "affinity_hits": self._affinity_hits,
+            "last_route_by_job": dict(self._last_route_by_job),
+        }
+
+    @property
+    def protected_user_target_ids(self) -> frozenset[str]:
+        if self._tier2_backend is not None:
+            return self._tier2_backend.protected_user_target_ids
+        return frozenset()
+
+    def _is_blood_browser_disabled(self) -> bool:
+        env_val = os.environ.get("FRACTALPUS_BLOOD_BROWSER_DISABLED", "").strip().lower()
+        if env_val in {"1", "true", "yes", "on"}:
+            return True
+        if self._config is not None and getattr(self._config, "enabled", True) is False:
+            return True
+        return False
+
+    def _get_tier2_backend(self) -> BrowserFarmBackend:
+        if self._tier2_backend is None:
+            self._tier2_backend = RealBrowserBridgeBackend(
+                mode="persistent_profile",
+                allow_public_https=True,
+            )
+        return self._tier2_backend
+
+    def _validate_destination(self, job: TabJob) -> None:
+        """Apply the same firewall to all routes, including cached and forced ones."""
+        if self._policy.is_kill_switch_engaged() or os.getenv("FRACTALPUS_CUL_KILL_SWITCH", "").strip() == "1":
+            raise KillSwitchError("CUL kill switch is engaged; halting browser farm.")
+        headers = (job.context or {}).get("headers")
+        if headers is not None and not isinstance(headers, Mapping):
+            raise AuthCredentialRejectedError("Expected a mapping of browser request headers.")
+        validate_unauthenticated_headers(headers, url=job.url)
+        # Use the adapter's configured resolver when present. Disabled or absent
+        # adapters still have to pass the standard destination check.
+        validate = getattr(self._tier01_adapter, "validate_destination", None)
+        if callable(validate):
+            validate(job.url)
+        else:
+            validate_headless_browse_url(job.url)
+
+    def _preflight_tier2_reason(self, job: TabJob) -> str | None:
+        if self._is_blood_browser_disabled():
+            return "blood_browser_disabled"
+        if self._tier01_adapter is None:
+            return "tier01_adapter_unavailable"
+        is_avail_fn = getattr(self._tier01_adapter, "is_available", None)
+        if callable(is_avail_fn) and not is_avail_fn():
+            return "tier01_adapter_not_available"
+
+        ctx = job.context or {}
+        if bool(ctx.get("force_tier2")) or str(ctx.get("pixel_parity", "")).strip().lower() == "chromium_blink":
+            return "explicit_tier2_or_pixel_parity"
+
+        if bool(ctx.get("requires_auth")):
+            return "auth_required"
+        if ctx.get("cookies"):
+            return "cookies_present"
+        if ctx.get("profile_dir"):
+            return "profile_dir_present"
+        origin = _origin_of(job.url)
+        should_t2, reason = self._affinity_cache.should_route_tier2(origin)
+        if should_t2:
+            if not getattr(_normalize_escalation_reason(reason), "permits_tier2", False):
+                raise PermissionDeniedError("Cached escalation lacks a permitted capability reason.")
+            self._affinity_hits += 1
+            return "affinity_cache_tier2"
+
+        return None
+
+    @staticmethod
+    def _reason_to_str(reason: Any) -> str:
+        if reason is None:
+            return ""
+        val = getattr(reason, "value", None)
+        if isinstance(val, str) and val:
+            return val
+        name = getattr(reason, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        return str(reason)
+
+    @staticmethod
+    def _extract_fenced_text(result: Any) -> str:
+        fc = getattr(result, "fenced_content", None)
+        if fc is not None:
+            ft = getattr(fc, "fenced_text", None)
+            if isinstance(ft, str):
+                return ft
+            if isinstance(fc, str):
+                return fc
+        body = getattr(result, "body", None)
+        if isinstance(body, str):
+            return body
+        return ""
+
+    async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        await asyncio.to_thread(self._validate_destination, job)
+        preflight_reason = self._preflight_tier2_reason(job)
+        if preflight_reason is not None:
+            self._tier2_preflight_routes += 1
+            self._last_route_by_job[job.job_id] = f"tier2_preflight:{preflight_reason}"
+            return await self._get_tier2_backend().execute_tab(job)
+
+        origin = _origin_of(job.url)
+        # A denial can also occur after initial validation (e.g. redirect or
+        # DNS rebind). Propagate exceptions without touching either route cache.
+        afetch_fn = getattr(self._tier01_adapter, "afetch", None)
+        if callable(afetch_fn):
+            result = await afetch_fn(job.url)
+        else:
+            result = await asyncio.to_thread(self._tier01_adapter.fetch, job.url)
+
+        raw_reason = getattr(result, "escalation_reason", None)
+        reason_str = self._reason_to_str(raw_reason)
+        reason_upper = reason_str.strip().upper()
+        requires_tier_b = bool(getattr(result, "requires_tier_b_pause", False))
+        requires_tier2 = bool(getattr(result, "requires_tier2", False))
+        raw_status = getattr(result, "status_code", getattr(result, "http_status", None))
+        http_status = raw_status if isinstance(raw_status, int) and 100 <= raw_status <= 599 else 0
+        body_text = self._extract_fenced_text(result)
+        raw_hdrs = getattr(result, "headers", None)
+        merged_headers: dict[str, str] = (
+            {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+            if isinstance(raw_hdrs, Mapping)
+            else {}
+        )
+
+        challenge = self._handoff_detector.detect_challenge_in_response(
+            url=job.url,
+            http_status=http_status,
+            body=body_text,
+            headers=merged_headers,
+        )
+        is_tier_b_wall = (
+            requires_tier_b
+            or getattr(_normalize_escalation_reason(raw_reason), "requires_human", False)
+            or challenge is not None
+        )
+
+        if is_tier_b_wall:
+            self._tier_b_escalations += 1
+            self._last_route_by_job[job.job_id] = "tier_b_human_handoff"
+            merged_headers["x-tier-b-gate"] = challenge[1] if challenge else reason_str or "TIER_B_HUMAN_HANDOFF"
+            return TabFetchOutcome(
+                target_id=f"blood-{job.job_id}",
+                http_status=http_status,
+                title=str(getattr(result, "title", "") or ""),
+                body=body_text,
+                headers=merged_headers,
+            )
+
+        if requires_tier2 or (reason_upper and reason_upper != "NONE"):
+            if not getattr(_normalize_escalation_reason(raw_reason), "permits_tier2", False):
+                raise PermissionDeniedError("Blood escalation lacks a permitted capability reason.")
+            self._affinity_cache.record(
+                origin,
+                "/",
+                tier="tier2",
+                reason=_normalize_escalation_reason(raw_reason or reason_str),
+            )
+            self._tier2_escalations += 1
+            self._last_route_by_job[job.job_id] = f"tier2_escalation:{reason_str or 'requires_tier2'}"
+            return await self._get_tier2_backend().execute_tab(job)
+
+        if not http_status or getattr(result, "ok", True) is not True:
+            raise PermissionDeniedError("Blood did not complete the browser request.")
+        self._affinity_cache.record(
+            origin,
+            "/",
+            tier="tier01",
+            reason=_normalize_escalation_reason(raw_reason),
+        )
+        self._tier01_hits += 1
+        self._last_route_by_job[job.job_id] = "tier01"
+        engine_tier = str(getattr(result, "engine_tier", "") or "blood_tier0")
+        merged_headers["x-cul-engine-tier"] = engine_tier
+        shard_id = getattr(result, "shard_id", None) or job.job_id
+        return TabFetchOutcome(
+            target_id=f"blood-{shard_id}",
+            http_status=http_status,
+            title=str(getattr(result, "title", "") or ""),
+            body=body_text,
+            headers=merged_headers,
+        )
+
+    async def reconnect(self) -> None:
+        if self._tier2_backend is not None:
+            await self._tier2_backend.reconnect()
+
+    async def close_swarm_tab(self, target_id: str) -> None:
+        if str(target_id).startswith("blood-"):
+            return
+        if self._tier2_backend is not None:
+            await self._tier2_backend.close_swarm_tab(target_id)
+
+    def close(self) -> None:
+        for obj in (self._tier2_backend, self._tier01_adapter):
+            if obj is None:
+                continue
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug("TieredBrowserFarmBackend.close ignoring error: %s", exc)
+
+    async def aclose(self) -> None:
+        for obj in (self._tier2_backend, self._tier01_adapter):
+            if obj is None:
+                continue
+            aclose_fn = getattr(obj, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    await aclose_fn()
+                except Exception as exc:
+                    logger.debug("TieredBrowserFarmBackend.aclose ignoring error: %s", exc)
+                continue
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as exc:
+                    logger.debug("TieredBrowserFarmBackend.aclose close() ignoring error: %s", exc)
 
 
 class HyperParallelBrowserFarmV2:

@@ -1,0 +1,270 @@
+namespace memory_verify
+
+// Formal finite-state verification model for pheromone decay, bounds, expiry, and supersession.
+// Uses scaled fixed-point integer units 0..=1000 representing 0.000..=1.000.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PheromoneState {
+    pub active: bool,
+    pub strength: i64,
+    pub effective_strength: i64,
+    pub age: u8,
+    pub ttl: u8,
+    pub superseded: bool,
+    pub tick_increased_strength: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PheromoneAct {
+    Deposit { amount: i64, ttl: u8 },
+    Tick,
+    Reinforce { boost: i64 },
+    Expire,
+    Supersede,
+}
+
+@derive(Copy)
+pub struct PheromoneModel {
+    pub inject_negative_decay_bug: bool,
+    pub inject_expired_zombie_bug: bool,
+    pub inject_superseded_nonzero_bug: bool,
+}
+
+priv fn pheromone_init_state() -> PheromoneState {
+    PheromoneState {
+        active: false,
+        strength: 0i64,
+        effective_strength: 0i64,
+        age: 0u8,
+        ttl: 3u8,
+        superseded: false,
+        tick_increased_strength: false,
+    }
+}
+
+priv fn clamp_max(val: i64, hi: i64) -> i64 {
+    if val > hi { hi } else { val }
+}
+
+priv fn clamp_bounds(val: i64) -> i64 {
+    if val < 0i64 {
+        0i64
+    } else if val > 1000i64 {
+        1000i64
+    } else {
+        val
+    }
+}
+
+priv fn valid_deposit_amount(amount: i64) -> bool {
+    amount == 200i64 || amount == 600i64 || amount == 1000i64
+}
+
+priv fn valid_ttl(ttl: u8) -> bool {
+    ttl == 3u8 || ttl == 4u8
+}
+
+priv fn valid_boost(boost: i64) -> bool {
+    boost == 200i64 || boost == 400i64
+}
+
+priv fn step_pheromone(m: PheromoneModel, s: PheromoneState, a: PheromoneAct) -> Option<PheromoneState> {
+    match a {
+        PheromoneAct.Deposit { amount, ttl } => {
+            if s.active || !valid_deposit_amount(amount) || !valid_ttl(ttl) {
+                return Option<PheromoneState>.None
+            }
+            let bounded: i64 = clamp_bounds(amount)
+            Option.Some(PheromoneState {
+                active: true,
+                strength: bounded,
+                effective_strength: bounded,
+                age: 0u8,
+                ttl: ttl,
+                superseded: false,
+                tick_increased_strength: false,
+            })
+        },
+        PheromoneAct.Tick => {
+            if !s.active || s.age >= s.ttl || s.superseded {
+                return Option<PheromoneState>.None
+            }
+            let next_age: u8 = s.age + 1u8
+            let raw_strength: i64 = s.strength - 300i64
+            let decayed_strength: i64 = if m.inject_negative_decay_bug {
+                raw_strength
+            } else if raw_strength < 0i64 {
+                0i64
+            } else {
+                raw_strength
+            }
+            if next_age >= s.ttl {
+                if m.inject_expired_zombie_bug {
+                    let zombie: i64 = if decayed_strength > 0i64 { decayed_strength } else { s.strength }
+                    Option.Some(PheromoneState {
+                        active: true,
+                        strength: zombie,
+                        effective_strength: zombie,
+                        age: next_age,
+                        ttl: s.ttl,
+                        superseded: false,
+                        tick_increased_strength: s.tick_increased_strength || zombie > s.effective_strength,
+                    })
+                } else {
+                    let final_strength: i64 = if m.inject_negative_decay_bug {
+                        decayed_strength
+                    } else {
+                        0i64
+                    }
+                    Option.Some(PheromoneState {
+                        active: true,
+                        strength: final_strength,
+                        effective_strength: 0i64,
+                        age: next_age,
+                        ttl: s.ttl,
+                        superseded: false,
+                        tick_increased_strength: s.tick_increased_strength,
+                    })
+                }
+            } else {
+                let increased: bool = decayed_strength > s.effective_strength
+                Option.Some(PheromoneState {
+                    active: true,
+                    strength: decayed_strength,
+                    effective_strength: decayed_strength,
+                    age: next_age,
+                    ttl: s.ttl,
+                    superseded: false,
+                    tick_increased_strength: s.tick_increased_strength || increased,
+                })
+            }
+        },
+        PheromoneAct.Reinforce { boost } => {
+            if !s.active || s.age >= s.ttl || s.superseded || !valid_boost(boost) {
+                return Option<PheromoneState>.None
+            }
+            let base: i64 = if s.strength < 0i64 { 0i64 } else { s.strength }
+            let next_strength: i64 = clamp_max(base + boost, 1000i64)
+            Option.Some(PheromoneState {
+                active: true,
+                strength: next_strength,
+                effective_strength: next_strength,
+                age: s.age,
+                ttl: s.ttl,
+                superseded: false,
+                tick_increased_strength: s.tick_increased_strength,
+            })
+        },
+        PheromoneAct.Expire => {
+            if !s.active || s.age >= s.ttl || s.superseded {
+                return Option<PheromoneState>.None
+            }
+            if m.inject_expired_zombie_bug {
+                Option.Some(PheromoneState {
+                    active: true,
+                    strength: s.strength,
+                    effective_strength: s.effective_strength,
+                    age: s.ttl,
+                    ttl: s.ttl,
+                    superseded: false,
+                    tick_increased_strength: s.tick_increased_strength,
+                })
+            } else {
+                Option.Some(PheromoneState {
+                    active: true,
+                    strength: 0i64,
+                    effective_strength: 0i64,
+                    age: s.ttl,
+                    ttl: s.ttl,
+                    superseded: false,
+                    tick_increased_strength: s.tick_increased_strength,
+                })
+            }
+        },
+        PheromoneAct.Supersede => {
+            if !s.active || s.superseded {
+                return Option<PheromoneState>.None
+            }
+            if m.inject_superseded_nonzero_bug {
+                Option.Some(PheromoneState {
+                    active: true,
+                    strength: s.strength,
+                    effective_strength: s.effective_strength,
+                    age: s.age,
+                    ttl: s.ttl,
+                    superseded: true,
+                    tick_increased_strength: s.tick_increased_strength,
+                })
+            } else {
+                Option.Some(PheromoneState {
+                    active: true,
+                    strength: 0i64,
+                    effective_strength: 0i64,
+                    age: s.age,
+                    ttl: s.ttl,
+                    superseded: true,
+                    tick_increased_strength: s.tick_increased_strength,
+                })
+            }
+        },
+    }
+}
+
+impl verify.Named<PheromoneAct> for PheromoneModel {
+    fn action_name(_m: Self, a: PheromoneAct) -> str {
+        match a {
+            PheromoneAct.Deposit { amount, ttl } => "deposit amt=${amount} ttl=${ttl}",
+            PheromoneAct.Tick => "tick",
+            PheromoneAct.Reinforce { boost } => "reinforce boost=${boost}",
+            PheromoneAct.Expire => "expire",
+            PheromoneAct.Supersede => "supersede",
+        }
+    }
+}
+
+impl verify.Model<PheromoneState, PheromoneAct> for PheromoneModel {
+    fn init(_m: Self, mut out: Vec<PheromoneState>) {
+        out.push(pheromone_init_state())
+    }
+
+    fn actions(_m: Self, s: PheromoneState, mut out: Vec<PheromoneAct>) {
+        if !s.active {
+            out.push(PheromoneAct.Deposit { amount: 200i64, ttl: 3u8 })
+            out.push(PheromoneAct.Deposit { amount: 600i64, ttl: 3u8 })
+            out.push(PheromoneAct.Deposit { amount: 1000i64, ttl: 3u8 })
+            out.push(PheromoneAct.Deposit { amount: 200i64, ttl: 4u8 })
+            out.push(PheromoneAct.Deposit { amount: 600i64, ttl: 4u8 })
+            out.push(PheromoneAct.Deposit { amount: 1000i64, ttl: 4u8 })
+        } else if !s.superseded {
+            if s.age < s.ttl {
+                out.push(PheromoneAct.Tick)
+                out.push(PheromoneAct.Reinforce { boost: 200i64 })
+                out.push(PheromoneAct.Reinforce { boost: 400i64 })
+                out.push(PheromoneAct.Expire)
+            }
+            out.push(PheromoneAct.Supersede)
+        }
+    }
+
+    fn step(m: Self, s: PheromoneState, a: PheromoneAct) -> Option<PheromoneState> {
+        step_pheromone(m, s, a)
+    }
+
+    fn check(_m: Self, s: PheromoneState, mut broken: Vec<verify.FailureId>) {
+        if s.strength < 0i64 || s.effective_strength < 0i64 {
+            broken.push(verify.FailureId.invariant("pheromone", .Custom("negative_decay")))
+        }
+        if s.strength > 1000i64 || s.effective_strength > 1000i64 {
+            broken.push(verify.FailureId.invariant("pheromone", .Custom("strength_overflow")))
+        }
+        if s.tick_increased_strength {
+            broken.push(verify.FailureId.invariant("pheromone", .Custom("non_monotonic_decay")))
+        }
+        if s.age >= s.ttl && s.effective_strength != 0i64 {
+            broken.push(verify.FailureId.invariant("pheromone", .Custom("expired_zombie")))
+        }
+        if s.superseded && s.effective_strength != 0i64 {
+            broken.push(verify.FailureId.invariant("pheromone", .Custom("superseded_nonzero")))
+        }
+    }
+}

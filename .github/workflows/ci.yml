@@ -173,6 +173,9 @@ jobs:
       - name: Install Fractalpus
         run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
+      - name: Verify isolated hook decisions and imports
+        run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+
       - name: Run static gates in parallel
         run: |
           LOG_DIR="${RUNNER_TEMP:-/tmp}"

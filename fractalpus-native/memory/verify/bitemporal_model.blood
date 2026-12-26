@@ -1,0 +1,339 @@
+namespace memory_verify
+
+// Formal bitemporal memory model: interval validity, supersession monotonicity,
+// and point-in-time transaction isolation.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BitemporalRecord {
+    pub exists: bool,
+    pub valid_from: u8,
+    pub has_valid_to: bool,
+    pub valid_to: u8,
+    pub recorded_at: u8,
+    pub superseded: bool,
+    pub superseded_by: u8,
+    pub ever_superseded: bool,
+    pub has_sealed_valid_to: bool,
+    pub sealed_valid_to: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BitemporalState {
+    pub tx_clock: u8,
+    pub r0: BitemporalRecord,
+    pub r1: BitemporalRecord,
+    pub tx_time_leak_observed: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BitemporalAct {
+    AdvanceClock,
+    Ingest { slot: u8, valid_from: u8 },
+    CloseInterval { slot: u8, valid_to: u8 },
+    Supersede { old_slot: u8, new_slot: u8 },
+    Resurrect { slot: u8 },
+    QueryAsOf { tx_as_of: u8, slot: u8 },
+}
+
+@derive(Copy)
+pub struct BitemporalModel {
+    pub inject_inverted_interval_bug: bool,
+    pub inject_supersede_resurrection_bug: bool,
+    pub inject_tx_time_leak_bug: bool,
+}
+
+priv fn empty_record() -> BitemporalRecord {
+    BitemporalRecord {
+        exists: false,
+        valid_from: 0u8,
+        has_valid_to: false,
+        valid_to: 0u8,
+        recorded_at: 0u8,
+        superseded: false,
+        superseded_by: 255u8,
+        ever_superseded: false,
+        has_sealed_valid_to: false,
+        sealed_valid_to: 0u8,
+    }
+}
+
+priv fn bitemporal_init_state() -> BitemporalState {
+    BitemporalState {
+        tx_clock: 1u8,
+        r0: empty_record(),
+        r1: empty_record(),
+        tx_time_leak_observed: false,
+    }
+}
+
+priv fn get_record(s: BitemporalState, slot: u8) -> Option<BitemporalRecord> {
+    if slot == 0u8 {
+        Option.Some(s.r0)
+    } else if slot == 1u8 {
+        Option.Some(s.r1)
+    } else {
+        Option<BitemporalRecord>.None
+    }
+}
+
+priv fn set_record(s: BitemporalState, slot: u8, rec: BitemporalRecord) -> Option<BitemporalState> {
+    if slot == 0u8 {
+        Option.Some(BitemporalState {
+            tx_clock: s.tx_clock,
+            r0: rec,
+            r1: s.r1,
+            tx_time_leak_observed: s.tx_time_leak_observed,
+        })
+    } else if slot == 1u8 {
+        Option.Some(BitemporalState {
+            tx_clock: s.tx_clock,
+            r0: s.r0,
+            r1: rec,
+            tx_time_leak_observed: s.tx_time_leak_observed,
+        })
+    } else {
+        Option<BitemporalState>.None
+    }
+}
+
+priv fn push_slot_actions(m: BitemporalModel, s: BitemporalState, slot: u8, mut out: Vec<BitemporalAct>) {
+    let .Some(rec) = get_record(s, slot) else { return }
+    let other_slot: u8 = if slot == 0u8 { 1u8 } else { 0u8 }
+    let .Some(other) = get_record(s, other_slot) else { return }
+
+    if !rec.exists {
+        out.push(BitemporalAct.Ingest { slot, valid_from: s.tx_clock })
+        return
+    }
+
+    if !rec.superseded && !rec.has_valid_to {
+        let next_vt: u8 = rec.valid_from + 1u8
+        out.push(BitemporalAct.CloseInterval { slot, valid_to: next_vt })
+        if m.inject_inverted_interval_bug {
+            out.push(BitemporalAct.CloseInterval { slot, valid_to: rec.valid_from })
+        }
+    }
+
+    if !rec.superseded && !other.exists && s.tx_clock > rec.valid_from {
+        out.push(BitemporalAct.Supersede { old_slot: slot, new_slot: other_slot })
+    }
+
+    if rec.superseded && m.inject_supersede_resurrection_bug {
+        out.push(BitemporalAct.Resurrect { slot })
+    }
+
+    if rec.recorded_at > 0u8 {
+        let earlier_tx: u8 = rec.recorded_at - 1u8
+        out.push(BitemporalAct.QueryAsOf { tx_as_of: earlier_tx, slot })
+    }
+}
+
+priv fn step_bitemporal(m: BitemporalModel, s: BitemporalState, a: BitemporalAct) -> Option<BitemporalState> {
+    match a {
+        BitemporalAct.AdvanceClock => {
+            if s.tx_clock >= 3u8 {
+                return Option<BitemporalState>.None
+            }
+            Option.Some(BitemporalState {
+                tx_clock: s.tx_clock + 1u8,
+                r0: s.r0,
+                r1: s.r1,
+                tx_time_leak_observed: s.tx_time_leak_observed,
+            })
+        },
+        BitemporalAct.Ingest { slot, valid_from } => {
+            let .Some(rec) = get_record(s, slot) else { return Option<BitemporalState>.None }
+            if rec.exists || valid_from > s.tx_clock {
+                return Option<BitemporalState>.None
+            }
+            let created: BitemporalRecord = BitemporalRecord {
+                exists: true,
+                valid_from,
+                has_valid_to: false,
+                valid_to: 0u8,
+                recorded_at: s.tx_clock,
+                superseded: false,
+                superseded_by: 255u8,
+                ever_superseded: false,
+                has_sealed_valid_to: false,
+                sealed_valid_to: 0u8,
+            }
+            set_record(s, slot, created)
+        },
+        BitemporalAct.CloseInterval { slot, valid_to } => {
+            let .Some(rec) = get_record(s, slot) else { return Option<BitemporalState>.None }
+            if !rec.exists || rec.superseded || rec.has_valid_to {
+                return Option<BitemporalState>.None
+            }
+            if valid_to <= rec.valid_from && !m.inject_inverted_interval_bug {
+                return Option<BitemporalState>.None
+            }
+            let closed: BitemporalRecord = BitemporalRecord {
+                exists: rec.exists,
+                valid_from: rec.valid_from,
+                has_valid_to: true,
+                valid_to,
+                recorded_at: rec.recorded_at,
+                superseded: rec.superseded,
+                superseded_by: rec.superseded_by,
+                ever_superseded: rec.ever_superseded,
+                has_sealed_valid_to: rec.has_sealed_valid_to,
+                sealed_valid_to: rec.sealed_valid_to,
+            }
+            set_record(s, slot, closed)
+        },
+        BitemporalAct.Supersede { old_slot, new_slot } => {
+            if old_slot == new_slot {
+                return Option<BitemporalState>.None
+            }
+            let .Some(old_rec) = get_record(s, old_slot) else { return Option<BitemporalState>.None }
+            let .Some(new_rec) = get_record(s, new_slot) else { return Option<BitemporalState>.None }
+            if !old_rec.exists || old_rec.superseded || new_rec.exists || s.tx_clock <= old_rec.valid_from {
+                return Option<BitemporalState>.None
+            }
+            let sealed_vt: u8 = if old_rec.has_valid_to { old_rec.valid_to } else { s.tx_clock }
+            let updated_old: BitemporalRecord = BitemporalRecord {
+                exists: old_rec.exists,
+                valid_from: old_rec.valid_from,
+                has_valid_to: true,
+                valid_to: sealed_vt,
+                recorded_at: old_rec.recorded_at,
+                superseded: true,
+                superseded_by: new_slot,
+                ever_superseded: true,
+                has_sealed_valid_to: true,
+                sealed_valid_to: sealed_vt,
+            }
+            let created_new: BitemporalRecord = BitemporalRecord {
+                exists: true,
+                valid_from: s.tx_clock,
+                has_valid_to: false,
+                valid_to: 0u8,
+                recorded_at: s.tx_clock,
+                superseded: false,
+                superseded_by: 255u8,
+                ever_superseded: false,
+                has_sealed_valid_to: false,
+                sealed_valid_to: 0u8,
+            }
+            let .Some(s1) = set_record(s, old_slot, updated_old) else {
+                return Option<BitemporalState>.None
+            }
+            set_record(s1, new_slot, created_new)
+        },
+        BitemporalAct.Resurrect { slot } => {
+            if !m.inject_supersede_resurrection_bug {
+                return Option<BitemporalState>.None
+            }
+            let .Some(rec) = get_record(s, slot) else { return Option<BitemporalState>.None }
+            if !rec.exists || !rec.superseded {
+                return Option<BitemporalState>.None
+            }
+            let resurrected: BitemporalRecord = BitemporalRecord {
+                exists: rec.exists,
+                valid_from: rec.valid_from,
+                has_valid_to: false,
+                valid_to: 0u8,
+                recorded_at: rec.recorded_at,
+                superseded: false,
+                superseded_by: 255u8,
+                ever_superseded: rec.ever_superseded,
+                has_sealed_valid_to: rec.has_sealed_valid_to,
+                sealed_valid_to: rec.sealed_valid_to,
+            }
+            set_record(s, slot, resurrected)
+        },
+        BitemporalAct.QueryAsOf { tx_as_of, slot } => {
+            let .Some(rec) = get_record(s, slot) else { return Option<BitemporalState>.None }
+            if !rec.exists || tx_as_of > s.tx_clock {
+                return Option<BitemporalState>.None
+            }
+            let visible_in_tx: bool = if m.inject_tx_time_leak_bug {
+                true
+            } else {
+                rec.recorded_at <= tx_as_of
+            }
+            let leaked: bool = visible_in_tx && rec.recorded_at > tx_as_of
+            Option.Some(BitemporalState {
+                tx_clock: s.tx_clock,
+                r0: s.r0,
+                r1: s.r1,
+                tx_time_leak_observed: s.tx_time_leak_observed || leaked,
+            })
+        },
+    }
+}
+
+priv fn check_record_interval(rec: BitemporalRecord) -> bool {
+    if !rec.exists {
+        return true
+    }
+    if rec.recorded_at < rec.valid_from {
+        return false
+    }
+    if rec.has_valid_to && rec.valid_to <= rec.valid_from {
+        return false
+    }
+    true
+}
+
+priv fn check_record_supersession(rec: BitemporalRecord) -> bool {
+    if !rec.exists {
+        return true
+    }
+    if rec.ever_superseded {
+        if !rec.superseded || rec.superseded_by == 255u8 {
+            return false
+        }
+        if !rec.has_valid_to {
+            return false
+        }
+        if rec.has_sealed_valid_to && rec.valid_to != rec.sealed_valid_to {
+            return false
+        }
+    }
+    true
+}
+
+impl verify.Named<BitemporalAct> for BitemporalModel {
+    fn action_name(_m: Self, a: BitemporalAct) -> str {
+        match a {
+            BitemporalAct.AdvanceClock => "advance_clock",
+            BitemporalAct.Ingest { slot, valid_from } => "ingest s${slot} vf=${valid_from}",
+            BitemporalAct.CloseInterval { slot, valid_to } => "close_interval s${slot} vt=${valid_to}",
+            BitemporalAct.Supersede { old_slot, new_slot } => "supersede s${old_slot}->s${new_slot}",
+            BitemporalAct.Resurrect { slot } => "resurrect s${slot}",
+            BitemporalAct.QueryAsOf { tx_as_of, slot } => "query_as_of tx=${tx_as_of} s${slot}",
+        }
+    }
+}
+
+impl verify.Model<BitemporalState, BitemporalAct> for BitemporalModel {
+    fn init(_m: Self, mut out: Vec<BitemporalState>) {
+        out.push(bitemporal_init_state())
+    }
+
+    fn actions(m: Self, s: BitemporalState, mut out: Vec<BitemporalAct>) {
+        if s.tx_clock < 3u8 {
+            out.push(BitemporalAct.AdvanceClock)
+        }
+        push_slot_actions(m, s, 0u8, mut out)
+        push_slot_actions(m, s, 1u8, mut out)
+    }
+
+    fn step(m: Self, s: BitemporalState, a: BitemporalAct) -> Option<BitemporalState> {
+        step_bitemporal(m, s, a)
+    }
+
+    fn check(_m: Self, s: BitemporalState, mut broken: Vec<verify.FailureId>) {
+        if !check_record_interval(s.r0) || !check_record_interval(s.r1) {
+            broken.push(verify.FailureId.invariant("bitemporal", .Custom("inverted_interval")))
+        }
+        if !check_record_supersession(s.r0) || !check_record_supersession(s.r1) {
+            broken.push(verify.FailureId.invariant("bitemporal", .Custom("supersede_resurrection")))
+        }
+        if s.tx_time_leak_observed {
+            broken.push(verify.FailureId.invariant("bitemporal", .Custom("tx_time_leak")))
+        }
+    }
+}

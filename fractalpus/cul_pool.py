@@ -46,6 +46,7 @@ DEFAULT_HOST_DESKTOP_LOCK_FILENAME = "fractalpus_cul_host_desktop.lock"
 BACKEND_HEADLESS_BROWSER_CDP = "headless_browser_cdp"
 BACKEND_VIRTUAL_DISPLAY_CONTAINER = "virtual_display_container"
 BACKEND_LOCAL_DESKTOP_EXCLUSIVE = "local_desktop_exclusive"
+BACKEND_BLOOD_BROWSER_MCP = "blood_browser_mcp"
 LOCAL_DESKTOP_EXCLUSIVE_ENDPOINT = "local://host-desktop/exclusive"
 
 
@@ -408,6 +409,192 @@ class LocalDesktopExclusiveDriver:
         handle.closed = True
 
 
+def _default_headroom_probe() -> dict[str, Any]:
+    """Lazily probe live host headroom via pool_scheduler with OS cpu_count fallback."""
+    try:
+        from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+
+        return dict(probe_live_host_headroom())
+    except Exception:
+        return {
+            "cpu_count": os.cpu_count(),
+            "ram_total_bytes": None,
+            "ram_available_bytes": None,
+        }
+
+
+class BloodBrowserMcpDriver:
+    """Isolated Tier-0 blood-browser MCP driver with dynamic RAM-based concurrency."""
+
+    def __init__(
+        self,
+        max_concurrency: int | None = None,
+        *,
+        adapter: Any | None = None,
+        headroom_probe: Callable[[], dict[str, Any]] | None = None,
+        per_session_ram_mb: float = 32.0,
+        min_free_ram_gb: float = 2.0,
+        repo_root: str | Path | None = None,
+    ) -> None:
+        if max_concurrency is not None:
+            if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+                raise ValueError(f"max_concurrency must be an int >= 1, got {max_concurrency!r}")
+        if isinstance(per_session_ram_mb, bool) or not isinstance(per_session_ram_mb, (int, float)) or per_session_ram_mb <= 0:
+            raise ValueError(f"per_session_ram_mb must be > 0, got {per_session_ram_mb!r}")
+        if isinstance(min_free_ram_gb, bool) or not isinstance(min_free_ram_gb, (int, float)) or min_free_ram_gb < 0:
+            raise ValueError(f"min_free_ram_gb must be >= 0, got {min_free_ram_gb!r}")
+
+        self._adapter = adapter
+        self._owned_adapter = False
+        self._headroom_probe = headroom_probe
+        self._per_session_ram_mb = float(per_session_ram_mb)
+        self._min_free_ram_gb = float(min_free_ram_gb)
+        self._repo_root = repo_root
+        self._explicit_max_concurrency: int | None = (
+            int(max_concurrency) if max_concurrency is not None else None
+        )
+
+    @property
+    def name(self) -> str:
+        return BACKEND_BLOOD_BROWSER_MCP
+
+    @property
+    def physical_cursor_shared(self) -> bool:
+        return False
+
+    @property
+    def max_concurrency(self) -> int:
+        if self._explicit_max_concurrency is not None:
+            return self._explicit_max_concurrency
+
+        probe = self._headroom_probe or _default_headroom_probe
+        try:
+            headroom = probe() or {}
+        except Exception:
+            headroom = {}
+
+        ram_bytes = headroom.get("ram_available_bytes")
+        if ram_bytes is None:
+            ram_bytes = headroom.get("ram_total_bytes")
+
+        if isinstance(ram_bytes, (int, float)) and not isinstance(ram_bytes, bool) and ram_bytes > 0:
+            reserve_bytes = self._min_free_ram_gb * (1024**3)
+            usable_bytes = max(0.0, float(ram_bytes) - reserve_bytes)
+            per_session_bytes = self._per_session_ram_mb * (1024**2)
+            computed = int(usable_bytes // per_session_bytes)
+            return max(1, computed)
+
+        cpu_count = headroom.get("cpu_count")
+        if not isinstance(cpu_count, int) or isinstance(cpu_count, bool) or cpu_count < 1:
+            cpu_count = os.cpu_count() or 4
+        return max(1, cpu_count * 8)
+
+    def allocate(self, session_id: str, agent_id: str) -> BackendHandle:
+        return BackendHandle(
+            session_id=session_id,
+            backend=BACKEND_BLOOD_BROWSER_MCP,
+            display_endpoint=f"blood-mcp://isolated/{session_id}",
+            metadata={
+                "agent_id": agent_id,
+                "engine_tier": "blood_tier0",
+                "isolated": True,
+            },
+        )
+
+    def _get_adapter(self) -> Any | None:
+        if self._adapter is not None:
+            return self._adapter
+        try:
+            from fractalpus.cul.blood_browser_adapter import BloodBrowserSwarmAdapter
+        except ImportError:
+            return None
+
+        config = None
+        try:
+            from fractalpus.cul.blood_browser_installer import load_blood_browser_config
+
+            config = load_blood_browser_config(repo_root=self._repo_root)
+        except Exception:
+            config = None
+
+        try:
+            if config is not None:
+                adapter = BloodBrowserSwarmAdapter(config=config)
+            else:
+                adapter = BloodBrowserSwarmAdapter()
+        except TypeError:
+            adapter = BloodBrowserSwarmAdapter()
+        except Exception:
+            return None
+
+        self._adapter = adapter
+        self._owned_adapter = True
+        return self._adapter
+
+    def execute(
+        self,
+        handle: BackendHandle,
+        action_kind: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if handle.closed:
+            raise CulPoolError(f"Cannot execute on closed handle {handle.session_id}")
+        payload = payload or {}
+        adapter = self._get_adapter()
+        url = payload.get("url")
+        if url and adapter is not None and adapter.is_available():
+            result = adapter.fetch(
+                str(url),
+                headers=payload.get("headers"),
+                profile_dir=str(payload.get("profile_dir") or ""),
+                method=str(payload.get("method") or "GET"),
+                loopback_grant=payload.get("loopback_grant"),
+                capture_path=payload.get("capture_path"),
+                requires_auth=bool(payload.get("requires_auth", False)),
+                pixel_parity=str(payload.get("pixel_parity") or ""),
+            )
+            fenced_text = getattr(getattr(result, "fenced_content", None), "fenced_text", "")
+            reason = getattr(result, "escalation_reason", "")
+            escalation_reason = reason.value if hasattr(reason, "value") else str(reason)
+            return {
+                "ok": not bool(getattr(result, "requires_tier2", False))
+                and not bool(getattr(result, "requires_tier_b_pause", False)),
+                "simulated": False,
+                "engine_tier": getattr(result, "engine_tier", "blood_tier0"),
+                "http_status": getattr(result, "http_status", None),
+                "final_url": getattr(result, "final_url", str(url)),
+                "title": getattr(result, "title", ""),
+                "fenced_text": fenced_text,
+                "requires_tier2": bool(getattr(result, "requires_tier2", False)),
+                "requires_tier_b_pause": bool(getattr(result, "requires_tier_b_pause", False)),
+                "escalation_reason": escalation_reason,
+                "latency_ms": float(getattr(result, "latency_ms", 0.0)),
+                "shard_id": getattr(result, "shard_id", None),
+                "redirect_hops": getattr(result, "redirect_hops", 0),
+            }
+
+        return {
+            "ok": False,
+            "simulated": False,
+            "abstained": True,
+            "requires_tier2": True,
+            "escalation_reason": "BLOOD_BINARY_UNAVAILABLE",
+            "error": "blood-browser MCP adapter unavailable; escalate to Tier-2",
+        }
+
+    def close_handle(self, handle: BackendHandle) -> None:
+        handle.closed = True
+
+    def close(self) -> None:
+        if self._owned_adapter and self._adapter is not None:
+            try:
+                self._adapter.close()
+            except Exception:
+                pass
+            self._adapter = None
+            self._owned_adapter = False
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -464,6 +651,7 @@ class CulSessionPool:
                 HeadlessBrowserCdpDriver(allow_simulated=self._allow_simulated),
                 VirtualDisplayContainerDriver(allow_simulated=self._allow_simulated),
                 LocalDesktopExclusiveDriver(allow_simulated=self._allow_simulated),
+                BloodBrowserMcpDriver(),
             ]
         else:
             driver_list = list(drivers)

@@ -53,12 +53,73 @@ def _run_exorcist_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         return False, f"exorcist runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
+def dogfood_exorcist(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Run real zero-mock harvest_repo_evidence dogfood check in sandbox_root."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.exorcist import harvest_repo_evidence
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        return {
+            "ok": False,
+            "detail": f"Failed to import fractalpus.exorcist: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+    try:
+        work_dir = sandbox_root / ".ops" / "dogfood_exorcist"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        agents_md = work_dir / "AGENTS.md"
+        if not agents_md.exists():
+            agents_md.write_text("# Dogfood Repo\n- Keep it clean.\n", encoding="utf-8")
+        app_py = work_dir / "app.py"
+        if not app_py.exists():
+            app_py.write_text("def hello() -> str:\n    return 'ok'\n", encoding="utf-8")
+
+        packet = harvest_repo_evidence(work_dir, max_files=10)
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        doc_count = len(packet.instruction_docs)
+        ok = packet.schema_version == "1.0" and doc_count >= 1
+        evidence: dict[str, Any] = {
+            "dogfood": "exorcist.harvest_repo_evidence",
+            "schema_version": packet.schema_version,
+            "instruction_docs_count": doc_count,
+            "work_dir": str(work_dir),
+            "elapsed_ms": elapsed_ms,
+        }
+        detail = (
+            f"exorcist.harvest_repo_evidence dogfood passed ({doc_count} doc(s) in {elapsed_ms}ms)."
+            if ok
+            else "exorcist.harvest_repo_evidence dogfood assertions failed."
+        )
+        return {
+            "ok": ok,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+            "evidence": evidence,
+        }
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
+        return {
+            "ok": False,
+            "detail": f"exorcist dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc), "elapsed_ms": elapsed_ms},
+        }
+
+
 @register_organ_probe(
     id="exorcist",
     name="Exorcist (/exorcise)",
     required=False,
     optional_until_merged=True,
     order=60,
+    dogfood_fn=dogfood_exorcist,
 )
 def audit_exorcist(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

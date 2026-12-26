@@ -478,7 +478,52 @@ class GhostHands:
             if browser_farm_governor is not None
             else DynamicFarmGovernor()
         )
+        self._tiered_browser_backend: BrowserFarmBackend | None = None
         self._log_lock = threading.Lock()
+
+    def _build_default_tiered_farm_backend(
+        self,
+        tier2_backend: BrowserFarmBackend | None = None,
+    ) -> BrowserFarmBackend:
+        """Build the default-ON 2-tier browser farm backend (Tier-0/1 -> Tier-2).
+
+        Lazily resolves ``TieredBrowserFarmBackend`` from
+        ``fractalpus.cul.browser_farm_v2`` so ``GhostHands`` falls back
+        gracefully to *tier2_backend* (or :class:`LoopbackHTTPFarmBackend`)
+        if the tiered backend is not yet loaded.
+        """
+        fallback: BrowserFarmBackend = (
+            tier2_backend if tier2_backend is not None else LoopbackHTTPFarmBackend()
+        )
+        mod = _load_sibling_module("fractalpus.cul.browser_farm_v2")
+        tiered_cls = (
+            getattr(mod, "TieredBrowserFarmBackend", None) if mod is not None else None
+        )
+        if inspect.isclass(tiered_cls):
+            try:
+                return tiered_cls(tier2_backend=fallback)
+            except TypeError:
+                try:
+                    return tiered_cls(fallback)
+                except TypeError:
+                    pass
+        return fallback
+
+    @property
+    def tiered_browser_backend(self) -> BrowserFarmBackend:
+        """Lazily constructed default-ON 2-tier browser farm backend."""
+        if self._tiered_browser_backend is None:
+            self._tiered_browser_backend = self._build_default_tiered_farm_backend()
+        return self._tiered_browser_backend
+
+    def _tiered_backend_readiness(self) -> dict[str, Any]:
+        """Return lightweight readiness metadata for the 2-tier browser farm backend."""
+        backend_inst = self.tiered_browser_backend
+        cls_name = type(backend_inst).__name__
+        return {
+            "tiered_backend_ready": cls_name == "TieredBrowserFarmBackend",
+            "tiered_backend_class": cls_name,
+        }
 
     def _record_live_trajectory(
         self,
@@ -671,21 +716,21 @@ class GhostHands:
             spec_cls = getattr(web_swarm_mod, "TabTaskSpec", None)
             if inspect.isclass(orch_cls) and inspect.isclass(spec_cls):
                 gh2_mode = to_gh2_browser_mode(mode)
-                try:
-                    orch_inst = orch_cls(
-                        browser_mode=gh2_mode,
-                        max_tabs=1,
-                    )
-                    task_spec = spec_cls(
-                        url=str(tab.get("url") or target),
-                        action=tab_action,
-                        query=str(tab.get("query") or ""),
-                    )
-                    run_tasks = getattr(orch_inst, "run_tasks", None)
-                    if callable(run_tasks):
-                        return "web_swarm", run_tasks([task_spec])
-                except TypeError:
-                    pass
+                orch_inst = orch_cls(
+                    browser_mode=gh2_mode,
+                    max_tabs=1,
+                )
+                spec_kwargs: dict[str, Any] = {
+                    "tab_id": str(tab.get("tab_id") or f"tab-{idx}"),
+                    "url": str(tab.get("url") or target),
+                    "query": str(tab.get("query") or ""),
+                }
+                if tab.get("steps"):
+                    spec_kwargs["steps"] = tab["steps"]
+                task_spec = spec_cls(**spec_kwargs)
+                run_tasks = getattr(orch_inst, "run_tasks", None)
+                if callable(run_tasks):
+                    return "web_swarm", run_tasks([task_spec])
 
         real_browser_mod = _load_sibling_module("fractalpus.cul.real_browser_bridge")
         if real_browser_mod is not None:
@@ -1149,6 +1194,7 @@ class GhostHands:
                 **farm_probe_info,
                 "min_free_ram_gb_target": self.browser_farm_governor.min_free_ram_gb,
                 "total_429_backoffs": self.browser_farm_governor.total_429_backoffs,
+                **self._tiered_backend_readiness(),
             },
             "trajectory_id": trajectory_id,
         }
@@ -1172,7 +1218,13 @@ class GhostHands:
         """
         if self.policy.is_kill_switch_engaged():
             raise KillSwitchError("Kill switch engaged before browser_farm_v2 run")
-        active_backend = backend if backend is not None else LoopbackHTTPFarmBackend()
+        active_backend = (
+            backend
+            if backend is not None
+            else self._build_default_tiered_farm_backend(
+                tier2_backend=LoopbackHTTPFarmBackend()
+            )
+        )
         farm = HyperParallelBrowserFarmV2(
             active_backend,
             governor=governor if governor is not None else self.browser_farm_governor,
@@ -2576,6 +2628,8 @@ class GhostHands:
             out["reason"] = reason
         if backend_used is not None:
             out["backend_used"] = backend_used
+        if not is_computer_surface:
+            out["tiered_browser_backend"] = self._tiered_backend_readiness()
         return out
 
     def status(self, *, probe_cdp: bool = True) -> dict[str, Any]:

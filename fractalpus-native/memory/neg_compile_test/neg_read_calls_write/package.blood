@@ -1,0 +1,6 @@
+Package {
+    name: "neg_read_calls_write"
+    version: "0.1.0"
+    entry: "neg_read_calls_write.main"
+    caps: []
+}

@@ -1,4 +1,4 @@
-/// Algebraic effect services, error types, HashDoS-safe map helper,
+/// Algebraic effect services, error types,
 /// and zero-mock in-memory test layers for the Octopus Brain subsystem.
 namespace fractalpus_octopus_brain;
 
@@ -40,33 +40,6 @@ pub service TierA_PureLocal {
 
 pub service TierB_RequireHumanApproval {
     fn request_approval(action: str, target: str, reason: str) -> bool fails { EffectFenceError };
-}
-
-// ---------------------------------------------------------------------------
-// HashDoS-Safe Map Helper
-// ---------------------------------------------------------------------------
-
-/// Constructs a HashDoS-resistant `std.SecureMap<str, V>` seeded from two `u64` words.
-pub fn new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
-    let key_bytes: [u8; 16] = [
-        (seed_lo & 0xffu64).to_u8(),
-        ((seed_lo >> 8) & 0xffu64).to_u8(),
-        ((seed_lo >> 16) & 0xffu64).to_u8(),
-        ((seed_lo >> 24) & 0xffu64).to_u8(),
-        ((seed_lo >> 32) & 0xffu64).to_u8(),
-        ((seed_lo >> 40) & 0xffu64).to_u8(),
-        ((seed_lo >> 48) & 0xffu64).to_u8(),
-        ((seed_lo >> 56) & 0xffu64).to_u8(),
-        (seed_hi & 0xffu64).to_u8(),
-        ((seed_hi >> 8) & 0xffu64).to_u8(),
-        ((seed_hi >> 16) & 0xffu64).to_u8(),
-        ((seed_hi >> 24) & 0xffu64).to_u8(),
-        ((seed_hi >> 32) & 0xffu64).to_u8(),
-        ((seed_hi >> 40) & 0xffu64).to_u8(),
-        ((seed_hi >> 48) & 0xffu64).to_u8(),
-        ((seed_hi >> 56) & 0xffu64).to_u8(),
-    ]
-    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
 }
 
 // ---------------------------------------------------------------------------

@@ -39,9 +39,22 @@ pub enum ToolTier {
 }
 
 @derive(Copy, Eq, Show)
+pub struct ToolDecision {
+    pub tier: ToolTier,
+    pub allowed: bool,
+}
+
+/// The search space has two variables. Keep bindings explicit so verification
+/// and replay can use the same pure evaluator without a keyed hash table.
+@derive(Copy, Eq, Show)
+pub struct EvalEnv {
+    pub x: Option<EvalValue>,
+    pub y: Option<EvalValue>,
+}
+
+@derive(Copy, Eq, Show)
 pub struct TraceExample {
-    pub x: i64,
-    pub y: i64,
+    pub env: EvalEnv,
     pub expected: EvalValue,
 }
 
@@ -185,21 +198,6 @@ priv fn is_slug_body_byte(b: u8) -> bool {
     is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
 }
 
-priv fn to_ascii_lower(s: str) -> str {
-    let out: str = ""
-    for i: u64 in 0u64..s.len() {
-        let b: u8 = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else if b < 128u8 {
-            out.push_byte(b)
-        } else {
-            out.push("?")
-        }
-    }
-    out
-}
-
 priv fn is_binary_arith_op(op: str) -> bool {
     op == "ADD" || op == "SUB" || op == "MUL" || op == "MOD"
 }
@@ -274,7 +272,7 @@ priv fn expect_bool(v: EvalValue) -> bool fails { SynthesisError } {
 
 priv fn eval_node(
     node: ExprNode,
-    env: std.SecureMap<str, EvalValue>,
+    env: EvalEnv,
     depth: u64,
     steps_in: u64,
     max_steps: u64,
@@ -303,16 +301,15 @@ priv fn eval_node(
         if node.children.len() != 0u64 || node.var_name.len() == 0u64 {
             fail SynthesisError { detail: "VAR requires non-empty var_name and 0 children" }
         }
-        match env.get_view_str(node.var_name) {
-            .None => fail SynthesisError { detail: "missing variable in env" },
-            .Some(v) => {
-                let val: EvalValue = match v {
-                    .Int(n) => EvalValue.Int(n),
-                    .Bool(b) => EvalValue.Bool(b),
-                }
-                return EvalResult { value: val, steps_used: steps }
-            },
+        let binding: Option<EvalValue> = match node.var_name {
+            "x" => env.x,
+            "y" => env.y,
+            _ => .None,
         }
+        let .Some(val) = binding else {
+            fail SynthesisError { detail: "missing variable in env" }
+        }
+        return EvalResult { value: val, steps_used: steps }
     }
 
     if node.op == "NOT" {
@@ -405,12 +402,8 @@ priv fn eval_node(
 priv fn candidate_matches_examples(cand: ExprNode, examples: Vec<TraceExample>) -> bool {
     for i: u64 in 0u64..examples.len() {
         let ex: TraceExample = examples[i]
-        let env: std.SecureMap<str, EvalValue> =
-            new_secure_map<EvalValue>(0x4f43_544f_5055_5301u64, 0x5359_4e54_4845_5301u64)
-        env.insert("x", EvalValue.Int(ex.x))
-        env.insert("y", EvalValue.Int(ex.y))
         let matched: bool = try {
-            let res: EvalResult = eval_ast(cand, env, MAX_EVAL_STEPS)?
+            let res: EvalResult = run_tier_a_candidate(cand, ex.env)?
             res.value == ex.expected
         } catch {
             SynthesisError { .. } => false,
@@ -486,29 +479,6 @@ priv fn build_search_space() -> Vec<ExprNode> {
     space.push(expr_binary("OR", expr_binary("GT", expr_var("x"), expr_const_int(0i64)), expr_binary("GT", expr_var("y"), expr_const_int(0i64))))
 
     space
-}
-
-priv fn has_tier_b_keyword(text: str) -> bool {
-    text.contains("network")
-        || text.contains("http")
-        || text.contains("curl")
-        || text.contains("wget")
-        || text.contains("secret")
-        || text.contains("token")
-        || text.contains("credential")
-        || text.contains("api_key")
-        || text.contains("env")
-        || text.contains("ssh")
-        || text.contains("write")
-        || text.contains("delete")
-        || text.contains("rm")
-        || text.contains("shell")
-        || text.contains("exec")
-        || text.contains("deploy")
-        || text.contains("payment")
-        || text.contains("billing")
-        || text.contains("charge")
-        || text.contains("transfer")
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +557,7 @@ pub fn validate_ast(node: ExprNode) -> () fails { SynthesisError } {
 
 pub fn eval_ast(
     node: ExprNode,
-    env: std.SecureMap<str, EvalValue>,
+    env: EvalEnv,
     max_steps: u64,
 ) -> EvalResult fails { SynthesisError } {
     if max_steps == 0u64 {
@@ -596,11 +566,9 @@ pub fn eval_ast(
     eval_node(node, env, 1u64, 0u64, max_steps)?
 }
 
-pub fn run_tier_a_candidate(ast: ExprNode) -> EvalResult needs {} fails { SynthesisError } {
+pub fn run_tier_a_candidate(ast: ExprNode, env: EvalEnv) -> EvalResult needs {} fails { SynthesisError } {
     validate_ast(ast)?
-    let empty_env: std.SecureMap<str, EvalValue> =
-        new_secure_map<EvalValue>(0x4f43_544f_5055_5302u64, 0x5449_4552_415f_5002u64)
-    eval_ast(ast, empty_env, MAX_EVAL_STEPS)?
+    eval_ast(ast, env, MAX_EVAL_STEPS)?
 }
 
 pub fn synthesize_candidate(
@@ -615,7 +583,8 @@ pub fn synthesize_candidate(
     }
     let space: Vec<ExprNode> = build_search_space()
     for ei: u64 in 0u64..examples.len() {
-        let tx: i64 = examples[ei].x
+        let .Some(value) = examples[ei].env.x else { continue }
+        let .Int(tx) = value else { continue }
         space.push(expr_binary("GE", expr_var("x"), expr_const_int(tx)))
         space.push(expr_binary("LE", expr_var("x"), expr_const_int(tx)))
         space.push(expr_binary("GT", expr_var("x"), expr_const_int(tx)))
@@ -641,12 +610,27 @@ pub fn synthesize_candidate(
 }
 
 pub fn classify_tool_tier(tool_name: str, target_hint: str) -> ToolTier {
-    let tool_l: str = to_ascii_lower(tool_name)
-    let hint_l: str = to_ascii_lower(target_hint)
-    if has_tier_b_keyword(tool_l) || has_tier_b_keyword(hint_l) {
-        return ToolTier.TierB_RequireHumanApproval
+    let local_tool = tool_name == "ast_eval" || tool_name == "ast_fold"
+    let local_target = target_hint.is_empty() || target_hint == "local" || target_hint == "pure_local"
+    if local_tool && local_target {
+        return ToolTier.TierA_PureLocal
     }
-    ToolTier.TierA_PureLocal
+    ToolTier.TierB_RequireHumanApproval
+}
+
+pub fn classify_tool(tool_name: str, target_hint: str) -> ToolDecision {
+    let tier = classify_tool_tier(tool_name, target_hint)
+    if tier == ToolTier.TierA_PureLocal {
+        return ToolDecision { tier: tier, allowed: true }
+    }
+    let allowed = provide { TierB_RequireHumanApproval.DenyByDefault } {
+        try {
+            TierB_RequireHumanApproval.request_approval(tool_name, target_hint, "outside pure local allowlist")?
+        } catch {
+            EffectFenceError { .. } => false,
+        }
+    }
+    ToolDecision { tier: tier, allowed: allowed }
 }
 
 pub fn build_invention_summary_json(cand: SynthesisCandidate) -> str {

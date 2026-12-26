@@ -1,0 +1,9 @@
+namespace neg_unsafe
+
+fn attempt_unsafe() -> u8 needs { std.Unsafe } {
+    return 0
+}
+
+pub fn main() -> u8 {
+    return attempt_unsafe()
+}

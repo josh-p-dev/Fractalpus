@@ -1,0 +1,491 @@
+/// Comprehensive unit and zero-mock effect-layer tests for `namespace memory`.
+namespace memory
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn vec_contains(xs: Vec<str>, needle: str) -> bool {
+    let n = xs.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break false
+        }
+        if xs[i] == needle {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn find_result_index(results: Vec<PprResult>, record_id: str) -> Option<u64> {
+    let n = results.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break .None
+        }
+        if results[i].record.record_id == record_id {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn mk_rec(
+    record_id: str,
+    capsule_kind: str,
+    summary: str,
+    t_valid: str,
+    t_invalid: Option<str>,
+    t_tx_ingested: str,
+    superseded_by: Option<str>,
+    parent_record_ids: Vec<str>,
+    entities: Vec<str>,
+    tags: Vec<str>,
+    scope: str,
+    strength: f64,
+    ttl_seconds: f64,
+    access_count: u64,
+    created_at: f64,
+) -> BiTemporalRecord {
+    BiTemporalRecord {
+        record_id: record_id.clone(),
+        kind: capsule_kind.clone(),
+        capsule_kind: capsule_kind.clone(),
+        summary: summary.clone(),
+        t_valid: t_valid.clone(),
+        t_invalid: t_invalid.clone(),
+        t_tx_ingested: t_tx_ingested.clone(),
+        superseded_by: superseded_by.clone(),
+        parent_record_ids: parent_record_ids.clone(),
+        entities: entities.clone(),
+        tags: tags.clone(),
+        strength: strength,
+        ttl_seconds: ttl_seconds,
+        access_count: access_count,
+        created_at: created_at,
+        scope: scope.clone(),
+    }
+}
+
+// ============================================================================
+// 1. Bi-temporal timestamp parsing & active interval checks
+// ============================================================================
+
+test "parse_timestamp supports numeric epoch and ISO-8601 UTC variants" {
+    let e0 = parse_timestamp("0")
+    assert e0 is .Some(v) && approx_eq(v, 0.0, 0.001)
+
+    let ef = parse_timestamp("1700000000.5")
+    assert ef is .Some(v) && approx_eq(v, 1700000000.5, 0.001)
+
+    let iso_epoch = parse_timestamp("1970-01-01T00:00:00Z")
+    assert iso_epoch is .Some(v) && approx_eq(v, 0.0, 0.001)
+
+    let iso_z = parse_timestamp("2024-01-01T00:00:00Z")
+    assert iso_z is .Some(v) && approx_eq(v, 1704067200.0, 0.001)
+
+    let iso_frac = parse_timestamp("2024-01-01T00:00:00.250Z")
+    assert iso_frac is .Some(v) && approx_eq(v, 1704067200.25, 0.001)
+
+    let iso_plus = parse_timestamp("2024-01-01T00:00:00+00:00")
+    assert iso_plus is .Some(v) && approx_eq(v, 1704067200.0, 0.001)
+
+    let iso_minus = parse_timestamp("2024-01-01T00:00:00-00:00")
+    assert iso_minus is .Some(v) && approx_eq(v, 1704067200.0, 0.001)
+
+    let iso_naive = parse_timestamp("2024-01-01T00:00:00")
+    assert iso_naive is .Some(v) && approx_eq(v, 1704067200.0, 0.001)
+
+    assert parse_timestamp("not-a-timestamp") is .None
+    assert parse_timestamp("") is .None
+}
+
+test "is_record_active enforces valid-time, tx-time, superseded, and future tx" {
+    let active = mk_rec(
+        "r-active", "prior_art", "active record",
+        "2024-01-01T00:00:00Z", .Some("2024-06-01T00:00:00Z"),
+        "2024-01-02T00:00:00Z", .None,
+        [], ["router"], [], "core", 1.0, 3600.0, 0u64, 1704067200.0,
+    )
+
+    let t_before = parse_timestamp("2023-12-31T23:59:59Z")
+    let t_inside = parse_timestamp("2024-03-01T00:00:00Z")
+    let t_after = parse_timestamp("2024-06-01T00:00:00Z")
+    let tx_before = parse_timestamp("2024-01-01T12:00:00Z")
+    let tx_after = parse_timestamp("2024-01-03T00:00:00Z")
+
+    assert !is_record_active(active, t_before, .None)
+    assert is_record_active(active, t_inside, .None)
+    assert !is_record_active(active, t_after, .None)
+
+    // Future tx (queried before ingestion time) must be inactive.
+    assert !is_record_active(active, t_inside, tx_before)
+    assert is_record_active(active, t_inside, tx_after)
+
+    let superseded = mk_rec(
+        "r-sup", "prior_art", "superseded record",
+        "2024-01-01T00:00:00Z", .None,
+        "2024-01-02T00:00:00Z", .Some("r-new"),
+        [], ["router"], [], "core", 1.0, 3600.0, 0u64, 1704067200.0,
+    )
+    assert is_record_active(superseded, t_inside, tx_after)
+    assert !is_record_active(superseded, .None, tx_after)
+
+    // Constructed records bypass the JSON loader. Invalid timestamps must
+    // never become open bounds, even when there is no transaction cutoff.
+    let malformed = superseded.clone()
+    malformed.superseded_by = .None
+    malformed.t_valid = "2025-02-29T00:00:00Z"
+    assert !is_record_active(malformed, t_inside, tx_after)
+    assert !is_record_active(malformed, .None, .None)
+    malformed.t_valid = superseded.t_valid.clone()
+    malformed.t_tx_ingested = "garbage"
+    assert !is_record_active(malformed, t_inside, tx_after)
+    assert !is_record_active(malformed, .None, .None)
+    malformed.t_tx_ingested = superseded.t_tx_ingested.clone()
+    malformed.t_invalid = .Some("garbage")
+    assert !is_record_active(malformed, t_inside, tx_after)
+}
+
+// ============================================================================
+// 2. Normalization, capsule mapping & entity extraction
+// ============================================================================
+
+test "normalize_json_record handles all record kinds and rejects negative strength" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed } {
+            let claim_json = "{\"record_id\":\"c1\",\"kind\":\"pyramid_claim\",\"summary\":\"The router handles bus_comms/router.blood dispatch\",\"t_valid\":\"2024-01-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\",\"entities\":[\"dispatch\"],\"tags\":[\"bus\"],\"strength\":1.0,\"ttl_seconds\":3600,\"access_count\":2,\"created_at\":1704067200.0,\"scope\":\"bus_comms\"}"
+            let c = normalize_json_record(claim_json)?
+            assert c.record_id == "c1"
+            assert c.capsule_kind == "prior_art"
+            assert vec_contains(c.entities, "router")
+            assert vec_contains(c.entities, "dispatch")
+            assert !vec_contains(c.entities, "the")
+
+            let causal_json = "{\"record_id\":\"s1\",\"kind\":\"causal_scar\",\"summary\":\"Avoid unseeded maps in parser\",\"t_valid\":\"2024-02-01T00:00:00Z\",\"t_tx_ingested\":\"2024-02-01T00:00:00Z\"}"
+            let s1 = normalize_json_record(causal_json)?
+            assert s1.capsule_kind == "scar"
+
+            let harvested_json = "{\"record_id\":\"s2\",\"kind\":\"harvested_scar\",\"summary\":\"Timeout guard on loopback rpc\",\"t_valid\":\"2024-02-02T00:00:00Z\",\"t_tx_ingested\":\"2024-02-02T00:00:00Z\"}"
+            let s2 = normalize_json_record(harvested_json)?
+            assert s2.capsule_kind == "scar"
+
+            let pher_json = "{\"record_id\":\"p1\",\"kind\":\"pheromone\",\"summary\":\"Active lease in memory/ppr.blood\",\"t_valid\":\"2024-03-01T00:00:00Z\",\"t_tx_ingested\":\"2024-03-01T00:00:00Z\",\"strength\":0.8,\"ttl_seconds\":600}"
+            let p1 = normalize_json_record(pher_json)?
+            assert p1.capsule_kind == "pheromone"
+            assert approx_eq(p1.strength, 0.8, 0.001)
+
+            let neg_json = "{\"record_id\":\"bad\",\"kind\":\"pheromone\",\"summary\":\"bad\",\"strength\":-0.1}"
+            let neg_res: Result<BiTemporalRecord, MemoryError> = try normalize_json_record(neg_json)
+            assert match neg_res {
+                .Err(MemoryError.NegativeStrength { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "extract_entities filters stopwords and splits path identifiers" {
+    let ents = extract_entities("The function in src/memory/ppr_engine.blood uses IDF weighting with that query", ["custom_tag"])
+    assert vec_contains(ents, "custom_tag")
+    assert vec_contains(ents, "memory")
+    assert vec_contains(ents, "idf")
+    assert vec_contains(ents, "weighting")
+    assert !vec_contains(ents, "the")
+    assert !vec_contains(ents, "with")
+    assert !vec_contains(ents, "that")
+    assert !vec_contains(ents, "uses")
+}
+
+// ============================================================================
+// 3. FadeMem effective_strength & glob_matches
+// ============================================================================
+
+test "effective_strength covers dt=0, decay, reinforcement, expiry, and superseded" {
+    let s0 = effective_strength(1.0, 100.0, 3600.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(s0, 1.0, 0.0001)
+
+    let decayed_no_acc = effective_strength(1.0, 100.0, 3600.0, 0u64, false, 1100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert decayed_no_acc > 0.0 && decayed_no_acc < s0
+
+    let decayed_with_acc = effective_strength(1.0, 100.0, 3600.0, 10u64, false, 1100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert decayed_with_acc > decayed_no_acc
+
+    let expired = effective_strength(1.0, 100.0, 500.0, 10u64, false, 600.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(expired, 0.0, 0.000001)
+
+    let sup = effective_strength(1.0, 100.0, 3600.0, 10u64, true, 150.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(sup, 0.0, 0.000001)
+}
+
+test "glob_matches supports *, **, ?, and Windows backslash normalization" {
+    assert glob_matches("src/**/*.blood", "src\\memory\\ppr.blood")
+    assert glob_matches("./fractalpus-native/memory/*.blood", "fractalpus-native/memory/main.blood")
+    assert glob_matches("docs/?.md", "docs/a.md")
+    assert !glob_matches("docs/?.md", "docs/ab.md")
+    assert !glob_matches("src/bus/*.blood", "src/memory/ppr.blood")
+    assert glob_matches("**.blood", "a/b/c/test.blood")
+}
+
+// ============================================================================
+// 4. HippoRAG-2 PPR recall & budgeted rendering
+// ============================================================================
+
+test "ppr_recall handles 1-hop vs 2-hop provenance chains, IDF, bi-temporal, pheromone expiry, and globs" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed } {
+            let r_root = mk_rec(
+                "r-root", "prior_art", "alpha_token root design",
+                "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+                [], ["alpha_token", "common_term"], ["fractalpus-native/memory/ppr.blood"], "memory",
+                1.0, 3600.0, 0u64, 100.0,
+            )
+            let r_child = mk_rec(
+                "r-child", "scar", "child scar linked via provenance",
+                "2024-01-02T00:00:00Z", .None, "2024-01-02T00:00:00Z", .None,
+                ["r-root"], ["beta_token"], ["fractalpus-native/memory/ppr.blood"], "memory",
+                1.0, 3600.0, 0u64, 100.0,
+            )
+            let r_common_only = mk_rec(
+                "r-common", "episode", "common_term only doc",
+                "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+                [], ["common_term"], ["other/file.txt"], "other",
+                1.0, 3600.0, 0u64, 100.0,
+            )
+            let r_common_dup = mk_rec(
+                "r-common-2", "episode", "common_term second doc",
+                "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+                [], ["common_term"], ["other/file2.txt"], "other",
+                1.0, 3600.0, 0u64, 100.0,
+            )
+            let r_expired_pher = mk_rec(
+                "r-pher-old", "pheromone", "alpha_token expired pheromone",
+                "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+                [], ["alpha_token"], ["memory/ppr.blood"], "memory",
+                1.0, 60.0, 0u64, 100.0,
+            )
+            let r_inactive = mk_rec(
+                "r-inactive", "prior_art", "alpha_token inactive record",
+                "2024-01-01T00:00:00Z", .Some("2024-01-05T00:00:00Z"), "2024-01-01T00:00:00Z", .None,
+                [], ["alpha_token"], [], "memory",
+                1.0, 3600.0, 0u64, 100.0,
+            )
+
+            let records: Vec<BiTemporalRecord> = [r_root, r_child, r_common_only, r_common_dup, r_expired_pher, r_inactive]
+            let t_q = parse_timestamp("2024-02-01T00:00:00Z")
+
+            // 1-hop should return direct match r-root (and common matches), not 2-hop provenance child r-child.
+            let opts1 = PprOptions {
+                as_of: t_q,
+                tx_as_of: t_q,
+                now_ts: .Some(500.0),
+                hops: 1u64,
+                top_k: 10u64,
+                owned_globs: ["fractalpus-native/memory/**"],
+            }
+            let res1 = ppr_recall(records, "alpha_token common_term", opts1)?
+            assert find_result_index(res1, "r-root") is .Some(0u64)
+            assert find_result_index(res1, "r-child") is .None
+            assert find_result_index(res1, "r-pher-old") is .None
+            assert find_result_index(res1, "r-inactive") is .None
+
+            // 2-hop must include provenance child r-child.
+            let opts2 = PprOptions {
+                as_of: t_q,
+                tx_as_of: t_q,
+                now_ts: .Some(500.0),
+                hops: 2u64,
+                top_k: 10u64,
+                owned_globs: ["fractalpus-native/memory/**"],
+            }
+            let res2 = ppr_recall(records, "alpha_token common_term", opts2)?
+            assert find_result_index(res2, "r-root") is .Some(0u64)
+            assert find_result_index(res2, "r-child") is .Some(_)
+
+            // Deterministic ordering on repeated call.
+            let res2_b = ppr_recall(records, "alpha_token common_term", opts2)?
+            assert res2.len() == res2_b.len()
+            assert res2[0u64].record.record_id == res2_b[0u64].record.record_id
+
+            // Invalid hops fails closed.
+            let bad_hops = PprOptions {
+                as_of: .None,
+                tx_as_of: .None,
+                now_ts: .None,
+                hops: 0u64,
+                top_k: 5u64,
+                owned_globs: [],
+            }
+            let bad_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall([], "alpha_token", bad_hops)
+            assert match bad_res {
+                .Err(MemoryError.InvalidHops { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "ppr_recall rejects a capped iterate that reverses the converged winner" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed } {
+            let records: Vec<BiTemporalRecord> = [
+                normalize_json_record("{\"record_id\":\"0\",\"summary\":\"alpha gamma echo\"}")?,
+                normalize_json_record("{\"record_id\":\"1\",\"summary\":\"gamma foxtrot delta\"}")?,
+                normalize_json_record("{\"record_id\":\"2\",\"summary\":\"foxtrot gamma delta alpha\"}")?,
+            ]
+            let opts = PprOptions {
+                as_of: .None,
+                tx_as_of: .None,
+                now_ts: .None,
+                hops: 2u64,
+                top_k: 3u64,
+                owned_globs: [],
+            }
+            let ranked = ppr_recall(records, "alpha", opts)?
+            assert ranked[0u64].record.record_id == "2"
+            assert ranked[1u64].record.record_id == "0"
+            assert ranked[0u64].score > ranked[1u64].score
+            assert approx_eq(ranked[0u64].score, 0.187750, 0.000001)
+
+            opts.max_iter = 30u64
+            let capped = try ppr_recall(records, "alpha", opts)
+            assert match capped {
+                .Err(MemoryError.PprNotConverged { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "render_budgeted_injection enforces strict 1..=799 bounds and truncates with ellipsis" {
+    let long_rec = mk_rec(
+        "long-1", "prior_art",
+        "word word word word word word word word word word word word word word word word word word word word",
+        "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+        [], [], [], "core", 1.0, 3600.0, 0u64, 100.0,
+    )
+    let r = PprResult {
+        record: long_rec,
+        score: 1.0,
+        hop_distance: 1u64,
+        matched_entities: [],
+    }
+    let rendered = render_budgeted_injection([r.clone()], 40u64)?
+    assert rendered.len() <= 40u64
+    assert rendered.contains("[prior_art:long-1]")
+    assert rendered.ends_with("...")
+
+    let zero_res: Result<str, MemoryError> = try render_budgeted_injection([r.clone()], 0u64)
+    assert match zero_res {
+        .Err(MemoryError.InvalidBudget { .. }) => true,
+        _ => false,
+    }
+
+    let over_res: Result<str, MemoryError> = try render_budgeted_injection([r], 800u64)
+    assert match over_res {
+        .Err(MemoryError.InvalidBudget { .. }) => true,
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 5. journal.blood zero-mock InMemory / StaticRpc tests
+// ============================================================================
+
+test "journal loaders and append_journal enforce deduplication and InvalidInterval" {
+    let pyramid_content = "{\"record_id\":\"p1\",\"kind\":\"pyramid_claim\",\"summary\":\"first version\",\"t_valid\":\"2024-01-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\"}\n\n{not json}\n{\"record_id\":\"p1\",\"kind\":\"pyramid_claim\",\"summary\":\"updated version\",\"t_valid\":\"2024-01-02T00:00:00Z\",\"t_tx_ingested\":\"2024-01-02T00:00:00Z\"}\n"
+    let causal_content = "{\"scars\":[{\"record_id\":\"c1\",\"kind\":\"causal_scar\",\"summary\":\"guard empty query\",\"t_valid\":\"2024-01-03T00:00:00Z\",\"t_tx_ingested\":\"2024-01-03T00:00:00Z\"}]}"
+    let files: Vec<MemFile> = [
+        MemFile { path: "/mem/pyramid.jsonl", content: pyramid_content },
+        MemFile { path: "/mem/causal.json", content: causal_content },
+    ]
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryRead.InMemory(files), MemoryWrite.StaticRpc("{\"ok\":true,\"request_id\":\"r1\"}") } {
+            let missing = load_jsonl_records("/mem/missing.jsonl")?
+            assert missing.is_empty()
+
+            let all = load_all_sources(MemorySourcePaths {
+                pyramid: "/mem/pyramid.jsonl",
+                graveyard: "",
+                causal_graveyard: "/mem/causal.json",
+                pheromones: "",
+            })?
+            assert all.len() == 2u64
+            assert all[0u64].record_id == "p1"
+            assert all[0u64].summary == "updated version"
+            assert all[1u64].record_id == "c1"
+            assert all[1u64].capsule_kind == "scar"
+
+            // Valid interval appends cleanly.
+            let valid_rec = "{\"record_id\":\"j1\",\"kind\":\"pyramid_claim\",\"summary\":\"valid interval\",\"t_valid\":\"2024-01-01T00:00:00Z\",\"t_invalid\":\"2024-02-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\"}"
+            let appended = append_journal("/mem/pyramid.jsonl", valid_rec)?
+            assert appended.record_id == "j1"
+
+            // Invalid interval (valid_from >= valid_to) must fail closed.
+            let bad_rec = "{\"record_id\":\"j-bad\",\"kind\":\"pyramid_claim\",\"summary\":\"bad interval\",\"t_valid\":\"2024-02-01T00:00:00Z\",\"t_invalid\":\"2024-01-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\"}"
+            let bad_res: Result<BiTemporalRecord, MemoryError> = try append_journal("/mem/pyramid.jsonl", bad_rec)
+            assert match bad_res {
+                .Err(MemoryError.InvalidInterval { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. rpc_client.blood loopback validation, op checks, and SecureMap parsing
+// ============================================================================
+
+test "rpc_client validates loopback addresses, ops, and request_id matching" {
+    assert (try validate_loopback_addr("127.0.0.1:8080")).is_ok()
+    assert (try validate_loopback_addr("localhost:9000")).is_ok()
+    assert (try validate_loopback_addr("[::1]:7777")).is_ok()
+
+    assert match try validate_loopback_addr("192.0.2.1:8080") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+    assert match try validate_loopback_addr("0.0.0.0:8080") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+    assert match try validate_loopback_addr("127.0.0.1:0") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+
+    let req = build_rpc_request("req-42", "ping", "{}")?
+    assert req.ends_with("\n")
+    assert req.contains("\"op\":\"ping\"")
+    assert req.contains("\"request_id\":\"req-42\"")
+
+    assert match try build_rpc_request("req-42", "evil_op", "{}") {
+        .Err(MemoryError.InvalidOp { .. }) => true,
+        _ => false,
+    }
+
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryWrite.StaticRpc("{\"ok\":true,\"request_id\":\"req-42\",\"result\":{\"pong\":true}}\n") } {
+            let ok_resp = rpc_mutate(RpcMutateRequest {
+                addr: "127.0.0.1:8080",
+                op: "ping",
+                params_json: "{}",
+                request_id: "req-42",
+            })?
+            assert ok_resp.contains("\"ok\":true")
+
+            let mismatch: Result<str, MemoryError> = try rpc_mutate(RpcMutateRequest {
+                addr: "127.0.0.1:8080",
+                op: "ping",
+                params_json: "{}",
+                request_id: "req-99",
+            })
+            assert match mismatch {
+                .Err(MemoryError.RequestIdMismatch { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}

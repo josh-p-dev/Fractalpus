@@ -859,10 +859,10 @@ class BiTemporalHypergraph:
         hops: int = 2,
         top_k: int = 10,
         damping: float = 0.85,
-        max_iter: int = 30,
+        max_iter: int = 100,
         tol: float = 1e-6,
     ) -> list[PPRRecallResult]:
-        """Run HippoRAG-2 style Personalized PageRank over active bi-temporal edges."""
+        """Run Personalized PageRank on active edges, raising RuntimeError on nonconvergence."""
         if hops < 1:
             raise ValueError(f"hops must be >= 1, got {hops}")
         if top_k <= 0:
@@ -982,6 +982,8 @@ class BiTemporalHypergraph:
             ranks = new_ranks
             if diff < tol:
                 break
+        else:
+            raise RuntimeError(f"PPR did not reach L1 tolerance {tol} in {max_iter} iterations")
 
         results: list[PPRRecallResult] = []
         for r_node, dist in rec_hop_dist.items():

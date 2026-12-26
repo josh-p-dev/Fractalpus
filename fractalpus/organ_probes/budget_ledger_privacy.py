@@ -64,12 +64,82 @@ def _run_budget_ledger_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         return False, f"BudgetLedger runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
+def dogfood_budget_ledger_privacy(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Dogfood BudgetLedger reserve/commit/snapshot + Jev cost estimation in sandbox_root."""
+    del package_root, active_cfg
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.budget.ledger import BudgetLedger, estimate_hosted_jev_cost_usd
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"Failed to import fractalpus.budget.ledger: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+    try:
+        ops_dir = sandbox_root / ".ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        db_path = ops_dir / "dogfood_budget.sqlite"
+        ledger = BudgetLedger(db_path, default_cap_usd=1.0)
+        try:
+            handle = ledger.reserve("dogfood", "dogfood_scope", 0.05)
+            receipt = ledger.commit(handle.reservation_id, 0.02)
+            snap = ledger.snapshot("dogfood_scope")
+        finally:
+            ledger.close()
+
+        jev_est = estimate_hosted_jev_cost_usd(1_000_000, 0)
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        unspent_delta = max(0.0, round(0.05 - float(receipt.actual_usd), 6))
+        ok = (
+            jev_est > 0.0
+            and receipt.actual_usd == 0.02
+            and snap.spent_usd >= 0.02
+        )
+        evidence: dict[str, Any] = {
+            "db_path": str(db_path),
+            "reserved_usd": 0.05,
+            "committed_usd": receipt.actual_usd,
+            "unspent_delta_usd": unspent_delta,
+            "snapshot_spent_usd": snap.spent_usd,
+            "jev_1m_input_usd": jev_est,
+        }
+        detail = (
+            f"BudgetLedger dogfood passed (committed=${receipt.actual_usd:.2f}, "
+            f"released=${unspent_delta:.2f}, jev_1m=${jev_est:.3f} in {elapsed_ms}ms)."
+            if ok
+            else "BudgetLedger dogfood assertions failed."
+        )
+        return {
+            "ok": ok,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+            "evidence": evidence,
+        }
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"BudgetLedger dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+
 @register_organ_probe(
     id="budget_ledger_privacy",
     name="BudgetLedger & Privacy Rails",
     required=True,
     optional_until_merged=False,
     order=30,
+    dogfood_fn=dogfood_budget_ledger_privacy,
 )
 def audit_budget_ledger_privacy(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

@@ -1,0 +1,6 @@
+Package {
+    name: "neg_unsafe"
+    version: "0.1.0"
+    entry: "neg_unsafe.main"
+    caps: []
+}

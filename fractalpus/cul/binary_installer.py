@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import hmac
 import io
@@ -28,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
@@ -384,12 +386,14 @@ def resolve_release_asset_urls(
     *,
     repo: str = DEFAULT_GITHUB_REPO,
     asset_name: str = WINDOWS_BUNDLE_ASSET,
+    checksums_asset: str = CHECKSUMS_ASSET,
     fetcher: Callable[[str], bytes] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Resolve and validate release download and checksum URLs."""
     validated_repo = _validate_repo(repo)
     validated_asset = _validate_asset_name(asset_name)
+    validated_checksums_asset = _validate_asset_name(checksums_asset)
 
     if version is None or (isinstance(version, str) and version.strip().lower() == "latest"):
         latest_url = validate_download_url(
@@ -415,7 +419,7 @@ def resolve_release_asset_urls(
         f"https://github.com/{validated_repo}/releases/download/{tag}/{validated_asset}"
     )
     checksums_url = validate_download_url(
-        f"https://github.com/{validated_repo}/releases/download/{tag}/{CHECKSUMS_ASSET}"
+        f"https://github.com/{validated_repo}/releases/download/{tag}/{validated_checksums_asset}"
     )
     return {
         "repo": validated_repo,
@@ -536,6 +540,65 @@ def _resolve_expected_binary_hashes(
     return resolved
 
 
+def safe_extract_gzip_binary(
+    gz_path: Path | str,
+    dest_path: Path | str,
+    *,
+    max_uncompressed_bytes: int = 128 * 1024 * 1024,
+    chmod_executable: bool = True,
+) -> Path:
+    """Decompress a single gzipped binary atomically with a strict size cap."""
+    if max_uncompressed_bytes <= 0:
+        raise UnsafeArchiveError(
+            f"max_uncompressed_bytes must be positive, got {max_uncompressed_bytes}."
+        )
+
+    gz = Path(gz_path)
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.",
+        suffix=".tmp",
+        dir=str(dest.parent),
+    )
+    tmp_path = Path(tmp_name)
+    total_written = 0
+    try:
+        try:
+            with os.fdopen(fd, "wb") as out_handle:
+                with gzip.open(gz, "rb") as in_handle:
+                    while True:
+                        chunk = in_handle.read(_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > max_uncompressed_bytes:
+                            raise UnsafeArchiveError(
+                                f"Gzip uncompressed size exceeds limit ({max_uncompressed_bytes} bytes)."
+                            )
+                        out_handle.write(chunk)
+                out_handle.flush()
+                os.fsync(out_handle.fileno())
+        except UnsafeArchiveError:
+            raise
+        except (gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+            raise UnsafeArchiveError(f"Invalid gzip archive {gz}: {exc}") from exc
+
+        if chmod_executable and os.name != "nt":
+            os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, dest)
+        _fsync_dir_best_effort(dest.parent)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return dest
+
+
 def safe_extract_binaries(
     zip_bytes: bytes,
     target_dir: Path,
@@ -543,6 +606,7 @@ def safe_extract_binaries(
     expected_names: Sequence[str] = EXPECTED_WINDOWS_BINARIES,
     expected_hashes: Mapping[str, str] | None = None,
     max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    chmod_executable: bool = True,
 ) -> list[Path]:
     """Validate and atomically extract expected binaries from ``zip_bytes``."""
     try:
@@ -611,6 +675,8 @@ def safe_extract_binaries(
                         )
 
             for tmp_path, final_path, _extracted_hex in temp_triples:
+                if chmod_executable and os.name != "nt":
+                    os.chmod(tmp_path, 0o755)
                 os.replace(tmp_path, final_path)
             _fsync_dir_best_effort(dest)
             temp_triples.clear()
@@ -703,6 +769,7 @@ def install_ghost_hands_binaries(
     version: str | None = None,
     target_dir: Path | str | None = None,
     repo: str = DEFAULT_GITHUB_REPO,
+    checksums_asset: str = CHECKSUMS_ASSET,
     dry_run: bool = False,
     force: bool = False,
     fetcher: Callable[[str], bytes] | None = None,
@@ -725,10 +792,12 @@ def install_ghost_hands_binaries(
         }
 
     dest = Path(target_dir).resolve() if target_dir is not None else default_install_dir()
+    validated_checksums_asset = _validate_asset_name(checksums_asset)
     resolved = resolve_release_asset_urls(
         version=version,
         repo=repo,
         asset_name=WINDOWS_BUNDLE_ASSET,
+        checksums_asset=validated_checksums_asset,
         fetcher=fetcher,
         timeout=timeout,
     )
@@ -784,13 +853,15 @@ def install_ghost_hands_binaries(
     try:
         checksums_text = raw_checksums.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ChecksumVerificationError(f"SHA256SUMS.txt is not valid UTF-8: {exc}") from exc
+        raise ChecksumVerificationError(
+            f"{validated_checksums_asset} is not valid UTF-8: {exc}"
+        ) from exc
 
     sums = parse_sha256sums(checksums_text)
     expected_hex = sums.get(resolved["asset_name"])
     if expected_hex is None:
         raise ChecksumVerificationError(
-            f"Asset {resolved['asset_name']!r} not found in {CHECKSUMS_ASSET}."
+            f"Asset {resolved['asset_name']!r} not found in {validated_checksums_asset}."
         )
 
     zip_bytes = fetch_fn(asset_url)

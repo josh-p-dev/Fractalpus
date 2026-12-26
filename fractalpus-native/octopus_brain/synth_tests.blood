@@ -18,7 +18,7 @@ test "extract_trajectory_motifs: repeated 2-gram and 3-gram ranking" {
     lines.push("search_text")
     lines.push("check_lint")
 
-    let motifs = extract_trajectory_motifs(lines, 2u64, 5u64)
+    let motifs = provide { std.sys.Random.Fixed } { extract_trajectory_motifs(lines, 2u64, 5u64)? }
     assert motifs.len() > 0u64
     let top = motifs[0u64]
     assert top.count == 3u64
@@ -31,7 +31,7 @@ test "extract_trajectory_motifs: repeated 2-gram and 3-gram ranking" {
 
 test "extract_trajectory_motifs: untrusted keys and empty input" {
     let empty: Vec<str> = Vec.new()
-    let none_found = extract_trajectory_motifs(empty, 2u64, 4u64)
+    let none_found = provide { std.sys.Random.Fixed } { extract_trajectory_motifs(empty, 2u64, 4u64)? }
     assert none_found.len() == 0u64
 
     let lines: Vec<str> = Vec.new()
@@ -39,7 +39,7 @@ test "extract_trajectory_motifs: untrusted keys and empty input" {
     lines.push("constructor;DROP TABLE")
     lines.push("__proto__")
     lines.push("constructor;DROP TABLE")
-    let motifs = extract_trajectory_motifs(lines, 2u64, 4u64)
+    let motifs = provide { std.sys.Random.Fixed } { extract_trajectory_motifs(lines, 2u64, 4u64)? }
     assert motifs.len() >= 1u64
     assert motifs[0u64].count == 2u64
 }
@@ -59,7 +59,7 @@ test "anti_unify: Plotkin LGG creates _hole_0 and _hole_1" {
     let a = expr_binary("ADD", expr_binary("MUL", expr_var("x"), expr_const_int(2i64)), expr_const_int(1i64))
     let b = expr_binary("ADD", expr_binary("MUL", expr_var("y"), expr_const_int(2i64)), expr_const_int(5i64))
 
-    let res = anti_unify(a, b)
+    let res = provide { std.sys.Random.Fixed } { anti_unify(a, b)? }
     assert res.hole_count == 2u64
     assert res.hole_names.len() == 2u64
     assert res.hole_names[0u64] == "_hole_0"
@@ -89,7 +89,7 @@ test "compress_corpus and primitive_to_json" {
     src_ids.push("cap_1")
     src_ids.push("cap_2")
 
-    let report = compress_corpus(programs, src_ids, 4u64, 4u64)
+    let report = provide { std.sys.Random.Fixed } { compress_corpus(programs, src_ids, 4u64, 4u64)? }
     assert report.corpus_size == 2u64
     assert report.extracted_primitives >= 1u64
     assert report.original_max_depth >= 5u64
@@ -97,17 +97,10 @@ test "compress_corpus and primitive_to_json" {
     assert report.compression_ratio_x100 >= 100u64
     assert report.primitive_ids.len() == report.extracted_primitives
 
-    let prim = CompressedPrimitive {
-        primitive_id: "prim_0",
-        name: "lib_prim_0",
-        arity: 1u64,
-        body: expr_binary("ADD", expr_var("_hole_0"), expr_const_int(1i64)),
-        depth_saved: 1u64,
-        compression_utility_x100: 150u64,
-        source_capsule_ids: src_ids,
-        certificate_digest_placeholder: "external-sha256-required",
-    }
-    let json = primitive_to_json(prim)
+    assert report.primitives.len() == report.extracted_primitives
+    let json = primitive_to_json(report.primitives[0])
+    assert json.contains("cap_1")
+    assert json.contains("cap_2")
     assert json.contains("prim_0")
     assert json.contains("lib_prim_0")
     assert json.contains("external-sha256-required")
@@ -152,8 +145,7 @@ test "validate_ast: valid ops accepted and depth > MAX_AST_DEPTH rejected" {
 }
 
 test "eval_ast: arithmetic, comparisons, boolean, IF, mod-by-zero, step budget" {
-    let env: std.SecureMap<str, EvalValue> = new_secure_map<EvalValue>(0x123456789abcdef0u64, 0x0fedcba987654321u64)
-    env.insert("x", EvalValue.Int(4i64))
+    let env = EvalEnv { x: .Some(EvalValue.Int(4i64)), y: .None }
 
     let expr = expr_if(
         expr_binary("GT", expr_var("x"), expr_const_int(0i64)),
@@ -205,7 +197,7 @@ test "eval_ast: arithmetic, comparisons, boolean, IF, mod-by-zero, step budget" 
 test "run_tier_a_candidate: pure needs {} evaluation" {
     let ast = expr_binary("ADD", expr_const_int(20i64), expr_const_int(22i64))
     let res = try {
-        run_tier_a_candidate(ast)?
+        run_tier_a_candidate(ast, EvalEnv { x: .None, y: .None })?
     } catch {
         SynthesisError { .. } => EvalResult { value: EvalValue.Int(0i64), steps_used: 0u64 }
     }
@@ -219,9 +211,9 @@ test "synthesize_candidate, is_safe_slug, and build_invention_summary_json" {
     assert !is_safe_slug("bad/slash")
 
     let examples: Vec<TraceExample> = Vec.new()
-    examples.push(TraceExample { x: 1i64, y: 0i64, expected: EvalValue.Bool(false) })
-    examples.push(TraceExample { x: 5i64, y: 0i64, expected: EvalValue.Bool(true) })
-    examples.push(TraceExample { x: 10i64, y: 0i64, expected: EvalValue.Bool(true) })
+    examples.push(TraceExample { env: EvalEnv { x: .Some(EvalValue.Int(1i64)), y: .None }, expected: EvalValue.Bool(false) })
+    examples.push(TraceExample { env: EvalEnv { x: .Some(EvalValue.Int(5i64)), y: .None }, expected: EvalValue.Bool(true) })
+    examples.push(TraceExample { env: EvalEnv { x: .Some(EvalValue.Int(10i64)), y: .None }, expected: EvalValue.Bool(true) })
 
     let cand_ok = try {
         let cand = synthesize_candidate("thresh_gate", examples)?
@@ -244,7 +236,27 @@ test "synthesize_candidate, is_safe_slug, and build_invention_summary_json" {
     assert bad_slug_failed
 }
 
+test "verification cannot use an absent y as a zero constant" {
+    let env = EvalEnv { x: .Some(EvalValue.Int(7i64)), y: .None }
+    let examples: Vec<TraceExample> = Vec.new()
+    examples.push(TraceExample { env: env, expected: EvalValue.Int(0i64) })
+    let replayed = try {
+        let cand = synthesize_candidate("zero", examples)?
+        let result = run_tier_a_candidate(cand.ast, env)?
+        cand.verified && result.value == EvalValue.Int(0i64)
+    } catch {
+        SynthesisError { .. } => false
+    }
+    assert replayed
+}
+
 test "classify_tool_tier: TierA_PureLocal vs TierB_RequireHumanApproval" {
+    let external = classify_tool("send_email", "")
+    assert external.tier == ToolTier.TierB_RequireHumanApproval
+    assert !external.allowed
+    assert !classify_tool("unknown", "pure_local").allowed
+    assert !classify_tool("ast_eval", "https://example.com").allowed
+    assert classify_tool("ast_fold", "local").allowed
     assert classify_tool_tier("ast_eval", "pure_local") == ToolTier.TierA_PureLocal
     assert classify_tool_tier("curl_fetch", "https://example.com") == ToolTier.TierB_RequireHumanApproval
     assert classify_tool_tier("read_secret", "API_KEY") == ToolTier.TierB_RequireHumanApproval
@@ -303,8 +315,8 @@ test "effect layers: ToolLogRead.Mem, TierA_PureLocal.Sandbox, TierB DenyByDefau
     }
 }
 
-test "new_secure_map: handles untrusted keys safely" {
-    let m: std.SecureMap<str, u64> = new_secure_map<u64>(0xdeadbeefcafebabeu64, 0x0123456789abcdefu64)
+test "SecureMap: handles untrusted keys safely" {
+    let m: std.SecureMap<str, u64> = provide { std.sys.Random.Fixed } { std.SecureMap.new<str, u64>()? }
     m.insert("__proto__", 1u64)
     m.insert("constructor", 2u64)
     m.insert("a\nb\tc", 3u64)

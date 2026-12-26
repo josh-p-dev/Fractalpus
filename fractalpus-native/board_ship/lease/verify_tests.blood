@@ -1,0 +1,86 @@
+namespace board_ship_lease
+
+test "lease model safety proves mutual exclusion, holder ownership, and stale ttl reclaim" {
+    let sp = verify.spec<LmModel, LmState, LmAct>(LmModel {
+        inject_double_claim_bug: false,
+        inject_non_holder_renew_bug: false,
+        inject_premature_reclaim_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "lease_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("lease_safety proved: states=${states} edges=${edges}")
+        }
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "lease model direct transitions enforce claim, renew, release, and stale reclaim rules" {
+    let clean = LmModel {
+        inject_double_claim_bug: false,
+        inject_non_holder_renew_bug: false,
+        inject_premature_reclaim_bug: false,
+    }
+    let s0: LmState = lm_init_state()
+
+    // Holder 1 claims at now=0 with ttl=2 -> expires_at=2.
+    let Option.Some(s1) = verify.Model.step(clean, s0, LmAct.Claim { holder: 1u8 }) else { assert false; return }
+    assert s1.holder == 1u8 && s1.expires_at == 2u8 && s1.active_count == 1u8
+
+    // Holder 2 cannot claim, renew, release, or prematurely reclaim while active.
+    assert verify.Model.step(clean, s1, LmAct.Claim { holder: 2u8 }) is Option.None
+    assert verify.Model.step(clean, s1, LmAct.Renew { holder: 2u8 }) is Option.None
+    assert verify.Model.step(clean, s1, LmAct.Release { holder: 2u8 }) is Option.None
+    assert verify.Model.step(clean, s1, LmAct.StaleReclaim { holder: 2u8 }) is Option.None
+
+    // Advance to now=1; holder 1 renews -> expires_at=3.
+    let Option.Some(s2) = verify.Model.step(clean, s1, LmAct.Tick) else { assert false; return }
+    assert s2.now == 1u8
+    let Option.Some(s3) = verify.Model.step(clean, s2, LmAct.Renew { holder: 1u8 }) else { assert false; return }
+    assert s3.holder == 1u8 && s3.expires_at == 3u8
+
+    // Advance to now=2; still non-stale so reclaim rejected.
+    let Option.Some(s4) = verify.Model.step(clean, s3, LmAct.Tick) else { assert false; return }
+    assert s4.now == 2u8
+    assert verify.Model.step(clean, s4, LmAct.StaleReclaim { holder: 2u8 }) is Option.None
+
+    // Advance to now=3; expires_at <= now so holder 2 atomically reclaims -> expires_at=5.
+    let Option.Some(s5) = verify.Model.step(clean, s4, LmAct.Tick) else { assert false; return }
+    assert s5.now == 3u8
+    assert verify.Model.step(clean, s5, LmAct.Renew { holder: 1u8 }) is Option.None
+    let Option.Some(s6) = verify.Model.step(clean, s5, LmAct.StaleReclaim { holder: 2u8 }) else { assert false; return }
+    assert s6.holder == 2u8 && s6.expires_at == 5u8 && s6.active_count == 1u8
+
+    // Holder 1 cannot release holder 2's lease; holder 2 release clears ownership.
+    assert verify.Model.step(clean, s6, LmAct.Release { holder: 1u8 }) is Option.None
+    let Option.Some(s7) = verify.Model.step(clean, s6, LmAct.Release { holder: 2u8 }) else { assert false; return }
+    assert s7.holder == 0u8 && s7.expires_at == 0u8 && s7.active_count == 0u8
+}
+
+test "scar_contract lease model catches all 3 planted mutants" {
+    let double_claim_mutant = verify.spec<LmModel, LmState, LmAct>(LmModel {
+        inject_double_claim_bug: true,
+        inject_non_holder_renew_bug: false,
+        inject_premature_reclaim_bug: false,
+    }).try_explore(.{ name: "scar_double_claim", deadlock: false })
+
+    let non_holder_renew_mutant = verify.spec<LmModel, LmState, LmAct>(LmModel {
+        inject_double_claim_bug: false,
+        inject_non_holder_renew_bug: true,
+        inject_premature_reclaim_bug: false,
+    }).try_explore(.{ name: "scar_non_holder_renew", deadlock: false })
+
+    let premature_reclaim_mutant = verify.spec<LmModel, LmState, LmAct>(LmModel {
+        inject_double_claim_bug: false,
+        inject_non_holder_renew_bug: false,
+        inject_premature_reclaim_bug: true,
+    }).try_explore(.{ name: "scar_premature_reclaim", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("double_claim", double_claim_mutant.verdict, op: .Some("lease"), kind: .Some(.Custom("double_claim"))),
+        verify.breaks("non_holder_renew", non_holder_renew_mutant.verdict, op: .Some("lease"), kind: .Some(.Custom("non_holder_renew"))),
+        verify.breaks("premature_reclaim", premature_reclaim_mutant.verdict, op: .Some("lease"), kind: .Some(.Custom("premature_reclaim"))),
+    ])
+}

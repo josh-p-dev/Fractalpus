@@ -22,12 +22,14 @@ from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 import uuid
+import zlib
 
 try:
     import tiktoken as _tiktoken  # type: ignore[import-not-found]
@@ -1174,18 +1176,70 @@ class EvidenceGraph:
         return decode_delta_ref(wire_str, self)
 
 
+def _json_v1_prefix(body: str) -> str:
+    # The checksum covers the header too. It detects corruption, not forgery.
+    try:
+        data = body.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise WireProtocolError("Invalid UTF-8 in !FWP3 body") from exc
+    return f"!FWP3|J1:{len(data)}:{zlib.adler32(data)}|"
+
+
+def _validate_delta_json(value: Any, depth: int = 0) -> None:
+    """Match the native JSON depth, character and content restrictions."""
+    if depth > 64:
+        raise WireProtocolError("Excessive nesting in !FWP3 JSON")
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise WireProtocolError("Non-string !FWP3 JSON key")
+            _validate_delta_json(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            _validate_delta_json(child, depth + 1)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise WireProtocolError("Non-finite !FWP3 JSON number")
+    elif value is not None and not isinstance(value, (str, int)):
+        raise WireProtocolError("Unsupported !FWP3 JSON value")
+    if depth == 0:
+        if not isinstance(value, dict):
+            raise WireProtocolError("Expected !FWP3 JSON object")
+        for s in _iter_opaque_blob_candidates(value):
+            if _has_zero_width(s) or re.search(r"[\ud800-\udfff]", s):
+                raise WireProtocolError("Invalid Unicode in !FWP3 JSON")
+            if _contains_opaque_blob(s) or any(p.search(s) for p in _POLICY_EVASION_PATTERNS):
+                raise WireProtocolError("Unsafe string in !FWP3 JSON")
+
+
 def encode_delta_ref(
     msg_type: str,
     entity_id: str,
     graph: EvidenceGraph,
     extra_delta: dict[str, Any] | None = None,
+    *,
+    dialect: str = "inline",
 ) -> str:
-    """Encode a compact !FWP3 reference to an EvidenceGraph entity revision."""
+    """Encode a compact !FWP3 reference to an EvidenceGraph entity revision.
+
+    The default preserves legacy inline key=value syntax. Use dialect="json-v1"
+    for the shared Blood dialect with UTF-8 body length and Adler-32 ahead of
+    the header. An omitted delta keeps the legacy header-only representation.
+    """
+    if dialect not in ("inline", "json-v1"):
+        raise WireProtocolError(f"Unknown !FWP3 dialect: {dialect!r}")
     mt = msg_type.strip().upper()
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*", mt):
         raise WireProtocolError(f"Invalid msg_type: {msg_type!r}")
     node = graph.get(entity_id)
-    base = f"!FWP3|{mt} @{node.entity_id} \u0394{node.version}"
+    if re.search(r"[\s|\x00]", node.entity_id) or _has_zero_width(node.entity_id):
+        raise WireProtocolError("Invalid !FWP3 entity ID")
+    header = f"{mt} @{node.entity_id} \u0394{node.version}"
+    if dialect == "json-v1" and extra_delta is not None:
+        _validate_delta_json(extra_delta)
+        body = f"{header}|{_canonical_json(extra_delta)}"
+        return _json_v1_prefix(body) + body
+    base = f"!FWP3|{header}"
     if not extra_delta:
         return base
     lex = default_lexicon_v1()
@@ -1212,11 +1266,26 @@ def decode_delta_ref(
     """Decode a !FWP3 delta reference against EvidenceGraph."""
     if _has_zero_width(wire_str):
         raise WireProtocolError("Zero-width Unicode characters detected in !FWP3 frame")
-    m = FWP3_HEADER_RE.fullmatch(wire_str)
+    protected = wire_str.startswith("!FWP3|J1:")
+    if protected:
+        # Verify before parsing the body or consulting the graph. A truncated
+        # protected frame can never fall through to the header-only dialect.
+        prefix, sep, body = wire_str[6:].partition("|")
+        if not sep or f"!FWP3|{prefix}|" != _json_v1_prefix(body):
+            raise WireProtocolError("Invalid !FWP3 body length or checksum")
+        m = FWP3_HEADER_RE.fullmatch(f"!FWP3|{body}")
+    else:
+        m = FWP3_HEADER_RE.fullmatch(wire_str)
     if not m:
         raise WireProtocolError("Malformed !FWP3 frame header")
     msg_type, entity_id, rev_str, extra_raw = m.groups()
-    rev = int(rev_str)
+    if "\x00" in entity_id or extra_raw == "" or (protected and extra_raw is None):
+        raise WireProtocolError("Malformed !FWP3 entity or missing payload")
+    if not rev_str.isascii() or len(rev_str.lstrip("0")) > 20:
+        raise WireProtocolError("Invalid !FWP3 revision")
+    rev = int(rev_str.lstrip("0") or "0")
+    if rev >= 1 << 64:
+        raise WireProtocolError("Overflowing !FWP3 revision")
     node = graph.get(entity_id, delta_rev=rev)
     creg = concept_registry if concept_registry is not None else default_concept_registry()
     payload: dict[str, Any] = {
@@ -1227,9 +1296,17 @@ def decode_delta_ref(
         "state": copy.deepcopy(node.state),
     }
     concepts_found: list[str] = []
-    if extra_raw:
+    overrides: dict[str, Any] = {}
+    if protected:
+        try:
+            overrides = _json_loads_no_duplicates(extra_raw)
+        except WireProtocolError:
+            raise
+        except (ValueError, RecursionError) as exc:
+            raise WireProtocolError("Malformed !FWP3 JSON payload") from exc
+        _validate_delta_json(overrides)
+    elif extra_raw:
         lex = default_lexicon_v1()
-        overrides: dict[str, Any] = {}
         for pair in _split_unescaped(extra_raw, ";"):
             if not pair:
                 continue
@@ -1245,8 +1322,9 @@ def decode_delta_ref(
                 key = _unescape_wire(raw_k)
             if key in overrides:
                 raise WireProtocolError(f"Duplicate canonical field in !FWP3 inline delta: {key!r}")
-            val = _decode_value(raw_v, lex.enum_codes)
-            overrides[key] = val
+            overrides[key] = _decode_value(raw_v, lex.enum_codes)
+    if extra_raw:
+        for val in overrides.values():
             for s in _iter_strings(val):
                 for cm in CONCEPT_TOKEN_RE.findall(s):
                     if not creg.contains(cm):
@@ -1303,7 +1381,13 @@ def validate_wire_message(
     if _has_zero_width(text):
         errors.append("Zero-width Unicode steganography detected")
 
-    if _contains_opaque_blob(text):
+    # In J1, decode_delta_ref checks every decoded string with its JSON key
+    # context. Scanning the raw JSON too would reject canonical digest fields
+    # and miss blobs concealed by JSON escapes. Still scan the entire header.
+    envelope = text
+    if text.startswith("!FWP3|J1:"):
+        envelope = "|".join(text.split("|", 3)[:3])
+    if _contains_opaque_blob(envelope):
         errors.append("Possible covert high-entropy base64/hex blob detected")
 
     reg = registry or _default_registry()

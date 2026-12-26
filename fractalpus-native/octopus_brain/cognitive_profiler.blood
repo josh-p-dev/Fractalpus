@@ -1,4 +1,4 @@
-/// Pure cognitive profiler for Fractalpus Octopus Brain.
+/// Cognitive profiler for Fractalpus Octopus Brain.
 ///
 /// Aggregates JSONL execution traces using HashDoS-resistant `std.SecureMap`,
 /// performs exact integer `u64` microdollar budget accounting and exact integer
@@ -148,32 +148,6 @@ pub fn cp_recommend_tier(
 }
 
 // ---------------------------------------------------------------------------
-// HashDoS-Safe Map Helper
-// ---------------------------------------------------------------------------
-
-priv fn cp_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> needs {} {
-    let key_bytes: [u8; 16] = [
-        (seed_lo & 0xffu64).to_u8(),
-        ((seed_lo >> 8) & 0xffu64).to_u8(),
-        ((seed_lo >> 16) & 0xffu64).to_u8(),
-        ((seed_lo >> 24) & 0xffu64).to_u8(),
-        ((seed_lo >> 32) & 0xffu64).to_u8(),
-        ((seed_lo >> 40) & 0xffu64).to_u8(),
-        ((seed_lo >> 48) & 0xffu64).to_u8(),
-        ((seed_lo >> 56) & 0xffu64).to_u8(),
-        (seed_hi & 0xffu64).to_u8(),
-        ((seed_hi >> 8) & 0xffu64).to_u8(),
-        ((seed_hi >> 16) & 0xffu64).to_u8(),
-        ((seed_hi >> 24) & 0xffu64).to_u8(),
-        ((seed_hi >> 32) & 0xffu64).to_u8(),
-        ((seed_hi >> 40) & 0xffu64).to_u8(),
-        ((seed_hi >> 48) & 0xffu64).to_u8(),
-        ((seed_hi >> 56) & 0xffu64).to_u8(),
-    ]
-    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
-}
-
-// ---------------------------------------------------------------------------
 // Internal Data Structures
 // ---------------------------------------------------------------------------
 
@@ -187,14 +161,38 @@ priv struct CpEvent {
     is_reflex: bool,
 }
 
+// One bit per event, newest at bit zero. Track the outgoing bit so that
+// updating a full window requires constant time and no per-event allocation.
+@derive(Copy)
+priv struct CpWindow {
+    total: u64,
+    bailouts: u64,
+    bits: u64,
+}
+
+priv fn cp_empty_window() -> CpWindow needs {} {
+    CpWindow { total: 0u64, bailouts: 0u64, bits: 0u64 }
+}
+
+priv fn cp_advance_window(window: CpWindow, bailout: bool) -> CpWindow needs {} {
+    let size: u64 = cp_demotion_window_size()
+    let incoming: u64 = if bailout { 1u64 } else { 0u64 }
+    let outgoing: u64 = (window.bits >> (size - 1u64)) & 1u64
+    let mask: u64 = (1u64 << size) - 1u64
+    CpWindow {
+        total: if window.total < size { window.total + 1u64 } else { size },
+        bailouts: window.bailouts - outgoing + incoming,
+        bits: ((window.bits << 1u64) & mask) | incoming,
+    }
+}
+
 priv struct CpSigStat {
     signature: str,
     total_count: u64,
     pass_count: u64,
     bailout_count: u64,
     residual_slots: u64,
-    window_total: u64,
-    window_bailouts: u64,
+    window: CpWindow,
     is_reflex: bool,
     cost_microusd: u64,
 }
@@ -419,11 +417,9 @@ priv fn cp_cluster_key(signature: str, guard_result: str, failure_class: str) ->
 /// Profiles JSONL trace lines into a deterministic JSON summary with exact
 /// `u64` microdollar budget accounting, HashDoS-safe `std.SecureMap` aggregation,
 /// and deterministic cluster/signature ordering.
-pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
-    let sig_map: std.SecureMap<str, CpSigStat> =
-        cp_new_secure_map<CpSigStat>(0x4652_4143_5441_4c31u64, 0x4350_5349_4753_5401u64)
-    let cluster_map: std.SecureMap<str, CpClusterStat> =
-        cp_new_secure_map<CpClusterStat>(0x4652_4143_5441_4c32u64, 0x4350_434c_5553_5402u64)
+pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let sig_map: std.SecureMap<str, CpSigStat> = std.SecureMap.new<str, CpSigStat>()?
+    let cluster_map: std.SecureMap<str, CpClusterStat> = std.SecureMap.new<str, CpClusterStat>()?
 
     let total_lines: u64 = lines.len()
     let valid_lines: u64 = 0u64
@@ -432,6 +428,7 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
     let overall_total: u64 = 0u64
     let overall_pass: u64 = 0u64
     let overall_bailout: u64 = 0u64
+    let overall_window: CpWindow = cp_empty_window()
     let overall_residual: u64 = 0u64
     let overall_is_reflex: bool = false
 
@@ -448,6 +445,7 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
                 let bailout: bool = cp_is_bailout(ev.guard_result, ev.failure_class)
 
                 overall_total += 1u64
+                overall_window = cp_advance_window(overall_window, bailout)
                 if passed {
                     overall_pass += 1u64
                 }
@@ -470,8 +468,7 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
                             pass_count: if passed { 1u64 } else { 0u64 },
                             bailout_count: if bailout { 1u64 } else { 0u64 },
                             residual_slots: ev.residual_slots,
-                            window_total: 1u64,
-                            window_bailouts: if bailout { 1u64 } else { 0u64 },
+                            window: cp_advance_window(cp_empty_window(), bailout),
                             is_reflex: ev.is_reflex,
                             cost_microusd: ev.cost_microusd,
                         }
@@ -485,9 +482,8 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
                         }
                         if bailout {
                             vals[idx].bailout_count += 1u64
-                            vals[idx].window_bailouts += 1u64
                         }
-                        vals[idx].window_total += 1u64
+                        vals[idx].window = cp_advance_window(vals[idx].window, bailout)
                         if ev.residual_slots > vals[idx].residual_slots {
                             vals[idx].residual_slots = ev.residual_slots
                         }
@@ -527,8 +523,8 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
         overall_pass,
         overall_bailout,
         overall_residual,
-        overall_total,
-        overall_bailout,
+        overall_window.total,
+        overall_window.bailouts,
         overall_is_reflex,
     )
 
@@ -557,8 +553,7 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
             pass_count: raw_sigs[i].pass_count,
             bailout_count: raw_sigs[i].bailout_count,
             residual_slots: raw_sigs[i].residual_slots,
-            window_total: raw_sigs[i].window_total,
-            window_bailouts: raw_sigs[i].window_bailouts,
+            window: raw_sigs[i].window,
             is_reflex: raw_sigs[i].is_reflex,
             cost_microusd: raw_sigs[i].cost_microusd,
         })
@@ -615,8 +610,8 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
             sigs[i].pass_count,
             sigs[i].bailout_count,
             sigs[i].residual_slots,
-            sigs[i].window_total,
-            sigs[i].window_bailouts,
+            sigs[i].window.total,
+            sigs[i].window.bailouts,
             sigs[i].is_reflex,
         )
         out.push("{\"signature\":")
@@ -630,9 +625,9 @@ pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
         out.push(",\"residual_slots\":")
         std.text.push_u64(mut out, sigs[i].residual_slots)
         out.push(",\"window_total\":")
-        std.text.push_u64(mut out, sigs[i].window_total)
+        std.text.push_u64(mut out, sigs[i].window.total)
         out.push(",\"window_bailouts\":")
-        std.text.push_u64(mut out, sigs[i].window_bailouts)
+        std.text.push_u64(mut out, sigs[i].window.bailouts)
         out.push(",\"is_reflex\":")
         out.push(if sigs[i].is_reflex { "true" } else { "false" })
         out.push(",\"cost_microusd\":")

@@ -10,6 +10,9 @@ transitively wired into the active runtime loop rather than stranded as
 from __future__ import annotations
 
 import ast
+import json
+import re
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -17,51 +20,43 @@ from typing import Any
 from . import register_organ_probe
 from ._common import OrganProbeContext, _l3_level_from_shared, _make_level
 
-CORE_PLUMBING_SUBPACKAGES: frozenset[str] = frozenset(
-    {"bus", "bus_cells", "commands", "organ_probes", "hooks"}
-)
 
-_RUNTIME_GLOB_DIRS: tuple[str, ...] = (
-    "hooks",
-    "fractalpus/bus",
-    "fractalpus/bus_cells",
-    "fractalpus/autopilot",
-    "fractalpus/evolution",
-)
+def _code_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
 
-_RUNTIME_EXPLICIT_FILES: tuple[str, ...] = (
-    "fractalpus/consolidation/sleep_engine.py",
-    "fractalpus/cli.py",
-    "fractalpus/cul/ghost_hands.py",
-    "fractalpus/cul/choreographer.py",
-    "fractalpus/cul/grounding_cascade.py",
-)
 
-_CLI_GLOB_DIRS: tuple[str, ...] = (
-    "fractalpus/commands",
-    "scripts",
-)
+def _file_defines_any_symbol(py_file: Path, symbols: frozenset[str]) -> bool:
+    try:
+        source = py_file.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(source, filename=str(py_file))
+    except (OSError, SyntaxError, ValueError):
+        return False
 
-_TEST_GLOB_DIRS: tuple[str, ...] = ("tests",)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in symbols:
+                return True
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in symbols:
+                    return True
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id in symbols:
+                return True
+    return False
 
-_SCRIPT_LOADER_FUNCS: frozenset[str] = frozenset(
-    {
-        "load_plugin_script",
-        "_load_plugin_script",
-        "_load_script_module",
-        "_import_sibling_script",
-        "_load_sibling_module",
-        "load_sibling_module",
-    }
-)
 
-_MODULE_LOADER_FUNCS: frozenset[str] = frozenset(
-    {
-        "import_module",
-        "find_spec",
-        "_module_available",
-    }
-)
+def _is_script_loader_func(name: str | None) -> bool:
+    if not name:
+        return False
+    low = name.lower()
+    return ("script" in low and ("load" in low or "import" in low)) or "sibling" in low
+
+
+def _is_module_loader_func(name: str | None) -> bool:
+    if not name:
+        return False
+    return name in {"import_module", "find_spec"} or name.endswith("_available")
 
 
 def _discover_subpackages(repo_root: Path) -> list[str]:
@@ -154,6 +149,148 @@ def _iter_py_files(base_dir: Path) -> list[Path]:
         return []
     files.sort()
     return files
+
+
+def _discover_core_plumbing_subpackages(repo_root: Path) -> frozenset[str]:
+    """Dynamically discover core plumbing subpackages without hardcoded lists."""
+    plumbing: set[str] = {Path(__file__).resolve().parent.name}
+    if (repo_root / "hooks").is_dir() or (repo_root / "fractalpus" / "hooks").is_dir():
+        plumbing.add("hooks")
+
+    plumbing_symbols = frozenset({"BUS_COMMAND_SPEC", "register_parser"})
+    for subpkg in _discover_subpackages(repo_root):
+        if subpkg.startswith("bus") or subpkg == "commands":
+            plumbing.add(subpkg)
+            continue
+        for py_file in _iter_py_files(repo_root / "fractalpus" / subpkg):
+            if _file_defines_any_symbol(py_file, plumbing_symbols):
+                plumbing.add(subpkg)
+                break
+    return frozenset(plumbing)
+
+
+def _discover_pyproject_console_files(repo_root: Path) -> list[Path]:
+    """Discover console entrypoint module files from pyproject.toml and fractalpus/cli.py."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(path)
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            in_scripts = False
+            for raw_line in pyproject.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    in_scripts = line == "[project.scripts]"
+                    continue
+                if not in_scripts:
+                    continue
+                match = re.match(r'^[^=]+=\s*["\']([^"\']+)["\']', line)
+                if not match:
+                    continue
+                target_mod = match.group(1).split(":", 1)[0].strip()
+                parts = [p for p in target_mod.split(".") if p]
+                if len(parts) >= 2 and parts[0] == "fractalpus":
+                    _add(repo_root.joinpath(*parts).with_suffix(".py"))
+                    _add(repo_root.joinpath(*parts, "__init__.py"))
+        except OSError:
+            pass
+
+    _add(repo_root / "fractalpus" / "cli.py")
+    found.sort()
+    return found
+
+
+def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
+    """Dynamically discover active runtime entrypoint files for ``repo_root``."""
+    seen: set[Path] = set()
+    result: list[Path] = []
+
+    def _add(path: Path) -> None:
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                result.append(path)
+
+    for py_file in _iter_py_files(repo_root / "hooks"):
+        _add(py_file)
+
+    for py_file in _discover_pyproject_console_files(repo_root):
+        _add(py_file)
+
+    cfg_path = repo_root / "fractalpus.config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            cfg = {}
+        if isinstance(cfg, dict):
+            for key, val in cfg.items():
+                if isinstance(val, dict) and val.get("enabled") is True:
+                    sub_dir = repo_root / "fractalpus" / key
+                    if sub_dir.is_dir():
+                        for py_file in _iter_py_files(sub_dir):
+                            _add(py_file)
+
+    bus_symbols = frozenset({"BUS_COMMAND_SPEC"})
+    consolidation_symbols = frozenset(
+        {"run_sleep_consolidation", "run_post_wave_consolidation"}
+    )
+    for subpkg in _discover_subpackages(repo_root):
+        sub_files = _iter_py_files(repo_root / "fractalpus" / subpkg)
+        if subpkg.startswith("bus") or any(
+            _file_defines_any_symbol(py_file, bus_symbols) for py_file in sub_files
+        ):
+            for py_file in sub_files:
+                _add(py_file)
+            continue
+        for py_file in sub_files:
+            if _file_defines_any_symbol(py_file, consolidation_symbols):
+                _add(py_file)
+
+    result.sort()
+    return result
+
+
+def _discover_cli_entrypoint_files(repo_root: Path) -> list[Path]:
+    """Dynamically discover CLI entrypoint files for ``repo_root``."""
+    seen: set[Path] = set()
+    result: list[Path] = []
+
+    def _add(path: Path) -> None:
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                result.append(path)
+
+    for py_file in _iter_py_files(repo_root / "scripts"):
+        _add(py_file)
+
+    cli_symbols = frozenset({"register_parser"})
+    for subpkg in _discover_subpackages(repo_root):
+        sub_files = _iter_py_files(repo_root / "fractalpus" / subpkg)
+        if subpkg == "commands" or any(
+            _file_defines_any_symbol(py_file, cli_symbols) for py_file in sub_files
+        ):
+            for py_file in sub_files:
+                _add(py_file)
+
+    result.sort()
+    return result
+
+
+CORE_PLUMBING_SUBPACKAGES: frozenset[str] = _discover_core_plumbing_subpackages(_code_root())
 
 
 def _collect_group_files(
@@ -320,12 +457,12 @@ def _extract_imported_nodes(
                 arg_str = first_arg.value.strip()
                 if arg_str:
                     func_name = _call_func_name(node)
-                    if func_name in _SCRIPT_LOADER_FUNCS:
+                    if _is_script_loader_func(func_name):
                         stem = arg_str[8:] if arg_str.startswith("scripts.") else arg_str
                         stem = stem.split(".", 1)[0]
                         if stem in discovered_scripts:
                             refs.add(f"script:{stem}")
-                    elif func_name in _MODULE_LOADER_FUNCS:
+                    elif _is_module_loader_func(func_name):
                         if arg_str.startswith("fractalpus."):
                             parts = arg_str.split(".")
                             if len(parts) >= 2:
@@ -419,7 +556,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
     # 1. Scan active runtime entrypoints (capturing subpackages, facades, and dynamically loaded scripts)
-    runtime_files = _collect_group_files(root, _RUNTIME_GLOB_DIRS, _RUNTIME_EXPLICIT_FILES)
+    runtime_files = _discover_runtime_entrypoint_files(root)
     direct_runtime_nodes: set[str] = set()
     for py_file in runtime_files:
         owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
@@ -480,7 +617,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
     # 4. Scan CLI entrypoints and propagate through top-level fractalpus/*.py facades and scripts/*.py
-    cli_files = _collect_group_files(root, _CLI_GLOB_DIRS)
+    cli_files = _discover_cli_entrypoint_files(root)
     direct_cli_nodes: set[str] = set()
     for py_file in cli_files:
         owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
@@ -510,7 +647,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
                     cli_callers[subpkg].add(_node_transitive_label(curr))
 
     # 5. Scan tests
-    test_files = _collect_group_files(root, _TEST_GLOB_DIRS)
+    test_files = _collect_group_files(root, ("tests",))
     for py_file in test_files:
         rel = _rel_posix(py_file, root)
         for target in _extract_imported_subpackages(py_file, root, discovered):
@@ -523,8 +660,9 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     cli_only_shelfware: list[str] = []
     unit_only_unwired: list[str] = []
 
+    core_plumbing = _discover_core_plumbing_subpackages(root)
     for subpkg in discovered_list:
-        is_core = subpkg in CORE_PLUMBING_SUBPACKAGES
+        is_core = subpkg in core_plumbing
         r_callers = sorted(runtime_callers[subpkg])
         c_callers = sorted(cli_callers[subpkg])
         t_callers = sorted(test_callers[subpkg])
@@ -569,12 +707,70 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def dogfood_subpackage_wiring_coverage(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Zero-mock dogfood exercise for AST subpackage wiring coverage."""
+    del active_cfg
+    t0 = time.perf_counter()
+
+    if (package_root / "fractalpus").is_dir():
+        target_root = package_root
+        target_kind = "package_root"
+    else:
+        target_root = sandbox_root / ".ops" / "dogfood_wiring"
+        pkg_dir = target_root / "fractalpus"
+        organ_dir = pkg_dir / "dogfood_organ"
+        organ_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "cli.py").write_text(
+            "from fractalpus.dogfood_organ import core\n\ndef main() -> int:\n    return core.ping()\n",
+            encoding="utf-8",
+        )
+        (organ_dir / "__init__.py").write_text("", encoding="utf-8")
+        (organ_dir / "core.py").write_text(
+            "def ping() -> int:\n    return 1\n",
+            encoding="utf-8",
+        )
+        target_kind = "sandbox_dogfood"
+
+    wiring = audit_subpackage_wiring(target_root)
+    elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+
+    unwired = wiring["unit_only_unwired"]
+    shelfware = wiring["cli_only_shelfware"]
+    counts = wiring["counts"]
+    total_count = int(counts["total"])
+    wired_count = len(wiring["wired_in_default_loop"]) + len(wiring["hook_or_bus_wired"])
+    ok = unwired == [] and shelfware == []
+
+    return {
+        "ok": ok,
+        "detail": (
+            f"AST wiring audit verified {wired_count}/{total_count} subpackages wired "
+            f"(unwired={len(unwired)}, cli_only={len(shelfware)}, target={target_kind})."
+        ),
+        "elapsed_ms": round(elapsed_ms, 3),
+        "evidence": {
+            "target_kind": target_kind,
+            "total_subpackages": total_count,
+            "wired_subpackages": wired_count,
+            "unit_only_unwired": unwired,
+            "cli_only_shelfware": shelfware,
+            "counts": counts,
+        },
+    }
+
+
 @register_organ_probe(
     id="subpackage_wiring_coverage",
     name="Subpackage Wiring Coverage (AST)",
     required=True,
     optional_until_merged=False,
     order=95,
+    dogfood_fn=dogfood_subpackage_wiring_coverage,
 )
 def audit_subpackage_wiring_coverage(ctx: OrganProbeContext) -> dict[str, Any]:
     """Verify every discovered ``fractalpus/<subpkg>`` is wired into the active runtime loop."""

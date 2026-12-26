@@ -128,6 +128,48 @@ def probe_live_host_headroom() -> dict[str, Any]:
     }
 
 
+def compute_headroom_slots(
+    headroom: Mapping[str, Any] | None = None,
+    *,
+    per_slot_ram_mb: float = 32.0,
+    min_free_ram_gb: float = 2.0,
+    min_slots: int = 1,
+) -> int:
+    """Compute dynamic concurrency slots from live host RAM headroom with no static cap."""
+    if (
+        isinstance(per_slot_ram_mb, bool)
+        or not isinstance(per_slot_ram_mb, (int, float))
+        or per_slot_ram_mb <= 0
+    ):
+        raise ValueError(f"per_slot_ram_mb must be > 0, got {per_slot_ram_mb!r}")
+    if (
+        isinstance(min_free_ram_gb, bool)
+        or not isinstance(min_free_ram_gb, (int, float))
+        or min_free_ram_gb < 0
+    ):
+        raise ValueError(f"min_free_ram_gb must be >= 0, got {min_free_ram_gb!r}")
+    if isinstance(min_slots, bool) or not isinstance(min_slots, int) or min_slots < 1:
+        raise ValueError(f"min_slots must be an int >= 1, got {min_slots!r}")
+
+    resolved_headroom = probe_live_host_headroom() if headroom is None else headroom
+    ram_available_bytes = resolved_headroom.get("ram_available_bytes")
+    if (
+        ram_available_bytes is not None
+        and not isinstance(ram_available_bytes, bool)
+        and isinstance(ram_available_bytes, (int, float))
+    ):
+        usable_bytes = max(
+            0.0, float(ram_available_bytes) - float(min_free_ram_gb) * (1024**3)
+        )
+        slots = int(usable_bytes // (float(per_slot_ram_mb) * (1024**2)))
+        return max(min_slots, slots)
+
+    cpu_count = resolved_headroom.get("cpu_count")
+    if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count < 1:
+        cpu_count = os.cpu_count() or 4
+    return max(min_slots, cpu_count * 4)
+
+
 SURFACE_DESKTOP_HDESK = "desktop_hdesk"
 SURFACE_DESKTOP_WATCHABLE_VD = "desktop_watchable_vd"
 SURFACE_BROWSER_TAB_GROUP = "browser_tab_group"
@@ -188,8 +230,11 @@ class PoolScheduler:
         self,
         db_path: str | Path,
         *,
-        tier0_2_slots: int = 128,
-        tier3_vision_slots: int = 8,
+        tier0_2_slots: int | None = None,
+        tier3_vision_slots: int | None = None,
+        headroom_probe: Callable[[], Mapping[str, Any]] = probe_live_host_headroom,
+        per_slot_ram_mb: float = 32.0,
+        tier3_per_slot_ram_mb: float = 512.0,
         paid_budget_usd: float | None = None,
         budget_ledger: BudgetLedger | None = None,
         budget_scope_key: str = "cul:tier3:jev-1.16.0",
@@ -201,9 +246,31 @@ class PoolScheduler:
         browser_tab_group_slots: int | None = None,
         clipboard_slots: int = 1,
     ) -> None:
-        if tier0_2_slots < 100:
-            raise ValueError(f"tier0_2_slots must be >= 100, got {tier0_2_slots}")
-        if tier3_vision_slots < 1:
+        if (
+            isinstance(per_slot_ram_mb, bool)
+            or not isinstance(per_slot_ram_mb, (int, float))
+            or per_slot_ram_mb <= 0
+        ):
+            raise ValueError(f"per_slot_ram_mb must be > 0, got {per_slot_ram_mb!r}")
+        if (
+            isinstance(tier3_per_slot_ram_mb, bool)
+            or not isinstance(tier3_per_slot_ram_mb, (int, float))
+            or tier3_per_slot_ram_mb <= 0
+        ):
+            raise ValueError(
+                f"tier3_per_slot_ram_mb must be > 0, got {tier3_per_slot_ram_mb!r}"
+            )
+        if tier0_2_slots is not None and (
+            isinstance(tier0_2_slots, bool)
+            or not isinstance(tier0_2_slots, int)
+            or tier0_2_slots < 1
+        ):
+            raise ValueError(f"tier0_2_slots must be >= 1, got {tier0_2_slots}")
+        if tier3_vision_slots is not None and (
+            isinstance(tier3_vision_slots, bool)
+            or not isinstance(tier3_vision_slots, int)
+            or tier3_vision_slots < 1
+        ):
             raise ValueError(
                 f"tier3_vision_slots must be >= 1, got {tier3_vision_slots}"
             )
@@ -262,8 +329,35 @@ class PoolScheduler:
         if not self._is_memory:
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
 
-        self._tier0_2_slots = int(tier0_2_slots)
-        self._tier3_vision_slots = int(tier3_vision_slots)
+        self._headroom_probe = headroom_probe
+        self._tier0_2_dynamic = tier0_2_slots is None
+        self._tier3_dynamic = tier3_vision_slots is None
+        self._per_slot_ram_mb = float(per_slot_ram_mb)
+        self._tier3_per_slot_ram_mb = float(tier3_per_slot_ram_mb)
+
+        initial_headroom = (
+            self._headroom_probe()
+            if (self._tier0_2_dynamic or self._tier3_dynamic)
+            else None
+        )
+        self._tier0_2_slots = (
+            compute_headroom_slots(
+                initial_headroom,
+                per_slot_ram_mb=self._per_slot_ram_mb,
+                min_slots=1,
+            )
+            if tier0_2_slots is None
+            else int(tier0_2_slots)
+        )
+        self._tier3_vision_slots = (
+            compute_headroom_slots(
+                initial_headroom,
+                per_slot_ram_mb=self._tier3_per_slot_ram_mb,
+                min_slots=1,
+            )
+            if tier3_vision_slots is None
+            else int(tier3_vision_slots)
+        )
         self._cb_threshold = int(circuit_breaker_threshold)
         self._cb_cooldown_sec = float(circuit_breaker_cooldown_sec)
         self._kill_switch = kill_switch
@@ -1691,7 +1785,11 @@ class PoolScheduler:
                 "vision_p50": JEV_MEASURED_VISION_P50_MS,
                 "vision_p95": JEV_MEASURED_VISION_P95_MS,
             },
-            "host_headroom": probe_live_host_headroom(),
+            "host_headroom": self._headroom_probe(),
+            "tier0_2_dynamic": self._tier0_2_dynamic,
+            "tier3_dynamic": self._tier3_dynamic,
+            "per_slot_ram_mb": self._per_slot_ram_mb,
+            "tier3_per_slot_ram_mb": self._tier3_per_slot_ram_mb,
             "circuit_states": circuit_states,
             "total_executions": total_executions,
             "terminal_errors": terminal_errors,
@@ -1751,6 +1849,7 @@ __all__ = [
     "DEFAULT_TIER3_ESTIMATED_COST_USD",
     "estimate_jev_cost_usd",
     "probe_live_host_headroom",
+    "compute_headroom_slots",
     "SURFACE_DESKTOP_HDESK",
     "SURFACE_DESKTOP_WATCHABLE_VD",
     "SURFACE_BROWSER_TAB_GROUP",

@@ -30,6 +30,8 @@ _EXT_TO_LANGUAGE: dict[str, str] = {
     ".cjs": "javascript",
     ".rs": "rust",
     ".go": "go",
+    ".gd": "gdscript",
+    ".blood": "blood",
 }
 
 _LANGUAGE_EXT: dict[str, str] = {
@@ -38,6 +40,8 @@ _LANGUAGE_EXT: dict[str, str] = {
     "javascript": ".js",
     "rust": ".rs",
     "go": ".go",
+    "gdscript": ".gd",
+    "blood": ".blood",
 }
 
 _PY_DEF_RE = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -51,6 +55,11 @@ _RUST_DEF_RE = re.compile(
 )
 _GO_DEF_RE = re.compile(
     r"^(?:func\s+(?:\([^)]*\)\s*)?|type\s+|const\s+|var\s+)([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_GD_DEF_RE = re.compile(r"^(?:static\s+)?(?:func|class|signal|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_BLOOD_DEF_RE = re.compile(
+    r"^(?:(?:pub(?:\([^)]*\))?|priv)\s+)?(?:(?:shareable|async|unsafe|const)\s+)*"
+    r"(?:fn|service|effect|handler|layer|struct|enum|trait|impl)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 
 
@@ -197,6 +206,10 @@ def _extract_symbols(text: str, language: str) -> list[dict[str, Any]]:
         return _extract_regex_symbols(text, _RUST_DEF_RE, kind_fallback="item")
     if language == "go":
         return _extract_regex_symbols(text, _GO_DEF_RE, kind_fallback="decl")
+    if language == "gdscript":
+        return _extract_regex_symbols(text, _GD_DEF_RE, kind_fallback="decl")
+    if language == "blood":
+        return _extract_regex_symbols(text, _BLOOD_DEF_RE, kind_fallback="item")
     return []
 
 
@@ -218,6 +231,12 @@ def _registration_contract(language: str, cells_dir_rel: str, facade_rel: str) -
     elif language == "rust":
         entry_file = f"{cells_dir_rel}/mod.rs"
         mechanism = "module registry (`pub mod <cell>; pub use <cell>::*;`)"
+    elif language == "gdscript":
+        entry_file = f"{cells_dir_rel}/index.gd"
+        mechanism = "preload() cell scripts with class_name facade delegation"
+    elif language == "blood":
+        entry_file = f"{cells_dir_rel}/mod.blood"
+        mechanism = "module registry (`mod <cell>; pub use <cell>::*;` / `package.blood` module registration)"
     else:
         entry_file = f"{cells_dir_rel}/doc.go"
         mechanism = "Go package files sharing the same package declaration"
@@ -456,7 +475,7 @@ def plan_strangler_split(
         methods = _extract_class_methods(text, symbols[0], language)
         if len(methods) >= 6 or (cls_span >= 200 and len(methods) >= 2):
             symbols = methods
-    cell_ext = ext if ext in (".py", ".ts", ".js", ".rs", ".go") else _LANGUAGE_EXT[language]
+    cell_ext = ext if ext in _LANGUAGE_EXT.values() else _LANGUAGE_EXT[language]
 
     cells = _group_symbols_into_cells(
         symbols,

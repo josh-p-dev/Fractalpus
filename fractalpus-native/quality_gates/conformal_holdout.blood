@@ -1,0 +1,378 @@
+namespace fractalpus_quality_gates
+
+// Split-conformal finite-sample prediction intervals and holdout/eval-firewall
+// contamination checks (Blood v0.0.23).
+
+@derive(Copy)
+pub struct ConformalInterval {
+    pub quantile: f64,
+    pub lower: f64,
+    pub upper: f64,
+    pub covered: bool,
+    pub n_cal: u64,
+    pub alpha: f64,
+}
+
+pub struct ContaminationReport {
+    pub clean: bool,
+    pub leaked_count: u64,
+    pub leaked_ids: Vec<str>,
+    pub contamination_rate: f64,
+}
+
+priv fn canonicalize_id(s: str) -> str {
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, s)
+    std.text.lower(decoded.trim().replace("\\", "/"))
+}
+
+// Decode before case folding. An encoded token may include surrounding text,
+// so looking for the encoding of a marker alone would miss unaligned matches.
+priv fn append_decoded_token(mut row: str, token: str) {
+    if token.len() < 4 || token.len() % 4 == 1 {
+        return
+    }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(token), .Standard, .Lenient) catch {
+        std.Malformed { .. } => return,
+    }
+    row.push("\n")
+    row.push(canonicalize_id(std.text.from_utf8_lossy(bytes)))
+}
+
+priv fn searchable_row(raw: str, encoded: str) -> str {
+    let row = canonicalize_id(raw)
+    let start: u64 = 0
+    for i in 0..=encoded.len() {
+        if i < encoded.len() {
+            let b = encoded.byte(i)
+            if std.text.is_ascii_alnum(b) || b == 43 || b == 47 {
+                continue
+            }
+        }
+        if i - start >= 4 {
+            let token: view str = encoded[start..i]
+            append_decoded_token(mut row, token.to_owned())
+        }
+        start = i + 1
+    }
+    let parts = std.text.split_whitespace(encoded)
+    if parts.len() > 1 {
+        append_decoded_token(mut row, std.text.join(parts, ""))
+    }
+    row
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn compare_f64(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Compute a finite-sample split-conformal prediction interval.
+///
+/// Negative residuals are normalized with `abs`. When `residuals` is empty,
+/// never certify coverage of `point_pred`.
+pub fn compute_conformal_interval(
+    residuals: Vec<f64>,
+    alpha: f64,
+    point_pred: f64,
+    observed_y: f64,
+) -> ConformalInterval {
+    let n = residuals.len()
+    if n == 0 {
+        return ConformalInterval {
+            quantile: 0.0,
+            lower: point_pred,
+            upper: point_pred,
+            covered: false,
+            n_cal: 0,
+            alpha: alpha,
+        }
+    }
+
+    let sorted: Vec<f64> = Vec.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        sorted.push(std.f64.abs(residuals[i]))
+        continue(i + 1)
+    }
+    sorted.sort_by(compare_f64)
+
+    let n_f = n.to_f64()
+    let raw_k = std.f64.ceil((n_f + 1.0) * (1.0 - alpha))
+    let k_1based: u64 = if std.f64.is_nan(raw_k) || raw_k <= 1.0 {
+        1
+    } else if raw_k >= n_f {
+        n
+    } else {
+        raw_k.to_u64()
+    }
+    let idx: u64 = if k_1based == 0 {
+        0
+    } else if k_1based > n {
+        n - 1
+    } else {
+        k_1based - 1
+    }
+
+    let q = sorted[idx]
+    let lower = point_pred - q
+    let upper = point_pred + q
+    let covered = (observed_y >= lower) && (observed_y <= upper)
+
+    ConformalInterval {
+        quantile: q,
+        lower: lower,
+        upper: upper,
+        covered: covered,
+        n_cal: n,
+        alpha: alpha,
+    }
+}
+
+priv fn record_leak(
+    mut leaked_map: std.SecureMap<str, bool>,
+    mut leaked_ids: Vec<str>,
+    label: str,
+) {
+    if label.is_empty() {
+        return
+    }
+    if !leaked_map.contains_str(label) {
+        leaked_map.insert(label.clone(), true)
+        leaked_ids.push(label.clone())
+    }
+}
+
+/// Check `train_ids` for exact overlap, canonical substring overlap, or
+/// eval-firewall leakage markers against `holdout_ids`.
+///
+/// Uses `std.SecureMap` (SipHash) for all untrusted key indexing.
+pub fn check_holdout_contamination(
+    holdout_ids: Vec<str>,
+    train_ids: Vec<str>,
+) -> ContaminationReport needs { std.sys.Random } fails { std.sys.IoError } {
+    let markers = [
+        ".ops/eval_holdout/",
+        "HOLDOUT_SECRET_CANARY",
+        "benchmarks/frontier_holdout_pack.json",
+        "contamination_canary",
+        "witness_solution",
+    ]
+    let marker_lowers: Vec<str> = []
+    for m in markers {
+        marker_lowers.push(canonicalize_id(m))
+    }
+
+    let holdout_map: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let leaked_map: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let holdout_keys: Vec<str> = []
+    let encoded_keys: Vec<str> = []
+    let leaked_ids: Vec<str> = []
+    for raw_h in holdout_ids {
+        let norm_h = canonicalize_id(raw_h)
+        if !norm_h.is_empty() && !holdout_map.contains_str(norm_h) {
+            holdout_map.insert(norm_h.clone(), true)
+            let bytes = std.bytes.of_str(raw_h.trim())
+            let encoding = if bytes.len() < 3 { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+            encoded_keys.push(std.enc.base64_str(bytes, encoding))
+            holdout_keys.push(norm_h)
+        }
+    }
+
+    // Count each contaminated row once. Keep all matching labels
+    // for diagnostics, even when a single row triggers several markers.
+    let leaked_count: u64 = 0
+    for raw_t in train_ids {
+        let encoded = raw_t.replace("-", "+").replace("_", "/")
+        let row = searchable_row(raw_t, encoded)
+        let leaked = false
+        for i in 0..holdout_keys.len() {
+            if row.contains(holdout_keys[i]) || encoded.contains(encoded_keys[i]) {
+                record_leak(mut leaked_map, mut leaked_ids, holdout_keys[i])
+                leaked = true
+            }
+        }
+        for i in 0..markers.len() {
+            if row.contains(marker_lowers[i]) {
+                record_leak(mut leaked_map, mut leaked_ids, markers[i])
+                leaked = true
+            }
+        }
+        if leaked {
+            leaked_count += 1
+        }
+    }
+
+    leaked_ids.sort()
+    let rate = if train_ids.is_empty() {
+        0.0
+    } else {
+        leaked_count.to_f64() / train_ids.len().to_f64()
+    }
+    ContaminationReport {
+        clean: leaked_count == 0,
+        leaked_count: leaked_count,
+        leaked_ids: leaked_ids,
+        contamination_rate: rate,
+    }
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_finite(x) {
+        out.push_str(std.json.Value.from_f64(x).encode())
+    } else {
+        out.push_str("0.0")
+    }
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+/// Encode a `ConformalInterval` as a compact deterministic JSON object.
+pub fn encode_conformal_report_json(ci: ConformalInterval) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"quantile\":")
+    push_f64_json(mut out, ci.quantile)
+    out.push_str(",\"lower\":")
+    push_f64_json(mut out, ci.lower)
+    out.push_str(",\"upper\":")
+    push_f64_json(mut out, ci.upper)
+    out.push_str(",\"covered\":")
+    push_bool_json(mut out, ci.covered)
+    out.push_str(",\"n_cal\":")
+    out.push_u64(ci.n_cal)
+    out.push_str(",\"alpha\":")
+    push_f64_json(mut out, ci.alpha)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+/// Encode a `ContaminationReport` as a compact deterministic JSON object.
+pub fn encode_contamination_report_json(cr: ContaminationReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"clean\":")
+    push_bool_json(mut out, cr.clean)
+    out.push_str(",\"leaked_count\":")
+    out.push_u64(cr.leaked_count)
+    out.push_str(",\"leaked_ids\":[")
+    let n = cr.leaked_ids.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, cr.leaked_ids[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"contamination_rate\":")
+    push_f64_json(mut out, cr.contamination_rate)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn map_get_f64(m: std.SecureMap<str, std.json.Value>, key: str, fallback: f64) -> f64 {
+    let .Some(v) = m.get_view_str(key) else { return fallback }
+    v.as_f64() ?? fallback
+}
+
+priv fn map_get_f64_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.as_f64() is .Some(num) {
+                out.push(num)
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn map_get_str_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                out.push(sv.to_owned())
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Parse an untrusted JSON payload using `std.SecureMap` (SipHash), run both
+/// the split-conformal interval gate and holdout contamination check, and
+/// return a compact JSON report. Fails closed on invalid JSON.
+pub fn check_conformal_holdout_json_payload(raw_json: str) -> str needs { std.sys.Random } {
+    let no_bom = strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() {
+        return "{\"ok\":false,\"error\":\"invalid_json_payload\"}"
+    }
+
+    let root: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"invalid_json_payload\"}",
+        std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"randomness_failed\"}",
+    }
+
+    let holdout_ids = map_get_str_vec(root, "holdout_ids")
+    let train_ids = map_get_str_vec(root, "train_ids")
+    let cr = check_holdout_contamination(holdout_ids, train_ids) catch {
+        std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"randomness_failed\"}",
+    }
+    let residuals = map_get_f64_vec(root, "residuals")
+    let out = std.bytes.Bytes.with_capacity(384)
+    if residuals.is_empty() {
+        out.push_str("{\"ok\":false,\"error\":\"empty_calibration\"")
+    } else {
+        let alpha = map_get_f64(root, "alpha", 0.1)
+        let point_pred = map_get_f64(root, "point_pred", 0.0)
+        let observed_y = map_get_f64(root, "observed_y", 0.0)
+        let ci = compute_conformal_interval(residuals, alpha, point_pred, observed_y)
+        out.push_str("{\"ok\":true,\"conformal\":")
+        out.push_str(encode_conformal_report_json(ci))
+    }
+    out.push_str(",\"contamination\":")
+    out.push_str(encode_contamination_report_json(cr))
+    out.push_byte(125)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
+}

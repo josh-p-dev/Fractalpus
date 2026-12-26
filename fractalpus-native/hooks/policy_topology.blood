@@ -1,0 +1,304 @@
+namespace fractalpus_hooks
+
+// Pure topology policy guards for PreToolUse and PreInvocation hooks.
+// Zero effects (needs {}): deterministic string and path inspection only.
+
+priv fn topo_u64_to_str(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let rev = std.bytes.Bytes.with_capacity(24)
+    loop (cur: u64 = n) {
+        if cur == 0 {
+            break
+        }
+        let digit: u8 = (cur % 10).to_u8() + 48
+        rev.push_byte(digit)
+        continue(cur / 10)
+    }
+    let rev_s = rev.to_str() ?? ""
+    let out = std.bytes.Bytes.with_capacity(rev_s.len())
+    loop (i: u64 = rev_s.len()) {
+        if i == 0 {
+            break
+        }
+        out.push_byte(rev_s.byte(i - 1))
+        continue(i - 1)
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn topo_normalize_level(level: str) -> str {
+    ascii_upper(level.trim())
+}
+
+priv fn topo_normalize_path_lower(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = path.byte(i)
+        if b == 92 {
+            out.push_byte(47)
+        } else if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn topo_path_basename_from_norm(norm_path: str) -> str {
+    let end: u64 = loop (j: u64 = norm_path.len()) {
+        if j == 0 {
+            break 0
+        }
+        if norm_path.byte(j - 1) == 47 {
+            continue(j - 1)
+        }
+        break j
+    }
+    if end == 0 {
+        return ""
+    }
+    let start: u64 = loop (k: u64 = end) {
+        if k == 0 {
+            break 0
+        }
+        if norm_path.byte(k - 1) == 47 {
+            break k
+        }
+        continue(k - 1)
+    }
+    let sub: view str = norm_path[start..end]
+    sub.to_owned()
+}
+
+priv fn topo_is_coordinator_allowed_path(path: str) -> bool {
+    let norm = topo_normalize_path_lower(path.trim())
+    if norm.is_empty() {
+        return true
+    }
+    if norm.starts_with(".ops/") || norm.contains("/.ops/") {
+        return true
+    }
+    if norm.starts_with("briefs/") || norm.contains("/briefs/") {
+        return true
+    }
+    let base = topo_path_basename_from_norm(norm)
+    if base == "shift_handoff.md"
+        || base == "shift_handoff.json"
+        || base == "deliverable.md"
+        || base == "done.json"
+    {
+        return true
+    }
+    if base.ends_with("_brief.md") {
+        return true
+    }
+    false
+}
+
+priv fn topo_is_direct_edit_tool(tool_lower: str) -> bool {
+    tool_lower == "edit_file"
+        || tool_lower == "write_file"
+        || tool_lower == "write_to_file"
+        || tool_lower == "replace_file_content"
+        || tool_lower == "multi_replace_file_content"
+        || tool_lower == "edit"
+        || tool_lower == "write"
+        || tool_lower == "multiedit"
+        || tool_lower == "apply_patch"
+}
+
+priv fn topo_is_shell_tool(tool_lower: str) -> bool {
+    tool_lower == "run_command"
+        || tool_lower == "bash"
+        || tool_lower == "powershell"
+        || tool_lower == "pwsh"
+        || tool_lower == "shell"
+        || tool_lower == "cmd"
+        || tool_lower == "execute_command"
+}
+
+priv fn topo_matches_level_flag_at(lo: str, pos: u64) -> bool {
+    let n = lo.len()
+    if pos + 7 >= n {
+        return false
+    }
+    if lo.byte(pos) != 45
+        || lo.byte(pos + 1) != 45
+        || lo.byte(pos + 2) != 108
+        || lo.byte(pos + 3) != 101
+        || lo.byte(pos + 4) != 118
+        || lo.byte(pos + 5) != 101
+        || lo.byte(pos + 6) != 108
+    {
+        return false
+    }
+    if pos > 0 {
+        let prev = lo.byte(pos - 1)
+        if is_word_byte(prev) || prev == 45 {
+            return false
+        }
+    }
+    let sep_pos = pos + 7
+    let after_sep: u64 = if lo.byte(sep_pos) == 61 {
+        sep_pos + 1
+    } else if lo.byte(sep_pos) == 32 || lo.byte(sep_pos) == 9 {
+        loop (k: u64 = sep_pos) {
+            if k >= n {
+                break k
+            }
+            let b = lo.byte(k)
+            if b == 32 || b == 9 {
+                continue(k + 1)
+            }
+            break k
+        }
+    } else {
+        return false
+    }
+    let val_pos: u64 = if after_sep < n && (lo.byte(after_sep) == 34 || lo.byte(after_sep) == 39) {
+        after_sep + 1
+    } else {
+        after_sep
+    }
+    if val_pos + 1 >= n {
+        return false
+    }
+    if lo.byte(val_pos) != 108 {
+        return false
+    }
+    let dig = lo.byte(val_pos + 1)
+    if dig < 52 || dig > 57 {
+        return false
+    }
+    let end_pos = val_pos + 2
+    if end_pos < n && is_word_byte(lo.byte(end_pos)) {
+        return false
+    }
+    true
+}
+
+priv fn topo_has_forbidden_l4_plus_flag(cmd: str) -> bool {
+    let lo = ascii_lower(cmd)
+    let n = lo.len()
+    if n < 9 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + 8 >= n {
+            break false
+        }
+        if topo_matches_level_flag_at(lo, i) {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn evaluate_topology_pre_tool(event: HookEvent, level: str, topo: TopoConfig) -> PolicyDecision {
+    if !topo.enforce_topology_hook || event.tool_name.is_empty() {
+        return allow_decision()
+    }
+    let lvl = topo_normalize_level(level)
+    let tool = ascii_lower(event.tool_name.trim())
+
+    if topo_is_direct_edit_tool(tool) {
+        if lvl == "L0" || lvl == "L1" {
+            for fp in event.file_paths {
+                if !topo_is_coordinator_allowed_path(fp) {
+                    return deny_decision(
+                        "topology_coordinator_direct_edit",
+                        "[FRACTAL-TOPOLOGY GUARD] Direct source edits are blocked at coordinator level; delegate via fractalpus bus.",
+                    )
+                }
+            }
+        }
+    }
+
+    if tool == "swarm" && ascii_lower(event.swarm_action.trim()) == "add" {
+        if lvl == "L0" || lvl == "L1" || (lvl == "L2" && topo.l2_strict) {
+            return deny_decision(
+                "topology_swarm_restricted_to_l3",
+                "[FRACTAL-TOPOLOGY GUARD] Native /swarm workers are restricted to L3; delegate via fractalpus bus.",
+            )
+        }
+    }
+
+    if tool == "schedule" {
+        if lvl == "L0" || lvl == "L1" || lvl == "L2" {
+            return deny_decision(
+                "topology_schedule_blocked",
+                "[FRACTAL-TOPOLOGY GUARD] schedule polling is blocked at coordinator levels; rely on reactive push wakeups.",
+            )
+        }
+    }
+
+    if tool == "invoke_subagent" {
+        if lvl == "L0" || lvl == "L1" || lvl == "L2" {
+            let st = ascii_lower(event.subagent_type.trim())
+            if st != "browser" && st != "image-generator" {
+                return deny_decision(
+                    "topology_subagent_restricted",
+                    "[FRACTAL-TOPOLOGY GUARD] invoke_subagent at coordinator levels allows only browser and image-generator.",
+                )
+            }
+        }
+    }
+
+    if topo_is_shell_tool(tool) {
+        if topo_has_forbidden_l4_plus_flag(event.command_line) {
+            return deny_decision(
+                "topology_l4_plus_ceiling",
+                "[FRACTAL-TOPOLOGY GUARD] Hard L4+ ceiling violated (--level L4..L9 is forbidden).",
+            )
+        }
+    }
+
+    allow_decision()
+}
+
+priv fn evaluate_topology_pre_invocation(
+    level: str,
+    invocation_num: u64,
+    post_compact: bool,
+    sniper_max_files: u64,
+) -> str {
+    if invocation_num != 0 && !post_compact {
+        return ""
+    }
+    let lvl = topo_normalize_level(level)
+    if lvl == "L0" {
+        return "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
+    }
+    let cap_str = topo_u64_to_str(sniper_max_files)
+    let next_str = topo_u64_to_str(sniper_max_files + 1)
+    if lvl == "L1" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=")
+        out.push_str(next_str)
+        out.push_str(" files: launch-one --level L2 | 1-")
+        out.push_str(cap_str)
+        out.push_str(" files: launch-sniper --sniper-file <f>")
+        return out.to_str() ?? ""
+    }
+    if lvl == "L2" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=")
+        out.push_str(next_str)
+        out.push_str(" files: launch-one --level L3 | 1-")
+        out.push_str(cap_str)
+        out.push_str(" files: launch-sniper --sniper-file <f>")
+        return out.to_str() ?? ""
+    }
+    if lvl == "L3" {
+        return "[FRACTAL-TOPOLOGY GUARD] L3 | GREEN | Mode B atomic /swarm workers & subagents within owned_globs"
+    }
+    ""
+}

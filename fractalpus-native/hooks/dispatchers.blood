@@ -1,0 +1,618 @@
+namespace fractalpus_hooks
+
+// Thin effectful hook dispatchers for safety, pre-tool-use, post-tool-use, and pre-invocation.
+// Effect row is strictly bounded to Stdio, Fs, Env, and Random (zero Net, Process, or FFI).
+
+priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--version" {
+        let _ok = write_json_line("fractalpus-hooks 0.1.0 (blood-native)")
+        return 0
+    }
+    let subcmd: str = if args.is_empty() { "pre-tool-use" } else { args[0].clone() }
+    if subcmd == "safety" {
+        return run_safety()
+    }
+    if subcmd == "post-tool-use" {
+        return run_post_tool_use()
+    }
+    if subcmd == "pre-invocation" {
+        return run_pre_invocation()
+    }
+    run_pre_tool_use()
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(1048576)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn write_json_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn fs_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    let n = p.len()
+    if n == 0 {
+        return false
+    }
+    let b0 = p.byte(0)
+    if b0 == 47 || b0 == 92 {
+        return true
+    }
+    if n >= 2 && p.byte(1) == 58 {
+        return is_ascii_alpha(b0)
+    }
+    false
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() || is_abs_path(rel) {
+        return rel.clone()
+    }
+    let end: u64 = loop (j: u64 = base.len()) {
+        if j == 0 { break 0 }
+        let b = base.byte(j - 1)
+        if b != 47 && b != 92 { break j }
+        continue(j - 1)
+    }
+    let clean: view str = base[0..end]
+    "$clean/$rel"
+}
+
+priv fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let cut: u64 = loop (i: u64 = n) {
+        if i == 0 { break 0 }
+        let b = path.byte(i - 1)
+        if b == 47 || b == 92 { break i - 1 }
+        continue(i - 1)
+    }
+    if cut == 0 {
+        return ""
+    }
+    let sub: view str = path[0..cut]
+    sub.to_owned()
+}
+
+priv fn join_lines(lines: Vec<str>, trailing_newline: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = lines.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        out.push_str(lines[i])
+        continue(i + 1)
+    }
+    if trailing_newline && n > 0 {
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_level_str(raw: str) -> str {
+    let u = ascii_upper(raw.trim())
+    if u == "L0" || u == "L1" || u == "L2" || u == "L3" {
+        return u
+    }
+    ""
+}
+
+priv fn mark_legacy_delivered(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 && trimmed.byte(trimmed.len() - 1) == 125 {
+        let head: view str = trimmed[0..(trimmed.len() - 1)]
+        return "$head, \"status\": \"delivered\"}\n"
+    }
+    "{\"status\": \"delivered\"}\n"
+}
+
+priv fn val_get_bool_or(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    default_val
+}
+
+priv fn parse_json_opt(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    try {
+        let m = parse_json_object_secure(raw)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn load_safety_config(cwd: str, cmd: str) -> SafetyConfig needs { std.sys.Fs, std.sys.Random } {
+    let cfg = default_safety_config()
+    if !cwd.is_empty() {
+        let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+        if fs_exists(cfg_path) {
+            if fs_read_text(cfg_path) is .Some(raw) {
+                if parse_json_opt(raw) is .Some(root) {
+                    if root.get_view_str("safety_rails") is .Some(sr) {
+                        if sr.is_object() {
+                            cfg.block_force_push = val_get_bool_or(sr, "block_force_push", cfg.block_force_push)
+                            cfg.block_no_verify = val_get_bool_or(sr, "block_no_verify", cfg.block_no_verify)
+                            cfg.block_direct_main_push = val_get_bool_or(sr, "block_direct_main_push", cfg.block_direct_main_push)
+                            cfg.block_rm_rf_worktree = val_get_bool_or(sr, "block_rm_rf_worktree", cfg.block_rm_rf_worktree)
+                            cfg.block_rm_rf_root = val_get_bool_or(sr, "block_rm_rf_root", cfg.block_rm_rf_root)
+                            cfg.block_kill_by_name = val_get_bool_or(sr, "block_kill_by_name", cfg.block_kill_by_name)
+                            cfg.block_unsafe_robocopy_mirror = val_get_bool_or(sr, "block_unsafe_robocopy_mirror", cfg.block_unsafe_robocopy_mirror)
+                            if sr.get_view("forbidden_path_patterns") is .Some(fp_val) {
+                                if fp_val.is_array() {
+                                    let pats: Vec<str> = []
+                                    let n = fp_val.len()
+                                    loop (i: u64 = 0) {
+                                        if i >= n { break }
+                                        if fp_val.at_view(i) is .Some(item) {
+                                            if item.as_str_view() is .Some(sv) {
+                                                let p = sv.to_owned()
+                                                if !p.is_empty() {
+                                                    pats.push(move p)
+                                                }
+                                            }
+                                        }
+                                        continue(i + 1)
+                                    }
+                                    if !pats.is_empty() {
+                                        cfg.forbidden_path_patterns = move pats
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.get_view_str("cul") is .Some(cul) {
+                        if cul.is_object() {
+                            let ks = val_get_str(cul, "kill_switch_path")
+                            if !ks.is_empty() {
+                                cfg.cul_kill_switch_path = ks
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if command_mentions_cul(cmd) {
+        let arg_ks_opt = extract_cul_kill_switch_arg(cmd)
+        let raw_ks: str = match arg_ks_opt {
+            .Some(s) => s,
+            .None => cfg.cul_kill_switch_path.clone(),
+        }
+        let ks_path: str = if !raw_ks.is_empty() && !cwd.is_empty() && !is_abs_path(raw_ks) {
+            join_path(cwd, raw_ks)
+        } else {
+            raw_ks
+        }
+        if !ks_path.is_empty() && fs_exists(ks_path) {
+            cfg.cul_kill_switch_active = true
+        }
+    }
+    cfg
+}
+
+priv fn read_level_from_json_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if !fs_exists(path) {
+        return ""
+    }
+    if fs_read_text(path) is .Some(raw) {
+        if parse_json_opt(raw) is .Some(obj) {
+            return normalize_level_str(map_get_str(obj, "level"))
+        }
+    }
+    ""
+}
+
+priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if !event.level_hint.is_empty() {
+        let norm = normalize_level_str(event.level_hint)
+        if !norm.is_empty() {
+            return norm
+        }
+    }
+    let cid: str = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else {
+        event.session_id.clone()
+    }
+    if !cid.is_empty() && !event.cwd.is_empty() {
+        let safe = safe_cid(cid)
+        if !safe.is_empty() {
+            let shift_path = join_path(event.cwd, ".ops/shifts/$safe.json")
+            let found = read_level_from_json_file(shift_path)
+            if !found.is_empty() {
+                return found
+            }
+        }
+    }
+    if !event.artifact_dir.is_empty() {
+        let card_path = join_path(event.artifact_dir, "pcp_card.json")
+        let found = read_level_from_json_file(card_path)
+        if !found.is_empty() {
+            return found
+        }
+    }
+    fallback_level.clone()
+}
+
+priv fn drain_urgent_inbox(event: HookEvent) -> str needs { std.sys.Fs, std.sys.Random } {
+    let cid: str = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else {
+        event.session_id.clone()
+    }
+    if cid.is_empty() || event.cwd.is_empty() {
+        return ""
+    }
+    let inbox_dir = join_path(event.cwd, ".ops/bus_inbox")
+    if !fs_exists(inbox_dir) {
+        return ""
+    }
+    let safe = safe_cid(cid)
+    if safe.is_empty() {
+        return ""
+    }
+    let seen_res: Option<std.SecureMap<str, bool>> = try {
+        let m = std.SecureMap.new<str, bool>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(seen) = seen_res else { return "" }
+
+    let entries: Vec<str> = []
+
+    let jsonl_path = join_path(inbox_dir, "$safe.jsonl")
+    if fs_exists(jsonl_path) {
+        if fs_read_text(jsonl_path) is .Some(raw) {
+            let drained = dedup_and_filter_urgent(raw, mut seen)
+            if !drained.urgent_entries.is_empty() {
+                for u_entry in drained.urgent_entries {
+                    entries.push(u_entry.clone())
+                }
+                if drained.remaining_lines.is_empty() {
+                    let _rm = fs_remove(jsonl_path)
+                } else {
+                    let _ok = fs_write_text(jsonl_path, join_lines(drained.remaining_lines, true))
+                }
+            }
+        }
+    }
+
+    let legacy_prefix = "${safe}_"
+    let listed_res = try {
+        std.sys.Fs.list(inbox_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for dir_entry in listed_res {
+        let fname = dir_entry.name.clone()
+        if fname.starts_with(legacy_prefix) && fname.ends_with(".json") {
+            let full_path = join_path(inbox_dir, fname)
+            if fs_read_text(full_path) is .Some(raw) {
+                let cleaned = strip_utf8_bom(raw).trim()
+                if parse_json_opt(cleaned) is .Some(rec) {
+                    let status = ascii_lower(map_get_str(rec, "status"))
+                    if status != "delivered" && status != "acknowledged" {
+                        let prio = map_get_str(rec, "priority")
+                        let kind = map_get_str(rec, "kind")
+                        let subj = map_get_str(rec, "subject")
+                        if is_urgent_record(prio, kind) || is_urgent_legacy_subject(subj) {
+                            let msg_id = map_get_str(rec, "id")
+                            let dedup_key: str = if !msg_id.is_empty() { msg_id } else { fname.clone() }
+                            if !seen.contains_str(dedup_key) {
+                                seen.insert(move dedup_key, true)
+                                let s1 = map_get_str(rec, "from")
+                                let s2 = map_get_str(rec, "sender")
+                                let sender_lbl: str = if !s1.is_empty() {
+                                    s1
+                                } else if !s2.is_empty() {
+                                    s2
+                                } else {
+                                    "bus"
+                                }
+                                let b1 = map_get_str(rec, "body")
+                                let b2 = map_get_str(rec, "message")
+                                let body = if !b1.is_empty() { b1 } else { b2 }
+                                let subj_lbl = if !subj.is_empty() { subj } else { fname.clone() }
+                                let line = if !body.is_empty() {
+                                    "- [$sender_lbl] $subj_lbl: $body"
+                                } else {
+                                    "- [$sender_lbl] $subj_lbl"
+                                }
+                                entries.push(move line)
+                            }
+                            let _ok = fs_write_text(full_path, mark_legacy_delivered(cleaned))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return ""
+    }
+    let joined = join_lines(entries, false)
+    let safe_body = redact_secrets(joined, 2400)
+    "[COMMS-V2-INBOX]\n$safe_body"
+}
+
+priv fn run_safety() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
+        return 0
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        write_json_line("{}")
+        return 0
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            write_json_line("{}")
+            return 0
+        }
+        let event = extract_hook_event(root)
+        let cfg = load_safety_config(event.cwd, event.command_line)
+        let dec = evaluate_safety_policy(event, cfg)
+        if !dec.allow {
+            write_json_line(format_pre_tool_deny(dec.reason, event.harness))
+        } else {
+            write_json_line(format_pre_tool_allow("", "", event.harness))
+        }
+        return 0
+    }
+    write_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
+    0
+}
+
+priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
+        return 0
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        write_json_line("{}")
+        return 0
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            write_json_line("{}")
+            return 0
+        }
+        let event = extract_hook_event(root)
+        let cfg = load_safety_config(event.cwd, event.command_line)
+        let safety_dec = evaluate_safety_policy(event, cfg)
+        if !safety_dec.allow {
+            write_json_line(format_pre_tool_deny(safety_dec.reason, event.harness))
+            return 0
+        }
+        let level = resolve_caller_level(event, "")
+        if !level.is_empty() {
+            let topo_dec = evaluate_topology_pre_tool(event, level, default_topo_config())
+            if !topo_dec.allow {
+                write_json_line(format_pre_tool_deny(topo_dec.reason, event.harness))
+                return 0
+            }
+        }
+        let inbox_ctx = drain_urgent_inbox(event)
+        write_json_line(format_pre_tool_allow(inbox_ctx, "", event.harness))
+        return 0
+    }
+    write_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
+    0
+}
+
+priv fn first_non_empty(a: str, b: str) -> str {
+    if !a.is_empty() { a.clone() } else { b.clone() }
+}
+
+priv fn append_line_to_file(path: str, line: str) needs { std.sys.Fs } {
+    let existing: str = match fs_read_text(path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let out = std.bytes.Bytes.new()
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if existing.byte(existing.len() - 1) != 10 {
+            out.push_byte(10)
+        }
+    }
+    out.push_str(line)
+    out.push_byte(10)
+    let _ok = fs_write_text(path, out.to_str() ?? "")
+}
+
+priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line("{}")
+        return 0
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        write_json_line("{}")
+        return 0
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            write_json_line("{}")
+            return 0
+        }
+        let event = extract_hook_event(root)
+        let additional_context = ""
+        let comms_push_json = ""
+
+        if is_done_json_target(event.tool_name, event.file_paths) is .Some(done_path) {
+            let slot = ""
+            let cid = event.conversation_id.clone()
+            let parent_cid = ""
+            let level = ""
+            let role = ""
+            let status = ""
+            let summary = ""
+
+            if fs_read_text(done_path) is .Some(done_raw) {
+                if parse_json_opt(done_raw) is .Some(dm) {
+                    slot = first_non_empty(map_get_str(dm, "slot"), slot)
+                    cid = first_non_empty(map_get_str(dm, "conversation_id"), cid)
+                    parent_cid = first_non_empty(map_get_str(dm, "parent_conversation_id"), parent_cid)
+                    level = first_non_empty(map_get_str(dm, "level"), level)
+                    role = first_non_empty(map_get_str(dm, "role"), role)
+                    status = first_non_empty(map_get_str(dm, "status"), status)
+                    summary = first_non_empty(map_get_str(dm, "summary"), summary)
+                }
+            }
+
+            let done_dir = parent_dir(done_path)
+            if !done_dir.is_empty() {
+                let card_path = join_path(done_dir, "pcp_card.json")
+                if fs_read_text(card_path) is .Some(card_raw) {
+                    if parse_json_opt(card_raw) is .Some(cm) {
+                        slot = first_non_empty(slot, map_get_str(cm, "slot"))
+                        cid = first_non_empty(cid, map_get_str(cm, "conversation_id"))
+                        parent_cid = first_non_empty(parent_cid, map_get_str(cm, "parent_conversation_id"))
+                        level = first_non_empty(level, map_get_str(cm, "level"))
+                        role = first_non_empty(role, map_get_str(cm, "role"))
+                    }
+                }
+            }
+
+            if !parent_cid.is_empty() {
+                let ops_dir: str = if !event.cwd.is_empty() {
+                    join_path(event.cwd, ".ops")
+                } else {
+                    done_dir
+                }
+                let inbox_dir = join_path(ops_dir, "bus_inbox")
+                let _mk = fs_make_dir_all(inbox_dir)
+                let info = DoneEnvelopeInfo {
+                    done_path: done_path.clone(),
+                    slot: slot.clone(),
+                    cid: cid.clone(),
+                    parent_cid: parent_cid.clone(),
+                    level: level.clone(),
+                    role: role.clone(),
+                    status: status.clone(),
+                    summary: summary.clone(),
+                }
+                let safe_parent = safe_cid(parent_cid)
+                if !safe_parent.is_empty() {
+                    let env_line = build_done_envelope_jsonl(info)
+                    append_line_to_file(join_path(inbox_dir, "$safe_parent.jsonl"), env_line)
+                }
+                comms_push_json = build_comms_push_json(info)
+                additional_context = "[DONE-PUSH] Enqueued DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+            }
+        }
+
+        let inbox_ctx = drain_urgent_inbox(event)
+        if !inbox_ctx.is_empty() {
+            if additional_context.is_empty() {
+                additional_context = inbox_ctx
+            } else {
+                additional_context = "$additional_context\n$inbox_ctx"
+            }
+        }
+        write_json_line(format_post_tool_response(additional_context, comms_push_json, event.harness))
+        return 0
+    }
+    write_json_line("{}")
+    0
+}
+
+priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line("{}")
+        return 0
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        write_json_line("{}")
+        return 0
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            write_json_line("{}")
+            return 0
+        }
+        let event = extract_hook_event(root)
+        let level = resolve_caller_level(event, "L0")
+        let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
+        write_json_line(format_pre_invocation_response(msg, event.harness))
+        return 0
+    }
+    write_json_line("{}")
+    0
+}

@@ -254,13 +254,21 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         remediation="Run `python -m fractalpus.organ_activation_audit` and fix any SHADOW_ONLY, FLAG_GATED, BYPASSED, or HALF_WIRED organ.",
         target="fractalpus/organ_activation_audit.py",
     ),
+    ProbeSpec(
+        id="octopus.mesh_wiring",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=60,
+        failure_code="OCTOPUS_WIRING_FAILED",
+        remediation="Register the Octopus Mesh MCP tools and check the wire dispatch roundtrip.",
+        target="fractalpus/mcp_server/octopus_mesh_tools.py",
+    ),
 )
 
 _PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
 
 # Platform-calibrated per-probe budgets (ms) for Windows hosts (conda/NTFS cold
 # subprocess startup + large stdlib/package imports). Nominal POSIX spec.budget_ms
-# values in PROBE_SPECS remain untouched and sum to 1920ms.
+# values in PROBE_SPECS remain untouched.
 WINDOWS_BUDGET_MS: dict[str, int] = {
     "core.bus_contract": 360,
     "core.bus_roundtrip": 1950,
@@ -286,6 +294,7 @@ WINDOWS_BUDGET_MS: dict[str, int] = {
     "hook.wire_lexicon": 1320,
     "hook.spool_filter": 1750,
     "organ.runtime_activation": 900,
+    "octopus.mesh_wiring": 500,
 }
 
 
@@ -604,6 +613,41 @@ def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[s
             "ORGAN_ACTIVATION_FAILED",
             f"Failing organ runtime activation: {failing_label}. Run `python -m fractalpus.organ_activation_audit`.",
         )
+    return "LIVE_VERIFIED", "", ""
+
+
+def _inspect_octopus_mesh_wiring() -> dict[str, Any]:
+    """Distinguish declared tools from handlers active in this process."""
+    from fractalpus.mcp_server.octopus_mesh_tools import OCTOPUS_MESH_TOOL_SPECS
+    from fractalpus.mcp_server.tools import get_tool
+
+    missing = [s.name for s in OCTOPUS_MESH_TOOL_SPECS if get_tool(s.name) is not s]
+    return {
+        "mcp_tool_count": len(OCTOPUS_MESH_TOOL_SPECS) - len(missing),
+        "missing_tools": missing,
+    }
+
+
+def _probe_octopus_mesh_wiring(
+    repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float
+) -> tuple[str, str, str]:
+    """Exercise the opted-in registry without registering tools or writing to the caller's repo."""
+    from fractalpus.mcp_server.tools import call_tool
+
+    wiring = _inspect_octopus_mesh_wiring()
+    if not wiring["mcp_tool_count"]:
+        return "PRESENT_ONLY", "OCTOPUS_NOT_REGISTERED", "Opt in with register_octopus_mesh_tools()."
+    if wiring["missing_tools"]:
+        return "FAILED", "OCTOPUS_PARTIAL_REGISTRATION", ", ".join(wiring["missing_tools"])
+    delta = {"status": "in_review"}
+    result = call_tool(
+        "octopus_wire_dispatch",
+        {"msg_type": "STATUS_UPDATE", "entity_id": "issue:42", "state_delta": delta},
+        repo_root=temp_dir,
+    )
+    decoded = result.get("decoded") or {}
+    if not result.get("ok") or decoded.get("payload", {}).get("state") != delta:
+        return "FAILED", "OCTOPUS_WIRING_FAILED", "Wire dispatch failed to preserve state."
     return "LIVE_VERIFIED", "", ""
 
 
@@ -978,6 +1022,7 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
         },
     ),
     "organ.runtime_activation": _probe_organ_runtime_activation,
+    "octopus.mesh_wiring": _probe_octopus_mesh_wiring,
 }
 
 

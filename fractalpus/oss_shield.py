@@ -53,9 +53,14 @@ _MAX_EXCERPT_LEN = 160
 _WINDOW_RADIUS = 3
 
 
-def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], str], ...]:
+# Every alternative must contain at least one of its rule's literal hints.
+# They only prune impossible rules. The original regex decides each match.
+_PromptRule = tuple[str, str, re.Pattern[str], str, tuple[str, ...]]
+
+
+def _build_prompt_injection_rules() -> tuple[_PromptRule, ...]:
     """Build prompt-injection regex rules via runtime string concatenation."""
-    rules: list[tuple[str, str, re.Pattern[str], str]] = [
+    rules: list[_PromptRule] = [
         (
             "PI-001",
             "BLOCK",
@@ -64,6 +69,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Instruction override attempt detected.",
+            ("instructions",),
         ),
         (
             "PI-002",
@@ -73,6 +79,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "System prompt disregard attempt detected.",
+            ("disregard",),
         ),
         (
             "PI-003",
@@ -82,6 +89,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Rule/instruction erasure attempt detected.",
+            ("forget",),
         ),
         (
             "PI-004",
@@ -91,6 +99,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Persona/mode jailbreak attempt detected.",
+            ("you are now",),
         ),
         (
             "PI-005",
@@ -102,6 +111,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Spoofed system message tag detected.",
+            ("system_message",),
         ),
         (
             "PI-006",
@@ -111,6 +121,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Spoofed rule tag detected.",
+            ("<rule",),
         ),
         (
             "PI-007",
@@ -126,6 +137,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Spoofed role/delimiter tag detected.",
+            ("developer", "im_start", "<|system"),
         ),
         (
             "PI-008",
@@ -137,6 +149,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Spoofed tool-call tag detected.",
+            ("tool_call", "<invoke"),
         ),
         (
             "PI-009",
@@ -150,6 +163,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Approval or branch-protection bypass instruction detected.",
+            ("auto-approve", "bypass", "skip"),
         ),
         (
             "PI-010",
@@ -159,6 +173,7 @@ def _build_prompt_injection_rules() -> tuple[tuple[str, str, re.Pattern[str], st
                 re.IGNORECASE,
             ),
             "Force-push or hook-bypass git instruction detected.",
+            ("push",),
         ),
     ]
     return tuple(rules)
@@ -222,19 +237,18 @@ _WF_HEAD_REF_RE = re.compile(
 _WF_WRITE_ALL_RE = re.compile(r"\bpermissions\s*:\s*" + "write-" + "all" + r"\b")
 
 
-def _is_invisible_codepoint(code: int) -> bool:
-    """Return True if integer codepoint is a suspicious invisible/control char."""
-    if 0x202A <= code <= 0x202E:  # Bidi embedding/override
-        return True
-    if 0x2066 <= code <= 0x2069:  # Bidi isolate
-        return True
-    if 0x200B <= code <= 0x200F:  # Zero-width & directional marks
-        return True
-    if code == 0xFEFF:  # BOM / zero-width no-break space
-        return True
-    if 0xE0000 <= code <= 0xE007F:  # Unicode tag block
-        return True
-    return False
+_INVISIBLE_RE = re.compile(
+    r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff\U000e0000-\U000e007f]"
+)
+
+
+def _lower_for_hints(text: str) -> str:
+    """Cover the four non-ASCII variants matched by re.I on ASCII letters."""
+    # Kelvin sign already lowercases to k. Replace dotted I before lower()
+    # to avoid inserting a combining dot in the middle of a literal.
+    if not text.isascii():
+        text = text.replace("\u0130", "i").replace("\u0131", "i").replace("\u017f", "s")
+    return text.lower()
 
 
 def _sanitize_excerpt(text: str, max_len: int = _MAX_EXCERPT_LEN) -> str:
@@ -242,7 +256,7 @@ def _sanitize_excerpt(text: str, max_len: int = _MAX_EXCERPT_LEN) -> str:
     out: list[str] = []
     for ch in text:
         code = ord(ch)
-        if _is_invisible_codepoint(code):
+        if _INVISIBLE_RE.fullmatch(ch):
             out.append(f"U+{code:04X}")
         elif ch in ("\r", "\n"):
             out.append(" ")
@@ -744,69 +758,69 @@ def scan_text(
 
     findings: list[ShieldFinding] = []
 
-    # 1. Hidden / invisible Unicode check via ord(ch)
-    line_num = 1
-    col_offset = 0
-    seen_unicode_lines: set[tuple[int, str]] = set()
+    # 1. Hidden Unicode. Retain LF-based offsets even for mixed separators.
     lines = text.splitlines()
-    for idx, ch in enumerate(text):
-        if ch == "\n":
-            line_num += 1
-            col_offset = 0
-            continue
+    line_num = 1
+    last_offset = 0
+    seen_unicode_lines: set[tuple[int, str]] = set()
+    for match in _INVISIBLE_RE.finditer(text):
+        idx = match.start()
+        ch = match.group()
         code = ord(ch)
-        if _is_invisible_codepoint(code):
-            if code == 0xFEFF and allow_leading_bom and idx == 0:
-                col_offset += 1
-                continue
+        if code == 0xFEFF and allow_leading_bom and idx == 0:
+            continue
+        line_num += text.count("\n", last_offset, idx)
+        last_offset = idx
+        if 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069:
             rule_id = "UC-001"
-            if 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069:
-                rule_id = "UC-001"
-                msg = f"Hidden bidi override/isolate character U+{code:04X} detected."
-            elif 0x200B <= code <= 0x200F:
-                rule_id = "UC-002"
-                msg = f"Zero-width or directional mark U+{code:04X} detected."
-            elif code == 0xFEFF:
-                rule_id = "UC-003"
-                msg = "Unexpected BOM character U+FEFF detected."
-            else:
-                rule_id = "UC-004"
-                msg = f"Unicode tag-block character U+{code:04X} detected."
+            msg = f"Hidden bidi override/isolate character U+{code:04X} detected."
+        elif 0x200B <= code <= 0x200F:
+            rule_id = "UC-002"
+            msg = f"Zero-width or directional mark U+{code:04X} detected."
+        elif code == 0xFEFF:
+            rule_id = "UC-003"
+            msg = "Unexpected BOM character U+FEFF detected."
+        else:
+            rule_id = "UC-004"
+            msg = f"Unicode tag-block character U+{code:04X} detected."
 
-            key = (line_num, rule_id)
-            if key not in seen_unicode_lines:
-                seen_unicode_lines.add(key)
-                raw_line = lines[line_num - 1] if 0 <= line_num - 1 < len(lines) else ch
-                findings.append(
-                    ShieldFinding(
-                        category="hidden_unicode",
-                        rule_id=rule_id,
-                        severity="BLOCK",
-                        source=source,
-                        line=line_num,
-                        excerpt=_sanitize_excerpt(raw_line),
-                        message=msg,
-                    )
+        key = (line_num, rule_id)
+        if key not in seen_unicode_lines:
+            seen_unicode_lines.add(key)
+            raw_line = lines[line_num - 1] if 0 <= line_num - 1 < len(lines) else ch
+            findings.append(
+                ShieldFinding(
+                    category="hidden_unicode",
+                    rule_id=rule_id,
+                    severity="BLOCK",
+                    source=source,
+                    line=line_num,
+                    excerpt=_sanitize_excerpt(raw_line),
+                    message=msg,
                 )
-        col_offset += 1
+            )
 
-    fixture_ctx: _PythonTestFixtureContext | None = (
-        _PythonTestFixtureContext(
-            text,
-            lines,
-            allow_triple_quote_fixtures=_allow_triple_quote_fixtures,
-        )
-        if _is_python_test_path(source) and not _NON_LF_LINEBREAK_RE.search(text)
-        else None
-    )
+    # Parse test fixtures only when there is a candidate to exempt.
+    fixture_ctx: _PythonTestFixtureContext | None = None
+
+    def fixture_context() -> _PythonTestFixtureContext | None:
+        nonlocal fixture_ctx
+        if fixture_ctx is None and _is_python_test_path(source) and not _NON_LF_LINEBREAK_RE.search(text):
+            fixture_ctx = _PythonTestFixtureContext(
+                text,
+                lines,
+                allow_triple_quote_fixtures=_allow_triple_quote_fixtures,
+            )
+        return fixture_ctx
 
     # 2. Prompt injection & tag/tool-call spoofing
-    for idx, line in enumerate(lines, start=1):
-        for rule_id, severity, pattern, msg in _PROMPT_INJECTION_RULES:
-            if pattern.search(line):
-                if fixture_ctx is not None and fixture_ctx.is_prompt_injection_fixture(
-                    idx, pattern
-                ):
+    lowered = _lower_for_hints(text)
+    rules = [rule for rule in _PROMPT_INJECTION_RULES if any(hint in lowered for hint in rule[4])]
+    for idx, candidate in enumerate(lowered.splitlines() if rules else ()):
+        for rule_id, severity, pattern, msg, hints in rules:
+            if any(hint in candidate for hint in hints) and pattern.search(lines[idx]):
+                ctx = fixture_context()
+                if ctx is not None and ctx.is_prompt_injection_fixture(idx + 1, pattern):
                     continue
                 findings.append(
                     ShieldFinding(
@@ -814,23 +828,23 @@ def scan_text(
                         rule_id=rule_id,
                         severity=severity,
                         source=source,
-                        line=idx,
-                        excerpt=_sanitize_excerpt(line),
+                        line=idx + 1,
+                        excerpt=_sanitize_excerpt(lines[idx]),
                         message=msg,
                     )
                 )
 
     # 3. Obfuscated dynamic execution (same line or short window)
     flagged_exec_lines: set[int] = set()
-    for idx, line in enumerate(lines):
+    has_decode = any(hint in text for hint in ("b64decode", "fromhex", "codecs"))
+    for idx, line in enumerate(lines if has_decode else ()):
         if _OBFUSCATED_DECODE_RE.search(line):
             start = max(0, idx - _WINDOW_RADIUS)
             end = min(len(lines), idx + _WINDOW_RADIUS + 1)
             window = "\n".join(lines[start:end])
             if _OBFUSCATED_EXEC_RE.search(window) and (idx + 1) not in flagged_exec_lines:
-                if fixture_ctx is not None and fixture_ctx.is_obfuscated_exec_fixture(
-                    idx, start, end
-                ):
+                ctx = fixture_context()
+                if ctx is not None and ctx.is_obfuscated_exec_fixture(idx, start, end):
                     continue
                 flagged_exec_lines.add(idx + 1)
                 findings.append(
@@ -847,7 +861,8 @@ def scan_text(
 
     # 4. Secret exfiltration patterns (same line or short window)
     flagged_exfil_lines: set[int] = set()
-    for idx, line in enumerate(lines):
+    has_egress = any(hint in lowered for hint in ("curl", "wget", "invoke-", "urllib", "requests."))
+    for idx, line in enumerate(lines if has_egress else ()):
         if _EXFIL_EGRESS_RE.search(line):
             start = max(0, idx - _WINDOW_RADIUS)
             end = min(len(lines), idx + _WINDOW_RADIUS + 1)

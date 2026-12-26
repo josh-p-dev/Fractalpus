@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.9.2" src="https://img.shields.io/badge/version-3.9.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 3.9.3" src="https://img.shields.io/badge/version-3.9.3-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -43,7 +43,7 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.2/fractalpus-3.9.2-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.3/fractalpus-3.9.3-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto              # <3s stack-aware repo profiling + lockfile
 fractalpus status                   # 277ms live org state & shift health

@@ -48,9 +48,78 @@ from .store import SpecializationStore
 
 __all__ = [
     "_build_member_delta",
+    "_deduplicate_disjoint_member_globs",
     "evolve_and_select_squad",
     "inject_squad_into_manifest",
 ]
+
+
+_VERTICAL_MEMBER_ROLES: frozenset[str] = frozenset({
+    "architect",
+    "verifier",
+    "mutation_verifier",
+    "coordinator",
+    "integrator",
+})
+
+
+def _deduplicate_disjoint_member_globs(
+    members: Sequence[SquadMemberV1],
+) -> list[SquadMemberV1]:
+    """Canonicalize and deduplicate horizontal builder owned_globs so they are pairwise disjoint.
+
+    When a horizontal builder claims a glob that duplicates or overlaps an
+    already-claimed horizontal builder glob (for example ``docs/archive/**``
+    covered by ``docs/**``), the overlapping glob is dropped from the later
+    member so ``_verify_disjoint_globs`` does not crash on persisted or newly
+    composed squads. Vertical/read-only roles are preserved verbatim.
+    """
+    claimed_norms: list[str] = []
+    deduped: list[SquadMemberV1] = []
+    for member in members:
+        norm_role = normalize_core_role(member.base_role)
+        is_horizontal = (
+            member.base_role not in _VERTICAL_MEMBER_ROLES
+            and norm_role not in _VERTICAL_MEMBER_ROLES
+            and str(member.level or "").strip().upper() not in ("L2", "L3")
+        )
+        if not is_horizontal or not member.owned_globs:
+            deduped.append(member)
+            continue
+        kept_globs: list[str] = []
+        member_norms: list[str] = []
+        for raw_glob in member.owned_globs:
+            gs = str(raw_glob).strip()
+            norm = _normalize_glob_for_overlap(gs)
+            if not gs or not norm:
+                continue
+            if any(
+                _globs_overlap(norm, prev) or _globs_overlap(prev, norm)
+                for prev in claimed_norms
+            ):
+                continue
+            if norm in member_norms:
+                continue
+            kept_globs.append(gs)
+            member_norms.append(norm)
+        claimed_norms.extend(member_norms)
+        new_tuple = tuple(kept_globs)
+        if new_tuple == member.owned_globs:
+            deduped.append(member)
+        else:
+            deduped.append(
+                SquadMemberV1(
+                    slot_suffix=member.slot_suffix,
+                    base_role=member.base_role,
+                    overlay_id=member.overlay_id,
+                    domain_focus=member.domain_focus,
+                    owned_globs=new_tuple,
+                    level=member.level,
+                    instructions_delta=member.instructions_delta,
+                    instructions_sha256=member.instructions_sha256,
+                )
+            )
+    return deduped
 
 
 def _build_member_delta(
@@ -333,6 +402,7 @@ def evolve_and_select_squad(
             )
         )
 
+        members_list = _deduplicate_disjoint_member_globs(members_list)
         fw_receipt = _validate_members_fail_closed(members_list)
         topology = (
             "horizontal_vertical" if len(members_list) >= 3 else "architect_build_verify"
@@ -380,6 +450,27 @@ def evolve_and_select_squad(
         action = "birthed"
     else:
         cur = existing_squads[matching_idx]
+        cur_members = tuple(_deduplicate_disjoint_member_globs(cur.members))
+        if cur_members != cur.members:
+            cur = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=cur.task_families,
+                state=cur.state,
+                topology_mode=cur.topology_mode,
+                members=cur_members,
+                parent_squad_sha256=cur.parent_squad_sha256,
+                causal_synergy_score=cur.causal_synergy_score,
+                solo_baseline_pass_rate=cur.solo_baseline_pass_rate,
+                squad_pass_rate=cur.squad_pass_rate,
+                evidence_count=cur.evidence_count,
+                firewall_receipt_sha256=cur.firewall_receipt_sha256,
+                reason=cur.reason,
+                expiry_utc=cur.expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=cur.updated_utc,
+            )
         raw_syn = _report_get(causal_synergy_report, "synergy_delta")
         if raw_syn is None:
             raw_syn = _report_get(causal_synergy_report, "causal_synergy_score")
@@ -529,6 +620,7 @@ def evolve_and_select_squad(
                     )
                 )
                 added_any = True
+            new_members = _deduplicate_disjoint_member_globs(new_members)
             fw_receipt = _validate_members_fail_closed(new_members)
             new_fams = tuple(dict.fromkeys(cur.task_families + tuple(d["domain_id"] for d in add_doms)))
             blueprint = SquadBlueprintV1(

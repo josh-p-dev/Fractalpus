@@ -302,7 +302,7 @@ def _safe_float(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out) or out < 0.0:
         return None
@@ -314,7 +314,7 @@ def _clamp_unit_float(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out):
         return None
@@ -356,13 +356,7 @@ def _has_verified_non_pr_receipt(row: Mapping[str, Any]) -> bool:
     if row.get("verified_non_pr_outcome") is not True:
         return False
     verdict = str(row.get("verifier_verdict") or "").strip().upper()
-    if verdict in {"PASS", "FAIL"}:
-        return True
-    for key in ("receipt_id", "receipt_sha256"):
-        raw = row.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return True
-    return False
+    return verdict in {"PASS", "FAIL"}
 
 
 def _resolve_verified_pass_at_1(
@@ -386,10 +380,11 @@ def _resolve_verified_pass_at_1(
     if raw_reward is not None and not isinstance(raw_reward, bool):
         try:
             reward_val = float(raw_reward)
-        except (TypeError, ValueError):
-            reward_val = float("nan")
+        except (TypeError, ValueError, OverflowError):
+            return None
         if math.isfinite(reward_val):
             return reward_val > 0.0
+        return None
     if "verified_pass" in row and row["verified_pass"] is not None:
         parsed = _parse_strict_outcome_bool(row["verified_pass"])
         if parsed is not None:
@@ -586,9 +581,15 @@ class ContextualThompsonBandit:
             if pass_at_1 is None:
                 continue
 
-            if require_verified and not _is_verified_outcome_row(row):
-                self.quarantined_unverified_rows += 1
-                continue
+            if require_verified:
+                if row.get("outcome_verified") is False or row.get("retirement_only") is True:
+                    self.quarantined_unverified_rows += 1
+                    continue
+                schema_tag = str(row.get("schema") or row.get("schema_version") or "").strip().lower()
+                is_routing_feedback = schema_tag == "routing_outcome_v1"
+                if not is_routing_feedback and not _is_verified_outcome_row(row):
+                    self.quarantined_unverified_rows += 1
+                    continue
 
             conv_id_raw = str(row.get("conversation_id") or "").strip()
             if conv_id_raw and conv_id_raw in self.ingested_conversation_ids:
@@ -689,6 +690,8 @@ class ContextualThompsonBandit:
         budget_actuals = _load_budget_actuals(root / "budget_ledger.db")
         ingested = 0
         verified_tier_by_conv: dict[str, dict[str, Any]] = {}
+        latest_tier_obs_by_conv: dict[str, BanditObservation] = {}
+        unkeyed_tier_obs: list[BanditObservation] = []
 
         # 1. .ops/tier_outcomes.jsonl
         for row in _read_jsonl(root / "tier_outcomes.jsonl"):
@@ -722,21 +725,29 @@ class ContextualThompsonBandit:
             if not raw_bucket:
                 raw_risk = str(row.get("risk_tier") or "").strip().lower()
                 raw_bucket = raw_risk if raw_risk in _COMPLEXITY_MAP else gear
-            self.observe(
-                BanditObservation(
-                    gear=gear,
-                    level=str(row.get("level") or "worker"),
-                    role=str(row.get("role") or "worker"),
-                    complexity_bucket=normalize_complexity_bucket(raw_bucket),
-                    repo_stack=str(row.get("repo_stack") or "unknown"),
-                    pass_at_1=bool(pass_at_1),
-                    cost_usd=cost_usd,
-                    latency_s=latency_s,
-                    source="tier_outcomes",
-                    conversation_id=conv_id or None,
-                    budget_reservation_id=str(res_id) if res_id else None,
-                )
+            obs = BanditObservation(
+                gear=gear,
+                level=str(row.get("level") or "worker"),
+                role=str(row.get("role") or "worker"),
+                complexity_bucket=normalize_complexity_bucket(raw_bucket),
+                repo_stack=str(row.get("repo_stack") or "unknown"),
+                pass_at_1=bool(pass_at_1),
+                cost_usd=cost_usd,
+                latency_s=latency_s,
+                source="tier_outcomes",
+                conversation_id=conv_id or None,
+                budget_reservation_id=str(res_id) if res_id else None,
             )
+            if conv_id:
+                latest_tier_obs_by_conv[conv_id] = obs
+            else:
+                unkeyed_tier_obs.append(obs)
+
+        for obs in latest_tier_obs_by_conv.values():
+            self.observe(obs)
+            ingested += 1
+        for obs in unkeyed_tier_obs:
+            self.observe(obs)
             ingested += 1
 
         # 2. .ops/specialization/role_outcomes.jsonl

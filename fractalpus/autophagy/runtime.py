@@ -14,6 +14,7 @@ from fractalpus.consolidation.autophagy import (
     has_observed_benefit,
     is_prevention_guard,
 )
+from fractalpus.effective_work import is_live_event
 
 __all__ = ["score_organ_roi_from_ledger"]
 
@@ -117,7 +118,10 @@ def score_organ_roi_from_ledger(
             if not isinstance(record, dict):
                 continue
 
-            if _is_non_live_or_synthetic(record):
+            live = is_live_event(record)
+            prov = record.get("provenance")
+            prov_source = prov.get("source") if isinstance(prov, Mapping) else prov
+            if (prov_source and not live) or _is_non_live_or_synthetic(record):
                 continue
 
             cap_raw = record.get("capability_id") or record.get("organ_id")
@@ -146,7 +150,7 @@ def score_organ_roi_from_ledger(
             )
             if is_prevention_guard(cap_id, record):
                 entry["is_prevention_guard"] = True
-            if has_canary_verification(record):
+            if live and has_canary_verification(record):
                 entry["canary_verified"] = True
 
             entry["waves"].add(wave_id)
@@ -156,7 +160,7 @@ def score_organ_roi_from_ledger(
             if state == "invoked":
                 entry["invoked"] += 1
             elif state == "effective":
-                if has_observed_benefit(record):
+                if live and has_observed_benefit(record):
                     entry["effective"] += 1
                     tok = _extract_numeric(record, "tokens_saved_est")
                     if tok is None:

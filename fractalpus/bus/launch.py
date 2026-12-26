@@ -991,7 +991,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     architect_cones_summary = _run_preflight_architect_cones(resolved_cwd, prepared_lanes)
-    _launch_exec_id = f"launch:{spec_path.stem}"
+    _launch_attempt_id = uuid.uuid4().hex[:12]
+    _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
+    _launch_wave_id = str(manifest.get("wave_id") or getattr(args, "wave_id", "") or "").strip() or None
     if architect_cones_summary is not None:
         direct_overlaps = list(architect_cones_summary.get("direct_glob_overlaps") or [])
         safe_parallel = bool(architect_cones_summary.get("safe_for_parallel_dispatch", True))
@@ -1023,6 +1025,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             },
             ops_dir=budget_ops_dir,
             effective=cones_effective,
+            wave_id=_launch_wave_id,
             measured_benefit=cones_benefit,
         )
     pool_entries = [
@@ -1050,6 +1053,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             },
             ops_dir=budget_ops_dir,
             effective=pool_effective,
+            wave_id=_launch_wave_id,
             measured_benefit={"saved_ms": round(total_saved_ms, 3)} if pool_effective else None,
         )
     prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
@@ -1708,10 +1712,11 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         reused_pool = bool(lane_pool_plan.get("reused_pool", False))
         saved_ms = float(lane_pool_plan.get("saved_ms") or 0.0)
         pool_effective = reused_pool and saved_ms > 0.0
+        _launch_one_wave = str(getattr(args, "wave_id", "") or "").strip() or None
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="worktree_pool",
-            execution_id=f"launch-one:{args.slot}",
+            execution_id=f"launch-one:{args.slot}:{uuid.uuid4().hex[:12]}",
             provenance={
                 "selected_volume": lane_pool_plan.get("selected_volume", ""),
                 "reused_pool": reused_pool,
@@ -1719,6 +1724,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             },
             ops_dir=budget_ops_dir,
             effective=pool_effective,
+            wave_id=_launch_one_wave,
             measured_benefit={"saved_ms": round(saved_ms, 3)} if pool_effective else None,
         )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)

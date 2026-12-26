@@ -229,57 +229,113 @@ def _extract_verified_outcome_evidence(
 ) -> dict[str, Any]:
     """Strictly separate verified engineering outcomes from bare administrative retirement."""
     sources: list[dict[str, Any]] = []
-    for container in (ctx, card):
+    done_sentinel_data: dict[str, Any] | None = None
+    raw_done_path = ctx.get("done_sentinel") or card.get("done_sentinel")
+    if isinstance(raw_done_path, (str, pathlib.Path)) and str(raw_done_path).strip():
+        parsed_done = _read_json_dict_safe(pathlib.Path(raw_done_path))
+        if parsed_done:
+            done_sentinel_data = parsed_done
+    for container in (ctx, done_sentinel_data, card):
+        if not isinstance(container, dict):
+            continue
         for nested_key in ("outcome_evidence", "verified_outcome"):
             nested = container.get(nested_key)
             if isinstance(nested, dict):
                 sources.append(nested)
         sources.append(container)
 
-    pr_number: int | None = None
+    # Explicit outcome_verified=False in highest-priority source vetoes verification immediately.
+    explicit_verified_flag: bool | None = None
     for src in sources:
-        raw_pr = src.get("pr_number")
-        if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
-            pr_number = raw_pr
+        if "outcome_verified" in src and isinstance(src["outcome_verified"], bool):
+            explicit_verified_flag = src["outcome_verified"]
             break
 
-    candidate_sha = ""
-    for src in sources:
+    def _src_pr(src: dict[str, Any]) -> int | None:
+        raw_pr = src.get("pr_number")
+        if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+            return raw_pr
+        return None
+
+    def _src_sha(src: dict[str, Any]) -> str:
         for sha_key in ("candidate_sha", "commit_sha"):
             raw_sha = src.get(sha_key)
             if isinstance(raw_sha, str) and raw_sha.strip():
-                candidate_sha = raw_sha.strip()
-                break
-        if candidate_sha:
+                return raw_sha.strip()
+        return ""
+
+    # Establish primary artifact identity from the highest-priority source that declares one.
+    pr_number: int | None = None
+    candidate_sha = ""
+    for src in sources:
+        s_pr = _src_pr(src)
+        s_sha = _src_sha(src)
+        if s_pr is not None or s_sha:
+            pr_number = s_pr
+            candidate_sha = s_sha
             break
+
+    # Filter sources to those compatible with the primary artifact identity (prevent cross-PR contamination).
+    compatible_sources: list[dict[str, Any]] = []
+    for src in sources:
+        s_pr = _src_pr(src)
+        s_sha = _src_sha(src)
+        if pr_number is not None and s_pr is not None and s_pr != pr_number:
+            continue
+        if candidate_sha and s_sha and s_sha != candidate_sha:
+            continue
+        if pr_number is None and s_pr is not None:
+            pr_number = s_pr
+        if not candidate_sha and s_sha:
+            candidate_sha = s_sha
+        compatible_sources.append(src)
+
+    if explicit_verified_flag is False:
+        return {
+            "outcome_verified": False,
+            "retirement_only": True,
+            "pr_number": pr_number,
+            "candidate_sha": candidate_sha,
+            "ci_passed": False,
+            "first_pass_ci": False,
+            "merged": False,
+            "first_pass_merge": False,
+            "verifier_verdict": "",
+            "independent_verifier_passed": False,
+            "verified_pass": False,
+            "reward_scalar": 0.0,
+            "verified_non_pr_outcome": False,
+        }
 
     ci_passed: bool | None = None
-    for src in sources:
-        for key in ("ci_passed", "first_pass_ci"):
-            if key in src and isinstance(src[key], bool):
-                ci_passed = src[key]
-                break
-        if ci_passed is not None:
-            break
+    explicit_first_pass_ci: bool | None = None
+    for src in compatible_sources:
+        if ci_passed is None and "ci_passed" in src and isinstance(src["ci_passed"], bool):
+            ci_passed = src["ci_passed"]
+        if explicit_first_pass_ci is None and "first_pass_ci" in src and isinstance(src["first_pass_ci"], bool):
+            explicit_first_pass_ci = src["first_pass_ci"]
+    if ci_passed is None and explicit_first_pass_ci is not None:
+        ci_passed = explicit_first_pass_ci
 
     merged: bool | None = None
-    for src in sources:
-        for key in ("merged", "first_pass_merge"):
-            if key in src and isinstance(src[key], bool):
-                merged = src[key]
-                break
-        if merged is not None:
-            break
+    explicit_first_pass_merge: bool | None = None
+    for src in compatible_sources:
+        if merged is None and "merged" in src and isinstance(src["merged"], bool):
+            merged = src["merged"]
+        if explicit_first_pass_merge is None and "first_pass_merge" in src and isinstance(src["first_pass_merge"], bool):
+            explicit_first_pass_merge = src["first_pass_merge"]
+    if merged is None and explicit_first_pass_merge is not None:
+        merged = explicit_first_pass_merge
 
     verifier_verdict = ""
-    for src in sources:
+    for src in compatible_sources:
         raw_v = src.get("verifier_verdict")
         if isinstance(raw_v, str) and raw_v.strip().upper() in {"PASS", "FAIL"}:
             verifier_verdict = raw_v.strip().upper()
             break
 
     independent_verifier_passed: bool | None = None
-    for src in sources:
+    for src in compatible_sources:
         if "independent_verifier_passed" in src and isinstance(src["independent_verifier_passed"], bool):
             independent_verifier_passed = src["independent_verifier_passed"]
             break
@@ -287,7 +343,7 @@ def _extract_verified_outcome_evidence(
         independent_verifier_passed = verifier_verdict == "PASS"
 
     verified_non_pr_outcome = False
-    for src in sources:
+    for src in compatible_sources:
         raw_non_pr = src.get("verified_non_pr_outcome")
         if raw_non_pr is True:
             if verifier_verdict in {"PASS", "FAIL"}:
@@ -334,7 +390,13 @@ def _extract_verified_outcome_evidence(
         }
 
     merged_out = bool(merged is True)
+    first_pass_merge_out = (
+        explicit_first_pass_merge if explicit_first_pass_merge is not None else merged_out
+    )
     ci_out = bool(ci_passed is True)
+    first_pass_ci_out = (
+        explicit_first_pass_ci if explicit_first_pass_ci is not None else ci_out
+    )
     iv_out = bool(independent_verifier_passed is True)
     non_pr_success = (
         verified_non_pr_outcome
@@ -350,9 +412,9 @@ def _extract_verified_outcome_evidence(
         "pr_number": pr_number,
         "candidate_sha": candidate_sha,
         "ci_passed": ci_out,
-        "first_pass_ci": ci_out,
+        "first_pass_ci": first_pass_ci_out,
         "merged": merged_out,
-        "first_pass_merge": merged_out,
+        "first_pass_merge": first_pass_merge_out,
         "verifier_verdict": verifier_verdict,
         "independent_verifier_passed": iv_out,
         "verified_pass": verified_success,
@@ -391,6 +453,7 @@ def _update_thompson_bandit_on_retire(
 
     bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
     updates = 0
+    persisted_from_ledger = 0
     for rec in shift_records:
         if not bool(rec.get("outcome_verified", False)):
             continue
@@ -401,7 +464,7 @@ def _update_thompson_bandit_on_retire(
         cid_str = str(rec.get("conversation_id") or "").strip()
         if cid_str and cid_str in bandit.ingested_conversation_ids:
             # Already ingested once from tier_outcomes.jsonl during from_ops_dir; do not double-count.
-            updates += 1
+            persisted_from_ledger += 1
             continue
         owned_globs = rec.get("owned_globs")
         repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
@@ -428,7 +491,7 @@ def _update_thompson_bandit_on_retire(
             bandit.ingested_conversation_ids.add(cid_str)
         updates += 1
 
-    if updates == 0:
+    if updates == 0 and persisted_from_ledger == 0:
         return 0
 
     serialized_posteriors: dict[str, dict[str, Any]] = {}
@@ -437,17 +500,18 @@ def _update_thompson_bandit_on_retire(
             g: post.to_dict() for g, post in bucket.items()
         }
 
-    new_obs_count = prev_obs_count + updates
+    total_obs = int(bandit._total_observations)
+    effective_updates = updates if updates > 0 else max(0, total_obs - prev_obs_count)
     payload = {
         "schema_version": "1.0",
         "updated_utc": _utc_now_iso(),
-        "observation_count": new_obs_count,
-        "total_bandit_observations": int(bandit._total_observations),
-        "last_updates": updates,
+        "observation_count": total_obs,
+        "total_bandit_observations": total_obs,
+        "last_updates": effective_updates,
         "posteriors": serialized_posteriors,
     }
     _atomic_write_json_local(state_path, payload)
-    return updates
+    return effective_updates
 
 
 def _update_pareto_bandit_on_retire(
@@ -926,6 +990,27 @@ def _run_post_retire_hooks(
             usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
             latency_s = _extract_latency_s(card, ctx)
             wall_s = float(latency_s) if latency_s is not None else 0.0
+            owned_globs_val = card.get("owned_globs") or ctx.get("owned_globs")
+            try:
+                from fractalpus.routing.thompson_bandit import infer_repo_stack, normalize_complexity_bucket
+
+                repo_stack_val = str(
+                    card.get("repo_stack")
+                    or ctx.get("repo_stack")
+                    or infer_repo_stack(owned_globs=owned_globs_val, cwd=repo_root)
+                )
+                complexity_bucket_val = normalize_complexity_bucket(
+                    card.get("complexity_bucket")
+                    or ctx.get("complexity_bucket")
+                    or card.get("risk_tier")
+                    or ctx.get("risk_tier")
+                    or gear_val
+                )
+            except Exception:
+                repo_stack_val = str(card.get("repo_stack") or ctx.get("repo_stack") or "unknown")
+                complexity_bucket_val = str(
+                    card.get("complexity_bucket") or ctx.get("complexity_bucket") or gear_val or "unknown"
+                )
             toe = ob._emit_retire_tier_outcome(
                 ops_dir=target_ops,
                 conversation_id=cid,
@@ -951,6 +1036,8 @@ def _run_post_retire_hooks(
                 wave_id=resolved_wave_id,
                 reward_scalar=evidence["reward_scalar"],
                 verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
+                complexity_bucket=complexity_bucket_val,
+                repo_stack=repo_stack_val,
             )
             if toe is not None:
                 result["tier_outcomes_emitted"] += 1

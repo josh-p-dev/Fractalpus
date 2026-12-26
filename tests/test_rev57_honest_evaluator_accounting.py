@@ -106,12 +106,14 @@ def test_unverified_retire_without_rollback_never_fabricates_pass_or_inflates_ba
     assert res["thompson_updates"] == 0
     assert res["pareto_bandit_updates"] == 0
 
+    # Unverified administrative retirements MUST NOT pollute tier_outcomes.jsonl
+    # (prevents sleep_engine / pareto_radar / thompson_bandit calibration poisoning).
     tier_rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
-    assert len(tier_rows) == 1
-    row = tier_rows[0]
-    assert row["merged"] is False
-    assert row["first_pass_ci"] is False
-    assert row["independent_verifier_passed"] is False
+    assert tier_rows == []
+
+    audit_rows = _read_jsonl(ops_dir / "retirement_audit.jsonl")
+    assert len(audit_rows) == 1
+    row = audit_rows[0]
     assert row["reward_scalar"] == 0.0
     assert row["outcome_verified"] is False
     assert row["retirement_only"] is True
@@ -135,7 +137,6 @@ def test_unverified_retire_without_rollback_never_fabricates_pass_or_inflates_ba
     # Thompson bandit posterior MUST NOT increase from unverified retirement
     bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
     assert bandit._total_observations == 0
-    assert bandit.quarantined_unverified_rows >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +300,7 @@ def test_gear_recovery_from_routing_ledger_and_unknown_never_falsifies_cruise(
         context={"shifts_dir": str(shifts_dir)},
     )
 
-    rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    rows = _read_jsonl(ops_dir / "retirement_audit.jsonl")
     by_cid = {r["conversation_id"]: r["active_gear"] for r in rows}
     assert by_cid["11111111-2222-4333-8444-555555555551"] == "high"
     assert by_cid["11111111-2222-4333-8444-555555555552"] == "overdrive"
@@ -1012,3 +1013,173 @@ def test_prevention_guard_canary_verified_requires_explicit_canary_not_live_catc
     cons_canary = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=1, organ_ids=["oss_shield"])
     assert rt_canary["organ_scores"]["oss_shield"]["canary_verified"] is True
     assert cons_canary["protected_prevention_guards"][0]["canary_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Astra Round-2 Regression Suite (Cross-PR, Corrections, Context, Parity)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_pr_contamination_and_explicit_outcome_verified_false_veto() -> None:
+    card = {"pr_number": 1, "merged": True, "ci_passed": True, "verifier_verdict": "PASS"}
+    ctx = {"pr_number": 2, "verifier_verdict": "FAIL"}
+    ev = bus_retire._extract_verified_outcome_evidence(card, ctx, False)
+    assert ev["pr_number"] == 2
+    assert ev["merged"] is False
+    assert ev["verified_pass"] is False
+    assert ev["reward_scalar"] == 0.0
+
+    # Explicit outcome_verified=False MUST hard-veto even with merged PR fields
+    ev_veto = bus_retire._extract_verified_outcome_evidence(
+        card, {"outcome_verified": False, "pr_number": 1}, False
+    )
+    assert ev_veto["outcome_verified"] is False
+    assert ev_veto["verified_pass"] is False
+    assert ev_veto["reward_scalar"] == 0.0
+
+    # First-pass CI/merge failures preserved independently when eventual retry passes
+    ev_retry = bus_retire._extract_verified_outcome_evidence(
+        {},
+        {
+            "pr_number": 10,
+            "candidate_sha": "abc999",
+            "first_pass_ci": False,
+            "ci_passed": True,
+            "first_pass_merge": False,
+            "merged": True,
+        },
+        False,
+    )
+    assert ev_retry["ci_passed"] is True
+    assert ev_retry["first_pass_ci"] is False
+    assert ev_retry["merged"] is True
+    assert ev_retry["first_pass_merge"] is False
+    assert ev_retry["reward_scalar"] == 1.0
+
+
+def test_corrected_rollback_supersedes_earlier_success_and_preserves_context(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "ffffffff-1111-4111-8111-111111111111"
+
+    # Initial verified merge on low-complexity python task dispatched on high
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-corr-1",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "complexity_bucket": "low",
+            "owned_globs": ["fractalpus/bus/retire.py"],
+            "pr_number": 4001,
+            "candidate_sha": "sha4001",
+            "ci_passed": True,
+            "merged": True,
+        },
+    )
+    tier_rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    assert tier_rows[0]["complexity_bucket"] == "low"
+    assert tier_rows[0]["repo_stack"] == "python"
+
+    # Later verified rollback for the same conversation MUST supersede the earlier success
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-corr-2",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "complexity_bucket": "low",
+            "owned_globs": ["fractalpus/bus/retire.py"],
+            "rollback_budget": True,
+            "pr_number": 4001,
+            "candidate_sha": "sha4001",
+            "ci_passed": True,
+            "merged": True,
+        },
+    )
+
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit._total_observations == 1
+    sel = bandit.select(
+        level="L2", role="builder", complexity_bucket="low", repo_stack="python", seed=1
+    )
+    assert sel.resolved_backoff_key == "l2|builder|low|python"
+    post = sel.gear_posteriors["high"]
+    assert post["observations"] == 1
+    assert post["alpha"] == bandit.prior_alpha
+    assert post["beta"] == bandit.prior_beta + 1.0
+
+
+def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
+    tmp_path: Path,
+) -> None:
+    # Missing provenance -> BOTH runtime and consolidation reject effective credit
+    ops_dir = tmp_path / ".ops"
+    rows = []
+    for w in ("w1", "w2"):
+        rows.append(
+            {
+                "execution_id": f"e-{w}",
+                "capability_id": "no_prov_organ",
+                "state": "invoked",
+                "detail": {"wave_id": w},
+            }
+        )
+        rows.append(
+            {
+                "execution_id": f"e-{w}",
+                "capability_id": "no_prov_organ",
+                "state": "effective",
+                "detail": {"wave_id": w, "measured_benefit": {"saved_ms": 100.0}},
+            }
+        )
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+    rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
+    cons = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2, organ_ids=["no_prov_organ"])
+    assert rt["organ_scores"]["no_prov_organ"]["effective"] == 0
+    assert rt["organ_scores"]["no_prov_organ"]["compost_candidate"] is True
+    assert "no_prov_organ" in cons["compost_ids"]
+
+    # Fractional tokens, estimate-only tokens, and measured_benefit=None with outer savings MUST be rejected
+    assert has_observed_benefit({"detail": {"tokens_saved": 1.5}}) is False
+    assert has_observed_benefit({"detail": {"tokens_saved_est": 500}}) is False
+    assert has_observed_benefit({"detail": {"measured_benefit": None, "saved_ms": 100.0}}) is False
+
+
+def test_thompson_rejects_pending_verdict_with_receipt_id_and_handles_huge_reward_int(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    _write_jsonl(
+        ops_dir / "tier_outcomes.jsonl",
+        [
+            {
+                "active_gear": "high",
+                "outcome_verified": True,
+                "verified_non_pr_outcome": True,
+                "verifier_verdict": "PENDING",
+                "receipt_id": "rdr-launch-123",
+                "passed": True,
+                "reward_scalar": 1.0,
+            },
+            {
+                "active_gear": "high",
+                "outcome_verified": True,
+                "pr_number": 5001,
+                "commit_sha": "abc5001",
+                "reward_scalar": int("9" * 501),
+            },
+        ],
+    )
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit._total_observations == 0
+    assert bandit.quarantined_unverified_rows == 1

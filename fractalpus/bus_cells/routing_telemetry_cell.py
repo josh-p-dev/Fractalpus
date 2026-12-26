@@ -402,8 +402,10 @@ def _emit_retire_tier_outcome(
     wave_id: str = "",
     reward_scalar: float | None = None,
     verified_non_pr_outcome: bool = False,
+    complexity_bucket: str = "",
+    repo_stack: str = "",
 ) -> dict[str, Any] | None:
-    """Fail-open emit TierOutcomeLedgerEntryV1 to <ops_dir>/tier_outcomes.jsonl."""
+    """Fail-open emit verified TierOutcomeLedgerEntryV1 to tier_outcomes.jsonl, or administrative audit to retirement_audit.jsonl."""
     entry_cls = _ob_attr("TierOutcomeLedgerEntryV1", _FALLBACK_TIER_OUTCOME_LEDGER_ENTRY_V1)
     emit_fn = _ob_attr("emit_tier_outcome_entry", _FALLBACK_EMIT_TIER_OUTCOME_ENTRY)
     if entry_cls is None or emit_fn is None:
@@ -419,28 +421,53 @@ def _emit_retire_tier_outcome(
         eff_verdict = str(verifier_verdict or "").strip().upper()
 
         if not outcome_verified:
-            eff_first_pass_ci = False
-            eff_merged = False
-            eff_independent_verifier = False
-            eff_reward = 0.0
-            eff_cost_per_merged = 0.0
             eff_retirement_only = True if retirement_only is None else bool(retirement_only)
+            audit_record = {
+                "schema_version": "1.0",
+                "entry_id": f"ret-{uuid.uuid4().hex[:16]}",
+                "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "receipt_id": str(receipt_id or ""),
+                "conversation_id": str(conversation_id or ""),
+                "budget_reservation_id": str(budget_reservation_id or ""),
+                "pr_number": eff_pr,
+                "commit_sha": eff_sha,
+                "candidate_sha": eff_sha,
+                "active_gear": eff_gear,
+                "model": str(model or ""),
+                "level": str(level or ""),
+                "role": str(role or ""),
+                "complexity_bucket": str(complexity_bucket or ""),
+                "repo_stack": str(repo_stack or ""),
+                "wall_seconds": float(wall_seconds or 0.0),
+                "actual_usd": usd_val,
+                "outcome_verified": False,
+                "retirement_only": eff_retirement_only,
+                "wave_id": str(wave_id or ""),
+                "verifier_verdict": eff_verdict,
+                "reward_scalar": 0.0,
+                "verified_non_pr_outcome": False,
+            }
+            audit_path = ops_dir / "retirement_audit.jsonl"
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(audit_record, sort_keys=True) + "\n")
+            return audit_record
+
+        eff_first_pass_ci = bool(first_pass_ci is True)
+        eff_merged = bool(merged is True)
+        eff_independent_verifier = bool(independent_verifier_passed is True)
+        if reward_scalar is not None:
+            eff_reward = float(reward_scalar)
         else:
-            eff_first_pass_ci = bool(first_pass_ci is True)
-            eff_merged = bool(merged is True)
-            eff_independent_verifier = bool(independent_verifier_passed is True)
-            if reward_scalar is not None:
-                eff_reward = float(reward_scalar)
-            else:
-                non_pr_ok = (
-                    bool(verified_non_pr_outcome)
-                    and first_pass_ci is not False
-                    and eff_verdict != "FAIL"
-                    and independent_verifier_passed is not False
-                )
-                eff_reward = 1.0 if ((not eff_rolled_back) and (eff_merged or non_pr_ok)) else 0.0
-            eff_cost_per_merged = usd_val if eff_merged else 0.0
-            eff_retirement_only = False if retirement_only is None else bool(retirement_only)
+            non_pr_ok = (
+                bool(verified_non_pr_outcome)
+                and first_pass_ci is not False
+                and eff_verdict != "FAIL"
+                and independent_verifier_passed is not False
+            )
+            eff_reward = 1.0 if ((not eff_rolled_back) and (eff_merged or non_pr_ok)) else 0.0
+        eff_cost_per_merged = usd_val if eff_merged else 0.0
+        eff_retirement_only = False if retirement_only is None else bool(retirement_only)
 
         entry = entry_cls(
             schema_version="1.0",
@@ -464,13 +491,15 @@ def _emit_retire_tier_outcome(
             reward_scalar=eff_reward,
         )
         extra_fields = {
-            "outcome_verified": bool(outcome_verified),
+            "outcome_verified": True,
             "wave_id": str(wave_id or ""),
             "candidate_sha": eff_sha,
             "verifier_verdict": eff_verdict,
             "independent_verifier_passed": eff_independent_verifier,
             "retirement_only": eff_retirement_only,
             "verified_non_pr_outcome": bool(verified_non_pr_outcome),
+            "complexity_bucket": str(complexity_bucket or ""),
+            "repo_stack": str(repo_stack or ""),
         }
         wrapped_entry: Any = (
             _ExtendedTierOutcomeEntry(entry, extra_fields)

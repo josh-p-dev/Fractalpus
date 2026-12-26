@@ -81,12 +81,6 @@ _OBSERVED_BENEFIT_NUMERIC_KEYS: tuple[str, ...] = (
     "collisions_prevented",
     "lanes_reordered",
     "lanes_shattered",
-    "saved_ms",
-    "ms_saved",
-    "tokens_saved",
-    "tokens_saved_est",
-    "usd_saved",
-    "cost_saved_usd",
     "skills_activated",
     "samples_ingested",
     "worktrees_pruned",
@@ -1689,12 +1683,13 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
         return False
     if observed_savings(rec):
         return True
+    has_explicit_measured_key = any("measured_benefit" in src for src in sources)
     measured_dicts = [
         src["measured_benefit"]
         for src in sources
         if "measured_benefit" in src and isinstance(src.get("measured_benefit"), Mapping)
     ]
-    if measured_dicts:
+    if has_explicit_measured_key:
         for measured in measured_dicts:
             if measured.get("estimated") or measured.get("is_estimate"):
                 continue

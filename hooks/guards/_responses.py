@@ -14,21 +14,41 @@ def _build_pre_invocation_pulse(
     pulse_msg: str = "",
     *,
     sniper_max_files: int = 10,
+    zone: str = "GREEN",
+    zone_reason: str = "",
 ) -> str:
     """Return a crisp single-line PreInvocation pulse (zero newlines)."""
     cap = max(1, int(sniper_max_files))
+    norm_zone = str(zone or "GREEN").strip().upper()
+    if norm_zone not in ("GREEN", "YELLOW", "RED"):
+        norm_zone = "UNKNOWN"
+    clean_reason = " ".join(str(zone_reason or "").splitlines()).strip()
+    if norm_zone == "RED":
+        zone_tag = f"RED ({clean_reason})" if clean_reason else "RED"
+        action_prefix = "ROTATE IMMEDIATELY via /shift-handoff"
+    elif norm_zone == "YELLOW":
+        zone_tag = f"YELLOW ({clean_reason})" if clean_reason else "YELLOW"
+        action_prefix = "prepare /shift-handoff"
+    else:
+        zone_tag = norm_zone
+        action_prefix = ""
+
     if level == "L0":
-        base = "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
+        tail = "delegate via fractalpus bus launch-one --level L1"
     elif level == "L1":
-        base = (
-            f"[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >={cap + 1} files: launch-one --level L2 | "
+        tail = (
+            f">={cap + 1} files: launch-one --level L2 | "
             f"1-{cap} files: launch-sniper --sniper-file <f>"
         )
     else:
-        base = (
-            f"[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >={cap + 1} files: launch-one --level L3 | "
+        tail = (
+            f">={cap + 1} files: launch-one --level L3 | "
             f"1-{cap} files: launch-sniper --sniper-file <f>"
         )
+    if action_prefix:
+        base = f"[FRACTAL-TOPOLOGY GUARD] {level} | {zone_tag} | {action_prefix} | {tail}"
+    else:
+        base = f"[FRACTAL-TOPOLOGY GUARD] {level} | {zone_tag} | {tail}"
     clean_pulse = " ".join(pulse_msg.splitlines()).strip() if pulse_msg else ""
     return f"{base} | {clean_pulse}" if clean_pulse else base
 

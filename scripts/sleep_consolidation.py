@@ -7,6 +7,7 @@ import argparse
 from collections.abc import Sequence
 import contextlib
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -44,12 +45,10 @@ def _load_checkout_module(
     *,
     search_locations: list[str] | None = None,
 ) -> Any:
-    """Load a checkout module or package via spec_from_file_location."""
+    """Load a checkout module or package via spec_from_file_location if absent."""
     existing = sys.modules.get(module_name)
     if existing is not None:
-        existing_file = getattr(existing, "__file__", None)
-        if existing_file and Path(existing_file).resolve() == file_path.resolve():
-            return existing
+        return existing
     spec = importlib.util.spec_from_file_location(
         module_name,
         str(file_path),
@@ -58,130 +57,49 @@ def _load_checkout_module(
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load {module_name} from {file_path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+    if module_name not in sys.modules:
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get(module_name) is module:
+                sys.modules.pop(module_name, None)
+            raise
+    return sys.modules[module_name]
 
 
 def _load_checkout_modules() -> tuple[Any, Any, Any]:
-    """Prefer sibling checkout sleep_engine + autophagy without mutating sys.path."""
-    repo_root = Path(__file__).resolve().parent.parent
-    pkg_dir = repo_root / "fractalpus"
-    consol_dir = pkg_dir / "consolidation"
-    pkg_init = pkg_dir / "__init__.py"
-    consol_init = consol_dir / "__init__.py"
+    """Load ``fractalpus.consolidation.sleep_engine`` + ``autophagy`` without wiping ``sys.modules``."""
     engine_name = "fractalpus.consolidation.sleep_engine"
-    engine_path = consol_dir / "sleep_engine.py"
     autophagy_name = "fractalpus.consolidation.autophagy"
-    autophagy_path = consol_dir / "autophagy.py"
 
-    if not (engine_path.is_file() and pkg_init.is_file() and consol_init.is_file()):
-        from fractalpus.consolidation import sleep_engine as installed_engine
-        from fractalpus.consolidation.autophagy import (
-            run_autophagy_sweep as installed_sweep,
-        )
-
-        return installed_engine, installed_engine.main, installed_sweep
-
-    pkg_dir_resolved = pkg_dir.resolve()
-    consol_dir_resolved = consol_dir.resolve()
-    engine_path_resolved = engine_path.resolve()
-    autophagy_path_resolved = autophagy_path.resolve()
-
-    existing_pkg = sys.modules.get("fractalpus")
-    existing_engine = sys.modules.get(engine_name)
-    existing_autophagy = sys.modules.get(autophagy_name)
-    if (
-        existing_pkg is not None
-        and _is_module_under(existing_pkg, pkg_dir_resolved)
-        and existing_engine is not None
-        and _is_module_under(existing_engine, consol_dir_resolved)
-        and (
-            not autophagy_path.is_file()
-            or (
-                existing_autophagy is not None
-                and _is_module_under(existing_autophagy, consol_dir_resolved)
-            )
-        )
-    ):
-        engine_file = getattr(existing_engine, "__file__", None)
-        autophagy_file = getattr(existing_autophagy, "__file__", None) if existing_autophagy else None
-        if (
-            engine_file
-            and Path(engine_file).resolve() == engine_path_resolved
-            and (
-                not autophagy_path.is_file()
-                or (autophagy_file and Path(autophagy_file).resolve() == autophagy_path_resolved)
-            )
-        ):
-            sweep_fn = (
-                existing_autophagy.run_autophagy_sweep
-                if existing_autophagy is not None
-                else None
-            )
-            return existing_engine, existing_engine.main, sweep_fn
-
-    saved_modules: dict[str, Any] = {
-        name: mod
-        for name, mod in list(sys.modules.items())
-        if name == "fractalpus" or name.startswith("fractalpus.")
-    }
-    try:
-        if existing_pkg is None or not _is_module_under(existing_pkg, pkg_dir_resolved):
-            for name in list(saved_modules.keys()):
-                sys.modules.pop(name, None)
-
-        if "fractalpus" not in sys.modules:
+    if "fractalpus" not in sys.modules:
+        repo_root = Path(__file__).resolve().parent.parent
+        pkg_dir = repo_root / "fractalpus"
+        consol_dir = pkg_dir / "consolidation"
+        pkg_init = pkg_dir / "__init__.py"
+        consol_init = consol_dir / "__init__.py"
+        if pkg_init.is_file() and consol_init.is_file():
             _load_checkout_module(
                 "fractalpus",
                 pkg_init,
                 search_locations=[str(pkg_dir)],
             )
-
-        existing_consol = sys.modules.get("fractalpus.consolidation")
-        if existing_consol is None or not _is_module_under(existing_consol, consol_dir_resolved):
-            for name in list(sys.modules.keys()):
-                if name == "fractalpus.consolidation" or name.startswith(
-                    "fractalpus.consolidation."
-                ):
-                    sys.modules.pop(name, None)
             _load_checkout_module(
                 "fractalpus.consolidation",
                 consol_init,
                 search_locations=[str(consol_dir)],
             )
 
-        engine_mod = sys.modules.get(engine_name)
-        engine_file = getattr(engine_mod, "__file__", None) if engine_mod is not None else None
-        if not engine_file or Path(engine_file).resolve() != engine_path_resolved:
-            engine_mod = _load_checkout_module(engine_name, engine_path)
+    engine_mod = importlib.import_module(engine_name)
+    sweep_fn: Any = None
+    try:
+        autophagy_mod = importlib.import_module(autophagy_name)
+        sweep_fn = autophagy_mod.run_autophagy_sweep
+    except ImportError:
+        sweep_fn = None
 
-        sweep_fn: Any = None
-        if autophagy_path.is_file():
-            autophagy_mod = sys.modules.get(autophagy_name)
-            autophagy_file = (
-                getattr(autophagy_mod, "__file__", None) if autophagy_mod is not None else None
-            )
-            if not autophagy_file or Path(autophagy_file).resolve() != autophagy_path_resolved:
-                autophagy_mod = _load_checkout_module(autophagy_name, autophagy_path)
-            sweep_fn = autophagy_mod.run_autophagy_sweep
-        else:
-            try:
-                from fractalpus.consolidation.autophagy import (
-                    run_autophagy_sweep as installed_sweep,
-                )
-
-                sweep_fn = installed_sweep
-            except ImportError:
-                sweep_fn = None
-
-        return engine_mod, engine_mod.main, sweep_fn
-    except Exception:
-        for name in list(sys.modules.keys()):
-            if name == "fractalpus" or name.startswith("fractalpus."):
-                sys.modules.pop(name, None)
-        sys.modules.update(saved_modules)
-        raise
+    return engine_mod, engine_mod.main, sweep_fn
 
 
 sleep_engine, sleep_engine_main, run_autophagy_sweep = _load_checkout_modules()

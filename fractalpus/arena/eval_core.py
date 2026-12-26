@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import importlib.util
 import json
 import math
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
@@ -238,37 +240,63 @@ def _is_module_within(mod: ModuleType, expected_dir: Path) -> bool:
     return False
 
 
-def _restore_fractalpus_modules(snapshot: dict[str, ModuleType]) -> None:
-    """Restore snapshotted ``fractalpus`` entries in ``sys.modules``."""
-    for name in list(sys.modules):
-        if name == "fractalpus" or name.startswith("fractalpus."):
-            sys.modules.pop(name, None)
-    sys.modules.update(snapshot)
+_ISOLATED_LOAD_LOCK = threading.RLock()
 
 
 def _load_package_from_dir(pkg_name: str, pkg_dir: Path) -> ModuleType:
-    """Load a package (or synthetic namespace package) from ``pkg_dir``."""
+    """Load a package (or synthetic namespace package) from ``pkg_dir`` if absent."""
     existing = sys.modules.get(pkg_name)
-    if existing is not None and _is_module_within(existing, pkg_dir):
+    if existing is not None:
         return existing
-    init_py = pkg_dir / "__init__.py"
-    if init_py.is_file():
-        spec = importlib.util.spec_from_file_location(
-            pkg_name,
-            init_py,
-            submodule_search_locations=[str(pkg_dir)],
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not load package {pkg_name} from {init_py}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[pkg_name] = module
-        spec.loader.exec_module(module)
-        return module
-    pkg = ModuleType(pkg_name)
-    pkg.__path__ = [str(pkg_dir)]
-    pkg.__package__ = pkg_name
-    sys.modules[pkg_name] = pkg
-    return pkg
+    with _ISOLATED_LOAD_LOCK:
+        existing = sys.modules.get(pkg_name)
+        if existing is not None:
+            return existing
+        init_py = pkg_dir / "__init__.py"
+        if init_py.is_file():
+            spec = importlib.util.spec_from_file_location(
+                pkg_name,
+                init_py,
+                submodule_search_locations=[str(pkg_dir)],
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not load package {pkg_name} from {init_py}")
+            module = importlib.util.module_from_spec(spec)
+            if pkg_name not in sys.modules:
+                sys.modules[pkg_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if sys.modules.get(pkg_name) is module:
+                        sys.modules.pop(pkg_name, None)
+                    raise
+            return sys.modules[pkg_name]
+        pkg = ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]
+        pkg.__package__ = pkg_name
+        return sys.modules.setdefault(pkg_name, pkg)
+
+
+def _load_isolated_arena_module(
+    mod_name: str, pkg_dir: Path, arena_dir: Path
+) -> ModuleType:
+    """Load ``mod_name`` in an isolated synthetic namespace without touching ``fractalpus.*``."""
+    digest = hashlib.sha1(str(pkg_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    synth_root = f"_fractalpus_local_{digest}"
+    synth_arena = f"{synth_root}.arena"
+    with _ISOLATED_LOAD_LOCK:
+        if synth_root not in sys.modules:
+            root_pkg = ModuleType(synth_root)
+            root_pkg.__path__ = [str(pkg_dir)]
+            root_pkg.__package__ = synth_root
+            sys.modules.setdefault(synth_root, root_pkg)
+        if synth_arena not in sys.modules:
+            arena_pkg = ModuleType(synth_arena)
+            arena_pkg.__path__ = [str(arena_dir)]
+            arena_pkg.__package__ = synth_arena
+            sys.modules.setdefault(synth_arena, arena_pkg)
+            setattr(sys.modules[synth_root], "arena", sys.modules[synth_arena])
+    return importlib.import_module(f"{synth_arena}.{mod_name}")
 
 
 def load_local_arena_module(
@@ -276,9 +304,10 @@ def load_local_arena_module(
 ) -> ModuleType:
     """Load ``fractalpus.arena.<mod_name>`` from ``<repo_root>/fractalpus/arena/``.
 
-    Uses a snapshot-and-restore guard so standalone CLI invocations work even
-    when ``PYTHONPATH=""`` or a foreign ``fractalpus`` package is already in
-    ``sys.modules``.
+    Never evicts or overwrites live global ``sys.modules["fractalpus.*"]`` entries.
+    When an explicit foreign ``repo_root`` is supplied while a different
+    ``fractalpus`` package is already loaded, the target module is loaded under
+    an isolated synthetic package namespace.
     """
     full_name = f"fractalpus.arena.{mod_name}"
     resolved_root = (
@@ -293,69 +322,13 @@ def load_local_arena_module(
         raise ModuleNotFoundError(f"No module named {full_name!r}", name=full_name)
 
     existing_root = sys.modules.get("fractalpus")
-    existing_arena = sys.modules.get("fractalpus.arena")
-    existing_mod = sys.modules.get(full_name)
-    if (
-        existing_root is not None
-        and _is_module_within(existing_root, pkg_dir)
-        and existing_arena is not None
-        and _is_module_within(existing_arena, arena_dir)
-        and existing_mod is not None
-        and _is_module_within(existing_mod, arena_dir)
-    ):
-        return existing_mod
+    if existing_root is not None:
+        if _is_module_within(existing_root, pkg_dir) or repo_root is None:
+            return importlib.import_module(full_name)
+        return _load_isolated_arena_module(mod_name, pkg_dir, arena_dir)
 
-    snapshot: dict[str, ModuleType] = {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name == "fractalpus" or name.startswith("fractalpus.")
-    }
-    restore_arena_attr = False
-    had_arena_attr = False
-    old_arena_attr: object = None
-    try:
-        if existing_root is None or not _is_module_within(existing_root, pkg_dir):
-            for name in list(sys.modules):
-                if name == "fractalpus" or name.startswith("fractalpus."):
-                    sys.modules.pop(name, None)
-            root_pkg = _load_package_from_dir("fractalpus", pkg_dir)
-        else:
-            root_pkg = existing_root
-            restore_arena_attr = True
-            had_arena_attr = hasattr(root_pkg, "arena")
-            old_arena_attr = getattr(root_pkg, "arena", None)
-
-        arena_now = sys.modules.get("fractalpus.arena")
-        if arena_now is None or not _is_module_within(arena_now, arena_dir):
-            for name in list(sys.modules):
-                if name == "fractalpus.arena" or name.startswith("fractalpus.arena."):
-                    sys.modules.pop(name, None)
-            arena_pkg = _load_package_from_dir("fractalpus.arena", arena_dir)
-            setattr(root_pkg, "arena", arena_pkg)
-        else:
-            arena_pkg = arena_now
-
-        loaded = sys.modules.get(full_name)
-        if loaded is not None and _is_module_within(loaded, arena_dir):
-            setattr(arena_pkg, mod_name, loaded)
-            return loaded
-
-        spec = importlib.util.spec_from_file_location(full_name, target)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not load module {full_name} from {target}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[full_name] = module
-        spec.loader.exec_module(module)
-        setattr(arena_pkg, mod_name, module)
-        return module
-    except BaseException:
-        _restore_fractalpus_modules(snapshot)
-        if restore_arena_attr and existing_root is not None:
-            if had_arena_attr:
-                setattr(existing_root, "arena", old_arena_attr)
-            else:
-                try:
-                    delattr(existing_root, "arena")
-                except AttributeError:
-                    pass
-        raise
+    root_pkg = _load_package_from_dir("fractalpus", pkg_dir)
+    arena_pkg = _load_package_from_dir("fractalpus.arena", arena_dir)
+    if not hasattr(root_pkg, "arena"):
+        setattr(root_pkg, "arena", arena_pkg)
+    return importlib.import_module(full_name)

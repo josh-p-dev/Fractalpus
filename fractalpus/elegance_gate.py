@@ -6,8 +6,17 @@ import ast
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
+
+__all__ = [
+    "analyze_file_elegance",
+    "analyze_source_elegance",
+    "check_elegance_regression",
+    "audit_changed_elegance",
+    "main",
+]
 
 _CONTROL_FLOW_NODES = (
     ast.If,
@@ -49,7 +58,7 @@ def _compute_score(p1_count: int, p2_count: int) -> int:
 
 
 def _build_report(
-    path: Path,
+    path: Path | str,
     findings: list[dict[str, Any]],
     metrics: dict[str, int],
 ) -> dict[str, Any]:
@@ -214,53 +223,54 @@ def _check_function_node(
     return findings, func_len, depth
 
 
-def analyze_file_elegance(
-    path: Path,
+def _empty_metrics(line_count: int = 0) -> dict[str, int]:
+    return {
+        "func_count": 0,
+        "class_count": 0,
+        "line_count": line_count,
+        "max_nesting": 0,
+        "max_func_lines": 0,
+    }
+
+
+def _p1_signature(finding: dict[str, Any]) -> tuple[str, ...]:
+    symbol = str(finding["symbol"])
+    rule = str(finding["rule"])
+    if symbol in ("<file>", "<module>"):
+        return (rule, symbol, str(finding["message"]))
+    return (rule, symbol)
+
+
+def analyze_source_elegance(
+    source: str,
+    path: str = "<memory>",
     *,
     max_func_lines: int = 60,
     max_nesting: int = 4,
     min_dup_lines: int = 5,
 ) -> dict[str, Any]:
-    """Analyze a single Python file for AST elegance and structural issues.
+    """Analyze Python source code in memory for AST elegance and structural issues.
 
-    Handles missing files, non-UTF-8 encodings, and syntax errors gracefully by
-    returning a structured finding instead of raising.
+    Handles syntax errors gracefully by returning a structured P1 finding instead
+    of raising.
     """
-    file_path = Path(path)
-    empty_metrics = {
-        "func_count": 0,
-        "class_count": 0,
-        "line_count": 0,
-        "max_nesting": 0,
-        "max_func_lines": 0,
-    }
-
-    if not file_path.is_file():
-        return _build_report(
-            file_path,
-            [_make_finding("p1", "missing_file", "<file>", 1, f"File does not exist: {file_path}", "Ensure the path exists before running the elegance gate.")],
-            empty_metrics,
-        )
-
-    try:
-        source = file_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return _build_report(
-            file_path,
-            [_make_finding("p1", "read_error", "<file>", 1, f"Unable to read UTF-8 source: {exc}", "Save the file as valid UTF-8 text.")],
-            empty_metrics,
-        )
-
     source_lines = source.splitlines()
     try:
-        tree = ast.parse(source, filename=str(file_path))
+        tree = ast.parse(source, filename=path)
     except SyntaxError as exc:
-        metrics = dict(empty_metrics)
-        metrics["line_count"] = len(source_lines)
         return _build_report(
-            file_path,
-            [_make_finding("p1", "syntax_error", "<file>", exc.lineno or 1, f"SyntaxError: {exc.msg}", "Fix the syntax error so AST analysis can proceed.")],
-            metrics,
+            path,
+            [
+                _make_finding(
+                    "p1",
+                    "syntax_error",
+                    "<file>",
+                    exc.lineno or 1,
+                    f"SyntaxError: {exc.msg}",
+                    "Fix the syntax error so AST analysis can proceed.",
+                )
+            ],
+            _empty_metrics(len(source_lines)),
         )
 
     findings: list[dict[str, Any]] = []
@@ -280,7 +290,7 @@ def analyze_file_elegance(
 
     findings.extend(_find_duplicate_blocks(source_lines, min_dup_lines))
     return _build_report(
-        file_path,
+        path,
         findings,
         {
             "func_count": func_count,
@@ -289,6 +299,94 @@ def analyze_file_elegance(
             "max_nesting": file_max_nesting,
             "max_func_lines": file_max_func_lines,
         },
+    )
+
+
+def check_elegance_regression(
+    before_source: str | None, after_source: str, path: str = "<memory>", *,
+    max_func_lines: int = 60, max_nesting: int = 4, min_dup_lines: int = 5,
+) -> dict[str, Any]:
+    """Compare before/after Python source to detect newly introduced P1 violations.
+
+    Pre-existing P1 findings in unchanged functions are subtracted using multiset
+    difference so legacy debt does not trigger false regressions.
+    """
+    opts = {
+        "max_func_lines": max_func_lines,
+        "max_nesting": max_nesting,
+        "min_dup_lines": min_dup_lines,
+    }
+    after_report = analyze_source_elegance(after_source, path, **opts)
+    after_p1 = [f for f in after_report["findings"] if f["severity"] == "p1"]
+
+    if before_source is None:
+        before_p1_count = 0
+        before_score = 100
+        new_p1_findings = after_p1
+    else:
+        before_report = analyze_source_elegance(before_source, path, **opts)
+        before_p1_count = before_report["p1_count"]
+        before_score = before_report["elegance_score"]
+        before_counts = Counter(
+            _p1_signature(f) for f in before_report["findings"] if f["severity"] == "p1"
+        )
+        remaining = Counter(_p1_signature(f) for f in after_p1) - before_counts
+        new_p1_findings = []
+        for finding in after_p1:
+            sig = _p1_signature(finding)
+            if remaining[sig] > 0:
+                new_p1_findings.append(finding)
+                remaining[sig] -= 1
+
+    return {
+        "ok": len(new_p1_findings) == 0,
+        "new_p1_count": len(new_p1_findings),
+        "before_p1_count": before_p1_count,
+        "after_p1_count": after_report["p1_count"],
+        "before_score": before_score,
+        "after_score": after_report["elegance_score"],
+        "score_delta": after_report["elegance_score"] - before_score,
+        "new_p1_findings": new_p1_findings,
+        "after_report": after_report,
+    }
+
+
+def analyze_file_elegance(
+    path: Path,
+    *,
+    max_func_lines: int = 60,
+    max_nesting: int = 4,
+    min_dup_lines: int = 5,
+) -> dict[str, Any]:
+    """Analyze a single Python file for AST elegance and structural issues.
+
+    Handles missing files, non-UTF-8 encodings, and syntax errors gracefully by
+    returning a structured finding instead of raising.
+    """
+    file_path = Path(path)
+
+    if not file_path.is_file():
+        return _build_report(
+            file_path,
+            [_make_finding("p1", "missing_file", "<file>", 1, f"File does not exist: {file_path}", "Ensure the path exists before running the elegance gate.")],
+            _empty_metrics(),
+        )
+
+    try:
+        source = file_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _build_report(
+            file_path,
+            [_make_finding("p1", "read_error", "<file>", 1, f"Unable to read UTF-8 source: {exc}", "Save the file as valid UTF-8 text.")],
+            _empty_metrics(),
+        )
+
+    return analyze_source_elegance(
+        source,
+        str(file_path),
+        max_func_lines=max_func_lines,
+        max_nesting=max_nesting,
+        min_dup_lines=min_dup_lines,
     )
 
 
@@ -307,6 +405,8 @@ def _discover_changed_py_files(repo_root: Path) -> tuple[list[Path], list[str]]:
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=15,
             )

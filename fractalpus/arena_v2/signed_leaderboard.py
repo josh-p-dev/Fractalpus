@@ -10,6 +10,7 @@ release-over-release regressions honestly, and ingests ``singularity_arena``
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -18,11 +19,17 @@ import os
 import re
 import statistics
 import tempfile
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from fractalpus.arena_v2.evalue_gate_v2 import (
     GateDecision,
@@ -40,6 +47,10 @@ GENESIS_HASH = "GENESIS"
 SCHEMA_VERSION = "1.0"
 DEFAULT_LEDGER_FILENAME = "pareto_leaderboard.jsonl"
 HMAC_ENV_VAR = "FRACTALPUS_LEADERBOARD_HMAC_KEY"
+_LOCK_TIMEOUT_SEC = 10.0
+_LOCK_POLL_INTERVAL_SEC = 0.02
+_REPLACE_MAX_RETRIES = 6
+_REPLACE_BASE_DELAY_SEC = 0.02
 
 _SEMVER_RE = re.compile(
     r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
@@ -101,10 +112,175 @@ def _resolve_signing_key(signing_key: str | None) -> str | None:
 
 
 def _validate_finite(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool: {value!r}")
     fval = float(value)
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite, got {value!r}")
     return fval
+
+
+def _lock_file_handle(handle: Any, timeout_sec: float = _LOCK_TIMEOUT_SEC) -> None:
+    """Acquire an exclusive cross-platform lock on an open binary file handle."""
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    handle.seek(0)
+    if os.name != "nt":
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out acquiring leaderboard lock after {timeout_sec:.1f}s"
+                )
+            time.sleep(_LOCK_POLL_INTERVAL_SEC)
+
+
+def _unlock_file_handle(handle: Any) -> None:
+    """Release an exclusive cross-platform lock on an open binary file handle."""
+    if os.name == "nt":
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _replace_with_retry(src: str, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src`` with bounded retries on Windows."""
+    for attempt in range(_REPLACE_MAX_RETRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 >= _REPLACE_MAX_RETRIES:
+                raise
+            time.sleep(_REPLACE_BASE_DELAY_SEC * (attempt + 1))
+
+
+def _sign_draft(
+    draft: SignedLeaderboardEntry,
+    signing_key: str | None,
+) -> SignedLeaderboardEntry:
+    """Compute SHA-256 entry hash and optional HMAC-SHA256 for a draft entry."""
+    entry_hash = draft.compute_entry_hash()
+    resolved_key = _resolve_signing_key(signing_key)
+    with_hash = SignedLeaderboardEntry(
+        entry_index=draft.entry_index,
+        release_tag=draft.release_tag,
+        commit_sha=draft.commit_sha,
+        recorded_utc=draft.recorded_utc,
+        metrics=draft.metrics,
+        evidence_sha256=draft.evidence_sha256,
+        evidence_class=draft.evidence_class,
+        prev_hash=draft.prev_hash,
+        entry_hash=entry_hash,
+        hmac_sha256=None,
+    )
+    if resolved_key is None:
+        return with_hash
+    return SignedLeaderboardEntry(
+        entry_index=with_hash.entry_index,
+        release_tag=with_hash.release_tag,
+        commit_sha=with_hash.commit_sha,
+        recorded_utc=with_hash.recorded_utc,
+        metrics=with_hash.metrics,
+        evidence_sha256=with_hash.evidence_sha256,
+        evidence_class=with_hash.evidence_class,
+        prev_hash=with_hash.prev_hash,
+        entry_hash=with_hash.entry_hash,
+        hmac_sha256=with_hash.compute_hmac(resolved_key),
+    )
+
+
+def _check_entry_integrity(
+    idx: int,
+    entry: SignedLeaderboardEntry,
+    expected_prev: str,
+    resolved_key: str | None,
+    require_hmac: bool,
+) -> str | None:
+    """Return an error message if ``entry`` fails chain, hash, or HMAC checks."""
+    if entry.entry_index != idx:
+        return (
+            f"Entry index mismatch at line {idx}: expected {idx}, "
+            f"got {entry.entry_index} (possible deletion, insertion, or reordering)"
+        )
+    if entry.prev_hash != expected_prev:
+        return (
+            f"Chain link broken at index {idx}: expected prev_hash="
+            f"{expected_prev[:12]}..., got {entry.prev_hash[:12]}..."
+        )
+    recomputed_hash = entry.compute_entry_hash()
+    if not hmac.compare_digest(entry.entry_hash, recomputed_hash):
+        return (
+            f"Hash mismatch at index {idx} ({entry.release_tag}): "
+            f"expected {recomputed_hash[:12]}..., got {entry.entry_hash[:12]}..."
+        )
+    if require_hmac and entry.hmac_sha256 is None:
+        return f"Missing required HMAC signature at index {idx} ({entry.release_tag})"
+    if resolved_key is not None and entry.hmac_sha256 is not None:
+        expected_hmac = entry.compute_hmac(resolved_key)
+        if not hmac.compare_digest(entry.hmac_sha256, expected_hmac):
+            return f"HMAC verification failed at index {idx} ({entry.release_tag})"
+    elif require_hmac and resolved_key is None:
+        return (
+            f"HMAC verification required at index {idx} but no signing key was supplied"
+        )
+    return None
+
+
+def _check_holdout_novelty(
+    prev_holdouts: Sequence[MutatedHoldoutInstance] | None,
+    new_holdouts: Sequence[MutatedHoldoutInstance] | None,
+    *,
+    overlap_threshold: float,
+    contamination_auditor: ContaminationAuditor | None,
+    strict_required: bool,
+) -> tuple[bool, float, str | None]:
+    """Evaluate holdout novelty and fail closed when strict checks require holdouts."""
+    has_holdouts = bool(prev_holdouts) and bool(new_holdouts)
+    if not has_holdouts:
+        if strict_required:
+            return (False, 0.0, "missing_holdout_sequences")
+        return (True, 0.0, None)
+    auditor = (
+        contamination_auditor
+        if contamination_auditor is not None
+        else ContaminationAuditor()
+    )
+    overlap: OverlapReport = auditor.measure_overlap(
+        prev_holdouts,  # type: ignore[arg-type]
+        new_holdouts,  # type: ignore[arg-type]
+        threshold=overlap_threshold,
+    )
+    if not overlap.novel:
+        return (False, overlap.max_jaccard, "contamination_overlap_violation")
+    return (True, overlap.max_jaccard, None)
+
+
+def _evaluate_promotion_verdict(
+    *,
+    evalue_verdict: GateVerdictReceipt | None,
+    evalue_gate: MultiMetricEValueGateV2 | None,
+    baseline_metrics: Mapping[str, float] | None,
+    candidate_metrics: Mapping[str, float] | None,
+    critical_checks_ok: bool,
+) -> GateVerdictReceipt:
+    """Resolve the E-Value Gate v2 verdict for a candidate promotion."""
+    if evalue_verdict is not None:
+        return evalue_verdict
+    gate = evalue_gate if evalue_gate is not None else MultiMetricEValueGateV2()
+    if baseline_metrics is not None and candidate_metrics is not None:
+        gate.update_pair(baseline_metrics, candidate_metrics)
+    return gate.evaluate(critical_checks_ok=critical_checks_ok)
 
 
 @dataclass(frozen=True)
@@ -161,12 +337,12 @@ class ReleaseMetrics:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ReleaseMetrics:
         return cls(
-            quality_score=float(data["quality_score"]),
-            median_latency_ms=float(data["median_latency_ms"]),
-            cost_per_task_usd=float(data["cost_per_task_usd"]),
-            effective_parallelism=float(data["effective_parallelism"]),
+            quality_score=data["quality_score"],
+            median_latency_ms=data["median_latency_ms"],
+            cost_per_task_usd=data["cost_per_task_usd"],
+            effective_parallelism=data["effective_parallelism"],
             extra_metrics={
-                str(k): float(v)
+                str(k): _validate_finite(f"extra_metrics[{k!r}]", v)
                 for k, v in dict(data.get("extra_metrics") or {}).items()
             },
         )
@@ -370,6 +546,18 @@ class SignedParetoLeaderboard:
                 ) from exc
         return entries
 
+    @contextlib.contextmanager
+    def _ledger_lock(self) -> Iterator[None]:
+        """Acquire an exclusive cross-platform lock around ledger RMW operations."""
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.ledger_path.parent / f".{self.ledger_path.name}.lock"
+        with open(lock_path, "a+b") as handle:
+            _lock_file_handle(handle)
+            try:
+                yield
+            finally:
+                _unlock_file_handle(handle)
+
     def _persist_entries_atomic(self, entries: list[SignedLeaderboardEntry]) -> None:
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         payload = "".join(_canonical_json(e.to_dict()) + "\n" for e in entries)
@@ -383,13 +571,112 @@ class SignedParetoLeaderboard:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_name, self.ledger_path)
-        except Exception:
-            try:
+            _replace_with_retry(tmp_name, self.ledger_path)
+        except BaseException:
+            if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
-            except OSError:
-                pass
             raise
+
+    def _verify_entries(
+        self,
+        entries: Sequence[SignedLeaderboardEntry],
+        *,
+        signing_key: str | None = None,
+        require_hmac: bool = False,
+    ) -> ChainVerificationReport:
+        """Verify an in-memory sequence of entries without touching disk."""
+        resolved_key = _resolve_signing_key(signing_key)
+        checked_hmac = bool(resolved_key is not None or require_hmac)
+        if not entries:
+            return ChainVerificationReport(
+                valid=True,
+                entry_count=0,
+                head_hash=GENESIS_HASH,
+                offending_index=None,
+                reason="ok (empty ledger)",
+                checked_hmac=checked_hmac,
+            )
+        expected_prev = GENESIS_HASH
+        head_hash = GENESIS_HASH
+        for idx, entry in enumerate(entries):
+            err = _check_entry_integrity(
+                idx,
+                entry,
+                expected_prev,
+                resolved_key,
+                require_hmac,
+            )
+            if err is not None:
+                return ChainVerificationReport(
+                    valid=False,
+                    entry_count=len(entries),
+                    head_hash=head_hash,
+                    offending_index=idx,
+                    reason=err,
+                    checked_hmac=checked_hmac,
+                    errors=(err,),
+                )
+            expected_prev = entry.entry_hash
+            head_hash = entry.entry_hash
+        return ChainVerificationReport(
+            valid=True,
+            entry_count=len(entries),
+            head_hash=head_hash,
+            offending_index=None,
+            reason="ok",
+            checked_hmac=checked_hmac,
+        )
+
+    def _append_entry_locked(
+        self,
+        draft_base: SignedLeaderboardEntry,
+        *,
+        allow_backfill: bool,
+        signing_key: str | None,
+    ) -> tuple[SignedLeaderboardEntry | None, ChainVerificationReport]:
+        """Validate existing chain and candidate entry in-memory before persisting.
+
+        Caller MUST hold ``self._ledger_lock()``.
+        """
+        existing_report = self.verify_chain(signing_key=signing_key)
+        if not existing_report.valid:
+            return (None, existing_report)
+
+        entries = self.load_entries()
+        new_semver = parse_semver(draft_base.release_tag)
+        if entries and not allow_backfill:
+            last_tag = entries[-1].release_tag
+            last_semver = parse_semver(last_tag)
+            if new_semver <= last_semver:
+                raise ValueError(
+                    f"Non-monotonic release_tag {draft_base.release_tag!r} <= previous "
+                    f"{last_tag!r}; pass allow_backfill=True to override."
+                )
+
+        prev_hash = entries[-1].entry_hash if entries else GENESIS_HASH
+        draft = SignedLeaderboardEntry(
+            entry_index=len(entries),
+            release_tag=draft_base.release_tag,
+            commit_sha=draft_base.commit_sha,
+            recorded_utc=draft_base.recorded_utc,
+            metrics=draft_base.metrics,
+            evidence_sha256=draft_base.evidence_sha256,
+            evidence_class=draft_base.evidence_class,
+            prev_hash=prev_hash,
+            entry_hash="",
+            hmac_sha256=None,
+        )
+        final_entry = _sign_draft(draft, signing_key)
+        candidate_entries = [*entries, final_entry]
+        candidate_report = self._verify_entries(
+            candidate_entries,
+            signing_key=signing_key,
+        )
+        if not candidate_report.valid:
+            return (None, candidate_report)
+
+        self._persist_entries_atomic(candidate_entries)
+        return (final_entry, candidate_report)
 
     def append_entry(
         self,
@@ -405,77 +692,32 @@ class SignedParetoLeaderboard:
     ) -> SignedLeaderboardEntry:
         """Append a new signed entry to the hash-chained JSONL ledger.
 
-        Verifies existing chain integrity before appending so a tampered ledger
-        can never silently accept new links. Enforces strictly increasing SemVer
-        unless ``allow_backfill=True``.
+        Verifies existing chain integrity (including HMAC when ``signing_key`` is
+        set) and validates the candidate entry in-memory before persisting.
         """
-        existing_report = self.verify_chain()
-        if not existing_report.valid:
-            raise ValueError(
-                f"Refusing to append to tampered ledger (offending_index="
-                f"{existing_report.offending_index}): {existing_report.reason}"
-            )
-
-        entries = self.load_entries()
-        new_semver = parse_semver(release_tag)
-        if entries and not allow_backfill:
-            last_tag = entries[-1].release_tag
-            last_semver = parse_semver(last_tag)
-            if new_semver <= last_semver:
-                raise ValueError(
-                    f"Non-monotonic release_tag {release_tag!r} <= previous "
-                    f"{last_tag!r}; pass allow_backfill=True to override."
-                )
-
-        prev_hash = entries[-1].entry_hash if entries else GENESIS_HASH
-        entry_index = len(entries)
-        ts = recorded_utc or _utc_now_iso()
-
         draft = SignedLeaderboardEntry(
-            entry_index=entry_index,
+            entry_index=0,
             release_tag=release_tag.strip(),
             commit_sha=commit_sha.strip(),
-            recorded_utc=ts,
+            recorded_utc=recorded_utc or _utc_now_iso(),
             metrics=metrics,
             evidence_sha256=evidence_sha256.strip(),
             evidence_class=evidence_class.strip(),
-            prev_hash=prev_hash,
+            prev_hash=GENESIS_HASH,
             entry_hash="",
             hmac_sha256=None,
         )
-        entry_hash = draft.compute_entry_hash()
-
-        resolved_key = _resolve_signing_key(signing_key)
-        signed_draft = SignedLeaderboardEntry(
-            entry_index=draft.entry_index,
-            release_tag=draft.release_tag,
-            commit_sha=draft.commit_sha,
-            recorded_utc=draft.recorded_utc,
-            metrics=draft.metrics,
-            evidence_sha256=draft.evidence_sha256,
-            evidence_class=draft.evidence_class,
-            prev_hash=draft.prev_hash,
-            entry_hash=entry_hash,
-            hmac_sha256=None,
-        )
-        hmac_sig = (
-            signed_draft.compute_hmac(resolved_key) if resolved_key is not None else None
-        )
-        final_entry = SignedLeaderboardEntry(
-            entry_index=signed_draft.entry_index,
-            release_tag=signed_draft.release_tag,
-            commit_sha=signed_draft.commit_sha,
-            recorded_utc=signed_draft.recorded_utc,
-            metrics=signed_draft.metrics,
-            evidence_sha256=signed_draft.evidence_sha256,
-            evidence_class=signed_draft.evidence_class,
-            prev_hash=signed_draft.prev_hash,
-            entry_hash=signed_draft.entry_hash,
-            hmac_sha256=hmac_sig,
-        )
-
-        entries.append(final_entry)
-        self._persist_entries_atomic(entries)
+        with self._ledger_lock():
+            final_entry, report = self._append_entry_locked(
+                draft,
+                allow_backfill=allow_backfill,
+                signing_key=signing_key,
+            )
+        if final_entry is None:
+            raise ValueError(
+                f"Refusing to append to tampered ledger (offending_index="
+                f"{report.offending_index}): {report.reason}"
+            )
         return final_entry
 
     def append_verified_promotion(
@@ -495,6 +737,7 @@ class SignedParetoLeaderboard:
         contamination_auditor: ContaminationAuditor | None = None,
         critical_checks_ok: bool = True,
         require_evalue_promote: bool = False,
+        require_holdout_novelty: bool = False,
         evidence_class: str = "sandbox_verified",
         recorded_utc: str | None = None,
         allow_backfill: bool = False,
@@ -502,36 +745,23 @@ class SignedParetoLeaderboard:
     ) -> tuple[SignedLeaderboardEntry | None, dict[str, Any]]:
         """Gate a release promotion via E-Value Gate v2 and ContaminationAuditor before appending."""
         release_seed = derive_release_seed(release_tag)
-
-        if evalue_verdict is not None:
-            verdict = evalue_verdict
-        else:
-            gate = (
-                evalue_gate
-                if evalue_gate is not None
-                else MultiMetricEValueGateV2()
-            )
-            if baseline_metrics is not None and candidate_metrics is not None:
-                gate.update_pair(baseline_metrics, candidate_metrics)
-            verdict = gate.evaluate(critical_checks_ok=critical_checks_ok)
-
-        auditor = (
-            contamination_auditor
-            if contamination_auditor is not None
-            else ContaminationAuditor()
+        verdict = _evaluate_promotion_verdict(
+            evalue_verdict=evalue_verdict,
+            evalue_gate=evalue_gate,
+            baseline_metrics=baseline_metrics,
+            candidate_metrics=candidate_metrics,
+            critical_checks_ok=critical_checks_ok,
         )
-        overlap: OverlapReport | None = None
-        if prev_holdouts and new_holdouts:
-            overlap = auditor.measure_overlap(
-                prev_holdouts,
-                new_holdouts,
-                threshold=overlap_threshold,
-            )
-        contamination_novel = True if overlap is None else bool(overlap.novel)
-        overlap_max_jaccard = overlap.max_jaccard if overlap is not None else 0.0
+        strict_holdouts = bool(require_holdout_novelty or require_evalue_promote)
+        contamination_novel, overlap_max_jaccard, holdout_err = _check_holdout_novelty(
+            prev_holdouts,
+            new_holdouts,
+            overlap_threshold=overlap_threshold,
+            contamination_auditor=contamination_auditor,
+            strict_required=strict_holdouts,
+        )
 
-        def _build_report(
-            *,
+        def _report(
             approved: bool,
             reason: str,
             chain_valid: bool | None,
@@ -551,69 +781,33 @@ class SignedParetoLeaderboard:
             }
 
         if verdict.decision == GateDecision.AUTO_REVERT:
-            return (
-                None,
-                _build_report(
-                    approved=False,
-                    reason="evalue_gate_auto_revert",
-                    chain_valid=None,
-                    entry=None,
-                ),
-            )
-
+            return (None, _report(False, "evalue_gate_auto_revert", None, None))
         if require_evalue_promote and verdict.decision != GateDecision.PROMOTE:
-            return (
-                None,
-                _build_report(
-                    approved=False,
-                    reason="evalue_gate_not_promoted",
-                    chain_valid=None,
-                    entry=None,
-                ),
-            )
+            return (None, _report(False, "evalue_gate_not_promoted", None, None))
+        if holdout_err is not None:
+            return (None, _report(False, holdout_err, None, None))
 
-        if not contamination_novel:
-            return (
-                None,
-                _build_report(
-                    approved=False,
-                    reason="contamination_overlap_violation",
-                    chain_valid=None,
-                    entry=None,
-                ),
-            )
-
-        entry = self.append_entry(
-            release_tag=release_tag,
-            commit_sha=commit_sha,
+        draft = SignedLeaderboardEntry(
+            entry_index=0,
+            release_tag=release_tag.strip(),
+            commit_sha=commit_sha.strip(),
+            recorded_utc=recorded_utc or _utc_now_iso(),
             metrics=metrics,
-            evidence_sha256=evidence_sha256,
-            evidence_class=evidence_class,
-            recorded_utc=recorded_utc,
-            allow_backfill=allow_backfill,
-            signing_key=signing_key,
+            evidence_sha256=evidence_sha256.strip(),
+            evidence_class=evidence_class.strip(),
+            prev_hash=GENESIS_HASH,
+            entry_hash="",
+            hmac_sha256=None,
         )
-        chain_report = self.verify_chain(signing_key=signing_key)
-        if not chain_report.valid:
-            return (
-                entry,
-                _build_report(
-                    approved=False,
-                    reason="chain_verification_failed",
-                    chain_valid=chain_report.valid,
-                    entry=entry,
-                ),
+        with self._ledger_lock():
+            entry, chain_report = self._append_entry_locked(
+                draft,
+                allow_backfill=allow_backfill,
+                signing_key=signing_key,
             )
-
-        return (
-            entry,
-            _build_report(
-                approved=True,
-                reason="approved",
-                chain_valid=chain_report.valid,
-                entry=entry,
-            ),
-        )
+        if not chain_report.valid or entry is None:
+            return (None, _report(False, "chain_verification_failed", False, None))
+        return (entry, _report(True, "approved", chain_report.valid, entry))
 
     def verify_chain(
         self,
@@ -623,6 +817,8 @@ class SignedParetoLeaderboard:
     ) -> ChainVerificationReport:
         """Fail-closed cryptographic verification of every link in the ledger."""
         raw_lines = self._read_raw_lines()
+        resolved_key = _resolve_signing_key(signing_key)
+        checked_hmac = bool(resolved_key is not None or require_hmac)
         if not raw_lines:
             return ChainVerificationReport(
                 valid=True,
@@ -630,14 +826,11 @@ class SignedParetoLeaderboard:
                 head_hash=GENESIS_HASH,
                 offending_index=None,
                 reason="ok (empty ledger)",
-                checked_hmac=bool(_resolve_signing_key(signing_key) or require_hmac),
+                checked_hmac=checked_hmac,
             )
 
-        resolved_key = _resolve_signing_key(signing_key)
-        checked_hmac = bool(resolved_key is not None or require_hmac)
         expected_prev = GENESIS_HASH
         head_hash = GENESIS_HASH
-
         for idx, line in enumerate(raw_lines):
             try:
                 raw = json.loads(line)
@@ -655,92 +848,23 @@ class SignedParetoLeaderboard:
                     checked_hmac=checked_hmac,
                     errors=(reason,),
                 )
-
-            if entry.entry_index != idx:
-                reason = (
-                    f"Entry index mismatch at line {idx}: expected {idx}, "
-                    f"got {entry.entry_index} (possible deletion, insertion, or reordering)"
-                )
+            err = _check_entry_integrity(
+                idx,
+                entry,
+                expected_prev,
+                resolved_key,
+                require_hmac,
+            )
+            if err is not None:
                 return ChainVerificationReport(
                     valid=False,
                     entry_count=len(raw_lines),
                     head_hash=head_hash,
                     offending_index=idx,
-                    reason=reason,
+                    reason=err,
                     checked_hmac=checked_hmac,
-                    errors=(reason,),
+                    errors=(err,),
                 )
-
-            if entry.prev_hash != expected_prev:
-                reason = (
-                    f"Chain link broken at index {idx}: expected prev_hash="
-                    f"{expected_prev[:12]}..., got {entry.prev_hash[:12]}..."
-                )
-                return ChainVerificationReport(
-                    valid=False,
-                    entry_count=len(raw_lines),
-                    head_hash=head_hash,
-                    offending_index=idx,
-                    reason=reason,
-                    checked_hmac=checked_hmac,
-                    errors=(reason,),
-                )
-
-            recomputed_hash = entry.compute_entry_hash()
-            if not hmac.compare_digest(entry.entry_hash, recomputed_hash):
-                reason = (
-                    f"Hash mismatch at index {idx} ({entry.release_tag}): "
-                    f"expected {recomputed_hash[:12]}..., got {entry.entry_hash[:12]}..."
-                )
-                return ChainVerificationReport(
-                    valid=False,
-                    entry_count=len(raw_lines),
-                    head_hash=head_hash,
-                    offending_index=idx,
-                    reason=reason,
-                    checked_hmac=checked_hmac,
-                    errors=(reason,),
-                )
-
-            if require_hmac and entry.hmac_sha256 is None:
-                reason = f"Missing required HMAC signature at index {idx} ({entry.release_tag})"
-                return ChainVerificationReport(
-                    valid=False,
-                    entry_count=len(raw_lines),
-                    head_hash=head_hash,
-                    offending_index=idx,
-                    reason=reason,
-                    checked_hmac=True,
-                    errors=(reason,),
-                )
-
-            if resolved_key is not None and entry.hmac_sha256 is not None:
-                expected_hmac = entry.compute_hmac(resolved_key)
-                if not hmac.compare_digest(entry.hmac_sha256, expected_hmac):
-                    reason = f"HMAC verification failed at index {idx} ({entry.release_tag})"
-                    return ChainVerificationReport(
-                        valid=False,
-                        entry_count=len(raw_lines),
-                        head_hash=head_hash,
-                        offending_index=idx,
-                        reason=reason,
-                        checked_hmac=True,
-                        errors=(reason,),
-                    )
-            elif require_hmac and resolved_key is None:
-                reason = (
-                    f"HMAC verification required at index {idx} but no signing key was supplied"
-                )
-                return ChainVerificationReport(
-                    valid=False,
-                    entry_count=len(raw_lines),
-                    head_hash=head_hash,
-                    offending_index=idx,
-                    reason=reason,
-                    checked_hmac=True,
-                    errors=(reason,),
-                )
-
             expected_prev = entry.entry_hash
             head_hash = entry.entry_hash
 

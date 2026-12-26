@@ -1,0 +1,1098 @@
+"""Release matrix manifest, SHA-256 verification, and ABI preflight for native binaries.
+
+Pure Python 3.10+ stdlib module. Designed for PEP 420 implicit namespace package
+``fractalpus.native_cutover`` (no ``__init__.py``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as _dt
+import hmac
+import hashlib
+import json
+import os
+import platform as _platform
+import re
+import stat
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+SCHEMA_VERSION: str = "1.0"
+BLOOD_TOOLCHAIN_VERSION: str = "0.0.23"
+BLOOD_TOOLCHAIN_TAG: str = "v0.0.23"
+NATIVE_TARGETS: tuple[str, ...] = ("hooks", "bus_comms", "autopilot")
+SUPPORTED_PLATFORMS: tuple[str, ...] = ("windows-x86_64", "macos-arm64", "linux-x86_64")
+SHA256SUMS_FILENAME: str = "fractalpus-native-SHA256SUMS.txt"
+MANIFEST_FILENAME: str = "fractalpus-native-manifest.json"
+
+PINNED_BLOOD_TOOLCHAIN_SHA256: dict[str, dict[str, str]] = {
+    "windows-x86_64": {
+        "archive": "blood-0.0.23-windows-x86_64.zip",
+        "sha256": "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc",
+        "url": (
+            "https://github.com/anomalyco/blood/releases/download/"
+            "v0.0.23/blood-0.0.23-windows-x86_64.zip"
+        ),
+        "binary_relpath": "bin/blood.exe",
+    },
+    "macos-arm64": {
+        "archive": "blood-0.0.23-macos-arm64.tar.gz",
+        "sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
+        "url": (
+            "https://github.com/anomalyco/blood/releases/download/"
+            "v0.0.23/blood-0.0.23-macos-arm64.tar.gz"
+        ),
+        "binary_relpath": "blood",
+    },
+    "linux-x86_64": {
+        "archive": "blood-0.0.23-linux-x86_64.tar.gz",
+        "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
+        "url": (
+            "https://github.com/anomalyco/blood/releases/download/"
+            "v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+        ),
+        "binary_relpath": "blood",
+    },
+}
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:  |[ \t])(\*?)(.+)$")
+_MACHO_MAGICS: tuple[bytes, ...] = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+)
+_CHUNK_SIZE = 65536
+
+
+def _validate_target(target: str) -> str:
+    if not isinstance(target, str) or target not in NATIVE_TARGETS:
+        raise ValueError(
+            f"Unsupported native target {target!r}; expected one of {NATIVE_TARGETS}"
+        )
+    return target
+
+
+def _validate_platform(platform_name: str) -> str:
+    if not isinstance(platform_name, str) or platform_name not in SUPPORTED_PLATFORMS:
+        raise ValueError(
+            f"Unsupported platform {platform_name!r}; expected one of {SUPPORTED_PLATFORMS}"
+        )
+    return platform_name
+
+
+def _validate_sha256_hex(digest: str, *, context: str = "sha256") -> str:
+    if not isinstance(digest, str):
+        raise ValueError(f"Invalid {context}: expected string")
+    normalized = digest.strip().lower()
+    if not _SHA256_HEX_RE.match(normalized):
+        raise ValueError(
+            f"Invalid {context} digest {digest!r}: expected 64 lowercase hex characters"
+        )
+    return normalized
+
+
+def _validate_safe_filename(filename: str) -> str:
+    if not isinstance(filename, str) or not filename:
+        raise ValueError(f"Unsafe filename: empty or non-string ({filename!r})")
+    if "\x00" in filename:
+        raise ValueError(f"Unsafe filename contains NUL byte: {filename!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in filename):
+        raise ValueError(f"Unsafe filename contains control characters: {filename!r}")
+    if filename in (".", "..") or ".." in filename.split("/"):
+        raise ValueError(f"Unsafe filename traversal: {filename!r}")
+    if ".." in filename.split("\\"):
+        raise ValueError(f"Unsafe filename traversal: {filename!r}")
+    if "/" in filename or "\\" in filename or ":" in filename:
+        raise ValueError(f"Unsafe filename contains path separator or drive: {filename!r}")
+    if (
+        filename.startswith("/")
+        or filename.startswith("\\")
+        or PurePosixPath(filename).is_absolute()
+        or PureWindowsPath(filename).is_absolute()
+    ):
+        raise ValueError(f"Unsafe absolute filename: {filename!r}")
+    if filename != filename.strip():
+        raise ValueError(f"Unsafe filename has leading or trailing whitespace: {filename!r}")
+    return filename
+
+
+def _atomic_write_text(path: Path | str, content: str) -> Path:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(dest))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def _detect_abi_format(binary_path: Path) -> str:
+    try:
+        with binary_path.open("rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return "unknown"
+    if len(head) >= 2 and head[:2] == b"MZ":
+        return "PE"
+    if len(head) >= 4 and head[:4] == b"\x7fELF":
+        return "ELF"
+    if len(head) >= 4 and head[:4] in _MACHO_MAGICS:
+        return "Mach-O"
+    return "unknown"
+
+
+def _utc_now_iso() -> str:
+    return (
+        _dt.datetime.now(tz=_dt.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class PlatformBinaryEntry:
+    target: str
+    platform: str
+    asset_name: str
+    installed_name: str
+    sha256: str
+    size_bytes: int
+    blood_version: str = BLOOD_TOOLCHAIN_VERSION
+    abi_format: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "platform": self.platform,
+            "asset_name": self.asset_name,
+            "installed_name": self.installed_name,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "blood_version": self.blood_version,
+            "abi_format": self.abi_format,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PlatformBinaryEntry:
+        if not isinstance(data, Mapping):
+            raise ValueError("PlatformBinaryEntry data must be a mapping")
+        target = _validate_target(str(data["target"]))
+        plat = _validate_platform(str(data["platform"]))
+        asset_name = _validate_safe_filename(str(data["asset_name"]))
+        installed_name = _validate_safe_filename(str(data["installed_name"]))
+        sha256 = _validate_sha256_hex(str(data["sha256"]), context=f"entry {asset_name}")
+        size_bytes = int(data["size_bytes"])
+        if size_bytes < 0:
+            raise ValueError(f"size_bytes must be non-negative for {asset_name}")
+        blood_version = str(data.get("blood_version", BLOOD_TOOLCHAIN_VERSION))
+        abi_format = str(data.get("abi_format", ""))
+        return cls(
+            target=target,
+            platform=plat,
+            asset_name=asset_name,
+            installed_name=installed_name,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            blood_version=blood_version,
+            abi_format=abi_format,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeReleaseManifest:
+    schema_version: str
+    version: str
+    blood_toolchain_version: str
+    generated_utc: str
+    commit_sha: str
+    entries: tuple[PlatformBinaryEntry, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "version": self.version,
+            "blood_toolchain_version": self.blood_toolchain_version,
+            "generated_utc": self.generated_utc,
+            "commit_sha": self.commit_sha,
+            "entries": [entry.to_dict() for entry in self.entries],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NativeReleaseManifest:
+        if not isinstance(data, Mapping):
+            raise ValueError("NativeReleaseManifest data must be a mapping")
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            raise ValueError("NativeReleaseManifest 'entries' must be a list")
+        entries = tuple(PlatformBinaryEntry.from_dict(item) for item in raw_entries)
+        return cls(
+            schema_version=str(data["schema_version"]),
+            version=str(data["version"]),
+            blood_toolchain_version=str(data["blood_toolchain_version"]),
+            generated_utc=str(data["generated_utc"]),
+            commit_sha=str(data.get("commit_sha", "")),
+            entries=entries,
+        )
+
+    def entry_for(self, target: str, platform: str) -> PlatformBinaryEntry | None:
+        for entry in self.entries:
+            if entry.target == target and entry.platform == platform:
+                return entry
+        return None
+
+    def write_json(self, path: Path | str) -> Path:
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=False) + "\n"
+        return _atomic_write_text(path, payload)
+
+    @classmethod
+    def load_json(cls, path: Path | str) -> NativeReleaseManifest:
+        raw = Path(path).read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Manifest JSON in {path} must be an object")
+        return cls.from_dict(parsed)
+
+
+@dataclasses.dataclass(frozen=True)
+class BinaryVerificationResult:
+    verified: bool
+    tampered: bool
+    target: str | None
+    platform: str | None
+    asset_name: str | None
+    binary_path: str | None
+    expected_sha256: str | None
+    actual_sha256: str | None
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified": self.verified,
+            "tampered": self.tampered,
+            "target": self.target,
+            "platform": self.platform,
+            "asset_name": self.asset_name,
+            "binary_path": self.binary_path,
+            "expected_sha256": self.expected_sha256,
+            "actual_sha256": self.actual_sha256,
+            "reason": self.reason,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class AbiPreflightResult:
+    ok: bool
+    platform: str
+    vcruntime_present: bool | None
+    executable_bit_ok: bool | None
+    binary_format: str | None
+    binary_magic_ok: bool | None
+    reason: str
+    details: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "platform": self.platform,
+            "vcruntime_present": self.vcruntime_present,
+            "executable_bit_ok": self.executable_bit_ok,
+            "binary_format": self.binary_format,
+            "binary_magic_ok": self.binary_magic_ok,
+            "reason": self.reason,
+            "details": dict(self.details),
+        }
+
+
+def resolve_host_platform(
+    system: str | None = None, machine: str | None = None
+) -> str:
+    sys_name = (_platform.system() if system is None else system).strip().lower()
+    mach_name = (_platform.machine() if machine is None else machine).strip().lower()
+
+    if sys_name == "windows" and mach_name in ("amd64", "x86_64"):
+        return "windows-x86_64"
+    if sys_name == "darwin" and mach_name in ("arm64", "aarch64"):
+        return "macos-arm64"
+    if sys_name == "linux" and mach_name in ("x86_64", "amd64"):
+        return "linux-x86_64"
+
+    raise ValueError(
+        f"Unsupported host platform: system={sys_name!r}, machine={mach_name!r}"
+    )
+
+
+def _target_slug(target: str) -> str:
+    _validate_target(target)
+    return target.replace("_", "-")
+
+
+def asset_name_for(target: str, platform_name: str) -> str:
+    slug = _target_slug(target)
+    plat = _validate_platform(platform_name)
+    ext = ".exe" if plat.startswith("windows-") else ""
+    return f"fractalpus-{slug}-{plat}{ext}"
+
+
+def installed_binary_name(target: str, platform_name: str | None = None) -> str:
+    slug = _target_slug(target)
+    plat = resolve_host_platform() if platform_name is None else _validate_platform(platform_name)
+    ext = ".exe" if plat.startswith("windows-") else ""
+    return f"fractalpus-{slug}{ext}"
+
+
+def sha256_file(path: Path | str) -> str:
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def build_release_manifest(
+    dist_dir: Path | str,
+    version: str,
+    *,
+    commit_sha: str = "",
+    platforms: Sequence[str] | None = None,
+    targets: Sequence[str] | None = None,
+    require_all: bool = False,
+    use_installed_names: bool = False,
+) -> NativeReleaseManifest:
+    root = Path(dist_dir)
+    if not version or not isinstance(version, str):
+        raise ValueError("version must be a non-empty string")
+    if not root.is_dir():
+        raise ValueError(f"dist_dir does not exist or is not a directory: {root}")
+
+    if targets is None:
+        selected_targets = NATIVE_TARGETS
+    else:
+        selected_targets = tuple(_validate_target(t) for t in targets)
+
+    if platforms is None:
+        if use_installed_names:
+            selected_platforms = (resolve_host_platform(),)
+        else:
+            selected_platforms = SUPPORTED_PLATFORMS
+    else:
+        selected_platforms = tuple(_validate_platform(p) for p in platforms)
+
+    entries: list[PlatformBinaryEntry] = []
+    missing: list[str] = []
+
+    for plat in selected_platforms:
+        for target in selected_targets:
+            asset = asset_name_for(target, plat)
+            installed = installed_binary_name(target, plat)
+            lookup_name = installed if use_installed_names else asset
+            candidate = root / lookup_name
+            if not candidate.is_file():
+                missing.append(f"{plat}/{target} ({lookup_name})")
+                continue
+            digest = sha256_file(candidate)
+            size_bytes = candidate.stat().st_size
+            abi_fmt = _detect_abi_format(candidate)
+            entries.append(
+                PlatformBinaryEntry(
+                    target=target,
+                    platform=plat,
+                    asset_name=asset,
+                    installed_name=installed,
+                    sha256=digest,
+                    size_bytes=size_bytes,
+                    blood_version=BLOOD_TOOLCHAIN_VERSION,
+                    abi_format=abi_fmt,
+                )
+            )
+
+    if require_all and missing:
+        raise ValueError(f"Missing required native assets: {', '.join(missing)}")
+    if not entries:
+        raise ValueError(f"No valid native binary assets found in {root}")
+
+    return NativeReleaseManifest(
+        schema_version=SCHEMA_VERSION,
+        version=version,
+        blood_toolchain_version=BLOOD_TOOLCHAIN_VERSION,
+        generated_utc=_utc_now_iso(),
+        commit_sha=commit_sha,
+        entries=tuple(entries),
+    )
+
+
+def write_sha256sums(
+    entries: Sequence[PlatformBinaryEntry] | Mapping[str, str],
+    output_path: Path | str,
+    *,
+    use_installed_names: bool = False,
+) -> Path:
+    pairs: dict[str, str] = {}
+
+    if isinstance(entries, Mapping):
+        for raw_name, raw_digest in entries.items():
+            filename = _validate_safe_filename(str(raw_name))
+            digest = _validate_sha256_hex(str(raw_digest), context=f"checksum for {filename}")
+            if filename in pairs and not hmac.compare_digest(pairs[filename], digest):
+                raise ValueError(f"Conflicting duplicate checksum for {filename!r}")
+            pairs[filename] = digest
+    else:
+        for entry in entries:
+            raw_name = entry.installed_name if use_installed_names else entry.asset_name
+            filename = _validate_safe_filename(raw_name)
+            digest = _validate_sha256_hex(entry.sha256, context=f"checksum for {filename}")
+            if filename in pairs and not hmac.compare_digest(pairs[filename], digest):
+                raise ValueError(f"Conflicting duplicate checksum for {filename!r}")
+            pairs[filename] = digest
+
+    if not pairs:
+        raise ValueError("Cannot write SHA256SUMS with empty entries")
+
+    lines = [f"{pairs[name]}  {name}\n" for name in sorted(pairs)]
+    return _atomic_write_text(output_path, "".join(lines))
+
+
+def _parse_sha256sums_text(text: str) -> dict[str, str]:
+    if not text or not text.strip():
+        raise ValueError("SHA256SUMS content is empty")
+
+    parsed: dict[str, str] = {}
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.rstrip("\r")
+        if not line.strip():
+            continue
+        match = _SHA256_LINE_RE.match(line)
+        if not match:
+            raise ValueError(f"Malformed SHA256SUMS line {lineno}: {line!r}")
+        digest = match.group(1).lower()
+        filename = _validate_safe_filename(match.group(3))
+        if filename in parsed:
+            if not hmac.compare_digest(parsed[filename], digest):
+                raise ValueError(
+                    f"Conflicting duplicate SHA256SUMS entry for {filename!r} on line {lineno}"
+                )
+            continue
+        parsed[filename] = digest
+
+    if not parsed:
+        raise ValueError("SHA256SUMS contains no valid entries")
+    return parsed
+
+
+def parse_sha256sums(source: Path | str) -> dict[str, str]:
+    if isinstance(source, Path):
+        return _parse_sha256sums_text(source.read_text(encoding="utf-8"))
+
+    if not isinstance(source, str):
+        raise ValueError(f"Unsupported SHA256SUMS source type: {type(source).__name__}")
+
+    if "\n" in source or "\r" in source:
+        return _parse_sha256sums_text(source)
+
+    # Check if it looks like a single checksum line directly
+    if _SHA256_LINE_RE.match(source.strip()):
+        return _parse_sha256sums_text(source)
+
+    candidate = Path(source)
+    if candidate.is_file():
+        return _parse_sha256sums_text(candidate.read_text(encoding="utf-8"))
+
+    raise ValueError(f"Invalid SHA256SUMS source (not a file or valid checksum content): {source!r}")
+
+
+def _resolve_manifest_entry(
+    manifest: NativeReleaseManifest,
+    *,
+    asset_name: str | None = None,
+    binary_name: str | None = None,
+    target: str | None = None,
+    platform_name: str | None = None,
+) -> PlatformBinaryEntry | None:
+    if target is not None and platform_name is not None:
+        return manifest.entry_for(target, platform_name)
+    for key in (asset_name, binary_name):
+        if not key:
+            continue
+        for entry in manifest.entries:
+            if entry.asset_name == key or entry.installed_name == key:
+                return entry
+    return None
+
+
+def verify_binary_sha256(
+    binary_path: Path | str,
+    expected_sha256: str | None = None,
+    *,
+    sha256sums_path: Path | str | None = None,
+    manifest_path: Path | str | None = None,
+    asset_name: str | None = None,
+    target: str | None = None,
+    platform_name: str | None = None,
+) -> BinaryVerificationResult:
+    path = Path(binary_path)
+    lookup_name = asset_name if asset_name is not None else path.name
+
+    # Validate explicit asset_name early if given
+    if asset_name is not None:
+        try:
+            lookup_name = _validate_safe_filename(asset_name)
+        except ValueError as exc:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=target,
+                platform=platform_name,
+                asset_name=asset_name,
+                binary_path=str(path),
+                expected_sha256=expected_sha256,
+                actual_sha256=None,
+                reason=f"unsafe_filename: {exc}",
+            )
+
+    if not path.is_file():
+        return BinaryVerificationResult(
+            verified=False,
+            tampered=False,
+            target=target,
+            platform=platform_name,
+            asset_name=lookup_name,
+            binary_path=str(path),
+            expected_sha256=expected_sha256,
+            actual_sha256=None,
+            reason="binary_absent",
+        )
+
+    sums_expected: str | None = None
+    manifest_expected: str | None = None
+    resolved_target = target
+    resolved_platform = platform_name
+    resolved_asset = lookup_name
+
+    if sha256sums_path is not None:
+        try:
+            sums = parse_sha256sums(Path(sha256sums_path))
+        except Exception as exc:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=None,
+                actual_sha256=None,
+                reason=f"invalid_sha256sums: {exc}",
+            )
+        candidate_keys: list[str] = []
+        if asset_name is not None:
+            candidate_keys.append(lookup_name)
+        if path.name not in candidate_keys:
+            candidate_keys.append(path.name)
+        if resolved_target is not None and resolved_platform is not None:
+            try:
+                derived_asset = asset_name_for(resolved_target, resolved_platform)
+                derived_inst = installed_binary_name(resolved_target, resolved_platform)
+                for k in (derived_asset, derived_inst):
+                    if k not in candidate_keys:
+                        candidate_keys.append(k)
+            except ValueError:
+                pass
+        for key in candidate_keys:
+            if key in sums:
+                sums_expected = sums[key]
+                resolved_asset = key
+                break
+        if sums_expected is None:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=None,
+                actual_sha256=None,
+                reason=f"missing_from_sha256sums: {lookup_name}",
+            )
+
+    if manifest_path is not None:
+        try:
+            manifest = NativeReleaseManifest.load_json(Path(manifest_path))
+        except Exception as exc:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=sums_expected,
+                actual_sha256=None,
+                reason=f"invalid_manifest: {exc}",
+            )
+        entry = _resolve_manifest_entry(
+            manifest,
+            asset_name=asset_name,
+            binary_name=path.name,
+            target=resolved_target,
+            platform_name=resolved_platform,
+        )
+        if entry is None:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=sums_expected,
+                actual_sha256=None,
+                reason=f"missing_from_manifest: {lookup_name}",
+            )
+        manifest_expected = entry.sha256
+        resolved_target = resolved_target or entry.target
+        resolved_platform = resolved_platform or entry.platform
+        if asset_name is None:
+            resolved_asset = entry.asset_name
+
+    if sums_expected is not None and manifest_expected is not None:
+        if not hmac.compare_digest(sums_expected, manifest_expected):
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=manifest_expected,
+                actual_sha256=None,
+                reason="sums_manifest_mismatch",
+            )
+
+    explicit_expected: str | None = None
+    if expected_sha256 is not None:
+        try:
+            explicit_expected = _validate_sha256_hex(expected_sha256, context="expected_sha256")
+        except ValueError as exc:
+            return BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=expected_sha256,
+                actual_sha256=None,
+                reason=f"invalid_expected_sha256: {exc}",
+            )
+
+    final_expected = explicit_expected or sums_expected or manifest_expected
+    if final_expected is None:
+        return BinaryVerificationResult(
+            verified=False,
+            tampered=True,
+            target=resolved_target,
+            platform=resolved_platform,
+            asset_name=resolved_asset,
+            binary_path=str(path),
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="no_expected_sha256",
+        )
+
+    if explicit_expected is not None:
+        for source_name, other in (
+            ("sha256sums", sums_expected),
+            ("manifest", manifest_expected),
+        ):
+            if other is not None and not hmac.compare_digest(explicit_expected, other):
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=explicit_expected,
+                    actual_sha256=None,
+                    reason=f"expected_{source_name}_mismatch",
+                )
+
+    actual = sha256_file(path)
+    if not hmac.compare_digest(actual, final_expected):
+        return BinaryVerificationResult(
+            verified=False,
+            tampered=True,
+            target=resolved_target,
+            platform=resolved_platform,
+            asset_name=resolved_asset,
+            binary_path=str(path),
+            expected_sha256=final_expected,
+            actual_sha256=actual,
+            reason="sha256_mismatch",
+        )
+
+    return BinaryVerificationResult(
+        verified=True,
+        tampered=False,
+        target=resolved_target,
+        platform=resolved_platform,
+        asset_name=resolved_asset,
+        binary_path=str(path),
+        expected_sha256=final_expected,
+        actual_sha256=actual,
+        reason="ok",
+    )
+
+
+def verify_manifest_directory(
+    dist_dir: Path | str,
+    *,
+    sums_filename: str = SHA256SUMS_FILENAME,
+    manifest_filename: str = MANIFEST_FILENAME,
+    require_manifest: bool = True,
+) -> dict[str, BinaryVerificationResult]:
+    root = Path(dist_dir)
+    sums_path = root / sums_filename
+    manifest_path = root / manifest_filename
+    results: dict[str, BinaryVerificationResult] = {}
+
+    if not sums_path.is_file():
+        results[sums_filename] = BinaryVerificationResult(
+            verified=False,
+            tampered=True,
+            target=None,
+            platform=None,
+            asset_name=sums_filename,
+            binary_path=str(sums_path),
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="sha256sums_absent",
+        )
+        return results
+
+    try:
+        sums = parse_sha256sums(sums_path)
+    except Exception as exc:
+        results[sums_filename] = BinaryVerificationResult(
+            verified=False,
+            tampered=True,
+            target=None,
+            platform=None,
+            asset_name=sums_filename,
+            binary_path=str(sums_path),
+            expected_sha256=None,
+            actual_sha256=None,
+            reason=f"invalid_sha256sums: {exc}",
+        )
+        return results
+
+    manifest: NativeReleaseManifest | None = None
+    if manifest_path.is_file():
+        try:
+            manifest = NativeReleaseManifest.load_json(manifest_path)
+        except Exception as exc:
+            results[manifest_filename] = BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=None,
+                platform=None,
+                asset_name=manifest_filename,
+                binary_path=str(manifest_path),
+                expected_sha256=None,
+                actual_sha256=None,
+                reason=f"invalid_manifest: {exc}",
+            )
+            return results
+    elif require_manifest:
+        results[manifest_filename] = BinaryVerificationResult(
+            verified=False,
+            tampered=True,
+            target=None,
+            platform=None,
+            asset_name=manifest_filename,
+            binary_path=str(manifest_path),
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="manifest_absent",
+        )
+        return results
+
+    manifest_by_name: dict[str, PlatformBinaryEntry] = {}
+    if manifest is not None:
+        for entry in manifest.entries:
+            manifest_by_name[entry.asset_name] = entry
+            if entry.asset_name not in sums and entry.installed_name not in sums:
+                results[entry.asset_name] = BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=entry.target,
+                    platform=entry.platform,
+                    asset_name=entry.asset_name,
+                    binary_path=str(root / entry.asset_name),
+                    expected_sha256=entry.sha256,
+                    actual_sha256=None,
+                    reason="manifest_entry_missing_from_sums",
+                )
+            else:
+                key = entry.asset_name if entry.asset_name in sums else entry.installed_name
+                if not hmac.compare_digest(sums[key], entry.sha256):
+                    results[key] = BinaryVerificationResult(
+                        verified=False,
+                        tampered=True,
+                        target=entry.target,
+                        platform=entry.platform,
+                        asset_name=key,
+                        binary_path=str(root / key),
+                        expected_sha256=entry.sha256,
+                        actual_sha256=None,
+                        reason="sums_manifest_mismatch",
+                    )
+
+    for filename in sorted(sums):
+        if filename in results:
+            continue
+        entry = manifest_by_name.get(filename)
+        if entry is None and manifest is not None:
+            for candidate in manifest.entries:
+                if candidate.installed_name == filename:
+                    entry = candidate
+                    break
+        target = entry.target if entry is not None else None
+        plat = entry.platform if entry is not None else None
+        results[filename] = verify_binary_sha256(
+            root / filename,
+            expected_sha256=sums[filename],
+            sha256sums_path=sums_path,
+            manifest_path=manifest_path if manifest is not None else None,
+            asset_name=filename,
+            target=target,
+            platform_name=plat,
+        )
+
+    return results
+
+
+def check_host_abi_preflight(
+    binary_path: Path | str | None = None,
+    *,
+    platform_name: str | None = None,
+    system_root: Path | str | None = None,
+) -> AbiPreflightResult:
+    plat = (
+        resolve_host_platform()
+        if platform_name is None
+        else _validate_platform(platform_name)
+    )
+    details: dict[str, Any] = {}
+    vcruntime_present: bool | None = None
+    executable_bit_ok: bool | None = None
+    binary_format: str | None = None
+    binary_magic_ok: bool | None = None
+    reasons: list[str] = []
+
+    if plat == "windows-x86_64":
+        win_root = Path(
+            os.environ.get("SystemRoot", r"C:\Windows")
+            if system_root is None
+            else system_root
+        )
+        vcruntime_path = win_root / "System32" / "VCRUNTIME140.dll"
+        vcruntime_present = vcruntime_path.is_file()
+        details["vcruntime_path"] = str(vcruntime_path)
+        if not vcruntime_present:
+            reasons.append("vcruntime140_missing")
+
+    if binary_path is not None:
+        bpath = Path(binary_path)
+        details["binary_path"] = str(bpath)
+        if not bpath.is_file():
+            binary_magic_ok = False
+            binary_format = "missing"
+            reasons.append("binary_absent")
+        else:
+            try:
+                with bpath.open("rb") as fh:
+                    head = fh.read(4)
+            except OSError as exc:
+                binary_magic_ok = False
+                binary_format = "unreadable"
+                reasons.append(f"binary_unreadable: {exc}")
+                head = b""
+
+            if plat == "windows-x86_64":
+                if len(head) >= 2 and head[:2] == b"MZ":
+                    binary_format = "PE"
+                    binary_magic_ok = True
+                else:
+                    binary_format = "unknown"
+                    binary_magic_ok = False
+                    reasons.append("invalid_pe_magic")
+            elif plat == "linux-x86_64":
+                if len(head) >= 4 and head[:4] == b"\x7fELF":
+                    binary_format = "ELF"
+                    binary_magic_ok = True
+                else:
+                    binary_format = "unknown"
+                    binary_magic_ok = False
+                    reasons.append("invalid_elf_magic")
+                if os.name == "posix":
+                    try:
+                        mode = bpath.stat().st_mode
+                        executable_bit_ok = bool(mode & stat.S_IXUSR) and os.access(
+                            bpath, os.X_OK
+                        )
+                    except OSError:
+                        executable_bit_ok = False
+                    if not executable_bit_ok:
+                        reasons.append("executable_bit_missing")
+                else:
+                    executable_bit_ok = True
+                    details["executable_bit_note"] = "skipped_on_windows_host"
+            elif plat == "macos-arm64":
+                if len(head) >= 4 and head[:4] in _MACHO_MAGICS:
+                    binary_format = "Mach-O"
+                    binary_magic_ok = True
+                else:
+                    binary_format = "unknown"
+                    binary_magic_ok = False
+                    reasons.append("invalid_macho_magic")
+                if os.name == "posix":
+                    try:
+                        mode = bpath.stat().st_mode
+                        executable_bit_ok = bool(mode & stat.S_IXUSR) and os.access(
+                            bpath, os.X_OK
+                        )
+                    except OSError:
+                        executable_bit_ok = False
+                    if not executable_bit_ok:
+                        reasons.append("executable_bit_missing")
+                else:
+                    executable_bit_ok = True
+                    details["executable_bit_note"] = "skipped_on_windows_host"
+
+    ok = len(reasons) == 0
+    return AbiPreflightResult(
+        ok=ok,
+        platform=plat,
+        vcruntime_present=vcruntime_present,
+        executable_bit_ok=executable_bit_ok,
+        binary_format=binary_format,
+        binary_magic_ok=binary_magic_ok,
+        reason="ok" if ok else ",".join(reasons),
+        details=details,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate or verify Fractalpus native release matrix manifest and SHA256SUMS."
+    )
+    parser.add_argument("--dist-dir", required=True, help="Directory containing native binaries")
+    parser.add_argument("--version", default="", help="Release version string (required for generate)")
+    parser.add_argument("--commit-sha", default="", help="Git commit SHA for the release")
+    parser.add_argument(
+        "--require-all",
+        action="store_true",
+        help="Fail if any supported platform/target binary is missing",
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify existing manifest and SHA256SUMS without regenerating",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    dist_dir = Path(args.dist_dir)
+    if args.verify_only:
+        results = verify_manifest_directory(dist_dir)
+        all_ok = bool(results) and all(r.verified for r in results.values())
+        payload = {
+            "ok": all_ok,
+            "mode": "verify",
+            "dist_dir": str(dist_dir),
+            "results": {k: v.to_dict() for k, v in results.items()},
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            for name, res in results.items():
+                status = "OK" if res.verified else f"FAIL ({res.reason})"
+                print(f"{name}: {status}")
+        return 0 if all_ok else 1
+
+    if not args.version:
+        print("Error: --version is required in generate mode", file=sys.stderr)
+        return 1
+
+    try:
+        manifest = build_release_manifest(
+            dist_dir,
+            args.version,
+            commit_sha=args.commit_sha,
+            require_all=args.require_all,
+        )
+        manifest_path = manifest.write_json(dist_dir / MANIFEST_FILENAME)
+        sums_path = write_sha256sums(manifest.entries, dist_dir / SHA256SUMS_FILENAME)
+    except Exception as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": False, "mode": "generate", "error": str(exc)}, indent=2
+                )
+            )
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    results = verify_manifest_directory(dist_dir)
+    all_ok = bool(results) and all(r.verified for r in results.values())
+    payload = {
+        "ok": all_ok,
+        "mode": "generate",
+        "dist_dir": str(dist_dir),
+        "manifest_path": str(manifest_path),
+        "sha256sums_path": str(sums_path),
+        "entries": len(manifest.entries),
+        "results": {k: v.to_dict() for k, v in results.items()},
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Generated {manifest_path} and {sums_path} ({len(manifest.entries)} entries)")
+        for name, res in results.items():
+            status = "OK" if res.verified else f"FAIL ({res.reason})"
+            print(f"{name}: {status}")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

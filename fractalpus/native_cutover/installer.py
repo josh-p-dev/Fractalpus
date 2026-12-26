@@ -1,0 +1,703 @@
+"""Verified atomic installer for Fractalpus native cutover binaries.
+
+Pure Python 3.10+ stdlib only (+ sibling ``fractalpus.native_cutover.manifest``).
+Zero hardcoded usernames or machine-local paths.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Callable, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from fractalpus.native_cutover.manifest import (
+    MANIFEST_FILENAME,
+    NATIVE_TARGETS,
+    SHA256SUMS_FILENAME,
+    BinaryVerificationResult,
+    NativeReleaseManifest,
+    asset_name_for,
+    build_release_manifest,
+    check_host_abi_preflight,
+    installed_binary_name,
+    parse_sha256sums,
+    resolve_host_platform,
+    sha256_file,
+    verify_binary_sha256,
+    verify_manifest_directory,
+    write_sha256sums,
+)
+
+DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+ALLOWED_GITHUB_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
+
+_REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SEMVER_PATTERN = re.compile(
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?"
+    r"(?:\+[0-9A-Za-z.-]+)?$"
+)
+_SMOKE_TIMEOUT_SECONDS = 5.0
+
+
+def validate_github_release_url(url: str) -> str:
+    """Validate that ``url`` is a strict HTTPS URL on an allowlisted GitHub host."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("URL must be a non-empty string.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("URL contains control characters.")
+    if any(ch.isspace() for ch in url):
+        raise ValueError("URL contains whitespace.")
+    if "\\" in url:
+        raise ValueError("URL contains backslash.")
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"URL scheme must be 'https', got {parsed.scheme!r}.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("URL must not contain userinfo.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"URL contains invalid port: {exc}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"URL port must be 443 or omitted, got {port!r}.")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError("URL is missing a hostname.")
+
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"URL host must not be an IP literal: {hostname!r}.")
+
+    if hostname not in ALLOWED_GITHUB_HOSTS:
+        raise ValueError(f"URL host is not in ALLOWED_GITHUB_HOSTS: {hostname!r}.")
+
+    return url
+
+
+def _validate_version(version: str) -> str:
+    if not isinstance(version, str) or not version:
+        raise ValueError("Version must be a non-empty string.")
+    if version in (".", ".."):
+        raise ValueError(f"Invalid version segment: {version!r}.")
+    if any(ch in version for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Version contains forbidden path character: {version!r}.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in version):
+        raise ValueError(f"Version contains control or whitespace character: {version!r}.")
+    return version
+
+
+def _validate_repo(repo: str) -> str:
+    if not isinstance(repo, str) or not _REPO_PATTERN.match(repo):
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}.")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or ".." in owner or ".." in name:
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}.")
+    return repo
+
+
+def _semver_sort_key(version: str) -> tuple[int, tuple[int, int, int], int, tuple[Any, ...], str]:
+    match = _SEMVER_PATTERN.match(version)
+    if not match:
+        return (0, (0, 0, 0), 0, (), version)
+    major = int(match.group("major"))
+    minor = int(match.group("minor"))
+    patch = int(match.group("patch"))
+    prerelease = match.group("prerelease")
+    if prerelease is None:
+        return (1, (major, minor, patch), 1, (), version)
+    parts: list[tuple[int, int | str]] = []
+    for part in prerelease.split("."):
+        if part.isdigit():
+            parts.append((0, int(part)))
+        else:
+            parts.append((1, part))
+    return (1, (major, minor, patch), 0, tuple(parts), version)
+
+
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce ``validate_github_release_url`` on every HTTP redirect hop."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        validate_github_release_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_url_bytes(url: str, opener: Any, timeout: float) -> bytes:
+    validated_url = validate_github_release_url(url)
+    if hasattr(opener, "open") and callable(opener.open):
+        req = urllib.request.Request(
+            validated_url,
+            headers={"User-Agent": "Fractalpus-NativeInstaller/1.0"},
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            data = resp.read()
+            return bytes(data)
+    if callable(opener):
+        res = opener(validated_url)
+        if isinstance(res, (bytes, bytearray)):
+            return bytes(res)
+        if hasattr(res, "__enter__") and hasattr(res, "__exit__"):
+            with res as resp:
+                return bytes(resp.read())
+        if hasattr(res, "read") and callable(res.read):
+            return bytes(res.read())
+        raise TypeError(f"Unsupported opener return type: {type(res).__name__}")
+    raise TypeError("opener must be callable or provide an .open() method.")
+
+
+def _run_smoke_command(cmd: list[str], *, expect_json_ok: bool, timeout: float) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "command": cmd, "returncode": None, "reason": "smoke_timeout"}
+    except OSError as exc:
+        return {
+            "ok": False,
+            "command": cmd,
+            "returncode": None,
+            "reason": f"smoke_exec_error:{exc}",
+        }
+
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "command": cmd,
+            "returncode": proc.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "reason": f"smoke_nonzero_exit:{proc.returncode}",
+        }
+
+    if expect_json_ok:
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "command": cmd,
+                "returncode": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "reason": f"smoke_invalid_json:{exc}",
+            }
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            return {
+                "ok": False,
+                "command": cmd,
+                "returncode": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "reason": "smoke_json_ok_false",
+            }
+        return {
+            "ok": True,
+            "command": cmd,
+            "returncode": proc.returncode,
+            "payload": payload,
+        }
+
+    return {
+        "ok": True,
+        "command": cmd,
+        "returncode": proc.returncode,
+        "stdout": stdout,
+    }
+
+
+def _run_smoke_test(target: str, binary_path: Path, *, timeout: float = _SMOKE_TIMEOUT_SECONDS) -> dict[str, Any]:
+    exe = str(binary_path)
+    if target == "hooks":
+        checks = [_run_smoke_command([exe, "--version"], expect_json_ok=False, timeout=timeout)]
+    elif target == "bus_comms":
+        checks = [
+            _run_smoke_command([exe, "--version"], expect_json_ok=False, timeout=timeout),
+            _run_smoke_command([exe, "health"], expect_json_ok=True, timeout=timeout),
+        ]
+    elif target == "autopilot":
+        checks = [_run_smoke_command([exe, "version"], expect_json_ok=True, timeout=timeout)]
+    else:
+        return {"ok": False, "reason": f"unknown_target:{target}", "checks": []}
+
+    all_ok = all(item.get("ok") is True for item in checks)
+    return {
+        "ok": all_ok,
+        "reason": "ok" if all_ok else str(next(item["reason"] for item in checks if not item.get("ok"))),
+        "checks": checks,
+    }
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    """Result record returned by ``NativeBinaryInstaller`` install operations."""
+
+    ok: bool
+    version: str
+    platform: str
+    install_dir: str
+    installed_binaries: dict[str, str]
+    verified_hashes: dict[str, str]
+    sha256sums_path: str | None
+    manifest_path: str | None
+    smoke_results: dict[str, dict[str, Any]]
+    abi_preflight: dict[str, Any] | None
+    reason: str
+    rolled_back: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "version": self.version,
+            "platform": self.platform,
+            "install_dir": self.install_dir,
+            "installed_binaries": dict(self.installed_binaries),
+            "verified_hashes": dict(self.verified_hashes),
+            "sha256sums_path": self.sha256sums_path,
+            "manifest_path": self.manifest_path,
+            "smoke_results": dict(self.smoke_results),
+            "abi_preflight": dict(self.abi_preflight) if self.abi_preflight is not None else None,
+            "reason": self.reason,
+            "rolled_back": self.rolled_back,
+        }
+
+
+class NativeBinaryInstaller:
+    """Install, verify, and resolve Fractalpus native binaries atomically."""
+
+    def __init__(self, install_root: Path | str | None = None) -> None:
+        self.install_root = self.default_bin_root(install_root)
+
+    @classmethod
+    def default_bin_root(cls, install_root: Path | str | None = None) -> Path:
+        if install_root is not None:
+            return Path(install_root)
+        env_root = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+        if env_root:
+            return Path(env_root)
+        return Path.home() / ".config" / "fractalpus" / "bin"
+
+    def version_dir(self, version: str) -> Path:
+        clean_version = _validate_version(version)
+        return self.install_root / clean_version
+
+    def install_from_dist(
+        self,
+        dist_dir: Path | str,
+        version: str,
+        *,
+        platform_name: str | None = None,
+        targets: Sequence[str] | None = None,
+        smoke_test: bool = True,
+        check_abi: bool = True,
+    ) -> InstallResult:
+        clean_version = _validate_version(version)
+        resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
+        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        target_dir = self.version_dir(clean_version)
+        dist_path = Path(dist_dir)
+
+        installed_binaries: dict[str, str] = {}
+        verified_hashes: dict[str, str] = {}
+        smoke_results: dict[str, dict[str, Any]] = {}
+        abi_preflight: dict[str, Any] | None = None
+
+        def _fail(reason: str, *, rolled_back: bool = True) -> InstallResult:
+            return InstallResult(
+                ok=False,
+                version=clean_version,
+                platform=resolved_platform,
+                install_dir=str(target_dir),
+                installed_binaries=installed_binaries,
+                verified_hashes=verified_hashes,
+                sha256sums_path=None,
+                manifest_path=None,
+                smoke_results=smoke_results,
+                abi_preflight=abi_preflight,
+                reason=reason,
+                rolled_back=rolled_back,
+            )
+
+        if not selected_targets:
+            return _fail("no_targets_requested")
+        for target in selected_targets:
+            if target not in NATIVE_TARGETS:
+                return _fail(f"unsupported_target:{target}")
+
+        if not dist_path.is_dir():
+            return _fail(f"dist_dir_not_found:{dist_path}")
+
+        sums_path = dist_path / SHA256SUMS_FILENAME
+        if not sums_path.is_file():
+            return _fail(f"missing_sha256sums:{sums_path}")
+
+        try:
+            parse_sha256sums(sums_path)
+        except Exception as exc:
+            return _fail(f"invalid_sha256sums:{exc}")
+
+        manifest_path = dist_path / MANIFEST_FILENAME
+        active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
+        if active_manifest_path is not None:
+            try:
+                NativeReleaseManifest.load_json(active_manifest_path)
+            except Exception as exc:
+                return _fail(f"invalid_manifest:{exc}")
+
+        source_assets: dict[str, tuple[Path, str]] = {}
+        for target in selected_targets:
+            asset_name = asset_name_for(target, resolved_platform)
+            src_path = dist_path / asset_name
+            vr = verify_binary_sha256(
+                src_path,
+                sha256sums_path=sums_path,
+                manifest_path=active_manifest_path,
+                asset_name=asset_name,
+                target=target,
+                platform_name=resolved_platform,
+            )
+            if not vr.verified or vr.expected_sha256 is None:
+                return _fail(f"source_verification_failed:{target}:{vr.reason}")
+            source_assets[target] = (src_path, vr.expected_sha256)
+
+        token = secrets.token_hex(8)
+        staging_dir = self.install_root / f".staging-{clean_version}-{token}"
+        backup_dir: Path | None = None
+
+        try:
+            self.install_root.mkdir(parents=True, exist_ok=True)
+            staging_dir.mkdir(parents=True, exist_ok=False)
+
+            staged_paths: dict[str, Path] = {}
+            for target in selected_targets:
+                src_path, expected_sha = source_assets[target]
+                dest_name = installed_binary_name(target, resolved_platform)
+                staged_path = staging_dir / dest_name
+                shutil.copy2(src_path, staged_path)
+                if os.name != "nt":
+                    os.chmod(staged_path, 0o755)
+                actual_sha = sha256_file(staged_path)
+                if not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
+                    return _fail(f"staged_hash_mismatch:{target}")
+                staged_paths[target] = staged_path
+                verified_hashes[target] = actual_sha
+                installed_binaries[target] = str(target_dir / dest_name)
+
+            if check_abi:
+                abi_targets: dict[str, dict[str, Any]] = {}
+                abi_ok = True
+                first_failure_reason = ""
+                for target in selected_targets:
+                    abi_res = check_host_abi_preflight(
+                        staged_paths[target],
+                        platform_name=resolved_platform,
+                    )
+                    abi_targets[target] = abi_res.to_dict()
+                    if not abi_res.ok and abi_ok:
+                        abi_ok = False
+                        first_failure_reason = f"abi_preflight_failed:{target}:{abi_res.reason}"
+                abi_preflight = {
+                    "ok": abi_ok,
+                    "platform": resolved_platform,
+                    "targets": abi_targets,
+                }
+                if not abi_ok:
+                    return _fail(first_failure_reason)
+
+            if smoke_test:
+                for target in selected_targets:
+                    smoke_res = _run_smoke_test(target, staged_paths[target])
+                    smoke_results[target] = smoke_res
+                    if not smoke_res.get("ok"):
+                        return _fail(f"smoke_test_failed:{target}:{smoke_res.get('reason')}")
+
+            staged_manifest = build_release_manifest(
+                staging_dir,
+                clean_version,
+                platforms=(resolved_platform,),
+                targets=selected_targets,
+                require_all=True,
+                use_installed_names=True,
+            )
+            staged_sums_path = staging_dir / SHA256SUMS_FILENAME
+            staged_manifest_path = staging_dir / MANIFEST_FILENAME
+            write_sha256sums(
+                staged_manifest.entries,
+                staged_sums_path,
+                use_installed_names=True,
+            )
+            staged_manifest.write_json(staged_manifest_path)
+
+            verify_results = verify_manifest_directory(staging_dir)
+            for name, vr in verify_results.items():
+                if not vr.verified:
+                    return _fail(f"staging_manifest_verification_failed:{name}:{vr.reason}")
+
+            if target_dir.exists():
+                backup_dir = self.install_root / f".backup-{clean_version}-{token}"
+                os.replace(target_dir, backup_dir)
+
+            try:
+                os.replace(staging_dir, target_dir)
+            except Exception as exc:
+                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                    try:
+                        os.replace(backup_dir, target_dir)
+                    except OSError:
+                        pass
+                return _fail(f"atomic_promote_failed:{exc}")
+
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+            return InstallResult(
+                ok=True,
+                version=clean_version,
+                platform=resolved_platform,
+                install_dir=str(target_dir),
+                installed_binaries=installed_binaries,
+                verified_hashes=verified_hashes,
+                sha256sums_path=str(target_dir / SHA256SUMS_FILENAME),
+                manifest_path=str(target_dir / MANIFEST_FILENAME),
+                smoke_results=smoke_results,
+                abi_preflight=abi_preflight,
+                reason="installed_and_verified",
+                rolled_back=False,
+            )
+        except Exception as exc:
+            return _fail(f"install_error:{exc}")
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def install_from_github_release(
+        self,
+        version: str,
+        *,
+        repo: str = DEFAULT_GITHUB_REPO,
+        platform_name: str | None = None,
+        targets: Sequence[str] | None = None,
+        opener: Callable[..., Any] | None = None,
+        smoke_test: bool = True,
+        check_abi: bool = True,
+        timeout: float = 60.0,
+    ) -> InstallResult:
+        clean_version = _validate_version(version)
+        clean_repo = _validate_repo(repo)
+        resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
+        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        target_dir = self.version_dir(clean_version)
+        tag = clean_version if clean_version.startswith("v") else f"v{clean_version}"
+
+        def _fail(reason: str) -> InstallResult:
+            return InstallResult(
+                ok=False,
+                version=clean_version,
+                platform=resolved_platform,
+                install_dir=str(target_dir),
+                installed_binaries={},
+                verified_hashes={},
+                sha256sums_path=None,
+                manifest_path=None,
+                smoke_results={},
+                abi_preflight=None,
+                reason=reason,
+                rolled_back=True,
+            )
+
+        if not selected_targets:
+            return _fail("no_targets_requested")
+        for target in selected_targets:
+            if target not in NATIVE_TARGETS:
+                return _fail(f"unsupported_target:{target}")
+
+        base_url = f"https://github.com/{clean_repo}/releases/download/{tag}"
+        sums_url = validate_github_release_url(f"{base_url}/{SHA256SUMS_FILENAME}")
+        manifest_url = validate_github_release_url(f"{base_url}/{MANIFEST_FILENAME}")
+        asset_urls: dict[str, tuple[str, str]] = {}
+        for target in selected_targets:
+            asset_name = asset_name_for(target, resolved_platform)
+            asset_urls[target] = (
+                asset_name,
+                validate_github_release_url(f"{base_url}/{asset_name}"),
+            )
+
+        active_opener: Any = (
+            opener
+            if opener is not None
+            else urllib.request.build_opener(_AllowlistedRedirectHandler())
+        )
+
+        with tempfile.TemporaryDirectory(prefix="fractalpus-release-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            try:
+                sums_bytes = _fetch_url_bytes(sums_url, active_opener, timeout)
+            except Exception as exc:
+                return _fail(f"download_sha256sums_failed:{exc}")
+            (tmp_path / SHA256SUMS_FILENAME).write_bytes(sums_bytes)
+
+            try:
+                manifest_bytes = _fetch_url_bytes(manifest_url, active_opener, timeout)
+            except (urllib.error.HTTPError, FileNotFoundError):
+                manifest_bytes = None
+            except Exception as exc:
+                # Manifest is optional on GitHub releases; ignore 404/absent errors only.
+                if "404" in str(exc):
+                    manifest_bytes = None
+                else:
+                    return _fail(f"download_manifest_failed:{exc}")
+            if manifest_bytes is not None:
+                (tmp_path / MANIFEST_FILENAME).write_bytes(manifest_bytes)
+
+            for target, (asset_name, url) in asset_urls.items():
+                try:
+                    data = _fetch_url_bytes(url, active_opener, timeout)
+                except Exception as exc:
+                    return _fail(f"download_asset_failed:{target}:{exc}")
+                (tmp_path / asset_name).write_bytes(data)
+
+            return self.install_from_dist(
+                tmp_path,
+                clean_version,
+                platform_name=resolved_platform,
+                targets=selected_targets,
+                smoke_test=smoke_test,
+                check_abi=check_abi,
+            )
+
+    def verify_installed(
+        self,
+        version: str,
+        *,
+        platform_name: str | None = None,
+        targets: Sequence[str] | None = None,
+    ) -> dict[str, BinaryVerificationResult]:
+        clean_version = _validate_version(version)
+        resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
+        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        vdir = self.version_dir(clean_version)
+        sums_path = vdir / SHA256SUMS_FILENAME
+        manifest_path = vdir / MANIFEST_FILENAME
+        active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
+
+        results: dict[str, BinaryVerificationResult] = {}
+        for target in selected_targets:
+            binary_name = installed_binary_name(target, resolved_platform)
+            binary_path = vdir / binary_name
+            results[target] = verify_binary_sha256(
+                binary_path,
+                sha256sums_path=sums_path,
+                manifest_path=active_manifest_path,
+                asset_name=binary_name,
+                target=target,
+                platform_name=resolved_platform,
+            )
+        return results
+
+    def _discover_latest_version(self) -> str | None:
+        if not self.install_root.is_dir():
+            return None
+        candidates: list[str] = []
+        for entry in self.install_root.iterdir():
+            if not entry.is_dir():
+                continue
+            if entry.name.startswith("."):
+                continue
+            try:
+                candidates.append(_validate_version(entry.name))
+            except ValueError:
+                continue
+        if not candidates:
+            return None
+        candidates.sort(key=_semver_sort_key)
+        return candidates[-1]
+
+    def resolve_verified_binary(
+        self,
+        target: str,
+        version: str | None = None,
+        *,
+        platform_name: str | None = None,
+    ) -> tuple[Path | None, BinaryVerificationResult]:
+        if target not in NATIVE_TARGETS:
+            raise ValueError(f"Unsupported native target: {target!r}.")
+        resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
+        binary_name = installed_binary_name(target, resolved_platform)
+
+        if version is None:
+            selected_version = self._discover_latest_version()
+            if selected_version is None:
+                return (
+                    None,
+                    BinaryVerificationResult(
+                        verified=False,
+                        tampered=False,
+                        target=target,
+                        platform=resolved_platform,
+                        asset_name=binary_name,
+                        binary_path=None,
+                        expected_sha256=None,
+                        actual_sha256=None,
+                        reason="no_installed_version",
+                    ),
+                )
+        else:
+            selected_version = _validate_version(version)
+
+        vdir = self.version_dir(selected_version)
+        binary_path = vdir / binary_name
+        sums_path = vdir / SHA256SUMS_FILENAME
+        manifest_path = vdir / MANIFEST_FILENAME
+        active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
+
+        result = verify_binary_sha256(
+            binary_path,
+            sha256sums_path=sums_path,
+            manifest_path=active_manifest_path,
+            asset_name=binary_name,
+            target=target,
+            platform_name=resolved_platform,
+        )
+        if result.verified is True:
+            return (binary_path, result)
+        return (None, result)

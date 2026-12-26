@@ -251,7 +251,7 @@ def test_bridge_ci_event_invalid_yaml_and_secret_literal_fail_closed(tmp_path: P
         "    runs-on: ubuntu-latest\n"
         "    env:\n"
         "\t  BAD_TAB: 1\n"
-        "      OPENAI_API_KEY: sk-FAKE1234567890abcdefghij\n"
+        "      OPENAI_API_KEY: " + "sk-" + "FAKE1234567890abcdefghij\n"
     )
     res = bridge_ci_event(
         {"workflow_yaml": bad_yaml, "write": False},

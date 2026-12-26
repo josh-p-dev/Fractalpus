@@ -389,7 +389,7 @@ def compute_dynamic_pytest_workers(repo_root: Path) -> int:
 
 
 def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[dict[str, Any]]:
-    """Build the 6-step Fast gate command sequence."""
+    """Build the 7-step Fast gate command sequence."""
     py = sys.executable
     targets = _filter_existing_targets(repo_root, pytest_targets) or ["tests"]
     if len(targets) == 1 and (repo_root / targets[0]).is_file():
@@ -411,6 +411,17 @@ def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[di
         {
             "name": "borax_stub_audit",
             "command": [py, "-I", "scripts/borax_stub_audit.py", "--strict", "--fail-on-p0"],
+        },
+        {
+            "name": "null_work_probe",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.epistemic.null_work_probe",
+                "--strict",
+                "--json",
+            ],
         },
         {"name": "pytest", "command": pytest_cmd},
     ]
@@ -440,7 +451,7 @@ def build_pre_pr_parity_steps(
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
 ) -> list[dict[str, Any]]:
-    """Build the 8-step GitHub Actions parity pre-PR gate command sequence."""
+    """Build the 9-step GitHub Actions parity pre-PR gate command sequence."""
     py = sys.executable
     targets = _merge_invariant_and_targets(repo_root, pytest_targets)
     if has_xdist() and (len(targets) > 1 or any((repo_root / t).is_dir() for t in targets)):
@@ -523,6 +534,17 @@ def build_pre_pr_parity_steps(
                 "--json",
                 "--diff-base",
                 base_ref,
+            ],
+        },
+        {
+            "name": "null_work_probe",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.epistemic.null_work_probe",
+                "--strict",
+                "--json",
             ],
         },
         {"name": "pytest", "command": pytest_cmd},
@@ -1161,6 +1183,7 @@ def run_fast_gate(
     total_start = time.monotonic()
     step_results: list[dict[str, Any]] = []
     all_passed = True
+    probe_failed = False
 
     for step in steps:
         cmd: list[str] = step["command"]
@@ -1196,9 +1219,12 @@ def run_fast_gate(
                 "dry_run": False,
             }
         )
+        if step["name"] == "null_work_probe" and proc.returncode != 0:
+            probe_failed = True
+            break
 
     elegance_summary: dict[str, Any] | None = None
-    if elegance or elegance_strict:
+    if not probe_failed and (elegance or elegance_strict):
         cmd = [sys.executable, "-m", "fractalpus.elegance_gate"]
         if elegance_strict:
             cmd.append("--strict")
@@ -1246,7 +1272,7 @@ def run_fast_gate(
             )
 
     run_tests_summary: dict[str, Any] | None = None
-    if run_tests and not dry_run:
+    if run_tests and not dry_run and not probe_failed:
         run_tests_summary = run_changed_unit_tests(
             repo_root,
             changed_files,

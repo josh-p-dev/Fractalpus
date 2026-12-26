@@ -153,49 +153,61 @@ def _get_health_lock(skill_dir: Path) -> threading.Lock:
 
 @contextmanager
 def _health_lock(skill_dir: Path) -> Iterator[None]:
-    """Acquire both an in-process thread lock and a best-effort cross-process file lock."""
+    """Serialize health transitions across threads and processes."""
     skill_dir.mkdir(parents=True, exist_ok=True)
     lock_path = skill_dir / ".health.lock"
     tlock = _get_health_lock(skill_dir)
-    with tlock:
-        fh = None
-        locked = False
-        try:
-            fh = open(lock_path, "a+b")
-            if os.name == "nt":
-                import msvcrt
+    with tlock, lock_path.open("a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
 
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
                 fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                locked = True
-            else:
-                import fcntl
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
 
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                locked = True
-        except OSError:
-            pass
-        try:
-            yield
-        finally:
-            if fh is not None:
-                if locked:
-                    try:
-                        if os.name == "nt":
-                            import msvcrt
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-                            fh.seek(0)
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                        else:
-                            import fcntl
 
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                try:
-                    fh.close()
-                except OSError:
-                    pass
+def _read_state_file(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a state object in {path}")
+    return data
+
+
+def _health_snapshot(
+    skill_dir: Path, version: int | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Read both records under the caller's health lock. A veto in either wins."""
+    try:
+        health = _read_state_file(skill_dir / "health.json")
+        active = _read_state_file(skill_dir / "active.json")
+    except (OSError, ValueError):
+        return "invalid", {}, {}
+    states = {
+        str(record.get(key, "")).strip().lower()
+        for record in (health, active)
+        for key in ("health_state", "skill_status", "status", "state")
+    }
+    for veto in ("retired", "quarantined"):
+        if veto in states or health.get(veto) or active.get(veto):
+            return veto, health, active
+    if version is not None and active and str(active.get("active_version")) != str(version):
+        return "stale_version", health, active
+    return ("degraded" if "degraded" in states else "healthy"), health, active
 
 
 def _health_path(skill_dir: Path) -> Path:
@@ -207,7 +219,9 @@ def _load_health(skill_dir: Path, skill_id: str) -> dict[str, Any]:
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("versions"), dict):
+            if isinstance(data, dict):
+                if not isinstance(data.get("versions"), dict):
+                    data["versions"] = {}
                 return data
         except (OSError, json.JSONDecodeError):
             pass
@@ -1223,7 +1237,11 @@ class SelfHealingEngine:
                 )
             if failure_ctx.jit_root is not None:
                 context["jit_root"] = failure_ctx.jit_root
-            step_res = runtime.execute_step(step, resolved_params, context)
+            step_res = runtime.execute_step(
+                step, resolved_params, context, health_target=(skill_dir, manifest.version),
+            )
+            if step_res.get("health_veto"):
+                return HealResult(healed=False, error_message=step_res["health_veto"], tokens_used=total_tokens)
             step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
             total_tokens += step_tokens
 
@@ -1281,14 +1299,21 @@ class SelfHealingEngine:
                 postcondition_violations=violations,
             )
 
-        # Verified success: mint immutable vN+1 and reset sidecar health
-        new_manifest, new_script_path, new_manifest_path = mint_patched_version(
-            manifest,
-            candidate_steps,
-            out_dir=runtime.store.store_dir,
-            heal_reason=proposal.reason,
-            heal_patch=proposal.patch_diff,
-        )
+        if not any("baseline_tokens" in output for output in step_outputs):
+            return HealResult(healed=False, error_message="no_live_steps_executed", tokens_used=total_tokens)
+
+        # Activation replaces active.json, so serialize it with retirement.
+        with _health_lock(skill_dir):
+            state, _, _ = _health_snapshot(skill_dir, manifest.version)
+            if state not in ("healthy", "degraded"):
+                return HealResult(healed=False, error_message=f"health_{state}", tokens_used=total_tokens)
+            new_manifest, new_script_path, new_manifest_path = mint_patched_version(
+                manifest,
+                candidate_steps,
+                out_dir=runtime.store.store_dir,
+                heal_reason=proposal.reason,
+                heal_patch=proposal.patch_diff,
+            )
         self._reset_health(skill_dir, manifest.skill_id, manifest.version)
 
         return HealResult(

@@ -50,6 +50,7 @@ import importlib.util
 import json
 import math
 import os
+import posixpath
 import random
 import re
 import sys
@@ -747,13 +748,18 @@ def _normalize_features(task_features: Mapping[str, Any] | None) -> dict[str, An
 
 
 def _normalize_path(path: str | Path) -> str:
-    """Normalize a path to forward-slash POSIX form without leading ``./``."""
-    text = str(path).replace("\\", "/")
+    """Normalize a path to canonical forward-slash POSIX form without leading ``./``."""
+    text = str(path).replace("\\", "/").strip()
+    if not text:
+        return ""
     while "//" in text:
         text = text.replace("//", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    return text.strip()
+    normalized = posixpath.normpath(text)
+    if normalized == ".":
+        return ""
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
 
 
 def _validate_record_dict(obj: Any) -> dict[str, Any]:
@@ -1416,15 +1422,101 @@ def recommend_tier(
 # ---------------------------------------------------------------------------
 
 
-def _count_diff_lines(diff_text: str) -> int:
-    """Count added/removed lines in a unified diff, excluding ``+++``/``---`` headers."""
-    total = 0
-    for line in diff_text.splitlines():
-        if line.startswith(("+++", "---")):
+_LITERAL_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
+_UNIFIED_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+)
+_UNIFIED_DIFF_HEADER_RE = re.compile(
+    r'^(?:diff --git (?:a/\S+ b/\S+|"a/[^"]+" "b/[^"]+")|(?:---|\+\+\+) (?:[ab]/\S+|/dev/null|"[ab]/[^"]+")(?:\t.*)?)$'
+)
+
+
+def _split_literal_newlines(text: str) -> list[str]:
+    """Split strictly on literal line breaks (CRLF, LF, CR), preserving form feeds inside lines."""
+    if not text:
+        return []
+    lines = _LITERAL_NEWLINE_RE.split(text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _parse_unified_diff(diff_text: str) -> tuple[bool, int, list[str]]:
+    """Parse unified-diff hunks in a single pass.
+
+    Returns ``(is_diff, changed_line_count, added_lines)`` so both
+    ``_count_diff_lines`` and ``score_diff_risk`` share exact hunk-aware
+    classification:
+    - Inside ``@@ -a,b +c,d @@`` hunks, every ``+`` line (including literal
+      ``++`` additions rendered as ``+++...``) is captured as an addition and
+      every ``-`` line is counted as a deletion without being scanned as an
+      addition.
+    - Deletion-only diffs still report ``is_diff=True`` with ``added_lines=[]``
+      so removed lines are never rescanned as raw text.
+    - Raw non-diff text returns ``(False, 0, [])``.
+    """
+    lines = _split_literal_newlines(diff_text)
+    if any(_UNIFIED_HUNK_HEADER_RE.match(line) for line in lines):
+        in_hunk = False
+        old_rem = 0
+        new_rem = 0
+        changed = 0
+        added: list[str] = []
+        for line in lines:
+            if not in_hunk:
+                match = _UNIFIED_HUNK_HEADER_RE.match(line)
+                if match:
+                    old_rem = int(match.group(2)) if match.group(2) is not None else 1
+                    new_rem = int(match.group(4)) if match.group(4) is not None else 1
+                    in_hunk = old_rem > 0 or new_rem > 0
+                continue
+
+            if line.startswith("\\ "):
+                continue
+            if line.startswith("+"):
+                changed += 1
+                added.append(line[1:])
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("-"):
+                changed += 1
+                old_rem = max(0, old_rem - 1)
+            elif line.startswith(" ") or line == "":
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+            else:
+                in_hunk = False
+                match = _UNIFIED_HUNK_HEADER_RE.match(line)
+                if match:
+                    old_rem = int(match.group(2)) if match.group(2) is not None else 1
+                    new_rem = int(match.group(4)) if match.group(4) is not None else 1
+                    in_hunk = old_rem > 0 or new_rem > 0
+                continue
+
+            if old_rem == 0 and new_rem == 0:
+                in_hunk = False
+        return True, changed, added
+
+    # Header/snippet diff without @@ hunks requires explicit unified-diff file headers
+    # so raw Markdown bullets ('- item') or '---' rules are scanned as raw text.
+    if not any(_UNIFIED_DIFF_HEADER_RE.match(line) for line in lines):
+        return False, 0, []
+
+    changed = 0
+    added = []
+    for line in lines:
+        if _UNIFIED_DIFF_HEADER_RE.match(line) or line.startswith("index "):
             continue
-        if line.startswith(("+", "-")):
-            total += 1
-    return total
+        if line.startswith("+"):
+            changed += 1
+            added.append(line[1:])
+        elif line.startswith("-"):
+            changed += 1
+    return True, changed, added
+
+
+def _count_diff_lines(diff_text: str) -> int:
+    """Count added/removed lines in a unified diff using hunk-aware parsing."""
+    return _parse_unified_diff(diff_text)[1]
 
 
 def _is_control_plane_path(lower_path: str) -> bool:
@@ -1472,17 +1564,21 @@ def score_diff_risk(
     escalate to ``"l2"``; critical hook/auth/security/contract edits escalate
     to ``"peer_sniper"``.
     """
+    if diff_text is not None and not isinstance(diff_text, str):
+        raise ValueError(f"diff_text must be str or None, got {type(diff_text).__name__}")
+
+    parsed_is_diff = False
+    parsed_changed_lines = 0
+    parsed_added_lines: list[str] = []
+    if diff_text is not None:
+        parsed_is_diff, parsed_changed_lines, parsed_added_lines = _parse_unified_diff(diff_text)
+
     if diff_lines is not None:
         effective_diff_lines = _validate_non_negative_int(diff_lines, "diff_lines")
     elif diff_text is not None:
-        if not isinstance(diff_text, str):
-            raise ValueError(f"diff_text must be str or None, got {type(diff_text).__name__}")
-        effective_diff_lines = _count_diff_lines(diff_text)
+        effective_diff_lines = parsed_changed_lines
     else:
         effective_diff_lines = 0
-
-    if diff_text is not None and not isinstance(diff_text, str):
-        raise ValueError(f"diff_text must be str or None, got {type(diff_text).__name__}")
 
     if isinstance(files, (str, bytes, Path)):
         raise ValueError("files must be a sequence/iterable of paths, not a single string/Path")
@@ -1574,24 +1670,20 @@ def score_diff_risk(
     diff_signal = 0.0
     has_diff_risk_match = False
     if diff_text:
-        added_lines = [
-            line[1:]
-            for line in diff_text.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ]
-        added_blob = "\n".join(added_lines) if added_lines else diff_text
-        for rule_name, pattern, weight in _DIFF_TEXT_RISK_PATTERNS:
-            if pattern.search(added_blob):
-                has_diff_risk_match = True
-                is_high_sev = rule_name in _HIGH_SEVERITY_DIFF_RULES
-                effective_weight = (
-                    weight
-                    if (has_non_doc_file or not normalized_files or is_high_sev)
-                    else weight * 0.4
-                )
-                diff_signal += effective_weight
-                _add_rule(rule_name)
-        diff_signal = min(0.60, diff_signal)
+        added_blob = "\n".join(parsed_added_lines) if parsed_is_diff else diff_text
+        if added_blob:
+            for rule_name, pattern, weight in _DIFF_TEXT_RISK_PATTERNS:
+                if pattern.search(added_blob):
+                    has_diff_risk_match = True
+                    is_high_sev = rule_name in _HIGH_SEVERITY_DIFF_RULES
+                    effective_weight = (
+                        weight
+                        if (has_non_doc_file or not normalized_files or is_high_sev)
+                        else weight * 0.4
+                    )
+                    diff_signal += effective_weight
+                    _add_rule(rule_name)
+            diff_signal = min(0.60, diff_signal)
 
     # Combine calibrated score.
     if has_critical:

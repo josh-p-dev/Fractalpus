@@ -23,14 +23,17 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import math
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
+
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 
 from fractalpus.cul.browser_farm_v2 import (
     HyperParallelBrowserFarmV2,
@@ -53,7 +56,11 @@ from fractalpus.cul.hdesk_barrier import (
     DeterministicTeardownRegistry,
     ForegroundFocusGuard,
 )
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+from fractalpus.cul.jev_vision_pyramid import (
+    _extract_box_dict,
+    _extract_noul,
+    encode_png_rgb,
+)
 from fractalpus.jev_cells.transport_retry import JevDecision
 from fractalpus.cul.privacy_rail import (
     PrivatePathViolationError,
@@ -895,15 +902,172 @@ _SYNTHETIC_PROVIDERS: frozenset[str] = frozenset({
     "fake",
     "local",
 })
+_SYNTHETIC_MODELS: frozenset[str] = frozenset({
+    "",
+    "simulated",
+    "synthetic",
+    "mock",
+    "stub",
+    "fake",
+    "dry-run",
+    "dry_run",
+    "local",
+})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _LIVE_GAUNTLET_CAPTURE_PROVENANCE = "repo_static_asset"
 
 
-def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str, Any]]:
+def _is_finite_unit_float(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0.0 <= float(value) <= 1.0
+    )
+
+
+def _is_usable_box_answer(value: Any) -> bool:
+    try:
+        box = _extract_box_dict(value)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(box, dict):
+        return False
+    if not all(_is_finite_unit_float(box.get(k)) for k in ("top", "bottom", "left", "right")):
+        return False
+    return float(box["top"]) <= float(box["bottom"]) and float(box["left"]) <= float(box["right"])
+
+
+def _is_usable_noul_answer(value: Any) -> bool:
+    if _extract_noul(value) is None:
+        return False
+    if _is_finite_unit_float(value):
+        return True
+    if isinstance(value, dict):
+        for key in ("noul", "score", "probability"):
+            if key in value:
+                return _is_usable_noul_answer(value[key])
+    return False
+
+
+def _is_usable_question_answer(q_type: str, value: Any) -> bool:
+    if value is None:
+        return False
+    if q_type == "noul":
+        return _is_usable_noul_answer(value)
+    if q_type == "box":
+        return _is_usable_box_answer(value)
+    if q_type == "choice":
+        if isinstance(value, str) and value.strip():
+            return True
+        if isinstance(value, Mapping):
+            if isinstance(value.get("choice"), str) and value["choice"].strip():
+                return True
+            if isinstance(value.get("answer"), str) and value["answer"].strip():
+                return True
+            probs = value.get("probabilities")
+            if isinstance(probs, Mapping) and probs and all(_is_finite_unit_float(p) for p in probs.values()):
+                return True
+        return False
+    if q_type == "score":
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return True
+        if isinstance(value, Mapping):
+            for key in ("score", "noul", "probability"):
+                if key in value:
+                    val = value[key]
+                    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+        return False
+    if isinstance(value, Mapping):
+        return bool(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        return bool(value)
+    return True
+
+
+def _normalize_answers_map(answers_obj: Any) -> dict[str, Any]:
+    if isinstance(answers_obj, Mapping):
+        return {str(k): v for k, v in answers_obj.items()}
+    if isinstance(answers_obj, Sequence) and not isinstance(answers_obj, (str, bytes)):
+        out: dict[str, Any] = {}
+        for idx, item in enumerate(answers_obj):
+            if isinstance(item, Mapping):
+                out[str(item.get("id", idx))] = item
+        return out
+    return {}
+
+
+def _audit_receipt_ledger_for_call(
+    receipt_ledger_path: Path,
+    *,
+    call_id: str,
+    target_model: str,
+) -> tuple[bool, str | None]:
+    """Audit primary and sub-batch JSONL receipts for a call to ensure no synthetic/mismatched sub-batches."""
+    if not receipt_ledger_path.is_file():
+        return False, "missing_receipt_ledger"
+    try:
+        lines = receipt_ledger_path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return False, "unreadable_receipt_ledger"
+
+    primary_rows: list[dict[str, Any]] = []
+    sub_rows: list[dict[str, Any]] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("call_id") == call_id:
+            primary_rows.append(row)
+        elif row.get("parent_event_id") == call_id:
+            sub_rows.append(row)
+
+    if not primary_rows:
+        return False, "missing_primary_receipt_record"
+
+    for row in [*primary_rows, *sub_rows]:
+        if row.get("status") != "ok":
+            continue
+        row_model = str(row.get("answered_model") or "").strip()
+        if not row_model or row_model.lower() in _SYNTHETIC_MODELS:
+            return False, f"synthetic_sub_batch_model:{row_model or 'empty'}"
+        if row_model != target_model:
+            return False, f"unexpected_sub_batch_model:{row_model}!=expected:{target_model}"
+        if row.get("cache_hit") is not False:
+            return False, "cached_sub_batch_receipt"
+        row_provider = str(row.get("provider") or "").strip().lower()
+        if row_provider in _SYNTHETIC_PROVIDERS:
+            return False, "synthetic_sub_batch_provider"
+        row_attempts = row.get("attempts")
+        if not isinstance(row_attempts, int) or isinstance(row_attempts, bool) or row_attempts < 1:
+            return False, "zero_sub_batch_attempts"
+        row_sha = str(row.get("response_sha256") or "").strip()
+        if len(row_sha) != 64 or not all(ch in _HEX_CHARS for ch in row_sha):
+            return False, "missing_sub_batch_response_sha256"
+
+    return True, None
+
+
+def _validate_hosted_jev_response(
+    raw: Any,
+    *,
+    expected_model: str | None = None,
+    expected_questions: Sequence[Mapping[str, Any]] | None = None,
+    receipt_ledger_path: Path | None = None,
+) -> tuple[bool, str | None, dict[str, Any]]:
     """Verify that a live Jev response carries genuine, uncached hosted provider receipts.
 
-    Fails closed on unavailable, privacy-blocked, cached, zero-attempt, or synthetic
-    responses so ``execution_kind="hosted_api"`` is never stamped without live proof.
+    Fails closed on unavailable, privacy-blocked, cached, zero-attempt, mismatched/synthetic
+    model, missing/unusable question coverage, or synthetic responses so
+    ``execution_kind="hosted_api"`` is never stamped without live proof.
     """
     if not isinstance(raw, JevDecision):
         return False, "synthetic_or_non_decision_response", {}
@@ -915,11 +1079,22 @@ def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str,
     cache_hit = getattr(raw, "cache_hit", True)
     attempts = getattr(raw, "attempts", 0)
     call_id = getattr(raw, "call_id", None)
+    requested_model = getattr(raw, "requested_model", None)
     answered_model = getattr(raw, "answered_model", None)
     provider = getattr(raw, "provider", None)
     endpoint_url = getattr(raw, "endpoint_url", None)
     response_sha256 = getattr(raw, "response_sha256", None)
     answer = getattr(raw, "answer", None)
+
+    target_model = (
+        str(expected_model).strip()
+        if isinstance(expected_model, str) and expected_model.strip()
+        else (
+            requested_model.strip()
+            if isinstance(requested_model, str) and requested_model.strip()
+            else HOSTED_JEV_MODEL_ID
+        )
+    )
 
     meta = {
         "status": status,
@@ -927,9 +1102,11 @@ def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str,
         "error_code": error_code,
         "http_error_summary": http_error_summary,
         "cache_hit": bool(cache_hit),
-        "attempts": attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0,
+        "attempts": attempts if isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 0 else 0,
         "call_id": call_id if isinstance(call_id, str) else None,
+        "requested_model": requested_model if isinstance(requested_model, str) else None,
         "answered_model": answered_model if isinstance(answered_model, str) else None,
+        "expected_model": target_model,
         "provider": provider if isinstance(provider, str) else None,
         "endpoint_url": endpoint_url if isinstance(endpoint_url, str) else None,
         "response_sha256": response_sha256 if isinstance(response_sha256, str) else None,
@@ -950,8 +1127,13 @@ def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str,
         return False, "zero_hosted_attempts", meta
     if not isinstance(call_id, str) or not call_id.strip():
         return False, "missing_call_id", meta
-    if not isinstance(answered_model, str) or not answered_model.strip():
+    answered_clean = answered_model.strip() if isinstance(answered_model, str) else ""
+    if not answered_clean:
         return False, "missing_answered_model", meta
+    if answered_clean.lower() in _SYNTHETIC_MODELS:
+        return False, f"synthetic_answered_model:{answered_clean}", meta
+    if answered_clean != target_model:
+        return False, f"unexpected_answered_model:{answered_clean}!=expected:{target_model}", meta
     if not isinstance(provider, str) or provider.strip().lower() in _SYNTHETIC_PROVIDERS:
         return False, "invalid_or_synthetic_provider", meta
     if not isinstance(endpoint_url, str):
@@ -962,14 +1144,51 @@ def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str,
     sha_clean = response_sha256.strip() if isinstance(response_sha256, str) else ""
     if len(sha_clean) != 64 or not all(ch in _HEX_CHARS for ch in sha_clean):
         return False, "missing_response_sha256", meta
-    if not isinstance(answer, Mapping) or not isinstance(answer.get("answers"), Mapping) or not answer.get("answers"):
+    if not isinstance(answer, Mapping):
         return False, "missing_provider_answers", meta
+    payload_model = answer.get("model")
+    if not isinstance(payload_model, str) or payload_model.strip() != target_model:
+        return False, "payload_model_mismatch", meta
+
+    answers_map = _normalize_answers_map(answer.get("answers"))
+    if not answers_map:
+        return False, "missing_provider_answers", meta
+
+    if expected_questions is not None:
+        missing_qids: list[str] = []
+        unusable_qids: list[str] = []
+        for idx, q in enumerate(expected_questions):
+            qid = str(q.get("id", f"q_{idx}")) if isinstance(q, Mapping) else f"q_{idx}"
+            q_type = str(q.get("type") or "").strip().lower() if isinstance(q, Mapping) else ""
+            if qid not in answers_map:
+                missing_qids.append(qid)
+                continue
+            if not _is_usable_question_answer(q_type, answers_map[qid]):
+                unusable_qids.append(qid)
+        if missing_qids:
+            return False, f"missing_requested_answer_ids:{','.join(missing_qids)}", meta
+        if unusable_qids:
+            return False, f"unusable_requested_answers:{','.join(unusable_qids)}", meta
+
+    if receipt_ledger_path is not None:
+        ledger_ok, ledger_reason = _audit_receipt_ledger_for_call(
+            receipt_ledger_path,
+            call_id=call_id.strip(),
+            target_model=target_model,
+        )
+        if not ledger_ok:
+            return False, ledger_reason, meta
+
     return True, None, meta
 
 
 def _wrap_live_ask_pack(
     base_fn: Callable[..., Any],
     call_records: list[dict[str, Any]],
+    *,
+    receipt_ledger_path: Path | None = None,
+    budget_ledger_path: Path | None = None,
+    audit_receipt_ledger: bool = False,
 ) -> Callable[..., Any]:
     """Wrap a live Jev transport to supply truthful capture provenance and audit receipts."""
     params: dict[str, inspect.Parameter] = {}
@@ -990,11 +1209,29 @@ def _wrap_live_ask_pack(
             call_kwargs["capture_provenance"] = _LIVE_GAUNTLET_CAPTURE_PROVENANCE
         if _accepts("isolate_cache") and "isolate_cache" not in call_kwargs:
             call_kwargs["isolate_cache"] = True
+        if (
+            receipt_ledger_path is not None
+            and _accepts("receipt_ledger_path")
+            and "receipt_ledger_path" not in call_kwargs
+        ):
+            call_kwargs["receipt_ledger_path"] = receipt_ledger_path
+        if (
+            budget_ledger_path is not None
+            and _accepts("budget_ledger_path")
+            and "budget_ledger_path" not in call_kwargs
+        ):
+            call_kwargs["budget_ledger_path"] = budget_ledger_path
         if not has_var_kw:
             call_kwargs = {k: v for k, v in call_kwargs.items() if k in params}
 
+        target_model = str(call_kwargs.get("model") or HOSTED_JEV_MODEL_ID).strip()
         raw = base_fn(state, questions, **call_kwargs)
-        verified, reason, meta = _validate_hosted_jev_response(raw)
+        verified, reason, meta = _validate_hosted_jev_response(
+            raw,
+            expected_model=target_model,
+            expected_questions=questions if isinstance(questions, Sequence) else None,
+            receipt_ledger_path=receipt_ledger_path if audit_receipt_ledger else None,
+        )
         call_records.append(
             {
                 "verified": verified,
@@ -1065,6 +1302,8 @@ def _run_visual_pr_gate_check(
     is_simulated = not live_jev
     hosted_call_records: list[dict[str, Any]] = []
     used_production_adapter = False
+    jev_receipts_path = vis_dir / "jev_receipts.jsonl"
+    jev_budget_path = vis_dir / "budget_ledger.db"
     active_ask_pack_fn: Callable[..., Any]
     if is_simulated:
         active_ask_pack_fn = _fake_ask_pack_fn
@@ -1075,7 +1314,13 @@ def _run_visual_pr_gate_check(
             live_ask_pack_fn is None or live_ask_pack_fn is _live_ask_pack
         )
         raw_live_fn = _live_ask_pack if live_ask_pack_fn is None else live_ask_pack_fn
-        active_ask_pack_fn = _wrap_live_ask_pack(raw_live_fn, hosted_call_records)
+        active_ask_pack_fn = _wrap_live_ask_pack(
+            raw_live_fn,
+            hosted_call_records,
+            receipt_ledger_path=jev_receipts_path,
+            budget_ledger_path=jev_budget_path,
+            audit_receipt_ledger=used_production_adapter,
+        )
 
     gate_drift = VisualPrGate(
         VisualPrGateConfig(
@@ -1095,7 +1340,16 @@ def _run_visual_pr_gate_check(
         and bool(hosted_call_records)
         and len(failed_hosted_records) == 0
     )
-    hosted_requests = len(verified_hosted_records) if used_production_adapter else 0
+    hosted_verified_decisions = len(verified_hosted_records) if used_production_adapter else 0
+    hosted_requests = (
+        sum(
+            int(r["attempts"])
+            for r in hosted_call_records
+            if isinstance(r.get("attempts"), int) and not isinstance(r.get("attempts"), bool) and int(r["attempts"]) > 0
+        )
+        if used_production_adapter
+        else 0
+    )
     hosted_failure_reason: str | None = None
     if not is_simulated and not hosted_verified:
         if failed_hosted_records:
@@ -1147,6 +1401,7 @@ def _run_visual_pr_gate_check(
         "execution_kind": drift_exec_kind,
         "hosted_verified": hosted_verified,
         "hosted_requests": hosted_requests,
+        "hosted_verified_decisions": hosted_verified_decisions,
         "hosted_failure_reason": hosted_failure_reason,
         "identical": {
             "ok": identical_ok,
@@ -1166,6 +1421,7 @@ def _run_visual_pr_gate_check(
             "execution_kind": drift_exec_kind,
             "hosted_verified": hosted_verified,
             "hosted_requests": hosted_requests,
+            "hosted_verified_decisions": hosted_verified_decisions,
             "hosted_failure_reason": hosted_failure_reason,
             "hosted_call_ids": hosted_call_ids,
             "hosted_response_sha256s": hosted_response_sha256s,

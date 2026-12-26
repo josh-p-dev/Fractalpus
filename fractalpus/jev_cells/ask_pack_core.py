@@ -401,7 +401,33 @@ def ask_pack(
             )
 
         merge_fn = _facade_attr("_merge_batch_records", _merge_batch_records)
-        validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = merge_fn(pass1_records)
+        try:
+            if merge_fn is _merge_batch_records:
+                validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = merge_fn(
+                    pass1_records,
+                    expected_model=model,
+                )
+            else:
+                validated, attempts, pass1_tokens, pass1_output_tokens, raw_response_sha256 = merge_fn(
+                    pass1_records
+                )
+        except ValueError as exc:
+            attempts = sum(int(r.get("attempts", 0)) for r in pass1_records)
+            redacted_exc = _redact_secrets(str(exc), extra_secrets=(secret,) if secret else ())
+            reason = f"invalid_batch_merge: {redacted_exc[:120]}"
+            budget.rollback(reason)
+            return _emit_and_finalize_early(
+                **early_ctx,
+                modality=modality,
+                status="invalid",
+                attempts=attempts,
+                state_digest=state_digest,
+                input_sha256=input_sha256,
+                judgment_key=judgment_key,
+                image_digests=image_digests,
+                fallback_reason=reason,
+                error_code="receipt_write_failed" if sub_receipt_failed else "invalid_batch_merge",
+            )
         answer_dict: dict[str, Any] = copy.deepcopy(validated)
         total_attempts = attempts
         total_tokens = pass1_tokens
@@ -414,48 +440,65 @@ def ask_pack(
         pass2_receipt_failed = sub_receipt_failed
 
         if verify_order:
-            (
-                verification_state,
-                decision_fallback_reason,
-                decision_http_error_summary,
-                verification_detail,
-                total_attempts,
-                total_tokens,
-                total_output_tokens,
-                pass2_receipt_failed,
-            ) = _run_order_verification(
-                model=model,
-                state_copy=state_copy,
-                questions_copy=questions_copy,
-                questions_map=questions_map,
-                wire_assets=wire_assets,
-                body_bytes=body_bytes,
-                is_vision_proactive=is_vision_proactive,
-                image_digests=image_digests,
-                url=url,
-                headers=headers,
-                timeout_s=timeout_s,
-                max_retries=max_retries,
-                secret=secret,
-                opener=opener,
-                validated=validated,
-                answer_dict=answer_dict,
-                pass1_attempts=attempts,
-                pass1_tokens=pass1_tokens,
-                total_attempts=total_attempts,
-                total_tokens=total_tokens,
-                total_output_tokens=total_output_tokens,
-                primary_call_id=primary_call_id,
-                receipt_ledger_path=receipt_ledger_path,
-                emit_receipt=emit_receipt,
-                conversation_id=conversation_id,
-                endpoint_url=endpoint_url,
-                receipt_caller_scope=receipt_caller_scope,
-                modality=modality,
-                state_digest=state_digest,
-                judgment_key=judgment_key,
-                pass2_receipt_failed=pass2_receipt_failed,
-            )
+            try:
+                (
+                    verification_state,
+                    decision_fallback_reason,
+                    decision_http_error_summary,
+                    verification_detail,
+                    total_attempts,
+                    total_tokens,
+                    total_output_tokens,
+                    pass2_receipt_failed,
+                ) = _run_order_verification(
+                    model=model,
+                    state_copy=state_copy,
+                    questions_copy=questions_copy,
+                    questions_map=questions_map,
+                    wire_assets=wire_assets,
+                    body_bytes=body_bytes,
+                    is_vision_proactive=is_vision_proactive,
+                    image_digests=image_digests,
+                    url=url,
+                    headers=headers,
+                    timeout_s=timeout_s,
+                    max_retries=max_retries,
+                    secret=secret,
+                    opener=opener,
+                    validated=validated,
+                    answer_dict=answer_dict,
+                    pass1_attempts=attempts,
+                    pass1_tokens=pass1_tokens,
+                    total_attempts=total_attempts,
+                    total_tokens=total_tokens,
+                    total_output_tokens=total_output_tokens,
+                    primary_call_id=primary_call_id,
+                    receipt_ledger_path=receipt_ledger_path,
+                    emit_receipt=emit_receipt,
+                    conversation_id=conversation_id,
+                    endpoint_url=endpoint_url,
+                    receipt_caller_scope=receipt_caller_scope,
+                    modality=modality,
+                    state_digest=state_digest,
+                    judgment_key=judgment_key,
+                    pass2_receipt_failed=pass2_receipt_failed,
+                )
+            except ValueError as exc:
+                redacted_exc = _redact_secrets(str(exc), extra_secrets=(secret,) if secret else ())
+                verification_state = "second_response_invalid"
+                decision_fallback_reason = f"second_response_invalid: {redacted_exc[:120]}"
+                answer_dict["review_needed"] = True
+                answer_dict["verification_state"] = verification_state
+                verification_detail = {
+                    "passes_sent": 2,
+                    "wire_orders_distinct": True,
+                    "pass1_attempts": attempts,
+                    "pass2_attempts": 0,
+                    "pass1_tokens": pass1_tokens,
+                    "pass2_tokens": None,
+                    "second_status": "invalid",
+                    "second_fallback_reason": decision_fallback_reason,
+                }
 
         safe_decision_fallback = (
             _redact_secrets(decision_fallback_reason, extra_secrets=(secret,) if secret else ())
@@ -545,6 +588,7 @@ def ask_pack(
         and not bypass_cache
         and decision.status == "ok"
         and decision.answer is not None
+        and str(decision.answered_model or "").strip() == str(model).strip()
         and decision.verification_state in _CACHEABLE_VERIFICATION_STATES
         and decision.answer.get("review_needed") is not True
         and expected_qids.issubset(answer_qids)

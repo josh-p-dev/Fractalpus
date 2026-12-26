@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -354,7 +355,13 @@ def resolve_plugin_root(plugin_root: Path | None = None) -> Path:
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError as exc:
+        raise ConfigError(f"Failed to access config file '{path}': {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
         return {}
     try:
         raw_text = path.read_text(encoding="utf-8-sig")
@@ -1456,13 +1463,7 @@ def resolve_forbidden_patterns(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> list[re.Pattern[str]]:
-    if cfg is not None:
-        loaded: Any = cfg
-    else:
-        try:
-            loaded = load_config(cwd)
-        except OSError:
-            loaded = {}
+    loaded: Any = cfg if cfg is not None else load_config(cwd)
     sr = loaded.get("safety_rails") if isinstance(loaded, dict) else None
     raw_pats = sr.get("forbidden_path_patterns") if isinstance(sr, dict) else None
     fallback_floor = _FALLBACK_DEFAULTS["safety_rails"]["forbidden_path_patterns"]

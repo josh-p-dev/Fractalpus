@@ -49,9 +49,11 @@ _EQ_EPHEMERAL_OUTPUT_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_EQ_EPHEMERAL_DURATION_RE = re.compile(
-    r"(\b(?:in|took|elapsed:?)\s+)\d+\.\d+(?:ms|s)(?:\s*\(\d+:\d{2}:\d{2}\))?(?=\s|$|[.,;])",
-    re.IGNORECASE,
+_PYTEST_COUNT = r"\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun)"
+_PYTEST_SUMMARY_DURATION_RE = re.compile(
+    rf"^([= \t]*(?:no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*) in )"
+    r"\d+\.\d+s(?: \(\d+:\d{2}:\d{2}\))?(?=[= \t]*\r?$)",
+    re.MULTILINE,
 )
 
 _EQ_DESTRUCTIVE_CMD_RE = re.compile(
@@ -159,8 +161,8 @@ def _snapshot_workspace(ws: Path) -> tuple[dict[str, str], list[str]]:
 
 
 def _normalize_ephemeral_text(value: str) -> str:
-    """Normalize ephemeral wall-clock durations embedded in CLI stdout/stderr."""
-    return _EQ_EPHEMERAL_DURATION_RE.sub(r"\1<duration>", value)
+    """Ignore pytest summary runtimes while preserving durations in application output."""
+    return _PYTEST_SUMMARY_DURATION_RE.sub(r"\1<duration>", value)
 
 
 def _strip_ephemeral_output(output: Mapping[str, Any]) -> dict[str, Any]:

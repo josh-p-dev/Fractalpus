@@ -194,7 +194,18 @@ priv fn ap_loo_wave_key(organ_id: str, wave_id: str) -> str needs {} {
 // Safety-Critical Path Protection (Fail-Closed)
 // ---------------------------------------------------------------------------
 
-priv fn ap_loo_has_protected_segment(norm: str) -> bool needs {} {
+priv fn ap_loo_canonicalize_path(path: str) -> Option<str> needs {} {
+    let trimmed: str = path.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i: u64 in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 0u8 {
+            return .None
+        }
+    }
+    let lower: str = ap_loo_ascii_lower(trimmed)
+    let norm: str = lower.replace("\\", "/")
     let segs: Vec<str> = Vec.new()
     let cur: std.bytes.Bytes = std.bytes.Bytes.new()
     for i: u64 in 0u64..norm.len() {
@@ -204,9 +215,10 @@ priv fn ap_loo_has_protected_segment(norm: str) -> bool needs {} {
                 let seg: str = cur.to_str() ?? ""
                 cur = std.bytes.Bytes.new()
                 if seg == ".." {
-                    if !segs.is_empty() {
-                        let _ = segs.pop() ?? ""
+                    if segs.is_empty() {
+                        return .None
                     }
+                    let _ = segs.pop() ?? ""
                 } else if seg != "." && !seg.is_empty() {
                     segs.push(move seg)
                 }
@@ -218,13 +230,29 @@ priv fn ap_loo_has_protected_segment(norm: str) -> bool needs {} {
     if cur.len() > 0u64 {
         let seg: str = cur.to_str() ?? ""
         if seg == ".." {
-            if !segs.is_empty() {
-                let _ = segs.pop() ?? ""
+            if segs.is_empty() {
+                return .None
             }
+            let _ = segs.pop() ?? ""
         } else if seg != "." && !seg.is_empty() {
             segs.push(move seg)
         }
     }
+    if segs.is_empty() {
+        return .None
+    }
+    let out: str = ""
+    for j: u64 in 0u64..segs.len() {
+        if j > 0u64 {
+            out.push("/")
+        }
+        out.push(segs[j])
+    }
+    .Some(out)
+}
+
+priv fn ap_loo_canon_has_protected_segment(canon: str) -> bool needs {} {
+    let segs: Vec<str> = canon.split("/")
     for j: u64 in 0u64..segs.len() {
         if segs[j] == "kernel" || segs[j] == "hooks" {
             return true
@@ -233,8 +261,9 @@ priv fn ap_loo_has_protected_segment(norm: str) -> bool needs {} {
     false
 }
 
-/// Returns true if the path is empty/whitespace (fail-closed), matches
-/// `ap_is_immutable_rail`, or matches any safety-critical kernel/hook/governance path.
+/// Returns true if the path is empty/whitespace/root-escaping (fail-closed),
+/// matches `ap_is_immutable_rail`, or matches any safety-critical kernel/hook/governance path
+/// after full POSIX/Win32 segment canonicalization.
 pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
     let trimmed: str = path.trim()
     if trimmed.is_empty() {
@@ -243,24 +272,30 @@ pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
     if ap_is_immutable_rail(trimmed) {
         return true
     }
-    let lower: str = ap_loo_ascii_lower(trimmed)
-    let norm: str = lower.replace("\\", "/")
-    if ap_loo_has_protected_segment(norm) {
+    let .Some(canon) = ap_loo_canonicalize_path(trimmed) else {
         return true
     }
-    norm.contains("fractalpus-native/kernel")
-        || norm.contains("/kernel/")
-        || norm.contains("fractalpus-native/hooks")
-        || norm.contains("/hooks/")
-        || norm.contains("counterfactual_ledger")
-        || norm.contains("eval_firewall")
-        || norm.contains("guard_universal_safety")
-        || norm.contains("fractal_topology_guard")
-        || norm.contains("immutable_rails")
-        || norm.contains("agents.md")
-        || norm.contains("fractalpus.config.json")
-        || norm.contains(".ops/fractalpus.json")
-        || norm.contains(".github/workflows/")
+    if ap_is_immutable_rail(canon) {
+        return true
+    }
+    if ap_loo_canon_has_protected_segment(canon) {
+        return true
+    }
+    canon.contains("fractalpus-native/kernel")
+        || canon.contains("/kernel/")
+        || canon.contains("fractalpus-native/hooks")
+        || canon.contains("/hooks/")
+        || canon.contains("counterfactual_ledger")
+        || canon.contains("eval_firewall")
+        || canon.contains("guard_universal_safety")
+        || canon.contains("fractal_topology_guard")
+        || canon.contains("immutable_rails")
+        || canon.contains("agents.md")
+        || canon.contains("fractalpus.config.json")
+        || canon.contains(".ops/fractalpus.json")
+        || canon.contains(".github/workflows/")
+        || canon == ".github/workflows"
+        || canon.ends_with("/.github/workflows")
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +331,7 @@ priv struct ApLooParsedRow {
     has_loss_when_removed: bool,
     loss_when_removed: f64,
     safety_critical: bool,
+    derived_overflow: bool,
 }
 
 priv struct ApLooOrgan {
@@ -391,6 +427,56 @@ priv fn ap_loo_scan_match_lit(mut sc: ApLooScanner, lit: str) -> bool needs {} {
     true
 }
 
+priv fn ap_loo_hex_val(b: u8) -> Option<u32> needs {} {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ap_loo_parse_hex4(src: str, pos: u64) -> Option<u32> needs {} {
+    if pos + 4u64 > src.len() {
+        return .None
+    }
+    let .Some(h0) = ap_loo_hex_val(src.byte(pos)) else { return .None }
+    let .Some(h1) = ap_loo_hex_val(src.byte(pos + 1u64)) else { return .None }
+    let .Some(h2) = ap_loo_hex_val(src.byte(pos + 2u64)) else { return .None }
+    let .Some(h3) = ap_loo_hex_val(src.byte(pos + 3u64)) else { return .None }
+    .Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+}
+
+priv fn ap_loo_push_utf8(mut buf: std.bytes.Bytes, cp: u32) -> bool needs {} {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            return false
+        }
+        buf.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
 priv fn ap_loo_scan_str(mut sc: ApLooScanner) -> Option<str> needs {} {
     ap_loo_scan_skip_ws(mut sc)
     if !ap_loo_scan_consume(mut sc, 34u8) {
@@ -430,11 +516,35 @@ priv fn ap_loo_scan_str(mut sc: ApLooScanner) -> Option<str> needs {} {
             } else if esc == 102u8 {
                 buf.push_byte(12u8)
             } else if esc == 117u8 {
-                if sc.pos + 4u64 > sc.src.len() {
+                let .Some(u1) = ap_loo_parse_hex4(sc.src, sc.pos) else {
                     return .None
                 }
                 sc.pos += 4u64
-                buf.push_byte(63u8)
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if sc.pos + 6u64 > sc.src.len()
+                        || sc.src.byte(sc.pos) != 92u8
+                        || sc.src.byte(sc.pos + 1u64) != 117u8
+                    {
+                        return .None
+                    }
+                    let .Some(u2) = ap_loo_parse_hex4(sc.src, sc.pos + 2u64) else {
+                        return .None
+                    }
+                    if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                        return .None
+                    }
+                    sc.pos += 6u64
+                    let cp: u32 = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+                    if !ap_loo_push_utf8(mut buf, cp) {
+                        return .None
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    return .None
+                } else {
+                    if !ap_loo_push_utf8(mut buf, u1) {
+                        return .None
+                    }
+                }
             } else {
                 return .None
             }
@@ -906,6 +1016,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
         has_loss_when_removed: false,
         loss_when_removed: 0.0,
         safety_critical: false,
+        derived_overflow: false,
     }
     let sc: ApLooScanner = ap_loo_scan_new(trimmed)
     if !ap_loo_parse_fields(mut sc, mut row, 0u64) {
@@ -924,10 +1035,11 @@ priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
     if !row.has_loo_loss_delta && row.has_loss_when_present && row.has_loss_when_removed {
         let derived: f64 = row.loss_when_removed - row.loss_when_present
         if !std.f64.is_finite(derived) {
-            return .None
+            row.derived_overflow = true
+        } else {
+            row.loo_loss_delta = ap_loo_norm_f64(derived)
+            row.has_loo_loss_delta = true
         }
-        row.loo_loss_delta = ap_loo_norm_f64(derived)
-        row.has_loo_loss_delta = true
     }
     .Some(move row)
 }
@@ -1002,6 +1114,9 @@ pub fn ap_loo_score_ledger_jsonl(
         let .Some(rec) = ap_loo_parse_line(trimmed) else {
             malformed_events = ap_loo_sat_add_u64(malformed_events, 1u64)
             continue
+        }
+        if rec.derived_overflow {
+            return ap_loo_error_json("non-finite overflow deriving loo_loss_delta")
         }
         valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
 
@@ -1185,6 +1300,10 @@ pub fn ap_loo_score_ledger_jsonl(
                     action = "OBSERVE_MORE"
                     delete_allowed = false
                     reason = "insufficient_wave_evidence"
+                } else if !st.has_loo_loss_delta {
+                    action = "OBSERVE_MORE"
+                    delete_allowed = false
+                    reason = "insufficient_loo_evidence"
                 } else if (st.genuine_effective == 0u64 || (st.net_saved_ms < 0.0 && st.net_tokens_saved <= 0i64)) && mdl_delta < 0.0 {
                     action = "DELETE"
                     delete_allowed = true
@@ -1228,7 +1347,7 @@ pub fn ap_loo_score_ledger_jsonl(
                 }
                 if is_prot {
                     protected.push(move entry)
-                } else if waves_obs < min_waves {
+                } else if waves_obs < min_waves || !st.has_loo_loss_delta {
                     observe_more.push(move entry)
                 } else if delete_allowed {
                     deletions.push(move entry)

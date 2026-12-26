@@ -362,6 +362,7 @@ test "autophagy_loo rejects f64 overflow in mdl_delta" {
         let out: str = ap_loo_score_ledger_jsonl(lines, 1e308, 3u64)?
         assert out.contains("\"ok\":false")
         assert !out.contains("\"ok\":true")
+        assert out.contains("non-finite overflow computing MDL metrics")
         assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
     }
 }
@@ -375,7 +376,83 @@ test "autophagy_loo rejects f64 overflow in net_saved_ms" {
         let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
         assert out.contains("\"ok\":false")
         assert !out.contains("\"ok\":true")
+        assert out.contains("non-finite overflow accumulating net_saved_ms")
         assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+    }
+}
+
+test "autophagy_loo derived f64 overflow fails closed in both row orders without deleting" {
+    provide { std.sys.Random.Fixed } {
+        let deletable_row: str = "{\"organ_id\":\"shared_org\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shared.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        let overflow_prot_row: str = "{\"organ_id\":\"shared_org\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shared.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
+
+        // Order A: overflowing protected row first, deletable row second.
+        let order_a: [str] = [overflow_prot_row.clone(), deletable_row.clone()]
+        let out_a: str = ap_loo_score_ledger_jsonl(order_a, 0.001, 3u64)?
+        assert out_a.contains("\"ok\":false")
+        assert !out_a.contains("\"ok\":true")
+        assert out_a.contains("non-finite overflow deriving loo_loss_delta")
+        assert !out_a.contains("\"action\":\"DELETE\"")
+
+        // Order B: deletable row first, overflowing protected row second.
+        let order_b: [str] = [deletable_row.clone(), overflow_prot_row.clone()]
+        let out_b: str = ap_loo_score_ledger_jsonl(order_b, 0.001, 3u64)?
+        assert out_b.contains("\"ok\":false")
+        assert !out_b.contains("\"ok\":true")
+        assert out_b.contains("non-finite overflow deriving loo_loss_delta")
+        assert !out_b.contains("\"action\":\"DELETE\"")
+
+        // CLI check for both orders exits 1 with no DELETE.
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let cli_a = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], "$overflow_prot_row\n$deletable_row\n")?
+            assert cli_a.code == 1u8
+            assert cli_a.stdout.contains("\"ok\":false")
+            assert cli_a.stdout.contains("non-finite overflow deriving loo_loss_delta")
+
+            let cli_b = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], "$deletable_row\n$overflow_prot_row\n")?
+            assert cli_b.code == 1u8
+            assert cli_b.stdout.contains("\"ok\":false")
+            assert cli_b.stdout.contains("non-finite overflow deriving loo_loss_delta")
+        }
+    }
+}
+
+test "autophagy_loo unicode-escaped and dot-segment traversal paths stay safety protected" {
+    assert ap_loo_is_safety_critical_path(".github/./workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path(".github/foo/../workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path(".ops/tmp/../fractalpus.json")
+    assert ap_loo_is_safety_critical_path("tmp/..")
+    assert ap_loo_is_safety_critical_path("../foo")
+
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"u_gh_ci\",\"path\":\"\\u002e\\u0067\\u0069\\u0074\\u0068\\u0075\\u0062/workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"dot_gh_ci\",\"path\":\".github/./workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"dotdot_gh_ci\",\"path\":\".github/foo/../workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"dotdot_ops\",\"path\":\".ops/tmp/../fractalpus.json\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"empty_norm\",\"path\":\"tmp/..\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"protected_count\":5")
+        assert out.contains("\"path\":\".github/workflows/ci.yml\"")
+        assert !out.contains("\"action\":\"DELETE\"")
+    }
+}
+
+test "autophagy_loo refuses deletion when LOO evidence is missing" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"no_loo_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/no_loo.py\",\"invoked\":10,\"effective\":0,\"tokens\":5000,\"wave_count\":10}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"observe_more_count\":1")
+        assert out.contains("\"action\":\"OBSERVE_MORE\"")
+        assert out.contains("\"delete_allowed\":false")
+        assert out.contains("\"reason\":\"insufficient_loo_evidence\"")
     }
 }
 

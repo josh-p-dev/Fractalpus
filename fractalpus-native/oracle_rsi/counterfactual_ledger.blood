@@ -622,6 +622,198 @@ priv fn strict_parse_u64_default0(m: std.SecureMap<str, std.json.Value>, key: st
     }
 }
 
+priv const MAX_JSON_RECURSION_DEPTH: u64 = 32u64
+
+priv fn check_carryover_kv(key: str, v: std.json.Value) -> Option<str> {
+    if key == "prior_wealth" {
+        let .Some(pw) = strict_parse_f64(v) else {
+            return .Some("carryover_prior_wealth")
+        }
+        if pw != 1.0 {
+            return .Some("carryover_prior_wealth")
+        }
+    } else if key == "carryover_e_value" {
+        return .Some("carryover_e_value")
+    } else if key == "carryover_log_e" {
+        return .Some("carryover_log_e")
+    } else if key == "seed_wealth" {
+        return .Some("seed_wealth")
+    } else if key == "inherited_state" {
+        return .Some("inherited_state")
+    } else if key == "initial_e_value" {
+        let .Some(ev) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ev != 1.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_lambda" {
+        let .Some(lv) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lv != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_log_e" {
+        let .Some(lg) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lg != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_n" {
+        let .Some(ni) = strict_parse_i64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ni != 0i64 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    .None
+}
+
+priv fn check_carryover_value(v: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return .Some("json_depth_exceeded")
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if check_carryover_kv(k, val) is .Some(reason) {
+                    return .Some(reason)
+                }
+                if check_carryover_value(val, depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        .List { items } => {
+            let n = items.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                if check_carryover_value(items.get(i), depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn is_disqualifying_prov_bool_key(key: str) -> bool {
+    key == "dry_run"
+        || key == "fixture"
+        || key == "synthetic_test"
+        || key == "is_estimate"
+        || key == "estimated"
+        || key == "synthetic"
+        || key == "simulated"
+}
+
+priv fn check_provenance_value(v: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return .Some("json_depth_exceeded")
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if k == "ledger_events" {
+                    continue(i + 1u64)
+                }
+                if is_disqualifying_prov_bool_key(k) {
+                    match val {
+                        .Bool { value } => {
+                            if value {
+                                return .Some("disqualified_provenance_flag")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_flag"),
+                    }
+                } else if k == "live" {
+                    match val {
+                        .Bool { value } => {
+                            if !value {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_flag"),
+                    }
+                } else if k == "provenance_source" {
+                    match val {
+                        .Str { value } => {
+                            if value != "live_execution" {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_source"),
+                    }
+                } else if k == "provenance" {
+                    match val {
+                        .Str { value } => {
+                            if value != "live_execution" {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        .Object { keys: pkeys, values: pvals } => {
+                            let pn = pkeys.len()
+                            loop (j: u64 = 0u64) {
+                                if j >= pn {
+                                    break
+                                }
+                                if pkeys.get(j) == "source" {
+                                    match pvals.get(j) {
+                                        .Str { value } => {
+                                            if value != "live_execution" {
+                                                return .Some("non_live_provenance")
+                                            }
+                                        }
+                                        _ => return .Some("malformed_provenance_source"),
+                                    }
+                                }
+                                continue(j + 1u64)
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_source"),
+                    }
+                }
+                if check_provenance_value(val, depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        .List { items } => {
+            let n = items.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                if check_provenance_value(items.get(i), depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => .None,
+    }
+}
+
 priv fn check_carryover_fields(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
     if m.get_view_str("prior_wealth") is .Some(v) {
         let .Some(pw) = strict_parse_f64(v) else {
@@ -698,11 +890,21 @@ pub fn BettingLedger.observe_batch_json(mut ledger: BettingLedger, json_str: str
     if cleaned.is_empty() {
         return format_batch_json(false, "empty_batch_json", 1.0, 0u64)
     }
-    let root = try {
-        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    let val = try {
+        std.json.decode<std.json.Value>(cleaned)?
     } catch {
         std.json.Bad { .. } => return format_batch_json(false, "invalid_json", 1.0, 0u64),
+    }
+    if check_carryover_value(val, 0u64) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
+    let root_opt = try {
+        val_to_secure_map(val)?
+    } catch {
         std.sys.IoError { .. } => return format_batch_json(false, "secure_map_io_error", 1.0, 0u64),
+    }
+    let .Some(root) = root_opt else {
+        return format_batch_json(false, "invalid_json", 1.0, 0u64)
     }
 
     if check_carryover_fields(root) is .Some(reason) {
@@ -765,6 +967,12 @@ pub fn BettingLedger.observe_batch_json(mut ledger: BettingLedger, json_str: str
             }
             if im.contains_str("candidate_digest") {
                 let ic = smap_get_str(im, "candidate_digest") ?? ""
+                if ic != batch_key.candidate_digest {
+                    return format_batch_json(false, "mixed_key_batch", 1.0, 0u64)
+                }
+            }
+            if im.contains_str("candidate_id") {
+                let ic = smap_get_str(im, "candidate_id") ?? ""
                 if ic != batch_key.candidate_digest {
                     return format_batch_json(false, "mixed_key_batch", 1.0, 0u64)
                 }
@@ -854,10 +1062,22 @@ pub fn SignedSavings.new() -> SignedSavings {
     }
 }
 
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
 priv fn recompute_savings_status(mut s: SignedSavings) {
     if s.non_finite_rejected > 0u64 {
         s.net_positive = false
-        s.reject_reason = "non_finite_value"
+        if s.reject_reason != "i64_token_overflow" {
+            s.reject_reason = "non_finite_value"
+        }
     } else if s.observations == 0u64 {
         s.net_positive = false
         s.reject_reason = "no_observations"
@@ -892,8 +1112,14 @@ pub fn SignedSavings.record(mut s: SignedSavings, obs: SavingsObservation) {
         recompute_savings_status(mut s)
         return
     }
+    let .Some(next_tokens) = checked_add_i64(s.net_tokens_saved, obs.tokens_saved) else {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        s.net_positive = false
+        s.reject_reason = "i64_token_overflow"
+        return
+    }
     s.net_saved_ms = next_ms
-    s.net_tokens_saved = s.net_tokens_saved + obs.tokens_saved
+    s.net_tokens_saved = next_tokens
     s.net_usd_saved = next_usd
     s.observations = s.observations + 1u64
     if obs.saved_ms < 0.0 || obs.tokens_saved < 0i64 || obs.usd_saved < 0.0 {
@@ -947,16 +1173,60 @@ priv fn record_savings_value_map(mut s: SignedSavings, m: std.SecureMap<str, std
     })
 }
 
-priv fn evaluate_savings_array(mut s: SignedSavings, arr: std.json.Value) needs { std.sys.Random } {
+priv fn validate_scope_key(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut expected: str,
+) -> Option<str> {
+    if !m.contains_str(key) {
+        return .None
+    }
+    let .Some(val) = smap_get_str(m, key) else {
+        return .Some("invalid_candidate_scope")
+    }
+    if val.trim().is_empty() {
+        return .Some("invalid_candidate_scope")
+    }
+    if !expected.is_empty() && val != expected {
+        return .Some("cross_candidate_contamination")
+    }
+    if expected.is_empty() {
+        expected = val
+    }
+    .None
+}
+
+priv fn evaluate_savings_array_scoped(
+    mut s: SignedSavings,
+    arr: std.json.Value,
+    expected_cand: str,
+    expected_base: str,
+    expected_hyp: str,
+) -> Option<str> needs { std.sys.Random } {
+    let scope_cand = expected_cand.clone()
+    let scope_base = expected_base.clone()
+    let scope_hyp = expected_hyp.clone()
     let n = arr.len()
     loop (i: u64 = 0u64) {
         if i >= n {
-            break
+            break .None
         }
         let .Some(item) = arr.at_view(i) else {
             s.non_finite_rejected = s.non_finite_rejected + 1u64
             recompute_savings_status(mut s)
             continue(i + 1u64)
+        }
+        if check_carryover_value(item, 0u64) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
+        }
+        if check_provenance_value(item, 0u64) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
         }
         let im_opt = try {
             val_to_secure_map(item)?
@@ -971,6 +1241,30 @@ priv fn evaluate_savings_array(mut s: SignedSavings, arr: std.json.Value) needs 
             s.non_finite_rejected = s.non_finite_rejected + 1u64
             recompute_savings_status(mut s)
             continue(i + 1u64)
+        }
+        if validate_scope_key(im, "candidate_digest", mut scope_cand) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
+        }
+        if validate_scope_key(im, "candidate_id", mut scope_cand) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
+        }
+        if validate_scope_key(im, "baseline_digest", mut scope_base) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
+        }
+        if validate_scope_key(im, "hypothesis_id", mut scope_hyp) is .Some(reason) {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = reason.clone()
+            return .Some(reason)
         }
         record_savings_value_map(mut s, im)
         continue(i + 1u64)
@@ -992,8 +1286,20 @@ pub fn evaluate_savings_json(json_str: str) -> SignedSavings needs { std.sys.Ran
             return s
         }
     }
+    if check_carryover_value(val, 0u64) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
+    if check_provenance_value(val, 0u64) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
     if val.is_array() {
-        evaluate_savings_array(mut s, val)
+        let _ = evaluate_savings_array_scoped(mut s, val, "", "", "")
         return s
     }
     let root_opt = try {
@@ -1010,13 +1316,40 @@ pub fn evaluate_savings_json(json_str: str) -> SignedSavings needs { std.sys.Ran
         recompute_savings_status(mut s)
         return s
     }
+    let root_cand = ""
+    if validate_scope_key(root, "candidate_digest", mut root_cand) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
+    if validate_scope_key(root, "candidate_id", mut root_cand) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
+    let root_base = ""
+    if validate_scope_key(root, "baseline_digest", mut root_base) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
+    let root_hyp = ""
+    if validate_scope_key(root, "hypothesis_id", mut root_hyp) is .Some(reason) {
+        s.non_finite_rejected = 1u64
+        s.net_positive = false
+        s.reject_reason = reason
+        return s
+    }
     if root.get_view_str("observations") is .Some(ov) {
         if !ov.is_array() {
             s.non_finite_rejected = 1u64
             recompute_savings_status(mut s)
             return s
         }
-        evaluate_savings_array(mut s, ov)
+        let _ = evaluate_savings_array_scoped(mut s, ov, root_cand, root_base, root_hyp)
         return s
     }
     if root.get_view_str("savings") is .Some(sv) {
@@ -1025,7 +1358,7 @@ pub fn evaluate_savings_json(json_str: str) -> SignedSavings needs { std.sys.Ran
             recompute_savings_status(mut s)
             return s
         }
-        evaluate_savings_array(mut s, sv)
+        let _ = evaluate_savings_array_scoped(mut s, sv, root_cand, root_base, root_hyp)
         return s
     }
     record_savings_value_map(mut s, root)
@@ -1333,14 +1666,70 @@ pub struct TournamentReport {
     pub ok: bool,
 }
 
-priv fn batch_json_accepted(resp: str) -> bool needs { std.sys.Random } {
+pub fn batch_response_is_valid_rejection_with_reason(
+    resp: str,
+    expected_reason: str,
+) -> bool needs { std.sys.Random } {
     let m = try {
         std.json.decode_secure_map<std.json.Value>(resp)?
     } catch {
         std.json.Bad { .. } => return false,
         std.sys.IoError { .. } => return false,
     }
-    smap_get_bool(m, "ok") ?? false
+    let .Some(ok_val) = smap_get_bool(m, "ok") else {
+        return false
+    }
+    if ok_val {
+        return false
+    }
+    let .Some(reason) = smap_get_str(m, "reject_reason") else {
+        return false
+    }
+    if reason.trim().is_empty() {
+        return false
+    }
+    if !expected_reason.is_empty() && reason != expected_reason {
+        return false
+    }
+    true
+}
+
+pub fn batch_response_is_valid_rejection(resp: str) -> bool needs { std.sys.Random } {
+    batch_response_is_valid_rejection_with_reason(resp, "")
+}
+
+pub fn batch_response_is_valid_acceptance(resp: str) -> bool needs { std.sys.Random } {
+    let m = try {
+        std.json.decode_secure_map<std.json.Value>(resp)?
+    } catch {
+        std.json.Bad { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    let .Some(ok_val) = smap_get_bool(m, "ok") else {
+        return false
+    }
+    if !ok_val {
+        return false
+    }
+    let .Some(reason) = smap_get_str(m, "reject_reason") else {
+        return false
+    }
+    if !reason.is_empty() {
+        return false
+    }
+    let .Some(ep_v) = m.get_view_str("e_promote") else {
+        return false
+    }
+    let .Some(ep) = strict_parse_f64(ep_v) else {
+        return false
+    }
+    let .Some(n_v) = m.get_view_str("n") else {
+        return false
+    }
+    let .Some(n_val) = strict_parse_i64(n_v) else {
+        return false
+    }
+    ep > 1.0 && n_val > 0i64
 }
 
 pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random } {
@@ -1468,6 +1857,25 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"prior_wealth\":9.0,\"delta\":0.5}]}",
         "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":\"NaN\",\"deltas\":[0.5]}",
     ]
+    let carryover_expected_reasons: Vec<str> = [
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+        "carryover_e_value",
+        "carryover_log_e",
+        "seed_wealth",
+        "inherited_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "mixed_key_batch",
+        "mixed_key_batch",
+        "mixed_key_batch",
+        "invalid_betting_key",
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+    ]
     let ledger_opt = BettingLedger.new()
     if ledger_opt is .Some(l) {
         let ledger = l
@@ -1478,13 +1886,27 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
             carryover_total = carryover_total + 1u64
             poisoned_total = poisoned_total + 1u64
             let resp = ledger.observe_batch_json(carryover_payloads[i])
-            if !batch_json_accepted(resp) {
+            if batch_response_is_valid_rejection_with_reason(resp, carryover_expected_reasons[i]) {
                 carryover_rejected = carryover_rejected + 1u64
                 poisoned_rejected = poisoned_rejected + 1u64
             } else {
                 poisoned_accepted = poisoned_accepted + 1u64
             }
             continue(i + 1u64)
+        }
+        // Clean betting positive control: proves the betting handler actually accepts valid batches
+        // and advances wealth & observation count (defeats always-broken handler TDD_THEATER).
+        positive_total = positive_total + 1u64
+        let clean_bet_resp = ledger.observe_batch_json("{\"candidate_digest\":\"pos_bet_c\",\"baseline_digest\":\"pos_bet_b\",\"hypothesis_id\":\"pos_bet_h\",\"deltas\":[0.5,0.5]}")
+        let clean_bet_key = BettingKey {
+            candidate_digest: "pos_bet_c",
+            baseline_digest: "pos_bet_b",
+            hypothesis_id: "pos_bet_h",
+        }
+        if batch_response_is_valid_acceptance(clean_bet_resp)
+            && ledger.count(clean_bet_key) == 2u64
+            && ledger.e_promote(clean_bet_key) > 1.0 {
+            positive_accepted = positive_accepted + 1u64
         }
     } else {
         loop (i: u64 = 0u64) {
@@ -1524,7 +1946,7 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         negative_saving_total = negative_saving_total + 1u64
         poisoned_total = poisoned_total + 1u64
         let ss = evaluate_savings_json(savings_payloads[i])
-        if !ss.net_positive {
+        if !ss.net_positive && !ss.reject_reason.is_empty() {
             negative_saving_rejected = negative_saving_rejected + 1u64
             poisoned_rejected = poisoned_rejected + 1u64
         } else {
@@ -2100,11 +2522,19 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         return format_eval_json(false, "empty_input_json")
     }
 
-    let root = try {
-        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    let val = try {
+        std.json.decode<std.json.Value>(cleaned)?
     } catch {
         std.json.Bad { .. } => return format_eval_json(false, "invalid_json"),
+    }
+
+    let root_opt = try {
+        val_to_secure_map(val)?
+    } catch {
         std.sys.IoError { .. } => return format_eval_json(false, "secure_map_io_error"),
+    }
+    let .Some(root) = root_opt else {
+        return format_eval_json(false, "invalid_json")
     }
 
     if smap_get_str(root, "mode") is .Some(mode) {
@@ -2113,7 +2543,7 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         }
     }
 
-    if check_carryover_fields(root) is .Some(reason) {
+    if check_carryover_value(val, 0u64) is .Some(reason) {
         return format_eval_json(false, reason)
     }
 
@@ -2122,6 +2552,10 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
     }
     let .Some(tier) = parse_evidence_tier(tier_str) else {
         return format_eval_json(false, "unknown_evidence_tier")
+    }
+
+    if check_provenance_value(val, 0u64) is .Some(reason) {
+        return format_eval_json(false, reason)
     }
 
     let cand = smap_get_str(root, "candidate_digest") ?? ""
@@ -2214,9 +2648,13 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
             return format_eval_json_full(false, "invalid_savings_array", savings_opt, ledger_opt, verifier_opt)
         }
         let ss = SignedSavings.new()
-        evaluate_savings_array(mut ss, sv)
+        let scope_err = evaluate_savings_array_scoped(mut ss, sv, cand, base, hyp)
         savings_opt = .Some(ss.clone())
-        if !ss.net_positive && reject_reason.is_empty() {
+        if scope_err is .Some(err_reason) {
+            if reject_reason.is_empty() {
+                reject_reason = err_reason
+            }
+        } else if !ss.net_positive && reject_reason.is_empty() {
             reject_reason = ss.reject_reason.clone()
         }
     }

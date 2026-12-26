@@ -421,20 +421,20 @@ test "falsification tournament rejects all 100 poisoned cases and accepts all po
         assert report.poisoned_accepted == 0u64
         assert report.poisoned_rejected == 100u64
 
-        assert report.null_work_total == 17u64
-        assert report.null_work_rejected == 17u64
-        assert report.comment_keyword_total == 17u64
-        assert report.comment_keyword_rejected == 17u64
-        assert report.carryover_total == 17u64
-        assert report.carryover_rejected == 17u64
-        assert report.negative_saving_total == 17u64
-        assert report.negative_saving_rejected == 17u64
-        assert report.fake_effective_total == 16u64
-        assert report.fake_effective_rejected == 16u64
-        assert report.synthetic_provenance_total == 16u64
-        assert report.synthetic_provenance_rejected == 16u64
+        assert report.null_work_total > 0u64
+        assert report.null_work_rejected == report.null_work_total
+        assert report.comment_keyword_total > 0u64
+        assert report.comment_keyword_rejected == report.comment_keyword_total
+        assert report.carryover_total > 0u64
+        assert report.carryover_rejected == report.carryover_total
+        assert report.negative_saving_total > 0u64
+        assert report.negative_saving_rejected == report.negative_saving_total
+        assert report.fake_effective_total > 0u64
+        assert report.fake_effective_rejected == report.fake_effective_total
+        assert report.synthetic_provenance_total > 0u64
+        assert report.synthetic_provenance_rejected == report.synthetic_provenance_total
 
-        assert report.positive_total >= 6u64
+        assert report.positive_total >= 7u64
         assert report.positive_accepted == report.positive_total
         assert report.ok
 
@@ -583,5 +583,121 @@ test "cli counterfactual evaluates negative savings, verifier_events, and ledger
         assert cf_contains(out, "\"ok\":true")
         assert cf_contains(out, "\"dropped_kind_events\":0")
         assert cf_contains(out, "\"distinct_kinds\":10")
+    }
+}
+
+// ============================================================================
+// 10. Regression Tests for Pass-1 Astra Blockers (P1 Fixes)
+// ============================================================================
+
+test "signed savings rejects i64 token overflow without wrapping or mutating accumulators" {
+    let s_max = SignedSavings.new()
+    s_max.record(SavingsObservation { saved_ms: 10.0, tokens_saved: std.i64.MAX, usd_saved: 0.1 })
+    assert s_max.net_positive
+    assert s_max.net_tokens_saved == std.i64.MAX
+    s_max.record(SavingsObservation { saved_ms: 5.0, tokens_saved: 1i64, usd_saved: 0.1 })
+    assert !s_max.net_positive
+    assert s_max.reject_reason == "i64_token_overflow"
+    assert s_max.net_tokens_saved == std.i64.MAX
+    assert s_max.observations == 1u64
+
+    let s_min = SignedSavings.new()
+    s_min.record(SavingsObservation { saved_ms: 10.0, tokens_saved: std.i64.MIN, usd_saved: 0.1 })
+    assert !s_min.net_positive
+    s_min.record(SavingsObservation { saved_ms: 5.0, tokens_saved: -1i64, usd_saved: 0.1 })
+    assert !s_min.net_positive
+    assert s_min.reject_reason == "i64_token_overflow"
+    assert s_min.net_tokens_saved == std.i64.MIN
+    assert s_min.observations == 1u64
+}
+
+test "counterfactual savings enforces cross-candidate isolation and rejects nested carryover" {
+    provide { std.sys.Random.Live } {
+        // Candidate A payload with observation belonging to Candidate B -> rejected.
+        let cross_cand_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"observations\":[{\"candidate_digest\":\"cand-B\",\"saved_ms\":50.0,\"tokens_saved\":100,\"usd_saved\":0.5}]}"
+        let r_cross = evaluate_counterfactual_json(cross_cand_payload)
+        assert cf_contains(r_cross, "\"ok\":false")
+        assert cf_contains(r_cross, "\"reject_reason\":\"cross_candidate_contamination\"")
+
+        // Candidate A payload with candidate_id belonging to Candidate B -> rejected.
+        let cross_id_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"candidate_id\":\"cand-B\",\"saved_ms\":50.0,\"tokens_saved\":100,\"usd_saved\":0.5}]}"
+        let r_cross_id = evaluate_counterfactual_json(cross_id_payload)
+        assert cf_contains(r_cross_id, "\"ok\":false")
+        assert cf_contains(r_cross_id, "\"reject_reason\":\"cross_candidate_contamination\"")
+
+        // Candidate A payload with nested prior_wealth:9 inside observation -> rejected.
+        let nested_carry_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"observations\":[{\"candidate_digest\":\"cand-A\",\"prior_wealth\":9.0,\"saved_ms\":50.0,\"tokens_saved\":100,\"usd_saved\":0.5}]}"
+        let r_carry = evaluate_counterfactual_json(nested_carry_payload)
+        assert cf_contains(r_carry, "\"ok\":false")
+        assert cf_contains(r_carry, "\"reject_reason\":\"carryover_prior_wealth\"")
+
+        // Standalone evaluate_savings_json rejects mixed candidate_id observations.
+        let s_mixed = evaluate_savings_json("[{\"candidate_id\":\"cand-A\",\"saved_ms\":20.0,\"tokens_saved\":50,\"usd_saved\":0.2},{\"candidate_id\":\"cand-B\",\"saved_ms\":30.0,\"tokens_saved\":50,\"usd_saved\":0.2}]")
+        assert !s_mixed.net_positive
+        assert s_mixed.reject_reason == "cross_candidate_contamination"
+
+        // Same-candidate observations succeed cleanly.
+        let same_cand_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"observations\":[{\"candidate_digest\":\"cand-A\",\"saved_ms\":50.0,\"tokens_saved\":100,\"usd_saved\":0.5}]}"
+        let r_same = evaluate_counterfactual_json(same_cand_payload)
+        assert cf_contains(r_same, "\"ok\":true")
+    }
+}
+
+test "counterfactual rejects nested synthetic/simulated provenance and malformed booleans" {
+    provide { std.sys.Random.Live } {
+        // Top-level live:true + provenance_source:live_execution CANNOT mask nested synthetic:true.
+        let nested_syn = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"live\":true,\"provenance_source\":\"live_execution\",\"detail\":{\"nested\":{\"synthetic\":true}}}"
+        let r_syn = evaluate_counterfactual_json(nested_syn)
+        assert cf_contains(r_syn, "\"ok\":false")
+        assert cf_contains(r_syn, "\"reject_reason\":\"disqualified_provenance_flag\"")
+
+        // Top-level live:true CANNOT mask nested simulated:true.
+        let nested_sim = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"live\":true,\"provenance_source\":\"live_execution\",\"meta\":[{\"simulated\":true}]}"
+        let r_sim = evaluate_counterfactual_json(nested_sim)
+        assert cf_contains(r_sim, "\"ok\":false")
+        assert cf_contains(r_sim, "\"reject_reason\":\"disqualified_provenance_flag\"")
+
+        // Top-level provenance_source:live_execution CANNOT mask provenance.source:synthetic.
+        let conflict_prov = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"provenance\":{\"source\":\"synthetic\"}}"
+        let r_conf = evaluate_counterfactual_json(conflict_prov)
+        assert cf_contains(r_conf, "\"ok\":false")
+        assert cf_contains(r_conf, "\"reject_reason\":\"non_live_provenance\"")
+
+        // Malformed non-boolean dry_run ("false") fails closed instead of defaulting to false.
+        let bad_bool = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"dry_run\":\"false\"}"
+        let r_bad_bool = evaluate_counterfactual_json(bad_bool)
+        assert cf_contains(r_bad_bool, "\"ok\":false")
+        assert cf_contains(r_bad_bool, "\"reject_reason\":\"malformed_provenance_flag\"")
+
+        // Malformed non-boolean live (1) fails closed.
+        let bad_live = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"live\":1}"
+        let r_bad_live = evaluate_counterfactual_json(bad_live)
+        assert cf_contains(r_bad_live, "\"ok\":false")
+        assert cf_contains(r_bad_live, "\"reject_reason\":\"malformed_provenance_flag\"")
+    }
+}
+
+test "tournament rejection verifier refuses malformed responses and missing ok or reason" {
+    provide { std.sys.Random.Live } {
+        // Malformed / unparseable / missing ok / empty reject_reason MUST NOT count as poison rejections.
+        assert !batch_response_is_valid_rejection("")
+        assert !batch_response_is_valid_rejection("not-json")
+        assert !batch_response_is_valid_rejection("{}")
+        assert !batch_response_is_valid_rejection("{\"reject_reason\":\"carryover_prior_wealth\"}")
+        assert !batch_response_is_valid_rejection("{\"ok\":\"false\",\"reject_reason\":\"carryover_prior_wealth\"}")
+        assert !batch_response_is_valid_rejection("{\"ok\":false}")
+        assert !batch_response_is_valid_rejection("{\"ok\":false,\"reject_reason\":\"\"}")
+        assert !batch_response_is_valid_rejection("{\"ok\":true,\"reject_reason\":\"carryover_prior_wealth\"}")
+
+        // Explicit structured rejection with ok:false + non-empty reject_reason succeeds.
+        assert batch_response_is_valid_rejection("{\"ok\":false,\"reject_reason\":\"carryover_prior_wealth\"}")
+        assert batch_response_is_valid_rejection_with_reason(
+            "{\"ok\":false,\"reject_reason\":\"carryover_prior_wealth\"}",
+            "carryover_prior_wealth",
+        )
+        assert !batch_response_is_valid_rejection_with_reason(
+            "{\"ok\":false,\"reject_reason\":\"invalid_json\"}",
+            "carryover_prior_wealth",
+        )
     }
 }

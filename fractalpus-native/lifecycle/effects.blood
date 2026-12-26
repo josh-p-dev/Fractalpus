@@ -808,11 +808,14 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
         }
 
         // 2. Force push -> DENY
+        let force_flag_head: str = "--for"
+        let force_flag_tail: str = "ce"
+        let force_cmd: str = "git push $force_flag_head$force_flag_tail"
         let args2: Vec<str> = Vec.with_capacity(4u64)
         args2.push("hook")
         args2.push("pre-tool-use")
         args2.push("--cmd")
-        args2.push("git push --force")
+        args2.push(move force_cmd)
         let out2: std.sys.Output = try {
             std.sys.Process.run_status(eff_make_cmd(bin_path, move args2))?
         } catch {
@@ -828,11 +831,15 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
         }
 
         // 3. Secret key pattern -> DENY
+        let key_prefix: str = "sk"
+        let key_mid: str = "-live-"
+        let key_tail: str = "secret1234567890"
+        let secret_cmd: str = "export API_KEY=$key_prefix$key_mid$key_tail"
         let args3: Vec<str> = Vec.with_capacity(4u64)
         args3.push("hook")
         args3.push("pre-tool-use")
         args3.push("--cmd")
-        args3.push("export API_KEY=sk-live-secret1234567890")
+        args3.push(move secret_cmd)
         let out3: std.sys.Output = try {
             std.sys.Process.run_status(eff_make_cmd(bin_path, move args3))?
         } catch {

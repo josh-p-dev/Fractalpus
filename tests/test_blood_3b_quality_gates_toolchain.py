@@ -173,7 +173,7 @@ pub fn main() -> u8 {
 """,
         encoding="utf-8",
     )
-    exe = tmp_path / f"faults{_EXE_SUFFIX}"
+    exe = tmp_path / f"faults-bin{_EXE_SUFFIX}"
     with _store(tmp_path) as db:
         proc = _blood(db, "build", "--release", "-o", str(exe), cwd=crate)
         assert proc.returncode == 0, proc.stdout + proc.stderr

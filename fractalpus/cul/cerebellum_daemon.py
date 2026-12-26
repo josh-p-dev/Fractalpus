@@ -341,6 +341,8 @@ class ReplayReceipt:
     execution_kind: str = EXECUTION_KIND_LOCAL
     demoted_steps_count: int = 0
     demotion_receipt: dict[str, Any] | None = None
+    engine_tier: str = ""
+    escalation_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -368,6 +370,8 @@ class ReplayReceipt:
             "steps_executed": int(self.steps_executed),
             "demoted_steps_count": int(self.demoted_steps_count),
             "demotion_receipt": copy.deepcopy(self.demotion_receipt) if self.demotion_receipt is not None else None,
+            "engine_tier": self.engine_tier,
+            "escalation_reason": self.escalation_reason,
             "outputs": copy.deepcopy(self.outputs),
             "heal_provenance": copy.deepcopy(self.heal_provenance) if self.heal_provenance is not None else None,
             "error_message": self.error_message,
@@ -412,20 +416,29 @@ class DistillationCycleReport:
 class PlaybookStore:
     """Thread-safe disk-backed registry for SHA-256-sealed ``CompiledPlaybook`` artifacts."""
 
+    ENGINE_TIERS_FILENAME = "_engine_tiers.json"
+
     def __init__(self, playbooks_dir: Path | str) -> None:
         self.playbooks_dir = Path(playbooks_dir)
         self._lock = threading.Lock()
         self._playbooks: dict[str, CompiledPlaybook] = {}
+        self._engine_tiers: dict[str, tuple[str, str]] = {}
         self._load_existing()
+        self._load_engine_tiers()
 
     def _playbook_path(self, playbook_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", playbook_id)
         return self.playbooks_dir / f"{safe}.json"
 
+    def _engine_tiers_path(self) -> Path:
+        return self.playbooks_dir / self.ENGINE_TIERS_FILENAME
+
     def _load_existing(self) -> None:
         if not self.playbooks_dir.is_dir():
             return
         for path in sorted(self.playbooks_dir.glob("*.json")):
+            if path.name == self.ENGINE_TIERS_FILENAME:
+                continue
             try:
                 pb = CompiledPlaybook.load(path)
                 ok, _ = pb.verify_seal()
@@ -433,6 +446,55 @@ class PlaybookStore:
                     self._playbooks[pb.playbook_id] = pb
             except Exception:
                 continue
+
+    def _load_engine_tiers(self) -> None:
+        sidecar = self._engine_tiers_path()
+        if not sidecar.is_file():
+            return
+        try:
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, Mapping):
+            return
+        for pid, entry in raw.items():
+            if isinstance(entry, Mapping):
+                tier = str(entry.get("engine_tier") or "")
+                reason = str(entry.get("escalation_reason") or "")
+                self._engine_tiers[str(pid)] = (tier, reason)
+
+    def _persist_engine_tiers(self) -> None:
+        payload = {
+            pid: {"engine_tier": tier, "escalation_reason": reason}
+            for pid, (tier, reason) in sorted(self._engine_tiers.items())
+        }
+        _atomic_write_json(self._engine_tiers_path(), payload)
+
+    def record_engine_tier(
+        self,
+        playbook_id: str,
+        engine_tier: str,
+        escalation_reason: str = "",
+    ) -> None:
+        """Persist per-playbook engine tier metadata without altering playbook SHA-256 seals."""
+        with self._lock:
+            self._engine_tiers[str(playbook_id)] = (str(engine_tier), str(escalation_reason))
+            self._persist_engine_tiers()
+
+    def get_engine_tier(self, playbook_id: str) -> tuple[str, str]:
+        """Return ``(engine_tier, escalation_reason)`` for a playbook, or ``("", "")``."""
+        with self._lock:
+            pid = str(playbook_id)
+            if pid in self._engine_tiers:
+                return self._engine_tiers[pid]
+            pb = self._playbooks.get(pid)
+            if pb is not None and isinstance(getattr(pb, "metadata", None), Mapping):
+                meta = pb.metadata
+                tier = str(meta.get("engine_tier") or "")
+                reason = str(meta.get("escalation_reason") or "")
+                if tier or reason:
+                    return (tier, reason)
+            return ("", "")
 
     def register(self, playbook: CompiledPlaybook) -> Path:
         """Verify seal integrity, store in memory, and atomically persist to disk."""
@@ -1480,6 +1542,9 @@ class SelfHealingReplayRunner:
         demoted_steps_count = int(pb_meta.get("demoted_steps_count", 0) or 0)
         raw_dem_receipt = pb_meta.get("demotion_receipt")
         demotion_receipt = copy.deepcopy(dict(raw_dem_receipt)) if isinstance(raw_dem_receipt, Mapping) else None
+        stored_tier, stored_esc_reason = self.store.get_engine_tier(resulting_playbook.playbook_id)
+        engine_tier = str(stored_tier or pb_meta.get("engine_tier") or "")
+        escalation_reason = str(stored_esc_reason or pb_meta.get("escalation_reason") or "")
 
         return ReplayReceipt(
             playbook_id=resulting_playbook.playbook_id,
@@ -1506,6 +1571,8 @@ class SelfHealingReplayRunner:
             steps_executed=receipt.steps_executed,
             demoted_steps_count=demoted_steps_count,
             demotion_receipt=demotion_receipt,
+            engine_tier=engine_tier,
+            escalation_reason=escalation_reason,
             outputs=copy.deepcopy(receipt.outputs),
             heal_provenance=heal_prov.to_dict() if heal_prov is not None else None,
             error_message=receipt.error_message,

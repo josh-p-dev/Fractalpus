@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import logging
 import math
@@ -13,6 +14,16 @@ import threading
 import time
 from enum import IntEnum
 from typing import Any
+from urllib.parse import urlparse
+
+try:
+    from fractalpus.cul.blood_browser_adapter import (
+        EscalationReason,
+        TierAffinityCache,
+    )
+except ImportError:
+    EscalationReason = None  # type: ignore[assignment,misc]
+    TierAffinityCache = None  # type: ignore[assignment,misc]
 
 from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
@@ -21,8 +32,10 @@ from fractalpus.budget.ledger import (
 )
 from fractalpus.cul.element_store import ElementSearchHit, ElementStore
 from fractalpus.cul.errors import (
+    AuthGateError,
     BudgetExhaustedError,
     CulError,
+    PermissionDeniedError,
     RetryableUIError,
     TerminalUIError,
     is_budget_error,
@@ -92,6 +105,177 @@ _PRIVILEGED_POLICY_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _normalize_escalation_reason(reason: Any) -> Any:
+    """Normalize reason values for ``TierAffinityCache.record()``."""
+    if EscalationReason is None:
+        if reason is None:
+            return "NONE"
+        val = getattr(reason, "value", None)
+        if isinstance(val, str):
+            return "NONE" if val.strip().upper() in {"", "NONE"} else val
+        s = str(reason).strip()
+        return "NONE" if s.upper() in {"", "NONE"} else s
+    if isinstance(reason, EscalationReason):
+        return reason
+    if reason is None:
+        return EscalationReason.NONE
+    raw = str(getattr(reason, "value", reason) or "").strip()
+    if not raw or raw.upper() == "NONE":
+        return EscalationReason.NONE
+    lower = raw.lower()
+    for member in EscalationReason:
+        if member.value == lower or member.name.lower() == lower:
+            return member
+    return raw
+
+
+class _LocalTierAffinityCache:
+    """Lightweight local fallback for TierAffinityCache when L2-B is not installed."""
+
+    def __init__(self, default_ttl_sec: float = 300.0) -> None:
+        self._default_ttl_sec = float(default_ttl_sec)
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def _normalize_key(origin: str, route_pattern: str = "/") -> tuple[str, str]:
+        raw = str(origin or "").strip()
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.netloc:
+            norm_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        else:
+            norm_origin = raw.lower()
+        norm_route = (route_pattern or "/").strip() or "/"
+        if not norm_route.startswith("/"):
+            norm_route = "/" + norm_route
+        return norm_origin, norm_route
+
+    def lookup(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        key = self._normalize_key(origin, route_pattern)
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if ts >= entry["expires_at"]:
+                self._entries.pop(key, None)
+                return None
+            return dict(entry)
+
+    def record(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        tier: str,
+        reason: Any = "NONE",
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        key = self._normalize_key(origin, route_pattern)
+        ts = time.monotonic() if now is None else float(now)
+        ttl = self._default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        norm_reason = _normalize_escalation_reason(reason)
+        with self._lock:
+            self._entries[key] = {
+                "origin": key[0],
+                "route_pattern": key[1],
+                "tier": str(tier),
+                "engine_tier": str(tier),
+                "reason": norm_reason,
+                "expires_at": ts + ttl,
+            }
+
+    def should_route_tier2(
+        self,
+        origin: str,
+        route_pattern: str = "/",
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, Any]:
+        entry = self.lookup(origin, route_pattern, now=now)
+        if entry is None:
+            return False, "NONE"
+        tier_norm = str(entry.get("tier", entry.get("engine_tier", ""))).strip().lower()
+        reason = entry.get("reason", "NONE")
+        reason_norm = str(getattr(reason, "value", reason) or "").strip().upper()
+        if tier_norm in {"tier2", "tier_2", "chromium_tier2", "chrome_tier2"} or (
+            reason_norm not in {"", "NONE"}
+        ):
+            return True, reason
+        return False, "NONE"
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def _unpack_should_route_tier2(raw: Any) -> tuple[bool, str]:
+    """Normalize TierAffinityCache.should_route_tier2() return values (tuple or bool)."""
+    if isinstance(raw, tuple) and len(raw) == 2:
+        flag, reason = raw
+        reason_str = (
+            str(reason.value) if hasattr(reason, "value") else str(reason or "")
+        )
+        return bool(flag), reason_str
+    return bool(raw), ""
+
+
+def _engine_field(result: Any, name: str, default: Any = None) -> Any:
+    if isinstance(result, Mapping):
+        return result.get(name, default)
+    return getattr(result, name, default)
+
+
+def _completed_fetch(result: Any, target_url: str) -> bool:
+    """Require a successful response for this request and nonempty browser output."""
+    if _engine_field(result, "ok") is not True:
+        return False
+    flags = ("error", "dry_run", "skipped", "mocked", "abstained")
+    if any(_engine_field(result, flag) for flag in flags):
+        return False
+    if _engine_field(result, "url") != target_url:
+        return False
+    status = _engine_field(result, "status_code", _engine_field(result, "http_status"))
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return False
+    for field in ("markdown", "html", "text", "body", "tree", "elements"):
+        content = _engine_field(result, field)
+        if isinstance(content, str) and content.strip():
+            return True
+    return False
+
+
+def _extract_engine_escalation(res: Any) -> tuple[bool, str]:
+    """Return (escalate, reason_str) from a Tier-0/1 engine router result."""
+    req_t2 = bool(_engine_field(res, "requires_tier2"))
+    req_tb = bool(_engine_field(res, "requires_tier_b_pause"))
+    raw_reason = _engine_field(res, "escalation_reason", "")
+
+    if raw_reason is None:
+        reason_str = ""
+    elif hasattr(raw_reason, "value"):
+        reason_str = str(raw_reason.value)
+    else:
+        reason_str = str(raw_reason)
+
+    has_reason = bool(reason_str) and reason_str.upper() != "NONE"
+    reason = _normalize_escalation_reason(reason_str)
+    if req_tb or getattr(reason, "requires_human", False):
+        raise AuthGateError("Browser escalation requires human authorization")
+    if req_t2 or has_reason:
+        if not getattr(reason, "permits_tier2", False):
+            raise PermissionDeniedError("Browser escalation lacks a permitted capability reason.")
+        return True, reason_str
+    return False, ""
+
+
 class CulTier(IntEnum):
     """Ordered Computer Use Layer tiers from cached locator to vision fallback."""
 
@@ -121,6 +305,11 @@ class CulRouteStats:
     execution_kind: str = EXECUTION_KIND_LOCAL
     demoted_to_cli_fs: bool = False
     cerebellum_playbook_id: str | None = None
+    engine_tier: str = ""
+    escalation_reason: str = ""
+    tier_affinity_hit: bool = False
+    tier01_engine_calls: int = 0
+    tier2_engine_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable copy of the route telemetry."""
@@ -146,6 +335,11 @@ class CulRouteStats:
             "execution_kind": self.execution_kind,
             "demoted_to_cli_fs": self.demoted_to_cli_fs,
             "cerebellum_playbook_id": self.cerebellum_playbook_id,
+            "engine_tier": self.engine_tier,
+            "escalation_reason": self.escalation_reason,
+            "tier_affinity_hit": self.tier_affinity_hit,
+            "tier01_engine_calls": self.tier01_engine_calls,
+            "tier2_engine_calls": self.tier2_engine_calls,
         }
 
 
@@ -223,6 +417,8 @@ class CulModalityRouter:
         cerebellum_runner: Any | None = None,
         demotion_handler: Callable[..., Any] | None = None,
         cerebellum_handler: Callable[..., Any] | None = None,
+        engine_tier_router: Callable[..., Any] | None = None,
+        affinity_cache: Any | None = None,
         enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = JEV_VISION_CALL_COST_USD,
@@ -240,6 +436,13 @@ class CulModalityRouter:
         self.demotion_handler = (
             demotion_handler if demotion_handler is not None else cerebellum_handler
         )
+        self.engine_tier_router = engine_tier_router
+        if affinity_cache is not None:
+            self.affinity_cache = affinity_cache
+        elif TierAffinityCache is not None:
+            self.affinity_cache = TierAffinityCache()
+        else:
+            self.affinity_cache = _LocalTierAffinityCache()
         self.enable_tier0_writeback = bool(enable_tier0_writeback)
         if vision_handler is None and vision_pyramid is not None:
             from fractalpus.cul.jev_vision_pyramid import make_jev_vision_handler
@@ -373,6 +576,63 @@ class CulModalityRouter:
                 stats.terminal_error = type(exc).__name__
                 _attach_route_stats(exc, stats)
             raise
+
+        # An engine selection is only a plan. Credit follows a completed fetch.
+        pending_dom_url = None
+        if effective_surface == "browser":
+            target_url = str(req_params.get("url") or normalized_origin or "")
+            if target_url and self.affinity_cache is not None:
+                should_route_tier2, aff_reason = _unpack_should_route_tier2(
+                    self.affinity_cache.should_route_tier2(target_url)
+                )
+                if should_route_tier2:
+                    cached_reason = _normalize_escalation_reason(aff_reason)
+                    if getattr(cached_reason, "requires_human", False):
+                        raise AuthGateError("Browser affinity requires human authorization")
+                    if not getattr(cached_reason, "permits_tier2", False):
+                        raise PermissionDeniedError("Browser affinity lacks a permitted capability reason.")
+                    stats.tier_affinity_hit = True
+                    stats.escalation_reason = aff_reason
+                    pending_dom_url = target_url
+                elif self.engine_tier_router is not None:
+                    engine = self.engine_tier_router
+                    try:
+                        if callable(getattr(engine, "fetch", None)):
+                            engine_res = engine.fetch(target_url)
+                        else:
+                            # Bind before invoking. Retrying after an internal TypeError
+                            # would perform a second, unaccounted browser operation.
+                            try:
+                                inspect.signature(engine).bind(
+                                    target_url, query=query, params=req_params
+                                )
+                            except (TypeError, ValueError):
+                                engine_res = engine(target_url)
+                            else:
+                                engine_res = engine(target_url, query=query, params=req_params)
+                        escalate, reason_str = _extract_engine_escalation(engine_res)
+                    except TerminalUIError as exc:
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    except RetryableUIError as exc:
+                        escalate, reason_str = True, type(exc).__name__
+
+                    if escalate:
+                        stats.escalations += 1
+                        stats.escalation_reason = reason_str
+                        pending_dom_url = target_url
+                    elif not _completed_fetch(engine_res, target_url):
+                        return CulRouteResult(
+                            None, None, stats, error=CulError("Unverified Blood browser response")
+                        )
+                    else:
+                        self.affinity_cache.record(target_url, "/", tier="blood_tier0")
+                        stats.engine_tier = "blood_tier0"
+                        stats.tier01_engine_calls += 1
+                        stats.attempts += 1
+                        stats.selected_tier = CulTier.CACHED_LOCATOR
+                        return CulRouteResult(CulTier.CACHED_LOCATOR, engine_res, stats)
 
         min_conf = (
             self.default_min_confidence
@@ -635,6 +895,21 @@ class CulModalityRouter:
                     else:
                         raise
                 else:
+                    if pending_dom_url is not None:
+                        escalate, _ = _extract_engine_escalation(value)
+                        if escalate or not _completed_fetch(value, pending_dom_url):
+                            return CulRouteResult(
+                                None, None, stats, error=CulError("Unverified Tier-2 browser response")
+                            )
+                        if not stats.tier_affinity_hit and getattr(
+                            _normalize_escalation_reason(stats.escalation_reason), "permits_tier2", False
+                        ):
+                            self.affinity_cache.record(
+                                pending_dom_url, "/", tier="tier2",
+                                reason=_normalize_escalation_reason(stats.escalation_reason),
+                            )
+                        stats.engine_tier = "chrome_tier2"
+                        stats.tier2_engine_calls += 1
                     stats.selected_tier = CulTier.STRUCTURED_DOM
                     return CulRouteResult(
                         selected_tier=CulTier.STRUCTURED_DOM,

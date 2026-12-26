@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 import pytest
@@ -355,7 +356,7 @@ def test_proof_capsule_mint_verify_and_tamper_rejection(tmp_path: Path) -> None:
     assert res.capsule_path is not None
     cap_path = Path(res.capsule_path)
     assert cap_path.is_file()
-    assert len(res.capsule_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", res.capsule_sha256)
 
     # Clean verification succeeds
     ok = verify_proof_capsule_bundle(capsule_path=cap_path)

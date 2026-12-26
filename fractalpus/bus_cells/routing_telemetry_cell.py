@@ -122,7 +122,7 @@ def _resolve_live_policy_mode(
     for section_key in ("routing", "adaptive_routing", "auto_transmission"):
         sec = cfg.get(section_key)
         if isinstance(sec, Mapping):
-            mode_val = str(sec.get("policy_mode") or "").strip().lower()
+            mode_val = str(sec.get("policy_mode") or sec.get("mode") or "").strip().lower()
             if mode_val:
                 return mode_val
     for section_key in ("adaptive_routing", "auto_transmission", "routing"):

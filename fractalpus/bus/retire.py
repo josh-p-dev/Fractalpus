@@ -226,15 +226,27 @@ def _extract_verified_outcome_evidence(
     card: dict[str, Any],
     ctx: dict[str, Any],
     rollback_flag: bool,
+    *,
+    conversation_id: str = "",
+    slot: str = "",
 ) -> dict[str, Any]:
     """Strictly separate verified engineering outcomes from bare administrative retirement."""
     sources: list[dict[str, Any]] = []
     done_sentinel_data: dict[str, Any] | None = None
+    expected_cid = str(
+        conversation_id or ctx.get("conversation_id") or card.get("conversation_id") or ""
+    ).strip()
+    expected_slot = str(slot or ctx.get("slot") or card.get("slot") or "").strip()
     raw_done_path = ctx.get("done_sentinel") or card.get("done_sentinel")
     if isinstance(raw_done_path, (str, pathlib.Path)) and str(raw_done_path).strip():
         parsed_done = _read_json_dict_safe(pathlib.Path(raw_done_path))
         if parsed_done:
-            done_sentinel_data = parsed_done
+            done_cid = str(parsed_done.get("conversation_id") or "").strip()
+            done_slot = str(parsed_done.get("slot") or "").strip()
+            cid_ok = bool(done_cid and expected_cid and done_cid == expected_cid) if expected_cid else bool(done_cid)
+            slot_ok = (not expected_slot) or (not done_slot) or (done_slot == expected_slot)
+            if cid_ok and slot_ok:
+                done_sentinel_data = parsed_done
     for container in (ctx, done_sentinel_data, card):
         if not isinstance(container, dict):
             continue
@@ -525,46 +537,66 @@ def _update_pareto_bandit_on_retire(
     from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit
 
     state_path = target_ops / "routing" / "pareto_bandit_state.json"
-    prev_state = _read_json_dict_safe(state_path)
     pb = ParetoBandit()
 
-    # Hydrate persisted arms and pacing state if present.
-    prev_arms = prev_state.get("arms")
-    if isinstance(prev_arms, dict):
-        for arm_id, a_data in prev_arms.items():
-            if not isinstance(arm_id, str) or not arm_id.strip() or not isinstance(a_data, dict):
-                continue
-            metrics = pb.register_arm(
-                ArmSpec(
-                    arm_id=arm_id,
-                    initial_cost_usd=float(a_data.get("cost_mean_usd", 0.01) or 0.01),
-                    initial_latency_ms=float(a_data.get("latency_mean_ms", 500.0) or 500.0),
-                )
-            )
-            metrics.direct_mean = float(a_data.get("direct_mean", 0.5) or 0.5)
-            metrics.direct_weight = float(a_data.get("direct_weight", 0.0) or 0.0)
-            metrics.cost_weight = float(a_data.get("cost_weight", 1.0) or 1.0)
-            metrics.latency_weight = float(a_data.get("latency_weight", 1.0) or 1.0)
-            metrics.n_pulls = int(a_data.get("n_pulls", 0) or 0)
-            metrics.n_direct = int(a_data.get("n_direct", 0) or 0)
-    pb.total_steps = int(prev_state.get("total_steps", 0) or 0)
-    pb.total_spend_usd = float(prev_state.get("total_spend_usd", 0.0) or 0.0)
-    pb.lambda_t = float(prev_state.get("lambda_t", 0.0) or 0.0)
+    # Rebuild ParetoBandit from deduplicated latest-per-conversation verified outcomes
+    # so rollback corrections supersede earlier successes instead of double-counting pulls/spend.
+    canonical_by_cid: dict[str, dict[str, Any]] = {}
+    unkeyed_verified: list[dict[str, Any]] = []
+    tier_path = target_ops / "tier_outcomes.jsonl"
+    if tier_path.is_file():
+        try:
+            for raw_line in tier_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("outcome_verified") is not True or row.get("retirement_only") is True:
+                    continue
+                row_cid = str(row.get("conversation_id") or "").strip()
+                if row_cid:
+                    canonical_by_cid[row_cid] = row
+                else:
+                    unkeyed_verified.append(row)
+        except OSError:
+            pass
 
-    updates = 0
+    new_verified = 0
     for rec in shift_records:
         if not bool(rec.get("outcome_verified", False)):
             continue
+        new_verified += 1
+        rec_cid = str(rec.get("conversation_id") or "").strip()
+        if rec_cid:
+            canonical_by_cid[rec_cid] = rec
+        else:
+            unkeyed_verified.append(rec)
+
+    if new_verified == 0:
+        return 0
+
+    dedup_records = list(canonical_by_cid.values()) + unkeyed_verified
+    for rec in dedup_records:
         model_val = str(rec.get("model") or "").strip()
         level_val = str(rec.get("level") or "L2").strip()
         gear_val = str(rec.get("active_gear") or "unknown").strip()
         arm_id = model_val or f"{level_val}:{gear_val}"
         if arm_id not in pb.arm_ids:
             pb.register_arm(ArmSpec(arm_id=arm_id))
-        direct_reward = float(rec.get("reward_scalar", 1.0 if bool(rec.get("passed", False)) else 0.0))
+        if rec.get("rolled_back") is True:
+            direct_reward = 0.0
+        elif rec.get("reward_scalar") is not None and not isinstance(rec.get("reward_scalar"), bool):
+            direct_reward = float(rec.get("reward_scalar"))
+        else:
+            direct_reward = 1.0 if bool(rec.get("passed", False) or rec.get("merged", False)) else 0.0
         raw_usd = rec.get("actual_usd")
         cost_usd = float(raw_usd) if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0 else 0.0
-        raw_lat = rec.get("latency_s")
+        raw_lat = rec.get("latency_s") if rec.get("latency_s") is not None else rec.get("wall_seconds")
         latency_ms = float(raw_lat) * 1000.0 if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0 else None
         pb.update(
             arm_id,
@@ -572,10 +604,8 @@ def _update_pareto_bandit_on_retire(
             cost_usd=cost_usd,
             latency_ms=latency_ms,
         )
-        updates += 1
 
-    if updates == 0:
-        return 0
+    updates = new_verified
 
     arms_out: dict[str, dict[str, Any]] = {}
     for arm_id in pb.arm_ids:
@@ -986,7 +1016,13 @@ def _run_post_retire_hooks(
             model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
             gear_val = _resolve_active_gear(cid, card, ctx, target_ops)
             resolved_wave_id = _resolve_retire_wave_id(wave_id, ctx, card, repo_root)
-            evidence = _extract_verified_outcome_evidence(card, ctx, rollback_flag)
+            evidence = _extract_verified_outcome_evidence(
+                card,
+                ctx,
+                rollback_flag,
+                conversation_id=cid,
+                slot=str(slot or card.get("slot") or ""),
+            )
             usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
             latency_s = _extract_latency_s(card, ctx)
             wall_s = float(latency_s) if latency_s is not None else 0.0

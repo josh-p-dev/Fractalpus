@@ -12,15 +12,17 @@ from fractalpus.consolidation.autophagy import (
     extract_wave_id,
     has_canary_verification,
     has_observed_benefit,
+    is_live_autophagy_event,
     is_prevention_guard,
 )
-from fractalpus.effective_work import is_live_event
+from fractalpus.effective_work import observed_savings
 
 __all__ = ["score_organ_roi_from_ledger"]
 
 _ORGAN_ID = "autophagy"
 _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
 _LIVE_PROVENANCE_SOURCES = frozenset({"live", "live_execution"})
+_NON_ORGAN_CAPABILITY_KINDS = frozenset({"smartscript", "skill", "mcp_tool", "command"})
 
 
 _NUMERIC_KEY_ALIASES: dict[str, tuple[str, ...]] = {
@@ -118,10 +120,14 @@ def score_organ_roi_from_ledger(
             if not isinstance(record, dict):
                 continue
 
-            live = is_live_event(record)
+            live = is_live_autophagy_event(record)
             prov = record.get("provenance")
             prov_source = prov.get("source") if isinstance(prov, Mapping) else prov
             if (prov_source and not live) or _is_non_live_or_synthetic(record):
+                continue
+
+            kind_norm = str(record.get("kind") or "").strip().lower()
+            if kind_norm in _NON_ORGAN_CAPABILITY_KINDS:
                 continue
 
             cap_raw = record.get("capability_id") or record.get("organ_id")
@@ -162,17 +168,11 @@ def score_organ_roi_from_ledger(
             elif state == "effective":
                 if live and has_observed_benefit(record):
                     entry["effective"] += 1
-                    tok = _extract_numeric(record, "tokens_saved_est")
-                    if tok is None:
-                        tok = _extract_numeric(record, "tokens_saved")
-                    if tok is not None:
-                        entry["tokens_saved_est"] += max(0, int(tok))
-
-                    ms = _extract_numeric(record, "ms_saved")
-                    if ms is None:
-                        ms = _extract_numeric(record, "saved_ms")
-                    if ms is not None:
-                        entry["ms_saved"] += max(0.0, float(ms))
+                    savings = observed_savings(record)
+                    if "tokens_saved" in savings:
+                        entry["tokens_saved_est"] += max(0, int(savings["tokens_saved"]))
+                    if "saved_ms" in savings:
+                        entry["ms_saved"] += max(0.0, float(savings["saved_ms"]))
 
     observation_waves_seen = len(all_waves)
     eligible_for_pruning = observation_waves_seen >= min_waves

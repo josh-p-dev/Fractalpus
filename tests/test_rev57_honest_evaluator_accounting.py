@@ -1183,3 +1183,187 @@ def test_thompson_rejects_pending_verdict_with_receipt_id_and_handles_huge_rewar
     bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
     assert bandit._total_observations == 0
     assert bandit.quarantined_unverified_rows == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Astra Round-3 Regression Suite (Stale DONE, Pareto Dedup, Provenance, Config)
+# ---------------------------------------------------------------------------
+
+
+def test_stale_done_sentinel_from_different_conversation_is_rejected(tmp_path: Path) -> None:
+    stale_done = tmp_path / "DONE.json"
+    _write_json(
+        stale_done,
+        {
+            "conversation_id": "old-conv-99",
+            "pr_number": 99,
+            "merged": True,
+            "ci_passed": True,
+            "verifier_verdict": "PASS",
+        },
+    )
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {"conversation_id": "new-conv-123", "done_sentinel": str(stale_done), "pr_number": 123},
+        {},
+        False,
+        conversation_id="new-conv-123",
+    )
+    assert ev["outcome_verified"] is False
+    assert ev["reward_scalar"] == 0.0
+
+
+def test_pareto_bandit_rollback_deduplicates_pulls_and_spend(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "12121212-1212-4121-8121-121212121212"
+
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-p1",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "model": "gemini-helium-high",
+            "actual_usd": 0.15,
+            "pr_number": 6001,
+            "candidate_sha": "sha6001",
+            "ci_passed": True,
+            "merged": True,
+        },
+    )
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-p2",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "model": "gemini-helium-high",
+            "actual_usd": 0.15,
+            "rollback_budget": True,
+            "pr_number": 6001,
+            "candidate_sha": "sha6001",
+            "ci_passed": True,
+            "merged": True,
+        },
+    )
+    pb_state = json.loads((ops_dir / "routing" / "pareto_bandit_state.json").read_text(encoding="utf-8"))
+    arm = pb_state["arms"]["gemini-helium-high"]
+    assert arm["n_pulls"] == 1
+    assert pb_state["total_spend_usd"] == 0.15
+    assert arm["direct_mean"] == 0.0
+
+
+def test_thompson_strict_routing_feedback_and_unknown_gear_rollback(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "34343434-3434-4343-8343-343434343434"
+    _write_jsonl(
+        ops_dir / "tier_outcomes.jsonl",
+        [
+            {
+                "conversation_id": cid,
+                "active_gear": "high",
+                "level": "L2",
+                "role": "builder",
+                "outcome_verified": True,
+                "pr_number": 7001,
+                "commit_sha": "sha7001",
+                "merged": True,
+                "reward_scalar": 1.0,
+            },
+            {
+                "conversation_id": cid,
+                "active_gear": "unknown",
+                "level": "L2",
+                "role": "builder",
+                "outcome_verified": True,
+                "pr_number": 7001,
+                "commit_sha": "sha7001",
+                "rolled_back": True,
+                "reward_scalar": 0.0,
+            },
+        ],
+    )
+    _write_jsonl(
+        ops_dir / "routing_ledger.jsonl",
+        [
+            {
+                "schema": "routing_outcome_v1",
+                "gear": "high",
+                "passed": True,
+                "outcome_verified": "false",
+            }
+        ],
+    )
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit.quarantined_unverified_rows == 1
+    assert bandit._total_observations == 1
+    post = bandit.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    assert post["alpha"] == bandit.prior_alpha
+    assert post["beta"] == bandit.prior_beta + 1.0
+
+
+def test_autophagy_accepts_live_organ_provenance_skips_smartscripts_and_uses_observed_savings(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        {
+            "execution_id": "e1",
+            "capability_id": "brain_organ",
+            "kind": "organ",
+            "state": "invoked",
+            "provenance": "live",
+            "detail": {"wave_id": "w1"},
+        },
+        {
+            "execution_id": "e1",
+            "capability_id": "brain_organ",
+            "kind": "organ",
+            "state": "effective",
+            "provenance": "live",
+            "detail": {
+                "wave_id": "w1",
+                "saved_ms": 9999.0,
+                "measured_benefit": {"tokens_saved": 3},
+            },
+        },
+        {
+            "execution_id": "s1",
+            "capability_id": "my_smartscript",
+            "kind": "smartscript",
+            "state": "invoked",
+            "provenance": "live_execution",
+            "detail": {"wave_id": "w1"},
+        },
+        {
+            "execution_id": "s2",
+            "capability_id": "my_smartscript",
+            "kind": "smartscript",
+            "state": "invoked",
+            "provenance": "live_execution",
+            "detail": {"wave_id": "w2"},
+        },
+    ]
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+    rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
+    assert rt["organ_scores"]["brain_organ"]["effective"] == 1
+    assert rt["organ_scores"]["brain_organ"]["tokens_saved_est"] == 3
+    assert rt["organ_scores"]["brain_organ"]["ms_saved"] == 0.0
+    assert "my_smartscript" not in rt["organ_scores"]
+
+    cons = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2, organ_ids=["brain_organ"])
+    assert cons["compost_ids"] == []
+
+
+def test_routing_telemetry_reads_adaptive_routing_mode_key() -> None:
+    assert (
+        routing_telemetry_cell._resolve_live_policy_mode(
+            None, None, {"adaptive_routing": {"mode": "active"}}
+        )
+        == "active"
+    )

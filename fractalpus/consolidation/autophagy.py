@@ -1714,6 +1714,22 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
     return False
 
 
+def is_live_autophagy_event(rec: Mapping[str, Any]) -> bool:
+    """Return True when a ledger record has explicit live provenance ('live' or 'live_execution') and no synthetic flags."""
+    if is_live_event(rec):
+        return True
+    provenance = rec.get("provenance")
+    source = provenance.get("source") if isinstance(provenance, Mapping) else provenance
+    if not isinstance(source, str) or source.strip().lower() not in {"live", "live_execution"}:
+        return False
+    return not any(
+        data.get(flag)
+        for data in (rec, provenance, rec.get("detail"))
+        if isinstance(data, Mapping)
+        for flag in ("dry_run", "fixture", "synthetic_test")
+    )
+
+
 def has_canary_verification(rec: Mapping[str, Any]) -> bool:
     """Return True ONLY when a ledger/history row carries explicit synthetic canary verification."""
     containers: list[Mapping[str, Any]] = []
@@ -1898,7 +1914,7 @@ def _scan_capability_ledger_rows(
     if not path.is_file():
         return False
     for rec in _read_jsonl_records(path):
-        live = is_live_event(rec)
+        live = is_live_autophagy_event(rec)
         provenance = rec.get("provenance")
         if isinstance(provenance, Mapping):
             provenance = provenance.get("source")

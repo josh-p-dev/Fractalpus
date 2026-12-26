@@ -746,10 +746,11 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     entry["worktree_pool"] = pool_meta
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
+            _explicit_lane_model = str(entry.get("model") or "").strip()
             resolved_model = ob.route_model_for_role(
                 pcp_level,
                 pcp_role,
-                explicit=str(entry.get("model") or ""),
+                explicit=_explicit_lane_model,
                 tags=tags,
                 cwd=resolved_cwd,
                 title=str(entry.get("title") or ""),
@@ -759,7 +760,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 epic=epic_val,
             )
             entry["model"] = resolved_model
-            dispatch_policy = ob.get_last_dispatch_policy()
+            dispatch_policy = None if _explicit_lane_model else ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
                 at_info = dispatch_policy.get("auto_transmission")
@@ -1376,6 +1377,21 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
                 if rdr_gear and rdr_gear != "unknown":
                     card_extra["active_gear"] = rdr_gear
+            dp_lane = entry.get("dispatch_policy")
+            if isinstance(dp_lane, dict):
+                tb_info = dp_lane.get("thompson_bandit")
+                if isinstance(tb_info, dict):
+                    ctx_key = str(tb_info.get("context_key") or "").strip()
+                    parts = ctx_key.split("|") if ctx_key else []
+                    if len(parts) == 4:
+                        if parts[2]:
+                            card_extra.setdefault("complexity_bucket", parts[2])
+                        if parts[3]:
+                            card_extra.setdefault("repo_stack", parts[3])
+                    if tb_info.get("complexity_bucket"):
+                        card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+                    if tb_info.get("repo_stack"):
+                        card_extra["repo_stack"] = str(tb_info["repo_stack"])
             if entry.get("sniper"):
                 card_extra["sniper"] = True
                 if entry.get("sniper_files"):
@@ -1620,10 +1636,11 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
+    _explicit_one_model = str(args.model or "").strip()
     resolved_model = ob.route_model_for_role(
         pcp_level,
         pcp_role,
-        explicit=args.model,
+        explicit=_explicit_one_model,
         tags=tags,
         cwd=resolved_cwd,
         title=str(getattr(args, "title", "") or ""),
@@ -1632,7 +1649,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    launch_dispatch_policy = ob.get_last_dispatch_policy()
+    launch_dispatch_policy = None if _explicit_one_model else ob.get_last_dispatch_policy()
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(
@@ -1983,6 +2000,20 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
         if rdr_gear and rdr_gear != "unknown":
             card_extra["active_gear"] = rdr_gear
+    if isinstance(launch_dispatch_policy, dict):
+        tb_info = launch_dispatch_policy.get("thompson_bandit")
+        if isinstance(tb_info, dict):
+            ctx_key = str(tb_info.get("context_key") or "").strip()
+            parts = ctx_key.split("|") if ctx_key else []
+            if len(parts) == 4:
+                if parts[2]:
+                    card_extra.setdefault("complexity_bucket", parts[2])
+                if parts[3]:
+                    card_extra.setdefault("repo_stack", parts[3])
+            if tb_info.get("complexity_bucket"):
+                card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+            if tb_info.get("repo_stack"):
+                card_extra["repo_stack"] = str(tb_info["repo_stack"])
     if is_sniper:
         card_extra["sniper"] = True
         if sniper_files:

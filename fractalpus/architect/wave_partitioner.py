@@ -30,6 +30,17 @@ AST_EDGE_WEIGHT = 3.0
 STRONG_COUPLING_THRESHOLD = 2.5
 COMOD_WEIGHT_PER_COMMIT = 1.5
 COMOD_WEIGHT_CEILING = 5.0
+BARREL_BASENAMES: frozenset[str] = frozenset(
+    {
+        "__init__.py",
+        "mod.rs",
+        "index.ts",
+        "index.js",
+        "index.tsx",
+        "index.jsx",
+        "package.json",
+    }
+)
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 
@@ -351,6 +362,54 @@ def _monolith_reasons(lock: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+def _shatter_micro_lanes(
+    non_mono_files: Sequence[str],
+    *,
+    ast_edges: set[tuple[str, str]],
+    comod_weights: Mapping[tuple[str, str], float],
+    edge_weights: Mapping[tuple[str, str], float],
+) -> dict[str, list[str]]:
+    """Shatter non-monolith files into fine-grained micro-lanes.
+
+    Unlike directory-based clustering, files in the same parent directory are
+    NOT unioned. Barrel files (e.g. ``__init__.py``, ``index.ts``) are never
+    transitively unioned with their dependents. Only non-monolith, non-barrel
+    file pairs with direct AST/import coupling or strong git co-modification
+    are merged into the same micro-lane.
+    """
+    non_mono_set = set(non_mono_files)
+    uf = _UnionFind(non_mono_files)
+
+    def _is_barrel(path: str) -> bool:
+        return posixpath.basename(path).lower() in BARREL_BASENAMES
+
+    candidate_edges = (
+        set(ast_edges) | set(comod_weights.keys()) | set(edge_weights.keys())
+    )
+    for a, b in sorted(candidate_edges):
+        if a not in non_mono_set or b not in non_mono_set:
+            continue
+        if _is_barrel(a) or _is_barrel(b):
+            continue
+        edge = (a, b) if a < b else (b, a)
+        is_ast = edge in ast_edges or (a, b) in ast_edges
+        is_strong_comod = (
+            comod_weights.get(edge, 0.0) >= 2 * COMOD_WEIGHT_PER_COMMIT
+            or comod_weights.get((a, b), 0.0) >= 2 * COMOD_WEIGHT_PER_COMMIT
+        )
+        is_strong_edge = (
+            edge_weights.get(edge, 0.0) >= STRONG_COUPLING_THRESHOLD
+            or edge_weights.get((a, b), 0.0) >= STRONG_COUPLING_THRESHOLD
+        )
+        if is_ast or is_strong_comod or is_strong_edge:
+            uf.union(a, b)
+
+    clusters_by_root: dict[str, list[str]] = defaultdict(list)
+    for rel in non_mono_files:
+        clusters_by_root[uf.find(rel)].append(rel)
+    return clusters_by_root
+
+
 def partition_epic_wave(
     repo_root: str | Path,
     target_files: Sequence[str] | None = None,
@@ -360,8 +419,13 @@ def partition_epic_wave(
     min_epic_files: int = 15,
     include_tests: bool = False,
     max_commits: int = 200,
+    granularity: str = "cluster",
 ) -> dict[str, Any]:
     """Partition a repository or target file set into provably disjoint lanes."""
+    if granularity not in ("cluster", "micro"):
+        raise ValueError(
+            f"Unsupported granularity {granularity!r}; expected 'cluster' or 'micro'"
+        )
     root = Path(repo_root).resolve()
     files = _discover_files(root, target_files, include_tests=include_tests)
     file_set = set(files)
@@ -375,6 +439,7 @@ def partition_epic_wave(
             "epic_issue": epic_issue,
             "parent_conversation_id": parent_cid_str,
             "min_epic_files": int(min_epic_files),
+            "granularity": granularity,
             "file_count": 0,
             "lane_count": 0,
             "is_epic_wave": False,
@@ -485,26 +550,34 @@ def partition_epic_wave(
         key=lambda item: (-item["contention_score"], item["path"])
     )
 
-    # Cluster non-monolith files: exact parent directory (non-root) + strong edges.
+    # Partition non-monolith files based on requested granularity.
     non_mono_files = [f for f in files if f not in monolith_paths]
-    uf = _UnionFind(non_mono_files)
+    if granularity == "micro":
+        clusters_by_root = _shatter_micro_lanes(
+            non_mono_files,
+            ast_edges=ast_edges,
+            comod_weights=comod_weights,
+            edge_weights=edge_weights,
+        )
+    else:
+        uf = _UnionFind(non_mono_files)
 
-    dir_first_file: dict[str, str] = {}
-    for rel in non_mono_files:
-        parent = posixpath.dirname(rel)
-        if parent and parent != ".":
-            if parent in dir_first_file:
-                uf.union(dir_first_file[parent], rel)
-            else:
-                dir_first_file[parent] = rel
+        dir_first_file: dict[str, str] = {}
+        for rel in non_mono_files:
+            parent = posixpath.dirname(rel)
+            if parent and parent != ".":
+                if parent in dir_first_file:
+                    uf.union(dir_first_file[parent], rel)
+                else:
+                    dir_first_file[parent] = rel
 
-    for (a, b), weight in sorted(edge_weights.items()):
-        if weight >= STRONG_COUPLING_THRESHOLD and a not in monolith_paths and b not in monolith_paths:
-            uf.union(a, b)
+        for (a, b), weight in sorted(edge_weights.items()):
+            if weight >= STRONG_COUPLING_THRESHOLD and a not in monolith_paths and b not in monolith_paths:
+                uf.union(a, b)
 
-    clusters_by_root: dict[str, list[str]] = defaultdict(list)
-    for rel in non_mono_files:
-        clusters_by_root[uf.find(rel)].append(rel)
+        clusters_by_root = defaultdict(list)
+        for rel in non_mono_files:
+            clusters_by_root[uf.find(rel)].append(rel)
 
     # Build ordered lane specs: isolated monolith lanes first, then cohesive lanes.
     lane_specs: list[tuple[bool, list[str]]] = []
@@ -602,6 +675,7 @@ def partition_epic_wave(
         "epic_issue": epic_issue,
         "parent_conversation_id": parent_cid_str,
         "min_epic_files": int(min_epic_files),
+        "granularity": granularity,
         "file_count": int(len(files)),
         "lane_count": int(len(conversations)),
         "is_epic_wave": bool(is_epic_wave),
@@ -628,7 +702,8 @@ def format_partition_summary(manifest: dict[str, Any]) -> str:
     verified = "PASS" if manifest.get("disjoint_verified") else "FAIL"
     lines = [
         f"Wave Partitioner — {manifest.get('repo_root', '.')}",
-        f"Mode: {wave_tag} | Files: {manifest.get('file_count', 0)} | "
+        f"Mode: {wave_tag} | Granularity: {manifest.get('granularity', 'cluster')} | "
+        f"Files: {manifest.get('file_count', 0)} | "
         f"Lanes: {manifest.get('lane_count', 0)} | Disjoint: {verified} "
         f"(overlaps={manifest.get('overlap_count', 0)})",
         f"Parallelism: {metrics.get('swarm_parallelism_score', 100)}/100 | "
@@ -666,4 +741,4 @@ def format_partition_summary(manifest: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["partition_epic_wave", "format_partition_summary"]
+__all__ = ["BARREL_BASENAMES", "partition_epic_wave", "format_partition_summary"]

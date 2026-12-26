@@ -1404,5 +1404,18 @@ def test_extinction_tracker_graveyard_interop(tmp_path: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_epistemic_remains_namespace_package() -> None:
-    assert (_repo_root() / "fractalpus" / "epistemic" / "__init__.py").exists() is False
+def test_epistemic_exports_policy_tournament_symbols() -> None:
+    import fractalpus.epistemic as epistemic_pkg
+
+    for symbol in (
+        "policy_tournament",
+        "SpeculativePolicyReplayEngine",
+        "FlatLeaseDAGPolicy",
+        "BlindDecompProtocol",
+        "BeliefExtinctionTracker",
+    ):
+        assert hasattr(epistemic_pkg, symbol), f"missing export: {symbol}"
+    assert epistemic_pkg.SpeculativePolicyReplayEngine is SpeculativePolicyReplayEngine
+    assert epistemic_pkg.FlatLeaseDAGPolicy is FlatLeaseDAGPolicy
+    assert epistemic_pkg.BlindDecompProtocol is BlindDecompProtocol
+    assert epistemic_pkg.BeliefExtinctionTracker is BeliefExtinctionTracker

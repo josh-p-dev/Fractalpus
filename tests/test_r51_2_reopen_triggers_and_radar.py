@@ -36,9 +36,15 @@ from fractalpus.epistemic.reopen_triggers import (
 )
 
 
-def test_pep420_namespace_without_init() -> None:
-    epistemic_dir = Path(__file__).resolve().parents[1] / "fractalpus" / "epistemic"
-    assert not (epistemic_dir / "__init__.py").exists()
+def test_unified_epistemic_package_exports() -> None:
+    import fractalpus.epistemic as epistemic_pkg
+
+    assert epistemic_pkg.reopen_triggers is reopen_mod
+    assert epistemic_pkg.capability_radar is radar_mod
+    assert epistemic_pkg.p3_trial_harness is p3_mod
+    assert epistemic_pkg.ReopenTriggerRegistry is ReopenTriggerRegistry
+    assert epistemic_pkg.CapabilityRadar is CapabilityRadar
+    assert epistemic_pkg.P3TrialHarness is P3TrialHarness
 
 
 def test_null_work_falsification_probes_all_three_modules(tmp_path: Path) -> None:

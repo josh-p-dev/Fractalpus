@@ -366,17 +366,24 @@ def test_failed_dry_runs_preserve_identity_and_skip_stats_and_ledger(tmp_path: P
     script.write_text("raise RuntimeError()", encoding="utf-8")
     step.params = {"key": "{{inputs.missing}}"}
     _materialize_custom_skill(store, "template", [step])
-    for skill_id, reason in (
-        ("missing", "load_failed"), ("disabled", "skill_disabled"),
-        ("blocked", "health_quarantined"), ("synthetic", "synthetic_provenance_rejected"),
-        ("modified", "integrity_failed"), ("template", "template_render_failed"),
-    ):
+    cases = (
+        ("missing", "load_failed"),
+        ("disabled", "skill_disabled"),
+        ("blocked", "health_quarantined"),
+        ("synthetic", "synthetic_provenance_rejected"),
+        ("modified", "integrity_failed"),
+        ("template", "template_render_failed"),
+    )
+    for skill_id, reason in cases:
         receipt = runtime.run(skill_id, {}, dry_run=True)
         assert not receipt.success and receipt.fallback_reason == reason
         assert receipt.execution_mode == receipt.hit_or_miss == "dry_run"
         assert not receipt.fallback_to_system2
         assert receipt.tokens_saved_est == receipt.baseline_tokens_saved == 0
-    assert len(_read_jsonl(store / "exec_receipts.jsonl")) == 6
+    assert [
+        (r["skill_id"], r["fallback_reason"])
+        for r in _read_jsonl(store / "exec_receipts.jsonl")
+    ] == list(cases)
     assert runtime.get_stats()["total_runs"] == 0
     assert _read_jsonl(ledger) == []
 
@@ -470,21 +477,23 @@ def test_retirement_serializes_with_recovery_and_survives_late_healer_writes(
     runtime = SmartScriptRuntime(store)
     first_write = threading.Event()
     retiring = threading.Event()
-    write = runtime_module._atomic_write_json
+    real_replace = runtime_module.os.replace
 
-    def checked_write(path: Path, payload: dict[str, Any]) -> None:
-        if path == skill / "health.json" and payload["health_state"] == "healthy":
-            assert _get_health_lock(skill).locked()
-            first_write.set()
-            assert retiring.wait(timeout=5)
-        write(path, payload)
+    def checked_replace(src: Any, dst: Any) -> None:
+        if Path(dst) == skill / "health.json":
+            payload = json.loads(Path(src).read_text(encoding="utf-8"))
+            if payload.get("health_state") == "healthy":
+                assert _get_health_lock(skill).locked()
+                first_write.set()
+                assert retiring.wait(timeout=5)
+        real_replace(src, dst)
 
     def retire() -> dict[str, Any]:
         assert first_write.wait(timeout=5)
         retiring.set()
         return retire_skill(skill.name, store_dir=store, reason="operator")
 
-    monkeypatch.setattr(runtime_module, "_atomic_write_json", checked_write)
+    monkeypatch.setattr(runtime_module.os, "replace", checked_replace)
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = pool.submit(retire)
         assert runtime._update_health_on_success(skill.name, 1)

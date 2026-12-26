@@ -1268,6 +1268,22 @@ def _default_validate_handoff_minimal(path: pathlib.Path, _kind: str) -> list[st
     return [f"missing_field:{k}" for k in required if not str(data.get(k) or "").strip()]
 
 
+def resolve_lifecycle_ops_dir(
+    repo_root: Path,
+    ops_dir: str | Path | None = None,
+    *,
+    paths: Mapping[str, Any] | None = None,
+) -> Path:
+    """Anchor both the CLI override and configured runtime directory to the target repo."""
+    override = str(ops_dir or "").strip()
+    if override:
+        return _resolve_path_against(override, repo_root)
+    if paths is None:
+        paths = _import_config_loader().resolve_paths(repo_root)
+    configured = str(paths.get("ops_runtime_dir") or "").strip()
+    return _resolve_path_against(configured or ".ops", repo_root)
+
+
 def _run_lifecycle_action(
     *,
     action: str,
@@ -1319,13 +1335,7 @@ def _run_lifecycle_action(
 
     cfg = load_config_fn(repo_root)
     paths = resolve_paths_fn(repo_root, cfg=cfg)
-    ops_dir = (
-        _resolve_path_against(ops_dir_arg, repo_root)
-        if str(ops_dir_arg or "").strip()
-        else _resolve_path_against(str(paths["ops_runtime_dir"]), repo_root)
-        if str(paths.get("ops_runtime_dir") or "").strip()
-        else repo_root / ".ops"
-    )
+    ops_dir = resolve_lifecycle_ops_dir(repo_root, ops_dir_arg, paths=paths)
     if str(current_md_arg or "").strip():
         current_md_path = pathlib.Path(current_md_arg)
     else:

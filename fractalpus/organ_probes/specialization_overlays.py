@@ -101,9 +101,6 @@ def dogfood_specialization_overlays(
             "ok": False,
             "detail": f"Failed to import fractalpus.specialization_selector: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 
@@ -135,8 +132,6 @@ def dogfood_specialization_overlays(
             and bool(family)
             and bool(referenced_files)
         )
-        saved_ms = max(1.0, round(len(archetypes) * 25.0, 3))
-        tokens_saved = len(archetypes) * 150
         evidence: dict[str, Any] = {
             "builtin_archetypes_count": len(archetypes),
             "inferred_task_family": family,
@@ -153,9 +148,6 @@ def dogfood_specialization_overlays(
             "ok": ok,
             "detail": detail,
             "elapsed_ms": elapsed_ms,
-            "saved_ms": saved_ms,
-            "tokens_saved": tokens_saved,
-            "usd_saved": 0.0,
             "evidence": evidence,
         }
     except Exception as exc:
@@ -164,9 +156,6 @@ def dogfood_specialization_overlays(
             "ok": False,
             "detail": f"specialization_overlays dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 

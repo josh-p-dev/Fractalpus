@@ -83,6 +83,20 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _retired_shift(ops: Path, worktree: Path, branch: str) -> None:
+    card = {
+        "wave_id": "test-r47",
+        "worktree_path": str(worktree),
+        "branch": branch,
+        "status": "retired",
+        "retired": True,
+        "active": False,
+    }
+    shifts = ops / "shifts"
+    shifts.mkdir(parents=True, exist_ok=True)
+    (shifts / f"{worktree.name}.json").write_text(json.dumps(card), encoding="utf-8")
+
+
 def test_close_wave_cli_e2e_all_8_gates(tmp_path: Path) -> None:
     """Real isolated temp-repo CLI E2E verifying all 8 post-wave sleep gates."""
     repo = tmp_path / "repo"
@@ -97,6 +111,7 @@ def test_close_wave_cli_e2e_all_8_gates(tmp_path: Path) -> None:
     _git(merged_wt, "add", "merged.txt")
     _git(merged_wt, "commit", "-m", "merged ephemeral work")
     _git(repo, "merge", "--no-ff", "feat/merged-ephemeral", "-m", "merge ephemeral")
+    _retired_shift(ops_dir, merged_wt, "feat/merged-ephemeral")
 
     # Create a dirty unmerged worktree (extra commit + uncommitted file).
     dirty_wt = tmp_path / "wt-dirty"
@@ -307,17 +322,28 @@ def test_close_wave_cli_e2e_all_8_gates(tmp_path: Path) -> None:
     neg_rows = _read_jsonl(neg_ledger)
     assert any(r["mutant_id"] == "hack-cand-02" for r in neg_rows)
 
-    # Gate 6: capability_ledger.jsonl records real invoked > 0 and effective > 0 with positive ms.
+    # Gate 6: actual stage outcomes count as benefit. Runtime is recorded separately.
     cap_ledger = ops_dir / "capability_ledger.jsonl"
     assert cap_ledger.is_file()
     cap_rows = _read_jsonl(cap_ledger)
     invoked_rows = [r for r in cap_rows if r.get("state") == "invoked"]
     effective_rows = [r for r in cap_rows if r.get("state") == "effective"]
     assert len(invoked_rows) > 0
-    assert len(effective_rows) > 0
+    outcomes = {r["capability_id"]: r["detail"]["measured_benefit"] for r in effective_rows}
+    assert outcomes["trajectory_distillation"] == {"skills_activated": 1}
+    assert outcomes["routing_calibration"] == {"samples_ingested": 4}
+    assert outcomes["worktree_and_blood_prune"] == {"worktrees_pruned": 1}
+    assert outcomes["evolution_firewall"] == {"candidates_evaluated": 2}
+    assert outcomes["sleep_engine"] == {
+        "skills_activated": 1,
+        "samples_ingested": 4,
+        "worktrees_pruned": 1,
+        "candidates_evaluated": 2,
+    }
     for row in invoked_rows + effective_rows:
         detail = row.get("detail") or {}
         assert float(detail.get("elapsed_ms", 0.0)) > 0.0
+        assert "saved_ms" not in detail
 
     # Gate 7: signed receipt file exists at expected path and wall_clock_ms < 60000.
     receipt_path = ops_dir / "consolidation" / "post_wave_test-r47_receipt.json"
@@ -426,12 +452,13 @@ def test_worktree_safety_preserves_main_dirty_and_unmerged_live(tmp_path: Path) 
     _git(unmerged_wt, "add", "feature.py")
     _git(unmerged_wt, "commit", "-m", "unmerged feature commit")
 
-    stage3 = sleep_engine._stage3_worktree_and_blood_prune(
-        repo,
-        dry_run=False,
-        blood_bin=None,
-        deadline=time.monotonic() + 30.0,
+    ops_dir = repo / ".ops"
+    _retired_shift(ops_dir, dirty_wt, "feat/dirty-only")
+    _retired_shift(ops_dir, unmerged_wt, "feat/clean-unmerged")
+    receipt = sleep_engine.run_post_wave_consolidation(
+        repo, ops_dir=ops_dir, wave_id="test-r47", blood_bin=tmp_path / "no-blood",
     )
+    stage3 = receipt["stages"]["worktree_and_blood_prune"]
     assert stage3["status"] == "ok"
     assert stage3["pruned_worktrees"] == []
     assert repo.exists()

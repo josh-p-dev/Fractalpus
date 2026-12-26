@@ -4,19 +4,18 @@ Pure Python 3.10+ stdlib-only module (``python -I`` safe, zero external deps,
 zero secret reads — never reads or logs ``JEV_API_KEY``).
 
 Thin runner/facade over the cellular registry package ``fractalpus.organ_probes``.
-Evaluates registered Fractalpus organs across 4 activation levels:
+Evaluates registered Fractalpus organs across these activation levels:
   - L1: Shipped & active config defaults are ON (not shadow/disabled/bypassed).
   - L2: Zero-flag runtime execution invokes the organ without manual flags.
   - L3: Clean downstream ``fractalpus init`` in an isolated temp repo activates it.
   - L4: Live ``.ops/`` receipts confirm real execution on mature repos.
+  - L5: Strict audits require live invocations and measured savings.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 import subprocess
 import tempfile
 import time
@@ -24,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .effective_work import is_live_event, observed_savings
 from .organ_probes import (
     discover_organ_probes,  # noqa: F401
     get_organ_probe_registry,
@@ -317,61 +317,6 @@ def _audit_holdout_arena_shift_budgets(
 # Effective Work Gate & Ledger Helpers
 # ---------------------------------------------------------------------------
 
-_BENEFIT_KEY_ALIASES: dict[str, tuple[str, ...]] = {
-    "saved_ms": ("saved_ms",),
-    "elapsed_ms": ("elapsed_ms",),
-    "duration_ms": ("duration_ms",),
-    "tokens_saved": ("tokens_saved", "saved_tokens"),
-    "usd_saved": ("usd_saved", "cost_saved_usd", "saved_usd"),
-}
-
-
-def _positive_finite_number(value: Any) -> float | None:
-    """Return float(value) if value is a non-bool finite number > 0, else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    num = float(value)
-    if not math.isfinite(num) or num <= 0.0:
-        return None
-    return num
-
-
-def _extract_event_benefit(event: Mapping[str, Any]) -> dict[str, float]:
-    """Extract canonical positive finite benefit metrics from a ledger event."""
-    sources: list[Mapping[str, Any]] = []
-    detail = event.get("detail")
-    if isinstance(detail, Mapping):
-        nested_detail = detail.get("measured_benefit")
-        if isinstance(nested_detail, Mapping):
-            sources.append(nested_detail)
-        sources.append(detail)
-    provenance = event.get("provenance")
-    if isinstance(provenance, Mapping):
-        nested_prov = provenance.get("measured_benefit")
-        if isinstance(nested_prov, Mapping):
-            sources.append(nested_prov)
-        sources.append(provenance)
-    top_mb = event.get("measured_benefit")
-    if isinstance(top_mb, Mapping):
-        sources.append(top_mb)
-    sources.append(event)
-
-    extracted: dict[str, float] = {}
-    for canonical_key, aliases in _BENEFIT_KEY_ALIASES.items():
-        for src in sources:
-            found = False
-            for alias in aliases:
-                if alias in src:
-                    num = _positive_finite_number(src[alias])
-                    if num is not None:
-                        extracted[canonical_key] = num
-                        found = True
-                        break
-            if found:
-                break
-    return extracted
-
-
 def _normalize_organ_id(
     raw_capability_id: Any,
     canonical_ids: set[str],
@@ -413,8 +358,6 @@ def summarize_organ_effective_work(
             "effective_with_benefit": 0,
             "measured_benefit": {
                 "saved_ms": 0.0,
-                "elapsed_ms": 0.0,
-                "duration_ms": 0.0,
                 "tokens_saved": 0,
                 "usd_saved": 0.0,
             },
@@ -445,8 +388,9 @@ def summarize_organ_effective_work(
                         continue
 
                     total_records += 1
-                    if event.get("provenance") != "synthetic_test":
-                        live_records += 1
+                    if not is_live_event(event):
+                        continue
+                    live_records += 1
 
                     organ_id = _normalize_organ_id(
                         event.get("capability_id"),
@@ -455,30 +399,22 @@ def summarize_organ_effective_work(
                     if organ_id is None:
                         continue
 
-                    raw_state = event.get("state")
-                    if not isinstance(raw_state, str) or not raw_state.strip():
-                        raw_state = event.get("stage")
-                    state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
-
+                    state = event.get("state")
                     entry = per_organ[organ_id]
                     if state == "invoked":
                         entry["invoked"] += 1
-                    elif state in {"effective", "verified"}:
+                    elif state == "effective":
                         entry["effective"] += 1
-                        benefit = _extract_event_benefit(event)
+                        benefit = observed_savings(event)
                         if benefit:
                             entry["effective_with_benefit"] += 1
                             mb = entry["measured_benefit"]
                             if "saved_ms" in benefit:
-                                mb["saved_ms"] = round(mb["saved_ms"] + benefit["saved_ms"], 6)
-                            if "elapsed_ms" in benefit:
-                                mb["elapsed_ms"] = round(mb["elapsed_ms"] + benefit["elapsed_ms"], 6)
-                            if "duration_ms" in benefit:
-                                mb["duration_ms"] = round(mb["duration_ms"] + benefit["duration_ms"], 6)
+                                mb["saved_ms"] += benefit["saved_ms"]
                             if "tokens_saved" in benefit:
-                                mb["tokens_saved"] += int(round(benefit["tokens_saved"]))
+                                mb["tokens_saved"] += int(benefit["tokens_saved"])
                             if "usd_saved" in benefit:
-                                mb["usd_saved"] = round(mb["usd_saved"] + benefit["usd_saved"], 6)
+                                mb["usd_saved"] += benefit["usd_saved"]
         except OSError:
             pass
 
@@ -539,7 +475,7 @@ def record_organ_effectiveness_wave(
             "timestamp_utc": timestamp_utc,
             "organ_id": oid,
             "invoked": int(stats.get("invoked", 0)) if isinstance(stats, Mapping) else 0,
-            "effective": int(stats.get("effective", 0)) if isinstance(stats, Mapping) else 0,
+            "effective": int(stats.get("effective_with_benefit", 0)) if isinstance(stats, Mapping) else 0,
             "measured_benefit": {
                 "saved_ms": float(mb.get("saved_ms", 0.0)) if isinstance(mb, Mapping) else 0.0,
                 "tokens_saved": int(mb.get("tokens_saved", 0)) if isinstance(mb, Mapping) else 0,
@@ -577,7 +513,7 @@ def run_organ_activation_audit(
     config_override: dict[str, Any] | None = None,
     shipped_config_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run the 4-level Runtime Organ-Wiring & Live-Activation Audit."""
+    """Run the Runtime Organ-Wiring & Live-Activation Audit."""
     t0 = time.perf_counter()
     pkg_root = _package_root()
     root = _resolve_default_repo_root(repo_root)
@@ -636,30 +572,13 @@ def run_organ_activation_audit(
     )
     gate_per_organ = effective_work_summary["per_organ"]
 
-    gate_enabled = False
+    # The flag can opt a non-strict audit in. It cannot weaken a strict audit.
+    gate_enabled = strict or require_effective_work is True
     auto_enabled_reason: str | None = None
     if require_effective_work is True:
-        gate_enabled = True
         auto_enabled_reason = "explicit_flag"
-    elif require_effective_work is False:
-        gate_enabled = False
-        auto_enabled_reason = None
-    elif require_effective_work is None and strict is True:
-        if os.environ.get("FRACTALPUS_LIVE_DOGFOOD", "").strip().lower() in {"1", "true", "yes"}:
-            gate_enabled = True
-            auto_enabled_reason = "env:FRACTALPUS_LIVE_DOGFOOD"
-        elif (
-            isinstance(active_cfg.get("organ_activation_audit"), dict)
-            and active_cfg["organ_activation_audit"].get("require_effective_work") is True
-        ):
-            gate_enabled = True
-            auto_enabled_reason = "config:organ_activation_audit.require_effective_work"
-        elif (
-            _is_nonempty_file(root / ".ops" / "capability_ledger.jsonl")
-            and effective_work_summary["live_records"] > 0
-        ):
-            gate_enabled = True
-            auto_enabled_reason = "live_capability_ledger"
+    elif gate_enabled:
+        auto_enabled_reason = "strict"
 
     gate_failing_organs: list[str] = []
     if gate_enabled:
@@ -667,22 +586,7 @@ def run_organ_activation_audit(
             if o.get("verdict") == "OPTIONAL_UNMERGED":
                 continue
             oid = o["id"]
-            stats = gate_per_organ.get(
-                oid,
-                {
-                    "invoked": 0,
-                    "effective": 0,
-                    "effective_with_benefit": 0,
-                    "measured_benefit": {
-                        "saved_ms": 0.0,
-                        "elapsed_ms": 0.0,
-                        "duration_ms": 0.0,
-                        "tokens_saved": 0,
-                        "usd_saved": 0.0,
-                    },
-                    "passed": False,
-                },
-            )
+            stats = gate_per_organ[oid]
             invoked = stats["invoked"]
             effective = stats["effective"]
             effective_with_benefit = stats["effective_with_benefit"]
@@ -693,7 +597,7 @@ def run_organ_activation_audit(
                 "effective_with_benefit": effective_with_benefit,
                 "measured_benefit": measured_benefit,
             }
-            if invoked > 0 and effective > 0 and effective_with_benefit > 0:
+            if stats["passed"]:
                 o["levels"]["l5_effective_work"] = _make_level(
                     "pass",
                     (
@@ -744,7 +648,10 @@ def run_organ_activation_audit(
         if verdict in fail_set or (gate_enabled and o["id"] in gate_failing_organs):
             failing_organs.append(o["id"])
 
-    ok = len(failing_organs) == 0
+    gate_passed = not gate_enabled or (
+        effective_work_summary["ledger_exists"] and not gate_failing_organs
+    )
+    ok = not failing_organs and gate_passed
     exit_code = 0 if ok else 1
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -776,7 +683,7 @@ def run_organ_activation_audit(
         "effective_work_gate": {
             "enabled": gate_enabled,
             "auto_enabled_reason": auto_enabled_reason,
-            "passed": (not gate_enabled) or (len(gate_failing_organs) == 0),
+            "passed": gate_passed,
             "failing_organs": gate_failing_organs,
             "per_organ": gate_per_organ,
         },
@@ -889,26 +796,19 @@ def run_effective_dogfood_verification(
                     dogfood_failures.append(oid)
                     continue
 
-                measured_elapsed = res_dict.get("elapsed_ms")
-                if _positive_finite_number(measured_elapsed) is None:
-                    measured_elapsed = round(max((time.perf_counter() - organ_t0) * 1000.0, 0.001), 3)
-                detail_payload: dict[str, Any] = {
+                elapsed_ms = (time.perf_counter() - organ_t0) * 1000.0
+                # A successful smoke run alone says nothing about savings.
+                # Only explicit measurements may generate an effective receipt.
+                benefit = observed_savings({**res_dict, "dogfood": True})
+                detail_payload = {
                     "organ_id": oid,
                     "dogfood": True,
-                    "elapsed_ms": measured_elapsed,
-                    "saved_ms": res_dict.get("saved_ms", 0.0),
-                    "tokens_saved": res_dict.get("tokens_saved", 0),
-                    "usd_saved": res_dict.get("usd_saved", 0.0),
+                    "elapsed_ms": elapsed_ms,
+                    "measured_benefit": benefit,
                     "evidence": res_dict.get("evidence", {}),
                 }
-                extracted_benefit = _extract_event_benefit({"detail": detail_payload})
-                if not extracted_benefit:
-                    dogfood_results[oid] = {
-                        "ok": False,
-                        "error": f"dogfood_fn for {oid!r} produced no positive finite measured benefit.",
-                        "result": res_dict,
-                    }
-                    dogfood_failures.append(oid)
+                dogfood_results[oid] = {"ok": True, **detail_payload}
+                if not benefit:
                     continue
 
                 emit_capability_ledger_event(
@@ -919,11 +819,6 @@ def run_effective_dogfood_verification(
                     detail=detail_payload,
                     provenance=PROVENANCE_LIVE,
                 )
-                dogfood_results[oid] = {
-                    "ok": True,
-                    "measured_benefit": extracted_benefit,
-                    "evidence": res_dict.get("evidence", {}),
-                }
 
             audit_report = run_organ_activation_audit(
                 repo_root=sandbox_root,
@@ -1025,7 +920,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help=(
-            "Fail on any organ in STRICT_FAILING_VERDICTS "
+            "Require live effective work and fail on STRICT_FAILING_VERDICTS "
             "(including CLI_ONLY_SHELFWARE and UNIT_ONLY_UNWIRED)."
         ),
     )

@@ -746,10 +746,6 @@ def dogfood_subpackage_wiring_coverage(
     wired_count = len(wiring["wired_in_default_loop"]) + len(wiring["hook_or_bus_wired"])
     ok = unwired == [] and shelfware == []
 
-    saved_ms = max(1.0, float(total_count) * 25.0)
-    tokens_saved = max(0, total_count * 120)
-    usd_saved = round(tokens_saved * 0.000003, 6)
-
     return {
         "ok": ok,
         "detail": (
@@ -757,9 +753,6 @@ def dogfood_subpackage_wiring_coverage(
             f"(unwired={len(unwired)}, cli_only={len(shelfware)}, target={target_kind})."
         ),
         "elapsed_ms": round(elapsed_ms, 3),
-        "saved_ms": round(saved_ms, 3),
-        "tokens_saved": tokens_saved,
-        "usd_saved": usd_saved,
         "evidence": {
             "target_kind": target_kind,
             "total_subpackages": total_count,

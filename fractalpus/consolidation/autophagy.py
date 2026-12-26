@@ -28,6 +28,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+from fractalpus.effective_work import is_live_event, observed_savings
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     assert_mutation_allowed,
@@ -56,15 +57,11 @@ DEFAULT_AUTOPHAGY_TTL_DAYS = 14
 DEFAULT_AUTOPHAGY_TTL_WAVES = 3
 DEFAULT_REPORT_RELPATH = Path(".ops/consolidation/autophagy_report.json")
 
-_BENEFIT_METRIC_KEYS: tuple[str, ...] = (
-    "saved_ms",
-    "elapsed_ms",
-    "duration_ms",
-    "tokens_saved",
-    "saved_tokens",
-    "usd_saved",
-    "cost_saved_usd",
-    "saved_usd",
+_SLEEP_OUTCOMES = (
+    "skills_activated",
+    "samples_ingested",
+    "worktrees_pruned",
+    "candidates_evaluated",
 )
 _EFFECTIVENESS_ROW_KEYS: frozenset[str] = frozenset(
     {
@@ -1601,7 +1598,7 @@ def _is_positive_finite_number(value: Any) -> bool:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
-        and math.isfinite(value)
+        and (isinstance(value, int) or math.isfinite(value))
         and value > 0
     )
 
@@ -1616,15 +1613,16 @@ def _coerce_nonneg_int(value: Any) -> int | None:
     return None
 
 
-def _has_positive_measured_benefit(mapping: Mapping[str, Any]) -> bool:
-    return any(_is_positive_finite_number(mapping.get(k)) for k in _BENEFIT_METRIC_KEYS)
-
-
-def _measured_benefit_rejects_effective(measured_benefit: Any) -> bool:
-    if not isinstance(measured_benefit, Mapping) or len(measured_benefit) == 0:
-        return False
-    if any(k in measured_benefit for k in _BENEFIT_METRIC_KEYS):
-        return not _has_positive_measured_benefit(measured_benefit)
+def _has_observed_benefit(rec: Mapping[str, Any]) -> bool:
+    if observed_savings(rec):
+        return True
+    for container in (rec, rec.get("detail")):
+        if isinstance(container, Mapping):
+            measured = container.get("measured_benefit")
+            if isinstance(measured, Mapping) and any(
+                _is_positive_finite_number(measured.get(k)) for k in _SLEEP_OUTCOMES
+            ):
+                return True
     return False
 
 
@@ -1680,13 +1678,39 @@ def _extract_wave_id_from_record(rec: Mapping[str, Any]) -> str:
 
 
 def _record_wave(
-    global_waves: list[str],
-    global_waves_set: set[str],
+    wave_times: dict[str, datetime | None],
     wave_id: str,
+    rec: Mapping[str, Any],
 ) -> None:
-    if wave_id not in global_waves_set:
-        global_waves_set.add(wave_id)
-        global_waves.append(wave_id)
+    # A replay of an old wave must not move it to the end of the timeline.
+    first = wave_times.setdefault(wave_id, None)
+    raw = rec.get("timestamp_utc") or rec.get("timestamp") or rec.get("ts_utc")
+    if not isinstance(raw, str):
+        return
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    if first is None or stamp < first:
+        wave_times[wave_id] = stamp
+
+
+def _chronological_waves(wave_times: dict[str, datetime | None]) -> list[str]:
+    # Legacy rows lack timestamps. Keep their natural sequence (wave-9 before
+    # wave-10) and order the timestamped slots by actual time across sources.
+    def natural_key(wave: str) -> list[tuple[int, str]]:
+        return [
+            (len(p.lstrip("0")), p.lstrip("0")) if p.isdecimal() else (0, p)
+            for p in re.split(r"(\d+)", wave)
+        ]
+
+    waves = sorted(wave_times, key=natural_key)
+    timed = [(stamp, w) for w in waves if (stamp := wave_times[w]) is not None]
+    timed.sort(key=lambda item: item[0])
+    ordered = iter(w for _, w in timed)
+    return [next(ordered) if wave_times[w] is not None else w for w in waves]
 
 
 def _add_organ_wave_counts(
@@ -1706,8 +1730,7 @@ def _scan_effectiveness_rows(
     path: Path,
     *,
     require_effectiveness_fields: bool,
-    global_waves: list[str],
-    global_waves_set: set[str],
+    wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
 ) -> bool:
     if not path.is_file():
@@ -1735,9 +1758,11 @@ def _scan_effectiveness_rows(
         )
         invoked = invoked_val if invoked_val is not None else 0
         effective = effective_val if effective_val is not None else 0
-        if _measured_benefit_rejects_effective(rec.get("measured_benefit")):
+        # Older wave summaries have counts alone. If a measurement was
+        # supplied, it must show a real outcome, not execution time.
+        if "measured_benefit" in rec and not _has_observed_benefit(rec):
             effective = 0
-        _record_wave(global_waves, global_waves_set, wave_id)
+        _record_wave(wave_times, wave_id, rec)
         _add_organ_wave_counts(per_organ_waves, organ_id, wave_id, invoked, effective)
     return True
 
@@ -1745,17 +1770,22 @@ def _scan_effectiveness_rows(
 def _scan_capability_ledger_rows(
     path: Path,
     *,
-    global_waves: list[str],
-    global_waves_set: set[str],
+    wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
 ) -> bool:
     if not path.is_file():
         return False
     for rec in _read_jsonl_records(path):
+        live = is_live_event(rec)
+        provenance = rec.get("provenance")
+        if isinstance(provenance, Mapping):
+            provenance = provenance.get("source")
+        if provenance and not live:
+            continue
         wave_id = _extract_wave_id_from_record(rec)
         organ_id = str(
             rec.get("organ_id") or rec.get("capability_id") or rec.get("id") or ""
-        ).strip()
+        ).strip().removeprefix("organ:").strip()
         if not wave_id or not organ_id:
             continue
 
@@ -1763,9 +1793,14 @@ def _scan_capability_ledger_rows(
         explicit_invoked = _coerce_nonneg_int(
             rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
         )
-        explicit_effective = _coerce_nonneg_int(
-            rec.get("effective") if "effective" in rec else rec.get("effective_count")
-        )
+        detail = rec.get("detail")
+        counts = [
+            count
+            for source in (rec, detail)
+            if isinstance(source, Mapping)
+            for key in ("effective", "effective_count")
+            if (count := _coerce_nonneg_int(source.get(key))) is not None
+        ]
 
         invoked_delta = 0
         if explicit_invoked is not None:
@@ -1774,41 +1809,10 @@ def _scan_capability_ledger_rows(
             invoked_delta = 1
 
         effective_delta = 0
-        if state in {"effective", "verified"}:
-            candidate_maps: list[Mapping[str, Any]] = [rec]
-            for key in ("detail", "provenance", "measured_benefit"):
-                sub = rec.get(key)
-                if isinstance(sub, Mapping):
-                    candidate_maps.append(sub)
-                    nested_mb = sub.get("measured_benefit")
-                    if isinstance(nested_mb, Mapping):
-                        candidate_maps.append(nested_mb)
-            has_pos = any(_has_positive_measured_benefit(m) for m in candidate_maps)
-            has_context_dict = any(
-                isinstance(rec.get(k), Mapping) for k in ("detail", "provenance", "measured_benefit")
-            )
-            if has_pos:
-                effective_delta = (
-                    explicit_effective
-                    if (explicit_effective is not None and explicit_effective > 1)
-                    else 1
-                )
-            elif has_context_dict:
-                effective_delta = 0
-            else:
-                if explicit_effective is not None and explicit_effective == 0:
-                    effective_delta = 0
-                elif explicit_effective is not None and explicit_effective > 1:
-                    effective_delta = explicit_effective
-                else:
-                    effective_delta = 1
-        elif explicit_effective is not None and explicit_effective > 0:
-            if _measured_benefit_rejects_effective(rec.get("measured_benefit")):
-                effective_delta = 0
-            else:
-                effective_delta = explicit_effective
+        if live and rec.get("state") == "effective" and _has_observed_benefit(rec):
+            effective_delta = min(counts, default=1)
 
-        _record_wave(global_waves, global_waves_set, wave_id)
+        _record_wave(wave_times, wave_id, rec)
         _add_organ_wave_counts(per_organ_waves, organ_id, wave_id, invoked_delta, effective_delta)
     return True
 
@@ -1822,8 +1826,7 @@ def detect_borax_shelfware_organs(
     """Detect Borax shelfware organs with 0 effective outcomes across consecutive waves."""
     ops_path = Path(ops_dir)
     threshold = max(1, int(min_zero_effective_waves))
-    global_waves: list[str] = []
-    global_waves_set: set[str] = set()
+    wave_times: dict[str, datetime | None] = {}
     per_organ_waves: dict[str, dict[str, list[int]]] = {}
     sources_scanned: list[str] = []
     warnings: list[str] = []
@@ -1832,8 +1835,7 @@ def detect_borax_shelfware_organs(
     if _scan_effectiveness_rows(
         eff_history,
         require_effectiveness_fields=False,
-        global_waves=global_waves,
-        global_waves_set=global_waves_set,
+        wave_times=wave_times,
         per_organ_waves=per_organ_waves,
     ):
         sources_scanned.append(str(eff_history))
@@ -1842,8 +1844,7 @@ def detect_borax_shelfware_organs(
     if _scan_effectiveness_rows(
         rel_history,
         require_effectiveness_fields=True,
-        global_waves=global_waves,
-        global_waves_set=global_waves_set,
+        wave_times=wave_times,
         per_organ_waves=per_organ_waves,
     ):
         sources_scanned.append(str(rel_history))
@@ -1851,12 +1852,12 @@ def detect_borax_shelfware_organs(
     cap_ledger = ops_path / "capability_ledger.jsonl"
     if _scan_capability_ledger_rows(
         cap_ledger,
-        global_waves=global_waves,
-        global_waves_set=global_waves_set,
+        wave_times=wave_times,
         per_organ_waves=per_organ_waves,
     ):
         sources_scanned.append(str(cap_ledger))
 
+    global_waves = _chronological_waves(wave_times)
     discovered_core: dict[str, dict[str, Any]] = {}
     evaluated_organs: list[str] = []
     if organ_ids is not None:

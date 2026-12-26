@@ -52,6 +52,7 @@ from fractalpus.consolidation.reflex_harvester import (
 )
 from fractalpus.consolidation.shift_compactor import run_shift_compaction
 from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
+from fractalpus.effective_work import is_live_event
 from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
 from fractalpus.immune.immune_loop import run_immune_cycle
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
@@ -1920,8 +1921,8 @@ _POST_WAVE_DESTRUCTIVE_RE = re.compile(
 _POST_WAVE_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 
 
-def _atomic_write_text_lf(path: Path, text: str) -> None:
-    """Atomically write LF-normalized UTF-8 text via same-dir temp file + fsync + replace."""
+def _publish_immutable_text(path: Path, text: str) -> None:
+    """Expose a complete artifact without replacing a concurrent publisher's file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(
@@ -1931,24 +1932,21 @@ def _atomic_write_text_lf(path: Path, text: str) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(normalized)
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        for attempt in range(5):
-            try:
-                os.replace(tmp_name, str(path))
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            os.fsync(fh.fileno())
+        # A same-directory link atomically creates the name or raises FileExistsError.
+        os.link(tmp_name, path)
+    finally:
+        os.unlink(tmp_name)
+
+
+def _next_script_version(skill_dir: Path) -> int:
+    """Skip orphaned artifacts from interrupted publications as well as complete versions."""
+    highest = 0
+    for path in skill_dir.glob("v*"):
+        match = re.fullmatch(r"v(\d+)(?:\.manifest\.json|(?:_script)?\.py)", path.name)
+        if match:
+            highest = max(highest, int(match[1]))
+    return highest + 1
 
 
 def _append_jsonl_line(path: Path, record: Mapping[str, Any]) -> None:
@@ -2189,6 +2187,12 @@ def _shadow_verify_generated_script(
     return True, "ok"
 
 
+def _is_live_post_wave_input(row: Mapping[str, Any]) -> bool:
+    # Older outcome logs predate provenance tags. Never relabel tagged
+    # fixtures or simulated inputs as live work when emitting sleep receipts.
+    return is_live_event({"provenance": "live_execution", **row})
+
+
 def _stage1_trajectory_distillation(
     ops_path: Path,
     *,
@@ -2202,6 +2206,7 @@ def _stage1_trajectory_distillation(
         generate_script_source,
         validate_step_safety,
     )
+    from fractalpus.smartscripts.graduation import promote_active_version_cas
     from fractalpus.smartscripts.runtime import update_capability_index
 
     smartscripts_dir = ops_path / "smartscripts"
@@ -2228,7 +2233,7 @@ def _stage1_trajectory_distillation(
         wal_files_scanned.append(str(wal_path))
         for row in _iter_jsonl_safe(wal_path):
             trajectories_scanned += 1
-            if _is_trajectory_failed(row):
+            if not _is_live_post_wave_input(row) or _is_trajectory_failed(row):
                 continue
             workflow_name, traj_id, steps = _extract_steps_from_wal_row(
                 row, step_cls=SmartScriptStep
@@ -2296,18 +2301,25 @@ def _stage1_trajectory_distillation(
             skill_id = f"{base_slug}-{grp['sig_hash'][:6]}"
         used_skill_ids.add(skill_id)
 
-        compiled_at = _utc_now_iso()
+        skill_dir = smartscripts_dir / skill_id
+        active_path = skill_dir / "active.json"
+        previous = active_path.read_bytes() if active_path.is_file() else None
+        parent = int(json.loads(previous)["active_version"]) if previous is not None else None
+        version = max(_next_script_version(skill_dir), (parent or 0) + 1)
+        script_path = skill_dir / f"v{version}.py"
+        manifest_path = skill_dir / f"v{version}.manifest.json"
         manifest = SmartScriptManifest(
             skill_id=skill_id,
             workflow_name=wf_name,
-            version=1,
+            version=version,
+            parent_version=parent,
             steps=steps,
             source_trajectory_ids=list(grp["trajectory_ids"]),
             provenance="live_execution",
             verified_run_count=int(grp["occurrences"]),
             enabled=True,
-            compiled_at_utc=compiled_at,
-            script_filename="v1.py",
+            compiled_at_utc=_utc_now_iso(),
+            script_filename=script_path.name,
         )
         script_source = generate_script_source(manifest, store_dir=smartscripts_dir)
         ast_ok, ast_reason = _validate_post_wave_script_ast(script_source)
@@ -2339,20 +2351,18 @@ def _stage1_trajectory_distillation(
             continue
         shadow_verified_count += 1
 
-        skill_dir = smartscripts_dir / skill_id
-        script_path = skill_dir / "v1.py"
-        manifest_path = skill_dir / "v1.manifest.json"
-        active_path = skill_dir / "active.json"
         activated = False
 
         if not dry_run:
-            _atomic_write_text_lf(script_path, script_source_lf)
-            _atomic_write_json(manifest_path, manifest.to_dict())
+            _publish_immutable_text(script_path, script_source_lf)
+            _publish_immutable_text(
+                manifest_path, json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n"
+            )
             active_payload = {
                 "schema_version": "1.0",
                 "skill_id": skill_id,
-                "active_version": 1,
-                "version": 1,
+                "active_version": version,
+                "version": version,
                 "enabled": True,
                 "health_state": "healthy",
                 "status": "active",
@@ -2360,7 +2370,7 @@ def _stage1_trajectory_distillation(
                 "manifest_sha256": manifest.manifest_sha256,
                 "script_sha256": manifest.script_sha256,
             }
-            _atomic_write_json(active_path, active_payload)
+            promote_active_version_cas(skill_dir, previous, active_payload)
             activated = True
             activated_count += 1
 
@@ -2476,6 +2486,8 @@ def _stage2_routing_calibration(
 
     for path in outcome_files:
         for row in _iter_jsonl_safe(path):
+            if not _is_live_post_wave_input(row):
+                continue
             raw_gear = row.get("gear") or row.get("selected_gear") or row.get("active_gear")
             gear = str(raw_gear or "").strip().lower()
             if gear not in stats:
@@ -2605,9 +2617,44 @@ def _parse_worktree_porcelain(output: str) -> list[dict[str, Any]]:
     return blocks
 
 
+def _retired_wave_worktrees(shifts_dir: Path, wave_id: str) -> dict[tuple[Path, str], Path]:
+    """Require a supervisor retirement stamp bound to this wave, path and branch."""
+    if not wave_id.strip():
+        return {}
+    retired: dict[tuple[Path, str], Path] = {}
+    protected_paths: set[Path] = set()
+    protected_branches: set[str] = set()
+    for card_path in shifts_dir.glob("*.json"):
+        card = _read_json_safe(card_path)
+        if not isinstance(card, dict) or card_path.is_symlink():
+            return {}  # An unreadable binding may protect an active worktree.
+        branch = str(card.get("branch") or "").removeprefix("refs/heads/")
+        paths = [
+            Path(value) for value in (card.get("worktree_path"), card.get("workspace_root"))
+            if isinstance(value, str) and value.strip()
+        ]
+        if (
+            card.get("retired") is True
+            and card.get("active") is False
+            and card.get("status") == "retired"
+            and card.get("wave_id") == wave_id
+            and branch and paths and paths[0].is_absolute()
+        ):
+            retired[paths[0].resolve(), branch] = card_path
+        else:
+            protected_paths.update((card_path.parent / path).resolve() for path in paths)
+            protected_branches.add(branch)
+    return {
+        (path, branch): card for (path, branch), card in retired.items()
+        if path not in protected_paths and branch not in protected_branches
+    }
+
+
 def _stage3_worktree_and_blood_prune(
     repo_path: Path,
     *,
+    ops_path: Path,
+    wave_id: str,
     dry_run: bool,
     blood_bin: Path | str | None,
     deadline: float,
@@ -2618,12 +2665,11 @@ def _stage3_worktree_and_blood_prune(
     would_prune_worktrees: list[str] = []
     preserved_worktrees: list[dict[str, str]] = []
     worktrees_scanned = 0
-    git_prune_ok = False
 
     def _rem(cap: float = 15.0) -> float:
         return max(0.5, min(cap, deadline - time.monotonic()))
 
-    repo_resolved = str(repo_path.resolve())
+    repo_resolved = repo_path.resolve()
     list_proc = subprocess.run(
         ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
         capture_output=True,
@@ -2637,9 +2683,10 @@ def _stage3_worktree_and_blood_prune(
     else:
         blocks = _parse_worktree_porcelain(list_proc.stdout)
 
-    # Check if refs/heads/main exists once
+    shifts_dir = ops_path / "shifts"
+    retired = _retired_wave_worktrees(shifts_dir, wave_id) if blocks else {}
     has_main_ref = False
-    if blocks and (deadline - time.monotonic()) > 0.0:
+    if retired and (deadline - time.monotonic()) > 0.0:
         main_ref_proc = subprocess.run(
             ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", "refs/heads/main"],
             capture_output=True,
@@ -2648,18 +2695,18 @@ def _stage3_worktree_and_blood_prune(
             check=False,
         )
         has_main_ref = main_ref_proc.returncode == 0
+        if main_ref_proc.returncode not in (0, 1):
+            errors.append(f"git show-ref failed: {main_ref_proc.stderr.strip()}")
+            retired.clear()
 
     for block in blocks:
         worktrees_scanned += 1
         wt_str = str(block.get("worktree") or "")
         wt_path = Path(wt_str)
-        try:
-            wt_resolved = str(wt_path.resolve())
-        except OSError:
-            wt_resolved = wt_str
+        wt_resolved = wt_path.resolve()
 
         branch = str(block.get("branch") or "")
-        if wt_resolved == repo_resolved:
+        if worktrees_scanned == 1 or wt_resolved == repo_resolved:
             preserved_worktrees.append({"path": wt_str, "reason": "main_repo_root"})
             continue
         if block.get("bare"):
@@ -2674,25 +2721,36 @@ def _stage3_worktree_and_blood_prune(
         if not wt_path.exists():
             preserved_worktrees.append({"path": wt_str, "reason": "missing_path"})
             continue
+        binding = (wt_resolved, branch.removeprefix("refs/heads/"))
+        if (
+            wt_path.is_symlink()
+            or not branch.startswith("refs/heads/")
+            or binding not in retired
+        ):
+            preserved_worktrees.append({"path": wt_str, "reason": "not_retired_for_wave"})
+            continue
 
         if (deadline - time.monotonic()) <= 0.0:
             preserved_worktrees.append({"path": wt_str, "reason": "budget_exhausted"})
             continue
 
         status_proc = subprocess.run(
-            ["git", "-C", wt_str, "status", "--porcelain"],
+            ["git", "-C", wt_str, "status", "--porcelain=v2", "--branch"],
             capture_output=True,
             text=True,
             timeout=_rem(10.0),
             check=False,
         )
-        if status_proc.returncode != 0 or status_proc.stdout.strip():
+        status_lines = status_proc.stdout.splitlines()
+        if status_proc.returncode != 0 or any(not line.startswith("# ") for line in status_lines):
+            if status_proc.returncode != 0:
+                errors.append(f"git status failed for {wt_str}: {status_proc.stderr.strip()}")
             preserved_worktrees.append({"path": wt_str, "reason": "dirty_or_status_failed"})
             continue
 
         wt_head = str(block.get("HEAD") or "").strip()
-        if not wt_head:
-            preserved_worktrees.append({"path": wt_str, "reason": "missing_head"})
+        if f"# branch.oid {wt_head}" not in status_lines or f"# branch.head {binding[1]}" not in status_lines:
+            preserved_worktrees.append({"path": wt_str, "reason": "checkout_changed"})
             continue
 
         anc_head = subprocess.run(
@@ -2703,15 +2761,19 @@ def _stage3_worktree_and_blood_prune(
             check=False,
         )
         is_merged = anc_head.returncode == 0
-        if not is_merged and has_main_ref and (deadline - time.monotonic()) > 0.0:
+        if anc_head.returncode not in (0, 1):
+            errors.append(f"git merge-base failed for {wt_str}: {anc_head.stderr.strip()}")
+        elif not is_merged and has_main_ref and (deadline - time.monotonic()) > 0.0:
             anc_main = subprocess.run(
-                ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", wt_head, "main"],
+                ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", wt_head, "refs/heads/main"],
                 capture_output=True,
                 text=True,
                 timeout=_rem(10.0),
                 check=False,
             )
             is_merged = anc_main.returncode == 0
+            if anc_main.returncode not in (0, 1):
+                errors.append(f"git merge-base failed for {wt_str}: {anc_main.stderr.strip()}")
 
         if not is_merged:
             preserved_worktrees.append({"path": wt_str, "reason": "unmerged_commits"})
@@ -2720,30 +2782,30 @@ def _stage3_worktree_and_blood_prune(
         if dry_run:
             would_prune_worktrees.append(wt_str)
         else:
-            rm_proc = subprocess.run(
-                ["git", "-C", str(repo_path), "worktree", "remove", wt_str],
-                capture_output=True,
-                text=True,
-                timeout=_rem(15.0),
-                check=False,
-            )
+            from fractalpus.bus_io import file_lock
+
+            # The supervisor may have reassigned or reactivated the checkout
+            # during the Git checks. Recheck under the supervisor's card lock.
+            card = retired[binding]
+            with file_lock(card, timeout_s=_rem(), stale_s=60.0):
+                if _retired_wave_worktrees(shifts_dir, wave_id).get(binding) != card:
+                    preserved_worktrees.append({"path": wt_str, "reason": "ownership_changed"})
+                    continue
+                rm_proc = subprocess.run(
+                    ["git", "-C", str(repo_path), "worktree", "remove", wt_str],
+                    capture_output=True,
+                    text=True,
+                    timeout=_rem(15.0),
+                    check=False,
+                )
             if rm_proc.returncode == 0:
                 pruned_worktrees.append(wt_str)
             else:
                 errors.append(f"worktree remove failed for {wt_str}: {rm_proc.stderr.strip()}")
                 preserved_worktrees.append({"path": wt_str, "reason": "remove_failed"})
 
-    if not dry_run and (deadline - time.monotonic()) > 0.0:
-        prune_proc = subprocess.run(
-            ["git", "-C", str(repo_path), "worktree", "prune"],
-            capture_output=True,
-            text=True,
-            timeout=_rem(10.0),
-            check=False,
-        )
-        git_prune_ok = prune_proc.returncode == 0
-        if not git_prune_ok:
-            errors.append(f"git worktree prune failed: {prune_proc.stderr.strip()}")
+    # Never run repository-wide 'worktree prune' on unrelated registrations.
+    git_prune_ok = not dry_run and not errors
 
     # Resolve blood binary
     resolved_blood: Path | None = None
@@ -2760,8 +2822,10 @@ def _stage3_worktree_and_blood_prune(
             if which_blood and Path(which_blood).is_file():
                 resolved_blood = Path(which_blood)
 
-    if resolved_blood is None:
-        blood_cache_prune: dict[str, Any] = {"blood_present": False, "skipped": True}
+    if errors:
+        blood_cache_prune: dict[str, Any] = {"skipped": True, "reason": "git_error"}
+    elif resolved_blood is None:
+        blood_cache_prune = {"blood_present": False, "skipped": True}
     elif dry_run:
         blood_cache_prune = {
             "blood_present": True,
@@ -2792,10 +2856,12 @@ def _stage3_worktree_and_blood_prune(
             "stderr": bproc.stderr,
             "ok": bproc.returncode == 0,
         }
+        if bproc.returncode != 0:
+            errors.append(f"blood cache prune failed: {bproc.stderr.strip()}")
 
     elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
     return {
-        "status": "ok",
+        "status": "error" if errors else "ok",
         "elapsed_ms": elapsed_ms,
         "worktrees_scanned": worktrees_scanned,
         "pruned_worktrees": pruned_worktrees,
@@ -2859,11 +2925,11 @@ def _stage4_evolution_firewall(
     if cand_dir.is_dir():
         for cand_file in sorted(cand_dir.glob("*.json"), key=lambda p: p.name):
             parsed = _read_json_safe(cand_file)
-            if isinstance(parsed, dict):
+            if isinstance(parsed, dict) and _is_live_post_wave_input(parsed):
                 discovered.append(parsed)
     if candidates:
         for item in candidates:
-            if isinstance(item, Mapping):
+            if isinstance(item, Mapping) and _is_live_post_wave_input(item):
                 discovered.append(dict(item))
 
     verdicts: list[dict[str, Any]] = []
@@ -2988,8 +3054,32 @@ def run_post_wave_consolidation(
     deadline = time.monotonic() + effective_budget
     budget_exhausted = False
 
+    # Validate before creating any output. Otherwise a write to the default
+    # ops path can create a missing repo and Git may discover its parent.
+    repo_error = None
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        try:
+            root = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(10.0, remaining),
+                check=False,
+            )
+            if root.returncode:
+                repo_error = f"git rev-parse failed: {root.stderr.strip()}"
+            elif Path(root.stdout.rstrip("\r\n")).resolve() != repo_path.resolve():
+                repo_error = f"Not a Git worktree root: {repo_path}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            repo_error = f"git rev-parse failed: {exc}"
+
     def _run_stage(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         nonlocal budget_exhausted
+        if repo_error:
+            return {"status": "error", "skipped": True, "error": repo_error, "elapsed_ms": 0.0}
         if (deadline - time.monotonic()) <= 0.0:
             budget_exhausted = True
             return {"status": "budget_exhausted", "skipped": True, "elapsed_ms": 0.0}
@@ -3020,6 +3110,8 @@ def run_post_wave_consolidation(
     stage3 = _run_stage(
         lambda: _stage3_worktree_and_blood_prune(
             repo_path,
+            ops_path=ops_path,
+            wave_id=wave_id,
             dry_run=dry_run,
             blood_bin=blood_bin,
             deadline=deadline,
@@ -3042,30 +3134,44 @@ def run_post_wave_consolidation(
         "evolution_firewall": stage4,
     }
 
-    if not dry_run:
+    budget_exhausted = budget_exhausted or time.monotonic() >= deadline
+    all_stages_ok = not budget_exhausted and all(s.get("status") == "ok" for s in stages.values())
+    if repo_error:
+        top_status = "error"
+    elif budget_exhausted:
+        top_status = "budget_exhausted"
+    else:
+        top_status = "ok" if all_stages_ok else "partial_error"
+
+    persist = not dry_run and not repo_error and remaining > 0
+    if persist:
         from fractalpus.smartscripts.recorder import emit_capability_ledger_event
 
         ledger_path = ops_path / "capability_ledger.jsonl"
         history_path = ops_path / "consolidation" / "organ_effectiveness_history.jsonl"
         ts_utc = _utc_now_iso()
 
-        organ_specs = [
-            ("sleep_engine", "ok" if not budget_exhausted else "budget_exhausted", wall_clock_ms),
-            ("close_wave", "ok" if not budget_exhausted else "budget_exhausted", wall_clock_ms),
-            ("trajectory_distillation", stage1.get("status", "error"), stage1.get("elapsed_ms", 0.001)),
-            ("routing_calibration", stage2.get("status", "error"), stage2.get("elapsed_ms", 0.001)),
-            ("worktree_and_blood_prune", stage3.get("status", "error"), stage3.get("elapsed_ms", 0.001)),
-            ("evolution_firewall", stage4.get("status", "error"), stage4.get("elapsed_ms", 0.001)),
-        ]
-        for organ_id, st_status, st_elapsed in organ_specs:
-            if st_status == "budget_exhausted":
+        # Count the actual output of each stage. Runtime measures cost, and
+        # scanning inputs or writing an empty posterior is not a benefit.
+        outcomes = {
+            "trajectory_distillation": {"skills_activated": stage1.get("activated_count", 0)},
+            "routing_calibration": {
+                "samples_ingested": stage2.get("samples_ingested", 0) if stage2.get("written") else 0,
+            },
+            "worktree_and_blood_prune": {"worktrees_pruned": len(stage3.get("pruned_worktrees", []))},
+            "evolution_firewall": {"candidates_evaluated": stage4.get("evaluated_count", 0)},
+        }
+        outcomes["sleep_engine"] = {
+            key: count for result in outcomes.values() for key, count in result.items() if count > 0
+        }
+        engine = {"status": top_status, "elapsed_ms": wall_clock_ms}
+        for organ_id, stage in {"sleep_engine": engine, **stages}.items():
+            if stage.get("skipped"):
                 continue
-            elapsed_val = max(0.001, float(st_elapsed or 0.001))
             detail = {
                 "wave_id": str(wave_id),
-                "elapsed_ms": elapsed_val,
-                "saved_ms": max(0.001, round(elapsed_val, 3)),
-                "status": str(st_status),
+                "elapsed_ms": stage["elapsed_ms"],
+                "status": stage["status"],
             }
             emit_capability_ledger_event(
                 ledger_path,
@@ -3074,14 +3180,15 @@ def run_post_wave_consolidation(
                 kind="organ",
                 detail=detail,
             )
-            effective = st_status == "ok"
+            effective = all_stages_ok and any(n > 0 for n in outcomes[organ_id].values())
+            benefit = outcomes[organ_id] if effective else {}
             if effective:
                 emit_capability_ledger_event(
                     ledger_path,
                     capability_id=organ_id,
                     state="effective",
                     kind="organ",
-                    detail=detail,
+                    detail={**detail, "measured_benefit": benefit},
                 )
             _append_jsonl_line(
                 history_path,
@@ -3092,21 +3199,11 @@ def run_post_wave_consolidation(
                     "organ_id": organ_id,
                     "invoked": 1,
                     "effective": 1 if effective else 0,
-                    "measured_benefit": {
-                        "saved_ms": round(elapsed_val, 3) if effective else 0.0,
-                        "tokens_saved": 0,
-                        "usd_saved": 0.0,
-                    },
+                    "measured_benefit": benefit,
                     "verdict": "EFFECTIVE" if effective else "INEFFECTIVE_SHELFWARE",
                 },
             )
 
-    all_stages_ok = all(s.get("status") == "ok" for s in stages.values())
-    top_status = (
-        "budget_exhausted"
-        if budget_exhausted
-        else ("ok" if all_stages_ok else "partial_error")
-    )
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": top_status,
@@ -3121,9 +3218,11 @@ def run_post_wave_consolidation(
         "stages": stages,
         "all_stages_ok": all_stages_ok,
     }
+    if repo_error:
+        receipt["error"] = repo_error
     receipt["receipt_sha256"] = _sha256_canonical(receipt)
 
-    if not dry_run:
+    if persist:
         safe_wave = _slugify(str(wave_id), max_len=48)
         receipt_path = ops_path / "consolidation" / f"post_wave_{safe_wave}_receipt.json"
         _atomic_write_json(receipt_path, receipt)

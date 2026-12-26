@@ -129,6 +129,97 @@ def test_does_not_flag_organ_with_zero_effective_in_only_one_wave(tmp_path: Path
     assert result["compost_ids"] == []
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"effective": 0, "elapsed_ms": 1},
+        {"effective_count": 0, "measured_benefit": {"saved_ms": 20}},
+        {"detail": {"effective": 0, "saved_ms": 20}},
+        {"detail": {"elapsed_ms": 1}},
+        {"measured_benefit": {"duration_ms": 1}},
+        {"state": "verified", "detail": {"saved_ms": 20}},
+    ],
+)
+def test_ledger_cannot_infer_effectiveness_from_zero_or_execution_cost(
+    tmp_path: Path, fields: dict[str, Any],
+) -> None:
+    _write_jsonl(
+        tmp_path / "capability_ledger.jsonl",
+        [
+            {
+                "capability_id": "organ:router",
+                "wave_id": wave,
+                "provenance": "live_execution",
+                "state": "effective",
+                "invoked": 1,
+                **fields,
+            }
+            for wave in ("wave-1", "wave-2")
+        ],
+    )
+    report = detect_borax_shelfware_organs(tmp_path, organ_ids=["router"])
+    assert report["compost_ids"] == ["router"]
+    assert report["shelfware_organs"][0]["total_invoked"] == 2
+    assert report["shelfware_organs"][0]["total_effective"] == 0
+
+
+def test_observed_sleep_outcome_breaks_zero_wave_streak(tmp_path: Path) -> None:
+    _write_jsonl(
+        tmp_path / "consolidation" / "organ_effectiveness_history.jsonl",
+        [
+            {"organ_id": "routing_calibration", "wave_id": "wave-1", "effective": 0},
+            {
+                "organ_id": "routing_calibration", "wave_id": "wave-2", "effective": 1,
+                "measured_benefit": {"samples_ingested": 5},
+            },
+        ],
+    )
+    report = detect_borax_shelfware_organs(tmp_path, organ_ids=["routing_calibration"])
+    assert report["waves_observed"] == ["wave-1", "wave-2"]
+    assert report["compost_ids"] == []
+
+
+@pytest.mark.parametrize(
+    "waves, timestamps",
+    [
+        (("wave-9", "wave-10", "wave-11"), (None, None, None)),
+        (
+            ("zeta", "beta", "alpha"),
+            ("2026-04-01T06:00:00+06:00", "2026-04-01T01:00:00Z", "2026-04-01T02:00:00Z"),
+        ),
+    ],
+)
+def test_old_positive_ledger_entry_precedes_two_newer_zero_waves_across_sources(
+    tmp_path: Path, waves: tuple[str, ...], timestamps: tuple[str | None, ...],
+) -> None:
+    _write_jsonl(
+        tmp_path / "capability_ledger.jsonl",
+        [{
+            "capability_id": "organ:router", "wave_id": waves[0], "timestamp_utc": timestamps[0],
+            "provenance": "live_execution", "state": "effective", "detail": {"saved_ms": 12},
+        }],
+    )
+    _write_jsonl(
+        tmp_path / "consolidation" / "organ_release_history.jsonl",
+        [{
+            "organ_id": "router", "release_tag": waves[1], "timestamp_utc": timestamps[1],
+            "invoked": 1, "effective": 0,
+        }],
+    )
+    _write_jsonl(
+        tmp_path / "consolidation" / "organ_effectiveness_history.jsonl",
+        [{
+            "organ_id": "router", "wave_id": waves[2], "timestamp_utc": timestamps[2],
+            "invoked": 1, "effective": 1, "measured_benefit": {"elapsed_ms": 1},
+        }],
+    )
+    report = detect_borax_shelfware_organs(tmp_path, organ_ids=["router"])
+    assert report["waves_observed"] == list(waves)
+    assert report["compost_ids"] == ["router"]
+    assert report["shelfware_organs"][0]["consecutive_zero_effective_waves"] == 2
+    assert report["shelfware_organs"][0]["total_effective"] == 1
+
+
 def test_recovered_organ_with_positive_effective_in_third_wave_is_not_flagged(
     tmp_path: Path,
 ) -> None:
@@ -235,6 +326,7 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
             {
                 "organ_id": "synth_ledger_effective",
                 "state": "effective",
+                "provenance": "live_execution",
                 "detail": {"wave_id": "wave-1", "saved_ms": 42.5},
             },
             {

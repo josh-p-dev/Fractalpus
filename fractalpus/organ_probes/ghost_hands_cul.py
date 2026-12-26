@@ -112,9 +112,6 @@ def dogfood_ghost_hands_cul(
                 else "TierPolicy dogfood assertions failed."
             ),
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 1500.0 if ok else 0.01,
-            "tokens_saved": 500 if ok else 0,
-            "usd_saved": 0.004 if ok else 0.0,
             "evidence": evidence,
         }
     except Exception as exc:  # noqa: BLE001
@@ -123,9 +120,6 @@ def dogfood_ghost_hands_cul(
             "ok": False,
             "detail": f"TierPolicy dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.01,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
     finally:

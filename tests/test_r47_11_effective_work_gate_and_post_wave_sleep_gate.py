@@ -149,7 +149,7 @@ def test_effective_work_gate_fails_closed_when_one_organ_has_zero_effective(
     assert victim["verdict"] == "INEFFECTIVE_SHELFWARE"
     assert victim["levels"]["l5_effective_work"]["status"] == "fail"
 
-    # 2) Auto-enable via live ledger (require_effective_work=None, strict=True).
+    # 2) Strict mode enables the gate by default.
     auto_report = run_organ_activation_audit(
         repo_root=repo,
         strict=True,
@@ -158,20 +158,99 @@ def test_effective_work_gate_fails_closed_when_one_organ_has_zero_effective(
     )
     auto_gate = auto_report["effective_work_gate"]
     assert auto_gate["enabled"] is True
-    assert auto_gate["auto_enabled_reason"] == "live_capability_ledger"
+    assert auto_gate["auto_enabled_reason"] == "strict"
     assert auto_gate["passed"] is False
     assert auto_report["ok"] is False
     assert auto_report["exit_code"] != 0
     assert victim_id in auto_gate["failing_organs"]
 
-    # 3) Explicit require_effective_work=False disables the gate.
-    disabled_report = run_organ_activation_audit(
+    # 3) A false flag must not weaken strict mode.
+    strict_report = run_organ_activation_audit(
         repo_root=repo,
         strict=True,
         require_effective_work=False,
         include_downstream_init=False,
     )
-    assert disabled_report["effective_work_gate"]["enabled"] is False
+    assert strict_report["effective_work_gate"]["enabled"] is True
+    assert strict_report["effective_work_gate"]["passed"] is False
+    assert victim_id in strict_report["failing_organs"]
+
+
+def test_strict_gate_requires_live_evidence_even_on_a_fresh_repo(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path)
+    ledger = repo / ".ops" / "capability_ledger.jsonl"
+    organs = ["exorcist"]
+    missing = run_organ_activation_audit(
+        repo, organ_ids=organs, strict=True, include_downstream_init=False,
+    )
+    assert not ledger.exists()
+    assert missing["ok"] is False
+    assert missing["exit_code"] == 1
+    gate = missing["effective_work_gate"]
+    assert gate["enabled"] is True
+    assert gate["passed"] is False
+    assert gate["failing_organs"] == organs
+    explicit_false = run_organ_activation_audit(
+        repo, organ_ids=organs, strict=True, require_effective_work=False, include_downstream_init=False,
+    )
+    assert explicit_false["ok"] is False
+    assert explicit_false["effective_work_gate"]["passed"] is False
+    assert not ledger.exists()
+    _populate_healthy_ledger(ledger, organs)
+    healthy = run_organ_activation_audit(
+        repo, organ_ids=organs, strict=True, include_downstream_init=False,
+    )
+    assert healthy["ok"] is True
+    assert healthy["effective_work_gate"]["passed"] is True
+
+
+@pytest.mark.parametrize("provenance", [
+    PROVENANCE_SYNTHETIC, "dry_run", "fixture", None, {},
+    {"source": "fixture"}, {"source": PROVENANCE_LIVE, "dry_run": True},
+])
+def test_non_live_rows_never_enter_organ_counts(tmp_path: Path, provenance: Any) -> None:
+    ledger = tmp_path / "capability_ledger.jsonl"
+    rows = [
+        {"capability_id": "organ:exorcist", "state": state, "provenance": provenance,
+         "detail": {"saved_ms": 10}}
+        for state in ("invoked", "effective")
+    ]
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    summary = summarize_organ_effective_work(tmp_path, organ_ids=["exorcist"])
+    assert summary["total_records"] == 2
+    assert summary["live_records"] == 0
+    stats = summary["per_organ"]["exorcist"]
+    assert stats["invoked"] == stats["effective"] == stats["effective_with_benefit"] == 0
+    assert stats["passed"] is False
+
+
+@pytest.mark.parametrize(("state", "detail"), [
+    ("verified", {"saved_ms": 1}),
+    (None, {"saved_ms": 1}),
+    ("effective", {"elapsed_ms": 1}),
+    ("effective", {"duration_ms": 1}),
+    ("effective", {"tokens_saved": 0.1}),
+    ("effective", {"effective": 0, "saved_ms": 1}),
+    ("effective", {"estimated_benefit": {"saved_ms": 250}}),
+    ("effective", {"estimated": True, "saved_ms": 250}),
+    ("effective", {"estimated": True, "measured_benefit": {"saved_ms": 250}}),
+    ("effective", {"dogfood": True, "saved_ms": 250, "tokens_saved": 800, "usd_saved": 0.0024}),
+])
+def test_gate_requires_literal_effective_state_and_observed_savings(
+    tmp_path: Path, state: str | None, detail: dict[str, Any],
+) -> None:
+    ledger = tmp_path / "capability_ledger.jsonl"
+    _populate_healthy_ledger(ledger, ["exorcist"], skip_effective_for="exorcist")
+    row = {"capability_id": "organ:exorcist", "state": state, "stage": "effective",
+           "provenance": PROVENANCE_LIVE, "detail": detail}
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row) + "\n")
+    summary = summarize_organ_effective_work(tmp_path, organ_ids=["exorcist"])
+    stats = summary["per_organ"]["exorcist"]
+    assert stats["invoked"] == 1
+    assert stats["effective"] == int(state == "effective")
+    assert stats["effective_with_benefit"] == 0
+    assert stats["passed"] is False
 
 
 def test_empty_benefit_theater_fails_closed(tmp_path: Path) -> None:
@@ -313,7 +392,7 @@ def test_summarize_both_schemas_corrupt_lines_and_missing_ledger(tmp_path: Path)
         stage="invoked",
         capability_id="organ_b",
         execution_id="exec-b-1",
-        provenance={"source": "test"},
+        provenance={"source": PROVENANCE_LIVE},
     )
     record_capability_event(
         repo,
@@ -321,6 +400,7 @@ def test_summarize_both_schemas_corrupt_lines_and_missing_ledger(tmp_path: Path)
         capability_id="organ:organ_b",
         execution_id="exec-b-1",
         provenance={
+            "source": PROVENANCE_LIVE,
             "elapsed_ms": 7.5,
             "saved_tokens": 250,
             "cost_saved_usd": 0.02,
@@ -331,7 +411,7 @@ def test_summarize_both_schemas_corrupt_lines_and_missing_ledger(tmp_path: Path)
         stage="effective",
         capability_id="organ_b",
         execution_id="exec-b-2",
-        provenance={"saved_usd": 0.03},
+        provenance={"source": PROVENANCE_LIVE, "saved_usd": 0.03},
     )
 
     # Append blank lines, malformed JSON, and non-dict JSON lines.
@@ -354,7 +434,7 @@ def test_summarize_both_schemas_corrupt_lines_and_missing_ledger(tmp_path: Path)
     assert summary["failing_organs"] == []
 
     a = summary["per_organ"]["organ_a"]
-    assert a["invoked"] == 2
+    assert a["invoked"] == 1
     assert a["effective"] == 1
     assert a["effective_with_benefit"] == 1
     assert a["measured_benefit"]["saved_ms"] == pytest.approx(15.25)
@@ -366,7 +446,7 @@ def test_summarize_both_schemas_corrupt_lines_and_missing_ledger(tmp_path: Path)
     assert b["invoked"] == 1
     assert b["effective"] == 2
     assert b["effective_with_benefit"] == 2
-    assert b["measured_benefit"]["elapsed_ms"] == pytest.approx(7.5)
+    assert "elapsed_ms" not in b["measured_benefit"]
     assert b["measured_benefit"]["tokens_saved"] == 250
     assert b["measured_benefit"]["usd_saved"] == pytest.approx(0.05)
     assert b["passed"] is True
@@ -437,7 +517,17 @@ def test_default_audit_is_read_only_and_wave_history_is_append_only(
     assert seen_waves == {"w-test-1", "w-test-2"}
 
 
-def test_cli_verify_effective_dogfood_json() -> None:
+def test_holdout_dogfood_exposes_cost_without_claiming_static_savings(tmp_path: Path) -> None:
+    from fractalpus.organ_probes.holdout_arena_shift_budgets import dogfood_holdout_arena_shift_budgets
+
+    result = dogfood_holdout_arena_shift_budgets(tmp_path, REPO_ROOT, _load_shipped_config())
+    assert result["ok"] is True
+    assert result["elapsed_ms"] > 0
+    assert result["evidence"]["dirty_contamination_hits"] > 0
+    assert {"saved_ms", "tokens_saved", "usd_saved"}.isdisjoint(result)
+
+
+def test_cli_dogfood_reports_smoke_success_without_fabricating_savings() -> None:
     proc = subprocess.run(
         [
             sys.executable,
@@ -453,26 +543,25 @@ def test_cli_verify_effective_dogfood_json() -> None:
         timeout=240,  # Windows full-tree AST scan in subpackage_wiring_coverage takes ~73s (total ~108s)
         check=False,
     )
-    assert proc.returncode == 0, (
-        f"--verify-effective-dogfood failed (rc={proc.returncode}):\n"
-        f"stderr={proc.stderr}\nstdout={proc.stdout[:1000]}"
-    )
+    # The bundled probes exercise real code, but have no measured savings baseline.
+    assert proc.returncode == 1, proc.stderr
     payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    assert payload["exit_code"] == 0
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 1
     assert payload["dogfood_failures"] == []
-    assert payload["unverified_organs"] == []
-
     core_organs = payload["core_organs"]
-    assert core_organs, "Expected non-empty core_organs list."
-    per_organ = payload["audit_report"]["effective_work_gate"]["per_organ"]
+    assert set(payload["unverified_organs"]) == set(core_organs)
+    assert "holdout_arena_shift_budgets" in core_organs
+    gate = payload["audit_report"]["effective_work_gate"]
+    assert gate["passed"] is False
     for oid in core_organs:
-        stats = per_organ[oid]
-        assert stats["invoked"] > 0, f"{oid}: invoked must be > 0"
-        assert stats["effective"] > 0, f"{oid}: effective must be > 0"
-        assert stats["effective_with_benefit"] > 0, (
-            f"{oid}: effective_with_benefit must be > 0"
-        )
+        result = payload["dogfood_results"][oid]
+        assert result["ok"] is True
+        assert result["elapsed_ms"] > 0
+        assert result["measured_benefit"] == {}
+        stats = gate["per_organ"][oid]
+        assert stats["invoked"] > 0
+        assert stats["effective"] == stats["effective_with_benefit"] == 0
 
 
 def _is_subprocess_argv_node(

@@ -126,9 +126,6 @@ def dogfood_auto_transmission(
                 else "Auto-transmission returned empty model or gear."
             ),
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 850.0 if ok else 0.01,
-            "tokens_saved": 400 if ok else 0,
-            "usd_saved": 0.003 if ok else 0.0,
             "evidence": evidence,
         }
     except Exception as exc:  # noqa: BLE001
@@ -137,9 +134,6 @@ def dogfood_auto_transmission(
             "ok": False,
             "detail": f"Auto-transmission dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.01,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
     finally:

@@ -180,16 +180,10 @@ def dogfood_holdout_arena_shift_budgets(
     if measured_ms <= 0.0:
         measured_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     elapsed_ms = max(0.01, measured_ms)
-    saved_ms = 250.0 if smoke_ok else 0.01
-    tokens_saved = 800 if smoke_ok else 0
-    usd_saved = round(tokens_saved * 0.000003, 6)
     return {
         "ok": smoke_ok,
         "detail": smoke_msg,
         "elapsed_ms": elapsed_ms,
-        "saved_ms": saved_ms,
-        "tokens_saved": tokens_saved,
-        "usd_saved": usd_saved,
         "evidence": dict(smoke_ev),
     }
 

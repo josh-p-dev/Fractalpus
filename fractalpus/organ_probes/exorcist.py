@@ -68,9 +68,6 @@ def dogfood_exorcist(
             "ok": False,
             "detail": f"Failed to import fractalpus.exorcist: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.01,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 
@@ -88,9 +85,6 @@ def dogfood_exorcist(
         elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 2))
         doc_count = len(packet.instruction_docs)
         ok = packet.schema_version == "1.0" and doc_count >= 1
-        saved_ms = max(1.0, round(doc_count * 120.0, 2)) if ok else 0.01
-        tokens_saved = doc_count * 450 if ok else 0
-        usd_saved = round(tokens_saved * 0.000003, 6)
         evidence: dict[str, Any] = {
             "dogfood": "exorcist.harvest_repo_evidence",
             "schema_version": packet.schema_version,
@@ -107,9 +101,6 @@ def dogfood_exorcist(
             "ok": ok,
             "detail": detail,
             "elapsed_ms": elapsed_ms,
-            "saved_ms": saved_ms,
-            "tokens_saved": tokens_saved,
-            "usd_saved": usd_saved,
             "evidence": evidence,
         }
     except Exception as exc:
@@ -118,9 +109,6 @@ def dogfood_exorcist(
             "ok": False,
             "detail": f"exorcist dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.01,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc), "elapsed_ms": elapsed_ms},
         }
 

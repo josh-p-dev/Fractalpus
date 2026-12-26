@@ -49,6 +49,8 @@ def _resolve_repo_and_ops(
     repo_root: pathlib.Path | str | None = None,
     ops_dir: pathlib.Path | str | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path]:
+    from fractalpus.supervisor.lifecycle import resolve_lifecycle_ops_dir
+
     raw_repo = repo_root if repo_root is not None else getattr(args, "repo_root", "")
     resolved_repo = (
         pathlib.Path(raw_repo).resolve()
@@ -56,12 +58,7 @@ def _resolve_repo_and_ops(
         else pathlib.Path.cwd().resolve()
     )
     raw_ops = ops_dir if ops_dir is not None else getattr(args, "ops_dir", "")
-    resolved_ops = (
-        pathlib.Path(raw_ops).resolve()
-        if str(raw_ops or "").strip()
-        else (resolved_repo / ".ops").resolve()
-    )
-    return resolved_repo, resolved_ops
+    return resolved_repo, resolve_lifecycle_ops_dir(resolved_repo, raw_ops)
 
 
 def run_post_wave_consolidation(
@@ -84,9 +81,6 @@ def run_post_wave_consolidation(
     if os.environ.get("FRACTALPUS_DISABLE_POST_WAVE_SLEEP", "").strip() == "1":
         return {"skipped": True, "reason": "FRACTALPUS_DISABLE_POST_WAVE_SLEEP=1", "ok": True}
 
-    resolved_repo, resolved_ops = _resolve_repo_and_ops(
-        args, repo_root=repo_root, ops_dir=ops_dir
-    )
     raw_wave = wave_id if wave_id is not None else getattr(args, "wave", "")
     resolved_wave = str(raw_wave or "").strip()
 
@@ -110,6 +104,9 @@ def run_post_wave_consolidation(
     try:
         from fractalpus.consolidation import sleep_engine
 
+        resolved_repo, resolved_ops = _resolve_repo_and_ops(
+            args, repo_root=repo_root, ops_dir=ops_dir
+        )
         return sleep_engine.run_post_wave_consolidation(
             resolved_repo,
             ops_dir=resolved_ops,

@@ -121,9 +121,6 @@ def dogfood_immune_guards_living_docs(
             "ok": False,
             "detail": "guard_universal_safety.py not found in sandbox/package/code root.",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.01,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"missing": "hooks/guard_universal_safety.py"},
         }
 
@@ -134,9 +131,6 @@ def dogfood_immune_guards_living_docs(
         "ok": bool(smoke_ok),
         "detail": smoke_msg,
         "elapsed_ms": elapsed_ms,
-        "saved_ms": 1200.0 if smoke_ok else 0.01,
-        "tokens_saved": 350 if smoke_ok else 0,
-        "usd_saved": 0.002 if smoke_ok else 0.0,
         "evidence": smoke_ev,
     }
 

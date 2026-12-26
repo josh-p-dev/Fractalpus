@@ -69,9 +69,6 @@ def dogfood_portals_skill_reflexes(
             "ok": False,
             "detail": f"Failed to import fractalpus.portal_composer: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 
@@ -84,7 +81,6 @@ def dogfood_portals_skill_reflexes(
         elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
         capsule_type = type(capsule).__name__
         ok = capsule is not None and capsule_type == "AutonomicReflexCapsule"
-        saved_ms = max(1.0, round(elapsed_ms * 8.0 + 15.0, 3))
         evidence: dict[str, Any] = {
             "capsule_type": capsule_type,
             "sandbox_root": str(sandbox_root),
@@ -98,9 +94,6 @@ def dogfood_portals_skill_reflexes(
             "ok": ok,
             "detail": detail,
             "elapsed_ms": elapsed_ms,
-            "saved_ms": saved_ms,
-            "tokens_saved": 250,
-            "usd_saved": 0.0,
             "evidence": evidence,
         }
     except Exception as exc:
@@ -109,9 +102,6 @@ def dogfood_portals_skill_reflexes(
             "ok": False,
             "detail": f"portals_skill_reflexes dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 

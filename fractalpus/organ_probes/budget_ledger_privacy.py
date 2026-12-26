@@ -80,9 +80,6 @@ def dogfood_budget_ledger_privacy(
             "ok": False,
             "detail": f"Failed to import fractalpus.budget.ledger: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 
@@ -106,7 +103,6 @@ def dogfood_budget_ledger_privacy(
             and receipt.actual_usd == 0.02
             and snap.spent_usd >= 0.02
         )
-        saved_ms = max(1.0, round(elapsed_ms * 10.0, 3))
         evidence: dict[str, Any] = {
             "db_path": str(db_path),
             "reserved_usd": 0.05,
@@ -125,9 +121,6 @@ def dogfood_budget_ledger_privacy(
             "ok": ok,
             "detail": detail,
             "elapsed_ms": elapsed_ms,
-            "saved_ms": saved_ms,
-            "tokens_saved": 0,
-            "usd_saved": unspent_delta,
             "evidence": evidence,
         }
     except Exception as exc:
@@ -136,9 +129,6 @@ def dogfood_budget_ledger_privacy(
             "ok": False,
             "detail": f"BudgetLedger dogfood raised {type(exc).__name__}: {exc}",
             "elapsed_ms": elapsed_ms,
-            "saved_ms": 0.0,
-            "tokens_saved": 0,
-            "usd_saved": 0.0,
             "evidence": {"error": str(exc)},
         }
 

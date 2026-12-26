@@ -22,6 +22,8 @@ from fractalpus.arena.native_pareto_oracle import (
     EvalConfig,
     NativeParetoOracle,
     PairedSubprocessHarness,
+    _parse_gnu_time_maxrss_mb,
+    _parse_trampoline_metrics,
     attest_native_pareto_verdict,
     record_on_leaderboard,
     verify_native_pareto_verdict,
@@ -462,3 +464,45 @@ def test_cli_end_to_end_subprocess_json(tmp_path: Path) -> None:
     assert len(payload["receipt_sha256"]) >= 64
     assert all(ch in "0123456789abcdef" for ch in payload["receipt_sha256"])
     assert payload["parity"]["total"] == 4
+
+
+def test_parse_gnu_time_maxrss_mb_clean_nonzero_and_malformed() -> None:
+    """GNU time -o parser handles clean, non-zero-exit, and malformed outputs."""
+    clean = _parse_gnu_time_maxrss_mb("FRACTALPUS_MAXRSS_KIB=14320\n")
+    assert clean is not None
+    assert abs(clean - (14320.0 / 1024.0)) < 1e-9
+
+    nonzero = _parse_gnu_time_maxrss_mb(
+        "Command exited with non-zero status 2\nFRACTALPUS_MAXRSS_KIB=14320\n"
+    )
+    assert nonzero is not None
+    assert abs(nonzero - (14320.0 / 1024.0)) < 1e-9
+
+    for bad in (
+        "",
+        "Command exited with non-zero status 1\n",
+        "FRACTALPUS_MAXRSS_KIB=0\n",
+        "FRACTALPUS_MAXRSS_KIB=-512\n",
+        "FRACTALPUS_MAXRSS_KIB=not_a_number\n",
+        "FRACTALPUS_MAXRSS_KIB=nan\n",
+    ):
+        assert _parse_gnu_time_maxrss_mb(bad) is None
+
+
+def test_parse_trampoline_metrics_valid_and_corrupt() -> None:
+    """Linux wait4 trampoline JSON parser extracts wall_ms/peak_ram_mb safely."""
+    wall_ms, peak_ram_mb = _parse_trampoline_metrics(
+        json.dumps({"wall_ms": 4.25, "maxrss_kib": 12288})
+    )
+    assert wall_ms == 4.25
+    assert peak_ram_mb == 12.0
+
+    for corrupt in (
+        "",
+        "{not valid json",
+        "[]",
+        json.dumps({"wall_ms": "bad", "maxrss_kib": 0}),
+        json.dumps({"wall_ms": -1.0, "maxrss_kib": -100}),
+        json.dumps({"wall_ms": True, "maxrss_kib": False}),
+    ):
+        assert _parse_trampoline_metrics(corrupt) == (None, None)

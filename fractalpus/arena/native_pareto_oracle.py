@@ -18,12 +18,15 @@ import argparse
 import ctypes
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import functools
 import hashlib
 import hmac
 import json
 import math
 import os
 from pathlib import Path
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -67,6 +70,20 @@ _EPS = 1e-9
 _BYTES_PER_MIB = 1024.0 * 1024.0
 _KIB_PER_MIB = 1024.0
 _JOB_EXTENDED_LIMIT_INFO_CLASS = 9
+_GNU_TIME_RSS_PREFIX = "FRACTALPUS_MAXRSS_KIB="
+_LINUX_WAIT4_TRAMPOLINE = (
+    "import json,os,subprocess,sys,time\n"
+    "mp=sys.argv[1];cmd=sys.argv[3:]\n"
+    "t0=time.perf_counter_ns()\n"
+    "p=subprocess.Popen(cmd)\n"
+    "_,st,ru=os.wait4(p.pid,0)\n"
+    "ms=(time.perf_counter_ns()-t0)/1_000_000.0\n"
+    "rc=os.waitstatus_to_exitcode(st)\n"
+    "p.returncode=rc\n"
+    "with open(mp,'w',encoding='utf-8') as fh:\n"
+    " json.dump({'wall_ms':ms,'maxrss_kib':int(ru.ru_maxrss)},fh)\n"
+    "raise SystemExit(rc if rc>=0 else 128+abs(rc))\n"
+)
 
 __all__ = (
     "EVALUATOR_ID",
@@ -502,11 +519,123 @@ def _drain_stream(stream: Any, bucket: list[bytes]) -> None:
             pass
 
 
-def _wait_posix_rusage(proc: subprocess.Popen[bytes], timeout_s: float) -> tuple[int, float | None, bool]:
-    timed_out = False
+def _parse_gnu_time_maxrss_mb(text: str) -> float | None:
+    """Parse ``FRACTALPUS_MAXRSS_KIB=<int>`` emitted by GNU ``time -o``."""
+    if not isinstance(text, str):
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(_GNU_TIME_RSS_PREFIX):
+            continue
+        raw = stripped[len(_GNU_TIME_RSS_PREFIX) :].strip()
+        try:
+            kib = float(raw)
+        except ValueError:
+            continue
+        if math.isfinite(kib) and kib > 0.0:
+            return kib / _KIB_PER_MIB
+    return None
+
+
+def _parse_trampoline_metrics(text: str) -> tuple[float | None, float | None]:
+    """Parse JSON wall_ms and peak_ram_mb from the Linux wait4 trampoline."""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(payload, Mapping):
+        return None, None
+    wall_ms: float | None = None
+    raw_wall = payload.get("wall_ms")
+    if isinstance(raw_wall, (int, float)) and not isinstance(raw_wall, bool):
+        val = float(raw_wall)
+        if math.isfinite(val) and val >= 0.0:
+            wall_ms = val
+    peak_ram_mb: float | None = None
+    raw_rss = payload.get("maxrss_kib")
+    if isinstance(raw_rss, (int, float)) and not isinstance(raw_rss, bool):
+        kib = float(raw_rss)
+        if math.isfinite(kib) and kib > 0.0:
+            peak_ram_mb = kib / _KIB_PER_MIB
+    return wall_ms, peak_ram_mb
+
+
+def _probe_gnu_time_exe(exe: str) -> bool:
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            probe_file = Path(tmp) / "probe_rss.txt"
+            subprocess.run(
+                [
+                    exe,
+                    "-o",
+                    str(probe_file),
+                    "-f",
+                    f"{_GNU_TIME_RSS_PREFIX}%M",
+                    "--",
+                    sys.executable,
+                    "-S",
+                    "-B",
+                    "-c",
+                    "pass",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            if not probe_file.is_file():
+                return False
+            text = probe_file.read_text(encoding="utf-8", errors="replace")
+            return _parse_gnu_time_maxrss_mb(text) is not None
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _find_gnu_time() -> str | None:
+    """Locate and probe GNU ``time`` supporting ``-o`` and ``-f %M`` on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    candidates: list[str] = []
+    which_time = shutil.which("time")
+    if which_time:
+        candidates.append(which_time)
+    if "/usr/bin/time" not in candidates and os.path.isfile("/usr/bin/time"):
+        candidates.append("/usr/bin/time")
+    for exe in candidates:
+        if _probe_gnu_time_exe(exe):
+            return exe
+    return None
+
+
+def _kill_posix_proc(proc: subprocess.Popen[bytes], *, kill_pg: bool) -> None:
+    if kill_pg and hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _wait_posix_rusage(
+    proc: subprocess.Popen[bytes],
+    timeout_s: float,
+    *,
+    kill_pg: bool = False,
+) -> tuple[int, float | None, bool]:
+    timed_out_ev = threading.Event()
     peak_ram_mb: float | None = None
     exit_code = -1
-    timer = threading.Timer(timeout_s, proc.kill)
+
+    def _on_timeout() -> None:
+        timed_out_ev.set()
+        _kill_posix_proc(proc, kill_pg=kill_pg)
+
+    timer = threading.Timer(timeout_s, _on_timeout)
     timer.start()
     try:
         _, status, rusage = os.wait4(proc.pid, 0)
@@ -519,17 +648,18 @@ def _wait_posix_rusage(proc: subprocess.Popen[bytes], timeout_s: float) -> tuple
             peak_ram_mb = maxrss / divisor
     except Exception:
         timer.cancel()
-        timed_out = True
-    return exit_code, peak_ram_mb, timed_out
+        timed_out_ev.set()
+    return exit_code, peak_ram_mb, timed_out_ev.is_set()
 
 
-def _run_posix_subprocess(
+def _exec_posix_wait4(
     cmd: Sequence[str],
     *,
     cwd: Path,
     stdin_bytes: bytes,
     env: Mapping[str, str],
     timeout_s: float,
+    start_new_session: bool = False,
 ) -> SubprocessResult:
     t0 = time.perf_counter_ns()
     proc = subprocess.Popen(
@@ -539,6 +669,7 @@ def _run_posix_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=dict(env),
+        start_new_session=start_new_session,
     )
     out_buf: list[bytes] = []
     err_buf: list[bytes] = []
@@ -553,7 +684,9 @@ def _run_posix_subprocess(
             proc.stdin.close()
         except OSError:
             pass
-    exit_code, peak_ram_mb, timed_out = _wait_posix_rusage(proc, timeout_s)
+    exit_code, peak_ram_mb, timed_out = _wait_posix_rusage(
+        proc, timeout_s, kill_pg=start_new_session
+    )
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
     wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
@@ -566,6 +699,91 @@ def _run_posix_subprocess(
         wall_ms=wall_ms,
         peak_ram_mb=peak_ram_mb,
         timed_out=timed_out,
+    )
+
+
+def _run_linux_isolated_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    stdin_bytes: bytes,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> SubprocessResult:
+    """Double-exec on Linux so child ru_maxrss does not inherit parent pytest RSS."""
+    gnu_time = _find_gnu_time()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        metrics_file = Path(tmp) / "metrics.out"
+        if gnu_time is not None:
+            wrapped = [
+                gnu_time,
+                "-o",
+                str(metrics_file),
+                "-f",
+                f"{_GNU_TIME_RSS_PREFIX}%M",
+                "--",
+                *cmd,
+            ]
+        else:
+            wrapped = [
+                sys.executable,
+                "-S",
+                "-B",
+                "-c",
+                _LINUX_WAIT4_TRAMPOLINE,
+                str(metrics_file),
+                "--",
+                *cmd,
+            ]
+        res = _exec_posix_wait4(
+            wrapped,
+            cwd=cwd,
+            stdin_bytes=stdin_bytes,
+            env=env,
+            timeout_s=timeout_s,
+            start_new_session=True,
+        )
+        text = (
+            metrics_file.read_text(encoding="utf-8", errors="replace")
+            if metrics_file.is_file()
+            else ""
+        )
+    if gnu_time is not None:
+        parsed_ram = _parse_gnu_time_maxrss_mb(text)
+        return replace(
+            res,
+            peak_ram_mb=parsed_ram if parsed_ram is not None else res.peak_ram_mb,
+        )
+    inner_wall, parsed_ram = _parse_trampoline_metrics(text)
+    return replace(
+        res,
+        wall_ms=inner_wall if inner_wall is not None else res.wall_ms,
+        peak_ram_mb=parsed_ram if parsed_ram is not None else res.peak_ram_mb,
+    )
+
+
+def _run_posix_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    stdin_bytes: bytes,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> SubprocessResult:
+    if sys.platform.startswith("linux"):
+        return _run_linux_isolated_subprocess(
+            cmd,
+            cwd=cwd,
+            stdin_bytes=stdin_bytes,
+            env=env,
+            timeout_s=timeout_s,
+        )
+    return _exec_posix_wait4(
+        cmd,
+        cwd=cwd,
+        stdin_bytes=stdin_bytes,
+        env=env,
+        timeout_s=timeout_s,
     )
 
 

@@ -1,0 +1,235 @@
+/// Tests for `wire_mesh.capability_ledger` (`#2413`, Epic `#2405`).
+namespace wire_mesh.capability_ledger_tests;
+
+priv fn make_event(
+    organ: str,
+    status: str,
+    tokens: i64,
+    ms: f64,
+    ts: str,
+    detail: str,
+) -> wire_mesh.capability_ledger.CapabilityEvent {
+    wire_mesh.capability_ledger.CapabilityEvent {
+        organ: organ.clone(),
+        status: status.clone(),
+        tokens_saved_est: tokens,
+        ms_saved: ms,
+        timestamp_utc: ts.clone(),
+        detail: detail.clone(),
+    }
+}
+
+test "serialize_event_jsonl escapes quotes, backslashes, newlines, and tabs" {
+    provide { std.sys.Host } {
+        let ev = make_event(
+            "jev_vision",
+            "effective",
+            1250i64,
+            4.5,
+            "2026-12-26T00:00:00Z",
+            "line1\nline2\t\"quoted\"\\slash",
+        )
+        let line: str = wire_mesh.capability_ledger.serialize_event_jsonl(ev)?
+        assert !line.contains("\n")
+        assert !line.contains("\r")
+        assert line.contains("\\n")
+        assert line.contains("\\t")
+        assert line.contains("\\\"quoted\\\"")
+        assert line.contains("\\\\slash")
+        assert line.contains("\"organ\":\"jev_vision\"")
+        assert line.contains("\"status\":\"effective\"")
+        assert line.contains("\"tokens_saved_est\":1250")
+
+        // Verify round-trip via decode_secure_map
+        let summary = wire_mesh.capability_ledger.rollup_jsonl_text(line)?
+        assert summary.total_events == 1u64
+        assert summary.effective == 1u64
+        assert summary.tokens_saved_est == 1250i64
+        assert summary.ms_saved == 4.5
+        assert summary.organs.len() == 1u64
+        assert summary.organs[0u64].organ == "jev_vision"
+    }
+}
+
+test "serialize_event_jsonl rejects invalid status and empty organ fail-closed" {
+    let bogus = make_event("bus_comms", "bogus", 10i64, 1.0, "2026-12-26T00:00:00Z", "bad status")
+    let r_bogus = try wire_mesh.capability_ledger.serialize_event_jsonl(bogus)
+    assert r_bogus.is_err()
+    match r_bogus {
+        .Err(err) => {
+            assert err is .InvalidStatus { .. }
+        },
+        .Ok(_) => assert false,
+    }
+
+    let empty_status = make_event("bus_comms", "", 10i64, 1.0, "2026-12-26T00:00:00Z", "empty status")
+    let r_empty_status = try wire_mesh.capability_ledger.serialize_event_jsonl(empty_status)
+    assert r_empty_status.is_err()
+    match r_empty_status {
+        .Err(err) => {
+            assert err is .InvalidStatus { .. }
+        },
+        .Ok(_) => assert false,
+    }
+
+    let empty_organ = make_event("   \t  ", "invoked", 10i64, 1.0, "2026-12-26T00:00:00Z", "empty organ")
+    let r_empty_organ = try wire_mesh.capability_ledger.serialize_event_jsonl(empty_organ)
+    assert r_empty_organ.is_err()
+    match r_empty_organ {
+        .Err(err) => {
+            assert err is .InvalidOrgan { .. }
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "append_event and rollup_ledger round-trip with TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cap_ledger_rt_")?
+        let ledger_path = std.path.join(tmp.path(), "nested/dir/capability_ledger.jsonl")
+
+        let res: Result<(), wire_mesh.capability_ledger.LedgerError> = try {
+            // Missing file returns empty summary
+            let empty_sum = wire_mesh.capability_ledger.rollup_ledger(ledger_path)?
+            assert empty_sum.total_events == 0u64
+            assert empty_sum.organs.is_empty()
+
+            wire_mesh.capability_ledger.append_event(
+                ledger_path,
+                make_event("z_organ", "available", 10i64, 0.25, "2026-12-26T00:00:01Z", "seen"),
+            )?
+            wire_mesh.capability_ledger.append_event(
+                ledger_path,
+                make_event("a_organ", "enabled", 20i64, 0.5, "2026-12-26T00:00:02Z", "on"),
+            )?
+            wire_mesh.capability_ledger.append_event(
+                ledger_path,
+                make_event("a_organ", "invoked", 100i64, 1.25, "2026-12-26T00:00:03Z", "run"),
+            )?
+            wire_mesh.capability_ledger.append_event(
+                ledger_path,
+                make_event("z_organ", "effective", 500i64, 3.0, "2026-12-26T00:00:04Z", "hit"),
+            )?
+
+            let sum = wire_mesh.capability_ledger.rollup_ledger(ledger_path)?
+            assert sum.total_events == 4u64
+            assert sum.available == 1u64
+            assert sum.enabled == 1u64
+            assert sum.invoked == 1u64
+            assert sum.effective == 1u64
+            assert sum.tokens_saved_est == 630i64
+            assert sum.ms_saved == 5.0
+            assert sum.organs.len() == 2u64
+
+            // Deterministic sort order: a_organ before z_organ
+            assert sum.organs[0u64].organ == "a_organ"
+            assert sum.organs[0u64].enabled == 1u64
+            assert sum.organs[0u64].invoked == 1u64
+            assert sum.organs[0u64].tokens_saved_est == 120i64
+            assert sum.organs[0u64].ms_saved == 1.75
+
+            assert sum.organs[1u64].organ == "z_organ"
+            assert sum.organs[1u64].available == 1u64
+            assert sum.organs[1u64].effective == 1u64
+            assert sum.organs[1u64].tokens_saved_est == 510i64
+            assert sum.organs[1u64].ms_saved == 3.25
+        }
+        tmp.close_quiet()
+        res?
+    }
+}
+
+test "rollup_jsonl_text skips blank lines, sorts organs, and supports Python alias keys" {
+    provide { std.sys.Host } {
+        let content = "\n   \n{\"capability_id\":\"wire_mesh\",\"state\":\"effective\",\"tokens_saved_est\":300,\"ms_saved\":2.5}\n\t\n{\"organ\":\"alpha\",\"status\":\"available\",\"tokens_saved_est\":5,\"ms_saved\":0.5}\n{\"capability_id\":\"wire_mesh\",\"state\":\"invoked\",\"tokens_saved_est\":50,\"ms_saved\":1.0}\n\n"
+        let sum = wire_mesh.capability_ledger.rollup_jsonl_text(content)?
+        assert sum.total_events == 3u64
+        assert sum.available == 1u64
+        assert sum.invoked == 1u64
+        assert sum.effective == 1u64
+        assert sum.tokens_saved_est == 355i64
+        assert sum.ms_saved == 4.0
+        assert sum.organs.len() == 2u64
+        assert sum.organs[0u64].organ == "alpha"
+        assert sum.organs[1u64].organ == "wire_mesh"
+        assert sum.organs[1u64].invoked == 1u64
+        assert sum.organs[1u64].effective == 1u64
+    }
+}
+
+test "rollup_jsonl_text fails closed on malformed JSONL and invalid status" {
+    provide { std.sys.Host } {
+        let bad_json = "{\"organ\":\"alpha\",\"status\":\"available\"}\n{not valid json\n"
+        let r1 = try wire_mesh.capability_ledger.rollup_jsonl_text(bad_json)
+        assert r1.is_err()
+        match r1 {
+            .Err(err) => {
+                assert err is .MalformedJsonl { line: 2u64, .. }
+            },
+            .Ok(_) => assert false,
+        }
+
+        let bad_status = "{\"organ\":\"alpha\",\"status\":\"unknown_state\"}\n"
+        let r2 = try wire_mesh.capability_ledger.rollup_jsonl_text(bad_status)
+        assert r2.is_err()
+        match r2 {
+            .Err(err) => {
+                assert err is .InvalidStatus { .. }
+            },
+            .Ok(_) => assert false,
+        }
+
+        let missing_organ = "{\"status\":\"available\"}\n"
+        let r3 = try wire_mesh.capability_ledger.rollup_jsonl_text(missing_organ)
+        assert r3.is_err()
+        match r3 {
+            .Err(err) => {
+                assert err is .MalformedJsonl { line: 1u64, .. }
+            },
+            .Ok(_) => assert false,
+        }
+
+        let empty_organ = "{\"organ\":\"   \",\"status\":\"available\"}\n"
+        let r4 = try wire_mesh.capability_ledger.rollup_jsonl_text(empty_organ)
+        assert r4.is_err()
+        match r4 {
+            .Err(err) => {
+                assert err is .InvalidOrgan { .. }
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "rollup_jsonl_text sub-millisecond timing benchmark" {
+    provide { std.sys.Host } {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        for i in 0u64..20u64 {
+            let organ = if (i % 2u64) == 0u64 { "organ_a" } else { "organ_b" }
+            let status = match i % 4u64 {
+                0u64 => "available",
+                1u64 => "enabled",
+                2u64 => "invoked",
+                _ => "effective",
+            }
+            buf.push_str("{\"organ\":\"${organ}\",\"status\":\"${status}\",\"tokens_saved_est\":100,\"ms_saved\":1.0}\n")
+        }
+        let payload: str = std.bytes.Bytes.into_str(move buf) ?? ""
+
+        // Warmup
+        let _w = wire_mesh.capability_ledger.rollup_jsonl_text(payload)?
+
+        let runs: u64 = 10u64
+        let t0: u64 = std.sys.Clock.now()
+        for _r in 0u64..runs {
+            let s = wire_mesh.capability_ledger.rollup_jsonl_text(payload)?
+            assert s.total_events == 20u64
+        }
+        let t1: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        let avg_ns: u64 = elapsed_ns / runs
+        let avg_us: u64 = avg_ns / 1000u64
+        std.sys.Stdio.eprintln("bench rollup_jsonl_text (20 events): avg=${avg_us}us (${avg_ns}ns) over ${runs} runs")
+        assert avg_ns < 500000u64
+    }
+}

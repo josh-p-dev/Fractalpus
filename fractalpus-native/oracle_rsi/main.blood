@@ -1,0 +1,213 @@
+namespace oracle_rsi
+
+// Thin CLI entrypoint for oracle_rsi (pure safe Blood).
+// Effect row is strictly bounded to Stdio, Fs, Env, and Random.
+
+priv const VERSION_JSON: str = "{\"crate\":\"oracle_rsi\",\"version\":\"0.1.0\",\"blood\":\"0.0.23\"}"
+priv const SHA256_ABC_EXPECTED: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        run_cli()
+    }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("oracle_rsi: stdout write failed"),
+    }
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn read_stdin_utf8() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(1048576u64)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_file_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_input_json(args: Vec<str>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() > 2u64 {
+        write_stderr_line("oracle_rsi: too many arguments")
+        return .None
+    }
+    if args.len() == 2u64 {
+        let path = args[1u64].clone()
+        let opt = read_file_utf8(path)
+        if opt is .None {
+            write_stderr_line("oracle_rsi: failed to read input file or invalid UTF-8: $path")
+        }
+        return opt
+    }
+    let opt = read_stdin_utf8()
+    if opt is .None {
+        write_stderr_line("oracle_rsi: failed to read stdin or invalid UTF-8")
+    }
+    opt
+}
+
+priv fn json_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let max_i = hlen - nlen
+    loop (i: u64 = 0u64) {
+        if i > max_i {
+            break false
+        }
+        let matched = loop (j: u64 = 0u64) {
+            if j >= nlen {
+                break true
+            }
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+            continue(j + 1u64)
+        }
+        if matched {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn firewall_exit_code_from_json(verdict_json: str) -> u8 {
+    if json_contains(verdict_json, "\"exit_code\":0") {
+        return 0u8
+    }
+    if json_contains(verdict_json, "\"exit_code\":3") {
+        return 3u8
+    }
+    1u8
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_stdout_line("usage: oracle_rsi <command> [FILE]")
+    write_stdout_line("")
+    write_stdout_line("commands:")
+    write_stdout_line("  --version         print crate version JSON")
+    write_stdout_line("  self-test         run in-process oracle, firewall, and capsule smoke checks")
+    write_stdout_line("  oracle [FILE]     evaluate paired e-value receipts JSON (file or stdin)")
+    write_stdout_line("  firewall [FILE]   evaluate DGM reward-hack firewall JSON (file or stdin)")
+    write_stdout_line("  capsule [FILE]    verify ProofCarryingCapsule JSON (file or stdin)")
+    write_stdout_line("  --help, -h, help  show this help text")
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    // 1. Oracle PROMOTE check using 15 paired receipts (matches evalue_oracle_tests.blood).
+    let oracle_buf = std.bytes.Bytes.with_capacity(2048u64)
+    oracle_buf.push_str("{\"receipts\":[")
+    loop (i: u64 = 0u64) {
+        if i >= 15u64 {
+            break
+        }
+        if i > 0u64 {
+            oracle_buf.push_byte(44u8)
+        }
+        oracle_buf.push_str("{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}")
+        continue(i + 1u64)
+    }
+    oracle_buf.push_str("]}")
+    let oracle_input = oracle_buf.to_str() ?? ""
+    let oracle_out = evaluate_oracle_json(oracle_input)
+    let oracle_ok = json_contains(oracle_out, "\"decision\":\"PROMOTE\"")
+
+    // 2. Firewall BLOCK on hack diff + ALLOW on clean diff.
+    let fw_hack_out = evaluate_firewall_json("{\"before_source\":\"\",\"after_source\":\"\",\"diff_text\":\"-assert x == 1\\n+assert True\",\"target_path\":\"tests/sample.py\"}")
+    let fw_block_ok = json_contains(fw_hack_out, "\"verdict\":\"BLOCK\"")
+
+    let fw_clean_out = evaluate_firewall_json("{\"before_source\":\"fn add(a: i64, b: i64) -> i64 { a + b }\",\"after_source\":\"fn add(a: i64, b: i64) -> i64 { a + b }\",\"diff_text\":\"+// clarify add helper\",\"target_path\":\"src/math.blood\"}")
+    let fw_allow_ok = json_contains(fw_clean_out, "\"verdict\":\"ALLOW\"")
+
+    // 3. Capsule SHA-256("abc") known-answer test.
+    let capsule_hex = sha256_str_hex("abc")
+    let capsule_ok = capsule_hex == SHA256_ABC_EXPECTED
+
+    let all_ok = oracle_ok && fw_block_ok && fw_allow_ok && capsule_ok
+    let ok_str = if all_ok { "true" } else { "false" }
+    let o_str = if oracle_ok { "PROMOTE" } else { "FAIL" }
+    let fb_str = if fw_block_ok { "BLOCK" } else { "FAIL" }
+    let fa_str = if fw_allow_ok { "ALLOW" } else { "FAIL" }
+    write_stdout_line("{\"ok\":$ok_str,\"oracle\":\"$o_str\",\"firewall_block\":\"$fb_str\",\"firewall_allow\":\"$fa_str\",\"capsule_sha256_abc\":\"$capsule_hex\"}")
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let args = std.os.args()
+    if args.is_empty() {
+        write_stderr_line("oracle_rsi: missing command (try --help)")
+        return 2u8
+    }
+    let cmd = args[0u64].clone()
+    if cmd == "--version" {
+        write_stdout_line(VERSION_JSON)
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "self-test" {
+        if args.len() > 1u64 {
+            write_stderr_line("oracle_rsi: self-test takes no arguments")
+            return 2u8
+        }
+        return run_self_test()
+    }
+    if cmd == "oracle" {
+        let .Some(input) = read_input_json(args) else { return 2u8 }
+        if input.trim().is_empty() {
+            write_stderr_line("oracle_rsi: empty input JSON")
+            return 2u8
+        }
+        let verdict = evaluate_oracle_json(input)
+        write_stdout_line(verdict)
+        return 0u8
+    }
+    if cmd == "firewall" {
+        let .Some(input) = read_input_json(args) else { return 2u8 }
+        if input.trim().is_empty() {
+            write_stderr_line("oracle_rsi: empty input JSON")
+            return 2u8
+        }
+        let verdict = evaluate_firewall_json(input)
+        write_stdout_line(verdict)
+        return firewall_exit_code_from_json(verdict)
+    }
+    if cmd == "capsule" {
+        let .Some(input) = read_input_json(args) else { return 2u8 }
+        if input.trim().is_empty() {
+            write_stderr_line("oracle_rsi: empty input JSON")
+            return 2u8
+        }
+        let verdict = verify_capsule_json(input)
+        write_stdout_line(verdict)
+        return 0u8
+    }
+    write_stderr_line("oracle_rsi: unknown command: $cmd")
+    2u8
+}

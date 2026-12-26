@@ -1,0 +1,342 @@
+namespace wire_mesh.quorum_policy
+
+// ============================================================================
+// 1. Public Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BallotOutcome {
+    Consensus,
+    Escalate,
+}
+
+pub struct WeightedVote {
+    pub voter_id: str,
+    pub model_family: str,
+    pub choice: str,
+    pub weight: f64,
+    pub rationale: str,
+}
+
+@derive(Copy)
+pub struct QuorumConfig {
+    pub min_voters: u64,
+    pub require_diverse_models: bool,
+    pub quorum_ratio: f64,
+    pub byzantine_fault_tolerance: bool,
+}
+
+pub struct QuorumResult {
+    pub outcome: BallotOutcome,
+    pub winner: Option<str>,
+    pub total_weight: f64,
+    pub winning_weight: f64,
+    pub distinct_families: u64,
+    pub voter_count: u64,
+    pub reason: str,
+}
+
+@derive(Copy, Eq)
+pub enum QuorumError {
+    InvalidConfig,
+    InvalidVote,
+    DuplicateVoter,
+    RandomSourceError,
+}
+
+// ============================================================================
+// 2. Internal Helpers
+// ============================================================================
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_family_delimiter(b: u8) -> bool {
+    b == 45u8    // '-'
+        || b == 95u8  // '_'
+        || b == 58u8  // ':'
+        || b == 47u8  // '/'
+        || b == 32u8  // ' '
+        || b == 9u8   // '\t'
+        || b == 10u8  // '\n'
+        || b == 13u8  // '\r'
+        || b == 11u8  // '\v'
+        || b == 12u8  // '\f'
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res = try out.to_str()
+    match res {
+        .Ok(text) => text,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+priv fn weights_equal(a: f64, b: f64) -> bool {
+    let scale = std.f64.max(1.0, std.f64.max(f64_abs(a), f64_abs(b)))
+    f64_abs(a - b) <= 1.0e-12 * scale
+}
+
+priv fn new_bool_map() -> std.SecureMap<str, bool> needs { std.sys.Random } fails { QuorumError } {
+    std.SecureMap.new<str, bool>() catch {
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+}
+
+priv fn new_f64_map() -> std.SecureMap<str, f64> needs { std.sys.Random } fails { QuorumError } {
+    std.SecureMap.new<str, f64>() catch {
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn make_escalate(
+    total_weight: f64,
+    winning_weight: f64,
+    distinct_families: u64,
+    voter_count: u64,
+    move reason: str,
+) -> QuorumResult {
+    QuorumResult {
+        outcome: .Escalate,
+        winner: .None,
+        total_weight: total_weight,
+        winning_weight: winning_weight,
+        distinct_families: distinct_families,
+        voter_count: voter_count,
+        reason: move reason,
+    }
+}
+
+// ============================================================================
+// 3. Public API
+// ============================================================================
+
+/// Normalize a model identifier to its canonical model-family prefix.
+/// Matches Python `fractalpus.quorum_policy._canonical_model_family`.
+pub fn canonical_model_family(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = to_lower_ascii(trimmed)
+    if lower.starts_with("gemini") {
+        return "gemini"
+    }
+    if lower.starts_with("gpt") {
+        return "gpt"
+    }
+    if lower.starts_with("claude") || lower.starts_with("anthropic") {
+        return "claude"
+    }
+    if lower.starts_with("llama") {
+        return "llama"
+    }
+    if lower.starts_with("mistral") {
+        return "mistral"
+    }
+    if lower.starts_with("qwen") {
+        return "qwen"
+    }
+    if lower.starts_with("deepseek") {
+        return "deepseek"
+    }
+    let prefix = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if is_family_delimiter(b) {
+            break
+        }
+        prefix.push_byte(b)
+    }
+    let res = try prefix.to_str()
+    match res {
+        .Ok(text) => text,
+        .Err(_) => lower,
+    }
+}
+
+/// Evaluate a weighted quorum ballot fail-closed using HashDoS-safe SecureMaps.
+pub fn evaluate_quorum(
+    votes: [WeightedVote],
+    cfg: QuorumConfig,
+) -> QuorumResult needs { std.sys.Random } fails { QuorumError } {
+    if cfg.min_voters < 1u64 {
+        fail .InvalidConfig
+    }
+    if !std.f64.is_finite(cfg.quorum_ratio) || cfg.quorum_ratio < 0.0 || cfg.quorum_ratio > 1.0 {
+        fail .InvalidConfig
+    }
+
+    let seen_voters = new_bool_map()?
+    let families = new_bool_map()?
+    let choice_weights = new_f64_map()?
+
+    let total_weight: f64 = 0.0
+    for vote in votes {
+        let voter_id = vote.voter_id.trim()
+        let raw_family = vote.model_family.trim()
+        let choice = vote.choice.trim()
+
+        if voter_id.is_empty() || raw_family.is_empty() || choice.is_empty() {
+            fail .InvalidVote
+        }
+        if !std.f64.is_finite(vote.weight) || vote.weight <= 0.0 {
+            fail .InvalidVote
+        }
+        if seen_voters.contains_str(voter_id) {
+            fail .DuplicateVoter
+        }
+
+        seen_voters.insert(voter_id, true)
+
+        let fam = canonical_model_family(raw_family)
+        if !fam.is_empty() && !families.contains_str(fam) {
+            families.insert(fam, true)
+        }
+
+        let prev_w = choice_weights.get_cloned_str(choice) ?? 0.0
+        choice_weights.insert(choice, prev_w + vote.weight)
+
+        total_weight += vote.weight
+        if !std.f64.is_finite(total_weight) {
+            fail .InvalidVote
+        }
+    }
+
+    let voter_count = seen_voters.len()
+    let distinct_families = families.len()
+
+    if voter_count < cfg.min_voters {
+        return make_escalate(
+            total_weight,
+            0.0,
+            distinct_families,
+            voter_count,
+            "insufficient_voters: ${voter_count} < ${cfg.min_voters}",
+        )
+    }
+
+    if cfg.byzantine_fault_tolerance && voter_count < 4u64 {
+        return make_escalate(
+            total_weight,
+            0.0,
+            distinct_families,
+            voter_count,
+            "byzantine_insufficient_voters: ${voter_count} < 4",
+        )
+    }
+
+    if cfg.require_diverse_models && distinct_families < 2u64 {
+        return make_escalate(
+            total_weight,
+            0.0,
+            distinct_families,
+            voter_count,
+            "homogeneous_model_panel_rejected: ${distinct_families} < 2",
+        )
+    }
+
+    let keys = choice_weights.keys_view()
+    let vals = choice_weights.values_view()
+    let top_choice: str = ""
+    let top_weight: f64 = 0.0
+    let has_top: bool = false
+    let second_weight: f64 = 0.0
+    let has_second: bool = false
+
+    for i in 0..choice_weights.len() {
+        let k = keys[i]
+        let w = vals[i]
+        if !has_top || w > top_weight || (w == top_weight && str_less(k, top_choice)) {
+            if has_top {
+                second_weight = top_weight
+                has_second = true
+            }
+            top_choice = k.clone()
+            top_weight = w
+            has_top = true
+        } else if !has_second || w > second_weight {
+            second_weight = w
+            has_second = true
+        }
+    }
+
+    if !has_top || total_weight <= 0.0 {
+        return make_escalate(
+            total_weight,
+            0.0,
+            distinct_families,
+            voter_count,
+            "insufficient_voters: 0 < ${cfg.min_voters}",
+        )
+    }
+
+    if has_second && weights_equal(top_weight, second_weight) {
+        return make_escalate(
+            total_weight,
+            top_weight,
+            distinct_families,
+            voter_count,
+            "tie_escalated: ${top_choice}=${top_weight}",
+        )
+    }
+
+    if cfg.byzantine_fault_tolerance {
+        if !(3.0 * top_weight > 2.0 * total_weight) {
+            return make_escalate(
+                total_weight,
+                top_weight,
+                distinct_families,
+                voter_count,
+                "byzantine_supermajority_not_met: ${top_weight}/${total_weight} <= 2/3",
+            )
+        }
+    }
+
+    if !(top_weight / total_weight > cfg.quorum_ratio) {
+        return make_escalate(
+            total_weight,
+            top_weight,
+            distinct_families,
+            voter_count,
+            "quorum_ratio_not_met: ${top_weight}/${total_weight} <= ${cfg.quorum_ratio}",
+        )
+    }
+
+    QuorumResult {
+        outcome: .Consensus,
+        winner: .Some(top_choice.clone()),
+        total_weight: total_weight,
+        winning_weight: top_weight,
+        distinct_families: distinct_families,
+        voter_count: voter_count,
+        reason: "consensus_reached: ${top_choice} (${top_weight}/${total_weight})",
+    }
+}

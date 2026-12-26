@@ -1,0 +1,14 @@
+namespace neg_secret
+
+pub service SecretRead {
+    fn read_secret(key: str) -> str;
+}
+
+pub fn evaluate_pure(_key: str) -> str needs {} {
+    SecretRead.read_secret("API_KEY")
+}
+
+pub fn main() -> u8 {
+    let val = evaluate_pure("API_KEY")
+    if val.len() > 0 { 0 } else { 1 }
+}

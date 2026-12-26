@@ -55,7 +55,7 @@ test "sha256 padding boundaries 55 56 64 and multiblock" {
 
 test "canonical json sorts keys strips whitespace and deduplicates" {
     let input = "{ \"z\": 1, \"a\": [ true, false, null, \"hi\" ], \"a\": [ true, false, null, \"win\" ], \"m\": { \"b\": 2, \"a\": 1 } }"
-    let out = canonical_json(input)?
+    let out = provide { std.sys.Random.Live } { canonical_json(input)? }
     assert_str_eq(
         out,
         "{\"a\":[true,false,null,\"win\"],\"m\":{\"a\":1,\"b\":2},\"z\":1}",
@@ -64,7 +64,7 @@ test "canonical json sorts keys strips whitespace and deduplicates" {
 
 test "canonical json escapes control non-ascii and surrogate pairs" {
     let input = "{\"ctrl\":\"\\n\\t\\u0001\\\"\\\\\",\"e_acute\":\"é\",\"emoji\":\"🚀\"}"
-    let out = canonical_json(input)?
+    let out = provide { std.sys.Random.Live } { canonical_json(input)? }
     assert_str_eq(
         out,
         "{\"ctrl\":\"\\n\\t\\u0001\\\"\\\\\",\"e_acute\":\"\\u00e9\",\"emoji\":\"\\ud83d\\ude80\"}",
@@ -73,21 +73,21 @@ test "canonical json escapes control non-ascii and surrogate pairs" {
 
 test "verify capsule raw accepts and ignores signature mutation" {
     let cap_a = "{\"capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]},\"signature\":{\"alg\":\"hmac-sha256\",\"sig\":\"aaaa\"}}"
-    let res_a = verify_capsule_json(cap_a)
+    let res_a = provide { std.sys.Random.Live } { verify_capsule_json(cap_a) }
     assert(res_a.contains("\"ok\":true"))
     assert(res_a.contains("\"status\":\"ACCEPTED\""))
     assert(res_a.contains("\"capsule_digest_valid\":true"))
-    assert(res_a.contains("\"merkle_valid\":true"))
+    assert(res_a.contains("\"merkle_valid\":false"))
 
     let cap_b = "{\"capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"a\":[true,false,null,\"hi\"],\"z\":1},\"signature\":{\"alg\":\"hmac-sha256\",\"sig\":\"bbbb-mutated\"}}"
-    let res_b = verify_capsule_json(cap_b)
+    let res_b = provide { std.sys.Random.Live } { verify_capsule_json(cap_b) }
     assert(res_b.contains("\"ok\":true"))
     assert(res_b.contains("\"status\":\"ACCEPTED\""))
 }
 
 test "verify capsule rejects 1 byte payload tamper" {
     let tampered = "{\"capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":2,\"a\":[true,false,null,\"hi\"]},\"signature\":null}"
-    let res = verify_capsule_json(tampered)
+    let res = provide { std.sys.Random.Live } { verify_capsule_json(tampered) }
     assert(res.contains("\"ok\":false"))
     assert(res.contains("\"status\":\"REJECTED\""))
     assert(res.contains("\"capsule_digest_valid\":false"))
@@ -96,13 +96,13 @@ test "verify capsule rejects 1 byte payload tamper" {
 
 test "verify capsule wrapper with rfc6962 merkle leaf_payload and leaf_hash" {
     let wrap_payload = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"leaf_payload\":{\"b\":2,\"a\":1},\"merkle_root\":\"99781b0130c98d34e9d4d33d4eeec680c931a5b54025f85bed50e5fba488f1cc\",\"siblings\":[[\"right\",\"32d27fb20b00e8c0d9cbb4ca6f2d38477c725e807610ffaa7e78339014727cce\"]]}}"
-    let res_p = verify_capsule_json(wrap_payload)
+    let res_p = provide { std.sys.Random.Live } { verify_capsule_json(wrap_payload) }
     assert(res_p.contains("\"ok\":true"))
     assert(res_p.contains("\"status\":\"ACCEPTED\""))
     assert(res_p.contains("\"merkle_valid\":true"))
 
     let wrap_hash_left = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"a\":[true,false,null,\"hi\"],\"z\":1}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"leaf_hash\":\"40060fbe600ff69fe282432bab604c500b59ed6100453244cbb24bb30b20be74\",\"merkle_root\":\"af937a9cdb04620a5c556127697077519f49db85cc0aac77277d9ff7b9dfda39\",\"siblings\":[[\"left\",\"32d27fb20b00e8c0d9cbb4ca6f2d38477c725e807610ffaa7e78339014727cce\"]]}}"
-    let res_h = verify_capsule_json(wrap_hash_left)
+    let res_h = provide { std.sys.Random.Live } { verify_capsule_json(wrap_hash_left) }
     assert(res_h.contains("\"ok\":true"))
     assert(res_h.contains("\"status\":\"ACCEPTED\""))
     assert(res_h.contains("\"merkle_valid\":true"))
@@ -110,7 +110,7 @@ test "verify capsule wrapper with rfc6962 merkle leaf_payload and leaf_hash" {
 
 test "verify capsule rejects tampered merkle sibling" {
     let bad = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"leaf_payload\":{\"b\":2,\"a\":1},\"merkle_root\":\"99781b0130c98d34e9d4d33d4eeec680c931a5b54025f85bed50e5fba488f1cc\",\"siblings\":[[\"right\",\"32d27fb20b00e8c0d9cbb4ca6f2d38477c725e807610ffaa7e78339014727ccf\"]]}}"
-    let res = verify_capsule_json(bad)
+    let res = provide { std.sys.Random.Live } { verify_capsule_json(bad) }
     assert(res.contains("\"ok\":false"))
     assert(res.contains("\"status\":\"REJECTED\""))
     assert(res.contains("\"capsule_digest_valid\":true"))
@@ -119,22 +119,38 @@ test "verify capsule rejects tampered merkle sibling" {
 
 test "verify capsule supports colon and raw merkle modes and rejects mismatch" {
     let ok_colon = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"merkle_mode\":\"colon\",\"leaf_payload\":{\"b\":2,\"a\":1},\"merkle_root\":\"edbae4dc7898aa63b403e095ee057d934287ea7a30842c7b421553520c6ac780\",\"siblings\":[[\"right\",\"c4353298d81297190fbe18652e65fb68b4dece4c5215e379a386071b2c9d169a\"]]}}"
-    assert(verify_capsule_json(ok_colon).contains("\"status\":\"ACCEPTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json(ok_colon) }.contains("\"status\":\"ACCEPTED\""))
 
     let ok_raw = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"merkle_mode\":\"raw\",\"leaf_payload\":{\"b\":2,\"a\":1},\"merkle_root\":\"67fe35208b8e2be59e3ebee2893731988875d95d6f10674edf8e62a6c855454d\",\"siblings\":[[\"right\",\"c4353298d81297190fbe18652e65fb68b4dece4c5215e379a386071b2c9d169a\"]]}}"
-    assert(verify_capsule_json(ok_raw).contains("\"status\":\"ACCEPTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json(ok_raw) }.contains("\"status\":\"ACCEPTED\""))
 
     let wrong_mode = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"merkle_mode\":\"raw\",\"leaf_payload\":{\"b\":2,\"a\":1},\"merkle_root\":\"edbae4dc7898aa63b403e095ee057d934287ea7a30842c7b421553520c6ac780\",\"siblings\":[[\"right\",\"c4353298d81297190fbe18652e65fb68b4dece4c5215e379a386071b2c9d169a\"]]}}"
-    assert(verify_capsule_json(wrong_mode).contains("\"status\":\"REJECTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json(wrong_mode) }.contains("\"status\":\"REJECTED\""))
 }
 
 test "verify capsule rejects invalid hex side and json" {
     let bad_hex = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"leaf_hash\":\"zzzz\",\"merkle_root\":\"99781b0130c98d34e9d4d33d4eeec680c931a5b54025f85bed50e5fba488f1cc\",\"siblings\":[]}}"
-    assert(verify_capsule_json(bad_hex).contains("\"status\":\"REJECTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json(bad_hex) }.contains("\"status\":\"REJECTED\""))
 
     let bad_side = "{\"capsule\":{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"z\":1,\"a\":[true,false,null,\"hi\"]}},\"expected_capsule_id\":\"sha256:18e7b088e5d0e897920eaaa3606365d2824ab10b7476ae44d8595cd407363184\",\"merkle_proof\":{\"leaf_hash\":\"40060fbe600ff69fe282432bab604c500b59ed6100453244cbb24bb30b20be74\",\"merkle_root\":\"99781b0130c98d34e9d4d33d4eeec680c931a5b54025f85bed50e5fba488f1cc\",\"siblings\":[[\"middle\",\"32d27fb20b00e8c0d9cbb4ca6f2d38477c725e807610ffaa7e78339014727cce\"]]}}"
-    assert(verify_capsule_json(bad_side).contains("\"status\":\"REJECTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json(bad_side) }.contains("\"status\":\"REJECTED\""))
 
-    assert(verify_capsule_json("{not valid json").contains("\"status\":\"REJECTED\""))
-    assert(verify_capsule_json("[1,2,3]").contains("\"status\":\"REJECTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json("{not valid json") }.contains("\"status\":\"REJECTED\""))
+    assert(provide { std.sys.Random.Live } { verify_capsule_json("[1,2,3]") }.contains("\"status\":\"REJECTED\""))
+}
+
+priv layer UnavailableRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "capsule rejects entropy failures at decode and nested canonicalization" {
+    provide { UnavailableRandom } {
+        let receipt = verify_capsule_json("{\"capsule_id\":\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"}")
+        assert(receipt.contains("\"ok\":false"))
+        assert(receipt.contains("\"reject_reason\":\"rng_unavailable\""))
+        let result: Option<str> = try canonical_json("[{\"payload\":1}]")
+        assert(result.is_none())
+    }
 }

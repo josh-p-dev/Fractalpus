@@ -63,9 +63,8 @@ function Get-FractalpusArch {
         'AMD64' { return 'windows-x86_64' }
         'X64' { return 'windows-x86_64' }
         'X86_64' { return 'windows-x86_64' }
-        'ARM64' { return 'windows-arm64' }
         default {
-            throw ("Unsupported Windows architecture: '{0}'. Supported: AMD64/x64/x86_64, ARM64." -f $raw)
+            throw ("Unsupported Windows architecture: '{0}'. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $raw)
         }
     }
 }
@@ -486,21 +485,73 @@ function Sync-PluginAssets {
     }
 }
 
+function Move-AsideIfExists {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $existing = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $existing) {
+        return $null
+    }
+    $oldPath = $Path + '.old'
+    if ($null -ne (Get-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue)) {
+        try {
+            Remove-Item -LiteralPath $oldPath -Force
+        } catch {
+            $oldPath = $Path + '.old.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+        }
+    }
+    Move-Item -LiteralPath $Path -Destination $oldPath -Force
+    return $oldPath
+}
+
+function New-BinaryAlias {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetBinary,
+        [Parameter(Mandatory = $true)][string]$AliasPath
+    )
+    if ($null -ne (Get-Item -LiteralPath $AliasPath -Force -ErrorAction SilentlyContinue)) {
+        try {
+            Remove-Item -LiteralPath $AliasPath -Force
+        } catch {
+            $null = Move-AsideIfExists -Path $AliasPath
+        }
+    }
+    try {
+        [void](New-Item -ItemType HardLink -Path $AliasPath -Target $TargetBinary -Force)
+        return 'hardlink'
+    } catch {
+        $hardLinkErr = $_.Exception.Message
+        try {
+            [void](New-Item -ItemType SymbolicLink -Path $AliasPath -Target $TargetBinary -Force)
+            return 'symlink'
+        } catch {
+            $symLinkErr = $_.Exception.Message
+            Write-Warning ("Could not create HardLink ({0}) or SymbolicLink ({1}) for '{2}'; falling back to copy." -f $hardLinkErr, $symLinkErr, $AliasPath)
+            Copy-Item -LiteralPath $TargetBinary -Destination $AliasPath -Force
+            return 'copy'
+        }
+    }
+}
+
 function New-RollbackSnapshot {
     param(
         [Parameter(Mandatory = $true)][string]$InstallRoot,
         [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$AliasBinary,
         [Parameter(Mandatory = $true)][string]$TargetPluginDir
     )
     $prevDir = Join-Path $InstallRoot '.prev_known_good'
     $tmpPrev = Join-Path $InstallRoot ('.prev_known_good.tmp.' + [guid]::NewGuid().ToString('N'))
     $hasPrevBin = Test-Path -LiteralPath $LiveBinary -PathType Leaf
+    $hasPrevAlias = Test-Path -LiteralPath $AliasBinary -PathType Leaf
     $hasPrevPlugin = Test-Path -LiteralPath $TargetPluginDir -PathType Container
 
     try {
         [void](New-Item -ItemType Directory -Path $tmpPrev -Force)
         if ($hasPrevBin) {
-            Copy-Item -LiteralPath $LiveBinary -Destination (Join-Path $tmpPrev 'fractalpus.exe') -Force
+            Copy-Item -LiteralPath $LiveBinary -Destination (Join-Path $tmpPrev 'fractalpus-native.exe') -Force
+        }
+        if ($hasPrevAlias) {
+            Copy-Item -LiteralPath $AliasBinary -Destination (Join-Path $tmpPrev 'fractalpus.exe') -Force
         }
         if ($hasPrevPlugin) {
             Copy-Item -LiteralPath $TargetPluginDir -Destination (Join-Path $tmpPrev 'plugin') -Recurse -Force
@@ -508,8 +559,11 @@ function New-RollbackSnapshot {
         $manifest = @{
             timestamp = [DateTime]::UtcNow.ToString('o')
             has_binary = $hasPrevBin
+            has_alias = $hasPrevAlias
             has_plugin = $hasPrevPlugin
             install_dir = (Split-Path -Path $LiveBinary -Parent)
+            native_binary = $LiveBinary
+            alias_binary = $AliasBinary
             plugin_dir = $TargetPluginDir
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $tmpPrev 'manifest.json'), $manifest, [System.Text.Encoding]::UTF8)
@@ -526,6 +580,7 @@ function New-RollbackSnapshot {
         return @{
             PrevDir       = $prevDir
             HasPrevBinary = $hasPrevBin
+            HasPrevAlias  = $hasPrevAlias
             HasPrevPlugin = $hasPrevPlugin
         }
     } finally {
@@ -539,15 +594,30 @@ function Restore-FromSnapshot {
     param(
         [Parameter(Mandatory = $true)]$Snapshot,
         [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$AliasBinary,
         [Parameter(Mandatory = $true)][string]$TargetPluginDir,
         [Parameter(Mandatory = $true)][bool]$BinaryWasSwapped,
+        [Parameter(Mandatory = $true)][bool]$AliasWasSwapped,
         [Parameter(Mandatory = $true)][bool]$PluginWasSwapped
     )
+    if ($BinaryWasSwapped -or $AliasWasSwapped) {
+        # Break any existing alias link before restoring or removing either path.
+        if ($null -ne (Get-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue)) {
+            $failedAlias = $AliasBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+            try {
+                Move-Item -LiteralPath $AliasBinary -Destination $failedAlias -Force
+                try { Remove-Item -LiteralPath $failedAlias -Force } catch { }
+            } catch {
+                try { Remove-Item -LiteralPath $AliasBinary -Force } catch { }
+            }
+        }
+    }
+
     if ($BinaryWasSwapped) {
         if ($Snapshot.HasPrevBinary) {
-            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
+            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
             if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
-                if (Test-Path -LiteralPath $LiveBinary -PathType Leaf) {
+                if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
                     $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
                     try {
                         Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
@@ -560,8 +630,31 @@ function Restore-FromSnapshot {
                     Copy-Item -LiteralPath $snapBin -Destination $LiveBinary -Force
                 }
             }
-        } elseif (Test-Path -LiteralPath $LiveBinary -PathType Leaf) {
+        } elseif ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
             try { Remove-Item -LiteralPath $LiveBinary -Force } catch { }
+        }
+    }
+
+    if ($BinaryWasSwapped -or $AliasWasSwapped) {
+        if ($Snapshot.HasPrevAlias) {
+            $snapAlias = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
+            if (Test-Path -LiteralPath $snapAlias -PathType Leaf) {
+                $restoredAsAlias = $false
+                if ($Snapshot.HasPrevBinary -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
+                    $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
+                    if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
+                        $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
+                        $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
+                        if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
+                            $restoredAsAlias = $true
+                        }
+                    }
+                }
+                if (-not $restoredAsAlias) {
+                    Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
+                }
+            }
         }
     }
 
@@ -667,14 +760,14 @@ $sumsContent = Get-RemoteText -Url $sumsUrl -AllowLocalOverride $useBaseUrl
 $sums = ConvertFrom-Sha256Sums -Content $sumsContent
 
 $binCandidates = New-Object 'System.Collections.Generic.List[string]'
+$binCandidates.Add("fractalpus-native-$arch.exe")
 if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
     $binCandidates.Add("fractalpus-$verNoV-$arch.exe")
     $binCandidates.Add("fractalpus-$verWithV-$arch.exe")
 }
-$binCandidates.Add("fractalpus-native-$arch.exe")
 $binAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($binCandidates.ToArray())
 if ($null -eq $binAsset) {
-    throw ("No matching Windows binary asset found in SHA256SUMS.txt for architecture '{0}' (tried: {1})." -f $arch, ($binCandidates -join ', '))
+    throw ("No matching Windows binary asset found in SHA256SUMS.txt for architecture '{0}' (tried: {1}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $arch, ($binCandidates -join ', '))
 }
 
 $pluginCandidates = New-Object 'System.Collections.Generic.List[string]'
@@ -688,7 +781,8 @@ $pluginAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($pluginCandidates.
 
 $binUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath $binAsset
 $pluginUrl = if ($null -ne $pluginAsset) { Join-BaseUrl -Base $assetBaseUrl -RelativePath $pluginAsset } else { '' }
-$liveBin = Join-Path $resolvedInstallDir 'fractalpus.exe'
+$liveBin = Join-Path $resolvedInstallDir 'fractalpus-native.exe'
+$aliasBin = Join-Path $resolvedInstallDir 'fractalpus.exe'
 $prevDir = Join-Path $installRoot '.prev_known_good'
 
 if ($DryRun) {
@@ -700,6 +794,8 @@ if ($DryRun) {
     Write-Output ("  Binary URL:   {0}" -f $binUrl)
     Write-Output ("  Plugin Asset: {0}" -f $(if ($null -ne $pluginAsset) { $pluginAsset } else { '(none)' }))
     Write-Output ("  InstallDir:   {0}" -f $resolvedInstallDir)
+    Write-Output ("  NativeBinary: {0}" -f $liveBin)
+    Write-Output ("  AliasBinary:  {0}" -f $aliasBin)
     Write-Output ("  PluginDir:    {0}" -f $resolvedPluginDir)
     Write-Output ("  RollbackDir:  {0}" -f $prevDir)
     Write-Output ("  PathUpdate:   {0}" -f $(if ($SkipPathUpdate) { 'skipped' } else { 'enabled' }))
@@ -737,57 +833,73 @@ try {
         $pluginSourceRoot = Find-PluginSourceRoot -ExtractedDir $extractDir
     }
 
-    # Capture rollback snapshot of existing live binary + plugin dir.
-    $snapshot = New-RollbackSnapshot -InstallRoot $installRoot -LiveBinary $liveBin -TargetPluginDir $resolvedPluginDir
+    # Capture rollback snapshot of existing live binary, alias, and plugin dir.
+    $snapshot = New-RollbackSnapshot -InstallRoot $installRoot -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir
 
-    # Atomic A/B swap + plugin sync + post-swap verify with automatic rollback on any failure.
+    # Atomic A/B swap + alias + plugin sync + post-swap verify with automatic rollback on any failure.
     $binarySwapped = $false
+    $aliasSwapped = $false
+    $aliasMode = ''
     $pluginSwapped = $false
+    $oldBin = $null
+    $oldAlias = $null
     try {
         if (-not (Test-Path -LiteralPath $resolvedInstallDir)) {
             [void](New-Item -ItemType Directory -Path $resolvedInstallDir -Force)
         }
 
-        if (Test-Path -LiteralPath $liveBin -PathType Leaf) {
-            $oldBin = $liveBin + '.old'
-            if (Test-Path -LiteralPath $oldBin -PathType Leaf) {
-                try {
-                    Remove-Item -LiteralPath $oldBin -Force
-                } catch {
-                    $oldBin = $liveBin + '.old.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-                }
-            }
-            Move-Item -LiteralPath $liveBin -Destination $oldBin -Force
+        $oldBin = Move-AsideIfExists -Path $liveBin
+        if ($null -ne $oldBin) {
+            $binarySwapped = $true
         }
 
         Move-Item -LiteralPath $stagedBin -Destination $liveBin -Force
         $binarySwapped = $true
+
+        $oldAlias = Move-AsideIfExists -Path $aliasBin
+        if ($null -ne $oldAlias) {
+            $aliasSwapped = $true
+        }
+
+        $aliasMode = New-BinaryAlias -TargetBinary $liveBin -AliasPath $aliasBin
+        $aliasSwapped = $true
 
         if ($null -ne $pluginSourceRoot) {
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
         }
 
-        # Post-swap verification: --version and self-test --json must both exit 0.
+        # Post-swap verification: --version and self-test --json on fractalpus-native.exe, plus --version on alias fractalpus.exe.
         $verRes = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('--version')
         if ($verRes.ExitCode -ne 0) {
-            throw ("Post-swap verification failed: '--version' exited with code {0}. StdErr: {1}" -f $verRes.ExitCode, $verRes.StdErr.Trim())
+            throw ("Post-swap verification failed: '{0} --version' exited with code {1}. StdErr: {2}" -f $liveBin, $verRes.ExitCode, $verRes.StdErr.Trim())
         }
         $postSelfTest = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('self-test', '--json')
         if ($postSelfTest.ExitCode -ne 0) {
-            throw ("Post-swap verification failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
+            throw ("Post-swap verification failed: '{0} self-test --json' exited with code {1}. StdErr: {2}" -f $liveBin, $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
+        }
+        $aliasVerRes = Invoke-ProcessCaptured -FilePath $aliasBin -Arguments @('--version')
+        if ($aliasVerRes.ExitCode -ne 0) {
+            throw ("Post-swap verification failed: '{0} --version' exited with code {1}. StdErr: {2}" -f $aliasBin, $aliasVerRes.ExitCode, $aliasVerRes.StdErr.Trim())
         }
     } catch {
         $installError = $_
-        Restore-FromSnapshot -Snapshot $snapshot -LiveBinary $liveBin -TargetPluginDir $resolvedPluginDir -BinaryWasSwapped $binarySwapped -PluginWasSwapped $pluginSwapped
+        Restore-FromSnapshot -Snapshot $snapshot -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -BinaryWasSwapped $binarySwapped -AliasWasSwapped $aliasSwapped -PluginWasSwapped $pluginSwapped
         throw $installError
+    }
+
+    if ($null -ne $oldBin -and (Test-Path -LiteralPath $oldBin)) {
+        try { Remove-Item -LiteralPath $oldBin -Force } catch { }
+    }
+    if ($null -ne $oldAlias -and (Test-Path -LiteralPath $oldAlias)) {
+        try { Remove-Item -LiteralPath $oldAlias -Force } catch { }
     }
 
     if (-not $SkipPathUpdate) {
         Update-UserPath -DirToAdd $resolvedInstallDir
     }
 
-    Write-Output ("Installed fractalpus ({0}, {1}) to {2}" -f $resolvedTag, $arch, $liveBin)
+    Write-Output ("Installed fractalpus-native ({0}, {1}) to {2} (alias: {3} via {4})" -f $resolvedTag, $arch, $liveBin, $aliasBin, $aliasMode)
     if ($null -ne $pluginSourceRoot) {
         Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
     }

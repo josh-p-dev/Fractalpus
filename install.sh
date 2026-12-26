@@ -14,6 +14,8 @@ STAGING_PARENT=""
 PREV_DIR=""
 ROLLBACK_ARMED=0
 HAD_PREV_BIN=0
+HAD_PREV_ALIAS_TYPE="none"
+HAD_PREV_ALIAS_TARGET=""
 HAD_PREV_PLUGIN=0
 
 usage() {
@@ -128,16 +130,18 @@ detect_platform() {
     raw_os="$(uname -s)"
     raw_arch="$(uname -m)"
 
-    case "$raw_os" in
-        Darwin) OS="macos" ;;
-        Linux)  OS="linux" ;;
-        *)      die "Unsupported operating system: ${raw_os} (supported: macOS, Linux)." ;;
-    esac
-
-    case "$raw_arch" in
-        arm64|aarch64)  ARCH="arm64" ;;
-        x86_64|amd64)   ARCH="x86_64" ;;
-        *)              die "Unsupported architecture: ${raw_arch} (supported: arm64, x86_64)." ;;
+    case "${raw_os}:${raw_arch}" in
+        Linux:x86_64|Linux:amd64)
+            OS="linux"
+            ARCH="x86_64"
+            ;;
+        Darwin:arm64|Darwin:aarch64)
+            OS="macos"
+            ARCH="arm64"
+            ;;
+        *)
+            die "Unsupported platform: ${raw_os}/${raw_arch}. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
+            ;;
     esac
 }
 
@@ -472,15 +476,31 @@ sync_plugin_assets() {
 snapshot_prev_known_good() {
     local prev_new="${STAGING_DIR}/prev_new"
     local prev_old="${STAGING_DIR}/prev_old"
+    local native_bin="${INSTALL_DIR}/fractalpus-native"
+    local alias_bin="${INSTALL_DIR}/fractalpus"
 
     mkdir -p "$prev_new"
     HAD_PREV_BIN=0
+    HAD_PREV_ALIAS_TYPE="none"
+    HAD_PREV_ALIAS_TARGET=""
     HAD_PREV_PLUGIN=0
 
-    if [ -f "${INSTALL_DIR}/fractalpus" ]; then
-        cp -p "${INSTALL_DIR}/fractalpus" "${prev_new}/fractalpus" \
+    if [ -f "$native_bin" ]; then
+        cp -p "$native_bin" "${prev_new}/fractalpus-native" \
             || die "Failed to snapshot existing binary into .prev_known_good."
         HAD_PREV_BIN=1
+    fi
+
+    if [ -L "$alias_bin" ]; then
+        HAD_PREV_ALIAS_TARGET="$(readlink "$alias_bin")" \
+            || die "Failed to read existing alias symlink target."
+        printf '%s' "$HAD_PREV_ALIAS_TARGET" > "${prev_new}/fractalpus.symlink_target" \
+            || die "Failed to record existing alias symlink target in .prev_known_good."
+        HAD_PREV_ALIAS_TYPE="symlink"
+    elif [ -f "$alias_bin" ]; then
+        cp -p "$alias_bin" "${prev_new}/fractalpus" \
+            || die "Failed to snapshot existing legacy binary alias into .prev_known_good."
+        HAD_PREV_ALIAS_TYPE="file"
     fi
 
     if [ -d "$PLUGIN_DIR" ]; then
@@ -505,14 +525,37 @@ snapshot_prev_known_good() {
 restore_from_prev() {
     set +e
     printf 'Rolling back to previous known-good state...\n' >&2
+    local native_bin="${INSTALL_DIR}/fractalpus-native"
+    local alias_bin="${INSTALL_DIR}/fractalpus"
 
-    if [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "${PREV_DIR}/fractalpus" ]; then
+    if [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "${PREV_DIR}/fractalpus-native" ]; then
         mkdir -p "$INSTALL_DIR"
-        cp -p "${PREV_DIR}/fractalpus" "${INSTALL_DIR}/fractalpus.rollback.$$" \
-            && mv -f "${INSTALL_DIR}/fractalpus.rollback.$$" "${INSTALL_DIR}/fractalpus"
+        cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
+            && mv -f "${native_bin}.rollback.$$" "$native_bin"
     elif [ "$HAD_PREV_BIN" -eq 0 ]; then
-        rm -f "${INSTALL_DIR}/fractalpus"
+        rm -f "$native_bin"
     fi
+
+    case "$HAD_PREV_ALIAS_TYPE" in
+        symlink)
+            mkdir -p "$INSTALL_DIR"
+            if [ -n "$HAD_PREV_ALIAS_TARGET" ]; then
+                ln -sf "$HAD_PREV_ALIAS_TARGET" "$alias_bin"
+            elif [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
+                ln -sf "$(cat "${PREV_DIR}/fractalpus.symlink_target")" "$alias_bin"
+            fi
+            ;;
+        file)
+            if [ -f "${PREV_DIR}/fractalpus" ]; then
+                mkdir -p "$INSTALL_DIR"
+                cp -p "${PREV_DIR}/fractalpus" "${alias_bin}.rollback.$$" \
+                    && mv -f "${alias_bin}.rollback.$$" "$alias_bin"
+            fi
+            ;;
+        none|*)
+            rm -f "$alias_bin"
+            ;;
+    esac
 
     if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
         rm -rf "$PLUGIN_DIR"
@@ -625,7 +668,9 @@ main() {
     fi
 
     local ver="${RESOLVED_TAG#v}"
-    local default_asset="fractalpus-${ver}-${OS}-${ARCH}"
+    local default_asset="fractalpus-native-${OS}-${ARCH}"
+    local native_bin="${INSTALL_DIR}/fractalpus-native"
+    local alias_bin="${INSTALL_DIR}/fractalpus"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         log "Fractalpus install plan (--dry-run):"
@@ -634,6 +679,8 @@ main() {
         log "  Base URL:         ${BASE_URL}"
         log "  Primary asset:    ${default_asset}"
         log "  Install dir:      ${INSTALL_DIR}"
+        log "  Native binary:    ${native_bin}"
+        log "  Alias symlink:    ${alias_bin} -> fractalpus-native"
         log "  Plugin dir:       ${PLUGIN_DIR}"
         log "  Rollback dir:     ${PREV_DIR}"
         if [ "$SKIP_PATH_UPDATE" -eq 1 ]; then
@@ -658,9 +705,9 @@ main() {
     # Locate primary binary asset in SHA256SUMS.txt
     local bin_asset="" bin_hash="" cand
     for cand in \
+        "fractalpus-native-${OS}-${ARCH}" \
         "fractalpus-${ver}-${OS}-${ARCH}" \
-        "fractalpus-${RESOLVED_TAG}-${OS}-${ARCH}" \
-        "fractalpus-native-${OS}-${ARCH}"; do
+        "fractalpus-${RESOLVED_TAG}-${OS}-${ARCH}"; do
         if lookup_checksum_strict "$sums_file" "$cand"; then
             bin_asset="$cand"
             bin_hash="$LOOKUP_HASH"
@@ -669,7 +716,7 @@ main() {
     done
 
     if [ -z "$bin_asset" ]; then
-        die "No matching binary asset found in SHA256SUMS.txt for ${OS}-${ARCH} (tag: ${RESOLVED_TAG})."
+        die "No matching binary asset found in SHA256SUMS.txt for ${OS}-${ARCH} (tag: ${RESOLVED_TAG}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
     fi
 
     # Download & verify primary binary
@@ -706,11 +753,13 @@ main() {
     # Snapshot previous known-good state
     snapshot_prev_known_good
 
-    # Atomic swap + plugin sync + post-swap verification (rollback armed)
+    # Atomic swap + symlink + plugin sync + post-swap verification (rollback armed)
     ROLLBACK_ARMED=1
     mkdir -p "$INSTALL_DIR"
-    mv -f "$staged_bin" "${INSTALL_DIR}/fractalpus" \
-        || die "Failed to move staged binary into ${INSTALL_DIR}/fractalpus."
+    mv -f "$staged_bin" "$native_bin" \
+        || die "Failed to move staged binary into ${native_bin}."
+    ln -sf "fractalpus-native" "$alias_bin" \
+        || die "Failed to create symlink ${alias_bin} -> fractalpus-native."
 
     if [ -n "$staged_plugin" ]; then
         sync_plugin_assets "$staged_plugin"
@@ -718,13 +767,15 @@ main() {
     fi
 
     # Post-swap verification
-    "${INSTALL_DIR}/fractalpus" --version >/dev/null \
-        || die "Post-swap verification failed: '${INSTALL_DIR}/fractalpus --version' exited non-zero."
-    "${INSTALL_DIR}/fractalpus" self-test --json >/dev/null \
-        || die "Post-swap verification failed: '${INSTALL_DIR}/fractalpus self-test --json' exited non-zero."
+    "$native_bin" --version >/dev/null \
+        || die "Post-swap verification failed: '${native_bin} --version' exited non-zero."
+    "$native_bin" self-test --json >/dev/null \
+        || die "Post-swap verification failed: '${native_bin} self-test --json' exited non-zero."
+    "$alias_bin" --version >/dev/null \
+        || die "Post-swap verification failed: '${alias_bin} --version' exited non-zero."
 
     ROLLBACK_ARMED=0
-    log "Installed Fractalpus (${RESOLVED_TAG}) to ${INSTALL_DIR}/fractalpus."
+    log "Installed Fractalpus (${RESOLVED_TAG}) to ${native_bin} (symlink: ${alias_bin} -> fractalpus-native)."
 
     if [ "$SKIP_PATH_UPDATE" -eq 0 ]; then
         update_shell_path

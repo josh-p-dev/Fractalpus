@@ -1,11 +1,12 @@
 """Single-process PreToolUse hook dispatcher.
 
 Pure Python 3.10+ stdlib only, zero PYTHONPATH required, LF line endings.
-Reads stdin once and runs active PreToolUse hooks in deterministic fail-closed order:
+Reads stdin once and runs active PreToolUse hooks in deterministic order:
   1. guard_universal_safety (fail-closed, short-circuit on deny)
-  2. fractal_topology_guard (fail-closed, short-circuit on deny)
-  3. symbol_guard_hook --event pre (advisory, short-circuit if deny)
-  4. dogfood_telemetry_hook --event pre (non-blocking telemetry + antibody advisory)
+  2. shift_staleness_guard (RED-zone rotation hard gate, short-circuit on deny)
+  3. fractal_topology_guard (fail-closed, short-circuit on deny)
+  4. symbol_guard_hook --event pre (advisory, short-circuit if deny)
+  5. dogfood_telemetry_hook --event pre (non-blocking telemetry + antibody advisory)
 """
 from __future__ import annotations
 
@@ -860,6 +861,20 @@ def try_native_pre_tool_use_handoff(
     return native_resp
 
 
+def _run_shift_staleness_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Run shift_staleness_guard.handle_pre_tool_use; return deny dict or None (fail-safe)."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK"):
+        return None
+    try:
+        stale_mod = _load_sibling_module("shift_staleness_guard")
+        stale_res = stale_mod.handle_pre_tool_use(payload)
+        if _is_deny_response(stale_res):
+            return stale_res
+    except Exception as exc:
+        _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
+    return None
+
+
 def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
@@ -869,6 +884,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
     native_resp = try_native_pre_tool_use_handoff(payload, event=event)
     if native_resp is not None:
+        if _is_deny_response(native_resp):
+            return native_resp
+        stale_deny = _run_shift_staleness_pre_tool_use(payload)
+        if stale_deny is not None:
+            return stale_deny
         return native_resp
 
     tool_lower = str(event.tool_name or "").strip().lower()
@@ -898,6 +918,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 harness=event.harness,
                 event_type=env.EventType.PRE_TOOL_USE,
             )
+
+    # 1.5 shift_staleness_guard (RED-zone auto-rotation hard gate, short-circuit on deny)
+    stale_deny = _run_shift_staleness_pre_tool_use(payload)
+    if stale_deny is not None:
+        return stale_deny
 
     # 2. fractal_topology_guard (fail-closed)
     if tool_lower in _TOPOLOGY_TOOLS:
@@ -976,20 +1001,31 @@ def _read_stdin_raw() -> str:
     return stream.read().lstrip("\ufeff")
 
 
+def _emit_utf8_json(payload: dict[str, Any]) -> None:
+    """Emit valid UTF-8 JSON with LF newline even under `python -I` on Windows cp1252."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+
+
 def main() -> int:
     env = _get_envelope()
     try:
         raw = _read_stdin_raw()
         cleaned = raw.strip()
         if not cleaned:
-            env.emit_response({})
+            _emit_utf8_json({})
             return 0
         try:
             parsed = json.loads(cleaned)
         except (json.JSONDecodeError, ValueError) as exc:
             detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
             _log_stderr("invalid stdin JSON (fail-closed)", detail)
-            env.emit_response(
+            _emit_utf8_json(
                 env.format_hook_response(
                     decision="deny",
                     reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: malformed JSON on stdin ({detail}).",
@@ -1001,7 +1037,7 @@ def main() -> int:
         if not isinstance(parsed, dict):
             detail = _redact_single_line(f"expected JSON object, got {type(parsed).__name__}")
             _log_stderr("invalid stdin payload (fail-closed)", detail)
-            env.emit_response(
+            _emit_utf8_json(
                 env.format_hook_response(
                     decision="deny",
                     reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: invalid stdin payload ({detail}).",
@@ -1011,14 +1047,14 @@ def main() -> int:
             )
             return 0
         if not parsed:
-            env.emit_response({})
+            _emit_utf8_json({})
             return 0
-        env.emit_response(dispatch_pre_tool_use(parsed))
+        _emit_utf8_json(dispatch_pre_tool_use(parsed))
         return 0
     except Exception as exc:
         detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
         _log_stderr("unhandled dispatcher exception (fail-closed)", detail)
-        env.emit_response(
+        _emit_utf8_json(
             env.format_hook_response(
                 decision="deny",
                 reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: internal error ({detail}).",

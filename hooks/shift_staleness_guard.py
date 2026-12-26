@@ -68,16 +68,60 @@ _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
     "context_window_tokens": 1_000_000.0,
 }
 
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
 _ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])CURRENT\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])MISSION\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])bus_directory\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])SHIFT_HANDOFF\.(?:md|json)$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])HANDOFF_ACK\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])brief\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])[^/\\]+_brief\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])DONE\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])deliverable\.md$", re.IGNORECASE),
     re.compile(r"\.fractalpus_shift_state", re.IGNORECASE),
 )
+
+
+def _is_staleness_block_disabled() -> bool:
+    return os.environ.get("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    try:
+        return max(0, int(str(val).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_state_file(sf: Path) -> dict[str, Any]:
+    try:
+        if sf.is_file():
+            loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                return loaded
+    except Exception:
+        pass
+    return {}
+
+
+def _update_entry_telemetry(
+    entry: dict[str, Any],
+    *,
+    eff_steps: int,
+    tstats: dict[str, float],
+    zone: str,
+    reasons: list[str],
+) -> None:
+    entry["max_steps"] = max(_safe_nonneg_int(entry.get("max_steps")), eff_steps)
+    entry["last_zone"] = zone
+    entry["compactions"] = int(tstats.get("compactions") or 0)
+    entry["last_reasons"] = list(reasons)
 
 
 def _resolve_conversation_level(payload: dict[str, Any]) -> str:
@@ -508,7 +552,10 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
             continue
         i += 1
 
-    if brief_files and any(_basename_lower(b) != "shift_handoff.md" for b in brief_files):
+    if brief_files and any(
+        not (_basename_lower(b).endswith(".md") and "shift_handoff" in _basename_lower(b))
+        for b in brief_files
+    ):
         return False
     return has_valid_handoff_flag or bool(brief_files)
 
@@ -622,8 +669,90 @@ def _is_allowed_command(command: str) -> bool:
     return True
 
 
+def get_live_staleness_status(
+    payload: dict[str, Any],
+    now: float | None = None,
+) -> tuple[str, list[str]]:
+    """Read-only fast-path live staleness status: returns `(zone, reasons)` (fail-open to green).
+
+    Considers `max(payload_steps, persisted_max_steps)`, real transcript `real_turns`,
+    `size_mb`, `context_pct`, and `compactions` (including `pcp_rotation_compactions` for L0/L1).
+    """
+    try:
+        if not isinstance(payload, dict):
+            return "green", []
+        now_ts = time.time() if now is None else now
+        payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
+        caller_level = _resolve_conversation_level(payload)
+        thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
+
+        conv_id = _resolve_conv_id(payload)
+        sf = _state_path(payload)
+        state = _load_state_file(sf)
+        raw_entry = state.get(conv_id)
+        entry: dict[str, Any] = dict(raw_entry) if isinstance(raw_entry, dict) else {"level": "green"}
+
+        eff_steps = max(payload_steps, _safe_nonneg_int(entry.get("max_steps")))
+        tr_path = _find_transcript_path(payload)
+        scan_meta = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
+
+        # Fast-path cache check: avoid re-reading transcript if unchanged in size & mtime.
+        tstats: dict[str, float] | None = None
+        if tr_path:
+            p = Path(tr_path)
+            if p.is_file():
+                try:
+                    st = p.stat()
+                    same_tr = str(scan_meta.get("transcript_path") or "") == tr_path
+                    if (
+                        same_tr
+                        and int(scan_meta.get("turns_offset") or -1) == st.st_size
+                        and entry.get("last_zone") in ("green", "yellow", "red")
+                        and eff_steps == _safe_nonneg_int(entry.get("max_steps"))
+                    ):
+                        zone = str(entry["last_zone"])
+                        reasons = [str(r) for r in (entry.get("last_reasons") or []) if str(r).strip()]
+                        if str(entry.get("level") or "").lower() == "red" and zone != "red":
+                            zone = "red"
+                            if not reasons:
+                                reasons = ["persisted_state=red"]
+                        pcp_rot = thresholds.get("pcp_rotation_compactions", 2.0)
+                        comp = _safe_nonneg_int(entry.get("compactions"))
+                        if caller_level in ("L0", "L1") and comp >= pcp_rot and zone != "red":
+                            zone = "red"
+                            reasons = [f"compactions={comp} >= {int(pcp_rot)}", *reasons]
+                        return zone, reasons
+                except OSError:
+                    pass
+        if tstats is None:
+            tstats, _ = _inspect_transcript(tr_path, now_ts, entry)
+
+        zone, reasons = evaluate_staleness(
+            initial_num_steps=eff_steps,
+            transcript_stats=tstats,
+            thresholds=thresholds,
+        )
+        if str(entry.get("level") or "").strip().lower() == "red" and zone != "red":
+            zone = "red"
+            if not reasons:
+                prev_reasons = entry.get("last_reasons")
+                reasons = [str(r) for r in prev_reasons if str(r).strip()] if isinstance(prev_reasons, list) else []
+                if not reasons:
+                    reasons = ["persisted_state=red"]
+        comp = int(tstats.get("compactions") or 0)
+        pcp_rot = thresholds.get("pcp_rotation_compactions", 2.0)
+        if caller_level in ("L0", "L1") and comp >= pcp_rot and zone != "red":
+            zone = "red"
+            reasons = [f"compactions={comp} >= {int(pcp_rot)}", *reasons]
+        return zone, reasons
+    except Exception:
+        return "green", []
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """PreToolUse hook: allows at GREEN/YELLOW, HARD-BLOCKS non-handoff actions at RED."""
+    if _is_staleness_block_disabled():
+        return {}
     event = _hook_envelope.parse_hook_event(
         payload, default_event=_hook_envelope.EventType.PRE_TOOL_USE
     )
@@ -638,32 +767,40 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     conv_id = _resolve_conv_id(payload)
     sf = _state_path(payload)
-    state: dict[str, Any] = {}
-    try:
-        if sf.is_file():
-            loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                state = loaded
-    except Exception:
-        state = {}
+    state = _load_state_file(sf)
 
     entry = state.get(conv_id)
     if not isinstance(entry, dict):
         entry = {"level": "green"}
 
     tr_path = _find_transcript_path(payload)
-    steps = int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
+    payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
+    eff_steps = max(_safe_nonneg_int(entry.get("max_steps")), payload_steps)
     now_ts = time.time()
     tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
     entry["scan"] = scan_meta
-    state[conv_id] = entry
-    _atomic_write(sf, state)
 
     level, reasons = evaluate_staleness(
-        initial_num_steps=steps,
+        initial_num_steps=eff_steps,
         transcript_stats=tstats,
         thresholds=thresholds,
     )
+    prev_level = str(entry.get("level") or "green").strip().lower()
+    if level != "red" and prev_level == "red":
+        level = "red"
+        if not reasons:
+            prev_reasons = entry.get("last_reasons")
+            if isinstance(prev_reasons, list) and prev_reasons:
+                reasons = [str(r) for r in prev_reasons if str(r).strip()]
+            else:
+                reasons = ["persisted_state=red"]
+
+    rank = {"green": 0, "yellow": 1, "red": 2}
+    if rank.get(level, 0) > rank.get(prev_level, 0):
+        entry["level"] = level
+    _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
+    state[conv_id] = entry
+    _atomic_write(sf, state)
 
     if level != "red":
         return {}
@@ -715,7 +852,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             return {}
 
     # 7. Safe command execution
-    if tool_name_lower in ("run_command", "bash", "execute_command"):
+    if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd"):
         cmd = (
             tool_args.get("CommandLine")
             or tool_args.get("command")
@@ -733,9 +870,11 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         "Allowed operations: inspect files (read_file), send handoff/completion notifications "
         "(send_message), monitor tasks/subagents (manage_task list/status, manage_subagents list), "
         "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
-        ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, "
-        "fractalpus bus rotate, or fractalpus bus launch-one with --handoff-file, --retire-old-cid, "
-        "or --brief-file <path-to-SHIFT_HANDOFF.md>)."
+        ".ops/CURRENT.md, .ops/MISSION.json, bus_directory.json, *_brief.md, DONE.json, deliverable.md), "
+        "and run safe inspection/rotation commands (git status/diff/log/branch/rev-parse, "
+        "fractalpus bus status/watch/inbox/rebind/retire/rotate/rotate-shift/validate/done/send, or "
+        "fractalpus bus launch-one with --handoff-file, --retire-old-cid, "
+        "or --brief-file <path-to-*SHIFT_HANDOFF*.md>)."
     )
     return _hook_envelope.format_hook_response(
         decision="deny",
@@ -749,48 +888,76 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
     if int(payload.get("invocationNum") or 0) != 0:
         return {}
     now_ts = time.time() if now is None else now
-    steps = int(payload.get("initialNumSteps") or 0)
+    payload_steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
     caller_level = _resolve_conversation_level(payload)
     thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
 
     conv_id = _resolve_conv_id(payload)
     sf = _state_path(payload)
-    state: dict[str, Any] = {}
-    try:
-        if sf.is_file():
-            loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                state = loaded
-    except Exception:
-        state = {}
+    state = _load_state_file(sf)
 
     entry = state.get(conv_id)
     if not isinstance(entry, dict):
         entry = {"level": "green"}
 
+    eff_steps = max(_safe_nonneg_int(entry.get("max_steps")), payload_steps)
     tr_path = _find_transcript_path(payload)
     tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
     entry["scan"] = scan_meta
 
-    level, reasons = evaluate_staleness(initial_num_steps=steps, transcript_stats=tstats, thresholds=thresholds)
-    prev = str(entry.get("level") or "green")
+    level, reasons = evaluate_staleness(initial_num_steps=eff_steps, transcript_stats=tstats, thresholds=thresholds)
+    comp = int(tstats.get("compactions") or 0)
+    pcp_rot_cp = thresholds.get("pcp_rotation_compactions", 2.0)
+    prev = str(entry.get("level") or "green").strip().lower()
     rank = {"green": 0, "yellow": 1, "red": 2}
-    if level == "green" or rank.get(level, 0) <= rank.get(prev, 0):
+
+    # Once a shift hits RED, persist RED monotonically so compaction or omitted steps never clear it.
+    if level == "red" or prev == "red":
+        if level != "red":
+            prev_reasons = entry.get("last_reasons")
+            reasons = [str(r) for r in prev_reasons if str(r).strip()] if isinstance(prev_reasons, list) else reasons
+            if not reasons:
+                reasons = ["persisted_state=red"]
+        emit_level = "red"
+        entry["level"] = "red"
+    elif caller_level in ("L0", "L1") and comp >= pcp_rot_cp:
+        # L0/L1 past pcp_rotation_compactions: re-emit concise RED rotation banner on every turn start
+        # so compaction never erases the rotation trigger, while keeping evaluate_staleness() ownership clean.
+        emit_level = "red"
+        reasons = [f"compactions={comp} >= {int(pcp_rot_cp)}", *reasons]
+    elif level == "yellow":
+        prev_yellow_epoch = entry.get("yellow_compaction_epoch")
+        if prev == "yellow" and prev_yellow_epoch == comp:
+            _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
+            state[conv_id] = entry
+            _atomic_write(sf, state)
+            return {}
+        emit_level = "yellow"
+        if rank.get(level, 0) > rank.get(prev, 0):
+            entry["level"] = "yellow"
+        entry["yellow_compaction_epoch"] = comp
+    else:
+        _update_entry_telemetry(entry, eff_steps=eff_steps, tstats=tstats, zone=level, reasons=reasons)
         state[conv_id] = entry
         _atomic_write(sf, state)
         return {}
 
-    entry["level"] = level
+    _update_entry_telemetry(
+        entry,
+        eff_steps=eff_steps,
+        tstats=tstats,
+        zone="red" if emit_level == "red" else level,
+        reasons=reasons,
+    )
     state[conv_id] = entry
     _atomic_write(sf, state)
 
-    tag = "RED — SHIFT ROTATION REQUIRED AT NEXT CLEAN CHECKPOINT" if level == "red" else "YELLOW — PREPARE SHIFT HANDOFF"
+    tag = "RED — SHIFT ROTATION REQUIRED" if emit_level == "red" else "YELLOW — PREPARE SHIFT HANDOFF"
     msg = (
         f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: {tag}]\n"
         f"Triggered: level={caller_level}, {', '.join(reasons)}.\n"
-        "Excellent work. Your shift is approaching rotation — finish your current atomic step, "
-        "do NOT open brand-new multi-hour workstreams in this context, and invoke `/shift-handoff` "
-        "to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
+        "Finish your current atomic step, do NOT open brand-new multi-hour workstreams in this context, "
+        "and invoke `/shift-handoff` to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
     )
     return {
         "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
@@ -800,10 +967,36 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
 
 def _run_self_test() -> int:
     with tempfile.TemporaryDirectory() as td:
+        base_cfg_dir = Path(td) / ".ops"
+        base_cfg_dir.mkdir(parents=True, exist_ok=True)
+        # Pin explicit budgets so self-test is deterministic regardless of repo/plugin config overrides.
+        (base_cfg_dir / "fractalpus.json").write_text(
+            json.dumps({
+                "shift_budgets": {
+                    "yellow_steps": 160,
+                    "red_steps": 280,
+                    "yellow_turns": 150,
+                    "red_turns": 240,
+                    "yellow_context_pct": 0.65,
+                    "red_context_pct": 0.85,
+                    "context_window_tokens": 1_000_000,
+                    "yellow_transcript_mb": 4.0,
+                    "red_transcript_mb": 10.0,
+                    "pcp_rotation_compactions": 3,
+                    "red_compactions": 4,
+                    "by_level": {
+                        "L0": {"yellow_turns": 300, "red_turns": 450},
+                        "L1": {"yellow_turns": 150, "red_turns": 240},
+                        "L2": {"yellow_turns": 150, "red_turns": 240},
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
         art = Path(td) / "art"
         tr = Path(td) / "transcript.jsonl"
         # 1. Prose mentioning "compaction" / "CONTEXT_COMPACTION" + 2 real checkpoints -> green here
-        #    (because CP#2 is owned exclusively by pcp_recovery_hook.py -> zero double-nag race!)
+        #    (below pcp_rotation_compactions=3 and red_compactions=4)
         tr.write_text(
             json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": '"compaction" "CONTEXT_COMPACTION"'}) + "\n"
             + json.dumps({"step_index": 100, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "# Resuming"}) + "\n"
@@ -815,7 +1008,7 @@ def _run_self_test() -> int:
             "invocationNum": 0, "initialNumSteps": 40, "conversationId": "c1",
             "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
         }, now=t0)
-        assert r0 == {}, f"Expected green (CP#2 owned by pcp_recovery_hook): {r0}"
+        assert r0 == {}, f"Expected green below pcp_rotation_compactions/red_compactions: {r0}"
 
         # 2. Mid-turn invocationNum > 0 -> ignored
         assert handle_pre_invocation({"invocationNum": 2, "initialNumSteps": 300, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0) == {}
@@ -823,15 +1016,34 @@ def _run_self_test() -> int:
         # 3. Wall-clock idle age (e.g. 24h overnight sleep at 50 steps) MUST stay GREEN (no time-based rotation!)
         r_age = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.0 * 3600)
         assert r_age == {}, f"Expected green on 24h idle wall-clock age: {r_age}"
-        # Yellow triggers on real step load (305 steps >= 300), then debounces at 315
+        # Yellow triggers on real step load (305 steps >= 300), then debounces at 315 within same compaction epoch
         r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 305, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.1 * 3600)
         assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=305" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
         assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 315, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.2 * 3600) == {}
 
-        # 4. Escalation to Red at 405 steps fires once, then debounces
+        # 4. Escalation to Red at 405 steps fires AND RE-EMITS on every subsequent turn start even if payload steps drop!
         r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 405, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.1 * 3600)
         assert "RED" in r_r1["injectSteps"][0]["systemMessage"]["systemMessage"], r_r1
-        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.2 * 3600) == {}
+        r_r2 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.2 * 3600)
+        assert "RED — SHIFT ROTATION REQUIRED" in r_r2["injectSteps"][0]["systemMessage"]["systemMessage"], r_r2
+        # PreToolUse omitting initialNumSteps MUST still see persisted max_steps=405 and hard-block non-handoff edits!
+        ptu_block = handle_pre_tool_use({
+            "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "app.py")}},
+        })
+        assert ptu_block.get("decision") == "deny", f"Expected RED hard-block with omitted initialNumSteps: {ptu_block}"
+        assert handle_pre_tool_use({
+            "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / ".ops" / "bus_directory.json")}},
+        }) == {}, "Expected bus_directory.json allowed at RED"
+        assert handle_pre_tool_use({
+            "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
+            "toolCall": {"name": "write_file", "args": {"Path": str(Path(td) / ".ops" / "shift_n1_brief.md")}},
+        }) == {}, "Expected *_brief.md allowed at RED"
+        live_z, live_reasons = get_live_staleness_status({
+            "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
+        })
+        assert live_z == "red" and any("steps=405" in r for r in live_reasons), (live_z, live_reasons)
 
         # 5. Hard Red compaction ceiling (>= 4 real DONE checkpoints) triggers Red
         art2 = Path(td) / "art2"
@@ -866,7 +1078,6 @@ def _run_self_test() -> int:
         assert r_turns_l0 == {}, f"Expected default L0 GREEN at 150 turns: {r_turns_l0}"
         r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "level": "L1", "conversationId": "c4_l1", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
         assert r_turns == {} or "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
-        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(Path(td) / "tr4_300.jsonl")}, now=t0) if (Path(td) / "tr4_300.jsonl").exists() else None
         tr4_300 = Path(td) / "tr4_300.jsonl"
         tr4_300.write_text("\n".join(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(300)) + "\n", encoding="utf-8")
         r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "cwd": td, "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4_300)}, now=t0)
@@ -879,7 +1090,7 @@ def _run_self_test() -> int:
             json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": 600_000, "cache_read_tokens": 50_000, "output_tokens": 5_000}) + "\n",
             encoding="utf-8",
         )
-        r_ctx = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 5, "conversationId": "c5", "artifactDirectoryPath": str(art5), "transcriptPath": str(tr5)}, now=t0)
+        r_ctx = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 5, "conversationId": "c5", "cwd": td, "artifactDirectoryPath": str(art5), "transcriptPath": str(tr5)}, now=t0)
         assert "YELLOW" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"] and "context=" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"], r_ctx
 
         # 9. Per-tier shift_budgets.by_level overrides:
@@ -894,6 +1105,8 @@ def _run_self_test() -> int:
                     "red_turns": 120,
                     "by_level": {
                         "L0": {"yellow_turns": 300, "red_turns": 450},
+                        "L1": {"yellow_turns": 60, "red_turns": 120},
+                        "L2": {"yellow_turns": 60, "red_turns": 120},
                     },
                 }
             }),
@@ -940,7 +1153,7 @@ def _run_self_test() -> int:
         ci_l1 = config_loader.resolve_shift_budgets(cfg={"shift_budgets": {"yellow_turns": 60, "by_level": {"l0": {"yellow_turns": 250}}}}, level="l1")
         assert ci_l1["yellow_turns"] == 60.0, ci_l1
 
-    print("PASS: all 14 shift_staleness_guard checks verified (single alert owner, zero wall-clock false triggers, step/turn/context Yellow/Red, micro-step immunity, Red CP#4 ceiling, debounce, per-tier by_level overrides).")
+    print("PASS: all shift_staleness_guard checks verified (persisted max_steps, RED re-emission, live status, handoff allowlist, micro-step immunity, Red CP ceiling, debounce, per-tier by_level overrides).")
     return 0
 
 

@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import time
 from typing import Any
@@ -15,7 +16,12 @@ from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
-_NON_RUNNING_CONFIRMED_STATES = frozenset({"IDLE", "UNKNOWN", "ERROR", "ARCHIVED"})
+# Indeterminate RPC state ("UNKNOWN") is NEVER proof of death — fail-safe!
+_NON_RUNNING_CONFIRMED_STATES = frozenset({"IDLE", "ERROR", "ARCHIVED"})
+_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS = 900.0
+_DEFAULT_STALE_ZOMBIE_MINUTES = 120.0
+_DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES = 60.0
+_PROTECTED_COS_ROLES = frozenset({"chief_of_staff", "cos"})
 _WORKSPACE_ORPHAN_TITLE_MARKERS = (
     "## Level Contract",
     "[Sniper]",
@@ -398,6 +404,152 @@ def _is_protected_live_card(card: dict[str, Any]) -> bool:
     return not _is_terminal_card(card)
 
 
+def _is_protected_coordinator_or_cos(card: dict[str, Any]) -> bool:
+    """Return True if a card is a chief_of_staff (@cos-*) or pinned L0/L1 coordinator."""
+    role = str(card.get("role") or "").strip().lower()
+    if role in _PROTECTED_COS_ROLES:
+        return True
+    for field in ("slot", "handle", "name", "title"):
+        val = str(card.get(field) or "").strip().lower()
+        if not val:
+            continue
+        if (
+            val.startswith("@cos")
+            or val.startswith("cos-")
+            or "@cos-" in val
+            or "chief_of_staff" in val
+        ):
+            return True
+    level = _card_level(card)
+    if level in _PROTECTED_LEVELS and (
+        card.get("pinned") is True or card.get("protected") is True
+    ):
+        return True
+    return False
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _is_parent_in_rotation_grace(
+    parent_card: dict[str, Any] | None,
+    *,
+    now_ts: float,
+    grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+) -> bool:
+    """Return True if a parent card is in an active shift-rotation grace window.
+
+    Protects children from cascade-reaping whenever the parent has a
+    ``successor_cid`` (or ``successor_conversation_id``) OR was retired less
+    than ``grace_seconds`` (default 900s / 15 min) ago.
+    """
+    if not isinstance(parent_card, dict):
+        return False
+    successor = str(
+        parent_card.get("successor_cid")
+        or parent_card.get("successor_conversation_id")
+        or ""
+    ).strip()
+    if successor:
+        return True
+    for field in ("retired_utc", "retired_at", "archived_utc"):
+        ts = _parse_iso_ts(parent_card.get(field))
+        if ts is not None:
+            if (now_ts - ts) < max(0.0, float(grace_seconds)):
+                return True
+            return False
+    return False
+
+
+def _worktree_has_recent_unpushed_work(
+    card: dict[str, Any],
+    *,
+    now_ts: float,
+    recent_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
+) -> bool:
+    """Return True if the card's bound worktree has dirty edits or unpushed commits < recent_minutes old."""
+    raw_wt = str(
+        card.get("worktree")
+        or card.get("worktree_path")
+        or card.get("cwd")
+        or ""
+    ).strip()
+    if not raw_wt:
+        return False
+    wt_path = pathlib.Path(raw_wt)
+    if not wt_path.is_dir() or not (wt_path / ".git").exists():
+        return False
+
+    cutoff_sec = max(0.0, float(recent_minutes)) * 60.0
+
+    # 1. Check dirty / untracked files in the worktree.
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout.strip():
+            newest_mtime: float | None = None
+            for line in status_proc.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel = line[3:].strip()
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
+                fpath = wt_path / rel
+                try:
+                    st = fpath.stat()
+                    if newest_mtime is None or st.st_mtime > newest_mtime:
+                        newest_mtime = st.st_mtime
+                except OSError:
+                    continue
+            if newest_mtime is None or (now_ts - newest_mtime) < cutoff_sec:
+                return True
+    except Exception:
+        pass
+
+    # 2. Check recent unpushed commits on HEAD.
+    for log_args in (
+        ["git", "-C", str(wt_path), "log", "--branches", "--not", "--remotes", "--format=%ct", "-n", "1"],
+        ["git", "-C", str(wt_path), "log", "origin/main..HEAD", "--format=%ct", "-n", "1"],
+    ):
+        try:
+            log_proc = subprocess.run(
+                log_args,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if log_proc.returncode == 0 and log_proc.stdout.strip():
+                commit_ts = float(log_proc.stdout.strip().splitlines()[0])
+                if (now_ts - commit_ts) < cutoff_sec:
+                    return True
+                break
+        except Exception:
+            continue
+
+    return False
+
+
 def _prune_retired_shift_cards(
     dirs: list[pathlib.Path],
     *,
@@ -573,7 +725,7 @@ def _discover_workspace_orphans(
             if cid not in skipped_running:
                 skipped_running.append(cid)
             continue
-        if run_state not in {"IDLE", "UNKNOWN", "ERROR"}:
+        if run_state not in {"IDLE", "ERROR"}:
             continue
 
         seen_cids.add(cid)
@@ -598,7 +750,9 @@ def sweep_orphans(
     repo_root: str = "",
     dry_run: bool = False,
     max_age_hours: float = 24.0,
-    stale_zombie_minutes: float = 30.0,
+    stale_zombie_minutes: float = _DEFAULT_STALE_ZOMBIE_MINUTES,
+    shift_rotation_grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+    dirty_worktree_grace_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
     prune_retired_cards: bool = False,
     include_workspace_sweep: bool = True,
     org_bus_mod: Any = None,
@@ -612,6 +766,7 @@ def sweep_orphans(
     now_iso = _utc_now_iso()
 
     known_cids: set[str] = set()
+    cards_by_cid: dict[str, dict[str, Any]] = {}
     non_archived_cids: list[str] = []
     retired_cids: set[str] = set()
     for card in cards:
@@ -619,6 +774,7 @@ def sweep_orphans(
         if not cid:
             continue
         known_cids.add(cid)
+        cards_by_cid[cid] = card
         if _is_terminal_card(card):
             retired_cids.add(cid)
         if not bool(card.get("archived")):
@@ -672,6 +828,9 @@ def sweep_orphans(
     seen_candidates: set[str] = set()
     skipped_protected = 0
     skipped_running: list[str] = []
+    skipped_unknown: list[str] = []
+    skipped_rotation_grace: list[str] = []
+    skipped_dirty_worktree: list[str] = []
 
     for card in cards:
         cid = _card_cid(card)
@@ -687,8 +846,20 @@ def sweep_orphans(
                 skipped_running.append(cid)
             continue
 
+        # HARD INVARIANT: NEVER auto-reap indeterminate RPC run_state ("UNKNOWN" / ERR).
+        if live_state == "UNKNOWN" or live_state.startswith("ERR("):
+            if cid not in skipped_unknown:
+                skipped_unknown.append(cid)
+            continue
+
         level = _card_level(card)
         parent_cid = _card_parent_cid(card)
+        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
+        parent_in_rotation_grace = _is_parent_in_rotation_grace(
+            parent_card,
+            now_ts=now_ts,
+            grace_seconds=shift_rotation_grace_seconds,
+        )
 
         if level in _PROTECTED_LEVELS:
             if level == "L0" and cid in superseded_l0_cids:
@@ -706,6 +877,14 @@ def sweep_orphans(
                 )
                 continue
             if level == "L1" and live_state in _NON_RUNNING_CONFIRMED_STATES and latest_active_l0_cid:
+                if _is_protected_coordinator_or_cos(card):
+                    skipped_protected += 1
+                    continue
+                if parent_in_rotation_grace:
+                    if cid not in skipped_rotation_grace:
+                        skipped_rotation_grace.append(cid)
+                    skipped_protected += 1
+                    continue
                 card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
                 parent_is_superseded = bool(parent_cid and parent_cid in retired_cids)
                 older_than_running_l0 = bool(
@@ -732,13 +911,30 @@ def sweep_orphans(
             skipped_protected += 1
             continue
 
-        parent_retired = bool(parent_cid and parent_cid in retired_cids)
         has_done = _done_sentinel_exists(card)
         self_terminal = (
             bool(card.get("retired"))
             or has_done
             or _card_title(card).startswith("[SHIFT-ENDED]")
         )
+        parent_retired = bool(parent_cid and parent_cid in retired_cids)
+        if parent_retired and not self_terminal:
+            if _is_protected_coordinator_or_cos(card):
+                skipped_protected += 1
+                continue
+            if parent_in_rotation_grace:
+                if cid not in skipped_rotation_grace:
+                    skipped_rotation_grace.append(cid)
+                continue
+            if _worktree_has_recent_unpushed_work(
+                card,
+                now_ts=now_ts,
+                recent_minutes=dirty_worktree_grace_minutes,
+            ):
+                if cid not in skipped_dirty_worktree:
+                    skipped_dirty_worktree.append(cid)
+                continue
+
         if parent_retired or self_terminal:
             seen_candidates.add(cid)
             candidates.append(
@@ -754,11 +950,24 @@ def sweep_orphans(
             continue
 
         # Detect post-reboot zombie snipers / L2 / L3 cards without DONE.json
-        # whose live run_state is confirmed IDLE/UNKNOWN and older than grace window.
-        if live_state in {"IDLE", "UNKNOWN"}:
+        # whose live run_state is CONFIRMED IDLE and older than grace window.
+        # NEVER reap chief_of_staff (@cos-*), pinned L0/L1 coordinators, or
+        # lanes with dirty/unpushed worktree edits < 60 min old.
+        if live_state == "IDLE":
+            if _is_protected_coordinator_or_cos(card):
+                skipped_protected += 1
+                continue
             card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid))
             age_minutes = ((now_ts - card_ts) / 60.0) if card_ts is not None else None
             if age_minutes is not None and age_minutes >= max(0.0, float(stale_zombie_minutes)):
+                if _worktree_has_recent_unpushed_work(
+                    card,
+                    now_ts=now_ts,
+                    recent_minutes=dirty_worktree_grace_minutes,
+                ):
+                    if cid not in skipped_dirty_worktree:
+                        skipped_dirty_worktree.append(cid)
+                    continue
                 seen_candidates.add(cid)
                 candidates.append(
                     {
@@ -810,6 +1019,9 @@ def sweep_orphans(
             "would_reap": candidates,
             "skipped_protected": skipped_protected,
             "skipped_running": skipped_running,
+            "skipped_unknown": skipped_unknown,
+            "skipped_rotation_grace": skipped_rotation_grace,
+            "skipped_dirty_worktree": skipped_dirty_worktree,
             "cards_stamped": [],
             "skipped_manifests": skipped_manifests,
             "would_prune_cards": would_prune_cards,
@@ -874,6 +1086,9 @@ def sweep_orphans(
         "would_reap": [],
         "skipped_protected": skipped_protected,
         "skipped_running": skipped_running,
+        "skipped_unknown": skipped_unknown,
+        "skipped_rotation_grace": skipped_rotation_grace,
+        "skipped_dirty_worktree": skipped_dirty_worktree,
         "cards_stamped": cards_stamped,
         "skipped_manifests": skipped_manifests,
         "would_prune_cards": would_prune_cards,
@@ -888,7 +1103,12 @@ def _cmd_reap_orphans(args: Any) -> int:
         repo_root=getattr(args, "repo_root", ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         max_age_hours=float(getattr(args, "max_age_hours", 24.0)),
-        stale_zombie_minutes=float(getattr(args, "stale_zombie_minutes", 30.0)),
+        stale_zombie_minutes=float(
+            getattr(args, "stale_zombie_minutes", _DEFAULT_STALE_ZOMBIE_MINUTES)
+        ),
+        shift_rotation_grace_seconds=float(
+            getattr(args, "shift_rotation_grace_seconds", _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
+        ),
         prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
         include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)),
     )
@@ -919,8 +1139,14 @@ def register_reap_orphans_commands(subparsers: Any, org_bus_mod: Any = None) -> 
     p.add_argument(
         "--stale-zombie-minutes",
         type=float,
-        default=30.0,
-        help="Grace window in minutes before IDLE/UNKNOWN non-L0/L1 cards without DONE.json are reaped as zombies",
+        default=_DEFAULT_STALE_ZOMBIE_MINUTES,
+        help="Grace window in minutes before confirmed IDLE non-L0/L1 cards without DONE.json or recent worktree edits are reaped as zombies (default: 120)",
+    )
+    p.add_argument(
+        "--shift-rotation-grace-seconds",
+        type=float,
+        default=_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+        help="Grace window in seconds after parent shift rotation before cascade-reaping children (default: 900)",
     )
     p.add_argument(
         "--no-workspace-sweep",

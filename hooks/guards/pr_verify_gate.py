@@ -25,6 +25,13 @@ from . import GuardContext, register_guard
 from ._responses import _deny_response
 
 _GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_CMD_DIR_CHANGE_RE = re.compile(
+    r"""(?:^|[;&|(\n])\s*(?:(?:cd(?:\s+/d)?|Set-Location|Push-Location|pushd|sl)(?:\s+-(?:Literal)?Path)?\s+|git\s+-C\s+)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
+    re.IGNORECASE,
+)
+_GH_PR_HEAD_RE = re.compile(
+    r"""(?:--head|-H)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
+)
 
 _VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {".svg", ".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
@@ -670,14 +677,149 @@ def evaluate_pr_verification_gate(
     }
 
 
+def _find_git_root(path: Path) -> Path | None:
+    """Walk up from `path` to locate the enclosing git repo or worktree root."""
+    try:
+        current = path.expanduser().resolve()
+    except OSError:
+        current = path
+    if current.is_file():
+        current = current.parent
+    if not current.is_dir():
+        return None
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _extract_hook_cwd(ctx: GuardContext) -> Path | None:
+    """Extract an explicit command working directory from GuardContext payload/args."""
+    candidates: list[Any] = [
+        ctx.args.get("Cwd"),
+        ctx.args.get("cwd"),
+        ctx.payload.get("cwd"),
+        ctx.payload.get("Cwd"),
+    ]
+    tool_input = ctx.payload.get("tool_input")
+    if isinstance(tool_input, Mapping):
+        candidates.extend([tool_input.get("Cwd"), tool_input.get("cwd")])
+    for raw in candidates:
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            if p.is_dir():
+                return p
+    return None
+
+
+def _resolve_worktree_for_branch(branch: str, base_repo: Path) -> Path | None:
+    """Match a `--head <branch>` value against `git worktree list --porcelain`."""
+    clean_branch = branch.strip()
+    if ":" in clean_branch:
+        clean_branch = clean_branch.rsplit(":", 1)[-1].strip()
+    if not clean_branch:
+        return None
+    target_ref = f"refs/heads/{clean_branch}"
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=str(base_repo),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+
+    current_wt: Path | None = None
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            current_wt = None
+            continue
+        if stripped.startswith("worktree "):
+            raw_path = stripped[len("worktree ") :].strip()
+            current_wt = Path(raw_path)
+        elif stripped.startswith("branch ") and current_wt is not None:
+            ref = stripped[len("branch ") :].strip()
+            if ref == target_ref and current_wt.is_dir():
+                return current_wt
+    return None
+
+
+def _resolve_pr_target_repo_root(
+    cmd_text: str,
+    fallback_ws_root: Path | None,
+    *,
+    hook_cwd: str | Path | None = None,
+) -> Path | None:
+    """Resolve the actual repo/worktree directory for `gh pr create`.
+
+    Resolution precedence:
+    1. Explicit `cd` / `Set-Location` / `Push-Location` / `git -C` target in `cmd_text`.
+    2. Matching worktree from `git worktree list --porcelain` for `--head <branch>`.
+    3. Hook `cwd` (if inside a git repo/worktree).
+    4. Fallback `ws_root`.
+    """
+    base_dir: Path | None = None
+    if hook_cwd:
+        hc = Path(str(hook_cwd))
+        if hc.is_dir():
+            base_dir = hc
+    if base_dir is None and fallback_ws_root is not None:
+        base_dir = Path(fallback_ws_root)
+
+    # 1. Explicit directory-change or `git -C` in the shell command (use the last match).
+    if cmd_text:
+        matches = list(_CMD_DIR_CHANGE_RE.finditer(cmd_text))
+        for m in reversed(matches):
+            raw_target = next((g for g in m.groups() if g), "").strip()
+            if not raw_target or raw_target.startswith("$"):
+                continue
+            cand = Path(raw_target)
+            if not cand.is_absolute() and base_dir is not None:
+                cand = base_dir / cand
+            git_root = _find_git_root(cand)
+            if git_root is not None:
+                return git_root
+
+        # 2. Match `--head <branch>` / `-H <branch>` against `git worktree list`.
+        head_match = _GH_PR_HEAD_RE.search(cmd_text)
+        if head_match and base_dir is not None:
+            branch_val = next((g for g in head_match.groups() if g), "").strip()
+            wt_root = _resolve_worktree_for_branch(branch_val, base_dir)
+            if wt_root is not None:
+                return wt_root
+
+    # 3. Hook `cwd` if it belongs to a git repo/worktree.
+    if hook_cwd:
+        git_root = _find_git_root(Path(str(hook_cwd)))
+        if git_root is not None:
+            return git_root
+
+    # 4. Fallback `ws_root`.
+    if fallback_ws_root is not None:
+        return _find_git_root(Path(fallback_ws_root)) or Path(fallback_ws_root)
+    return None
+
+
 @register_guard(priority=56, phases=("PreToolUse",))
 def check_pr_verify_gate(ctx: GuardContext) -> dict[str, Any] | None:
     """PreToolUse guard: fast-exit on non-PR commands; verify diffs before `gh pr create`."""
     if not ctx.is_cmd or not ctx.cmd_text or not _GH_PR_CREATE_RE.search(ctx.cmd_text):
         return None
-    if ctx.ws_root is None:
+    hook_cwd = _extract_hook_cwd(ctx)
+    target_root = _resolve_pr_target_repo_root(
+        ctx.cmd_text,
+        Path(ctx.ws_root) if ctx.ws_root is not None else None,
+        hook_cwd=hook_cwd,
+    )
+    if target_root is None:
         return None
-    result = evaluate_pr_verification_gate(Path(ctx.ws_root))
+    result = evaluate_pr_verification_gate(target_root)
     if result.get("blocked"):
         reasons = "; ".join(str(r) for r in result.get("block_reasons") or ())
         msg = (
@@ -689,6 +831,7 @@ def check_pr_verify_gate(ctx: GuardContext) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "_resolve_pr_target_repo_root",
     "check_pr_verify_gate",
     "evaluate_pr_verification_gate",
 ]

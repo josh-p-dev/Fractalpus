@@ -30,7 +30,21 @@ except Exception:  # pragma: no cover - optional dependency
 _NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
-    {"pytest", "cargo", "gh", "git", "python", "python3", "node", "npm", "ruff"}
+    {
+        "pytest",
+        "cargo",
+        "gh",
+        "git",
+        "python",
+        "python3",
+        "node",
+        "npm",
+        "ruff",
+        "blood",
+        "codex",
+        "pwsh",
+        "powershell",
+    }
 )
 INACTIVE_CARD_STATUSES: frozenset[str] = frozenset(
     {"done", "retired", "archived", "completed", "closed"}
@@ -64,9 +78,21 @@ def _is_card_inactive(data: dict[str, Any]) -> bool:
 
 
 def _is_standing_by_or_cos(card: dict[str, Any]) -> bool:
-    """Return True if a shift card is a standing-by/waiting coordinator or chief_of_staff."""
+    """Return True if a shift card is a standing-by/waiting coordinator, pinned L0/L1, or chief_of_staff."""
     role = str(card.get("role") or "").strip().lower()
     if role in {"chief_of_staff", "cos"}:
+        return True
+    for field_name in ("slot", "handle", "name", "title"):
+        val = str(card.get(field_name) or "").strip().lower()
+        if val and (
+            val.startswith("@cos")
+            or val.startswith("cos-")
+            or "@cos-" in val
+            or "chief_of_staff" in val
+        ):
+            return True
+    level = str(card.get("level") or "").strip().upper()
+    if level in {"L0", "L1"} and (card.get("pinned") is True or card.get("protected") is True):
         return True
     if bool(card.get("standing_by")):
         return True
@@ -78,6 +104,103 @@ def _is_standing_by_or_cos(card: dict[str, Any]) -> bool:
         "standby",
     }:
         return True
+    return False
+
+
+def _is_unknown_run_state(card: dict[str, Any]) -> bool:
+    """Return True if the card explicitly records indeterminate UNKNOWN run_state."""
+    raw = str(card.get("run_state") or "").strip().upper()
+    raw = raw.replace("RUN_STATE_", "")
+    return raw == "UNKNOWN"
+
+
+def _query_live_conv_state(cid: str) -> str:
+    """Query live ConversationService runState for `cid` (fail-open to '' if CS unavailable)."""
+    try:
+        from fractalpus.bus import resolve_org_bus
+
+        ob = resolve_org_bus(None)
+        get_state = getattr(ob, "get_conv_state", None)
+        if callable(get_state):
+            raw = str(get_state(cid) or "").strip().upper()
+            return raw.replace("RUN_STATE_", "")
+    except Exception:
+        pass
+    return ""
+
+
+def _is_parent_in_rotation_grace(
+    parent_card: dict[str, Any] | None,
+    *,
+    now: float,
+    grace_sec: float = 900.0,
+) -> bool:
+    """Return True if parent has successor_cid or retired_utc < grace_sec old."""
+    if not isinstance(parent_card, dict):
+        return False
+    if str(
+        parent_card.get("successor_cid")
+        or parent_card.get("successor_conversation_id")
+        or ""
+    ).strip():
+        return True
+    for field_name in ("retired_utc", "retired_at", "archived_utc"):
+        ep = _parse_ts_epoch(parent_card.get(field_name))
+        if ep is not None:
+            return (now - ep) < max(0.0, float(grace_sec))
+    return False
+
+
+def _worktree_has_recent_edits(worktree_path: str | Path | None, *, now: float, grace_sec: float = 3600.0) -> bool:
+    """Return True if a bound worktree has dirty edits or unpushed commits newer than grace_sec."""
+    if not worktree_path:
+        return False
+    wt = Path(str(worktree_path))
+    if not wt.is_dir() or not (wt / ".git").exists():
+        return False
+    try:
+        st_proc = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain"],
+            creationflags=_NO_WINDOW_FLAGS,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if st_proc.returncode == 0 and st_proc.stdout.strip():
+            newest: float | None = None
+            for line in st_proc.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel = line[3:].strip()
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
+                try:
+                    mt = (wt / rel).stat().st_mtime
+                    if newest is None or mt > newest:
+                        newest = mt
+                except OSError:
+                    continue
+            if newest is None or (now - newest) < grace_sec:
+                return True
+    except Exception:
+        pass
+    try:
+        log_proc = subprocess.run(
+            ["git", "-C", str(wt), "log", "--branches", "--not", "--remotes", "--format=%ct", "-n", "1"],
+            creationflags=_NO_WINDOW_FLAGS,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            commit_ts = float(log_proc.stdout.strip().splitlines()[0])
+            if (now - commit_ts) < grace_sec:
+                return True
+    except Exception:
+        pass
     return False
 
 
@@ -641,6 +764,7 @@ class HeartbeatSupervisorDaemon:
     governor: DynamicResourceGovernor | None = None
     subprocess_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None
     active_process_checker: Callable[[str | Path | None], bool] | None = None
+    live_state_checker: Callable[[str], str] | None = None
     parent_push_dispatcher: Callable[[str, dict[str, Any]], Any] | None = None
     clock: Callable[[], float] = _now_ts
 
@@ -665,6 +789,8 @@ class HeartbeatSupervisorDaemon:
             self.subprocess_runner = self._default_run_cmd
         if self.active_process_checker is None:
             self.active_process_checker = _has_active_worktree_subprocess
+        if self.live_state_checker is None:
+            self.live_state_checker = _query_live_conv_state
 
     def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1471,8 +1597,11 @@ class HeartbeatSupervisorDaemon:
                 cmd = ["fractalpus", "bus", "send", "--cid", cid, "--message", nudge_msg]
                 rc = 0
                 if not self.dry_run:
-                    proc = self.subprocess_runner(cmd)
-                    rc = proc.returncode
+                    try:
+                        proc = self.subprocess_runner(cmd)
+                        rc = proc.returncode
+                    except subprocess.TimeoutExpired:
+                        rc = 124
                     lane_state["nudged_at"] = now
                     lane_state["nudge_count"] = int(lane_state.get("nudge_count", 0)) + 1
                     self._record_merkle(
@@ -1510,6 +1639,68 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             if effective_silence >= self.rescue_sec and not lane_state.get("rescued_at"):
+                # Fail-safe 1: Check live ConversationService runState before declaring dead!
+                live_state = ""
+                if callable(self.live_state_checker):
+                    try:
+                        live_state = str(self.live_state_checker(cid) or "").strip().upper().replace("RUN_STATE_", "")
+                    except Exception:
+                        live_state = ""
+                if live_state == "RUNNING":
+                    event = {
+                        "action": "skip_live_running",
+                        "cid": cid,
+                        "live_run_state": live_state,
+                        "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
+                    }
+                    self._emit(event)
+                    actions.append(event)
+                    continue
+                if live_state == "UNKNOWN" or live_state.startswith("ERR(") or _is_unknown_run_state(card):
+                    event = {
+                        "action": "skip_unknown_run_state",
+                        "cid": cid,
+                        "live_run_state": live_state or "UNKNOWN",
+                        "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
+                    }
+                    self._emit(event)
+                    actions.append(event)
+                    continue
+                # Fail-safe 2: 15-min shift-rotation grace window on parent card.
+                p_cid_check = str(
+                    card.get("parent_cid") or card.get("parent_conversation_id") or ""
+                ).strip()
+                if p_cid_check and _is_parent_in_rotation_grace(
+                    all_cards_by_cid.get(p_cid_check), now=now
+                ):
+                    event = {
+                        "action": "skip_parent_rotation_grace",
+                        "cid": cid,
+                        "parent_cid": p_cid_check,
+                        "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
+                    }
+                    self._emit(event)
+                    actions.append(event)
+                    continue
+                # Fail-safe 3: Dirty/unpushed worktree edits < 60 min old.
+                if _worktree_has_recent_edits(worktree, now=now):
+                    event = {
+                        "action": "skip_dirty_worktree",
+                        "cid": cid,
+                        "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
+                        "worktree": worktree,
+                    }
+                    self._emit(event)
+                    actions.append(event)
+                    continue
                 if not gov["can_spawn"]:
                     event = {
                         "action": "defer_rescue_governor",
@@ -1551,11 +1742,24 @@ class HeartbeatSupervisorDaemon:
                 ]
                 rescue_rc = 0
                 retire_rc = 0
+                retire_skipped = False
                 false_reap = False
                 if not self.dry_run:
-                    rescue_rc = self.subprocess_runner(rescue_cmd).returncode
-                    retire_rc = self.subprocess_runner(retire_cmd).returncode
-                    if retire_rc == 0:
+                    try:
+                        rescue_rc = self.subprocess_runner(rescue_cmd).returncode
+                    except subprocess.TimeoutExpired:
+                        rescue_rc = 124
+                    # KILLER-BUG GUARD: NEVER retire the lane if launching the rescue
+                    # sniper failed (rescue_rc != 0)!
+                    if rescue_rc == 0:
+                        try:
+                            retire_rc = self.subprocess_runner(retire_cmd).returncode
+                        except subprocess.TimeoutExpired:
+                            retire_rc = 124
+                    else:
+                        retire_rc = -1
+                        retire_skipped = True
+                    if rescue_rc == 0 and retire_rc == 0:
                         # A DONE can race either command. Retirement itself stamps
                         # retired/archived, so those flags are not proof of DONE.
                         current = _refresh_card(card)
@@ -1716,6 +1920,7 @@ class HeartbeatSupervisorDaemon:
                     "dry_run": self.dry_run,
                     "rescue_returncode": rescue_rc,
                     "retire_returncode": retire_rc,
+                    "retire_skipped": retire_skipped,
                     "false_reap": false_reap,
                     "reason": signal["reason"],
                     "marker": signal["marker"],

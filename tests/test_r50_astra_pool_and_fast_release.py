@@ -153,11 +153,11 @@ def test_429_stops_admission_at_actual_resource_or_operator_limit(
 
 @pytest.mark.parametrize("flags,strict", [([], False), (["--strict-config"], True),
                                            (["--no-strict-config"], False)])
-def test_portable_actual_child_flags(codex, flags, strict, monkeypatch):
+def test_portable_actual_child_flags(codex, flags, strict):
     portable = load_plugin_script("invoke_astra_portable")
-    monkeypatch.setattr(portable, "_detect_shift_card_issue", lambda cwd: None)
     out = codex / "report"
-    assert portable.main(["--prompt", "check", "--effort", "medium", "-o", str(out), *flags]) == 0
+    assert portable.main(["--prompt", "check", "--effort", "medium", "--cwd", str(codex),
+                          "--pass-index", "2", "-o", str(out), *flags]) == 0
     argv = json.loads(out.read_bytes())["argv"]
     assert ("--strict-config" in argv) is strict
     assert "--no-strict-config" not in argv

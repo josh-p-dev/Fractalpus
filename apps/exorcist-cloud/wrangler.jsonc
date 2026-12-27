@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "exorcist-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "EXORCISM_COORDINATOR",
+        "class_name": "ExorcismCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ExorcismCoordinatorDO"]
+    }
+  ],
+  "vars": {
+    "OPENROUTER_MODEL": "deepseek/deepseek-v4.1-flash-1214",
+    "JEV_MODEL": "jev-1.16.0",
+    "DEFAULT_SPEND_GUARD_USD": "0.25",
+    "TARGET_AUDIT_COST_USD": "0.03",
+    "PRODUCT_PRICE_LOW_USD": "9",
+    "PRODUCT_PRICE_HIGH_USD": "29"
+  }
+}

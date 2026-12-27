@@ -1,0 +1,3839 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Exorcist Cloud — War-Room Dashboard</title>
+  <meta name="description" content="Self-contained dark-glass War-Room dashboard for Exorcist Cloud: MetabolicLedger ROI, #368 24-cluster FOOM Scorecard, 15-second Repo Exorcism launcher, Kokoro-82M briefing player, and GeniusCapsuleV1 domain packs.">
+  <meta name="color-scheme" content="dark">
+  <style>
+    :root {
+      --bg-base: #06090f;
+      --bg-elevated: rgba(13, 19, 33, 0.78);
+      --bg-elevated-strong: rgba(15, 23, 42, 0.90);
+      --bg-inset: rgba(6, 10, 19, 0.72);
+      --border-subtle: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.26);
+      --border-accent: rgba(34, 211, 238, 0.40);
+      --highlight-top: rgba(255, 255, 255, 0.06);
+
+      --text-primary: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(16, 185, 129, 0.35);
+
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(34, 211, 238, 0.13);
+      --cyan-border: rgba(34, 211, 238, 0.35);
+
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.35);
+
+      --rose: #f43f5e;
+      --rose-soft: rgba(244, 63, 94, 0.14);
+      --rose-border: rgba(244, 63, 94, 0.38);
+
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.14);
+      --violet-border: rgba(167, 139, 250, 0.36);
+
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+
+      --radius-lg: 18px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --radius-pill: 999px;
+      --shadow-glass: 0 20px 50px -24px rgba(0, 0, 0, 0.85), inset 0 1px 0 var(--highlight-top);
+      --transition-fast: 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      --transition-med: 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background-color: var(--bg-base);
+      background-image:
+        radial-gradient(ellipse 68% 48% at 14% -4%, rgba(34, 211, 238, 0.14), transparent 62%),
+        radial-gradient(ellipse 56% 42% at 86% 2%, rgba(167, 139, 250, 0.14), transparent 62%),
+        radial-gradient(ellipse 58% 44% at 50% 96%, rgba(16, 185, 129, 0.09), transparent 64%),
+        radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 100% 100%, 26px 26px;
+      background-attachment: fixed;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+      font-family: var(--font-mono);
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Sticky War-Room Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(6, 9, 15, 0.84);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .topbar-inner {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: var(--text-primary);
+    }
+
+    .brand-mark {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.22), rgba(167, 139, 250, 0.24));
+      border: 1px solid rgba(34, 211, 238, 0.4);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 24px -8px rgba(34, 211, 238, 0.55);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 0.98rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      line-height: 1.15;
+    }
+
+    .brand-sub {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 0.80rem;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: var(--radius-pill);
+      border: 1px solid transparent;
+      transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+    }
+
+    .nav-link:hover {
+      color: var(--text-primary);
+      background: rgba(148, 163, 184, 0.08);
+      border-color: var(--border-subtle);
+    }
+
+    .nav-link.active {
+      color: var(--cyan);
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+    }
+
+    .header-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .span-12 { grid-column: span 12; }
+    .span-8 { grid-column: span 8; }
+    .span-7 { grid-column: span 7; }
+    .span-6 { grid-column: span 6; }
+    .span-5 { grid-column: span 5; }
+    .span-4 { grid-column: span 4; }
+
+    /* Hero Intro Banner */
+    .hero {
+      padding: 22px 24px;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(125deg, rgba(13, 19, 33, 0.86), rgba(11, 20, 36, 0.78));
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--shadow-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .hero-copy h1 {
+      margin: 0 0 6px;
+      font-size: clamp(1.35rem, 2.4vw, 1.9rem);
+      font-weight: 760;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      background: linear-gradient(95deg, #f8fafc 0%, #bae6fd 52%, #c4b5fd 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-copy p {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 0.90rem;
+      max-width: 72ch;
+    }
+
+    .hero-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      align-items: flex-end;
+      text-align: right;
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    .hero-meta-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    /* Glass Panel */
+    .panel {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+      scroll-margin-top: 76px;
+      transition: border-color var(--transition-fast);
+    }
+
+    .panel:hover {
+      border-color: var(--border-strong);
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title-group {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .panel-eyebrow {
+      font-size: 0.69rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .panel-subtitle {
+      margin: 0;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+    }
+
+    .panel-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Pills & Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 0.71rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      border: 1px solid var(--border-subtle);
+      background: rgba(148, 163, 184, 0.09);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .badge-dot.pulse {
+      animation: pulse-dot 2s ease-in-out infinite;
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    .badge.emerald {
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+    }
+
+    .badge.cyan {
+      color: var(--cyan);
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+    }
+
+    .badge.amber {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+
+    .badge.rose {
+      color: var(--rose);
+      background: var(--rose-soft);
+      border-color: var(--rose-border);
+    }
+
+    .badge.violet {
+      color: var(--violet);
+      background: var(--violet-soft);
+      border-color: var(--violet-border);
+    }
+
+    .badge.slate {
+      color: var(--text-muted);
+      background: rgba(148, 163, 184, 0.09);
+      border-color: var(--border-subtle);
+    }
+
+    /* Buttons */
+    .btn {
+      appearance: none;
+      font-family: var(--font-sans);
+      font-size: 0.80rem;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: rgba(30, 41, 59, 0.72);
+      color: var(--text-primary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast), box-shadow var(--transition-fast);
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: rgba(51, 65, 85, 0.78);
+      border-color: rgba(148, 163, 184, 0.42);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0891b2, #2563eb);
+      border-color: rgba(34, 211, 238, 0.55);
+      color: #f8fafc;
+      box-shadow: 0 8px 24px -10px rgba(34, 211, 238, 0.55);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #06b6d4, #3b82f6);
+      border-color: rgba(34, 211, 238, 0.85);
+    }
+
+    .btn-violet {
+      background: linear-gradient(135deg, #7c3aed, #6366f1);
+      border-color: rgba(167, 139, 250, 0.55);
+      color: #f8fafc;
+    }
+
+    .btn-violet:hover:not(:disabled) {
+      background: linear-gradient(135deg, #8b5cf6, #818cf8);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border-subtle);
+      color: var(--text-secondary);
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 0.74rem;
+    }
+
+    /* Inputs */
+    .input, .select {
+      width: 100%;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 0.84rem;
+      padding: 9px 12px;
+      transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    }
+
+    .input::placeholder {
+      color: var(--text-dim);
+    }
+
+    .input:focus, .select:focus {
+      outline: none;
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+    }
+
+    .select {
+      cursor: pointer;
+    }
+
+    .label {
+      display: block;
+      font-size: 0.73rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      letter-spacing: 0.015em;
+    }
+
+    /* Filter Chips */
+    .chip-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .chip {
+      appearance: none;
+      border: 1px solid var(--border-subtle);
+      background: rgba(15, 23, 42, 0.65);
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .chip:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .chip.active {
+      color: var(--cyan);
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+    }
+
+    .chip.active.emerald {
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+    }
+
+    .chip.active.amber {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+
+    .chip.active.rose {
+      color: var(--rose);
+      background: var(--rose-soft);
+      border-color: var(--rose-border);
+    }
+
+    .chip.active.violet {
+      color: var(--violet);
+      background: var(--violet-soft);
+      border-color: var(--violet-border);
+    }
+
+    /* KPI Strip (Panel 1) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .kpi-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .kpi-card.highlight {
+      background: linear-gradient(155deg, rgba(16, 185, 129, 0.12), rgba(6, 10, 19, 0.78));
+      border-color: var(--emerald-border);
+    }
+
+    .kpi-label {
+      font-size: 0.70rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+
+    .kpi-value {
+      font-size: clamp(1.15rem, 1.8vw, 1.48rem);
+      font-weight: 760;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+      font-family: var(--font-mono);
+      line-height: 1.2;
+    }
+
+    .kpi-value.emerald { color: var(--emerald); }
+    .kpi-value.cyan { color: var(--cyan); }
+    .kpi-value.amber { color: var(--amber); }
+    .kpi-value.violet { color: var(--violet); }
+    .kpi-value.rose { color: var(--rose); }
+
+    .kpi-hint {
+      font-size: 0.71rem;
+      color: var(--text-dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ROI Layout */
+    .roi-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.6fr);
+      gap: 16px;
+      align-items: stretch;
+    }
+
+    .chart-box {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .chart-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+
+    .svg-chart {
+      width: 100%;
+      height: 184px;
+      display: block;
+    }
+
+    /* Data Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+      text-align: left;
+    }
+
+    th {
+      padding: 9px 11px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      background: rgba(15, 23, 42, 0.85);
+      border-bottom: 1px solid var(--border-subtle);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 8px 11px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover td {
+      background: rgba(34, 211, 238, 0.04);
+    }
+
+    .repo-cell {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-primary);
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Panel 2: 24-Cluster Scorecard */
+    .scorecard-top {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 20px;
+      align-items: center;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+    }
+
+    .gauge-wrap {
+      position: relative;
+      width: 124px;
+      height: 124px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .gauge-svg {
+      width: 124px;
+      height: 124px;
+      transform: rotate(-90deg);
+    }
+
+    .gauge-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      pointer-events: none;
+    }
+
+    .gauge-score {
+      font-family: var(--font-mono);
+      font-size: 1.65rem;
+      font-weight: 780;
+      color: var(--text-primary);
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .gauge-label {
+      font-size: 0.66rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--cyan);
+      margin-top: 4px;
+    }
+
+    .scorecard-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .summary-stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .mini-stat {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .mini-stat-label {
+      font-size: 0.67rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .mini-stat-value {
+      font-size: 1.05rem;
+      font-weight: 750;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+
+    .scorecard-controls {
+      display: grid;
+      grid-template-columns: auto minmax(160px, 210px) minmax(180px, 1fr);
+      gap: 10px;
+      align-items: center;
+    }
+
+    .cluster-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .cluster-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color var(--transition-fast), transform var(--transition-fast);
+      min-width: 0;
+    }
+
+    .cluster-card:hover {
+      border-color: var(--border-accent);
+      transform: translateY(-1px);
+    }
+
+    .cluster-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .cluster-id {
+      font-family: var(--font-mono);
+      font-size: 0.69rem;
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+
+    .cluster-name {
+      font-size: 0.83rem;
+      font-weight: 650;
+      color: var(--text-primary);
+      line-height: 1.25;
+      min-height: 2.1em;
+    }
+
+    .cluster-domain {
+      font-size: 0.69rem;
+      color: var(--text-muted);
+    }
+
+    .cluster-score-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .cluster-score {
+      font-family: var(--font-mono);
+      font-size: 0.96rem;
+      font-weight: 740;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cluster-delta {
+      font-family: var(--font-mono);
+      font-size: 0.70rem;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cluster-delta.pos { color: var(--emerald); }
+    .cluster-delta.neg { color: var(--rose); }
+    .cluster-delta.flat { color: var(--text-dim); }
+
+    .bar-track {
+      width: 100%;
+      height: 6px;
+      border-radius: var(--radius-pill);
+      background: rgba(148, 163, 184, 0.14);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: linear-gradient(90deg, var(--cyan), var(--emerald));
+      transition: width var(--transition-med);
+    }
+
+    .bar-fill.amber { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+    .bar-fill.violet { background: linear-gradient(90deg, #8b5cf6, #22d3ee); }
+    .bar-fill.rose { background: linear-gradient(90deg, #f43f5e, #fb7185); }
+
+    /* Panel 3: Exorcism Launcher */
+    .launcher-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    .form-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .form-row-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 130px;
+      gap: 10px;
+    }
+
+    .tier-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .tier-card {
+      appearance: none;
+      text-align: left;
+      width: 100%;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 11px 12px;
+      cursor: pointer;
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: border-color var(--transition-fast), background var(--transition-fast), box-shadow var(--transition-fast);
+    }
+
+    .tier-card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .tier-card.selected {
+      border-color: var(--cyan-border);
+      background: linear-gradient(155deg, rgba(34, 211, 238, 0.14), rgba(15, 23, 42, 0.85));
+      box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.22);
+    }
+
+    .tier-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .tier-name {
+      font-size: 0.84rem;
+      font-weight: 700;
+    }
+
+    .tier-price {
+      font-family: var(--font-mono);
+      font-size: 0.96rem;
+      font-weight: 760;
+      color: var(--emerald);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tier-desc {
+      font-size: 0.71rem;
+      color: var(--text-muted);
+    }
+
+    .spend-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 92px;
+      gap: 10px;
+      align-items: center;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--cyan);
+      cursor: pointer;
+    }
+
+    .validation-msg {
+      font-size: 0.73rem;
+      color: var(--rose);
+      min-height: 1.1em;
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 9px;
+    }
+
+    .telemetry-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px 11px;
+    }
+
+    .telemetry-label {
+      font-size: 0.67rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .telemetry-val {
+      font-family: var(--font-mono);
+      font-size: 0.98rem;
+      font-weight: 740;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+
+    .progress-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .progress-bar-lg {
+      width: 100%;
+      height: 10px;
+      border-radius: var(--radius-pill);
+      background: rgba(148, 163, 184, 0.14);
+      overflow: hidden;
+      border: 1px solid rgba(148, 163, 184, 0.12);
+    }
+
+    .progress-bar-lg-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: var(--radius-pill);
+      background: linear-gradient(90deg, var(--cyan), var(--violet), var(--emerald));
+      transition: width 260ms ease, background 200ms ease;
+    }
+
+    .progress-bar-lg-fill.amber {
+      background: linear-gradient(90deg, #f59e0b, #fbbf24);
+    }
+
+    .progress-bar-lg-fill.rose {
+      background: linear-gradient(90deg, #f43f5e, #fb7185);
+    }
+
+    .progress-bar-lg-fill.emerald {
+      background: linear-gradient(90deg, #10b981, #34d399);
+    }
+
+    .noul-and-ws {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .noul-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .noul-row {
+      display: grid;
+      grid-template-columns: 138px minmax(0, 1fr) 36px;
+      gap: 8px;
+      align-items: center;
+      font-size: 0.74rem;
+    }
+
+    .noul-name {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .noul-count {
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      color: var(--text-primary);
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ws-feed {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 215px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .ws-item {
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.12);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: center;
+      font-size: 0.73rem;
+    }
+
+    .ws-msg {
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .ws-meta {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: var(--text-dim);
+      white-space: nowrap;
+    }
+
+    .findings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Panel 4: Kokoro-82M Audio Player */
+    .audio-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr);
+      gap: 16px;
+      align-items: stretch;
+    }
+
+    .audio-deck {
+      background: var(--bg-inset);
+      border: 1px solid var(--violet-border);
+      border-radius: var(--radius-md);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: inset 0 0 36px -24px rgba(167, 139, 250, 0.55);
+    }
+
+    .waveform-canvas {
+      width: 100%;
+      height: 120px;
+      display: block;
+      border-radius: var(--radius-sm);
+      background: rgba(6, 9, 15, 0.85);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .audio-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .audio-scrub-row {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) 44px;
+      gap: 8px;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--text-muted);
+    }
+
+    .transcript-box {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px;
+      max-height: 248px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .transcript-line {
+      appearance: none;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 0.80rem;
+      line-height: 1.4;
+      cursor: pointer;
+      display: grid;
+      grid-template-columns: 42px minmax(0, 1fr);
+      gap: 10px;
+      transition: all var(--transition-fast);
+    }
+
+    .transcript-line:hover {
+      background: rgba(167, 139, 250, 0.08);
+      color: var(--text-primary);
+    }
+
+    .transcript-line.active {
+      background: var(--violet-soft);
+      border-color: var(--violet-border);
+      color: var(--text-primary);
+    }
+
+    .transcript-ts {
+      font-family: var(--font-mono);
+      font-size: 0.70rem;
+      color: var(--violet);
+      font-weight: 600;
+      padding-top: 2px;
+    }
+
+    /* Panel 5: GeniusCapsuleV1 Browser */
+    .capsule-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .capsule-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color var(--transition-fast), transform var(--transition-fast);
+    }
+
+    .capsule-card:hover {
+      border-color: var(--violet-border);
+      transform: translateY(-2px);
+    }
+
+    .capsule-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .capsule-name {
+      margin: 0;
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .capsule-desc {
+      margin: 0;
+      font-size: 0.79rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+      flex: 1;
+    }
+
+    .noul-pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .noul-pill {
+      font-family: var(--font-mono);
+      font-size: 0.67rem;
+      padding: 2px 7px;
+      border-radius: var(--radius-pill);
+      background: rgba(34, 211, 238, 0.09);
+      border: 1px solid rgba(34, 211, 238, 0.24);
+      color: #67e8f9;
+    }
+
+    .capsule-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(148, 163, 184, 0.10);
+      font-size: 0.73rem;
+      color: var(--text-muted);
+    }
+
+    /* Drawer / Modal */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(2, 6, 14, 0.76);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: flex;
+      justify-content: flex-end;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 200ms ease;
+    }
+
+    .drawer-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer-panel {
+      width: min(560px, 100vw);
+      height: 100%;
+      background: #0b1120;
+      border-left: 1px solid var(--border-strong);
+      box-shadow: -20px 0 60px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .drawer-backdrop.open .drawer-panel {
+      transform: translateX(0);
+    }
+
+    .drawer-head {
+      padding: 18px 20px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      flex: 1;
+    }
+
+    .drawer-foot {
+      padding: 14px 20px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+    }
+
+    .matrix-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      font-size: 0.72rem;
+    }
+
+    .matrix-item.covered {
+      border-color: var(--emerald-border);
+      background: rgba(16, 185, 129, 0.08);
+    }
+
+    .json-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: #05080f;
+      border: 1px solid var(--border-subtle);
+      color: #a5f3fc;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    /* Footer */
+    .footer {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 18px 20px 36px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.75rem;
+      color: var(--text-dim);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 120;
+      background: var(--bg-elevated-strong);
+      border: 1px solid var(--cyan-border);
+      color: var(--text-primary);
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 0.78rem;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 200ms ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Empty states */
+    .empty-state {
+      padding: 20px;
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 0.80rem;
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 1180px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cluster-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .roi-split, .launcher-grid, .audio-grid { grid-template-columns: 1fr; }
+      .capsule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 900px) {
+      .scorecard-top { grid-template-columns: 1fr; justify-items: center; text-align: center; }
+      .scorecard-summary { width: 100%; }
+      .scorecard-controls { grid-template-columns: 1fr; }
+      .noul-and-ws { grid-template-columns: 1fr; }
+      .summary-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 680px) {
+      .container { padding: 16px 12px 48px; gap: 14px; }
+      .panel { padding: 15px 14px; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cluster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .capsule-grid { grid-template-columns: 1fr; }
+      .telemetry-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .form-row-2 { grid-template-columns: 1fr; }
+      .hero-meta { align-items: flex-start; text-align: left; }
+      .hero-meta-row { justify-content: flex-start; }
+      .matrix-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 460px) {
+      .cluster-grid { grid-template-columns: 1fr; }
+      .tier-grid { grid-template-columns: 1fr; }
+      .noul-row { grid-template-columns: 112px minmax(0, 1fr) 30px; }
+      .nav-links { display: none; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="Exorcist Cloud War-Room Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z" stroke="#22d3ee" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M12 7.2L16.2 9.6V14.4L12 16.8L7.8 14.4V9.6L12 7.2Z" stroke="#a78bfa" stroke-width="1.5" stroke-linejoin="round"/>
+            <circle cx="12" cy="12" r="2.1" fill="#10b981"/>
+          </svg>
+        </span>
+        <span>
+          <span class="brand-title">Exorcist Cloud</span>
+          <span class="brand-sub">OURO06 War-Room · Cloudflare Workers + Durable Objects</span>
+        </span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary dashboard sections">
+        <a class="nav-link active" href="#panel-roi">MetabolicLedger</a>
+        <a class="nav-link" href="#panel-scorecard">#368 Scorecard</a>
+        <a class="nav-link" href="#panel-launcher">Exorcise</a>
+        <a class="nav-link" href="#panel-audio">Briefing</a>
+        <a class="nav-link" href="#panel-capsules">Capsules</a>
+      </nav>
+
+      <div class="header-status">
+        <span id="global-mode-badge" class="badge amber" role="status" aria-live="polite">
+          <span class="badge-dot pulse" aria-hidden="true"></span>
+          <span id="global-mode-text">OFFLINE DEMO</span>
+        </span>
+        <span id="health-pill" class="badge slate">
+          <span class="badge-dot" aria-hidden="true"></span>
+          <span id="health-pill-text">Probing /health…</span>
+        </span>
+        <button id="btn-refresh-all" type="button" class="btn btn-sm btn-ghost">Sync Live</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <!-- Hero Strip -->
+    <section class="hero span-12" aria-label="War-Room Overview">
+      <div class="hero-copy">
+        <h1>Autonomous Codebase Exorcism &amp; Metabolic Telemetry</h1>
+        <p>
+          Parallel zero-history micro-mind sweeps paired with hosted <span class="mono">jev-1.16.0</span> 7-Noul triage,
+          pre-egress secret redaction, per-job SpendGuard limits, and WebSocket hibernation telemetry.
+          Self-contained dark-glass console with honest <span class="mono">LIVE API</span> vs <span class="mono">OFFLINE DEMO</span> reporting.
+        </p>
+      </div>
+      <div class="hero-meta">
+        <div class="hero-meta-row">
+          <span class="badge cyan" id="meta-micromind">deepseek/deepseek-v4.1-flash-1214</span>
+          <span class="badge violet" id="meta-jev">jev-1.16.0</span>
+        </div>
+        <div class="hero-meta-row">
+          <span id="meta-compat">Compat: 2026-12-27</span>
+          <span>·</span>
+          <span id="meta-updated">Updated: —</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 1: Live MetabolicLedger ROI Ticker -->
+    <section id="panel-roi" class="panel span-12" aria-labelledby="roi-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-eyebrow">Panel 01 · /api/metabolic-roi</span>
+          <h2 id="roi-heading" class="panel-title">
+            Live MetabolicLedger ROI Ticker
+            <span id="roi-mode-badge" class="badge amber">OFFLINE DEMO</span>
+          </h2>
+          <p class="panel-subtitle">Unit economics across real and simulated Exorcist Cloud audits: revenue earned versus token spend.</p>
+        </div>
+        <div class="panel-actions">
+          <span class="badge emerald" id="roi-range-pill">$9–$29 Pricing Band</span>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card highlight">
+          <span class="kpi-label">ROI Multiple</span>
+          <span class="kpi-value emerald" id="kpi-roi-multiple">—</span>
+          <span class="kpi-hint">USD Earned / Token USD</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Gross Margin</span>
+          <span class="kpi-value cyan" id="kpi-margin">—</span>
+          <span class="kpi-hint">Net after inference cost</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Avg Token Cost</span>
+          <span class="kpi-value amber" id="kpi-avg-cost">—</span>
+          <span class="kpi-hint">Target ~$0.03 per audit</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Total Audits</span>
+          <span class="kpi-value" id="kpi-total-audits">—</span>
+          <span class="kpi-hint">Completed ledger entries</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Total USD Earned</span>
+          <span class="kpi-value emerald" id="kpi-total-earned">—</span>
+          <span class="kpi-hint" id="kpi-pricing-hint">Range: $9–$29</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Total Token Spend</span>
+          <span class="kpi-value amber" id="kpi-total-spend">—</span>
+          <span class="kpi-hint">SpendGuard metered</span>
+        </article>
+      </div>
+
+      <div class="roi-split">
+        <div class="chart-box">
+          <div class="chart-head">
+            <span>ROI Multiple Trend (Recent Audits)</span>
+            <span class="badge slate" id="roi-chart-meta">Bars: ROIx</span>
+          </div>
+          <svg id="roi-sparkline-svg" class="svg-chart" viewBox="0 0 460 184" role="img" aria-label="Inline bar chart of ROI multiples across recent MetabolicLedger entries"></svg>
+        </div>
+
+        <div class="table-wrap">
+          <table aria-label="Recent MetabolicLedger entries">
+            <thead>
+              <tr>
+                <th>Job ID</th>
+                <th>Repository</th>
+                <th>Token USD</th>
+                <th>Earned USD</th>
+                <th>ROI</th>
+                <th>Recorded</th>
+              </tr>
+            </thead>
+            <tbody id="roi-ledger-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 2: 24-Cluster #368 FOOM Scorecard -->
+    <section id="panel-scorecard" class="panel span-12" aria-labelledby="scorecard-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-eyebrow">Panel 02 · /api/scorecard</span>
+          <h2 id="scorecard-heading" class="panel-title">
+            24-Cluster #368 FOOM Scorecard
+            <span id="scorecard-mode-badge" class="badge amber">OFFLINE DEMO</span>
+          </h2>
+          <p class="panel-subtitle" id="scorecard-title-sub">Autonomous platform maturity across 24 audited clusters.</p>
+        </div>
+        <div class="panel-actions">
+          <span class="badge cyan" id="scorecard-issue-pill">#368</span>
+        </div>
+      </div>
+
+      <div class="scorecard-top">
+        <div class="gauge-wrap" aria-label="Overall FOOM Score Gauge">
+          <svg class="gauge-svg" viewBox="0 0 124 124" aria-hidden="true">
+            <circle cx="62" cy="62" r="52" fill="none" stroke="rgba(148,163,184,0.16)" stroke-width="10"/>
+            <circle id="foom-gauge-ring" cx="62" cy="62" r="52" fill="none" stroke="#22d3ee" stroke-width="10" stroke-linecap="round" stroke-dasharray="326.73" stroke-dashoffset="326.73"/>
+          </svg>
+          <div class="gauge-center">
+            <span class="gauge-score" id="foom-overall-score">—</span>
+            <span class="gauge-label">FOOM</span>
+          </div>
+        </div>
+
+        <div class="scorecard-summary">
+          <div class="summary-stats">
+            <div class="mini-stat">
+              <div class="mini-stat-label">Total Clusters</div>
+              <div class="mini-stat-value" id="sc-count-total">0</div>
+            </div>
+            <div class="mini-stat">
+              <div class="mini-stat-label">Verified Live</div>
+              <div class="mini-stat-value" style="color: var(--emerald);" id="sc-count-live">0</div>
+            </div>
+            <div class="mini-stat">
+              <div class="mini-stat-label">Unit Verified</div>
+              <div class="mini-stat-value" style="color: var(--amber);" id="sc-count-unit">0</div>
+            </div>
+            <div class="mini-stat">
+              <div class="mini-stat-label">In Progress</div>
+              <div class="mini-stat-value" style="color: var(--cyan);" id="sc-count-progress">0</div>
+            </div>
+          </div>
+
+          <div class="scorecard-controls">
+            <div class="chip-row" role="group" aria-label="Filter clusters by status">
+              <button type="button" class="chip active" data-sc-status="all">All</button>
+              <button type="button" class="chip emerald" data-sc-status="verified_live">verified_live</button>
+              <button type="button" class="chip amber" data-sc-status="unit_verified">unit_verified</button>
+              <button type="button" class="chip" data-sc-status="in_progress">in_progress</button>
+            </div>
+            <select id="sc-domain-filter" class="select" aria-label="Filter clusters by domain">
+              <option value="all">All Domains</option>
+            </select>
+            <input id="sc-search" class="input" type="search" placeholder="Search cluster name, ID, or domain…" aria-label="Search clusters">
+          </div>
+        </div>
+      </div>
+
+      <div id="cluster-grid" class="cluster-grid" role="list" aria-label="24-cluster scorecard grid"></div>
+    </section>
+
+    <!-- PANEL 3: Interactive 15-Second Repo Exorcism Launcher -->
+    <section id="panel-launcher" class="panel span-12" aria-labelledby="launcher-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-eyebrow">Panel 03 · POST /api/exorcise · WS /api/jobs/:id/ws · GET /api/jobs/:id</span>
+          <h2 id="launcher-heading" class="panel-title">
+            Interactive 15-Second Repo Exorcism Launcher
+            <span id="job-mode-badge" class="badge slate">IDLE</span>
+          </h2>
+          <p class="panel-subtitle">Dispatch a pre-egress redacted 7-Noul audit with live WebSocket telemetry and strict per-job SpendGuard caps.</p>
+        </div>
+        <div class="panel-actions">
+          <span id="job-status-badge" class="badge slate">queued / idle</span>
+          <span id="ws-conn-badge" class="badge slate">WS: standby</span>
+        </div>
+      </div>
+
+      <div class="launcher-grid">
+        <!-- Launcher Form -->
+        <form id="exorcise-form" class="form-card" novalidate>
+          <div>
+            <div class="form-row-2">
+              <div>
+                <label class="label" for="input-repo-url">Public GitHub Repository URL</label>
+                <input id="input-repo-url" class="input mono" type="url" required placeholder="https://github.com/owner/repo" value="https://github.com/example-org/edge-worker-starter">
+              </div>
+              <div>
+                <label class="label" for="input-repo-ref">Git Ref</label>
+                <input id="input-repo-ref" class="input mono" type="text" placeholder="main" value="main">
+              </div>
+            </div>
+            <div id="repo-validation-msg" class="validation-msg" role="alert" aria-live="polite"></div>
+            <div class="chip-row" aria-label="Sample repositories">
+              <button type="button" class="chip sample-repo-btn" data-repo="https://github.com/example-org/edge-worker-starter">edge-worker-starter</button>
+              <button type="button" class="chip sample-repo-btn" data-repo="https://github.com/example-org/agent-swarm-kit">agent-swarm-kit</button>
+              <button type="button" class="chip sample-repo-btn" data-repo="https://github.com/example-org/zero-trust-api">zero-trust-api</button>
+            </div>
+          </div>
+
+          <div>
+            <span class="label">Audit Tier</span>
+            <div class="tier-grid" role="radiogroup" aria-label="Audit pricing tier">
+              <button type="button" class="tier-card selected" role="radio" aria-checked="true" data-tier="starter_9">
+                <span class="tier-top">
+                  <span class="tier-name">Starter</span>
+                  <span class="tier-price">$9</span>
+                </span>
+                <span class="tier-desc">starter_9 · Rapid 7-Noul triage + P0/P1 sweep</span>
+              </button>
+              <button type="button" class="tier-card" role="radio" aria-checked="false" data-tier="pro_29">
+                <span class="tier-top">
+                  <span class="tier-name">Pro</span>
+                  <span class="tier-price">$29</span>
+                </span>
+                <span class="tier-desc">pro_29 · Deep micro-mind pass + remediation pack</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label class="label" for="spend-range">SpendGuard USD Cap (&gt; $0.00, e.g. $0.01, $0.03, $0.25)</label>
+            <div class="spend-row">
+              <input id="spend-range" type="range" min="0.01" max="2.00" step="0.01" value="0.25" aria-label="SpendGuard USD cap slider">
+              <input id="spend-number" class="input tabular" type="number" min="0.0001" step="any" value="0.25" aria-label="SpendGuard USD cap value">
+            </div>
+            <div id="spend-validation-msg" class="validation-msg" role="alert" aria-live="polite"></div>
+          </div>
+
+          <div class="panel-actions" style="justify-content: space-between;">
+            <span class="badge slate" id="active-job-id-pill">Job: none</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="btn-reset-job" type="button" class="btn btn-ghost">Reset</button>
+              <button id="btn-run-demo" type="button" class="btn btn-ghost">Run Demo</button>
+              <button id="btn-run-exorcise" type="submit" class="btn btn-primary">Run Exorcism</button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Live Telemetry Output -->
+        <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
+          <div class="chart-box" style="gap:10px;">
+            <div class="progress-header">
+              <span style="font-size:0.78rem; font-weight:650; color:var(--text-primary);" id="job-progress-label">Ready to launch audit</span>
+              <span class="tabular" style="font-size:0.80rem; color:var(--cyan); font-weight:700;" id="job-progress-pct">0%</span>
+            </div>
+            <div class="progress-bar-lg" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="job-progress-track">
+              <div id="job-progress-fill" class="progress-bar-lg-fill"></div>
+            </div>
+            <div class="telemetry-grid" aria-live="polite">
+              <div class="telemetry-card">
+                <div class="telemetry-label">Files Scanned</div>
+                <div class="telemetry-val" id="tel-files">0</div>
+              </div>
+              <div class="telemetry-card">
+                <div class="telemetry-label">Minds Dispatched</div>
+                <div class="telemetry-val cyan" id="tel-minds">0</div>
+              </div>
+              <div class="telemetry-card">
+                <div class="telemetry-label">Spend / Cap</div>
+                <div class="telemetry-val amber" id="tel-spend">$0.000 / $0.25</div>
+              </div>
+              <div class="telemetry-card">
+                <div class="telemetry-label">Est. Revenue</div>
+                <div class="telemetry-val emerald" id="tel-revenue">$9.00</div>
+              </div>
+              <div class="telemetry-card">
+                <div class="telemetry-label">Gross Margin</div>
+                <div class="telemetry-val emerald" id="tel-margin">—</div>
+              </div>
+              <div class="telemetry-card">
+                <div class="telemetry-label">Redactions Applied</div>
+                <div class="telemetry-val rose" id="tel-redactions">0</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="noul-and-ws">
+            <div class="chart-box">
+              <div class="chart-head">
+                <span>7-Noul Triage Breakdown</span>
+                <span class="badge violet">jev-1.16.0</span>
+              </div>
+              <div id="noul-chart" class="noul-list" aria-label="7-Noul triage counts"></div>
+            </div>
+
+            <div class="chart-box">
+              <div class="chart-head">
+                <span>WebSocket Progress Feed</span>
+                <span class="badge cyan" id="ws-event-count">0 events</span>
+              </div>
+              <ul id="ws-feed" class="ws-feed" aria-live="polite" aria-label="Real-time WebSocket progress events"></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Findings Table -->
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <div class="findings-header">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <h3 style="margin:0; font-size:0.95rem; font-weight:700;">Micro-Mind Findings</h3>
+            <span class="badge slate" id="findings-count-pill">0 findings</span>
+          </div>
+          <div class="chip-row" role="group" aria-label="Filter findings by severity">
+            <button type="button" class="chip active" data-finding-sev="all">all</button>
+            <button type="button" class="chip rose" data-finding-sev="p0">p0</button>
+            <button type="button" class="chip amber" data-finding-sev="p1">p1</button>
+            <button type="button" class="chip" data-finding-sev="p2">p2</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table aria-label="Exorcism findings table">
+            <thead>
+              <tr>
+                <th>Severity</th>
+                <th>File Path</th>
+                <th>Category</th>
+                <th>Summary</th>
+                <th>Remediation</th>
+                <th>Conf.</th>
+                <th>Model</th>
+                <th>Cost</th>
+              </tr>
+            </thead>
+            <tbody id="findings-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 4: Kokoro-82M Audio Executive Briefing Player -->
+    <section id="panel-audio" class="panel span-12" aria-labelledby="audio-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-eyebrow">Panel 04 · Kokoro-82M Voice &amp; Briefing Synthesis</span>
+          <h2 id="audio-heading" class="panel-title">
+            Kokoro-82M Audio Executive Briefing Player
+            <span id="audio-engine-badge" class="badge violet">Ready</span>
+          </h2>
+          <p class="panel-subtitle">Live executive script synthesized directly from current MetabolicLedger ROI and #368 FOOM Scorecard metrics.</p>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-audio-rebuild" type="button" class="btn btn-sm btn-ghost">Regenerate Script</button>
+        </div>
+      </div>
+
+      <div class="audio-grid">
+        <div class="audio-deck">
+          <canvas id="waveform-canvas" class="waveform-canvas" aria-label="Animated audio waveform visualizer"></canvas>
+
+          <div class="audio-scrub-row">
+            <span id="audio-elapsed">0:00</span>
+            <input id="audio-scrub" type="range" min="0" max="100" step="1" value="0" aria-label="Briefing playback scrub bar">
+            <span id="audio-total">0:45</span>
+          </div>
+
+          <div class="audio-controls">
+            <button id="btn-audio-play" type="button" class="btn btn-violet">Play Briefing</button>
+            <button id="btn-audio-stop" type="button" class="btn btn-ghost">Stop</button>
+            <button id="btn-audio-speech" type="button" class="btn btn-sm btn-ghost" aria-pressed="true">Speech: ON</button>
+            <label for="audio-rate" class="sr-only">Playback rate</label>
+            <select id="audio-rate" class="select" style="width:auto; padding:5px 10px; font-size:0.76rem;" aria-label="Playback speed">
+              <option value="0.9">0.9x</option>
+              <option value="1.0" selected>1.0x</option>
+              <option value="1.2">1.2x</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="transcript-box" class="transcript-box" role="list" aria-label="Interactive briefing transcript"></div>
+      </div>
+    </section>
+
+    <!-- PANEL 5: GeniusCapsuleV1 Domain Pack Browser -->
+    <section id="panel-capsules" class="panel span-12" aria-labelledby="capsules-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-eyebrow">Panel 05 · /api/capsules</span>
+          <h2 id="capsules-heading" class="panel-title">
+            GeniusCapsuleV1 Domain Pack Browser
+            <span id="capsules-mode-badge" class="badge amber">OFFLINE DEMO</span>
+          </h2>
+          <p class="panel-subtitle">Versioned verification packs defining target Nouls, benchmark audit costs, and receipt counts.</p>
+        </div>
+        <div class="panel-actions">
+          <span class="badge violet" id="capsules-count-pill">0 packs</span>
+        </div>
+      </div>
+
+      <div id="capsule-domain-tabs" class="chip-row" role="tablist" aria-label="Filter capsules by domain"></div>
+      <div id="capsule-grid" class="capsule-grid" role="list" aria-label="GeniusCapsuleV1 packs"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Exorcist Cloud · OURO06 Self-Contained War-Room · Zero External CDNs · Zero Unsafe DOM Sinks</span>
+    <span id="footer-status" class="mono">Mode: OFFLINE DEMO</span>
+  </footer>
+
+  <!-- Accessible Capsule Inspection Drawer -->
+  <div id="capsule-drawer-backdrop" class="drawer-backdrop" aria-hidden="true">
+    <aside id="capsule-drawer" class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-head">
+        <div>
+          <span class="badge violet" id="drawer-schema">GeniusCapsuleV1</span>
+          <h2 id="drawer-title" style="margin:8px 0 2px; font-size:1.15rem; font-weight:740;">Capsule Details</h2>
+          <p id="drawer-subtitle" style="margin:0; font-size:0.79rem; color:var(--text-muted);"></p>
+        </div>
+        <button id="btn-drawer-close" type="button" class="btn btn-sm btn-ghost" aria-label="Close capsule drawer">Close (Esc)</button>
+      </div>
+      <div class="drawer-body">
+        <p id="drawer-desc" style="margin:0; font-size:0.84rem; color:var(--text-secondary); line-height:1.5;"></p>
+
+        <div class="summary-stats" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+          <div class="mini-stat">
+            <div class="mini-stat-label">Avg Audit Cost</div>
+            <div class="mini-stat-value" style="color:var(--emerald);" id="drawer-cost">$0.03</div>
+          </div>
+          <div class="mini-stat">
+            <div class="mini-stat-label">Verified Receipts</div>
+            <div class="mini-stat-value" style="color:var(--cyan);" id="drawer-receipts">0</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="label">Target Noul Coverage Matrix</div>
+          <div id="drawer-noul-matrix" class="matrix-grid"></div>
+        </div>
+
+        <div>
+          <div class="label">Canonical JSON Spec</div>
+          <pre id="drawer-json-pre" class="json-pre"></pre>
+        </div>
+      </div>
+      <div class="drawer-foot">
+        <button id="btn-copy-spec" type="button" class="btn btn-ghost">Copy Spec</button>
+        <button id="btn-drawer-run-sample" type="button" class="btn btn-primary">Run Sample Exorcism</button>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      const SEVEN_NOULS = [
+        "slop_drift",
+        "secret_leak",
+        "tdd_theater",
+        "invented_cap",
+        "god_file_bloat",
+        "dead_wiring",
+        "security_boundary"
+      ];
+
+      const NOUL_COLORS = {
+        slop_drift: "#22d3ee",
+        secret_leak: "#f43f5e",
+        tdd_theater: "#f59e0b",
+        invented_cap: "#a78bfa",
+        god_file_bloat: "#fb923c",
+        dead_wiring: "#94a3b8",
+        security_boundary: "#10b981"
+      };
+
+      function isValidGithubRepoUrl(raw) {
+        try {
+          const u = new URL(raw);
+          if (u.protocol !== "https:" || u.hostname !== "github.com") return false;
+          const parts = u.pathname.split("/").filter(Boolean);
+          if (parts.length !== 2) return false;
+          const segRe = /^[A-Za-z0-9_.-]+$/;
+          return segRe.test(parts[0]) && segRe.test(parts[1]);
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      const FALLBACK_HEALTH = {
+        ok: true,
+        service: "exorcist-cloud",
+        compatibilityDate: "2026-12-27",
+        models: {
+          microMind: "deepseek/deepseek-v4.1-flash-1214",
+          jev: "jev-1.16.0"
+        },
+        ts: "2026-12-27T17:50:00.000Z"
+      };
+
+      const DEFAULT_LEDGER_ENTRIES = [
+        { jobId: "exo_9f2a1c", repoUrl: "https://github.com/example-org/edge-worker-starter", tokenUsd: 0.028, earnedUsd: 9.0, roiMultiple: 321.4, recordedAt: "2026-12-27T17:12:00.000Z" },
+        { jobId: "exo_4d8b3e", repoUrl: "https://github.com/example-org/agent-swarm-kit", tokenUsd: 0.041, earnedUsd: 29.0, roiMultiple: 707.3, recordedAt: "2026-12-27T16:40:00.000Z" },
+        { jobId: "exo_7a1e5f", repoUrl: "https://github.com/example-org/zero-trust-api", tokenUsd: 0.033, earnedUsd: 29.0, roiMultiple: 878.8, recordedAt: "2026-12-27T15:54:00.000Z" },
+        { jobId: "exo_2c6f9b", repoUrl: "https://github.com/example-org/kv-cache-router", tokenUsd: 0.022, earnedUsd: 9.0, roiMultiple: 409.1, recordedAt: "2026-12-27T15:08:00.000Z" },
+        { jobId: "exo_5e3d8a", repoUrl: "https://github.com/example-org/telemetry-bridge", tokenUsd: 0.031, earnedUsd: 9.0, roiMultiple: 290.3, recordedAt: "2026-12-27T14:21:00.000Z" },
+        { jobId: "exo_8b0c4d", repoUrl: "https://github.com/example-org/schema-guard-cli", tokenUsd: 0.025, earnedUsd: 29.0, roiMultiple: 1160.0, recordedAt: "2026-12-27T13:45:00.000Z" },
+        { jobId: "exo_1f7a2e", repoUrl: "https://github.com/example-org/durable-queue-lab", tokenUsd: 0.030, earnedUsd: 9.0, roiMultiple: 300.0, recordedAt: "2026-12-27T12:59:00.000Z" }
+      ];
+
+      function buildMetabolicPayload(entries) {
+        const totalAudits = entries.length;
+        const totalTokenSpendUsd = entries.reduce((acc, e) => acc + Number(e.tokenUsd || 0), 0);
+        const totalUsdEarned = entries.reduce((acc, e) => acc + Number(e.earnedUsd || 0), 0);
+        const roiMultiple = totalTokenSpendUsd > 0 ? totalUsdEarned / totalTokenSpendUsd : 0;
+        const grossMarginPct = totalUsdEarned > 0 ? ((totalUsdEarned - totalTokenSpendUsd) / totalUsdEarned) * 100 : 0;
+        const avgCostPerAuditUsd = totalAudits > 0 ? totalTokenSpendUsd / totalAudits : 0.03;
+        return {
+          updatedAt: new Date().toISOString(),
+          totalAudits,
+          totalTokenSpendUsd: Number(totalTokenSpendUsd.toFixed(4)),
+          totalUsdEarned: Number(totalUsdEarned.toFixed(2)),
+          roiMultiple: Number(roiMultiple.toFixed(1)),
+          grossMarginPct: Number(grossMarginPct.toFixed(2)),
+          avgCostPerAuditUsd: Number(avgCostPerAuditUsd.toFixed(4)),
+          pricingRangeUsd: { min: 9, max: 29 },
+          ledgerEntries: entries.slice()
+        };
+      }
+
+      const DEFAULT_CLUSTERS = [
+        { id: 1, name: "Durable Object SQLite Engine", domain: "Edge Cloud", score: 96.4, status: "verified_live", deltaPct: 4.2 },
+        { id: 2, name: "WebSocket Hibernation Bus", domain: "Edge Cloud", score: 94.1, status: "verified_live", deltaPct: 3.1 },
+        { id: 3, name: "Worker API & Route Guards", domain: "Edge Cloud", score: 95.8, status: "verified_live", deltaPct: 2.6 },
+        { id: 4, name: "Pre-Egress Redaction Shield", domain: "Security & Privacy", score: 98.2, status: "verified_live", deltaPct: 1.9 },
+        { id: 5, name: "SpendGuard Budget Meter", domain: "Runtime Core", score: 97.5, status: "verified_live", deltaPct: 2.4 },
+        { id: 6, name: "7-Noul Triage Classifier", domain: "Jev S1", score: 93.7, status: "verified_live", deltaPct: 5.0 },
+        { id: 7, name: "Micro-Mind Parallel Fanout", domain: "Swarm Orchestration", score: 92.8, status: "unit_verified", deltaPct: 4.6 },
+        { id: 8, name: "Zero-History Prompt Hygiene", domain: "Swarm Orchestration", score: 95.0, status: "verified_live", deltaPct: 1.4 },
+        { id: 9, name: "Backpressure & Retry-After", domain: "Runtime Core", score: 91.6, status: "unit_verified", deltaPct: 2.8 },
+        { id: 10, name: "Hard Privacy Rail Scanner", domain: "Security & Privacy", score: 97.1, status: "verified_live", deltaPct: 1.2 },
+        { id: 11, name: "Safe DOM Sink Enforcer", domain: "Security & Privacy", score: 99.0, status: "verified_live", deltaPct: 3.5 },
+        { id: 12, name: "Slop-Drift Entropy Detector", domain: "Blood Verifier", score: 89.4, status: "unit_verified", deltaPct: 2.1 },
+        { id: 13, name: "TDD-Theater Assertion Audit", domain: "Blood Verifier", score: 88.2, status: "unit_verified", deltaPct: 1.7 },
+        { id: 14, name: "Invented-Cap Static Sweeper", domain: "Blood Verifier", score: 94.5, status: "verified_live", deltaPct: 3.8 },
+        { id: 15, name: "God-File Bloat Profiler", domain: "Blood Verifier", score: 86.7, status: "in_progress", deltaPct: -0.6 },
+        { id: 16, name: "Dead-Wiring Reachability", domain: "Runtime Core", score: 90.3, status: "unit_verified", deltaPct: 2.2 },
+        { id: 17, name: "MetabolicLedger Reconciliation", domain: "Runtime Core", score: 96.0, status: "verified_live", deltaPct: 4.9 },
+        { id: 18, name: "GeniusCapsuleV1 Schema Gate", domain: "Swarm Orchestration", score: 92.4, status: "unit_verified", deltaPct: 1.8 },
+        { id: 19, name: "Hosted Jev Latency Probe", domain: "Jev S1", score: 84.9, status: "in_progress", deltaPct: 3.2 },
+        { id: 20, name: "Probability Calibration Band", domain: "Jev S1", score: 87.6, status: "unit_verified", deltaPct: 1.5 },
+        { id: 21, name: "Multi-Tenant DO Sharding", domain: "Edge Cloud", score: 93.2, status: "unit_verified", deltaPct: 2.7 },
+        { id: 22, name: "Disjoint File Ownership Lock", domain: "Swarm Orchestration", score: 95.4, status: "verified_live", deltaPct: 1.1 },
+        { id: 23, name: "Structured Log Observability", domain: "Jev S1", score: 90.8, status: "unit_verified", deltaPct: 0.9 },
+        { id: 24, name: "Kokoro-82M Briefing Synthesis", domain: "Security & Privacy", score: 85.5, status: "in_progress", deltaPct: 4.1 }
+      ];
+
+      function buildScorecardPayload(clusters) {
+        const avg = clusters.length ? clusters.reduce((a, c) => a + c.score, 0) / clusters.length : 0;
+        return {
+          issueRef: "#368",
+          title: "Rev 71 Exorcist Cloud — 24-Cluster FOOM Readiness Scorecard",
+          updatedAt: "2026-12-27T17:48:00.000Z",
+          overallFoomScore: Number(avg.toFixed(1)),
+          clusters: clusters.slice()
+        };
+      }
+
+      const DEFAULT_CAPSULES = [
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-edge-guard-01",
+          name: "Edge Guard Starter",
+          domain: "Edge Cloud",
+          version: "1.4.0",
+          description: "Targets Cloudflare Workers routes, Durable Object RPC boundaries, and accidental secret egress prior to deployment.",
+          targetNouls: ["secret_leak", "security_boundary", "dead_wiring"],
+          avgAuditCostUsd: 0.026,
+          verifiedReceipts: 412
+        },
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-anti-slop-02",
+          name: "Slop & Bloat Exorcist",
+          domain: "Code Quality",
+          version: "1.2.1",
+          description: "Eliminates speculative drift, oversized monolithic files, and disconnected scaffolding left behind by fast prototyping.",
+          targetNouls: ["slop_drift", "god_file_bloat", "dead_wiring"],
+          avgAuditCostUsd: 0.031,
+          verifiedReceipts: 318
+        },
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-blood-verifier-03",
+          name: "Blood Verifier Suite",
+          domain: "Verification",
+          version: "2.0.0",
+          description: "Audits test harnesses for hollow assertion theater and surfaces arbitrary concurrency throttles hidden in config paths.",
+          targetNouls: ["tdd_theater", "invented_cap"],
+          avgAuditCostUsd: 0.029,
+          verifiedReceipts: 276
+        },
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-privacy-rail-04",
+          name: "Hard Privacy Rail",
+          domain: "Security & Privacy",
+          version: "1.5.2",
+          description: "High-precision pre-egress inspection verifying zero credential literals, zero local paths, and strict trust-boundary enforcement.",
+          targetNouls: ["secret_leak", "security_boundary"],
+          avgAuditCostUsd: 0.024,
+          verifiedReceipts: 549
+        },
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-swarm-topology-05",
+          name: "Swarm Topology Auditor",
+          domain: "Orchestration",
+          version: "1.1.0",
+          description: "Checks multi-agent fanout manifests for invented slot caps, dead handoff wiring, and runaway prompt drift.",
+          targetNouls: ["invented_cap", "dead_wiring", "slop_drift"],
+          avgAuditCostUsd: 0.034,
+          verifiedReceipts: 194
+        },
+        {
+          schema: "GeniusCapsuleV1",
+          id: "cap-full-exorcism-06",
+          name: "Full 7-Noul Deep Sweep",
+          domain: "Full Stack",
+          version: "2.1.0",
+          description: "Comprehensive Pro-tier bundle executing every single Noul detector in parallel under strict per-job SpendGuard limits.",
+          targetNouls: SEVEN_NOULS.slice(),
+          avgAuditCostUsd: 0.041,
+          verifiedReceipts: 683
+        }
+      ];
+
+      /* Application State */
+      const state = {
+        liveApi: {
+          health: false,
+          roi: false,
+          scorecard: false,
+          capsules: false
+        },
+        health: Object.assign({}, FALLBACK_HEALTH),
+        metabolic: buildMetabolicPayload(DEFAULT_LEDGER_ENTRIES),
+        scorecard: buildScorecardPayload(DEFAULT_CLUSTERS),
+        capsules: DEFAULT_CAPSULES.slice(),
+        scStatusFilter: "all",
+        scDomainFilter: "all",
+        scSearch: "",
+        capsuleDomainFilter: "all",
+        selectedTier: "starter_9",
+        findingSevFilter: "all",
+        currentJob: null,
+        wsEvents: [],
+        activeWs: null,
+        pollTimer: null,
+        simTimers: [],
+        running: false,
+        drawerCapsule: null,
+        audio: {
+          playing: false,
+          speechEnabled: true,
+          rate: 1.0,
+          lines: [],
+          totalSec: 45,
+          elapsedSec: 0,
+          activeIndex: 0,
+          rafId: null,
+          tickTimer: null,
+          lastFrameTs: 0,
+          ctx: null
+        }
+      };
+
+      /* Safe DOM Helpers */
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function svgEl(tag, attrs) {
+        const node = document.createElementNS(SVG_NS, tag);
+        if (attrs) {
+          Object.keys(attrs).forEach((k) => node.setAttribute(k, String(attrs[k])));
+        }
+        return node;
+      }
+
+      function fmtUsd(value, digits) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return "$0.00";
+        return "$" + n.toFixed(digits === undefined ? 2 : digits);
+      }
+
+      function parseSpendGuardUsd(rawValue) {
+        const str = String(rawValue === undefined || rawValue === null ? "" : rawValue).trim();
+        if (!str) {
+          return { ok: false, error: "SpendGuard USD cap is required and must be greater than $0.00." };
+        }
+        const num = Number(str);
+        if (!Number.isFinite(num) || num <= 0) {
+          return { ok: false, error: "SpendGuard USD cap must be a finite number greater than $0.00." };
+        }
+        return { ok: true, value: num };
+      }
+
+      function fmtBudgetExact(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return "$—";
+        const fixed = n.toFixed(6).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.000000$/, ".00");
+        const parts = fixed.split(".");
+        if (parts.length === 1) return "$" + fixed + ".00";
+        if (parts[1].length < 2) return "$" + parts[0] + "." + parts[1].padEnd(2, "0");
+        return "$" + fixed;
+      }
+
+      function fmtPct(value, digits) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return "0.0%";
+        return n.toFixed(digits === undefined ? 1 : digits) + "%";
+      }
+
+      function fmtShortTime(iso) {
+        try {
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return "—";
+          return d.toISOString().slice(11, 19) + "Z";
+        } catch (_err) {
+          return "—";
+        }
+      }
+
+      function fmtClock(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return m + ":" + String(r).padStart(2, "0");
+      }
+
+      function repoShortName(url) {
+        try {
+          const u = new URL(url);
+          return u.pathname.replace(/^\/+|\/+$/g, "") || url;
+        } catch (_err) {
+          return url;
+        }
+      }
+
+      function isHttpOrigin() {
+        return window.location.protocol === "http:" || window.location.protocol === "https:";
+      }
+
+      let toastTimer = null;
+      function showToast(message) {
+        const toast = document.getElementById("toast");
+        toast.textContent = message;
+        toast.classList.add("show");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+      }
+
+      function setModeBadge(badgeEl, isLive, liveLabel, offlineLabel) {
+        badgeEl.classList.remove("emerald", "amber", "slate", "cyan");
+        if (isLive) {
+          badgeEl.classList.add("emerald");
+          badgeEl.textContent = liveLabel || "LIVE API";
+        } else {
+          badgeEl.classList.add("amber");
+          badgeEl.textContent = offlineLabel || "OFFLINE DEMO";
+        }
+      }
+
+      function updateGlobalModeUI() {
+        const anyLive = state.liveApi.health || state.liveApi.roi || state.liveApi.scorecard || state.liveApi.capsules;
+        const badge = document.getElementById("global-mode-badge");
+        const text = document.getElementById("global-mode-text");
+        badge.classList.remove("emerald", "amber");
+        badge.classList.add(anyLive ? "emerald" : "amber");
+        text.textContent = anyLive ? "LIVE API" : "OFFLINE DEMO";
+
+        const hp = document.getElementById("health-pill");
+        const hpt = document.getElementById("health-pill-text");
+        hp.classList.remove("emerald", "amber", "slate");
+        if (state.liveApi.health) {
+          hp.classList.add("emerald");
+          hpt.textContent = "/health: OK";
+        } else {
+          hp.classList.add("slate");
+          hpt.textContent = isHttpOrigin() ? "/health: fallback" : "/health: file:// demo";
+        }
+
+        document.getElementById("meta-micromind").textContent = (state.health.models && state.health.models.microMind) || FALLBACK_HEALTH.models.microMind;
+        document.getElementById("meta-jev").textContent = (state.health.models && state.health.models.jev) || FALLBACK_HEALTH.models.jev;
+        document.getElementById("meta-compat").textContent = "Compat: " + (state.health.compatibilityDate || "2026-12-27");
+        document.getElementById("meta-updated").textContent = "Updated: " + fmtShortTime(state.health.ts || new Date().toISOString());
+        document.getElementById("footer-status").textContent = "Mode: " + (anyLive ? "LIVE API" : "OFFLINE DEMO") + " · Service: " + (state.health.service || "exorcist-cloud");
+      }
+
+      /* Safe Fetch JSON helper */
+      async function fetchJson(path, options) {
+        if (!isHttpOrigin()) {
+          throw new Error("offline_file_origin");
+        }
+        const ctrl = new AbortController();
+        const timeoutId = setTimeout(() => ctrl.abort(), 5000);
+        try {
+          const res = await fetch(path, Object.assign({ signal: ctrl.signal }, options || {}));
+          if (!res.ok) {
+            let detail = "";
+            try {
+              const errBody = await res.json();
+              const rawMsg = errBody && (errBody.message || errBody.error);
+              if (rawMsg !== undefined && rawMsg !== null) {
+                detail = String(rawMsg).trim().slice(0, 180);
+              }
+            } catch (_parseErr) {
+              /* non-JSON error body */
+            }
+            throw new Error("HTTP " + res.status + (detail ? ": " + detail : ""));
+          }
+          return await res.json();
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+
+      /* PANEL 1: MetabolicLedger ROI Rendering */
+      function renderRoiSparkline(entries) {
+        const svg = document.getElementById("roi-sparkline-svg");
+        svg.replaceChildren();
+
+        const W = 460;
+        const H = 184;
+        const pad = { top: 20, right: 16, bottom: 32, left: 46 };
+        const plotW = W - pad.left - pad.right;
+        const plotH = H - pad.top - pad.bottom;
+
+        const slice = entries.slice(0, 10).reverse();
+        const maxRoi = Math.max(100, ...slice.map((e) => Number(e.roiMultiple || 0)));
+
+        // Subtle horizontal gridlines
+        for (let i = 0; i <= 3; i += 1) {
+          const y = pad.top + (plotH * i) / 3;
+          svg.append(svgEl("line", {
+            x1: pad.left, y1: y, x2: W - pad.right, y2: y,
+            stroke: "rgba(148,163,184,0.14)", "stroke-dasharray": i === 3 ? "none" : "3 4"
+          }));
+          const tickVal = Math.round(maxRoi * (1 - i / 3));
+          const lbl = svgEl("text", {
+            x: pad.left - 8, y: y + 4,
+            "text-anchor": "end", fill: "#64748b", "font-size": "10",
+            "font-family": "ui-monospace, monospace"
+          });
+          lbl.textContent = tickVal + "x";
+          svg.append(lbl);
+        }
+
+        if (!slice.length) {
+          const empty = svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle", fill: "#64748b", "font-size": "12" });
+          empty.textContent = "No ledger entries yet";
+          svg.append(empty);
+          return;
+        }
+
+        const defs = svgEl("defs");
+        const grad = svgEl("linearGradient", { id: "roiBarGrad", x1: "0", y1: "0", x2: "0", y2: "1" });
+        grad.append(svgEl("stop", { offset: "0%", "stop-color": "#10b981" }));
+        grad.append(svgEl("stop", { offset: "100%", "stop-color": "#22d3ee", "stop-opacity": "0.65" }));
+        defs.append(grad);
+        svg.append(defs);
+
+        const gap = 10;
+        const barW = Math.max(14, (plotW - gap * (slice.length - 1)) / slice.length);
+
+        slice.forEach((entry, idx) => {
+          const roi = Number(entry.roiMultiple || 0);
+          const bh = Math.max(4, (roi / maxRoi) * plotH);
+          const x = pad.left + idx * (barW + gap);
+          const y = pad.top + plotH - bh;
+
+          const rect = svgEl("rect", {
+            x: x.toFixed(1), y: y.toFixed(1),
+            width: barW.toFixed(1), height: bh.toFixed(1),
+            rx: "4", fill: "url(#roiBarGrad)"
+          });
+          const title = svgEl("title");
+          title.textContent = entry.jobId + " · " + repoShortName(entry.repoUrl) + " · " + roi.toFixed(1) + "x ROI";
+          rect.append(title);
+          svg.append(rect);
+
+          const xLbl = svgEl("text", {
+            x: (x + barW / 2).toFixed(1), y: H - 12,
+            "text-anchor": "middle", fill: "#94a3b8", "font-size": "9",
+            "font-family": "ui-monospace, monospace"
+          });
+          xLbl.textContent = (entry.jobId || "").slice(-4);
+          svg.append(xLbl);
+
+          const vLbl = svgEl("text", {
+            x: (x + barW / 2).toFixed(1), y: Math.max(12, y - 5).toFixed(1),
+            "text-anchor": "middle", fill: "#e2e8f0", "font-size": "9",
+            "font-family": "ui-monospace, monospace"
+          });
+          vLbl.textContent = Math.round(roi) + "x";
+          svg.append(vLbl);
+        });
+      }
+
+      function renderMetabolicRoi() {
+        const m = state.metabolic;
+        setModeBadge(document.getElementById("roi-mode-badge"), state.liveApi.roi);
+
+        document.getElementById("kpi-roi-multiple").textContent = Number(m.roiMultiple || 0).toFixed(1) + "x";
+        document.getElementById("kpi-margin").textContent = fmtPct(m.grossMarginPct, 2);
+        document.getElementById("kpi-avg-cost").textContent = fmtUsd(m.avgCostPerAuditUsd, 3);
+        document.getElementById("kpi-total-audits").textContent = String(m.totalAudits || 0);
+        document.getElementById("kpi-total-earned").textContent = fmtUsd(m.totalUsdEarned, 2);
+        document.getElementById("kpi-total-spend").textContent = fmtUsd(m.totalTokenSpendUsd, 3);
+
+        const minP = m.pricingRangeUsd ? m.pricingRangeUsd.min : 9;
+        const maxP = m.pricingRangeUsd ? m.pricingRangeUsd.max : 29;
+        const bandText = "$" + minP + "–$" + maxP;
+        document.getElementById("roi-range-pill").textContent = bandText + " Pricing Band";
+        document.getElementById("kpi-pricing-hint").textContent = "Range: " + bandText;
+
+        const entries = Array.isArray(m.ledgerEntries) ? m.ledgerEntries : [];
+        document.getElementById("roi-chart-meta").textContent = entries.length + " recent entries";
+        renderRoiSparkline(entries);
+
+        const tbody = document.getElementById("roi-ledger-body");
+        tbody.replaceChildren();
+
+        if (!entries.length) {
+          const tr = el("tr");
+          const td = el("td", "empty-state", "No MetabolicLedger entries recorded.");
+          td.setAttribute("colspan", "6");
+          tr.append(td);
+          tbody.append(tr);
+          return;
+        }
+
+        entries.slice(0, 8).forEach((entry) => {
+          const tr = el("tr");
+          tr.append(el("td", "mono", entry.jobId));
+          const repoTd = el("td", "repo-cell", repoShortName(entry.repoUrl));
+          repoTd.setAttribute("title", entry.repoUrl);
+          tr.append(repoTd);
+          tr.append(el("td", "tabular", fmtUsd(entry.tokenUsd, 3)));
+          tr.append(el("td", "tabular", fmtUsd(entry.earnedUsd, 2)));
+          const roiTd = el("td", "tabular", Number(entry.roiMultiple || 0).toFixed(1) + "x");
+          roiTd.style.color = "#10b981";
+          roiTd.style.fontWeight = "700";
+          tr.append(roiTd);
+          tr.append(el("td", "tabular", fmtShortTime(entry.recordedAt)));
+          tbody.append(tr);
+        });
+      }
+
+      /* PANEL 2: 24-Cluster #368 FOOM Scorecard */
+      function populateScorecardDomains() {
+        const select = document.getElementById("sc-domain-filter");
+        const current = state.scDomainFilter;
+        const domains = Array.from(new Set(state.scorecard.clusters.map((c) => c.domain))).sort();
+        select.replaceChildren();
+        const optAll = el("option", "", "All Domains");
+        optAll.value = "all";
+        select.append(optAll);
+        domains.forEach((d) => {
+          const opt = el("option", "", d);
+          opt.value = d;
+          select.append(opt);
+        });
+        select.value = domains.includes(current) ? current : "all";
+      }
+
+      function renderScorecard() {
+        const sc = state.scorecard;
+        setModeBadge(document.getElementById("scorecard-mode-badge"), state.liveApi.scorecard);
+        document.getElementById("scorecard-title-sub").textContent = sc.title || "Autonomous platform maturity across 24 audited clusters.";
+        document.getElementById("scorecard-issue-pill").textContent = sc.issueRef || "#368";
+
+        const score = Math.max(0, Math.min(100, Number(sc.overallFoomScore || 0)));
+        document.getElementById("foom-overall-score").textContent = score.toFixed(1);
+        const circ = 2 * Math.PI * 52;
+        const ring = document.getElementById("foom-gauge-ring");
+        ring.setAttribute("stroke-dasharray", circ.toFixed(2));
+        ring.setAttribute("stroke-dashoffset", (circ * (1 - score / 100)).toFixed(2));
+        ring.setAttribute("stroke", score >= 90 ? "#10b981" : score >= 75 ? "#22d3ee" : "#f59e0b");
+
+        const clusters = Array.isArray(sc.clusters) ? sc.clusters : [];
+        let liveCount = 0;
+        let unitCount = 0;
+        let progCount = 0;
+        clusters.forEach((c) => {
+          if (c.status === "verified_live") liveCount += 1;
+          else if (c.status === "unit_verified") unitCount += 1;
+          else progCount += 1;
+        });
+        document.getElementById("sc-count-total").textContent = String(clusters.length);
+        document.getElementById("sc-count-live").textContent = String(liveCount);
+        document.getElementById("sc-count-unit").textContent = String(unitCount);
+        document.getElementById("sc-count-progress").textContent = String(progCount);
+
+        const q = state.scSearch.trim().toLowerCase();
+        const filtered = clusters.filter((c) => {
+          if (state.scStatusFilter !== "all" && c.status !== state.scStatusFilter) return false;
+          if (state.scDomainFilter !== "all" && c.domain !== state.scDomainFilter) return false;
+          if (q) {
+            const hay = (c.id + " " + c.name + " " + c.domain + " " + c.status).toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        const grid = document.getElementById("cluster-grid");
+        grid.replaceChildren();
+
+        if (!filtered.length) {
+          const empty = el("div", "empty-state", "No clusters match the current filters.");
+          empty.style.gridColumn = "1 / -1";
+          grid.append(empty);
+          return;
+        }
+
+        filtered.forEach((c) => {
+          const card = el("article", "cluster-card");
+          card.setAttribute("role", "listitem");
+
+          const top = el("div", "cluster-top");
+          top.append(el("span", "cluster-id", "C-" + String(c.id).padStart(2, "0")));
+
+          const pillClass = c.status === "verified_live" ? "emerald" : c.status === "unit_verified" ? "amber" : "cyan";
+          const pill = el("span", "badge " + pillClass, c.status);
+          pill.style.fontSize = "0.63rem";
+          pill.style.padding = "2px 7px";
+          top.append(pill);
+
+          const name = el("div", "cluster-name", c.name);
+          const domain = el("div", "cluster-domain", c.domain);
+
+          const scoreRow = el("div", "cluster-score-row");
+          scoreRow.append(el("span", "cluster-score", Number(c.score).toFixed(1) + "%"));
+          const d = Number(c.deltaPct || 0);
+          const dCls = d > 0 ? "pos" : d < 0 ? "neg" : "flat";
+          const dTxt = (d > 0 ? "+" : "") + d.toFixed(1) + "%";
+          scoreRow.append(el("span", "cluster-delta " + dCls, dTxt));
+
+          const track = el("div", "bar-track");
+          const fill = el("div", "bar-fill " + (c.status === "unit_verified" ? "amber" : c.status === "in_progress" ? "violet" : ""));
+          fill.style.width = Math.max(0, Math.min(100, Number(c.score))) + "%";
+          track.append(fill);
+
+          card.append(top, name, domain, scoreRow, track);
+          grid.append(card);
+        });
+      }
+
+      /* PANEL 3: Repo Exorcism Launcher */
+      function clearJobTimers() {
+        state.simTimers.forEach((id) => clearTimeout(id));
+        state.simTimers = [];
+        if (state.pollTimer) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        if (state.activeWs) {
+          try {
+            state.activeWs.close();
+          } catch (_err) {
+            /* ignore */
+          }
+          state.activeWs = null;
+        }
+      }
+
+      function setWsBadge(label, tone) {
+        const b = document.getElementById("ws-conn-badge");
+        b.classList.remove("emerald", "cyan", "amber", "rose", "slate");
+        b.classList.add(tone || "slate");
+        b.textContent = label;
+      }
+
+      function renderNoulChart(noulSummary) {
+        const container = document.getElementById("noul-chart");
+        container.replaceChildren();
+        const summary = noulSummary || {};
+        const maxVal = Math.max(1, ...SEVEN_NOULS.map((n) => Number(summary[n] || 0)));
+
+        SEVEN_NOULS.forEach((noul) => {
+          const count = Number(summary[noul] || 0);
+          const row = el("div", "noul-row");
+          const name = el("span", "noul-name", noul);
+          name.setAttribute("title", noul);
+          const track = el("div", "bar-track");
+          const fill = el("div", "bar-fill");
+          fill.style.width = (count > 0 ? Math.max(8, (count / maxVal) * 100) : 0) + "%";
+          fill.style.background = NOUL_COLORS[noul] || "#22d3ee";
+          track.append(fill);
+          const val = el("span", "noul-count", String(count));
+          row.append(name, track, val);
+          container.append(row);
+        });
+      }
+
+      function renderWsFeed() {
+        const feed = document.getElementById("ws-feed");
+        feed.replaceChildren();
+        document.getElementById("ws-event-count").textContent = state.wsEvents.length + " events";
+
+        if (!state.wsEvents.length) {
+          const li = el("li", "empty-state", "No WebSocket events yet. Launch an exorcism to stream live progress.");
+          feed.append(li);
+          return;
+        }
+
+        state.wsEvents.slice(0, 14).forEach((ev) => {
+          const li = el("li", "ws-item");
+          let tone = "cyan";
+          if (ev.type === "job_completed") tone = "emerald";
+          else if (ev.type === "job_failed") tone = "rose";
+          else if (ev.type === "job_halted") tone = "amber";
+          else if (ev.type === "mind_finding") tone = "amber";
+          else if (ev.type === "spend_update") tone = "violet";
+
+          const b = el("span", "badge " + tone, ev.type);
+          b.style.fontSize = "0.62rem";
+          b.style.padding = "2px 6px";
+
+          const msgText = (ev.payload && (ev.payload.message || ev.payload.filePath || ev.payload.summary)) || "Event received";
+          const msg = el("span", "ws-msg", msgText);
+          msg.setAttribute("title", msgText);
+          const meta = el("span", "ws-meta", Math.round(ev.progressPct || 0) + "% · " + fmtShortTime(ev.ts));
+          li.append(b, msg, meta);
+          feed.append(li);
+        });
+      }
+
+      function renderFindings(findings) {
+        const list = Array.isArray(findings) ? findings : [];
+        const filtered = state.findingSevFilter === "all"
+          ? list
+          : list.filter((f) => f.severity === state.findingSevFilter);
+
+        document.getElementById("findings-count-pill").textContent = filtered.length + " / " + list.length + " findings";
+        const tbody = document.getElementById("findings-body");
+        tbody.replaceChildren();
+
+        if (!filtered.length) {
+          const tr = el("tr");
+          const td = el("td", "empty-state", list.length ? "No findings match this severity filter." : "Launch an audit to inspect micro-mind findings.");
+          td.setAttribute("colspan", "8");
+          tr.append(td);
+          tbody.append(tr);
+          return;
+        }
+
+        filtered.forEach((f) => {
+          const tr = el("tr");
+          const sevTd = el("td");
+          const sevCls = f.severity === "p0" ? "rose" : f.severity === "p1" ? "amber" : "cyan";
+          sevTd.append(el("span", "badge " + sevCls, (f.severity || "p2").toUpperCase()));
+          tr.append(sevTd);
+          tr.append(el("td", "mono", f.filePath || "—"));
+          tr.append(el("td", "mono", f.category || "—"));
+          tr.append(el("td", "", f.summary || "—"));
+          tr.append(el("td", "", f.remediation || "—"));
+          tr.append(el("td", "tabular", fmtPct((f.confidence || 0) * 100, 0)));
+          tr.append(el("td", "mono", f.model || "—"));
+          tr.append(el("td", "tabular", fmtUsd(f.costUsd, 4)));
+          tbody.append(tr);
+        });
+      }
+
+      function setJobProgress(pct, label, tone) {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        document.getElementById("job-progress-pct").textContent = clamped + "%";
+        const fill = document.getElementById("job-progress-fill");
+        fill.style.width = clamped + "%";
+        fill.classList.remove("amber", "rose", "emerald");
+        if (tone === "amber" || tone === "rose" || tone === "emerald") {
+          fill.classList.add(tone);
+        }
+        document.getElementById("job-progress-track").setAttribute("aria-valuenow", String(clamped));
+        if (label) document.getElementById("job-progress-label").textContent = label;
+      }
+
+      function renderJob(job, progressPct, label) {
+        if (!job) {
+          document.getElementById("active-job-id-pill").textContent = "Job: none";
+          const st = document.getElementById("job-status-badge");
+          st.className = "badge slate";
+          st.textContent = "idle";
+          const mb = document.getElementById("job-mode-badge");
+          mb.className = "badge slate";
+          mb.textContent = "IDLE";
+          const tierRev = state.selectedTier === "pro_29" ? 29 : 9;
+          const parsedCap = parseSpendGuardUsd(document.getElementById("spend-number").value);
+          const capText = parsedCap.ok ? fmtBudgetExact(parsedCap.value) : "invalid";
+          document.getElementById("tel-files").textContent = "0";
+          document.getElementById("tel-minds").textContent = "0";
+          document.getElementById("tel-spend").textContent = "$0.000 / " + capText;
+          document.getElementById("tel-revenue").textContent = fmtUsd(tierRev, 2);
+          document.getElementById("tel-margin").textContent = "—";
+          document.getElementById("tel-redactions").textContent = "0";
+          setJobProgress(0, "Ready to launch audit");
+          renderNoulChart({});
+          renderFindings([]);
+          return;
+        }
+
+        document.getElementById("active-job-id-pill").textContent = "Job: " + job.jobId;
+        const st = document.getElementById("job-status-badge");
+        let stCls = "cyan";
+        let progressTone = "";
+        if (job.status === "completed") {
+          stCls = "emerald";
+          progressTone = "emerald";
+        } else if (job.status === "budget_halted") {
+          stCls = "amber";
+          progressTone = "amber";
+        } else if (job.status === "failed") {
+          stCls = "rose";
+          progressTone = "rose";
+        } else if (job.status === "queued") {
+          stCls = "slate";
+        }
+        st.className = "badge " + stCls;
+        st.textContent = job.status;
+
+        const mb = document.getElementById("job-mode-badge");
+        const isLiveMode = job.executionMode === "live_api";
+        mb.className = "badge " + (isLiveMode ? "emerald" : "amber");
+        mb.textContent = job.executionMode;
+
+        document.getElementById("tel-files").textContent = String(job.filesScanned || 0);
+        document.getElementById("tel-minds").textContent = String(job.mindsDispatched || 0);
+        document.getElementById("tel-spend").textContent = fmtUsd(job.tokenCostUsd, 3) + " / " + fmtBudgetExact(job.spendGuardUsd);
+        document.getElementById("tel-revenue").textContent = fmtUsd(job.estimatedRevenueUsd, 2);
+        document.getElementById("tel-margin").textContent = fmtPct(job.marginPct, 2);
+        document.getElementById("tel-redactions").textContent = String(job.redactionsApplied || 0);
+
+        const defaultPct = job.status === "completed" || job.status === "budget_halted" ? 100 : job.status === "failed" ? 0 : 12;
+        const defaultLabel = job.status === "failed"
+          ? ("Job failed" + (job.error ? ": " + job.error : "") + " · " + repoShortName(job.repoUrl))
+          : job.status === "budget_halted"
+            ? ("Budget halted at SpendGuard cap " + fmtBudgetExact(job.spendGuardUsd) + " · " + repoShortName(job.repoUrl))
+            : ("Job " + job.status + " · " + repoShortName(job.repoUrl));
+        setJobProgress(progressPct === undefined ? defaultPct : progressPct, label || defaultLabel, progressTone);
+
+        renderNoulChart(job.noulSummary || {});
+        renderFindings(job.findings || []);
+      }
+
+      function pushWsEvent(ev) {
+        state.wsEvents.unshift(ev);
+        if (state.wsEvents.length > 40) state.wsEvents.length = 40;
+        renderWsFeed();
+      }
+
+      function recordJobInOfflineLedger(job) {
+        if (!job || job.status !== "completed" || job.tokenCostUsd <= 0) return;
+        const already = state.metabolic.ledgerEntries.some((e) => e.jobId === job.jobId);
+        if (already) return;
+        const entry = {
+          jobId: job.jobId,
+          repoUrl: job.repoUrl,
+          tokenUsd: Number(job.tokenCostUsd.toFixed(4)),
+          earnedUsd: Number(job.estimatedRevenueUsd.toFixed(2)),
+          roiMultiple: Number((job.estimatedRevenueUsd / Math.max(0.0001, job.tokenCostUsd)).toFixed(1)),
+          recordedAt: new Date().toISOString()
+        };
+        state.metabolic = buildMetabolicPayload([entry].concat(state.metabolic.ledgerEntries));
+        renderMetabolicRoi();
+        rebuildAudioTranscript();
+      }
+
+      function runOfflineSimulation(repoUrl, ref, tier, spendGuardUsd) {
+        const isPro = tier === "pro_29";
+        const revenue = isPro ? 29.0 : 9.0;
+        const jobId = "exo_" + Math.random().toString(16).slice(2, 8);
+        const nowIso = new Date().toISOString();
+        const microModel = (state.health.models && state.health.models.microMind) || FALLBACK_HEALTH.models.microMind;
+        const jevModel = (state.health.models && state.health.models.jev) || FALLBACK_HEALTH.models.jev;
+
+        const simFindings = [
+          {
+            id: "fnd_01",
+            filePath: "src/config/runtime.ts",
+            category: "invented_cap",
+            severity: "p1",
+            summary: "Arbitrary numeric concurrency cap throttles parallel micro-mind fanout without backpressure telemetry.",
+            remediation: "Remove fixed slot limit; enforce Retry-After backoff and per-job SpendGuard budget checks.",
+            model: microModel,
+            confidence: 0.94,
+            costUsd: 0.0042
+          },
+          {
+            id: "fnd_02",
+            filePath: "src/egress/client.ts",
+            category: "secret_leak",
+            severity: "p0",
+            summary: "Raw outbound payload bypasses pre-egress redaction helper on fallback error branch.",
+            remediation: "Route error payload serialization through redactPreEgress() before dispatch.",
+            model: microModel,
+            confidence: 0.97,
+            costUsd: 0.0051
+          },
+          {
+            id: "fnd_03",
+            filePath: "tests/integration.test.mjs",
+            category: "tdd_theater",
+            severity: "p2",
+            summary: "Assertion verifies truthy response object instead of validating schema fields and HTTP status.",
+            remediation: "Assert exact status code, contract properties, and error paths against real fixture data.",
+            model: microModel,
+            confidence: 0.89,
+            costUsd: 0.0034
+          },
+          {
+            id: "fnd_04",
+            filePath: "src/routes/legacy_bridge.ts",
+            category: "dead_wiring",
+            severity: "p2",
+            summary: "Exported handler is registered in type map but unreachable from Worker fetch router.",
+            remediation: "Wire route handler explicitly or remove unused export to eliminate dead code.",
+            model: microModel,
+            confidence: 0.91,
+            costUsd: 0.0029
+          },
+          {
+            id: "fnd_05",
+            filePath: "src/auth/verify.ts",
+            category: "security_boundary",
+            severity: "p0",
+            summary: "Tenant workspace header is accepted without strict character-set sanitization.",
+            remediation: "Validate X-Tenant-Id against strict allowlist pattern and fall back to public-demo.",
+            model: jevModel,
+            confidence: 0.96,
+            costUsd: 0.0046
+          }
+        ];
+
+        if (isPro) {
+          simFindings.push(
+            {
+              id: "fnd_06",
+              filePath: "src/core/orchestrator.ts",
+              category: "god_file_bloat",
+              severity: "p1",
+              summary: "Single orchestration module mixes SQLite persistence, HTTP parsing, and retry scheduling.",
+              remediation: "Split persistence repository, HTTP router, and retry scheduler into cohesive modules.",
+              model: microModel,
+              confidence: 0.88,
+              costUsd: 0.0048
+            },
+            {
+              id: "fnd_07",
+              filePath: "src/prompts/system.ts",
+              category: "slop_drift",
+              severity: "p2",
+              summary: "Redundant boilerplate instructions inflate prompt tokens by ~18% with no recall gain.",
+              remediation: "Trim duplicate clauses and bind concise structured JSON output schema.",
+              model: microModel,
+              confidence: 0.86,
+              costUsd: 0.0039
+            }
+          );
+        }
+
+        const noulSummary = {
+          slop_drift: isPro ? 2 : 1,
+          secret_leak: 1,
+          tdd_theater: 1,
+          invented_cap: 1,
+          god_file_bloat: isPro ? 2 : 1,
+          dead_wiring: 1,
+          security_boundary: 1
+        };
+
+        const job = {
+          jobId,
+          repoUrl,
+          ref,
+          status: "queued",
+          executionMode: "offline_heuristic",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          filesScanned: 0,
+          mindsDispatched: 0,
+          tokenCostUsd: 0,
+          spendGuardUsd,
+          estimatedRevenueUsd: revenue,
+          marginPct: 99.6,
+          redactionsApplied: 0,
+          noulSummary: {
+            slop_drift: 0, secret_leak: 0, tdd_theater: 0, invented_cap: 0,
+            god_file_bloat: 0, dead_wiring: 0, security_boundary: 0
+          },
+          triage: [],
+          findings: []
+        };
+
+        state.currentJob = job;
+        state.running = true;
+        document.getElementById("btn-run-exorcise").disabled = true;
+        setWsBadge("WS: simulated stream", "amber");
+        renderJob(job, 6, "Queued offline simulation for " + repoShortName(repoUrl));
+
+        const targetFiles = isPro ? 48 : 26;
+        const targetMinds = isPro ? 7 : 5;
+        const targetCost = isPro ? 0.036 : 0.024;
+        const halted = targetCost > spendGuardUsd;
+
+        const steps = [
+          {
+            delay: 250,
+            fn: () => {
+              job.status = "running";
+              job.filesScanned = Math.round(targetFiles * 0.3);
+              job.redactionsApplied = 2;
+              pushWsEvent({ type: "job_started", jobId, ts: new Date().toISOString(), progressPct: 14, payload: { message: "Pre-egress redaction active · 2 items scrubbed" } });
+              renderJob(job, 14, "Scanning repository tree & redacting secrets…");
+            }
+          },
+          {
+            delay: 800,
+            fn: () => {
+              job.filesScanned = Math.round(targetFiles * 0.65);
+              job.mindsDispatched = Math.max(2, Math.round(targetMinds * 0.45));
+              job.tokenCostUsd = Number((targetCost * 0.35).toFixed(4));
+              job.noulSummary.secret_leak = 1;
+              job.noulSummary.invented_cap = 1;
+              job.noulSummary.slop_drift = 1;
+              pushWsEvent({ type: "file_triaged", jobId, ts: new Date().toISOString(), progressPct: 38, payload: { message: "jev-1.16.0 triaged " + job.filesScanned + " files across 7 Nouls" } });
+              renderJob(job, 38, "Running hosted jev-1.16.0 7-Noul triage…");
+            }
+          },
+          {
+            delay: 1450,
+            fn: () => {
+              job.filesScanned = targetFiles;
+              job.mindsDispatched = targetMinds;
+              job.redactionsApplied = isPro ? 5 : 3;
+              job.tokenCostUsd = Number((targetCost * 0.72).toFixed(4));
+              job.marginPct = Number((((revenue - job.tokenCostUsd) / revenue) * 100).toFixed(2));
+              job.findings = simFindings.slice(0, 3);
+              pushWsEvent({ type: "mind_finding", jobId, ts: new Date().toISOString(), progressPct: 68, payload: { message: "3 micro-mind findings surfaced (1 P0, 1 P1, 1 P2)" } });
+              renderJob(job, 68, "Synthesizing micro-mind findings…");
+            }
+          },
+          {
+            delay: 2050,
+            fn: () => {
+              job.tokenCostUsd = Number(Math.min(targetCost, spendGuardUsd).toFixed(4));
+              job.marginPct = Number((((revenue - job.tokenCostUsd) / revenue) * 100).toFixed(2));
+              pushWsEvent({ type: "spend_update", jobId, ts: new Date().toISOString(), progressPct: 86, payload: { message: "SpendGuard check: " + fmtUsd(job.tokenCostUsd, 3) + " / " + fmtBudgetExact(spendGuardUsd) } });
+              renderJob(job, 86, "Verifying SpendGuard budget & ledger math…");
+            }
+          },
+          {
+            delay: 2650,
+            fn: () => {
+              job.updatedAt = new Date().toISOString();
+              job.noulSummary = noulSummary;
+              job.findings = simFindings;
+              job.tokenCostUsd = Number(Math.min(targetCost, spendGuardUsd).toFixed(4));
+              job.marginPct = Number((((revenue - job.tokenCostUsd) / revenue) * 100).toFixed(2));
+              if (halted) {
+                job.status = "budget_halted";
+                pushWsEvent({ type: "job_halted", jobId, ts: job.updatedAt, progressPct: 100, payload: { message: "Halted cleanly at SpendGuard cap " + fmtBudgetExact(spendGuardUsd) } });
+                renderJob(job, 100, "Budget halted cleanly at SpendGuard cap " + fmtBudgetExact(spendGuardUsd));
+              } else {
+                job.status = "completed";
+                pushWsEvent({ type: "job_completed", jobId, ts: job.updatedAt, progressPct: 100, payload: { message: "Offline demo complete · " + simFindings.length + " findings recorded" } });
+                renderJob(job, 100, "Exorcism complete (offline_heuristic demo)");
+                recordJobInOfflineLedger(job);
+              }
+              state.running = false;
+              document.getElementById("btn-run-exorcise").disabled = false;
+              showToast("Offline demo finished (" + job.findings.length + " findings)");
+            }
+          }
+        ];
+
+        steps.forEach((step) => {
+          state.simTimers.push(setTimeout(step.fn, step.delay));
+        });
+      }
+
+      function attachLiveWebSocket(job) {
+        if (!isHttpOrigin()) return;
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = proto + "//" + window.location.host + "/api/jobs/" + encodeURIComponent(job.jobId) + "/ws";
+        try {
+          const ws = new WebSocket(wsUrl);
+          state.activeWs = ws;
+          setWsBadge("WS: connecting", "cyan");
+
+          ws.addEventListener("open", () => {
+            setWsBadge("WS: connected", "emerald");
+          });
+
+          ws.addEventListener("message", (event) => {
+            try {
+              const data = JSON.parse(event.data);
+              if (data && data.type) {
+                pushWsEvent(data);
+                if (typeof data.progressPct === "number") {
+                  const tone = data.type === "job_failed" ? "rose" : data.type === "job_halted" ? "amber" : data.type === "job_completed" ? "emerald" : "";
+                  setJobProgress(data.progressPct, (data.payload && data.payload.message) || data.type, tone);
+                }
+                if (data.type === "job_completed" || data.type === "job_halted" || data.type === "job_failed") {
+                  refreshJobById(job.jobId);
+                  refreshAllLiveEndpoints();
+                  if (data.type === "job_completed") setWsBadge("WS: completed", "emerald");
+                  else if (data.type === "job_halted") setWsBadge("WS: budget_halted", "amber");
+                  else setWsBadge("WS: failed", "rose");
+                  ws.close();
+                }
+              }
+            } catch (_err) {
+              /* ignore malformed frame */
+            }
+          });
+
+          ws.addEventListener("error", () => {
+            setWsBadge("WS: fallback poll", "amber");
+          });
+
+          ws.addEventListener("close", () => {
+            if (state.activeWs === ws) state.activeWs = null;
+          });
+        } catch (_err) {
+          setWsBadge("WS: unavailable", "amber");
+        }
+      }
+
+      async function refreshJobById(jobId) {
+        try {
+          const updated = await fetchJson("/api/jobs/" + encodeURIComponent(jobId));
+          if (updated && updated.jobId) {
+            state.currentJob = updated;
+            renderJob(updated);
+            if (updated.status === "completed" || updated.status === "budget_halted" || updated.status === "failed") {
+              if (state.pollTimer) {
+                clearInterval(state.pollTimer);
+                state.pollTimer = null;
+              }
+              state.running = false;
+              document.getElementById("btn-run-exorcise").disabled = false;
+            }
+          }
+        } catch (_err) {
+          /* keep last good state */
+        }
+      }
+
+      function validateLauncherInputs() {
+        const urlInput = document.getElementById("input-repo-url");
+        const refInput = document.getElementById("input-repo-ref");
+        const spendInput = document.getElementById("spend-number");
+        const repoValMsg = document.getElementById("repo-validation-msg");
+        const spendValMsg = document.getElementById("spend-validation-msg");
+
+        const repoUrl = urlInput.value.trim();
+        const ref = refInput.value.trim() || "main";
+        const tier = state.selectedTier;
+
+        if (!isValidGithubRepoUrl(repoUrl)) {
+          repoValMsg.textContent = "Enter a valid public GitHub repository URL: https://github.com/<owner>/<repo>";
+          urlInput.focus();
+          return null;
+        }
+        repoValMsg.textContent = "";
+
+        const parsedSpend = parseSpendGuardUsd(spendInput.value);
+        if (!parsedSpend.ok) {
+          spendValMsg.textContent = parsedSpend.error;
+          spendInput.focus();
+          return null;
+        }
+        spendValMsg.textContent = "";
+
+        return { repoUrl, ref, tier, spendGuardUsd: parsedSpend.value };
+      }
+
+      function renderLauncherFailure(modeLabel, modeTone, wsLabel, errorMessage) {
+        state.running = false;
+        state.currentJob = null;
+        renderJob(null);
+        document.getElementById("btn-run-exorcise").disabled = false;
+
+        const st = document.getElementById("job-status-badge");
+        st.className = "badge rose";
+        st.textContent = "failed";
+
+        const mb = document.getElementById("job-mode-badge");
+        mb.className = "badge " + modeTone;
+        mb.textContent = modeLabel;
+
+        setWsBadge(wsLabel, "rose");
+        setJobProgress(0, errorMessage, "rose");
+        pushWsEvent({
+          type: "job_failed",
+          jobId: "none",
+          ts: new Date().toISOString(),
+          progressPct: 0,
+          payload: { message: errorMessage }
+        });
+        showToast(errorMessage);
+      }
+
+      function handleRunDemo() {
+        if (state.running) return;
+        const validated = validateLauncherInputs();
+        if (!validated) return;
+
+        clearJobTimers();
+        state.wsEvents = [];
+        renderWsFeed();
+        runOfflineSimulation(validated.repoUrl, validated.ref, validated.tier, validated.spendGuardUsd);
+      }
+
+      async function handleExorciseSubmit(evt) {
+        evt.preventDefault();
+        if (state.running) return;
+
+        const validated = validateLauncherInputs();
+        if (!validated) return;
+        const { repoUrl, ref, tier, spendGuardUsd } = validated;
+
+        clearJobTimers();
+        state.wsEvents = [];
+        renderWsFeed();
+
+        if (!isHttpOrigin()) {
+          renderLauncherFailure(
+            "OFFLINE",
+            "amber",
+            "API: unavailable",
+            "Live API unavailable on file:// origin — click Run Demo for offline simulation."
+          );
+          return;
+        }
+
+        state.running = true;
+        document.getElementById("btn-run-exorcise").disabled = true;
+        setJobProgress(10, "Submitting job to POST /api/exorcise…");
+
+        try {
+          const job = await fetchJson("/api/exorcise", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ repoUrl, ref, spendGuardUsd, tier })
+          });
+
+          state.currentJob = job;
+          pushWsEvent({
+            type: "job_started",
+            jobId: job.jobId,
+            ts: job.createdAt || new Date().toISOString(),
+            progressPct: job.status === "completed" || job.status === "budget_halted" ? 100 : job.status === "failed" ? 0 : 25,
+            payload: { message: "Accepted by Worker (" + job.executionMode + ")" }
+          });
+          renderJob(job);
+
+          if (job.status === "completed") {
+            pushWsEvent({
+              type: "job_completed",
+              jobId: job.jobId,
+              ts: job.updatedAt || new Date().toISOString(),
+              progressPct: 100,
+              payload: { message: "Job completed with " + (Array.isArray(job.findings) ? job.findings.length : 0) + " findings" }
+            });
+            setWsBadge("API: completed", "emerald");
+            state.running = false;
+            document.getElementById("btn-run-exorcise").disabled = false;
+            refreshAllLiveEndpoints();
+          } else if (job.status === "budget_halted") {
+            pushWsEvent({
+              type: "job_halted",
+              jobId: job.jobId,
+              ts: job.updatedAt || new Date().toISOString(),
+              progressPct: 100,
+              payload: { message: "Job halted at SpendGuard cap " + fmtBudgetExact(job.spendGuardUsd) }
+            });
+            setWsBadge("API: budget_halted", "amber");
+            state.running = false;
+            document.getElementById("btn-run-exorcise").disabled = false;
+            refreshAllLiveEndpoints();
+          } else if (job.status === "failed") {
+            const failDetail = job.error ? String(job.error) : "Job returned status failed";
+            pushWsEvent({
+              type: "job_failed",
+              jobId: job.jobId,
+              ts: job.updatedAt || new Date().toISOString(),
+              progressPct: 0,
+              payload: { message: failDetail }
+            });
+            setWsBadge("API: failed", "rose");
+            state.running = false;
+            document.getElementById("btn-run-exorcise").disabled = false;
+            refreshAllLiveEndpoints();
+          } else {
+            attachLiveWebSocket(job);
+            state.pollTimer = setInterval(() => refreshJobById(job.jobId), 2000);
+          }
+        } catch (err) {
+          const detail = err && err.message ? err.message : "Network or server error";
+          renderLauncherFailure(
+            "API ERROR",
+            "rose",
+            "API: error",
+            "POST /api/exorcise failed (" + detail + ") — click Run Demo for offline simulation."
+          );
+        }
+      }
+
+      /* PANEL 4: Kokoro-82M Audio Executive Briefing Player */
+      function buildBriefingLines() {
+        const m = state.metabolic;
+        const sc = state.scorecard;
+        const liveClusters = sc.clusters.filter((c) => c.status === "verified_live").length;
+        return [
+          { ts: 0, text: "Executive briefing from Exorcist Cloud. Currently reporting " + (state.liveApi.roi ? "live API telemetry" : "offline demo telemetry") + " on compatibility date " + (state.health.compatibilityDate || "2026-12-27") + "." },
+          { ts: 9, text: "MetabolicLedger shows " + m.totalAudits + " completed audits earning " + fmtUsd(m.totalUsdEarned, 2) + " against " + fmtUsd(m.totalTokenSpendUsd, 3) + " in token spend." },
+          { ts: 18, text: "That yields an ROI multiple of " + Number(m.roiMultiple || 0).toFixed(1) + "x with a " + fmtPct(m.grossMarginPct, 1) + " gross margin and average cost of " + fmtUsd(m.avgCostPerAuditUsd, 3) + " per audit." },
+          { ts: 28, text: "On the issue #368 twenty-four cluster FOOM scorecard, the overall readiness index stands at " + Number(sc.overallFoomScore || 0).toFixed(1) + " with " + liveClusters + " clusters verified live." },
+          { ts: 37, text: "All outbound code sweeps enforce pre-egress redaction, per-job SpendGuard caps, and seven-Noul triage via jev-1.16.0. Briefing complete." }
+        ];
+      }
+
+      function playChime(freq) {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          if (!state.audio.ctx) state.audio.ctx = new AudioCtx();
+          const ctx = state.audio.ctx;
+          if (ctx.state === "suspended") ctx.resume();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, ctx.currentTime);
+          gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.045, ctx.currentTime + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.22);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.24);
+        } catch (_err) {
+          /* Web Audio unavailable or blocked */
+        }
+      }
+
+      function renderTranscript() {
+        const box = document.getElementById("transcript-box");
+        box.replaceChildren();
+        state.audio.lines.forEach((line, idx) => {
+          const btn = el("button", "transcript-line" + (idx === state.audio.activeIndex ? " active" : ""));
+          btn.type = "button";
+          btn.setAttribute("role", "listitem");
+          btn.append(el("span", "transcript-ts", fmtClock(line.ts)));
+          btn.append(el("span", "", line.text));
+          btn.addEventListener("click", () => {
+            jumpAudioTo(line.ts);
+            playChime(523.25);
+          });
+          box.append(btn);
+        });
+      }
+
+      function updateAudioUI() {
+        const pct = state.audio.totalSec > 0 ? Math.min(100, (state.audio.elapsedSec / state.audio.totalSec) * 100) : 0;
+        document.getElementById("audio-scrub").value = String(Math.round(pct));
+        document.getElementById("audio-elapsed").textContent = fmtClock(state.audio.elapsedSec);
+        document.getElementById("audio-total").textContent = fmtClock(state.audio.totalSec);
+        document.getElementById("btn-audio-play").textContent = state.audio.playing ? "Pause" : "Play Briefing";
+
+        let idx = 0;
+        for (let i = 0; i < state.audio.lines.length; i += 1) {
+          if (state.audio.elapsedSec >= state.audio.lines[i].ts) idx = i;
+        }
+        if (idx !== state.audio.activeIndex) {
+          state.audio.activeIndex = idx;
+          renderTranscript();
+          if (state.audio.playing && state.audio.speechEnabled) speakActiveLine();
+        }
+      }
+
+      function cancelSpeech() {
+        try {
+          if ("speechSynthesis" in window) {
+            window.speechSynthesis.cancel();
+          }
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+
+      function speakActiveLine() {
+        if (!state.audio.speechEnabled || !("speechSynthesis" in window)) return;
+        const line = state.audio.lines[state.audio.activeIndex];
+        if (!line) return;
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(line.text);
+          u.rate = state.audio.rate;
+          u.pitch = 1.0;
+          window.speechSynthesis.speak(u);
+        } catch (_err) {
+          /* speech synthesis fallback */
+        }
+      }
+
+      function drawWaveform(phase) {
+        const canvas = document.getElementById("waveform-canvas");
+        const rect = canvas.getBoundingClientRect();
+        const width = Math.max(240, Math.round(rect.width || 420));
+        const height = 120;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+          canvas.width = width * dpr;
+          canvas.height = height * dpr;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+
+        const bars = 46;
+        const gap = 3;
+        const barW = Math.max(2, (width - 24 - gap * (bars - 1)) / bars);
+        const progressRatio = state.audio.totalSec > 0 ? state.audio.elapsedSec / state.audio.totalSec : 0;
+
+        for (let i = 0; i < bars; i += 1) {
+          const norm = i / (bars - 1);
+          const env = Math.sin(norm * Math.PI);
+          const wave = state.audio.playing
+            ? 0.25 + 0.72 * Math.abs(Math.sin(phase * 3.1 + i * 0.42)) * (0.55 + 0.45 * Math.cos(phase * 1.4 - i * 0.18))
+            : 0.18 + 0.32 * Math.abs(Math.sin(i * 0.65));
+          const bh = Math.max(6, Math.min(height - 20, env * wave * (height - 16) + 8));
+          const x = 12 + i * (barW + gap);
+          const y = (height - bh) / 2;
+
+          ctx.fillStyle = norm <= progressRatio ? "#a78bfa" : "rgba(148, 163, 184, 0.28)";
+          if (norm <= progressRatio && state.audio.playing) {
+            ctx.fillStyle = i % 3 === 0 ? "#22d3ee" : "#a78bfa";
+          }
+          ctx.beginPath();
+          ctx.roundRect(x, y, barW, bh, 3);
+          ctx.fill();
+        }
+      }
+
+      function animateWaveform(ts) {
+        if (!state.audio.lastFrameTs) state.audio.lastFrameTs = ts;
+        const dt = (ts - state.audio.lastFrameTs) / 1000;
+        state.audio.lastFrameTs = ts;
+
+        if (state.audio.playing) {
+          state.audio.elapsedSec += dt * state.audio.rate;
+          if (state.audio.elapsedSec >= state.audio.totalSec) {
+            stopAudio();
+            return;
+          }
+          updateAudioUI();
+        }
+        drawWaveform(ts / 1000);
+        if (state.audio.playing) {
+          state.audio.rafId = requestAnimationFrame(animateWaveform);
+        }
+      }
+
+      function startAudio() {
+        if (state.audio.playing) {
+          state.audio.playing = false;
+          cancelSpeech();
+          if (state.audio.rafId) cancelAnimationFrame(state.audio.rafId);
+          document.getElementById("audio-engine-badge").textContent = "Paused";
+          playChime(329.63);
+          updateAudioUI();
+          drawWaveform(0);
+          return;
+        }
+        if (state.audio.elapsedSec >= state.audio.totalSec - 0.5) {
+          state.audio.elapsedSec = 0;
+          state.audio.activeIndex = 0;
+        }
+        state.audio.playing = true;
+        state.audio.lastFrameTs = 0;
+        const hasSpeech = "speechSynthesis" in window && state.audio.speechEnabled;
+        document.getElementById("audio-engine-badge").textContent = hasSpeech ? "Playing · Speech API" : "Playing · Cadence";
+        playChime(440);
+        renderTranscript();
+        speakActiveLine();
+        updateAudioUI();
+        state.audio.rafId = requestAnimationFrame(animateWaveform);
+      }
+
+      function stopAudio() {
+        state.audio.playing = false;
+        state.audio.elapsedSec = 0;
+        state.audio.activeIndex = 0;
+        cancelSpeech();
+        if (state.audio.rafId) cancelAnimationFrame(state.audio.rafId);
+        document.getElementById("audio-engine-badge").textContent = "Ready";
+        renderTranscript();
+        updateAudioUI();
+        drawWaveform(0);
+      }
+
+      function jumpAudioTo(sec) {
+        state.audio.elapsedSec = Math.max(0, Math.min(state.audio.totalSec, sec));
+        updateAudioUI();
+        if (state.audio.playing && state.audio.speechEnabled) speakActiveLine();
+        drawWaveform(sec);
+      }
+
+      function rebuildAudioTranscript() {
+        state.audio.lines = buildBriefingLines();
+        state.audio.totalSec = 45;
+        state.audio.activeIndex = Math.min(state.audio.activeIndex, state.audio.lines.length - 1);
+        renderTranscript();
+        updateAudioUI();
+        drawWaveform(0);
+      }
+
+      /* PANEL 5: GeniusCapsuleV1 Domain Pack Browser */
+      function renderCapsuleTabs() {
+        const tabs = document.getElementById("capsule-domain-tabs");
+        tabs.replaceChildren();
+        const domains = ["All"].concat(Array.from(new Set(state.capsules.map((c) => c.domain))));
+        domains.forEach((domain) => {
+          const btn = el("button", "chip violet" + (state.capsuleDomainFilter === domain || (domain === "All" && state.capsuleDomainFilter === "all") ? " active" : ""), domain);
+          btn.type = "button";
+          btn.setAttribute("role", "tab");
+          const isActive = (domain === "All" && state.capsuleDomainFilter === "all") || state.capsuleDomainFilter === domain;
+          btn.setAttribute("aria-selected", String(isActive));
+          btn.addEventListener("click", () => {
+            state.capsuleDomainFilter = domain === "All" ? "all" : domain;
+            renderCapsuleTabs();
+            renderCapsules();
+          });
+          tabs.append(btn);
+        });
+      }
+
+      function renderCapsules() {
+        setModeBadge(document.getElementById("capsules-mode-badge"), state.liveApi.capsules);
+        const list = state.capsuleDomainFilter === "all"
+          ? state.capsules
+          : state.capsules.filter((c) => c.domain === state.capsuleDomainFilter);
+
+        document.getElementById("capsules-count-pill").textContent = list.length + " packs";
+        const grid = document.getElementById("capsule-grid");
+        grid.replaceChildren();
+
+        if (!list.length) {
+          const empty = el("div", "empty-state", "No capsules found for this domain.");
+          empty.style.gridColumn = "1 / -1";
+          grid.append(empty);
+          return;
+        }
+
+        list.forEach((cap) => {
+          const card = el("article", "capsule-card");
+          card.setAttribute("role", "listitem");
+
+          const top = el("div", "capsule-top");
+          top.append(el("span", "badge violet", cap.schema || "GeniusCapsuleV1"));
+          top.append(el("span", "badge slate mono", "v" + (cap.version || "1.0.0")));
+
+          const title = el("h3", "capsule-name", cap.name);
+          const dom = el("div", "cluster-domain", cap.domain);
+          const desc = el("p", "capsule-desc", cap.description);
+
+          const pills = el("div", "noul-pill-row");
+          (cap.targetNouls || []).forEach((n) => pills.append(el("span", "noul-pill", n)));
+
+          const foot = el("div", "capsule-footer");
+          const stats = el("span", "tabular", fmtUsd(cap.avgAuditCostUsd, 3) + " avg · " + (cap.verifiedReceipts || 0) + " receipts");
+          const inspectBtn = el("button", "btn btn-sm", "Inspect Pack");
+          inspectBtn.type = "button";
+          inspectBtn.addEventListener("click", () => openCapsuleDrawer(cap));
+          foot.append(stats, inspectBtn);
+
+          card.append(top, title, dom, desc, pills, foot);
+          grid.append(card);
+        });
+      }
+
+      function openCapsuleDrawer(cap) {
+        state.drawerCapsule = cap;
+        document.getElementById("drawer-schema").textContent = cap.schema || "GeniusCapsuleV1";
+        document.getElementById("drawer-title").textContent = cap.name;
+        document.getElementById("drawer-subtitle").textContent = cap.domain + " · v" + cap.version + " · " + cap.id;
+        document.getElementById("drawer-desc").textContent = cap.description;
+        document.getElementById("drawer-cost").textContent = fmtUsd(cap.avgAuditCostUsd, 3);
+        document.getElementById("drawer-receipts").textContent = String(cap.verifiedReceipts || 0);
+
+        const matrix = document.getElementById("drawer-noul-matrix");
+        matrix.replaceChildren();
+        const coveredSet = new Set(cap.targetNouls || []);
+        SEVEN_NOULS.forEach((noul) => {
+          const isCov = coveredSet.has(noul);
+          const item = el("div", "matrix-item" + (isCov ? " covered" : ""));
+          item.append(el("span", "mono", noul));
+          item.append(el("span", "badge " + (isCov ? "emerald" : "slate"), isCov ? "covered" : "skip"));
+          matrix.append(item);
+        });
+
+        document.getElementById("drawer-json-pre").textContent = JSON.stringify(cap, null, 2);
+
+        const backdrop = document.getElementById("capsule-drawer-backdrop");
+        backdrop.classList.add("open");
+        backdrop.setAttribute("aria-hidden", "false");
+        document.getElementById("btn-drawer-close").focus();
+      }
+
+      function closeCapsuleDrawer() {
+        const backdrop = document.getElementById("capsule-drawer-backdrop");
+        backdrop.classList.remove("open");
+        backdrop.setAttribute("aria-hidden", "true");
+        state.drawerCapsule = null;
+      }
+
+      /* Live Endpoint Synchronization */
+      async function refreshAllLiveEndpoints() {
+        if (!isHttpOrigin()) {
+          updateGlobalModeUI();
+          return;
+        }
+
+        const results = await Promise.allSettled([
+          fetchJson("/health"),
+          fetchJson("/api/metabolic-roi"),
+          fetchJson("/api/scorecard"),
+          fetchJson("/api/capsules")
+        ]);
+
+        if (results[0].status === "fulfilled" && results[0].value && results[0].value.ok) {
+          state.health = results[0].value;
+          state.liveApi.health = true;
+        } else {
+          state.liveApi.health = false;
+        }
+
+        if (results[1].status === "fulfilled" && results[1].value && Array.isArray(results[1].value.ledgerEntries)) {
+          state.metabolic = results[1].value;
+          state.liveApi.roi = true;
+        } else {
+          state.liveApi.roi = false;
+        }
+
+        if (results[2].status === "fulfilled" && results[2].value && Array.isArray(results[2].value.clusters)) {
+          state.scorecard = results[2].value;
+          state.liveApi.scorecard = true;
+          populateScorecardDomains();
+        } else {
+          state.liveApi.scorecard = false;
+        }
+
+        if (results[3].status === "fulfilled" && results[3].value && Array.isArray(results[3].value.capsules)) {
+          state.capsules = results[3].value.capsules;
+          state.liveApi.capsules = true;
+          renderCapsuleTabs();
+        } else {
+          state.liveApi.capsules = false;
+        }
+
+        updateGlobalModeUI();
+        renderMetabolicRoi();
+        renderScorecard();
+        renderCapsules();
+        rebuildAudioTranscript();
+      }
+
+      /* Wire Events */
+      function bindEvents() {
+        document.getElementById("btn-refresh-all").addEventListener("click", () => {
+          showToast(isHttpOrigin() ? "Refreshing live endpoints…" : "Standalone file:// mode — showing offline demo");
+          refreshAllLiveEndpoints();
+        });
+
+        // Scorecard status chips
+        document.querySelectorAll("[data-sc-status]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.querySelectorAll("[data-sc-status]").forEach((b) => b.classList.remove("active"));
+            btn.classList.add("active");
+            state.scStatusFilter = btn.getAttribute("data-sc-status") || "all";
+            renderScorecard();
+          });
+        });
+
+        document.getElementById("sc-domain-filter").addEventListener("change", (e) => {
+          state.scDomainFilter = e.target.value || "all";
+          renderScorecard();
+        });
+
+        document.getElementById("sc-search").addEventListener("input", (e) => {
+          state.scSearch = e.target.value || "";
+          renderScorecard();
+        });
+
+        // Launcher sample repos
+        document.querySelectorAll(".sample-repo-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.getElementById("input-repo-url").value = btn.getAttribute("data-repo") || "";
+            document.getElementById("repo-validation-msg").textContent = "";
+          });
+        });
+
+        // Tier toggle
+        document.querySelectorAll("[data-tier]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.querySelectorAll("[data-tier]").forEach((b) => {
+              b.classList.remove("selected");
+              b.setAttribute("aria-checked", "false");
+            });
+            btn.classList.add("selected");
+            btn.setAttribute("aria-checked", "true");
+            state.selectedTier = btn.getAttribute("data-tier") || "starter_9";
+            if (!state.currentJob) {
+              document.getElementById("tel-revenue").textContent = state.selectedTier === "pro_29" ? "$29.00" : "$9.00";
+            }
+          });
+        });
+
+        // SpendGuard sync
+        const range = document.getElementById("spend-range");
+        const num = document.getElementById("spend-number");
+        const spendValMsg = document.getElementById("spend-validation-msg");
+        range.addEventListener("input", () => {
+          const parsed = parseSpendGuardUsd(range.value);
+          if (parsed.ok) {
+            num.value = String(parsed.value);
+            spendValMsg.textContent = "";
+            if (!state.currentJob) {
+              document.getElementById("tel-spend").textContent = "$0.000 / " + fmtBudgetExact(parsed.value);
+            }
+          }
+        });
+        num.addEventListener("input", () => {
+          const parsed = parseSpendGuardUsd(num.value);
+          if (parsed.ok) {
+            spendValMsg.textContent = "";
+            range.value = String(Math.max(0.01, Math.min(2.0, parsed.value)));
+            if (!state.currentJob) {
+              document.getElementById("tel-spend").textContent = "$0.000 / " + fmtBudgetExact(parsed.value);
+            }
+          } else {
+            spendValMsg.textContent = parsed.error;
+            if (!state.currentJob) {
+              document.getElementById("tel-spend").textContent = "$0.000 / invalid";
+            }
+          }
+        });
+
+        document.getElementById("exorcise-form").addEventListener("submit", handleExorciseSubmit);
+        document.getElementById("btn-run-demo").addEventListener("click", handleRunDemo);
+
+        document.getElementById("btn-reset-job").addEventListener("click", () => {
+          clearJobTimers();
+          state.running = false;
+          state.currentJob = null;
+          state.wsEvents = [];
+          document.getElementById("repo-validation-msg").textContent = "";
+          document.getElementById("spend-validation-msg").textContent = "";
+          document.getElementById("btn-run-exorcise").disabled = false;
+          setWsBadge("WS: standby", "slate");
+          renderWsFeed();
+          renderJob(null);
+        });
+
+        // Finding severity filters
+        document.querySelectorAll("[data-finding-sev]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.querySelectorAll("[data-finding-sev]").forEach((b) => b.classList.remove("active"));
+            btn.classList.add("active");
+            state.findingSevFilter = btn.getAttribute("data-finding-sev") || "all";
+            renderFindings(state.currentJob ? state.currentJob.findings : []);
+          });
+        });
+
+        // Kokoro-82M Audio controls
+        document.getElementById("btn-audio-play").addEventListener("click", startAudio);
+        document.getElementById("btn-audio-stop").addEventListener("click", () => {
+          stopAudio();
+          playChime(293.66);
+        });
+        document.getElementById("btn-audio-rebuild").addEventListener("click", () => {
+          stopAudio();
+          rebuildAudioTranscript();
+          showToast("Executive briefing script refreshed");
+        });
+        document.getElementById("btn-audio-speech").addEventListener("click", (e) => {
+          state.audio.speechEnabled = !state.audio.speechEnabled;
+          e.currentTarget.setAttribute("aria-pressed", String(state.audio.speechEnabled));
+          e.currentTarget.textContent = "Speech: " + (state.audio.speechEnabled ? "ON" : "OFF");
+          if (!state.audio.speechEnabled) cancelSpeech();
+          else if (state.audio.playing) speakActiveLine();
+        });
+        document.getElementById("audio-rate").addEventListener("change", (e) => {
+          state.audio.rate = Number(e.target.value) || 1.0;
+          if (state.audio.playing && state.audio.speechEnabled) speakActiveLine();
+        });
+        document.getElementById("audio-scrub").addEventListener("input", (e) => {
+          const pct = Number(e.target.value) || 0;
+          jumpAudioTo((pct / 100) * state.audio.totalSec);
+        });
+
+        // Capsule drawer
+        document.getElementById("btn-drawer-close").addEventListener("click", closeCapsuleDrawer);
+        document.getElementById("capsule-drawer-backdrop").addEventListener("click", (e) => {
+          if (e.target.id === "capsule-drawer-backdrop") closeCapsuleDrawer();
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") closeCapsuleDrawer();
+        });
+        document.getElementById("btn-copy-spec").addEventListener("click", async () => {
+          if (!state.drawerCapsule) return;
+          const text = JSON.stringify(state.drawerCapsule, null, 2);
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+              showToast("Capsule spec copied to clipboard");
+            } else {
+              showToast("Clipboard unavailable — select text in preview");
+            }
+          } catch (_err) {
+            showToast("Clipboard permission denied");
+          }
+        });
+        document.getElementById("btn-drawer-run-sample").addEventListener("click", () => {
+          closeCapsuleDrawer();
+          document.getElementById("input-repo-url").value = "https://github.com/example-org/edge-worker-starter";
+          document.getElementById("panel-launcher").scrollIntoView({ behavior: "smooth" });
+          showToast("Sample repository loaded in Exorcism Launcher");
+        });
+
+        // Active nav highlighting
+        document.querySelectorAll(".nav-link").forEach((link) => {
+          link.addEventListener("click", () => {
+            document.querySelectorAll(".nav-link").forEach((l) => l.classList.remove("active"));
+            link.classList.add("active");
+          });
+        });
+
+        window.addEventListener("resize", () => drawWaveform(state.audio.elapsedSec));
+      }
+
+      /* Bootstrap */
+      function init() {
+        populateScorecardDomains();
+        renderCapsuleTabs();
+        updateGlobalModeUI();
+        renderMetabolicRoi();
+        renderScorecard();
+        renderJob(null);
+        renderWsFeed();
+        renderCapsules();
+        rebuildAudioTranscript();
+        bindEvents();
+        refreshAllLiveEndpoints();
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", init);
+      } else {
+        init();
+      }
+    })();
+  </script>
+</body>
+</html>

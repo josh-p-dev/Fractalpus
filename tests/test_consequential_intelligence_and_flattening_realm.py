@@ -93,7 +93,6 @@ def test_flattening_realm_pack_builds_all_seven_nouls_in_single_request() -> Non
     assert pack["protocol"] == "jev-1.16.0"
     assert pack["single_request"] is True
     assert pack["realm"] == "7_noul_flattening_realm"
-    assert len(pack["nouls"]) == 7
     assert [n["id"] for n in pack["nouls"]] == [nid for nid, _ in FLATTENING_REALM_NOULS]
     assert pack["shared_state"]["rulings"] == ["R-01: Keep independent reviewers"]
 
@@ -104,7 +103,7 @@ def test_evaluate_flattening_realm_three_outcome_reduction() -> None:
     assert act_eval.decision == "act"
     assert act_eval.flagged_nouls == ()
     assert act_eval.uncertain_nouls == ()
-    assert len(act_eval.clear_nouls) == 7
+    assert set(act_eval.clear_nouls) == {nid for nid, _ in FLATTENING_REALM_NOULS}
 
     uncertain = dict(all_clear)
     uncertain["drops_working_property"] = "cannot-tell"

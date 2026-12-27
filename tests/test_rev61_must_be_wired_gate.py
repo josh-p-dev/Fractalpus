@@ -116,11 +116,23 @@ def test_pillar6_rejects_static_import_theater_and_accepts_real_consumption(tmp_
     _write(repo / "hooks" / "session_start.py", "import fractalpus.alpha_organ\n")
     _write(
         repo / "tests" / "test_alpha_live.py",
-        "from hooks import session_start\ndef test_ok():\n    assert session_start is not None\n",
+        "from hooks import session_start\ndef test_ok():\n    assert session_start.main(1) == 4\n",
     )
     rc_a, rep_a = _run_gate(repo, "--diff-base", "main", "--strict")
     assert rc_a == 1
     assert any(f["rule"] == "static_import_theater" for f in rep_a["findings"])
+
+    # Case A2: unused dynamic import_module theater -> rejected (Astra P1 #5).
+    _write(
+        repo / "hooks" / "session_start.py",
+        "import importlib\n"
+        "def main(seed: int = 1) -> int:\n"
+        "    _unused = importlib.import_module('fractalpus.alpha_organ')\n"
+        "    return seed\n",
+    )
+    rc_a2, rep_a2 = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc_a2 == 1
+    assert any(f["rule"] == "static_import_theater" for f in rep_a2["findings"])
 
     # Case B: TYPE_CHECKING-only import -> rejected as unwired.
     _write(
@@ -173,6 +185,19 @@ def test_rule2_sys_modules_only_dead_wiring_blocked_and_fallback_allowed(tmp_pat
     assert rc_bad == 1
     assert any(f["rule"] == "sys_modules_dead_wiring" for f in rep_bad["findings"])
 
+    # Unrelated importlib.import_module('json') must NOT suppress Rule 2 (Astra P2 #6).
+    _write(
+        repo / "hooks" / "session_start.py",
+        "import importlib\nimport sys\n"
+        "def run_brain():\n"
+        "    _ = importlib.import_module('json')\n"
+        "    brain = sys.modules.get('fractalpus.octopus_brain')\n"
+        "    return brain.compress() if brain else 0\n",
+    )
+    rc_json, rep_json = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc_json == 1
+    assert any(f["rule"] == "sys_modules_dead_wiring" for f in rep_json["findings"])
+
     # Real import fallback cures Rule 2.
     _write(
         repo / "hooks" / "session_start.py",
@@ -206,6 +231,17 @@ def test_rule3_new_organ_requires_live_entrypoint_test_not_isolated_import(tmp_p
     rc_fail, rep_fail = _run_gate(repo, "--diff-base", "main", "--strict")
     assert rc_fail == 1
     assert any(f["rule"] == "missing_live_entrypoint_test" for f in rep_fail["findings"])
+
+    # Comment-only mention + `assert True` must NOT satisfy Rule 3 (Astra P1 #3).
+    _write(
+        repo / "tests" / "test_gamma_isolated.py",
+        "# hooks.session_start\n"
+        "def test_comment_only():\n"
+        "    assert True\n",
+    )
+    rc_comment, rep_comment = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc_comment == 1
+    assert any(f["rule"] == "missing_live_entrypoint_test" for f in rep_comment["findings"])
 
     # Adding a test that invokes the live entrypoint passes Rule 3.
     _write(
@@ -243,6 +279,15 @@ def test_rule4_ledger_provenance_blocks_dict_and_noncanonical_strings(tmp_path: 
     rc_str, rep_str = _run_gate(repo, "--diff-base", "main", "--strict")
     assert rc_str == 1
     assert any(f["rule"] == "invalid_ledger_provenance" for f in rep_str["findings"])
+
+    for bad_expr in ("None", "42", "False", "[]"):
+        _write(
+            repo / "hooks" / "session_start.py",
+            f"def emit():\n    rec = {{'organ_id': 'x', 'provenance': {bad_expr}}}\n    return rec, 'capability_ledger.jsonl'\n",
+        )
+        rc_val, rep_val = _run_gate(repo, "--diff-base", "main", "--strict")
+        assert rc_val == 1, bad_expr
+        assert any(f["rule"] == "invalid_ledger_provenance" for f in rep_val["findings"])
 
     _write(
         repo / "hooks" / "session_start.py",
@@ -319,17 +364,46 @@ def test_blood_native_crate_wiring_consumption_and_tests(tmp_path: Path) -> None
     assert rc2 == 1
     assert any(f["rule"] == "static_import_theater" for f in rep2["findings"])
 
-    # 3) Invoked in cli/main.blood + tested in cli_tests.blood -> passes.
+    # 2b) Bare `use sensor` without a callsite in cli/main.blood -> still fails static_import_theater (Astra P1 #5).
+    _write(
+        repo / "fractalpus-native" / "cli" / "main.blood",
+        "use sensor\npub fn main() -> u8 { 0 }\n",
+    )
+    rc2b, rep2b = _run_gate(repo, "--diff-base", "HEAD", "--strict")
+    assert rc2b == 1
+    assert any(f["rule"] == "static_import_theater" for f in rep2b["findings"])
+
+    # 2c) Called in cli/main.blood, but unrelated `fn test_ok() -> bool { true }` in crate dir -> fails Rule 3 (Astra P1 #3).
     _write(
         repo / "fractalpus-native" / "cli" / "main.blood",
         "pub fn main() -> u8 { sensor.run_cli_args([]) }\n",
     )
+    _write(
+        repo / "fractalpus-native" / "sensor" / "sensor_tests.blood",
+        "@test\nfn test_unrelated() -> bool { true }\n",
+    )
+    rc2c, rep2c = _run_gate(repo, "--diff-base", "HEAD", "--strict")
+    assert rc2c == 1
+    assert any(f["rule"] == "missing_live_entrypoint_test" for f in rep2c["findings"])
+
+    # 3) Invoked in cli/main.blood + tested in cli_tests.blood -> passes.
     _write(
         repo / "fractalpus-native" / "cli" / "cli_tests.blood",
         "@test\nfn test_sensor_dispatch() -> bool { sensor.run_cli_args([]) == 0u8 }\n",
     )
     rc3, rep3 = _run_gate(repo, "--diff-base", "HEAD", "--strict")
     assert rc3 == 0, rep3["findings"]
+
+    # 4) Reverse unwiring regression: commit wired sensor, then remove from cli/package.blood -> fails closed (Astra P1 #2).
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "wire sensor")
+    _write(
+        repo / "fractalpus-native" / "cli" / "package.blood",
+        'Package {\n  name: "fractalpus_cli"\n  version: "0.1.0"\n  deps: []\n}\n',
+    )
+    rc4, rep4 = _run_gate(repo, "--diff-base", "HEAD", "--strict")
+    assert rc4 == 1
+    assert any(f["rule"] == "unwired_blood_crate" and f["organ_id"] == "native.sensor" for f in rep4["findings"])
 
 
 def test_anti_theater_guard_invokes_must_be_wired_gate_under_isolated_env(tmp_path: Path) -> None:
@@ -436,16 +510,79 @@ def test_census_discovers_blood_crates_parses_hooks_json_and_pillar4(tmp_path: P
     )
     (repo / ".ops").mkdir(parents=True, exist_ok=True)
 
-    rep = run_organ_census(repo)
-    rows = {row["organ_id"]: row for row in rep["organs"]}
+    # Read-only default (Astra P1 #4): must NOT write capability_ledger.jsonl when emit_receipt=False.
+    rep_ro = run_organ_census(repo)
+    assert not (repo / ".ops" / "capability_ledger.jsonl").exists()
+    rows = {row["organ_id"]: row for row in rep_ro["organs"]}
     assert rows["fractalpus.live_mod"]["wired"] is True
     assert rows["fractalpus.live_mod"]["inactivity_classification"] == "UNREALIZED_POTENTIAL"
     assert rows["fractalpus.orphan_mod"]["wired"] is False
     assert rows["fractalpus.orphan_mod"]["inactivity_classification"] == "INTEGRATION_GAP"
     assert "native.sample_blood" in rows
+    # Workspace membership alone without executable callsite must NOT mark Blood crate wired (Astra P2 #10).
+    assert rows["native.sample_blood"]["wired"] is False
 
-    # Live ledger receipt emitted by census with canonical provenance.
+    # Opt-in emit_receipt=True writes canonical live_execution receipt.
+    run_organ_census(repo, emit_receipt=True)
     events = read_ledger_events(ops_dir=repo / ".ops")
     census_ev = [e for e in events if e.get("organ_id") == "fractalpus.octopus_ledger.census"]
     assert census_ev
     assert all(e.get("provenance") == "live_execution" for e in census_ev)
+
+
+def test_reverse_unwiring_python_and_syntax_error_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_mini_repo(repo)
+    _write(repo / "fractalpus" / "wired_mod.py", "def calc(x: int) -> int:\n    return x + 10\n")
+    _write(
+        repo / "hooks" / "session_start.py",
+        "from fractalpus.wired_mod import calc\ndef main(x: int = 1) -> int:\n    return calc(x)\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "wire python organ")
+
+    # Removing import from consumer disconnects wired_mod -> fails closed (Astra P1 #2).
+    _write(repo / "hooks" / "session_start.py", "def main(x: int = 1) -> int:\n    return x\n")
+    rc_unwired, rep_unwired = _run_gate(repo, "--diff-base", "HEAD", "--strict")
+    assert rc_unwired == 1
+    assert any(f["rule"] == "unwired_organ" and f["organ_id"] == "fractalpus.wired_mod" for f in rep_unwired["findings"])
+
+    # Restore wiring and add a syntactically invalid script -> fails closed with parse_errors (Astra P2 #7).
+    _write(
+        repo / "hooks" / "session_start.py",
+        "from fractalpus.wired_mod import calc\ndef main(x: int = 1) -> int:\n    return calc(x)\n",
+    )
+    _write(repo / "scripts" / "broken_runner.py", "def broken(:\n")
+    rc_parse, rep_parse = _run_gate(repo, "--diff-base", "HEAD", "--strict")
+    assert rc_parse == 1
+    assert any(e["file"] == "scripts/broken_runner.py" for e in rep_parse["parse_errors"])
+
+
+def test_anti_theater_guard_fails_closed_when_git_base_missing_in_git_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "empty_git"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _git(repo, "init", "-b", "orphan_branch")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init without main")
+
+    # Git repo with no main/origin/main ref must fail closed under --strict (Astra P1 #1).
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(ANTI_THEATER_SCRIPT),
+            "--repo-root",
+            str(repo),
+            "--strict",
+            "--format",
+            "json",
+        ],
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert any(f["rule"] == "organ_wiring_diff_base_unavailable" for f in payload["findings"])

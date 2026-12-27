@@ -778,6 +778,15 @@ def _load_organ_wiring_module() -> Any | None:
     return module
 
 
+def _is_git_repo(repo_root: Path) -> bool:
+    """Return True if ``repo_root`` or any ancestor contains a ``.git`` entry."""
+    cur = repo_root.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return True
+    return False
+
+
 def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) -> str | None:
     """Resolve diff base for Must-Be-Wired gate; returns None when not inside a git repo."""
     if requested_diff_base and requested_diff_base.strip():
@@ -830,6 +839,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Also run fractalpus.anti_sandbag_auditor.scan_tdd_slop_guard on tests.",
     )
+    parser.add_argument(
+        "--skip-organ-wiring",
+        action="store_true",
+        help="Skip embedded Must-Be-Wired gate (used when caller runs check_organ_wiring.py directly).",
+    )
     args = parser.parse_args(argv)
 
     tdd_report: dict[str, Any] | None = None
@@ -858,13 +872,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["tdd_slop_guard"] = tdd_report
 
     wiring_report: dict[str, Any] | None = None
-    if args.strict or args.diff_base:
-        wiring_base = _resolve_wiring_diff_base(Path(args.repo_root), args.diff_base)
-        if wiring_base is not None:
+    if (args.strict or args.diff_base) and not args.skip_organ_wiring:
+        repo_path = Path(args.repo_root)
+        must_enforce_wiring = bool(args.diff_base) or _is_git_repo(repo_path)
+        if must_enforce_wiring:
+            wiring_base = _resolve_wiring_diff_base(repo_path, args.diff_base)
             wiring_mod = _load_organ_wiring_module()
-            if wiring_mod is not None:
+            if wiring_mod is None:
+                finding = {
+                    "rule": "organ_wiring_gate_unavailable",
+                    "file": "scripts/check_organ_wiring.py",
+                    "line": 1,
+                    "message": "Fail-closed: scripts/check_organ_wiring.py could not be loaded under --strict.",
+                }
+                wiring_report = {"diff_base": wiring_base, "passed": False, "findings": [finding]}
+                report["organ_wiring_gate"] = wiring_report
+                report["findings"].append(finding)
+                report["finding_count"] = len(report["findings"])
+            elif wiring_base is None:
+                finding = {
+                    "rule": "organ_wiring_diff_base_unavailable",
+                    "file": "",
+                    "line": 0,
+                    "message": "Fail-closed: unable to resolve git diff base for Must-Be-Wired gate inside git repository.",
+                }
+                wiring_report = {"diff_base": None, "passed": False, "findings": [finding]}
+                report["organ_wiring_gate"] = wiring_report
+                report["findings"].append(finding)
+                report["finding_count"] = len(report["findings"])
+            else:
                 wiring_report = wiring_mod.audit_organ_wiring(
-                    Path(args.repo_root),
+                    repo_path,
                     diff_base=wiring_base,
                     emit_ledger=True,
                 )

@@ -479,22 +479,15 @@ def _build_native_reference_corpus(
 
     native_root = repo_root / "fractalpus-native"
     if native_root.is_dir():
-        ws_file = native_root / "workspace.blood"
-        if ws_file.is_file():
-            try:
-                corpus["fractalpus-native/workspace.blood"] = ws_file.read_text(
-                    encoding="utf-8", errors="ignore"
-                )
-            except OSError:
-                pass
         cli_dir = native_root / "cli"
         if cli_dir.is_dir():
             for blood_file in sorted(cli_dir.glob("*.blood")):
-                if blood_file.name.endswith("_tests.blood"):
+                if blood_file.name in {"package.blood"} or blood_file.name.endswith("_tests.blood"):
                     continue
                 rel_path = blood_file.relative_to(repo_root).as_posix()
                 try:
-                    corpus[rel_path] = blood_file.read_text(encoding="utf-8", errors="ignore")
+                    raw = blood_file.read_text(encoding="utf-8", errors="ignore")
+                    corpus[rel_path] = "\n".join(line.split("//", 1)[0] for line in raw.splitlines())
                 except OSError:
                     continue
 
@@ -719,7 +712,7 @@ def run_organ_census(
     autophagy_min_waves: int = 3,
     top_n: int = 10,
     status_filter: str | None = None,
-    emit_receipt: bool = True,
+    emit_receipt: bool = False,
 ) -> dict[str, Any]:
     """Run a dynamic capability census across Python modules and Blood native crates."""
     t0 = time.perf_counter()

@@ -536,6 +536,7 @@ def build_pre_pr_parity_steps(
                 "--repo-root",
                 str(repo_root),
                 "--strict",
+                "--skip-organ-wiring",
                 "--format",
                 "json",
             ],
@@ -1421,16 +1422,17 @@ def _emit_ci_local_ledger_receipts(
             None,
         )
         if wiring_step is not None:
+            exit_code = int(wiring_step.get("exit_code", 1))
             record_organ_activation(
                 "organ:must_be_wired_gate",
                 phase="pre_pr" if pre_pr_parity else "ci_local",
                 invoked=True,
-                effective=True,
+                effective=exit_code in (0, 1),
                 latency_ms=round(float(wiring_step.get("duration_seconds", 0.0)) * 1000.0, 3),
                 detail={
                     "source": "ci_local",
                     "passed": bool(wiring_step.get("passed", False)),
-                    "exit_code": int(wiring_step.get("exit_code", 1)),
+                    "exit_code": exit_code,
                 },
                 ops_dir=ops_dir,
                 kind="ci_gate",

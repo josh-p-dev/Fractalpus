@@ -75,6 +75,9 @@ def _run_subset_immutable_and_ast_gates(
     branches: Sequence[str],
     labels: Sequence[str],
     enforce_immutable_rails: bool,
+    base: str = "",
+    jev_drift_policy: str = "advisory",
+    dry_run: bool = False,
 ) -> tuple[bool, list[str], int, list[str], str]:
     """Run risk scoring, fail-closed immutable rails check, and AST drift validator.
 
@@ -82,18 +85,24 @@ def _run_subset_immutable_and_ast_gates(
     """
     from ._common import _check_pr_immutable_rails as _def_check_ir, _facade_attr
     from .ast_drift import validate_ast_drift as _def_ast_drift
+    from .astra_and_jev import (
+        evaluate_jev_semantic_drift_gate as _def_jev_drift,
+    )
     from .git_exec import (
         _get_changed_files_status as _def_changed_status,
         _run_git as _def_run_git,
     )
-    from .policy_config import _resolve_configured_high_risk_globs as _def_hr_globs
-    from .risk_and_tests import assess_risk as _def_assess_risk
+    from .risk_and_tests import (
+        _resolve_configured_high_risk_globs as _def_hr_globs,
+        assess_risk as _def_assess_risk,
+    )
 
     run_git = _facade_attr("_run_git", _def_run_git)
     get_changed_files_status = _facade_attr("_get_changed_files_status", _def_changed_status)
     resolve_configured_high_risk_globs = _facade_attr("_resolve_configured_high_risk_globs", _def_hr_globs)
     assess_risk_fn = _facade_attr("assess_risk", _def_assess_risk)
     validate_ast_drift_fn = _facade_attr("validate_ast_drift", _def_ast_drift)
+    eval_jev_drift_fn = _facade_attr("evaluate_jev_semantic_drift_gate", _def_jev_drift)
     check_ir_fn = _facade_attr("_check_pr_immutable_rails", _def_check_ir)
 
     # 2. Compute touched files & risk score using trusted operator repo_root policy.
@@ -132,6 +141,27 @@ def _run_subset_immutable_and_ast_gates(
         result.error_summary = (
             f"{len(ast_findings)} AST drift finding(s); first: "
             f"{first['file']}:{first['symbol']} ({first['kind']})"
+        )
+        return False, touched_files, risk_score, high_risk_files, diff_text
+
+    # 3b. Hosted Jev 1.16.0 semantic drift gate.
+    jev_drift_result = eval_jev_drift_fn(
+        repo_root=repo_root,
+        base=base or base_sha,
+        branches=branches,
+        touched_files=touched_files,
+        ast_findings=ast_findings,
+        diff_text=diff_text,
+        policy=jev_drift_policy,
+        dry_run=dry_run,
+    )
+    result.jev_drift_result = jev_drift_result
+    if isinstance(jev_drift_result, dict) and jev_drift_result.get("blocked"):
+        result.failure_stage = "jev_semantic_drift"
+        result.error_summary = (
+            f"Jev semantic drift gate blocked merge "
+            f"(verdict={jev_drift_result.get('verdict', 'fail')}, "
+            f"reason={jev_drift_result.get('reason', 'blocked')})"
         )
         return False, touched_files, risk_score, high_risk_files, diff_text
 

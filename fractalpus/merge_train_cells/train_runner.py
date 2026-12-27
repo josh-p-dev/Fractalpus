@@ -1,6 +1,7 @@
 """Merge train runner, binary culprit bisection, and PR list helpers."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import secrets
@@ -114,6 +115,9 @@ def run_merge_train(
     astra_policy: str | None = None,
     enforce_immutable_rails: bool = False,
     labels: Sequence[str] = (),
+    semantic_conflict_resolution: bool = True,
+    ast_merge_driver: str = "auto",
+    jev_drift_policy: str = "advisory",
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     from ._common import _utc_now_iso as _common_utc_now_iso
@@ -206,6 +210,9 @@ def run_merge_train(
             reason="dry_run" if dry_run else str(astra_cfg.get("reason", "disabled")),
         ),
         "jev_pr_risk_result": None,
+        "semantic_resolutions": [],
+        "semantic_merge_repair_packet": None,
+        "jev_drift_result": None,
         "test_returncode": None,
         "test_stdout_tail": "",
         "test_stderr_tail": "",
@@ -241,35 +248,55 @@ def run_merge_train(
             receipt["error_summary"] = f"branch ref(s) failed to resolve: {', '.join(missing_branches)}"
             return receipt
 
+        subset_results: dict[tuple[str, ...], EvalResult] = {}
+
         def eval_subset(subset: Sequence[str]) -> EvalResult:
             idx = step_counter[0]
             step_counter[0] += 1
-            return evaluate_subset_fn(
-                repo_root=resolved_repo,
-                worktree_root=wt_root,
-                run_id=run_id,
-                step_idx=idx,
-                base=base_ref,
-                base_sha=base_sha,
-                branches=subset,
-                test_cmd=effective_test_cmd,
-                dry_run=dry_run,
-                risk_gate=risk_gate,
-                astra_cmd=astra_cmd,
-                risk_threshold=risk_threshold,
-                timeout=timeout,
-                created_refs=created_refs,
-                created_wts=created_wts,
-                crosscheck=effective_crosscheck,
-                crosscheck_policy=effective_crosscheck_policy,
-                crosscheck_cmd=crosscheck_cmd,
-                astra_cfg=astra_cfg,
-                branch_shas=branch_shas,
-                astra_dedup_cache=astra_dedup_cache,
-                auto_select_tests=(test_cmd is None),
-                enforce_immutable_rails=enforce_immutable_rails,
-                labels=labels,
+            eval_kwargs: dict[str, Any] = {
+                "repo_root": resolved_repo,
+                "worktree_root": wt_root,
+                "run_id": run_id,
+                "step_idx": idx,
+                "base": base_ref,
+                "base_sha": base_sha,
+                "branches": subset,
+                "test_cmd": effective_test_cmd,
+                "dry_run": dry_run,
+                "risk_gate": risk_gate,
+                "astra_cmd": astra_cmd,
+                "risk_threshold": risk_threshold,
+                "timeout": timeout,
+                "created_refs": created_refs,
+                "created_wts": created_wts,
+                "crosscheck": effective_crosscheck,
+                "crosscheck_policy": effective_crosscheck_policy,
+                "crosscheck_cmd": crosscheck_cmd,
+                "astra_cfg": astra_cfg,
+                "branch_shas": branch_shas,
+                "astra_dedup_cache": astra_dedup_cache,
+                "auto_select_tests": (test_cmd is None),
+                "enforce_immutable_rails": enforce_immutable_rails,
+                "labels": labels,
+                "semantic_conflict_resolution": semantic_conflict_resolution,
+                "ast_merge_driver": ast_merge_driver,
+                "jev_drift_policy": jev_drift_policy,
+            }
+            optional_keys = (
+                "semantic_conflict_resolution",
+                "ast_merge_driver",
+                "jev_drift_policy",
             )
+            sig = inspect.signature(evaluate_subset_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if not has_var_kw:
+                for key in optional_keys:
+                    if key not in params or params[key].kind == inspect.Parameter.POSITIONAL_ONLY:
+                        eval_kwargs.pop(key, None)
+            res = evaluate_subset_fn(**eval_kwargs)
+            subset_results[tuple(subset)] = res
+            return res
 
         batch_res = eval_subset(branch_list)
         receipt["ast_findings"] = batch_res.ast_findings
@@ -281,6 +308,9 @@ def run_merge_train(
         receipt["crosscheck_result"] = batch_res.crosscheck_result
         receipt["astra_audit_result"] = batch_res.astra_audit_result
         receipt["jev_pr_risk_result"] = batch_res.jev_pr_risk_result
+        receipt["semantic_resolutions"] = list(getattr(batch_res, "semantic_resolutions", None) or [])
+        receipt["semantic_merge_repair_packet"] = getattr(batch_res, "semantic_merge_repair_packet", None)
+        receipt["jev_drift_result"] = getattr(batch_res, "jev_drift_result", None)
         receipt["test_returncode"] = batch_res.test_returncode
         receipt["test_stdout_tail"] = batch_res.test_stdout_tail
         receipt["test_stderr_tail"] = batch_res.test_stderr_tail
@@ -311,6 +341,19 @@ def run_merge_train(
                 receipt["clean_branches"] = clean
                 receipt["bisect_trace"] = trace
                 receipt["bisect_steps"] = len(trace)
+                if clean:
+                    clean_res = subset_results.get(tuple(clean))
+                    if clean_res is not None and clean_res.passed:
+                        receipt["semantic_resolutions"] = list(
+                            getattr(clean_res, "semantic_resolutions", None) or []
+                        )
+                        if (
+                            batch_res.failure_stage != "jev_semantic_drift"
+                            and getattr(clean_res, "jev_drift_result", None) is not None
+                        ):
+                            receipt["jev_drift_result"] = getattr(
+                                clean_res, "jev_drift_result", None
+                            )
                 if culprits:
                     receipt["error_summary"] = (
                         f"{batch_res.error_summary}; isolated culprits={culprits}"

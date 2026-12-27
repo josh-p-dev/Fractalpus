@@ -6,7 +6,7 @@ import re
 import shlex
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from ._common import (
     HIGH_RISK_EXACT_FILES,
@@ -313,6 +313,76 @@ def assess_risk(
     return len(ordered), ordered
 
 
+def execute_merge_train_batch(
+    *,
+    branches: Sequence[str],
+    base: str = "main",
+    test_cmd: str | None = None,
+    dry_run: bool = False,
+    risk_gate: bool = False,
+    astra_cmd: str = "",
+    risk_threshold: int = 1,
+    worktree_root: Path | None = None,
+    repo_root: Path | None = None,
+    timeout: int = 300,
+    crosscheck: bool | None = None,
+    crosscheck_policy: str | None = None,
+    crosscheck_cmd: str | None = None,
+    astra_audit: bool = False,
+    astra_policy: str | None = None,
+    enforce_immutable_rails: bool = False,
+    labels: Sequence[str] = (),
+    semantic_conflict_resolution: bool = True,
+    ast_merge_driver: str = "auto",
+    jev_drift_policy: str = "advisory",
+) -> dict[str, Any]:
+    """Execute a merge train batch and return receipt plus compact and human summaries."""
+    from .formatting import _format_compact_summary, _format_human_summary
+    from .train_runner import run_merge_train
+
+    receipt = run_merge_train(
+        branches=branches,
+        base=base,
+        test_cmd=test_cmd,
+        dry_run=dry_run,
+        risk_gate=risk_gate,
+        astra_cmd=astra_cmd,
+        risk_threshold=risk_threshold,
+        worktree_root=worktree_root,
+        repo_root=repo_root,
+        timeout=timeout,
+        crosscheck=crosscheck,
+        crosscheck_policy=crosscheck_policy,
+        crosscheck_cmd=crosscheck_cmd,
+        astra_audit=astra_audit,
+        astra_policy=astra_policy,
+        enforce_immutable_rails=enforce_immutable_rails,
+        labels=labels,
+        semantic_conflict_resolution=semantic_conflict_resolution,
+        ast_merge_driver=ast_merge_driver,
+        jev_drift_policy=jev_drift_policy,
+    )
+    compact_summary = _format_compact_summary(receipt)
+    human_summary = _format_human_summary(receipt)
+    return {
+        "status": receipt.get("status"),
+        "receipt": receipt,
+        "compact_summary": compact_summary,
+        "human_summary": human_summary,
+    }
+
+
+def dispatch_merge_train_cli(argv: Sequence[str] | None = None) -> int:
+    """Dispatch merge train CLI arguments through cli.build_parser and cli.main."""
+    from .cli import build_parser, main
+
+    parser = build_parser()
+    raw_argv = list(argv) if argv is not None else None
+    if raw_argv is not None and (not raw_argv or raw_argv[0] in ("-h", "--help")):
+        parser.parse_args(raw_argv)
+    return int(main(raw_argv))
+
+
 __all__ = [
     "_SHELL_META_TOKENS",
     "_PYTEST_QUIET_FLAGS",
@@ -327,4 +397,6 @@ __all__ = [
     "_resolve_impacted_test_cmd",
     "_resolve_configured_high_risk_globs",
     "assess_risk",
+    "execute_merge_train_batch",
+    "dispatch_merge_train_cli",
 ]

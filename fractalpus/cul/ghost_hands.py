@@ -12,6 +12,7 @@ import importlib
 import inspect
 import json
 import logging
+import os
 import socket
 import sys
 import threading
@@ -58,7 +59,7 @@ from fractalpus.cul.hdesk_barrier import (
 )
 from fractalpus.cul.hybrid_dispatch import HybridDispatcher
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
-from fractalpus.cul.modality_router import CulModalityRouter
+from fractalpus.cul.modality_router import CulModalityRouter, CulTier
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.native_probe import resolve_cul_cli_binary
 from fractalpus.cul.swarm_choreographer import (
@@ -84,6 +85,61 @@ VALID_BROWSER_MODES: frozenset[str] = frozenset(
 VALID_DESKTOP_TIERS: frozenset[str] = frozenset(
     {"isolated_hdesk", "watchable_os_desktop", "watchable_vd", "foreground_copilot"}
 )
+
+
+def _emit_ghost_hands_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.ghost_hands"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul_ghost_hands:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def normalize_browser_mode(mode: str | None) -> str:
@@ -868,6 +924,17 @@ class GhostHands:
                         "latency_ms": latency_ms,
                     }
                 )
+            _emit_ghost_hands_decision_effect(
+                action="browse_swarm",
+                consumer_id="cul.outcomes_log.browse_swarm_consumer",
+                activation_mechanism="fractalpus/cul/ghost_hands.py:browse_swarm",
+                before=f"queued:{len(normalized_tabs)}",
+                after="executed:0:paused:0:backend:kill_switch",
+                receipt_id=f"browse_swarm:kill_switch:0:{time.time_ns()}",
+                effective=False,
+                crashed=False,
+                ops_dir=self._outcomes_log_path.parent,
+            )
             return {
                 "ok": False,
                 "mode": effective_mode,
@@ -1200,6 +1267,17 @@ class GhostHands:
         }
         if reason is not None:
             result["reason"] = reason
+        _emit_ghost_hands_decision_effect(
+            action="browse_swarm",
+            consumer_id="cul.outcomes_log.browse_swarm_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:browse_swarm",
+            before=f"queued:{len(final_tabs)}",
+            after=f"executed:{executed_count}:paused:{paused_tier_b_count}:backend:{backend_used}",
+            receipt_id=f"browse_swarm:{trajectory_id or backend_used}:{executed_count}:{time.time_ns()}",
+            effective=bool(ok and executed_count > 0),
+            crashed=False,
+            ops_dir=self._outcomes_log_path.parent,
+        )
         return result
 
     def run_browser_farm_v2(
@@ -1231,7 +1309,21 @@ class GhostHands:
             supervisor=supervisor if supervisor is not None else CDPReconnectSupervisor(),
             handoff_state=TabHandoffState(policy=self.policy),
         )
-        return asyncio.run(farm.run_batch(jobs))
+        report = asyncio.run(farm.run_batch(jobs))
+        completed = getattr(report, "completed_count", getattr(report, "succeeded_count", 0))
+        failed = getattr(report, "failed_count", 0)
+        _emit_ghost_hands_decision_effect(
+            action="run_browser_farm_v2",
+            consumer_id="fractalpus.cul.browser_farm_v2.report_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:run_browser_farm_v2",
+            before=f"jobs:{len(jobs)}",
+            after=f"completed:{completed}",
+            receipt_id=f"farm_v2:{len(jobs)}:{time.time_ns()}",
+            effective=bool(completed > 0 or (len(jobs) > 0 and failed == 0)),
+            crashed=False,
+            ops_dir=self._outcomes_log_path.parent,
+        )
+        return report
 
     def _run_desktop_action(
         self,
@@ -2128,6 +2220,17 @@ class GhostHands:
         }
         if reason is not None:
             out["reason"] = reason
+        _emit_ghost_hands_decision_effect(
+            action=_method_name,
+            consumer_id="cul.outcomes_log.computer_consumer",
+            activation_mechanism=f"fractalpus/cul/ghost_hands.py:{_method_name}",
+            before=f"pending:{len(actions)}:{effective_tier}",
+            after=f"executed:{executed_count}:modality:{modality_selected}:backend:{backend_used}",
+            receipt_id=f"{_method_name}:{trajectory_id or backend_used}:{executed_count}:{time.time_ns()}",
+            effective=bool(ok and executed_count > 0),
+            crashed=False,
+            ops_dir=self._outcomes_log_path.parent,
+        )
         return out
 
     def computer_do(
@@ -2430,7 +2533,14 @@ class GhostHands:
                 reason = str(dt_res["reason"])
         else:
             routed_via_modality_router = False
-            if self.modality_router is not None and surface in {"browser", "universal"}:
+            if (
+                self.modality_router is not None
+                and (
+                    isinstance(self.modality_router, CulModalityRouter)
+                    or hasattr(self.modality_router, "route")
+                )
+                and surface in {"browser", "universal"}
+            ):
                 query = str(goal_spec.get("query") or target or action)
                 raw_route_pattern = goal_spec.get("route_pattern")
                 if raw_route_pattern is not None and str(raw_route_pattern).strip():
@@ -2543,7 +2653,7 @@ class GhostHands:
                 if route_res.success and route_res.selected_tier is not None:
                     routed_via_modality_router = True
                     backend_used = "modality_router"
-                    if int(route_res.selected_tier) == 3:
+                    if int(route_res.selected_tier) == int(CulTier.VISION_FALLBACK):
                         modality_selected = "jev_vision_pyramid"
                         modality_cascade_attempted = ["dom_axtree", "jev_vision_pyramid"]
                     else:
@@ -2630,6 +2740,17 @@ class GhostHands:
             out["backend_used"] = backend_used
         if not is_computer_surface:
             out["tiered_browser_backend"] = self._tiered_backend_readiness()
+        _emit_ghost_hands_decision_effect(
+            action="act_universal",
+            consumer_id="cul.outcomes_log.universal_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:act_universal",
+            before=f"goal:{surface}:{action}",
+            after=f"ok:{ok}:modality:{modality_selected}:tier:{decision.tier}",
+            receipt_id=f"act_universal:{surface}:{modality_selected}:{time.time_ns()}",
+            effective=bool(ok and not abstained),
+            crashed=False,
+            ops_dir=self._outcomes_log_path.parent,
+        )
         return out
 
     def status(self, *, probe_cdp: bool = True) -> dict[str, Any]:

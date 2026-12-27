@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.cul.cdp_channel import (
     CHROMIUM_ANTI_THROTTLING_FLAGS,
     DEFAULT_CDP_DENIED_METHOD_PATTERNS,
@@ -34,9 +35,9 @@ from fractalpus.cul.dogfood_rate_limiter import (
 )
 
 try:
-    from fractalpus.cul.dogfood_redactor import redact_text as _external_redact_text
+    from fractalpus.cul.dogfood_redactor import scrub_text as _external_scrub_text
 except Exception:  # pragma: no cover - optional sibling module
-    _external_redact_text = None
+    _external_scrub_text = None
 
 # Canonical exit codes
 EXIT_OK = 0
@@ -72,8 +73,69 @@ _FORBIDDEN_DEFECT_KEYS = frozenset(
     }
 )
 
-_WINDOWS_USER_PATH_RE = re.compile(r"([A-Za-z]:\\Users\\)([^\\/\s\"']+)", re.IGNORECASE)
-_POSIX_HOME_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\s\"']+)")
+_WINDOWS_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:\\Users\\)(?!<USER>(?:[\\/\s\"']|$))([^\\/\s\"']+)",
+    re.IGNORECASE,
+)
+_POSIX_HOME_PATH_RE = re.compile(
+    r"(/(?:Users|home)/)(?!<USER>(?:[/\s\"']|$))([^/\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.dogfood_browser_swarm"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 _CAPTCHA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cf-turnstile", re.compile(r"cf-turnstile", re.IGNORECASE)),
@@ -262,8 +324,8 @@ def _scrub_text(text: str) -> str:
     if not text:
         return text
     cleaned = redact_cdp_tokens(text)
-    if _external_redact_text is not None:
-        cleaned = _external_redact_text(cleaned)
+    if _external_scrub_text is not None:
+        cleaned, _redactions = _external_scrub_text(cleaned)
     cleaned = _WINDOWS_USER_PATH_RE.sub(r"\1<user>", cleaned)
     cleaned = _POSIX_HOME_PATH_RE.sub(r"\1<user>", cleaned)
     return cleaned
@@ -305,6 +367,16 @@ def write_redacted_defects_jsonl(path: Path, defects: Sequence[Mapping[str, Any]
         lines.append(json.dumps(clean, ensure_ascii=False, sort_keys=True))
     content = "\n".join(lines) + ("\n" if lines else "")
     target.write_text(content, encoding="utf-8")
+    _emit_organ_decision_effect(
+        action="write_redacted_defects_jsonl",
+        consumer_id="fractalpus.cul.dogfood_reporter",
+        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:write_redacted_defects_jsonl",
+        before=f"raw_defects={len(defects)}",
+        after=f"redacted_written={len(lines)}",
+        receipt_id=f"defects_jsonl:{target.name}:{len(lines)}",
+        effective=bool(len(lines) > 0),
+        detail={"path": target.name, "count": len(lines)},
+    )
     return len(lines)
 
 
@@ -327,6 +399,16 @@ def enforce_ring_buffer_and_ttl(
     video_files_blocked = 0
 
     if not root.exists():
+        _emit_organ_decision_effect(
+            action="enforce_ring_buffer_and_ttl",
+            consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
+            activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
+            before="missing_root",
+            after="bytes=0",
+            receipt_id=f"ring_buffer:{root.name}:missing",
+            effective=False,
+            detail={"max_bytes": cap, "ttl_hours": float(ttl_hours)},
+        )
         return {
             "bytes_before": 0,
             "bytes_after": 0,
@@ -403,6 +485,22 @@ def enforce_ring_buffer_and_ttl(
             except OSError:
                 pass
 
+    _emit_organ_decision_effect(
+        action="enforce_ring_buffer_and_ttl",
+        consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
+        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
+        before=f"bytes={bytes_before}",
+        after=f"bytes={bytes_after},ttl={evicted_ttl},lru={evicted_lru},video={video_files_blocked}",
+        receipt_id=f"ring_buffer:{root.name}:{bytes_after}",
+        effective=bool(evicted_ttl or evicted_lru or video_files_blocked or bytes_after <= cap),
+        detail={
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "evicted_ttl": evicted_ttl,
+            "evicted_lru": evicted_lru,
+            "video_files_blocked": video_files_blocked,
+        },
+    )
     return {
         "bytes_before": bytes_before,
         "bytes_after": bytes_after,
@@ -422,10 +520,21 @@ def detect_captcha_gate(html_or_text: str) -> dict[str, Any]:
         if pattern.search(text):
             matches.append(label)
     detected = bool(matches)
+    status = "HUMAN_HANDOFF_REQUIRED" if detected else "CLEAR"
+    _emit_organ_decision_effect(
+        action="detect_captcha_gate",
+        consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
+        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:detect_captcha_gate",
+        before="unscanned_page",
+        after=status,
+        receipt_id=f"captcha_gate:{','.join(matches) or 'clear'}",
+        effective=detected,
+        detail={"detected": detected, "signals": matches},
+    )
     return {
         "detected": detected,
         "signals": matches,
-        "status": "HUMAN_HANDOFF_REQUIRED" if detected else "CLEAR",
+        "status": status,
     }
 
 
@@ -534,9 +643,9 @@ def run_browser_dogfood_gauntlet(
     *,
     mode: str = "persistent_profile",
     profile_dir: Path | str | None = None,
-    max_tabs: int = 16,
-    heavy_spa_cap: int = 8,
-    max_per_domain: int = 3,
+    max_tabs: int | None = None,
+    heavy_spa_cap: int | None = None,
+    max_per_domain: int | None = None,
     ax_depth: int = 8,
     codec: str = "jpeg:75",
     max_bundle_mb: int = 500,
@@ -600,7 +709,12 @@ def run_browser_dogfood_gauntlet(
 
     wall_start = time.monotonic()
     try:
-        tab_specs = build_gauntlet_tab_specs(server.base_url)[: max(1, int(max_tabs))]
+        all_tab_specs = build_gauntlet_tab_specs(server.base_url)
+        tab_specs = (
+            all_tab_specs[: max(1, int(max_tabs))]
+            if max_tabs is not None
+            else all_tab_specs
+        )
         for spec in tab_specs:
             url = spec["url"]
             kind = spec["kind"]
@@ -706,7 +820,7 @@ def run_browser_dogfood_gauntlet(
     serial_ms = max(parallel_ms, exec_ms_total + queue_wait_ms_total)
     measured_speedup_x = round(serial_ms / parallel_ms, 3)
 
-    ring_cap_mb = min(250, max(1, int(max_bundle_mb) // 2)) if int(max_bundle_mb) >= 2 else 1
+    ring_cap_mb = max(1, int(max_bundle_mb) // 2) if int(max_bundle_mb) >= 2 else 1
     ring_cap_bytes = (
         ring_cap_mb * 1024 * 1024
         if int(max_bundle_mb) >= 2
@@ -749,9 +863,9 @@ def run_browser_dogfood_gauntlet(
         "mode": validated_mode,
         "codec": codec,
         "ax_depth": int(ax_depth),
-        "max_tabs": int(max_tabs),
-        "heavy_spa_cap": int(heavy_spa_cap),
-        "max_per_domain": int(max_per_domain),
+        "max_tabs": int(max_tabs) if max_tabs is not None else len(tab_specs),
+        "heavy_spa_cap": int(heavy_spa_cap) if heavy_spa_cap is not None else None,
+        "max_per_domain": int(max_per_domain) if max_per_domain is not None else None,
         "max_bundle_mb": int(max_bundle_mb),
         "ttl_hours": float(ttl_hours),
         "chrome_available": bool(resolved_chrome),
@@ -774,7 +888,7 @@ def run_browser_dogfood_gauntlet(
         "rate_limiter_stats": limiter.stats(),
         "ring_buffer": ring_stats,
         "jev": {
-            "model": "jev-1.16.0",
+            "model": HOSTED_JEV_MODEL_ID,
             "local_only": False,
             "zero_cost": False,
             "max_cost_usd": float(jev_max_cost_usd),
@@ -788,6 +902,22 @@ def run_browser_dogfood_gauntlet(
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+    )
+    _emit_organ_decision_effect(
+        action="run_browser_dogfood_gauntlet",
+        consumer_id="fractalpus.cul.dogfood_reporter",
+        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_browser_dogfood_gauntlet",
+        before="gauntlet_pending",
+        after=f"tabs_ok={tabs_succeeded},handoff={tabs_handoff_required},failed={tabs_failed}",
+        receipt_id=str(manifest_path.name),
+        effective=bool(tabs_total > 0),
+        detail={
+            "tabs_total": tabs_total,
+            "tabs_succeeded": tabs_succeeded,
+            "tabs_handoff_required": tabs_handoff_required,
+            "tabs_failed": tabs_failed,
+            "defects_count": defects_written,
+        },
     )
     return manifest
 
@@ -900,7 +1030,7 @@ def run_public_surface_audit(
     md_lines = [
         f"# Public Surface Audit: {repo} ({target_version})",
         "",
-        f"- Transport: `http_public_read`",
+        "- Transport: `http_public_read`",
         f"- Mode: `{validated_mode}`",
         f"- Pages checked: {len(pages)}",
         f"- Findings: {len(findings)}",
@@ -916,6 +1046,22 @@ def run_public_surface_audit(
     (resolved_artifacts / "public_surface_audit.md").write_text(
         "\n".join(md_lines) + "\n",
         encoding="utf-8",
+    )
+    _emit_organ_decision_effect(
+        action="run_public_surface_audit",
+        consumer_id="fractalpus.cul.dogfood_reporter",
+        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_public_surface_audit",
+        before="audit_pending",
+        after=f"pages={len(pages)},findings={len(findings)},defects={defects_written}",
+        receipt_id=f"public_surface:{repo}:{target_version}",
+        effective=bool(len(pages) > 0),
+        detail={
+            "repo": repo,
+            "target_version": target_version,
+            "pages": len(pages),
+            "findings": len(findings),
+            "defects_count": defects_written,
+        },
     )
     return report
 

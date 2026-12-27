@@ -7,6 +7,7 @@ Pure Python 3.10+ standard library only.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +28,61 @@ __all__ = [
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.defect_board_filer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _slugify(value: str) -> str:
     slug = _SLUG_RE.sub("-", value.lower()).strip("-")
     return slug[:48] or "defect"
@@ -36,8 +92,20 @@ def labels_for_severity(severity: str) -> list[str]:
     """Return GitHub labels for a severity level (P2/P3 are digest-only)."""
     sev = str(severity).upper().strip()
     if sev in ("P0", "P1"):
-        return ["type:bug", f"priority:{sev}", "level:L3", "status:ready"]
-    return []
+        labels = ["type:bug", f"priority:{sev}", "level:L3", "status:ready"]
+    else:
+        labels = []
+    _emit_organ_decision_effect(
+        action="labels_for_severity",
+        consumer_id="fractalpus.cul.defect_emitter.build_dogfood_defect_record",
+        activation_mechanism="fractalpus.cul.defect_board_filer:labels_for_severity",
+        before=f"severity:{sev}",
+        after=f"labels:{','.join(labels) or 'digest_only'}",
+        receipt_id=f"labels:{sev}:{len(labels)}",
+        effective=bool(labels),
+        detail={"severity": sev, "label_count": len(labels)},
+    )
+    return labels
 
 
 def _fingerprint_from_record(record: Mapping[str, Any]) -> str:
@@ -101,6 +169,16 @@ def triage_and_file_defect(
             slug=slug,
             metadata=meta,
         )
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:blocked",
+            receipt_id=fp16,
+            effective=True,
+            detail={"status": "blocked", "mode": mode, "severity": sev},
+        )
         return {
             "status": "blocked",
             "fingerprint": fingerprint,
@@ -117,6 +195,16 @@ def triage_and_file_defect(
             triage_root=triage_root,
             slug=slug,
             metadata=meta,
+        )
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:drafted",
+            receipt_id=fp16,
+            effective=True,
+            detail={"status": "drafted", "mode": mode, "severity": sev},
         )
         return {
             "status": "drafted",
@@ -136,6 +224,16 @@ def triage_and_file_defect(
             triage_root=triage_root,
             slug=slug,
             metadata=meta,
+        )
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:digested_local",
+            receipt_id=fp16,
+            effective=True,
+            detail={"status": "digested_local", "mode": mode, "severity": sev},
         )
         return {
             "status": "digested_local",
@@ -162,6 +260,17 @@ def triage_and_file_defect(
     ]
     search_proc = runner(search_cmd, capture_output=True, text=True, check=False)
     if search_proc.returncode != 0:
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:error",
+            receipt_id=fp16,
+            effective=False,
+            crashed=True,
+            detail={"status": "error", "mode": mode, "severity": sev},
+        )
         return {
             "status": "error",
             "error": (search_proc.stderr or search_proc.stdout or "").strip(),
@@ -190,6 +299,17 @@ def triage_and_file_defect(
         comment_cmd = ["gh", "issue", "comment", str(issue_num), "--body", comment_body]
         comment_proc = runner(comment_cmd, capture_output=True, text=True, check=False)
         if comment_proc.returncode != 0:
+            _emit_organ_decision_effect(
+                action="triage_and_file_defect",
+                consumer_id="fractalpus.cul.defect_board_triage_queue",
+                activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+                before=f"mode:{mode}:severity:{sev}",
+                after="status:error",
+                receipt_id=fp16,
+                effective=False,
+                crashed=True,
+                detail={"status": "error", "mode": mode, "severity": sev},
+            )
             return {
                 "status": "error",
                 "error": (comment_proc.stderr or comment_proc.stdout or "").strip(),
@@ -197,6 +317,16 @@ def triage_and_file_defect(
                 "fingerprint": fingerprint,
                 "fingerprint_16": fp16,
             }
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:commented",
+            receipt_id=f"{fp16}:{issue_num}",
+            effective=True,
+            detail={"status": "commented", "mode": mode, "severity": sev},
+        )
         return {
             "status": "commented",
             "issue_number": issue_num,
@@ -221,6 +351,17 @@ def triage_and_file_defect(
 
     create_proc = runner(create_cmd, capture_output=True, text=True, check=False)
     if create_proc.returncode != 0:
+        _emit_organ_decision_effect(
+            action="triage_and_file_defect",
+            consumer_id="fractalpus.cul.defect_board_triage_queue",
+            activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+            before=f"mode:{mode}:severity:{sev}",
+            after="status:error",
+            receipt_id=fp16,
+            effective=False,
+            crashed=True,
+            detail={"status": "error", "mode": mode, "severity": sev},
+        )
         return {
             "status": "error",
             "error": (create_proc.stderr or create_proc.stdout or "").strip(),
@@ -230,6 +371,16 @@ def triage_and_file_defect(
         }
 
     created_url = (create_proc.stdout or "").strip()
+    _emit_organ_decision_effect(
+        action="triage_and_file_defect",
+        consumer_id="fractalpus.cul.defect_board_triage_queue",
+        activation_mechanism="fractalpus.cul.defect_board_filer:triage_and_file_defect",
+        before=f"mode:{mode}:severity:{sev}",
+        after="status:created",
+        receipt_id=fp16,
+        effective=True,
+        detail={"status": "created", "mode": mode, "severity": sev},
+    )
     return {
         "status": "created",
         "issue_url": created_url,

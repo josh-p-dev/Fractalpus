@@ -328,11 +328,41 @@ def _is_route_success(res: Any) -> bool:
 def _extract_focus_theft_events(res: Any) -> int:
     """Extract non-negative focus-theft event count from a route result."""
     if isinstance(res, dict):
+        raw = res.get("focus_theft_events", 0)
+        if isinstance(raw, bool):
+            return 0
         try:
-            return max(0, int(res.get("focus_theft_events", 0)))
+            return max(0, int(raw))
         except (TypeError, ValueError):
             return 0
     return 0
+
+
+def _apply_focus_theft_fields(
+    out: dict[str, Any],
+    val_map: dict[str, Any],
+    val: Any,
+) -> None:
+    """Copy focus-theft telemetry fields from a vision route result into *out*."""
+    for int_key in ("focus_theft_events", "external_focus_change_events"):
+        raw = (
+            val_map.get(int_key)
+            if int_key in val_map
+            else getattr(val, int_key, None)
+        )
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            out[int_key] = max(0, int(raw))
+        except (TypeError, ValueError):
+            out[int_key] = 0
+    raw_verified = (
+        val_map.get("focus_theft_verified")
+        if "focus_theft_verified" in val_map
+        else getattr(val, "focus_theft_verified", None)
+    )
+    if raw_verified is not None:
+        out["focus_theft_verified"] = bool(raw_verified)
 
 
 def _compute_token_reduction_pct(used: int, baseline: int) -> float:
@@ -2451,6 +2481,61 @@ def _record_tier_affinity(
     )
 
 
+def _emit_hybrid_dispatch_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.hybrid_dispatch"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul_dispatch:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class HybridDispatcher:
     """Deterministic-first UI action dispatcher fusing A11y, CDP, UIA, and Jev vision."""
 
@@ -2668,6 +2753,8 @@ class HybridDispatcher:
         origin: str,
         reason: str,
         *,
+        route_pattern: str = "/",
+        viewport_hash: str = "",
         image: bytes | str | Path | None = None,
     ) -> tuple[Any, int]:
         if self.vision_fallback is not None:
@@ -2708,6 +2795,7 @@ class HybridDispatcher:
             top = matches[0]
             bbox_px = getattr(top, "bbox_px", None)
             details: dict[str, Any] = {
+                "ok": True,
                 "source": "vision_pyramid",
                 "reason": reason,
                 "bbox_px": list(bbox_px) if isinstance(bbox_px, (tuple, list)) else bbox_px,
@@ -2720,11 +2808,108 @@ class HybridDispatcher:
                 details["tokens_estimated"] = True
                 details["tokens_estimate_note"] = "estimated as max(1, requests_made) * 200"
             return details, tokens_used
-        if self.modality_router is not None and hasattr(self.modality_router, "route"):
-            return {
-                "ok": False,
-                "error": "modality_router produced no executable vision route result",
-            }, 0
+        if self.modality_router is not None and (
+            isinstance(self.modality_router, CulModalityRouter)
+            or hasattr(self.modality_router, "route")
+        ):
+            vision_params: dict[str, Any] = {
+                "tab": tab,
+                "role": role,
+                "name": name,
+                "reason": reason,
+                "image": image,
+                "force_vision": True,
+            }
+            if image is not None:
+                vision_params["image_path"] = image
+                vision_params["screenshot_path"] = image
+            route_res = self.modality_router.route(
+                target,
+                app_origin=origin,
+                route_pattern=route_pattern or "/",
+                viewport_hash=viewport_hash or "",
+                params=vision_params,
+                allow_free_tiers=False,
+                allow_vision=True,
+                surface="browser",
+            )
+            stats = getattr(route_res, "stats", None)
+            val = getattr(route_res, "value", None)
+            err = getattr(route_res, "error", None)
+            sel_tier = getattr(route_res, "selected_tier", None)
+            val_map = val if isinstance(val, dict) else {}
+            tokens = int(
+                val_map.get("vlm_tokens_used", 0)
+                or getattr(val, "vlm_tokens_used", 0)
+                or 0
+            )
+            abstained = bool(
+                val_map.get("abstained", False) or getattr(val, "abstained", False)
+            )
+            explicit_ok_false = (
+                val_map.get("ok") is False or getattr(val, "ok", None) is False
+            )
+            if not getattr(route_res, "success", False) or abstained or explicit_ok_false:
+                err_msg = (
+                    str(err)
+                    if err is not None
+                    else str(
+                        val_map.get("error")
+                        or val_map.get("abstain_reason")
+                        or getattr(val, "error", None)
+                        or getattr(val, "abstain_reason", None)
+                        or (
+                            "modality_router abstained"
+                            if abstained
+                            else "modality_router vision returned ok=False"
+                            if explicit_ok_false
+                            else "modality_router produced no executable vision route result"
+                        )
+                    )
+                )
+                fail_details: dict[str, Any] = {
+                    "ok": False,
+                    "source": "modality_router",
+                    "error": err_msg,
+                }
+                _apply_focus_theft_fields(fail_details, val_map, val)
+                return fail_details, tokens
+            details: dict[str, Any] = {
+                "ok": True,
+                "source": "modality_router",
+                "reason": reason,
+                "selected_tier": (
+                    sel_tier.name
+                    if hasattr(sel_tier, "name")
+                    else str(sel_tier)
+                    if sel_tier is not None
+                    else None
+                ),
+                "estimated_cost_usd": (
+                    val_map.get("estimated_cost_usd")
+                    if "estimated_cost_usd" in val_map
+                    else getattr(stats, "estimated_cost_usd", None)
+                ),
+                "answered_model": (
+                    val_map.get("answered_model")
+                    or getattr(val, "answered_model", None)
+                ),
+                "confidence": (
+                    val_map.get("confidence")
+                    if "confidence" in val_map
+                    else getattr(val, "confidence", None)
+                ),
+            }
+            bbox_px = val_map.get("bbox_px") if "bbox_px" in val_map else getattr(val, "bbox_px", None)
+            if bbox_px is not None:
+                details["bbox_px"] = (
+                    list(bbox_px) if isinstance(bbox_px, (tuple, list)) else bbox_px
+                )
+            bbox = val_map.get("bbox") if "bbox" in val_map else getattr(val, "bbox", None)
+            if bbox is not None:
+                details["bbox"] = list(bbox) if isinstance(bbox, (tuple, list)) else bbox
+            _apply_focus_theft_fields(details, val_map, val)
+            return details, tokens
         return None, 0
 
     def dispatch(
@@ -2751,28 +2936,52 @@ class HybridDispatcher:
             pause = _read_pause(path)
             if pause is not None:
                 reason, pause_id = pause
-                return self._handoff(tab, target, origin, start_ns, reason, pause_id=pause_id)
-            raw_t2 = (
-                self.affinity_cache.should_route_tier2(origin)
-                if hasattr(self.affinity_cache, "should_route_tier2")
-                else (False, "NONE")
-            )
-            should_t2, cached_t2_reason = _unpack_should_route_tier2(raw_t2)
-            if _human_reason(cached_t2_reason):
-                # Migrate legacy/shared human-wall affinity into a mandatory pause.
-                receipt = self._handoff(tab, target, origin, start_ns, cached_t2_reason)
-                if hasattr(self.affinity_cache, "discard"):
-                    self.affinity_cache.discard(origin)
-                return receipt
-            if should_t2:
-                _require_capability_escalation(cached_t2_reason)
-            return self._dispatch_unpaused(
-                tab=tab, target=target, origin=origin, route_pattern=route_pattern,
-                viewport_hash=viewport_hash, min_tier0_confidence=min_tier0_confidence,
-                image=image, force_vision=force_vision, occluded=occluded, canvas=canvas,
-                unlabelled=unlabelled, start_ns=start_ns, should_t2=should_t2,
-                cached_t2_reason=cached_t2_reason,
-            )
+                receipt = self._handoff(tab, target, origin, start_ns, reason, pause_id=pause_id)
+            else:
+                raw_t2 = (
+                    self.affinity_cache.should_route_tier2(origin)
+                    if hasattr(self.affinity_cache, "should_route_tier2")
+                    else (False, "NONE")
+                )
+                should_t2, cached_t2_reason = _unpack_should_route_tier2(raw_t2)
+                if _human_reason(cached_t2_reason):
+                    # Migrate legacy/shared human-wall affinity into a mandatory pause.
+                    receipt = self._handoff(tab, target, origin, start_ns, cached_t2_reason)
+                    if hasattr(self.affinity_cache, "discard"):
+                        self.affinity_cache.discard(origin)
+                else:
+                    if should_t2:
+                        _require_capability_escalation(cached_t2_reason)
+                    receipt = self._dispatch_unpaused(
+                        tab=tab, target=target, origin=origin, route_pattern=route_pattern,
+                        viewport_hash=viewport_hash, min_tier0_confidence=min_tier0_confidence,
+                        image=image, force_vision=force_vision, occluded=occluded, canvas=canvas,
+                        unlabelled=unlabelled, start_ns=start_ns, should_t2=should_t2,
+                        cached_t2_reason=cached_t2_reason,
+                    )
+        raw_target = "" if target is None else str(target)
+        target_sha = hashlib.sha256(
+            raw_target.encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        _emit_hybrid_dispatch_decision_effect(
+            action="dispatch",
+            consumer_id="fractalpus.cul.ghost_hands.dispatch_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:_run_web_tab",
+            before=f"pending:{tab}:len={len(raw_target)}:sha={target_sha}",
+            after=f"route:{receipt.route_taken}:ok={bool(receipt.ok)}",
+            receipt_id=f"dispatch:{tab}:{receipt.route_taken}:{time.time_ns()}",
+            effective=bool(receipt.ok),
+            crashed=False,
+            detail={
+                "route_taken": receipt.route_taken,
+                "fallback_used": bool(receipt.fallback_used),
+                "vlm_tokens_used": int(receipt.vlm_tokens_used),
+                "focus_theft_events": int(receipt.focus_theft_events),
+                "target_len": len(raw_target),
+                "target_sha256_prefix": target_sha,
+            },
+        )
+        return receipt
 
     def _dispatch_unpaused(
         self, *, tab: str, target: str, origin: str, route_pattern: str,
@@ -2985,9 +3194,18 @@ class HybridDispatcher:
 
         # 4. jev_dirty_tile_fallback
         vision_tokens_used = 0
+        vis_res: Any = None
         try:
             vis_res, tokens_used = self._try_vision_fallback(
-                tab, target, role, name, origin, fallback_reason, image=image
+                tab,
+                target,
+                role,
+                name,
+                origin,
+                fallback_reason,
+                route_pattern=route_pattern,
+                viewport_hash=viewport_hash or "",
+                image=image,
             )
             vision_tokens_used = max(0, int(tokens_used))
             focus_theft_events += _extract_focus_theft_events(vis_res)
@@ -3023,6 +3241,14 @@ class HybridDispatcher:
             or (self.vision_pyramid is not None and hasattr(self.vision_pyramid, "find_target"))
             or (self.modality_router is not None and hasattr(self.modality_router, "route"))
         )
+        miss_details: dict[str, Any] = {
+            "role": role,
+            "name": name,
+            "origin": origin,
+            "reason": fallback_reason,
+        }
+        if isinstance(vis_res, dict):
+            _apply_focus_theft_fields(miss_details, vis_res, vis_res)
         return self._make_receipt(
             tab=tab,
             target=target,
@@ -3033,7 +3259,7 @@ class HybridDispatcher:
             vlm_tokens_used=vision_tokens_used,
             focus_theft_events=focus_theft_events,
             error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
-            details={"role": role, "name": name, "origin": origin, "reason": fallback_reason},
+            details=miss_details,
         )
 
 

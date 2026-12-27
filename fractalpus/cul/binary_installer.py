@@ -713,6 +713,62 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+def _emit_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.binary_installer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def verify_installed_binaries(
     target_dir: Path | str | None = None,
     *,
@@ -754,6 +810,16 @@ def verify_installed_binaries(
                 ok = False
                 break
 
+    _emit_decision_effect(
+        action="verify_installed_binaries",
+        consumer_id="cul.binary_verify_consumer",
+        activation_mechanism="fractalpus/cul/binary_installer.py:verify_installed_binaries",
+        before="unverified",
+        after=f"ok={ok}:present={len(present)}:missing={len(missing)}",
+        receipt_id=f"bin_verify:{len(present)}:{len(missing)}",
+        effective=bool(ok),
+    )
+
     return {
         "ok": ok,
         "install_dir": str(dest),
@@ -780,6 +846,16 @@ def install_ghost_hands_binaries(
     """Download, verify, and atomically install prebuilt Ghost Hands binaries."""
     support = resolve_platform_support(sys_platform=sys_platform, machine=machine)
     if not support["supported"]:
+        _emit_decision_effect(
+            action="install_ghost_hands_binaries",
+            consumer_id="cul.binary_install_consumer",
+            activation_mechanism="fractalpus/cul/binary_installer.py:install_ghost_hands_binaries",
+            before="uninstalled",
+            after="unsupported_platform",
+            receipt_id=f"gh_install:{support['platform']}:{support['machine']}:unsupported",
+            effective=False,
+            provenance="live_execution",
+        )
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": True,
@@ -803,6 +879,16 @@ def install_ghost_hands_binaries(
     )
 
     if dry_run:
+        _emit_decision_effect(
+            action="install_ghost_hands_binaries",
+            consumer_id="cul.binary_install_consumer",
+            activation_mechanism="fractalpus/cul/binary_installer.py:install_ghost_hands_binaries",
+            before="uninstalled",
+            after=f"dry_run:{resolved['tag']}",
+            receipt_id=f"gh_install_dry:{resolved['tag']}",
+            effective=False,
+            provenance="dry_run",
+        )
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": True,
@@ -828,7 +914,7 @@ def install_ghost_hands_binaries(
             and receipt.get("tag") == resolved["tag"]
             and receipt.get("repo") == resolved["repo"]
         ):
-            return {
+            return_already = {
                 "schema_version": SCHEMA_VERSION,
                 "ok": True,
                 "supported": True,
@@ -844,6 +930,17 @@ def install_ghost_hands_binaries(
                 "installed_files": [str(dest / name) for name in EXPECTED_WINDOWS_BINARIES],
                 "receipt_path": str(dest / RECEIPT_FILENAME),
             }
+            _emit_decision_effect(
+                action="install_ghost_hands_binaries",
+                consumer_id="cul.binary_install_consumer",
+                activation_mechanism="fractalpus/cul/binary_installer.py:install_ghost_hands_binaries",
+                before="present",
+                after=f"already_installed:{resolved['tag']}",
+                receipt_id=f"gh_install:{resolved['tag']}",
+                effective=True,
+                provenance="live_execution",
+            )
+            return return_already
 
     checksums_url = validate_download_url(resolved["checksums_url"])
     asset_url = validate_download_url(resolved["asset_url"])
@@ -902,6 +999,17 @@ def install_ghost_hands_binaries(
         "installed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     _write_json_atomic(receipt_path, receipt_payload)
+
+    _emit_decision_effect(
+        action="install_ghost_hands_binaries",
+        consumer_id="cul.binary_install_consumer",
+        activation_mechanism="fractalpus/cul/binary_installer.py:install_ghost_hands_binaries",
+        before="uninstalled",
+        after=f"installed:{resolved['tag']}",
+        receipt_id=f"gh_install:{resolved['tag']}:{actual_hex[:12]}",
+        effective=True,
+        provenance="live_execution",
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -968,6 +1076,16 @@ def verify_release_binary_manifest(
                     )
                     all_verified = False
             verified_in_sha256sums = all_verified
+
+    _emit_decision_effect(
+        action="verify_release_binary_manifest",
+        consumer_id="cul.binary_manifest_consumer",
+        activation_mechanism="fractalpus/cul/binary_installer.py:verify_release_binary_manifest",
+        before="unverified_manifest",
+        after=f"ok={len(errors) == 0}:assets={len(assets)}:verified={verified_in_sha256sums}",
+        receipt_id=f"manifest_verify:{len(assets)}:{int(verified_in_sha256sums)}",
+        effective=bool(len(errors) == 0 and len(assets) > 0),
+    )
 
     return {
         "ok": len(errors) == 0,

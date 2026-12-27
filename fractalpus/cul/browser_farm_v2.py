@@ -7,7 +7,7 @@ governed strictly by live host RAM/CPU headroom and per-origin HTTP 429 /
 ``Retry-After`` AIMD backpressure.
 
 Hard invariants:
-- ZERO invented tab caps (no ``MAX_TABS``, ``HARD_CAP_*``, ``MAX_WORKERS``).
+- ZERO invented tab or worker concurrency caps.
 - Per-tab Tier-B human handoff isolation (CAPTCHA / MFA / login / payment
   pauses ONLY the affected tab while sibling tabs run unblocked; NEVER bypass
   or solve bot checks).
@@ -113,6 +113,62 @@ _RECONNECTABLE_ERROR_MARKERS: tuple[str, ...] = (
     "broken pipe",
     "eof",
 )
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.browser_farm_v2"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _origin_of(url: str) -> str:
@@ -319,7 +375,18 @@ class DynamicFarmGovernor:
             now_mono = self._clock()
             state.last_retry_after_s = delay
             state.cooldown_until = max(state.cooldown_until, now_mono + delay)
-            return delay
+            new_window = state.aimd_window
+            backoff_count = state.backoff_count
+        _emit_cul_decision_effect(
+            action="record_429",
+            consumer_id="cul.browser_farm_v2.backpressure_consumer",
+            activation_mechanism="fractalpus/cul/browser_farm_v2.py:DynamicFarmGovernor.record_429",
+            before=f"window:{base_window}",
+            after=f"window:{new_window},delay_s:{delay:.3f}",
+            receipt_id=f"429:{origin}:{backoff_count}",
+            effective=True,
+        )
+        return delay
 
     async def record_success(self, origin: str) -> None:
         """Record a successful response and apply AIMD additive increase."""
@@ -489,6 +556,15 @@ class TabHandoffState:
                 self._on_handoff(event)
             except Exception as exc:
                 logger.warning("on_handoff callback raised for job %s: %s", job_id, exc)
+        _emit_cul_decision_effect(
+            action="pause_tab",
+            consumer_id="cul.browser_farm_v2.handoff_consumer",
+            activation_mechanism="fractalpus/cul/browser_farm_v2.py:TabHandoffState.pause_tab",
+            before="running",
+            after=f"paused:{rule_id}",
+            receipt_id=f"handoff:{job_id}",
+            effective=True,
+        )
         return event
 
     def resume_tab(self, job_id: str, *, operator_note: str = "") -> TabHandoffEvent | None:
@@ -1414,12 +1490,25 @@ class TieredBrowserFarmBackend:
         return ""
 
     async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        def _emit_route_outcome(outcome: TabFetchOutcome) -> TabFetchOutcome:
+            _emit_cul_decision_effect(
+                action="execute_tab",
+                consumer_id="cul.browser_farm_v2.tiered_router_consumer",
+                activation_mechanism="fractalpus/cul/browser_farm_v2.py:TieredBrowserFarmBackend.execute_tab",
+                before=f"job:{job.job_id}",
+                after=self._last_route_by_job[job.job_id],
+                receipt_id=f"route:{job.job_id}:{outcome.http_status}",
+                effective=bool(outcome.http_status and 100 <= outcome.http_status <= 599),
+            )
+            return outcome
+
         await asyncio.to_thread(self._validate_destination, job)
         preflight_reason = self._preflight_tier2_reason(job)
         if preflight_reason is not None:
             self._tier2_preflight_routes += 1
             self._last_route_by_job[job.job_id] = f"tier2_preflight:{preflight_reason}"
-            return await self._get_tier2_backend().execute_tab(job)
+            outcome = await self._get_tier2_backend().execute_tab(job)
+            return _emit_route_outcome(outcome)
 
         origin = _origin_of(job.url)
         # A denial can also occur after initial validation (e.g. redirect or
@@ -1461,13 +1550,14 @@ class TieredBrowserFarmBackend:
             self._tier_b_escalations += 1
             self._last_route_by_job[job.job_id] = "tier_b_human_handoff"
             merged_headers["x-tier-b-gate"] = challenge[1] if challenge else reason_str or "TIER_B_HUMAN_HANDOFF"
-            return TabFetchOutcome(
+            outcome = TabFetchOutcome(
                 target_id=f"blood-{job.job_id}",
                 http_status=http_status,
                 title=str(getattr(result, "title", "") or ""),
                 body=body_text,
                 headers=merged_headers,
             )
+            return _emit_route_outcome(outcome)
 
         if requires_tier2 or (reason_upper and reason_upper != "NONE"):
             if not getattr(_normalize_escalation_reason(raw_reason), "permits_tier2", False):
@@ -1480,7 +1570,8 @@ class TieredBrowserFarmBackend:
             )
             self._tier2_escalations += 1
             self._last_route_by_job[job.job_id] = f"tier2_escalation:{reason_str or 'requires_tier2'}"
-            return await self._get_tier2_backend().execute_tab(job)
+            outcome = await self._get_tier2_backend().execute_tab(job)
+            return _emit_route_outcome(outcome)
 
         if not http_status or getattr(result, "ok", True) is not True:
             raise PermissionDeniedError("Blood did not complete the browser request.")
@@ -1495,13 +1586,14 @@ class TieredBrowserFarmBackend:
         engine_tier = str(getattr(result, "engine_tier", "") or "blood_tier0")
         merged_headers["x-cul-engine-tier"] = engine_tier
         shard_id = getattr(result, "shard_id", None) or job.job_id
-        return TabFetchOutcome(
+        outcome = TabFetchOutcome(
             target_id=f"blood-{shard_id}",
             http_status=http_status,
             title=str(getattr(result, "title", "") or ""),
             body=body_text,
             headers=merged_headers,
         )
+        return _emit_route_outcome(outcome)
 
     async def reconnect(self) -> None:
         if self._tier2_backend is not None:
@@ -1743,6 +1835,17 @@ class HyperParallelBrowserFarmV2:
         )
         failed_count = sum(1 for r in final_results if r.status == TAB_STATUS_FAILED)
         elapsed_ms = (time.monotonic() - started_mono) * 1000.0
+
+        _emit_cul_decision_effect(
+            action="run_batch",
+            consumer_id="cul.browser_farm_v2.run_report_consumer",
+            activation_mechanism="fractalpus/cul/browser_farm_v2.py:HyperParallelBrowserFarmV2.run_batch",
+            before=f"pending:{len(jobs)}",
+            after=f"completed:{completed_count},paused:{paused_count},failed:{failed_count}",
+            receipt_id=run_id,
+            effective=bool(completed_count > 0 or paused_count > 0),
+            crashed=False,
+        )
 
         return BrowserFarmRunReport(
             run_id=run_id,

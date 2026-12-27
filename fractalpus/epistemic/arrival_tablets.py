@@ -259,6 +259,62 @@ class TabletSuiteReport:
 # ---------------------------------------------------------------------------
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _parse_utc(ts: str) -> datetime:
     cleaned = ts.strip()
     if cleaned.endswith("Z"):
@@ -963,6 +1019,22 @@ def serialize_compiled_tablet(spec: dict[str, Any]) -> dict[str, Any]:
         encoded = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(encoded) >= MAX_TABLET_BYTES:
         raise ValueError(f"Compiled tablet {clean['tablet_id']} exceeds {MAX_TABLET_BYTES} bytes ({len(encoded)})")
+    _emit_epistemic_decision_effect(
+        organ_id="fractalpus.epistemic.arrival_tablets",
+        action="serialize_compiled_tablet",
+        consumer_id="compiled_arrival_tablets_store",
+        activation_mechanism="direct_call",
+        effective=True,
+        before="raw_tablet_spec",
+        after=f"serialized:{clean['tablet_id']}:{len(encoded)}B",
+        receipt_id=clean["tablet_id"],
+        ops_dir=None,
+        detail={
+            "tablet_id": clean["tablet_id"],
+            "severity": clean["severity"],
+            "bytes": len(encoded),
+        },
+    )
     return clean
 
 
@@ -1289,11 +1361,25 @@ def run_arrival_tablets(
                 errors.append("No eligible checks for these files")
 
     if errors:
-        return TabletSuiteReport(
+        report = TabletSuiteReport(
             verdict="BLOCKED_P0", total_elapsed_ms=(time.perf_counter() - suite_start) * 1000,
             checked=0, confirmed=0, falsified=0, blocked_p0=0, expired=0, diffs=[],
             errors=tuple(errors),
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.arrival_tablets",
+            action="run_arrival_tablets",
+            consumer_id="arrival_tablets_gate",
+            activation_mechanism="direct_call",
+            effective=False,
+            provenance="live_execution",
+            before=f"targets={len(norm_targets) if norm_targets is not None else 'hot_paths'}:tablets={len(active_tablets)}",
+            after=f"BLOCKED_P0:checked=0:errors={len(errors)}",
+            receipt_id="arrival:BLOCKED_P0:0",
+            ops_dir=(Path(stats_path).parent if stats_path is not None else root / ".ops"),
+            detail={"verdict": "BLOCKED_P0", "checked": 0, "errors": list(errors)},
+        )
+        return report
 
     stats_file = Path(stats_path) if stats_path is not None else None
     persisted = _load_stats(stats_file)
@@ -1360,7 +1446,7 @@ def run_arrival_tablets(
         _save_stats(stats_file, persisted)
 
     total_elapsed_ms = (time.perf_counter() - suite_start) * 1000.0
-    return TabletSuiteReport(
+    report = TabletSuiteReport(
         verdict=_aggregate_verdict(diffs),
         total_elapsed_ms=total_elapsed_ms,
         checked=len(diffs),
@@ -1370,6 +1456,27 @@ def run_arrival_tablets(
         expired=expired_count,
         diffs=diffs,
     )
+    _emit_epistemic_decision_effect(
+        organ_id="fractalpus.epistemic.arrival_tablets",
+        action="run_arrival_tablets",
+        consumer_id="arrival_tablets_gate",
+        activation_mechanism="direct_call",
+        effective=(report.checked > 0),
+        provenance="live_execution",
+        before=f"targets={len(norm_targets) if norm_targets is not None else 'hot_paths'}:tablets={len(active_tablets)}",
+        after=f"{report.verdict}:checked={report.checked}:confirmed={report.confirmed}:blocked={report.blocked_p0}:falsified={report.falsified}",
+        receipt_id=f"arrival:{report.verdict}:{report.checked}",
+        ops_dir=(stats_file.parent if stats_file is not None else root / ".ops"),
+        detail={
+            "verdict": report.verdict,
+            "checked": report.checked,
+            "confirmed": report.confirmed,
+            "falsified": report.falsified,
+            "blocked_p0": report.blocked_p0,
+            "expired": report.expired,
+        },
+    )
+    return report
 
 
 def build_parser() -> argparse.ArgumentParser:

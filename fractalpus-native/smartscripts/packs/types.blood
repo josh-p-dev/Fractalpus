@@ -66,6 +66,203 @@ pub struct PackManifest {
     pub deopt_policy: DeoptPolicy,
 }
 
+/// Typed validation errors returned when a `PackManifest` violates contract invariants.
+@derive(Eq, Show)
+pub enum PackValidationError {
+    EmptySkillId,
+    EmptySteps,
+    NonContiguousStepIndex {
+        expected: u64,
+        actual: u64,
+    },
+    NonPositiveTimeout {
+        step_index: u64,
+    },
+    InvalidDeoptPolicy {
+        degrade_after: u64,
+        max_consecutive_failures: u64,
+    },
+    ShellMetacharLeak {
+        step_index: u64,
+        token: str,
+    },
+    PythonInterpreterLeak {
+        step_index: u64,
+        token: str,
+    },
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn find_shell_metachar(s: str) -> Option<str> {
+    if s.contains("&&") {
+        return .Some("&&")
+    }
+    if s.contains("||") {
+        return .Some("||")
+    }
+    if s.contains("$(") {
+        return .Some("$(")
+    }
+    if s.contains(";") {
+        return .Some(";")
+    }
+    if s.contains("|") {
+        return .Some("|")
+    }
+    if s.contains("`") {
+        return .Some("`")
+    }
+    if s.contains(">") {
+        return .Some(">")
+    }
+    if s.contains("<") {
+        return .Some("<")
+    }
+    if s.contains("\n") {
+        return .Some("\\n")
+    }
+    if s.contains("\r") {
+        return .Some("\\r")
+    }
+    .None
+}
+
+priv fn find_python_leak_exec(arg: str) -> Option<str> {
+    let lower: str = ascii_lower(arg.trim())
+    if lower == "python"
+        || lower == "python3"
+        || lower == "python.exe"
+        || lower == "python3.exe"
+        || lower == "py"
+    {
+        return .Some(arg.clone())
+    }
+    if lower.ends_with("/python")
+        || lower.ends_with("\\python")
+        || lower.ends_with("/python3")
+        || lower.ends_with("\\python3")
+        || lower.ends_with("/python.exe")
+        || lower.ends_with("\\python.exe")
+        || lower.ends_with("/python3.exe")
+        || lower.ends_with("\\python3.exe")
+        || lower.ends_with("/py")
+        || lower.ends_with("\\py")
+    {
+        return .Some(arg.clone())
+    }
+    if lower.starts_with("py -") {
+        return .Some("py -")
+    }
+    .None
+}
+
+priv fn find_python_leak_template(tpl: str) -> Option<str> {
+    let lower: str = ascii_lower(tpl.trim())
+    if lower == "python"
+        || lower == "python3"
+        || lower == "python.exe"
+        || lower == "python3.exe"
+        || lower == "py"
+    {
+        return .Some(lower)
+    }
+    if lower.contains("python3.exe") {
+        return .Some("python3.exe")
+    }
+    if lower.contains("python.exe") {
+        return .Some("python.exe")
+    }
+    if lower.contains("python3") {
+        return .Some("python3")
+    }
+    if lower.contains("python ") {
+        return .Some("python ")
+    }
+    if lower.contains("py -") {
+        return .Some("py -")
+    }
+    if lower.ends_with("/python") || lower.ends_with("\\python") {
+        return .Some("python")
+    }
+    .None
+}
+
+/// Validates the typed-effect manifest contract invariants for a `PackManifest`.
+pub fn validate_pack_manifest(p: PackManifest) -> () fails { PackValidationError } {
+    if p.skill_id.trim().is_empty() {
+        fail .EmptySkillId
+    }
+    if p.steps.is_empty() {
+        fail .EmptySteps
+    }
+    if p.deopt_policy.degrade_after == 0u64
+        || p.deopt_policy.max_consecutive_failures < p.deopt_policy.degrade_after
+    {
+        fail .InvalidDeoptPolicy {
+            degrade_after: p.deopt_policy.degrade_after,
+            max_consecutive_failures: p.deopt_policy.max_consecutive_failures,
+        }
+    }
+    for i in 0..p.steps.len() {
+        let st: StepSpec = p.steps[i].clone()
+        let expected_idx: u64 = i
+        if st.step_index != expected_idx {
+            fail .NonContiguousStepIndex {
+                expected: expected_idx,
+                actual: st.step_index,
+            }
+        }
+        if st.timeout_s == 0u64 {
+            fail .NonPositiveTimeout {
+                step_index: st.step_index,
+            }
+        }
+        if st.step_kind == "native_command" {
+            if find_shell_metachar(st.command_template) is .Some(tok) {
+                fail .ShellMetacharLeak {
+                    step_index: st.step_index,
+                    token: tok,
+                }
+            }
+            if find_python_leak_template(st.command_template) is .Some(tok) {
+                fail .PythonInterpreterLeak {
+                    step_index: st.step_index,
+                    token: tok,
+                }
+            }
+            for a_idx in 0..st.command_argv.len() {
+                let arg: str = st.command_argv[a_idx].clone()
+                if find_shell_metachar(arg) is .Some(tok) {
+                    fail .ShellMetacharLeak {
+                        step_index: st.step_index,
+                        token: tok,
+                    }
+                }
+                if a_idx == 0 {
+                    if find_python_leak_exec(arg) is .Some(tok) {
+                        fail .PythonInterpreterLeak {
+                            step_index: st.step_index,
+                            token: tok,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Encodes a single `PackManifest` to JSON using `std.json.encode`.
 pub fn render_pack_json(p: PackManifest) -> str {
     std.json.encode(p)

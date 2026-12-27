@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
+import os
+from pathlib import Path
 import random
 from typing import Any
 
@@ -20,6 +22,62 @@ _EXPIRED_ANTIBODY_STATES = frozenset({"expired", "superseded"})
 _VALID_ACTIONS = frozenset(
     {"keep", "schedule_randomized_exposure", "compost_now", "already_extinct"}
 )
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _parse_iso_utc_s(value: Any) -> float | None:
@@ -421,7 +479,7 @@ class BeliefExtinctionTracker:
         else:
             obesity_ratio = 0.0
 
-        return ExtinctionReport(
+        report = ExtinctionReport(
             evaluated_at_s=now_s,
             window_s=window_s,
             total_beliefs=len(beliefs),
@@ -437,6 +495,30 @@ class BeliefExtinctionTracker:
             extinction_rate_per_day=extinction_rate,
             obesity_ratio=obesity_ratio,
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.extinction_tracker",
+            action="evaluate",
+            consumer_id="belief_extinction_compost_policy",
+            activation_mechanism="direct_call",
+            before=f"beliefs:{len(beliefs)}:window_s:{window_s}",
+            after=(
+                f"compost:{len(compost_now_ids)},"
+                f"exposure:{len(exposure_queue_ids)},"
+                f"keep:{len(keep_ids)},"
+                f"extinct:{extinct_beliefs}"
+            ),
+            receipt_id=f"extinction:{int(now_s)}:{len(beliefs)}b:{len(compost_now_ids)}c",
+            effective=bool(len(beliefs) > 0),
+            detail={
+                "total_beliefs": len(beliefs),
+                "active_beliefs": active_beliefs,
+                "extinct_beliefs": extinct_beliefs,
+                "compost_now_count": len(compost_now_ids),
+                "exposure_queue_count": len(exposure_queue_ids),
+                "keep_count": len(keep_ids),
+            },
+        )
+        return report
 
     def select_randomized_exposure_batch(
         self,
@@ -470,6 +552,22 @@ class BeliefExtinctionTracker:
         random.Random(seed).shuffle(eligible)
         batch = tuple(eligible[:max(0, batch_size)])
         self._pending = {b.belief_id: b for b in batch}
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.extinction_tracker",
+            action="select_randomized_exposure_batch",
+            consumer_id="randomized_exposure_scheduler",
+            activation_mechanism="direct_call",
+            before=f"beliefs:{len(beliefs)}:batch_size:{batch_size}:seed:{seed}",
+            after=f"selected:{len(batch)}:eligible:{len(eligible)}",
+            receipt_id=f"exposure_batch:{seed}:{len(batch)}",
+            effective=bool(len(batch) > 0),
+            detail={
+                "eligible_count": len(eligible),
+                "selected_count": len(batch),
+                "batch_size": batch_size,
+                "seed": seed,
+            },
+        )
         return batch
 
     def record_exposure_trial(
@@ -511,6 +609,23 @@ class BeliefExtinctionTracker:
             pending = self._pending.pop(belief.belief_id, None)
             count = self._verified_count(belief) + int(not stale and pending is belief)
             self._verified[belief.belief_id] = (updated, count)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.extinction_tracker",
+            action="record_exposure_trial",
+            consumer_id="BeliefExtinctionTracker.evaluate",
+            activation_mechanism="direct_call",
+            before=f"belief:{belief.belief_id}:trials:{belief.exposure_trials},hits:{belief.exposure_hits}",
+            after=f"trials:{updated.exposure_trials},hits:{updated.exposure_hits}",
+            receipt_id=f"trial:{updated.belief_id}:{updated.exposure_trials}",
+            effective=bool(not stale or protective),
+            detail={
+                "belief_id": updated.belief_id,
+                "stale": stale,
+                "hit_observed": hit_observed,
+                "prevented_incident": prevented_incident,
+                "false_positive_block": false_positive_block,
+            },
+        )
         return updated
 
 

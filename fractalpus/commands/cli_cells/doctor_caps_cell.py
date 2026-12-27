@@ -313,6 +313,57 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     }
 
 
+def _collect_wiring_backlog_summary(repo_dir: Path) -> dict[str, Any]:
+    """Audit subpackage wiring coverage and sync verified effects to the integration backlog."""
+    try:
+        from fractalpus.organ_probes.subpackage_wiring_coverage import (
+            audit_subpackage_wiring,
+            sync_wiring_coverage_to_integration_backlog,
+        )
+
+        wiring = audit_subpackage_wiring(repo_dir)
+        synced = sync_wiring_coverage_to_integration_backlog(repo_dir, wiring=wiring)
+        return {
+            "ok": True,
+            "wiring_counts": wiring.get("counts"),
+            "cli_only_shelfware": wiring.get("cli_only_shelfware", []),
+            "unit_only_unwired": wiring.get("unit_only_unwired", []),
+            "sync": synced,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+
+def _collect_octopus_ledger_mcp_summary(repo_dir: Path) -> dict[str, Any]:
+    """Inspect Octopus ledger MCP tools and invoke read-only backlog/effect summaries."""
+    try:
+        from fractalpus.mcp_server.octopus_ledger_tools import (
+            call_octopus_ledger_tool,
+            list_octopus_ledger_tools,
+        )
+
+        tools = list_octopus_ledger_tools()
+        tool_names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
+        backlog = call_octopus_ledger_tool("octopus_integration_backlog", {}, repo_root=repo_dir)
+        effects = call_octopus_ledger_tool("octopus_verify_decision_effects", {}, repo_root=repo_dir)
+        return {
+            "ok": True,
+            "tool_names": tool_names,
+            "integration_backlog": backlog,
+            "decision_effects": effects,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+
 def cmd_capabilities(args: argparse.Namespace) -> int:
     _cd_mod = _import_fractalpus_module("capability_discovery")
     probe_environment = _cd_mod.probe_environment
@@ -341,6 +392,8 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         lp_ok = bool(lp.get("ok")) if isinstance(lp, dict) and "ok" in lp else (not has_probe_failure)
         if has_probe_failure:
             exit_code = 1
+        payload["wiring_coverage"] = _collect_wiring_backlog_summary(repo_dir)
+        payload["octopus_ledger_mcp"] = _collect_octopus_ledger_mcp_summary(repo_dir)
 
     out_path = getattr(args, "out", None)
     if getattr(args, "json", False):
@@ -356,6 +409,17 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
             lines.append(f"  {sname:16s} available={sinfo['available']} enabled={sinfo['enabled']} ({sinfo['reason']})")
         if "live_probes" in payload:
             lines.append(f"Live probes: ok={lp_ok}")
+        if "wiring_coverage" in payload:
+            wc = payload["wiring_coverage"]
+            wc_sync = wc.get("sync") if isinstance(wc, dict) and isinstance(wc.get("sync"), dict) else {}
+            open_gaps = wc_sync.get("open_count")
+            if open_gaps is None:
+                open_gaps = len(wc_sync.get("open_gap_ids") or [])
+            lines.append(f"Wiring coverage: ok={bool(wc.get('ok')) if isinstance(wc, dict) else False} open_gaps={open_gaps}")
+        if "octopus_ledger_mcp" in payload:
+            mcp = payload["octopus_ledger_mcp"]
+            tool_count = len(mcp.get("tool_names") or []) if isinstance(mcp, dict) else 0
+            lines.append(f"Octopus ledger MCP: ok={bool(mcp.get('ok')) if isinstance(mcp, dict) else False} tools={tool_count}")
         _emit_output("\n".join(lines), out_path)
     return exit_code
 

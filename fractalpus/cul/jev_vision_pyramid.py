@@ -22,6 +22,7 @@ import inspect
 import io
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -988,6 +989,63 @@ def _estimate_assets_bytes(assets: Sequence[dict[str, str]]) -> int:
     return sum(len(a.get("data_base64", "")) + 64 for a in assets)
 
 
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    latency_ms: float = 0.0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.jev_vision_pyramid"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            latency_ms=float(latency_ms),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # JevVisualPyramid
 # ---------------------------------------------------------------------------
@@ -1262,6 +1320,25 @@ class JevVisualPyramid:
         jpeg_quality: int | None = None,
     ) -> VisualPyramidResult:
         start_time = time.monotonic()
+
+        def _finish(result: VisualPyramidResult) -> VisualPyramidResult:
+            _emit_organ_decision_effect(
+                action="JevVisualPyramid._run_pipeline",
+                consumer_id="cul.modality_router.vision_consumer",
+                activation_mechanism="fractalpus/cul/jev_vision_pyramid.py:JevVisualPyramid._run_pipeline",
+                before=f"mode:{mode}:tiles:{result.tiles_total}",
+                after=f"matches:{len(result.matches)}:abstained:{result.abstained}",
+                receipt_id=result.call_id or f"pyramid:{mode}:{result.tiles_total}:{len(result.matches)}",
+                effective=bool(not result.abstained and result.matches),
+                latency_ms=result.latency_ms,
+                detail={
+                    "mode": mode,
+                    "abstain_reason": result.abstain_reason,
+                    "requests_made": result.requests_made,
+                },
+            )
+            return result
+
         active_budget = budget if budget is not None else self.default_budget
         should_raise = self.raise_on_budget if raise_on_budget is None else raise_on_budget
         active_provenance = (
@@ -1271,19 +1348,21 @@ class JevVisualPyramid:
             not isinstance(active_provenance, str)
             or active_provenance.strip() not in ALLOWED_CAPTURE_PROVENANCES
         ):
-            return VisualPyramidResult(
-                matches=[],
-                abstained=True,
-                abstain_reason="privacy_egress_blocked",
-                tiles_total=0,
-                tiles_pruned=0,
-                prune_ratio=0.0,
-                requests_made=0,
-                latency_ms=(time.monotonic() - start_time) * 1000.0,
-                estimated_cost_usd=0.0,
-                answered_model=None,
-                cache_written=False,
-                cost_usd_est=0.0,
+            return _finish(
+                VisualPyramidResult(
+                    matches=[],
+                    abstained=True,
+                    abstain_reason="privacy_egress_blocked",
+                    tiles_total=0,
+                    tiles_pruned=0,
+                    prune_ratio=0.0,
+                    requests_made=0,
+                    latency_ms=(time.monotonic() - start_time) * 1000.0,
+                    estimated_cost_usd=0.0,
+                    answered_model=None,
+                    cache_written=False,
+                    cost_usd_est=0.0,
+                )
             )
 
         active_mask_rects = mask_rects if mask_rects is not None else self.mask_rects
@@ -1319,31 +1398,33 @@ class JevVisualPyramid:
                 force_stdlib=force_stdlib,
             )
             if skip:
-                return VisualPyramidResult(
-                    matches=[],
-                    abstained=True,
-                    abstain_reason=skip_reason,
-                    tiles_total=0,
-                    tiles_pruned=0,
-                    prune_ratio=1.0,
-                    requests_made=0,
-                    latency_ms=(time.monotonic() - start_time) * 1000.0,
-                    estimated_cost_usd=0.0,
-                    answered_model=None,
-                    cache_written=False,
-                    vision_receipts=[
-                        {
-                            "stage": "short_circuit",
-                            "reason": skip_reason,
-                            "cost_usd_est": 0.0,
-                            **skip_meta,
-                        }
-                    ],
-                    image_digests=[],
-                    call_id=None,
-                    input_tokens=0,
-                    output_tokens=0,
-                    cost_usd_est=0.0,
+                return _finish(
+                    VisualPyramidResult(
+                        matches=[],
+                        abstained=True,
+                        abstain_reason=skip_reason,
+                        tiles_total=0,
+                        tiles_pruned=0,
+                        prune_ratio=1.0,
+                        requests_made=0,
+                        latency_ms=(time.monotonic() - start_time) * 1000.0,
+                        estimated_cost_usd=0.0,
+                        answered_model=None,
+                        cache_written=False,
+                        vision_receipts=[
+                            {
+                                "stage": "short_circuit",
+                                "reason": skip_reason,
+                                "cost_usd_est": 0.0,
+                                **skip_meta,
+                            }
+                        ],
+                        image_digests=[],
+                        call_id=None,
+                        input_tokens=0,
+                        output_tokens=0,
+                        cost_usd_est=0.0,
+                    )
                 )
 
         width, height, _rgb = load_png_rgb(raw_png, force_stdlib=force_stdlib)
@@ -1362,19 +1443,21 @@ class JevVisualPyramid:
 
         tiles_pruned = tiles_total - len(active_tiles)
         if not active_tiles:
-            return VisualPyramidResult(
-                matches=[],
-                abstained=True,
-                abstain_reason="no_dirty_tiles",
-                tiles_total=tiles_total,
-                tiles_pruned=tiles_pruned,
-                prune_ratio=(tiles_pruned / tiles_total) if tiles_total > 0 else 0.0,
-                requests_made=0,
-                latency_ms=(time.monotonic() - start_time) * 1000.0,
-                estimated_cost_usd=0.0,
-                answered_model=None,
-                cache_written=False,
-                cost_usd_est=0.0,
+            return _finish(
+                VisualPyramidResult(
+                    matches=[],
+                    abstained=True,
+                    abstain_reason="no_dirty_tiles",
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    prune_ratio=(tiles_pruned / tiles_total) if tiles_total > 0 else 0.0,
+                    requests_made=0,
+                    latency_ms=(time.monotonic() - start_time) * 1000.0,
+                    estimated_cost_usd=0.0,
+                    answered_model=None,
+                    cache_written=False,
+                    cost_usd_est=0.0,
+                )
             )
 
         requests_made = 0
@@ -1483,21 +1566,23 @@ class JevVisualPyramid:
                 next_text_tokens=math.ceil(len(query) / 3.0) + 180 * max(1, len(chunk)),
             )
             if reason is not None:
-                return self._budget_fail_result(
-                    reason,
-                    tiles_total=tiles_total,
-                    tiles_pruned=tiles_pruned,
-                    requests_made=requests_made,
-                    start_time=start_time,
-                    estimated_cost_usd=estimated_cost_usd,
-                    answered_model=answered_model,
-                    raise_on_budget=should_raise,
-                    vision_receipts=vision_receipts,
-                    image_digests=image_digests,
-                    call_id=latest_call_id,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    cost_usd_est=_final_cost_usd_est(),
+                return _finish(
+                    self._budget_fail_result(
+                        reason,
+                        tiles_total=tiles_total,
+                        tiles_pruned=tiles_pruned,
+                        requests_made=requests_made,
+                        start_time=start_time,
+                        estimated_cost_usd=estimated_cost_usd,
+                        answered_model=answered_model,
+                        raise_on_budget=should_raise,
+                        vision_receipts=vision_receipts,
+                        image_digests=image_digests,
+                        call_id=latest_call_id,
+                        input_tokens=total_input_tokens,
+                        output_tokens=total_output_tokens,
+                        cost_usd_est=_final_cost_usd_est(),
+                    )
                 )
 
             assets: dict[str, dict[str, str]] = {}
@@ -1569,24 +1654,26 @@ class JevVisualPyramid:
 
         if not hot_candidates:
             prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
-            return VisualPyramidResult(
-                matches=[],
-                abstained=True,
-                abstain_reason="no_hot_tiles",
-                tiles_total=tiles_total,
-                tiles_pruned=tiles_pruned,
-                prune_ratio=prune_ratio,
-                requests_made=requests_made,
-                latency_ms=(time.monotonic() - start_time) * 1000.0,
-                estimated_cost_usd=estimated_cost_usd,
-                answered_model=answered_model,
-                cache_written=False,
-                vision_receipts=vision_receipts,
-                image_digests=image_digests,
-                call_id=latest_call_id,
-                input_tokens=total_input_tokens,
-                output_tokens=total_output_tokens,
-                cost_usd_est=_final_cost_usd_est(),
+            return _finish(
+                VisualPyramidResult(
+                    matches=[],
+                    abstained=True,
+                    abstain_reason="no_hot_tiles",
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    prune_ratio=prune_ratio,
+                    requests_made=requests_made,
+                    latency_ms=(time.monotonic() - start_time) * 1000.0,
+                    estimated_cost_usd=estimated_cost_usd,
+                    answered_model=answered_model,
+                    cache_written=False,
+                    vision_receipts=vision_receipts,
+                    image_digests=image_digests,
+                    call_id=latest_call_id,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd_est=_final_cost_usd_est(),
+                )
             )
 
         # Stage 2: Targeted high-res zoom + box localization + companion noul
@@ -1612,21 +1699,23 @@ class JevVisualPyramid:
                 next_text_tokens=math.ceil(len(query) / 3.0) + 360,
             )
             if reason is not None:
-                return self._budget_fail_result(
-                    reason,
-                    tiles_total=tiles_total,
-                    tiles_pruned=tiles_pruned,
-                    requests_made=requests_made,
-                    start_time=start_time,
-                    estimated_cost_usd=estimated_cost_usd,
-                    answered_model=answered_model,
-                    raise_on_budget=should_raise,
-                    vision_receipts=vision_receipts,
-                    image_digests=image_digests,
-                    call_id=latest_call_id,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    cost_usd_est=_final_cost_usd_est(),
+                return _finish(
+                    self._budget_fail_result(
+                        reason,
+                        tiles_total=tiles_total,
+                        tiles_pruned=tiles_pruned,
+                        requests_made=requests_made,
+                        start_time=start_time,
+                        estimated_cost_usd=estimated_cost_usd,
+                        answered_model=answered_model,
+                        raise_on_budget=should_raise,
+                        vision_receipts=vision_receipts,
+                        image_digests=image_digests,
+                        call_id=latest_call_id,
+                        input_tokens=total_input_tokens,
+                        output_tokens=total_output_tokens,
+                        cost_usd_est=_final_cost_usd_est(),
+                    )
                 )
 
             asset_key = f"zoom_{t.tile_id}"
@@ -1696,21 +1785,23 @@ class JevVisualPyramid:
                 answered_model = m_name
             _record_call("zoom", resp, m_name, [asset_key])
             if time.monotonic() - start_time > active_budget.max_seconds:
-                return self._budget_fail_result(
-                    f"max_seconds({active_budget.max_seconds})",
-                    tiles_total=tiles_total,
-                    tiles_pruned=tiles_pruned,
-                    requests_made=requests_made,
-                    start_time=start_time,
-                    estimated_cost_usd=estimated_cost_usd,
-                    answered_model=answered_model,
-                    raise_on_budget=should_raise,
-                    vision_receipts=vision_receipts,
-                    image_digests=image_digests,
-                    call_id=latest_call_id,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    cost_usd_est=_final_cost_usd_est(),
+                return _finish(
+                    self._budget_fail_result(
+                        f"max_seconds({active_budget.max_seconds})",
+                        tiles_total=tiles_total,
+                        tiles_pruned=tiles_pruned,
+                        requests_made=requests_made,
+                        start_time=start_time,
+                        estimated_cost_usd=estimated_cost_usd,
+                        answered_model=answered_model,
+                        raise_on_budget=should_raise,
+                        vision_receipts=vision_receipts,
+                        image_digests=image_digests,
+                        call_id=latest_call_id,
+                        input_tokens=total_input_tokens,
+                        output_tokens=total_output_tokens,
+                        cost_usd_est=_final_cost_usd_est(),
+                    )
                 )
 
             confirm_noul = _extract_noul(answers.get(noul_key))
@@ -1787,21 +1878,23 @@ class JevVisualPyramid:
 
         self._check_kill_switch()
         if time.monotonic() - start_time > active_budget.max_seconds:
-            return self._budget_fail_result(
-                f"max_seconds({active_budget.max_seconds})",
-                tiles_total=tiles_total,
-                tiles_pruned=tiles_pruned,
-                requests_made=requests_made,
-                start_time=start_time,
-                estimated_cost_usd=estimated_cost_usd,
-                answered_model=answered_model,
-                raise_on_budget=should_raise,
-                vision_receipts=vision_receipts,
-                image_digests=image_digests,
-                call_id=latest_call_id,
-                input_tokens=total_input_tokens,
-                output_tokens=total_output_tokens,
-                cost_usd_est=_final_cost_usd_est(),
+            return _finish(
+                self._budget_fail_result(
+                    f"max_seconds({active_budget.max_seconds})",
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    requests_made=requests_made,
+                    start_time=start_time,
+                    estimated_cost_usd=estimated_cost_usd,
+                    answered_model=answered_model,
+                    raise_on_budget=should_raise,
+                    vision_receipts=vision_receipts,
+                    image_digests=image_digests,
+                    call_id=latest_call_id,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd_est=_final_cost_usd_est(),
+                )
             )
 
         final_matches = nms_matches(raw_matches, iou_threshold=self.nms_iou_threshold)
@@ -1844,24 +1937,26 @@ class JevVisualPyramid:
             cache_written = True
 
         prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
-        return VisualPyramidResult(
-            matches=final_matches,
-            abstained=abstained,
-            abstain_reason=abstain_reason,
-            tiles_total=tiles_total,
-            tiles_pruned=tiles_pruned,
-            prune_ratio=prune_ratio,
-            requests_made=requests_made,
-            latency_ms=(time.monotonic() - start_time) * 1000.0,
-            estimated_cost_usd=estimated_cost_usd,
-            answered_model=answered_model,
-            cache_written=cache_written,
-            vision_receipts=vision_receipts,
-            image_digests=image_digests,
-            call_id=latest_call_id,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            cost_usd_est=_final_cost_usd_est(),
+        return _finish(
+            VisualPyramidResult(
+                matches=final_matches,
+                abstained=abstained,
+                abstain_reason=abstain_reason,
+                tiles_total=tiles_total,
+                tiles_pruned=tiles_pruned,
+                prune_ratio=prune_ratio,
+                requests_made=requests_made,
+                latency_ms=(time.monotonic() - start_time) * 1000.0,
+                estimated_cost_usd=estimated_cost_usd,
+                answered_model=answered_model,
+                cache_written=cache_written,
+                vision_receipts=vision_receipts,
+                image_digests=image_digests,
+                call_id=latest_call_id,
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                cost_usd_est=_final_cost_usd_est(),
+            )
         )
 
     def find_target(
@@ -1997,19 +2092,36 @@ class JevVisualPyramid:
         Fail-closed on kill switch; returns ``$0.00`` without calling Tier-3 when
         ``mutated_tiles`` is empty, ``paid_budget_usd <= 0``, or ``allow_tier3_vlm`` is False.
         """
+        t0 = time.perf_counter()
+
+        def _finish(out: dict[str, Any]) -> dict[str, Any]:
+            _emit_organ_decision_effect(
+                action="JevVisualPyramid.escalate_changed_rois",
+                consumer_id="cul.visual_qa.regression_consumer",
+                activation_mechanism="fractalpus/cul/jev_vision_pyramid.py:JevVisualPyramid.escalate_changed_rois",
+                before=f"mutated_tiles:{len(mutated_tiles)}",
+                after=f"verdict:{out.get('verdict_hint')}:findings:{len(out.get('findings', []))}",
+                receipt_id=f"escalate_rois:{len(mutated_tiles)}:{out.get('verdict_hint')}",
+                effective=bool(out.get("escalated") or out.get("findings")),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            return out
+
         self._check_kill_switch()
 
         if not allow_tier3_vlm or paid_budget_usd <= 0.0 or not mutated_tiles:
             verdict_hint = "PASS"
             if mutated_tiles and local_confidence < confidence_threshold:
                 verdict_hint = "WARN"
-            return {
-                "escalated": False,
-                "rois_evaluated": 0,
-                "cost_usd": 0.0,
-                "findings": [],
-                "verdict_hint": verdict_hint,
-            }
+            return _finish(
+                {
+                    "escalated": False,
+                    "rois_evaluated": 0,
+                    "cost_usd": 0.0,
+                    "findings": [],
+                    "verdict_hint": verdict_hint,
+                }
+            )
 
         dirty_rects: list[tuple[int, int, int, int]] = []
         for tile in mutated_tiles:
@@ -2020,13 +2132,15 @@ class JevVisualPyramid:
                     dirty_rects.append((x, y, w, h))
 
         if not dirty_rects:
-            return {
-                "escalated": False,
-                "rois_evaluated": 0,
-                "cost_usd": 0.0,
-                "findings": [],
-                "verdict_hint": "PASS",
-            }
+            return _finish(
+                {
+                    "escalated": False,
+                    "rois_evaluated": 0,
+                    "cost_usd": 0.0,
+                    "findings": [],
+                    "verdict_hint": "PASS",
+                }
+            )
 
         budget = VisionSearchBudget(
             max_cost_usd=float(paid_budget_usd),
@@ -2065,13 +2179,15 @@ class JevVisualPyramid:
         else:
             verdict_hint = "PASS"
 
-        return {
-            "escalated": result.requests_made > 0,
-            "rois_evaluated": len(dirty_rects),
-            "cost_usd": round(float(result.estimated_cost_usd), 6),
-            "findings": findings,
-            "verdict_hint": verdict_hint,
-        }
+        return _finish(
+            {
+                "escalated": result.requests_made > 0,
+                "rois_evaluated": len(dirty_rects),
+                "cost_usd": round(float(result.estimated_cost_usd), 6),
+                "findings": findings,
+                "verdict_hint": verdict_hint,
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2099,10 +2215,13 @@ def make_jev_vision_handler(
         image_path = (
             params.get("image_path")
             or params.get("screenshot_path")
+            or params.get("image")
             or default_image_path
         )
         if image_path is None:
-            raise ValueError("vision_handler requires image_path or screenshot_path")
+            raise ValueError(
+                "vision_handler requires image_path, screenshot_path, or image"
+            )
 
         dirty_rects = params.get("dirty_rects")
         budget = params.get("budget")
@@ -2122,6 +2241,7 @@ def make_jev_vision_handler(
             raise_on_budget=raise_on_budget,
         )
         return {
+            "ok": (not result.abstained) and bool(result.matches),
             "matches": [asdict(m) for m in result.matches],
             "bbox": list(result.matches[0].bbox_px) if result.matches else None,
             "abstained": result.abstained,

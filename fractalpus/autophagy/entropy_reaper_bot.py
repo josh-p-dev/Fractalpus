@@ -26,6 +26,7 @@ import re
 import subprocess
 from typing import Any
 
+from fractalpus.autophagy.runtime import record_consumer_decision, score_organ_roi_from_ledger
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
@@ -43,6 +44,7 @@ from fractalpus.consolidation.autophagy import (
     build_entropy_reaper_pr_plan,
     scan_ssot_literal_drift,
 )
+from fractalpus.effective_work import STATUS_UNREALIZED_POTENTIAL
 from fractalpus.jev_adapter import DEFAULT_MODEL as JEV_DEFAULT_MODEL, ask_pack
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation, check_path_immutable
 
@@ -274,11 +276,14 @@ def _collect_imported_modules(py_files: Sequence[Path], repo_root: Path) -> dict
     return importers
 
 
-def detect_dead_compatibility_shims(repo_root: Path | str) -> list[ReaperFinding]:
-    """Detect dead compatibility shims and unreferenced helper modules."""
+def detect_dead_compatibility_shims(
+    repo_root: Path | str, *, ops_dir: Path | str | None = None,
+) -> list[ReaperFinding]:
+    """Route unreferenced shims to exposure diagnosis or comparative review."""
     root = Path(repo_root).resolve()
     py_files = _iter_python_files(root)
     importers = _collect_imported_modules(py_files, root)
+    scores = None
     findings: list[ReaperFinding] = []
 
     for path in py_files:
@@ -311,7 +316,18 @@ def detect_dead_compatibility_shims(repo_root: Path | str) -> list[ReaperFinding
         if external_importers or not is_marked_shim:
             continue
 
-        safe = _is_path_safe_for_reap(rel, root)
+        # Static imports miss dynamic registration and downstream callers. Never
+        # authorize deletion from a missing import or a missing ledger entry.
+        if scores is None:
+            scores = score_organ_roi_from_ledger(root, ops_dir=ops_dir, emit_ledger=False)["organ_scores"]
+        score = scores.get(mod_dotted, {})
+        action = score.get("recommended_action", "diagnose_and_integrate")
+        if score.get("compost_candidate") and _is_path_safe_for_reap(rel, root):
+            recommendation = f"Review comparative retirement evidence for '{rel}' manually."
+        elif action == "diagnose_and_integrate":
+            recommendation = f"Keep '{rel}' and check its trigger, discovery and consumers."
+        else:
+            recommendation = f"Keep '{rel}' and verify dynamic callers before any change."
         findings.append(
             ReaperFinding(
                 finding_id=_finding_id("dead_shim", rel, str(line_count)),
@@ -319,11 +335,16 @@ def detect_dead_compatibility_shims(repo_root: Path | str) -> list[ReaperFinding
                 path=rel,
                 summary=f"Unreferenced compatibility shim '{rel}' ({line_count} lines, 0 inbound imports)",
                 estimated_lines_removed=line_count,
-                risk_score=0.2 if safe else 0.85,
-                safe_auto_pr=safe,
-                recommendation=f"Delete dead compatibility shim '{rel}' and verify test suite.",
-                diff_preview=f"--- a/{rel}\n+++ /dev/null\n@@ -1,{line_count} +0,0 @@",
-                metadata={"module": mod_dotted, "inbound_importers": 0, "line_count": line_count},
+                risk_score=0.85,
+                safe_auto_pr=False,
+                recommendation=recommendation,
+                metadata={
+                    "module": mod_dotted,
+                    "inbound_importers": 0,
+                    "line_count": line_count,
+                    "classification": score.get("utilization_state", STATUS_UNREALIZED_POTENTIAL),
+                    "recommended_action": action,
+                },
             )
         )
 
@@ -657,7 +678,7 @@ def run_entropy_reaper_bot(
             )
 
     # 2. Dead compatibility shims.
-    findings.extend(detect_dead_compatibility_shims(root))
+    findings.extend(detect_dead_compatibility_shims(root, ops_dir=resolved_ops))
 
     # 3. Duplicated SSOT constants.
     findings.extend(detect_ssot_constant_drifts(root))
@@ -722,4 +743,16 @@ def run_entropy_reaper_bot(
         warnings=warnings,
     )
     plan.receipt_sha256 = _sha256_canonical(plan.to_dict())
+    # Record the actual plan only after the dirty-tree check. A preview is
+    # never evidence of a live cleanup or an opened PR.
+    record_consumer_decision(
+        resolved_ops,
+        producer=__name__,
+        consumer="fractalpus.autophagy.entropy_reaper_bot.ReaperPlan",
+        phase="post_release",
+        event="entropy_reaper_plan_ranked",
+        before={},
+        after={f.finding_id: f.safe_auto_pr for f in plan.findings},
+        provenance="dry_run" if dry_run else "synthetic_test" if git_log_output is not None else "live_execution",
+    )
     return plan

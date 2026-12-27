@@ -341,6 +341,94 @@ def _is_kill_switch_engaged(root: Path) -> bool:
         return False
 
 
+def _bootstrap_ops_dir(root: Path) -> Path | None:
+    ops = root / ".ops"
+    try:
+        return ops if ops.is_dir() else None
+    except OSError:
+        return None
+
+
+_DRY_RUN_BACKENDS: frozenset[str] = frozenset({"dry_run_plan", "dry_run", "plan_only"})
+
+
+def _classify_dispatch_effect(
+    res: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> tuple[str, bool, bool]:
+    """Return ``(provenance, effective, is_dry_run)`` for a hands dispatch result."""
+    backend_l = str(res.get("backend") or "").strip().lower()
+    is_dry_run = bool(
+        dry_run
+        or res.get("dry_run") is True
+        or backend_l in _DRY_RUN_BACKENDS
+        or backend_l.startswith("dry_run")
+    )
+    provenance = "dry_run" if is_dry_run else "live_execution"
+    was_executed = res.get("executed") is not False
+    effective = bool(res.get("ok")) and not is_dry_run and was_executed
+    return provenance, effective, is_dry_run
+
+
+def _emit_bootstrap_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open, pure-stdlib telemetry emitter mirroring blackboard_cell."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.autonomic_bootstrap"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    is_effective = bool(effective) and provenance == "live_execution"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": is_effective,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=is_effective,
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _strip_ipv6_brackets(host: str) -> str:
     cleaned = host.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
@@ -871,6 +959,22 @@ def probe_ghost_hands_readiness(
     if write_cache:
         _write_probe_cache(root, payload)
     payload["probe_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        _emit_bootstrap_decision_effect(
+            action="probe_ghost_hands_readiness",
+            consumer_id="cul.bootstrap.readiness_consumer",
+            activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:probe_ghost_hands_readiness",
+            before="unprobed",
+            after="ready" if payload["ready"] else "paused",
+            receipt_id=f"probe:{payload['desktop']['platform']}:{payload['browser']['cdp_port']}:{int(payload['ready'])}",
+            effective=bool(payload["ready"]),
+            ops_dir=_bootstrap_ops_dir(root),
+            detail={
+                "ready": bool(payload["ready"]),
+                "from_cache": False,
+                "cdp_live": bool(payload["browser"]["cdp_live"]),
+            },
+        )
     return payload
 
 
@@ -924,7 +1028,6 @@ def _is_local_or_staging_target(target: str) -> bool:
 
     from urllib.parse import urlsplit
 
-    candidate = stripped
     if "://" in stripped:
         parsed = urlsplit(stripped)
         host = parsed.hostname or ""
@@ -1184,6 +1287,47 @@ def evaluate_hands_policy(
 ) -> dict[str, Any]:
     """Evaluate Tier A / Tier B policy with live kill-switch and fail-closed defaults."""
     root = _resolve_root(repo_root)
+    action_l = (action or "").strip().lower()
+    norm_action = re.sub(r"[\s\-/]+", "_", action_l)
+    decision = _evaluate_hands_policy_impl(
+        action,
+        target,
+        surface=surface,
+        desktop_tier=desktop_tier,
+        root=root,
+        context=context,
+        arm_foreground_copilot=arm_foreground_copilot,
+    )
+    _emit_bootstrap_decision_effect(
+        action="evaluate_hands_policy",
+        consumer_id="cul.bootstrap.policy_gate_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:evaluate_hands_policy",
+        before="policy_pending",
+        after=f"{decision.get('tier')}:{decision.get('rule_id')}",
+        receipt_id=f"policy:{norm_action or 'unknown'}:{decision.get('rule_id')}",
+        effective=True,
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "surface": decision.get("surface"),
+            "desktop_tier": decision.get("desktop_tier"),
+            "tier": decision.get("tier"),
+            "rule_id": decision.get("rule_id"),
+            "allowed": bool(decision.get("allowed")),
+        },
+    )
+    return decision
+
+
+def _evaluate_hands_policy_impl(
+    action: str,
+    target: str = "",
+    *,
+    surface: str = "universal",
+    desktop_tier: str = "isolated_hdesk",
+    root: Path,
+    context: dict[str, Any] | None = None,
+    arm_foreground_copilot: bool | None = None,
+) -> dict[str, Any]:
     ctx = dict(context) if isinstance(context, dict) else {}
     canonical_tier = normalize_desktop_tier(desktop_tier)
     armed, explicitly_disarmed = _resolve_copilot_arm_state(arm_foreground_copilot, ctx)
@@ -1370,6 +1514,34 @@ def discover_desktop_windows(
     query: str = "",
 ) -> dict[str, Any]:
     """Discover native desktop windows across the requested tier with policy enforcement."""
+    root = _resolve_root(repo_root)
+    res = _discover_desktop_windows_impl(root, desktop_tier=desktop_tier, query=query)
+    win_count = len(res.get("windows") or []) if isinstance(res.get("windows"), list) else 0
+    _emit_bootstrap_decision_effect(
+        action="discover_desktop_windows",
+        consumer_id="cul.bootstrap.window_discovery_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:discover_desktop_windows",
+        before="windows_unknown",
+        after=f"ok={bool(res.get('ok'))}:count={win_count}:{res.get('backend')}",
+        receipt_id=f"windows:{res.get('desktop_tier')}:{win_count}",
+        effective=bool(res.get("ok")),
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "desktop_tier": res.get("desktop_tier"),
+            "backend": res.get("backend"),
+            "window_count": win_count,
+            "ok": bool(res.get("ok")),
+        },
+    )
+    return res
+
+
+def _discover_desktop_windows_impl(
+    root: Path,
+    *,
+    desktop_tier: str = "isolated_hdesk",
+    query: str = "",
+) -> dict[str, Any]:
     canonical_tier = normalize_desktop_tier(desktop_tier)
     if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
@@ -1385,7 +1557,6 @@ def discover_desktop_windows(
         }
     desktop_tier = canonical_tier
 
-    root = _resolve_root(repo_root)
     policy = evaluate_hands_policy(
         "windows",
         query,
@@ -1513,6 +1684,41 @@ def capture_desktop_surface(
     out_path: str = "",
 ) -> dict[str, Any]:
     """Capture a native desktop surface or window with tier and kill-switch enforcement."""
+    root = _resolve_root(repo_root)
+    res = _capture_desktop_surface_impl(
+        root,
+        app=app,
+        hwnd=hwnd,
+        desktop_tier=desktop_tier,
+        out_path=out_path,
+    )
+    _emit_bootstrap_decision_effect(
+        action="capture_desktop_surface",
+        consumer_id="cul.bootstrap.surface_capture_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:capture_desktop_surface",
+        before="surface_uncaptured",
+        after=f"ok={bool(res.get('ok'))}:captured={bool(res.get('captured'))}:{res.get('backend')}",
+        receipt_id=f"capture:{res.get('desktop_tier')}:{int(bool(res.get('captured')))}",
+        effective=bool(res.get("ok")),
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "desktop_tier": res.get("desktop_tier"),
+            "backend": res.get("backend"),
+            "captured": bool(res.get("captured")),
+            "ok": bool(res.get("ok")),
+        },
+    )
+    return res
+
+
+def _capture_desktop_surface_impl(
+    root: Path,
+    *,
+    app: str = "",
+    hwnd: str = "",
+    desktop_tier: str = "isolated_hdesk",
+    out_path: str = "",
+) -> dict[str, Any]:
     canonical_tier = normalize_desktop_tier(desktop_tier)
     if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
@@ -1529,7 +1735,6 @@ def capture_desktop_surface(
         }
     desktop_tier = canonical_tier
 
-    root = _resolve_root(repo_root)
     policy = evaluate_hands_policy(
         "capture",
         app or hwnd,
@@ -1621,6 +1826,47 @@ def dispatch_hands_desktop(
     copilot_armed: bool = False,
 ) -> dict[str, Any]:
     """Dispatch native OS app/GUI actuation across isolated HDESK, watchable VD, or co-pilot."""
+    root = _resolve_root(repo_root)
+    res = _dispatch_hands_desktop_impl(
+        root,
+        app=app,
+        actions=actions,
+        desktop_tier=desktop_tier,
+        dry_run=dry_run,
+        copilot_armed=copilot_armed,
+    )
+    act_count = len(res.get("actions") or []) if isinstance(res.get("actions"), list) else 0
+    provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
+    _emit_bootstrap_decision_effect(
+        action="dispatch_hands_desktop",
+        consumer_id="cul.bootstrap.desktop_dispatch_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_desktop",
+        before="desktop_idle",
+        after=f"ok={bool(res.get('ok'))}:backend={res.get('backend')}",
+        receipt_id=f"desktop:{res.get('desktop_tier')}:{act_count}",
+        effective=effective,
+        provenance=provenance,
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "desktop_tier": res.get("desktop_tier"),
+            "backend": res.get("backend"),
+            "action_count": act_count,
+            "ok": bool(res.get("ok")),
+            "dry_run": is_dry_run,
+        },
+    )
+    return res
+
+
+def _dispatch_hands_desktop_impl(
+    root: Path,
+    *,
+    app: str,
+    actions: list[str] | None = None,
+    desktop_tier: str = "isolated_hdesk",
+    dry_run: bool = False,
+    copilot_armed: bool = False,
+) -> dict[str, Any]:
     canonical_tier = normalize_desktop_tier(desktop_tier)
     if canonical_tier not in VALID_DESKTOP_TIERS:
         return {
@@ -1636,7 +1882,6 @@ def dispatch_hands_desktop(
         }
     desktop_tier = canonical_tier
 
-    root = _resolve_root(repo_root)
     action_list = [a.strip() for a in (actions or []) if isinstance(a, str) and a.strip()] or ["inspect"]
     ctx = {"copilot_armed": bool(copilot_armed)}
     action_policies = [
@@ -1813,6 +2058,49 @@ def dispatch_hands_browse(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Dispatch parallel real-browser research/navigation with per-URL Tier B gating."""
+    root = _resolve_root(repo_root)
+    res = _dispatch_hands_browse_impl(
+        root,
+        urls=urls,
+        query=query,
+        max_tabs=max_tabs,
+        mode=mode,
+        dry_run=dry_run,
+    )
+    allowed_count = len(res.get("allowed_targets") or []) if isinstance(res.get("allowed_targets"), list) else 0
+    paused_count = len(res.get("paused_targets") or []) if isinstance(res.get("paused_targets"), list) else 0
+    provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
+    _emit_bootstrap_decision_effect(
+        action="dispatch_hands_browse",
+        consumer_id="cul.bootstrap.browser_dispatch_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_browse",
+        before="browser_idle",
+        after=f"ok={bool(res.get('ok'))}:allowed={allowed_count}:paused={paused_count}",
+        receipt_id=f"browse:{res.get('mode')}:{allowed_count}",
+        effective=effective,
+        provenance=provenance,
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "mode": res.get("mode"),
+            "backend": res.get("backend"),
+            "allowed_count": allowed_count,
+            "paused_count": paused_count,
+            "ok": bool(res.get("ok")),
+            "dry_run": is_dry_run,
+        },
+    )
+    return res
+
+
+def _dispatch_hands_browse_impl(
+    root: Path,
+    *,
+    urls: list[str] | None = None,
+    query: str = "",
+    max_tabs: int | None = None,
+    mode: str = "persistent_profile",
+    dry_run: bool = False,
+) -> dict[str, Any]:
     canonical_mode = normalize_browser_mode(mode)
     if canonical_mode not in VALID_BROWSER_MODES:
         return {
@@ -1834,7 +2122,6 @@ def dispatch_hands_browse(
             "error": max_tabs_err,
         }
 
-    root = _resolve_root(repo_root)
     mode = canonical_mode
     gh2_mode = _to_gh2_browser_mode(canonical_mode)
     raw_urls = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
@@ -2111,6 +2398,53 @@ def dispatch_hands_act(
 ) -> dict[str, Any]:
     """Route a universal computer-use goal to native desktop or real-browser dispatch."""
     root = _resolve_root(repo_root)
+    res = _dispatch_hands_act_impl(
+        root,
+        goal=goal,
+        surface=surface,
+        app=app,
+        urls=urls,
+        desktop_tier=desktop_tier,
+        mode=mode,
+        max_tabs=max_tabs,
+        dry_run=dry_run,
+        copilot_armed=copilot_armed,
+    )
+    resolved_surface = res.get("resolved_surface")
+    provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
+    _emit_bootstrap_decision_effect(
+        action="dispatch_hands_act",
+        consumer_id="cul.bootstrap.universal_act_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_act",
+        before="goal_unrouted",
+        after=f"ok={bool(res.get('ok'))}:surface={resolved_surface}:{res.get('backend')}",
+        receipt_id=f"act:{resolved_surface}:{int(bool(res.get('ok')))}",
+        effective=effective,
+        provenance=provenance,
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "resolved_surface": resolved_surface,
+            "backend": res.get("backend"),
+            "ok": bool(res.get("ok")),
+            "dry_run": is_dry_run,
+        },
+    )
+    return res
+
+
+def _dispatch_hands_act_impl(
+    root: Path,
+    *,
+    goal: str,
+    surface: str = "auto",
+    app: str = "",
+    urls: list[str] | None = None,
+    desktop_tier: str = "isolated_hdesk",
+    mode: str = "persistent_profile",
+    max_tabs: int | None = None,
+    dry_run: bool = False,
+    copilot_armed: bool = False,
+) -> dict[str, Any]:
     canonical_tier = normalize_desktop_tier(desktop_tier)
     canonical_mode = normalize_browser_mode(mode)
     desktop_tier = canonical_tier
@@ -2253,7 +2587,31 @@ def dispatch_hands_attach(
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Attach-probe a loopback CDP browser endpoint with strict 0.25 s metadata fetch."""
-    _ = _resolve_root(repo_root)
+    root = _resolve_root(repo_root)
+    res = _dispatch_hands_attach_impl(port=port, host=host)
+    _emit_bootstrap_decision_effect(
+        action="dispatch_hands_attach",
+        consumer_id="cul.bootstrap.cdp_attach_consumer",
+        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_attach",
+        before="cdp_unprobed",
+        after=f"cdp_live={bool(res.get('cdp_live'))}",
+        receipt_id=f"attach:{port}:{int(bool(res.get('cdp_live')))}",
+        effective=bool(res.get("ok")),
+        ops_dir=_bootstrap_ops_dir(root),
+        detail={
+            "port": port,
+            "cdp_live": bool(res.get("cdp_live")),
+            "ok": bool(res.get("ok")),
+        },
+    )
+    return res
+
+
+def _dispatch_hands_attach_impl(
+    *,
+    port: int = 9222,
+    host: str = "127.0.0.1",
+) -> dict[str, Any]:
     browser_binary, _ = _discover_browser_binary()
     profile_dir = _default_persistent_profile_dir()
     safe_port = port if _is_valid_port(port) else 9222

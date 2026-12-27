@@ -25,6 +25,7 @@ from .models import (
     SemanticJudgment,
     _facade_attr,
     _utc_now_iso,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -264,7 +265,27 @@ def render_exorcism_report_markdown(
             lines.append("- No plans generated.")
             lines.append("")
 
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.renderer",
+        action="render_exorcism_report_markdown",
+        consumer_id="exorcist.report_markdown_consumer",
+        activation_mechanism="fractalpus.exorcist_cells.renderer:render_exorcism_report_markdown",
+        before=f"assessment:{assessment.repo_name}:{assessment.evaluation_mode}",
+        after=f"markdown:{len(rendered)}_chars:{len(lines)}_lines",
+        receipt_id=f"render:{assessment.repo_name}:{ev.harvested_utc}",
+        effective=bool(rendered),
+        ops_dir=Path(assessment.repo_root) / ".ops" if assessment.repo_root else None,
+        detail={
+            "repo_name": assessment.repo_name,
+            "evaluation_mode": assessment.evaluation_mode,
+            "markdown_chars": len(rendered),
+            "line_count": len(lines),
+            "has_compost_result": compost_result is not None,
+            "has_modularize_plan": modularize_plan is not None,
+        },
+    )
+    return rendered
 
 
 class _NonExitingArgumentParser(argparse.ArgumentParser):
@@ -587,10 +608,50 @@ def _build_exorcism_receipt(
 
 def _persist_exorcism_receipt(repo_root: Path, receipt: dict[str, Any]) -> Path:
     receipt_path = repo_root / DEFAULT_RECEIPT_REL_PATH
-    receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_bytes(
-        receipt_path,
-        (json.dumps(receipt, indent=2, sort_keys=False) + "\n").encode("utf-8"),
+    receipt_id = (
+        f"receipt:{receipt.get('repo_name', repo_root.name)}:"
+        f"{receipt.get('timestamp_utc', 'unknown')}"
+    )
+    ops_dir = repo_root / ".ops"
+    try:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (json.dumps(receipt, indent=2, sort_keys=False) + "\n").encode(
+            "utf-8"
+        )
+        _atomic_write_bytes(receipt_path, payload)
+    except Exception as exc:
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.renderer",
+            action="persist_exorcism_receipt",
+            consumer_id="exorcist.receipt_consumer",
+            activation_mechanism="fractalpus.exorcist_cells.renderer:_persist_exorcism_receipt",
+            before=f"receipt_pending:{receipt_path.as_posix()}",
+            after=f"receipt_write_failed:{type(exc).__name__}",
+            receipt_id=receipt_id,
+            effective=False,
+            crash_count=1,
+            ops_dir=ops_dir,
+            detail={
+                "receipt_path": receipt_path.as_posix(),
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.renderer",
+        action="persist_exorcism_receipt",
+        consumer_id="exorcist.receipt_consumer",
+        activation_mechanism="fractalpus.exorcist_cells.renderer:_persist_exorcism_receipt",
+        before=f"receipt_pending:{receipt_path.as_posix()}",
+        after=f"receipt_written:{len(payload)}_bytes",
+        receipt_id=receipt_id,
+        effective=True,
+        ops_dir=ops_dir,
+        detail={
+            "receipt_path": receipt_path.as_posix(),
+            "bytes_written": len(payload),
+            "evaluation_mode": receipt.get("evaluation_mode"),
+        },
     )
     return receipt_path
 

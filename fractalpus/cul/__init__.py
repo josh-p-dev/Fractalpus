@@ -106,9 +106,13 @@ from fractalpus.cul.dogfood_fixtures import (
     assert_safe_non_msix,
     is_msix_or_reparse_stub,
     launch_fixture_command,
+    resolve_fixture_contract,
 )
 from fractalpus.cul.dogfood_fixtures.tk_form_grid import run_form_grid
-from fractalpus.cul.dogfood_fixtures.win32_modal_bleed import run_modal_bleed
+from fractalpus.cul.dogfood_fixtures.win32_modal_bleed import (
+    build_modal_bleed_spec,
+    run_modal_bleed,
+)
 from fractalpus.cul.dogfood_fixtures.zero_uia_canvas import hit_test_target
 from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
 from fractalpus.cul.dogfood_native_gui import (
@@ -212,8 +216,10 @@ __all__ = [
     "probe_uia_timeout_and_fallback",
     "FIXTURE_SPECS",
     "assert_safe_non_msix",
+    "build_modal_bleed_spec",
     "is_msix_or_reparse_stub",
     "launch_fixture_command",
+    "resolve_fixture_contract",
     "run_form_grid",
     "run_modal_bleed",
     "hit_test_target",

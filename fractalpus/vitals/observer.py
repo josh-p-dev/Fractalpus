@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +150,69 @@ def record_witnessed_event(
     return entry
 
 
+def _emit_observer_telemetry(
+    *,
+    target_ops: Path,
+    health_state: str,
+    expected_count: int,
+    witnessed_count: int,
+    missed_count: int,
+) -> None:
+    """Emit default-ON DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
+    if not (target_ops.is_dir() or os.environ.get("FRACTALPUS_OPS_DIR")):
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.vitals.observer"
+        effective = health_state in {"healthy", "degraded"}
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else target_ops
+        record_organ_activation(
+            organ_id,
+            phase="post_tool_use",
+            invoked=True,
+            effective=effective,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "fractalpus.vitals.runner",
+                "activation_mechanism": "post_tool_use:reconcile_observer_events",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective,
+                    "before": "unreconciled",
+                    "after": (
+                        f"health_state={health_state}:expected={expected_count}"
+                        f":witnessed={witnessed_count}:missed={missed_count}"
+                    ),
+                    "receipt_id": (
+                        f"observer:{health_state}:{expected_count}"
+                        f":{witnessed_count}:{missed_count}"
+                    ),
+                },
+            },
+            detail={
+                "surface": "post_tool_use",
+                "event": "observer.traffic_accounted",
+                "health_state": health_state,
+                "expected_count": expected_count,
+                "witnessed_count": witnessed_count,
+                "missed_count": missed_count,
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return
+
+
 def reconcile_observer_events(
     *,
     ops_dir: Path | str | None = None,
@@ -179,6 +243,13 @@ def reconcile_observer_events(
 
     if not expected_records:
         if explicit_hb_stale:
+            _emit_observer_telemetry(
+                target_ops=target_ops,
+                health_state="telemetry_unknown",
+                expected_count=0,
+                witnessed_count=0,
+                missed_count=0,
+            )
             return {
                 "health_state": "telemetry_unknown",
                 "observer_stale": True,
@@ -193,6 +264,13 @@ def reconcile_observer_events(
                 "causal_chain": causal_chain,
                 "traffic_counts": traffic_counts,
             }
+        _emit_observer_telemetry(
+            target_ops=target_ops,
+            health_state="no_opportunity",
+            expected_count=0,
+            witnessed_count=0,
+            missed_count=0,
+        )
         return {
             "health_state": "no_opportunity",
             "observer_stale": False,
@@ -358,6 +436,14 @@ def reconcile_observer_events(
         health_state = "healthy"
     else:
         health_state = "no_opportunity"
+
+    _emit_observer_telemetry(
+        target_ops=target_ops,
+        health_state=health_state,
+        expected_count=len(expected_by_key),
+        witnessed_count=matched_count,
+        missed_count=len(missed_events),
+    )
 
     return {
         "health_state": health_state,

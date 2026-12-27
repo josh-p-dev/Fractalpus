@@ -29,9 +29,7 @@ test "pheromone safety proves fixed-point conservation, monotonic decay, and zer
 }
 
 test "effect_fence safety proves single-writer windows serialization and read epoch immutability" {
-    let sp = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
-        inject_concurrent_writer_hazard: false,
-    })
+    let sp = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(clean_effect_fence_model())
     let explored = sp.try_explore(.{ name: "effect_fence_safety", deadlock: false })
     if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
         assert states > 10u64 && edges > 10u64
@@ -40,7 +38,7 @@ test "effect_fence safety proves single-writer windows serialization and read ep
     }
 }
 
-test "scar_contract unified fail-first mutation gate catches all 7 planted mutants" {
+test "scar_contract unified fail-first mutation gate catches all 9 planted mutants" {
     let inverted_interval_mutant = verify.spec<BitemporalModel, BitemporalState, BitemporalAct>(BitemporalModel {
         inject_inverted_interval_bug: true,
         inject_supersede_resurrection_bug: false,
@@ -79,7 +77,21 @@ test "scar_contract unified fail-first mutation gate catches all 7 planted mutan
 
     let concurrent_writer_mutant = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
         inject_concurrent_writer_hazard: true,
+        inject_read_mutates_epoch: false,
+        inject_swallowed_write_error: false,
     }).try_explore(.{ name: "scar_concurrent_writer_hazard", deadlock: false })
+
+    let read_mutates_epoch_mutant = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
+        inject_concurrent_writer_hazard: false,
+        inject_read_mutates_epoch: true,
+        inject_swallowed_write_error: false,
+    }).try_explore(.{ name: "scar_read_mutated_epoch", deadlock: false })
+
+    let swallowed_write_error_mutant = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
+        inject_concurrent_writer_hazard: false,
+        inject_read_mutates_epoch: false,
+        inject_swallowed_write_error: true,
+    }).try_explore(.{ name: "scar_swallowed_write_error", deadlock: false })
 
     verify.assert_all_break([
         verify.breaks("inverted_interval", inverted_interval_mutant.verdict, op: .Some("bitemporal"), kind: .Some(.Custom("inverted_interval"))),
@@ -89,5 +101,7 @@ test "scar_contract unified fail-first mutation gate catches all 7 planted mutan
         verify.breaks("expired_zombie", expired_zombie_mutant.verdict, op: .Some("pheromone"), kind: .Some(.Custom("expired_zombie"))),
         verify.breaks("superseded_nonzero", superseded_nonzero_mutant.verdict, op: .Some("pheromone"), kind: .Some(.Custom("superseded_nonzero"))),
         verify.breaks("concurrent_writer_hazard", concurrent_writer_mutant.verdict, op: .Some("effect_fence"), kind: .Some(.Custom("concurrent_writer_hazard"))),
+        verify.breaks("read_mutated_epoch", read_mutates_epoch_mutant.verdict, op: .Some("effect_fence"), kind: .Some(.Custom("read_mutated_epoch"))),
+        verify.breaks("swallowed_write_error", swallowed_write_error_mutant.verdict, op: .Some("effect_fence"), kind: .Some(.Custom("swallowed_write_error"))),
     ])
 }

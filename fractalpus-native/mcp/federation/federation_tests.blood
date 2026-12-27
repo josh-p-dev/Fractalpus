@@ -328,3 +328,477 @@ test "redaction rail strips all secret patterns and fails closed on forbidden pa
         assert bad_meta_failed
     }
 }
+
+priv fn make_proof_capsule(
+    id: str,
+    source_path: str,
+    summary: str,
+    meta: std.SecureMap<str, str>,
+    proof_digest: str,
+    consent_epoch: u64,
+    issuer_peer: str,
+) -> ProofCarryingCapsule {
+    ProofCarryingCapsule {
+        capsule_id: id.clone(),
+        source_path: source_path.clone(),
+        summary: summary.clone(),
+        metadata: meta.clone(),
+        proof_digest: proof_digest.clone(),
+        consent_epoch: consent_epoch,
+        issuer_peer: issuer_peer.clone(),
+    }
+}
+
+test "proof-carrying capsule happy path verifies directly and publishes under granted_layer" {
+    let scope = make_scope(["peer-alpha"], true, true)
+    provide { granted_layer(scope) } {
+        let .Granted { token } = request_consent_token("peer-alpha", .Publish) else {
+            assert false
+            return
+        }
+
+        let direct_ok = false
+        let publish_ok = false
+        try {
+            let meta = new_secure_map()?
+            meta.insert("kind", "summary")
+            let cap = make_proof_capsule(
+                "pcc-ok",
+                "docs/summary.md",
+                "clean verified summary",
+                meta,
+                "sha256:deadbeef0123456789",
+                1u64,
+                "peer-alpha",
+            )
+            verify_proof_carrying_capsule(token, cap)?
+            direct_ok = true
+
+            let published = verify_and_publish_proof_capsule(token, cap)?
+            assert published.capsule_id == "pcc-ok"
+            assert published.target_peer == "peer-alpha"
+            assert published.redactions_applied == 0u64
+            assert published.redacted_summary == "clean verified summary"
+            publish_ok = true
+        } catch {
+            _ => { assert false },
+        }
+        assert direct_ok
+        assert publish_ok
+    }
+}
+
+test "proof-carrying capsule fails closed under unasked_layer and declined_layer" {
+    let scope = make_scope(["peer-alpha"], true, true)
+    let pub_tok_opt: Option<ConsentToken> = .None
+
+    provide { granted_layer(scope) } {
+        if request_consent_token("peer-alpha", .Publish) is ConsentDecision.Granted { token } {
+            pub_tok_opt = .Some(token)
+        } else {
+            assert false
+        }
+    }
+
+    let .Some(pub_tok) = pub_tok_opt else { assert false; return }
+
+    provide { unasked_layer } {
+        let unasked_failed = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-unasked",
+                "docs/summary.md",
+                "clean summary",
+                new_secure_map()?,
+                "sha256:abc123",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.Unasked => { unasked_failed = true },
+            _ => { assert false },
+        }
+        assert unasked_failed
+    }
+
+    provide { declined_layer } {
+        let declined_failed = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-declined",
+                "docs/summary.md",
+                "clean summary",
+                new_secure_map()?,
+                "sha256:abc123",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.Declined => { declined_failed = true },
+            _ => { assert false },
+        }
+        assert declined_failed
+    }
+}
+
+test "proof-carrying capsule rejects read token and out-of-scope or revoked grants" {
+    let both = make_scope(["peer-alpha"], true, true)
+    let read_tok_opt: Option<ConsentToken> = .None
+    let pub_tok_opt: Option<ConsentToken> = .None
+
+    provide { granted_layer(both) } {
+        if request_consent_token("peer-alpha", .Read) is ConsentDecision.Granted { token } {
+            read_tok_opt = .Some(token)
+        } else {
+            assert false
+        }
+        if request_consent_token("peer-alpha", .Publish) is ConsentDecision.Granted { token } {
+            pub_tok_opt = .Some(token)
+        } else {
+            assert false
+        }
+
+        let .Some(read_tok) = read_tok_opt else { assert false; return }
+        let op_mismatch = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-read-tok",
+                "docs/summary.md",
+                "clean summary",
+                new_secure_map()?,
+                "sha256:abc123",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(read_tok, cap)?
+        } catch {
+            ConsentError.TokenOpMismatch { expected, actual } => {
+                assert expected == .Publish
+                assert actual == .Read
+                op_mismatch = true
+            },
+            _ => { assert false },
+        }
+        assert op_mismatch
+    }
+
+    let .Some(pub_tok) = pub_tok_opt else { assert false; return }
+
+    // Live scope only allows peer-beta -> PeerNotAllowed
+    let only_beta = make_scope(["peer-beta"], true, true)
+    provide { granted_layer(only_beta) } {
+        let peer_denied = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-peer-denied",
+                "docs/summary.md",
+                "clean summary",
+                new_secure_map()?,
+                "sha256:abc123",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.PeerNotAllowed { peer } => {
+                assert peer == "peer-alpha"
+                peer_denied = true
+            },
+            _ => { assert false },
+        }
+        assert peer_denied
+    }
+
+    // Live scope allows peer-alpha but disables publish -> OpNotAllowed
+    let no_publish = make_scope(["peer-alpha"], true, false)
+    provide { granted_layer(no_publish) } {
+        let op_denied = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-op-denied",
+                "docs/summary.md",
+                "clean summary",
+                new_secure_map()?,
+                "sha256:abc123",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.OpNotAllowed { op } => {
+                assert op == .Publish
+                op_denied = true
+            },
+            _ => { assert false },
+        }
+        assert op_denied
+    }
+}
+
+test "proof verification errors fail closed directly and via verify_and_publish_proof_capsule" {
+    let scope = make_scope(["peer-alpha"], true, true)
+    provide { granted_layer(scope) } {
+        let .Granted { token } = request_consent_token("peer-alpha", .Publish) else {
+            assert false
+            return
+        }
+
+        let bad_digests: Vec<str> = ["", "   \t\n  "]
+        let bd_len = bad_digests.len()
+        loop (i: u64 = 0) {
+            if i >= bd_len {
+                break
+            }
+            let direct_err = false
+            let pub_err = false
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-digest",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    bad_digests[i],
+                    1u64,
+                    "peer-alpha",
+                )
+                verify_proof_carrying_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.EmptyProofDigest => { direct_err = true },
+                _ => { assert false },
+            }
+            assert direct_err
+
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-digest",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    bad_digests[i],
+                    1u64,
+                    "peer-alpha",
+                )
+                let _ = verify_and_publish_proof_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.EmptyProofDigest => { pub_err = true },
+                _ => { assert false },
+            }
+            assert pub_err
+            continue(i + 1u64)
+        }
+
+        let bad_epochs: Vec<u64> = [0u64, 2u64]
+        let be_len = bad_epochs.len()
+        loop (i: u64 = 0) {
+            if i >= be_len {
+                break
+            }
+            let direct_err = false
+            let pub_err = false
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-epoch",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    bad_epochs[i],
+                    "peer-alpha",
+                )
+                verify_proof_carrying_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.InvalidConsentEpoch => { direct_err = true },
+                _ => { assert false },
+            }
+            assert direct_err
+
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-epoch",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    bad_epochs[i],
+                    "peer-alpha",
+                )
+                let _ = verify_and_publish_proof_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.InvalidConsentEpoch => { pub_err = true },
+                _ => { assert false },
+            }
+            assert pub_err
+            continue(i + 1u64)
+        }
+
+        let bad_issuers: Vec<str> = ["peer-evil", "", "   "]
+        let bi_len = bad_issuers.len()
+        loop (i: u64 = 0) {
+            if i >= bi_len {
+                break
+            }
+            let direct_err = false
+            let pub_err = false
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-issuer",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    1u64,
+                    bad_issuers[i],
+                )
+                verify_proof_carrying_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.IssuerMismatch => { direct_err = true },
+                _ => { assert false },
+            }
+            assert direct_err
+
+            try {
+                let cap = make_proof_capsule(
+                    "pcc-bad-issuer",
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    1u64,
+                    bad_issuers[i],
+                )
+                let _ = verify_and_publish_proof_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.IssuerMismatch => { pub_err = true },
+                _ => { assert false },
+            }
+            assert pub_err
+            continue(i + 1u64)
+        }
+
+        let bad_ids: Vec<str> = ["", "   "]
+        let bid_len = bad_ids.len()
+        loop (i: u64 = 0) {
+            if i >= bid_len {
+                break
+            }
+            let direct_err = false
+            let pub_err = false
+            try {
+                let cap = make_proof_capsule(
+                    bad_ids[i],
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    1u64,
+                    "peer-alpha",
+                )
+                verify_proof_carrying_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.EmptyCapsuleId => { direct_err = true },
+                _ => { assert false },
+            }
+            assert direct_err
+
+            try {
+                let cap = make_proof_capsule(
+                    bad_ids[i],
+                    "docs/ok.md",
+                    "clean",
+                    new_secure_map()?,
+                    "sha256:valid",
+                    1u64,
+                    "peer-alpha",
+                )
+                let _ = verify_and_publish_proof_capsule(token, cap)?
+            } catch {
+                ProofVerificationError.EmptyCapsuleId => { pub_err = true },
+                _ => { assert false },
+            }
+            assert pub_err
+            continue(i + 1u64)
+        }
+    }
+}
+
+test "proof-carrying capsule enforces redaction and forbidden paths" {
+    let scope = make_scope(["peer-alpha"], true, true)
+    provide { granted_layer(scope) } {
+        let .Granted { token } = request_consent_token("peer-alpha", .Publish) else {
+            assert false
+            return
+        }
+
+        let bad_src_failed = false
+        try {
+            let cap = make_proof_capsule(
+                "pcc-bad-src",
+                ".env.production",
+                "harmless",
+                new_secure_map()?,
+                "sha256:valid",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(token, cap)?
+        } catch {
+            RedactionError.ForbiddenSourcePath { .. } => { bad_src_failed = true },
+            _ => { assert false },
+        }
+        assert bad_src_failed
+
+        let bad_meta_failed = false
+        try {
+            let bad_meta = new_secure_map()?
+            bad_meta.insert(".ops/captures/desktop.png", "should reject")
+            let cap = make_proof_capsule(
+                "pcc-bad-key",
+                "docs/ok.md",
+                "harmless",
+                bad_meta,
+                "sha256:valid",
+                1u64,
+                "peer-alpha",
+            )
+            let _ = verify_and_publish_proof_capsule(token, cap)?
+        } catch {
+            RedactionError.ForbiddenMetadataKey { .. } => { bad_meta_failed = true },
+            _ => { assert false },
+        }
+        assert bad_meta_failed
+
+        let redacted_ok = false
+        try {
+            let meta = new_secure_map()?
+            meta.insert("note", "token=xyz987 and AIzaSecretKey")
+            let cap = make_proof_capsule(
+                "pcc-redact",
+                "docs/report.md",
+                "found sk-live12345",
+                meta,
+                "sha256:valid",
+                1u64,
+                "peer-alpha",
+            )
+            let published = verify_and_publish_proof_capsule(token, cap)?
+            assert published.capsule_id == "pcc-redact"
+            assert published.target_peer == "peer-alpha"
+            assert published.redactions_applied >= 3u64
+            assert !published.redacted_summary.contains("sk-")
+            assert published.redacted_summary.contains("[REDACTED]")
+            let .Some(red_note) = published.redacted_metadata.get_cloned_str("note") else {
+                assert false
+                return
+            }
+            assert !red_note.contains("token=")
+            assert !red_note.contains("AIza")
+            assert red_note.contains("[REDACTED]")
+            redacted_ok = true
+        } catch {
+            _ => { assert false },
+        }
+        assert redacted_ok
+    }
+}

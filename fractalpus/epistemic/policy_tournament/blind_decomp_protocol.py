@@ -15,10 +15,11 @@ import json
 import math
 import os
 import pathlib
+from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Sequence
+from typing import Any, Sequence
 
 __all__ = [
     "AccessAuditEvent",
@@ -109,6 +110,62 @@ class BlindDecompReport:
 
 
 _TARGET_SPLIT_RE = re.compile(r"[/:\s]+")
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _finite_timestamp(value: float) -> bool:
@@ -280,6 +337,21 @@ class BlindDecompProtocol:
             )
             sealed_path = str(dest)
 
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.blind_decomp_protocol",
+            action="seal_l0_draft",
+            consumer_id="BlindDecompProtocol.evaluate_council",
+            activation_mechanism="direct_call",
+            before=f"draft:{draft_id}:unsealed",
+            after=f"draft:{draft_id}:sealed:{len(lanes_tuple)}lanes",
+            receipt_id=seal_sha256[:16],
+            effective=True,
+            detail={
+                "draft_id": draft_id,
+                "lane_count": len(lanes_tuple),
+                "persisted": sealed_path is not None,
+            },
+        )
         return SealedDraft(
             draft_id=draft_id,
             author=author,
@@ -411,8 +483,40 @@ class BlindDecompProtocol:
         """Compare independent mind submissions against the sealed L0 draft."""
         valid, reasons = self.verify_zero_leakage(seal, submissions, ())
         if not valid:
+            _emit_epistemic_decision_effect(
+                organ_id="fractalpus.epistemic.policy_tournament.blind_decomp_protocol",
+                action="compute_disagreement_diff",
+                consumer_id="council_decomposition_review",
+                activation_mechanism="direct_call",
+                before=f"draft:{seal.draft_id}:submissions:{len(submissions)}",
+                after=f"rejected:{','.join(reasons)[:120]}",
+                receipt_id=seal.seal_sha256[:16],
+                effective=False,
+                detail={
+                    "draft_id": seal.draft_id,
+                    "submission_count": len(submissions),
+                    "leak_reasons": list(reasons),
+                },
+            )
             raise SealLeakError("; ".join(reasons))
-        return self._validated_diff(seal, submissions)
+        diff = self._validated_diff(seal, submissions)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.blind_decomp_protocol",
+            action="compute_disagreement_diff",
+            consumer_id="council_decomposition_review",
+            activation_mechanism="direct_call",
+            before=f"draft:{seal.draft_id}:lanes:{len(seal.lanes)}",
+            after=f"diff:kept={len(diff.kept_lanes)},redir={len(diff.redirected_lanes)},aband={len(diff.abandoned_lanes)},ratio={diff.redirection_or_abandon_ratio:.3f}",
+            receipt_id=seal.seal_sha256[:16],
+            effective=bool(submissions),
+            detail={
+                "draft_id": seal.draft_id,
+                "submission_count": len(submissions),
+                "met_30pct_threshold": diff.met_30pct_threshold,
+                "glob_conflicts": len(diff.glob_conflicts),
+            },
+        )
+        return diff
 
     @staticmethod
     def _validated_diff(
@@ -552,6 +656,23 @@ class BlindDecompProtocol:
                 combined.append(f"seal_integrity_failed:{integrity_reason}")
             combined.extend(leak_reasons)
             all_reasons = tuple(combined)
+            _emit_epistemic_decision_effect(
+                organ_id="fractalpus.epistemic.policy_tournament.blind_decomp_protocol",
+                action="evaluate_council",
+                consumer_id="council_decomposition_review",
+                activation_mechanism="direct_call",
+                before=f"draft:{seal.draft_id}:submissions:{len(submissions)}",
+                after=f"rejected:integrity_ok={integrity_ok},leak_detected={not zero_leak}",
+                receipt_id=seal.seal_sha256[:16],
+                effective=False,
+                detail={
+                    "draft_id": seal.draft_id,
+                    "integrity_ok": integrity_ok,
+                    "leak_detected": not zero_leak,
+                    "leak_reasons": list(all_reasons),
+                    "strict": strict,
+                },
+            )
             if strict:
                 raise SealLeakError("; ".join(all_reasons))
             return BlindDecompReport(
@@ -566,6 +687,23 @@ class BlindDecompProtocol:
             )
 
         diff = self._validated_diff(seal, submissions)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.blind_decomp_protocol",
+            action="evaluate_council",
+            consumer_id="council_decomposition_review",
+            activation_mechanism="direct_call",
+            before=f"draft:{seal.draft_id}:lanes:{len(seal.lanes)}",
+            after=f"valid:minds={len(participating_minds)},ratio={diff.redirection_or_abandon_ratio:.3f}",
+            receipt_id=seal.seal_sha256[:16],
+            effective=bool(submissions),
+            detail={
+                "draft_id": seal.draft_id,
+                "integrity_ok": True,
+                "leak_detected": False,
+                "submission_count": len(participating_minds),
+                "met_30pct_threshold": diff.met_30pct_threshold,
+            },
+        )
         return BlindDecompReport(
             draft_id=seal.draft_id,
             valid=True,

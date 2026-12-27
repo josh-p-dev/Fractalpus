@@ -8,10 +8,12 @@ reparse points).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
 from pathlib import Path
+from typing import Any
 
 __all__ = [
     "PrivatePathViolationError",
@@ -265,6 +267,61 @@ def _validate_private_path(
     return resolved
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.privacy_rail"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def validate_private_output_dir(
     path: str | Path,
     *,
@@ -272,12 +329,36 @@ def validate_private_output_dir(
     create: bool = False,
 ) -> Path:
     """Validate that a private output directory is strictly outside all git repos/worktrees."""
-    return _validate_private_path(
-        path,
-        repo_root=repo_root,
-        create=create,
-        is_capture=False,
+    try:
+        resolved = _validate_private_path(
+            path,
+            repo_root=repo_root,
+            create=create,
+            is_capture=False,
+        )
+    except PrivatePathViolationError:
+        _emit_cul_decision_effect(
+            action="validate_private_output_dir",
+            consumer_id="cul.hard_privacy_rail_consumer",
+            activation_mechanism="privacy_rail.validate_private_output_dir",
+            before="unvalidated_output_dir",
+            after="rejected_private_path_violation",
+            receipt_id="privacy_rail:output_dir:rejected",
+            effective=False,
+            detail={"verdict": "rejected"},
+        )
+        raise
+    _emit_cul_decision_effect(
+        action="validate_private_output_dir",
+        consumer_id="cul.hard_privacy_rail_consumer",
+        activation_mechanism="privacy_rail.validate_private_output_dir",
+        before="unvalidated_output_dir",
+        after="validated_private_output_dir",
+        receipt_id=f"privacy_rail:output_dir:{hashlib.sha256(str(resolved).encode('utf-8')).hexdigest()[:12]}",
+        effective=True,
+        detail={"verdict": "allowed", "create": bool(create)},
     )
+    return resolved
 
 
 def validate_private_capture_path(
@@ -286,17 +367,40 @@ def validate_private_capture_path(
     repo_root: str | Path | None = None,
 ) -> Path:
     """Validate that a capture file path (including ``*.cul-capture.*``) stays outside git."""
-    resolved = _validate_private_path(
-        path,
-        repo_root=repo_root,
-        create=False,
-        is_capture=True,
-    )
-    # Double-check parent directory containment explicitly as well.
-    _validate_private_path(
-        resolved.parent,
-        repo_root=repo_root,
-        create=False,
-        is_capture=False,
+    try:
+        resolved = _validate_private_path(
+            path,
+            repo_root=repo_root,
+            create=False,
+            is_capture=True,
+        )
+        # Double-check parent directory containment explicitly as well.
+        _validate_private_path(
+            resolved.parent,
+            repo_root=repo_root,
+            create=False,
+            is_capture=False,
+        )
+    except PrivatePathViolationError:
+        _emit_cul_decision_effect(
+            action="validate_private_capture_path",
+            consumer_id="cul.hard_privacy_rail_consumer",
+            activation_mechanism="privacy_rail.validate_private_capture_path",
+            before="unvalidated_capture_path",
+            after="rejected_private_path_violation",
+            receipt_id="privacy_rail:capture_path:rejected",
+            effective=False,
+            detail={"verdict": "rejected"},
+        )
+        raise
+    _emit_cul_decision_effect(
+        action="validate_private_capture_path",
+        consumer_id="cul.hard_privacy_rail_consumer",
+        activation_mechanism="privacy_rail.validate_private_capture_path",
+        before="unvalidated_capture_path",
+        after="validated_private_capture_path",
+        receipt_id=f"privacy_rail:capture_path:{hashlib.sha256(str(resolved).encode('utf-8')).hexdigest()[:12]}",
+        effective=True,
+        detail={"verdict": "allowed"},
     )
     return resolved

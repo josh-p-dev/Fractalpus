@@ -42,6 +42,13 @@ pub struct MineReport {
     pub motifs: Vec<MotifEntry>,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct SequenceMotifEntry {
+    pub sequence: str,
+    pub count: u64,
+    pub window: u64,
+}
+
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= 48 && b <= 57
 }
@@ -540,6 +547,28 @@ priv fn record_motif(
     }
 }
 
+priv fn extract_step_command(step_v: std.json.Value) -> str {
+    let step_kind = val_get_str(step_v, "step_kind")
+    if step_kind == "assertion" {
+        return ""
+    }
+    let action = val_get_str(step_v, "action")
+    let cmd = extract_argv_command(step_v)
+    if cmd.is_empty() {
+        cmd = val_get_str(step_v, "command")
+    }
+    if cmd.is_empty() {
+        cmd = val_get_str(step_v, "command_skeleton")
+    }
+    if cmd.is_empty() {
+        cmd = action.clone()
+    }
+    if cmd.is_empty() {
+        cmd = step_kind.clone()
+    }
+    cmd
+}
+
 priv fn ingest_trajectory_steps(
     root: std.SecureMap<str, std.json.Value>,
     steps_v: std.json.Value,
@@ -560,19 +589,7 @@ priv fn ingest_trajectory_steps(
                     continue(i + 1)
                 }
                 let action = val_get_str(step_v, "action")
-                let cmd = extract_argv_command(step_v)
-                if cmd.is_empty() {
-                    cmd = val_get_str(step_v, "command")
-                }
-                if cmd.is_empty() {
-                    cmd = val_get_str(step_v, "command_skeleton")
-                }
-                if cmd.is_empty() {
-                    cmd = action.clone()
-                }
-                if cmd.is_empty() {
-                    cmd = step_kind.clone()
-                }
+                let cmd = extract_step_command(step_v)
                 let tool = if !action.is_empty() {
                     action.clone()
                 } else if !step_kind.is_empty() {
@@ -864,6 +881,146 @@ pub fn mine_wal_files(paths: Vec<str>, min_support: u64 = 2) -> MineReport needs
         continue(i + 1)
     }
     finalize_report(table, counters, min_support)
+}
+
+priv fn compare_sequence_motif_entry(a: SequenceMotifEntry, b: SequenceMotifEntry) -> Ordering {
+    if a.count > b.count {
+        return .Less
+    }
+    if a.count < b.count {
+        return .Greater
+    }
+    if a.sequence < b.sequence {
+        return .Less
+    }
+    if a.sequence > b.sequence {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn join_window_sequence(sigs: Vec<str>, start: u64, window: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    loop (j: u64 = 0) {
+        if j >= window {
+            break
+        }
+        if j > 0 {
+            out.push_str(" -> ")
+        }
+        out.push_str(sigs[start + j])
+        continue(j + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Mine recurring multi-step command sequences (sliding window of length `window`)
+/// from JSONL trajectory `steps` arrays using a keyed `std.SecureMap`.
+/// Returns entries with `count >= min_support`, sorted by `count` desc then `sequence` asc.
+pub fn mine_trajectory_sequences(
+    content: str,
+    window: u64 = 2,
+    min_support: u64 = 2,
+) -> Vec<SequenceMotifEntry> needs { std.sys.Random } fails { std.sys.IoError } {
+    if window == 0 {
+        return Vec.new()
+    }
+    let table = std.SecureMap.new<str, u64>()?
+    let n = content.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && content.byte(line_end) != 10 {
+            line_end += 1
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+        let trim_end = line_end
+        if trim_end > line_start && content.byte(trim_end - 1) == 13 {
+            trim_end -= 1
+        }
+        if trim_end <= line_start {
+            continue
+        }
+        let slice: view str = content[line_start..trim_end]
+        let owned_raw = slice.to_owned()
+        let cleaned = strip_utf8_bom(owned_raw).trim()
+        if cleaned.is_empty() || cleaned.byte(0) != 123 {
+            continue
+        }
+        let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+            Option.Some(std.json.decode_secure_map<std.json.Value>(cleaned)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(root) = parsed_opt else {
+            continue
+        }
+        let .Some(steps_v) = root.get_view_str("steps") else {
+            continue
+        }
+        if !steps_v.is_array() {
+            continue
+        }
+        let sigs: Vec<str> = Vec.new()
+        let slen = steps_v.len()
+        loop (i: u64 = 0) {
+            if i >= slen {
+                break
+            }
+            if steps_v.at_view(i) is .Some(step_v) {
+                if step_v.is_object() {
+                    let cmd = extract_step_command(step_v)
+                    if !cmd.is_empty() {
+                        let sig = normalize_command(cmd)
+                        if !sig.is_empty() {
+                            sigs.push(sig)
+                        }
+                    }
+                }
+            }
+            continue(i + 1)
+        }
+        if sigs.len() < window {
+            continue
+        }
+        let last_start = sigs.len() - window
+        loop (start: u64 = 0) {
+            if start > last_start {
+                break
+            }
+            let seq_key = join_window_sequence(sigs, start, window)
+            if !seq_key.is_empty() {
+                let next_count = match table.get_view_str(seq_key) {
+                    .Some(c) => c + 1,
+                    .None => 1,
+                }
+                table.insert(seq_key.clone(), next_count)
+            }
+            continue(start + 1)
+        }
+    }
+    let entries: Vec<SequenceMotifEntry> = Vec.new()
+    let keys = table.keys_view()
+    let vals = table.values_view()
+    let klen = keys.len()
+    loop (i: u64 = 0) {
+        if i >= klen {
+            break
+        }
+        let cnt = vals[i]
+        if cnt >= min_support {
+            entries.push(SequenceMotifEntry {
+                sequence: keys[i].clone(),
+                count: cnt,
+                window,
+            })
+        }
+        continue(i + 1)
+    }
+    entries.sort_by(compare_sequence_motif_entry)
+    entries
 }
 
 /// Serialize a `MineReport` to canonical JSON.

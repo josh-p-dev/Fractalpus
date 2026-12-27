@@ -1,10 +1,8 @@
 """Supervisor cell: stall."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 import collections
 import json
 import os
@@ -24,6 +22,7 @@ from fractalpus.supervisor.common import (
     _default_brain_roots,
     _default_globs_may_overlap,
     _default_normalize_owned_glob,
+    _emit_supervisor_decision_effect,
     _is_finite_num,
     _load_shift_cards_map,
     _path_matches_glob,
@@ -417,17 +416,48 @@ def evaluate_stall_idle(
     now_ts: float,
     stall_seconds: float = DEFAULT_STALL_SECONDS,
     liveness: dict[str, Any] | None = None,
+    nonblocking: bool = False,
 ) -> dict[str, Any] | None:
     """Emit a typed `STALL_IDLE` event when IDLE beyond `stall_seconds` with no active descendants."""
     if conv_state != "IDLE":
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "not_idle"},
+            nonblocking=nonblocking,
+        )
         return None
     if isinstance(liveness, dict) and bool(liveness.get("busy")):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state, "busy": True},
+            after={"event": None, "reason": "liveness_busy"},
+            nonblocking=nonblocking,
+        )
         return None
     idle_for = float(now_ts) - float(last_progress_ts)
     threshold = max(0.0, float(stall_seconds))
     if idle_for < threshold:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=True,
+            before={"slot": slot, "cid": cid, "idle_seconds": round(idle_for, 3), "stall_seconds": threshold},
+            after={"event": None, "stalled": False},
+            nonblocking=nonblocking,
+        )
         return None
-    return build_supervisor_event(
+    evt = build_supervisor_event(
         EVENT_STALL_IDLE,
         slot=slot,
         conversation_id=cid,
@@ -438,6 +468,17 @@ def evaluate_stall_idle(
             "liveness": dict(liveness) if isinstance(liveness, dict) else {"busy": False},
         },
     )
+    _emit_supervisor_decision_effect(
+        module_name="stall",
+        action="evaluate_stall_idle",
+        consumer_id="supervisor.stall_idle_consumer",
+        activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+        effective=True,
+        before={"slot": slot, "cid": cid, "idle_seconds": round(idle_for, 3), "stall_seconds": threshold},
+        after={"event": EVENT_STALL_IDLE, "stalled": True, "idle_seconds": round(idle_for, 3)},
+        receipt_id=str(evt.get("event_id") or f"{EVENT_STALL_IDLE}:{slot}:{cid}"),
+    )
+    return evt
 
 
 def evaluate_stall_subtree(
@@ -452,18 +493,59 @@ def evaluate_stall_subtree(
     subtree_snapshot: dict[str, Any] | None = None,
     only_done: bool = False,
     subtree_bg_task_busy: bool = False,
+    nonblocking: bool = False,
 ) -> dict[str, Any] | None:
     """Emit a typed `STALL_SUBTREE` event when a busy subtree makes zero progress beyond `stall_seconds`."""
     if conv_state != "IDLE":
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "not_idle"},
+            nonblocking=nonblocking,
+        )
         return None
     live = liveness or {}
     if subtree_bg_task_busy or bool(live.get("background_task_busy")):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "bg_task_busy": True},
+            after={"event": None, "reason": "background_task_busy"},
+            nonblocking=nonblocking,
+        )
         return None
     if not (bool(live.get("children_busy")) or bool(live.get("swarm_busy"))):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "children_busy": False, "swarm_busy": False},
+            after={"event": None, "reason": "subtree_not_busy"},
+            nonblocking=nonblocking,
+        )
         return None
     idle_age_s = float(now_ts) - float(last_subtree_progress_ts)
     threshold = max(0.0, float(stall_seconds))
     if idle_age_s < threshold:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=True,
+            before={"slot": slot, "cid": cid, "idle_age_s": round(max(0.0, idle_age_s), 3), "stall_seconds": threshold},
+            after={"event": None, "stalled": False},
+            nonblocking=nonblocking,
+        )
         return None
 
     active_desc = list(live.get("active_descendants") or [])
@@ -483,7 +565,7 @@ def evaluate_stall_subtree(
     subtree_cids = list(snap.get("subtree_cids") or ([cid] + active_desc))
     liveness_reason = str(live.get("reason") or "")
 
-    return build_supervisor_event(
+    evt = build_supervisor_event(
         EVENT_STALL_SUBTREE,
         slot=slot,
         conversation_id=cid,
@@ -505,6 +587,17 @@ def evaluate_stall_subtree(
             "liveness_reason": liveness_reason,
         },
     )
+    _emit_supervisor_decision_effect(
+        module_name="stall",
+        action="evaluate_stall_subtree",
+        consumer_id="supervisor.stall_subtree_consumer",
+        activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+        effective=True,
+        before={"slot": slot, "cid": cid, "idle_age_s": round(max(0.0, idle_age_s), 3), "stall_seconds": threshold},
+        after={"event": EVENT_STALL_SUBTREE, "stalled": True, "offending_cid": offending_cid},
+        receipt_id=str(evt.get("event_id") or f"{EVENT_STALL_SUBTREE}:{slot}:{offending_cid}"),
+    )
+    return evt
 
 
 def evaluate_blast_quarantine(
@@ -538,6 +631,18 @@ def evaluate_blast_quarantine(
             clean_owned.append(norm_fn(s))
         except ValueError:
             invalid_globs.append(s)
+
+    if not clean_owned and not invalid_globs:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_blast_quarantine",
+            consumer_id="supervisor.blast_quarantine_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_blast_quarantine",
+            effective=False,
+            before={"slot": slot, "cid": cid, "owned_globs_count": 0},
+            after={"quarantined": False, "reason": "no_owned_globs"},
+        )
+        return None
 
     out_of_scope: list[str] = []
     if clean_owned:
@@ -582,6 +687,15 @@ def evaluate_blast_quarantine(
                         continue
 
     if not out_of_scope and not conflicting_globs and not invalid_globs:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_blast_quarantine",
+            consumer_id="supervisor.blast_quarantine_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_blast_quarantine",
+            effective=True,
+            before={"slot": slot, "cid": cid, "owned_globs_count": len(clean_owned), "touched_count": len(touched_files or [])},
+            after={"quarantined": False, "cut_globs": []},
+        )
         return None
 
     cut_globs: list[str] = sorted({
@@ -598,7 +712,7 @@ def evaluate_blast_quarantine(
     if invalid_globs:
         reasons.append(f"invalid_globs={len(invalid_globs)}")
 
-    return build_supervisor_event(
+    evt = build_supervisor_event(
         EVENT_BLAST_QUARANTINE,
         slot=slot,
         conversation_id=cid,
@@ -612,6 +726,17 @@ def evaluate_blast_quarantine(
             "cut_globs": cut_globs,
         },
     )
+    _emit_supervisor_decision_effect(
+        module_name="stall",
+        action="evaluate_blast_quarantine",
+        consumer_id="supervisor.blast_quarantine_consumer",
+        activation_mechanism="fractalpus.supervisor.stall:evaluate_blast_quarantine",
+        effective=True,
+        before={"slot": slot, "cid": cid, "owned_globs_count": len(clean_owned), "touched_count": len(touched_files or [])},
+        after={"quarantined": True, "cut_globs_count": len(cut_globs), "reasons": reasons},
+        receipt_id=str(evt.get("event_id") or f"{EVENT_BLAST_QUARANTINE}:{slot}:{cid}"),
+    )
+    return evt
 
 
 class RestartBudget:
@@ -662,7 +787,7 @@ def attempt_one_for_one_restart(
     slot = str(entry.get("slot") or "")
     old_cid = str(entry.get("conversation_id") or "")
     if not budget.can_restart(slot):
-        return build_supervisor_event(
+        evt = build_supervisor_event(
             EVENT_RESTART_EXHAUSTED,
             slot=slot,
             conversation_id=old_cid,
@@ -674,8 +799,19 @@ def attempt_one_for_one_restart(
                 "strategy": "one_for_one",
             },
         )
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="attempt_one_for_one_restart",
+            consumer_id="supervisor.restart_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:attempt_one_for_one_restart",
+            effective=False,
+            before={"slot": slot, "conversation_id": old_cid, "attempts": budget.count_for(slot)},
+            after={"event": EVENT_RESTART_EXHAUSTED, "reason": "budget_exhausted"},
+            receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_EXHAUSTED}:{slot}:{old_cid}"),
+        )
+        return evt
     if restart_fn is None:
-        return build_supervisor_event(
+        evt = build_supervisor_event(
             EVENT_RESTART_EXHAUSTED,
             slot=slot,
             conversation_id=old_cid,
@@ -688,10 +824,21 @@ def attempt_one_for_one_restart(
                 "missing_callback": True,
             },
         )
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="attempt_one_for_one_restart",
+            consumer_id="supervisor.restart_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:attempt_one_for_one_restart",
+            effective=False,
+            before={"slot": slot, "conversation_id": old_cid, "attempts": budget.count_for(slot)},
+            after={"event": EVENT_RESTART_EXHAUSTED, "reason": "missing_callback"},
+            receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_EXHAUSTED}:{slot}:{old_cid}"),
+        )
+        return evt
     try:
         new_cid = str(restart_fn(entry, reason) or "").strip()
     except Exception as exc:
-        return build_supervisor_event(
+        evt = build_supervisor_event(
             EVENT_RESTART_EXHAUSTED,
             slot=slot,
             conversation_id=old_cid,
@@ -704,8 +851,20 @@ def attempt_one_for_one_restart(
                 "error": str(exc),
             },
         )
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="attempt_one_for_one_restart",
+            consumer_id="supervisor.restart_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:attempt_one_for_one_restart",
+            effective=False,
+            before={"slot": slot, "conversation_id": old_cid, "attempts": budget.count_for(slot)},
+            after={"event": EVENT_RESTART_EXHAUSTED, "reason": "callback_error", "error": str(exc)},
+            receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_EXHAUSTED}:{slot}:{old_cid}"),
+            crash_count=1,
+        )
+        return evt
     if not new_cid:
-        return build_supervisor_event(
+        evt = build_supervisor_event(
             EVENT_RESTART_EXHAUSTED,
             slot=slot,
             conversation_id=old_cid,
@@ -717,16 +876,38 @@ def attempt_one_for_one_restart(
                 "strategy": "one_for_one",
             },
         )
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="attempt_one_for_one_restart",
+            consumer_id="supervisor.restart_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:attempt_one_for_one_restart",
+            effective=False,
+            before={"slot": slot, "conversation_id": old_cid, "attempts": budget.count_for(slot)},
+            after={"event": EVENT_RESTART_EXHAUSTED, "reason": "empty_new_cid"},
+            receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_EXHAUSTED}:{slot}:{old_cid}"),
+        )
+        return evt
     rec = budget.record_restart(slot, old_cid, new_cid, reason)
     prev = list(entry.get("previous_conversation_ids") or [])
     if old_cid:
         prev.append(old_cid)
     entry["previous_conversation_ids"] = prev
     entry["conversation_id"] = new_cid
-    return build_supervisor_event(
+    evt = build_supervisor_event(
         EVENT_RESTART_TRIGGERED,
         slot=slot,
         conversation_id=new_cid,
         detail=f"one_for_one restart {rec['attempt']}/{budget.max_restarts}: {old_cid} -> {new_cid} ({reason})",
         data={**rec, "strategy": "one_for_one"},
     )
+    _emit_supervisor_decision_effect(
+        module_name="stall",
+        action="attempt_one_for_one_restart",
+        consumer_id="supervisor.restart_consumer",
+        activation_mechanism="fractalpus.supervisor.stall:attempt_one_for_one_restart",
+        effective=True,
+        before={"slot": slot, "conversation_id": old_cid, "attempts": rec["attempt"] - 1},
+        after={"event": EVENT_RESTART_TRIGGERED, "conversation_id": new_cid, "attempts": rec["attempt"]},
+        receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_TRIGGERED}:{slot}:{new_cid}"),
+    )
+    return evt

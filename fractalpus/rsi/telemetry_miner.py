@@ -69,6 +69,78 @@ _CI_STATUS_FAIL_VALUES = frozenset({"fail", "failed", "red", "error", "failing"}
 _CI_STATUS_FAIL_PREFIXES = ("fail", "error")
 
 
+def _emit_rsi_decision_effect(
+    *,
+    organ_id: str,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _should_prune_dir(dirname: str) -> bool:
     lower = dirname.lower()
     return lower in _PRUNED_DIR_NAMES or lower.startswith("pytest-of-")
@@ -1120,6 +1192,25 @@ class TelemetryMiner:
 
         digest_input = "|".join(source_run_ids) + f":{len(records)}"
         bundle_id = "bundle_" + hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:12]
+
+        _emit_rsi_decision_effect(
+            organ_id="fractalpus.rsi.telemetry_miner",
+            surface="stop",
+            event="rsi.telemetry_miner.bottlenecks_mined",
+            consumer_id="fractalpus.rsi.daemon_and_loop_consumer",
+            activation_mechanism="fractalpus/rsi/telemetry_miner.py:TelemetryMiner.mine_run_dirs",
+            before=f"run_dirs={len(source_run_ids)}",
+            after=f"bundle={bundle_id}:records={len(records)}:bottlenecks={len(bottlenecks)}",
+            receipt_id=f"mine:{bundle_id}",
+            effective=bool(records or bottlenecks),
+            ops_dir=self.repo_root / ".ops" if self.repo_root is not None else None,
+            detail={
+                "bundle_id": bundle_id,
+                "run_dirs": len(source_run_ids),
+                "records": len(records),
+                "bottlenecks": len(bottlenecks),
+            },
+        )
 
         return TraceBundle(
             bundle_id=bundle_id,

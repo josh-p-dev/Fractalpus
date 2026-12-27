@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import os
 import pkgutil
 import sys
 import threading
@@ -170,19 +171,122 @@ def _accepts_skip_cmds(fn: Any) -> bool:
     return False
 
 
+def _emit_cli_cell_receipt(
+    organ_id: str,
+    *,
+    activation_mechanism: str,
+    summary: str,
+    detail_extra: dict[str, Any] | None = None,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open capability ledger receipt emitter for CLI cell registration and dispatch."""
+    try:
+        if (
+            ops_dir is None
+            and not os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+            and not (Path.cwd() / ".ops").is_dir()
+        ):
+            return None
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        decision_contract: dict[str, Any] = {
+            "producer_id": organ_id,
+            "consumer_id": "fractalpus.cli",
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        if effective:
+            decision_effect: dict[str, Any] | None = {
+                "claimed_state": "EFFECTIVE",
+                "behavioral_delta": {
+                    "changed": True,
+                    "certified_by": "fractalpus.cli",
+                    "summary": summary,
+                    **(detail_extra or {}),
+                },
+            }
+            detail: dict[str, Any] | None = None
+        else:
+            decision_effect = None
+            detail = {**(detail_extra or {}), "summary": summary}
+
+        receipt = record_organ_activation(
+            organ_id,
+            phase="cli",
+            invoked=True,
+            effective=effective,
+            detail=detail,
+            ops_dir=ops_dir,
+            provenance=provenance,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+        return receipt
+    except Exception:
+        return None
+
+
 def register_all_cli_cells(subparsers: Any, *, skip_cmds: set[str] | frozenset[str] | None = None) -> list[str]:
     """Invoke ``register_parser`` on all discovered CLI cell modules."""
     registered: list[str] = []
+    effective_count = 0
+    builtin_count = 0
+    dropin_count = 0
     skip_set = set(skip_cmds) if skip_cmds is not None else set()
     for mod in discover_cli_cells():
         fn = getattr(mod, "register_parser", None)
         if not callable(fn):
             continue
+        choices_obj = getattr(subparsers, "choices", None)
+        before_choices = set(choices_obj.keys()) if isinstance(choices_obj, dict) else None
         if _accepts_skip_cmds(fn):
             fn(subparsers, skip_set)
         else:
             fn(subparsers)
+        after_choices = set(choices_obj.keys()) if isinstance(choices_obj, dict) else None
         registered.append(mod.__name__)
+        if before_choices is not None and after_choices is not None:
+            added_cmds: list[str] | None = sorted(after_choices - before_choices)
+            if not added_cmds:
+                continue
+        else:
+            added_cmds = None
+        effective_count += 1
+        stem = mod.__name__.rsplit(".", 1)[-1]
+        is_builtin = stem in _SHIPPED_CLI_CELL_NAMES or stem in _BUILTIN_CLI_CELL_MODULES
+        if is_builtin:
+            builtin_count += 1
+        else:
+            dropin_count += 1
+        detail_extra: dict[str, Any] = {
+            "builtin": is_builtin,
+            "registered_index": len(registered) - 1,
+            "skipped_count": len(skip_set),
+        }
+        if added_cmds is not None:
+            detail_extra["added_cmds"] = added_cmds
+        _emit_cli_cell_receipt(
+            mod.__name__,
+            activation_mechanism="cli_cells.register_all_cli_cells",
+            summary=f"Registered CLI parser for {stem}",
+            detail_extra=detail_extra,
+            effective=True,
+        )
+    if effective_count:
+        _emit_cli_cell_receipt(
+            "fractalpus.commands.cli_cells",
+            activation_mechanism="cli_cells.register_all_cli_cells",
+            summary=f"Registered {effective_count} CLI cell parsers",
+            detail_extra={
+                "registered_count": effective_count,
+                "builtin_count": builtin_count,
+                "dropin_count": dropin_count,
+                "skipped_count": len(skip_set),
+            },
+            effective=True,
+        )
     return registered
 
 
@@ -194,7 +298,29 @@ def dispatch_cli_cells_passthrough(raw_argv: list[str]) -> int | None:
             continue
         result = fn(raw_argv)
         if result is not None:
-            return int(result)
+            exit_code = int(result)
+            stem = mod.__name__.rsplit(".", 1)[-1]
+            is_builtin = stem in _SHIPPED_CLI_CELL_NAMES or stem in _BUILTIN_CLI_CELL_MODULES
+            cmd = raw_argv[0] if raw_argv else ""
+            is_dry_run = "--dry-run" in raw_argv
+            is_help = "--help" in raw_argv or "-h" in raw_argv
+            provenance = "dry_run" if is_dry_run else "live_execution"
+            effective = exit_code == 0 and not is_dry_run and not is_help
+            _emit_cli_cell_receipt(
+                mod.__name__,
+                activation_mechanism="cli_cells.dispatch_cli_cells_passthrough",
+                summary=f"Dispatched passthrough command '{cmd}'",
+                detail_extra={
+                    "builtin": is_builtin,
+                    "command": cmd,
+                    "exit_code": exit_code,
+                    "dry_run": is_dry_run,
+                    "help": is_help,
+                },
+                effective=effective,
+                provenance=provenance,
+            )
+            return exit_code
     return None
 
 
@@ -218,6 +344,102 @@ def get_cli_cell_discovery_errors() -> list[dict[str, str]]:
     """Return a copy of recorded CLI cell discovery errors."""
     with _REGISTRY_LOCK:
         return [dict(entry) for entry in _DISCOVERY_ERRORS]
+
+
+_SHIPPED_CLI_CELL_NAMES: frozenset[str] = frozenset(
+    {
+        "contrib_ship_cell",
+        "doctor_caps_cell",
+        "doctor_checks_cell",
+        "init_cell",
+        "install_status_cell",
+        "jev_ci_peer_cell",
+        "ops_rsi_cell",
+        "passthrough_cell",
+        "team_cell",
+        "upgrade_cell",
+        "upgrade_github_cell",
+    }
+)
+
+_BUILTIN_CLI_CELL_MODULES: dict[str, types.ModuleType] = {}
+
+try:
+    from . import contrib_ship_cell
+
+    _BUILTIN_CLI_CELL_MODULES["contrib_ship_cell"] = contrib_ship_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.contrib_ship_cell", _exc, strict=False)
+
+try:
+    from . import doctor_caps_cell
+
+    _BUILTIN_CLI_CELL_MODULES["doctor_caps_cell"] = doctor_caps_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.doctor_caps_cell", _exc, strict=False)
+
+try:
+    from . import doctor_checks_cell
+
+    _BUILTIN_CLI_CELL_MODULES["doctor_checks_cell"] = doctor_checks_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.doctor_checks_cell", _exc, strict=False)
+
+try:
+    from . import init_cell
+
+    _BUILTIN_CLI_CELL_MODULES["init_cell"] = init_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.init_cell", _exc, strict=False)
+
+try:
+    from . import install_status_cell
+
+    _BUILTIN_CLI_CELL_MODULES["install_status_cell"] = install_status_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.install_status_cell", _exc, strict=False)
+
+try:
+    from . import jev_ci_peer_cell
+
+    _BUILTIN_CLI_CELL_MODULES["jev_ci_peer_cell"] = jev_ci_peer_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.jev_ci_peer_cell", _exc, strict=False)
+
+try:
+    from . import ops_rsi_cell
+
+    _BUILTIN_CLI_CELL_MODULES["ops_rsi_cell"] = ops_rsi_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.ops_rsi_cell", _exc, strict=False)
+
+try:
+    from . import passthrough_cell
+
+    _BUILTIN_CLI_CELL_MODULES["passthrough_cell"] = passthrough_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.passthrough_cell", _exc, strict=False)
+
+try:
+    from . import team_cell
+
+    _BUILTIN_CLI_CELL_MODULES["team_cell"] = team_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.team_cell", _exc, strict=False)
+
+try:
+    from . import upgrade_cell
+
+    _BUILTIN_CLI_CELL_MODULES["upgrade_cell"] = upgrade_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.upgrade_cell", _exc, strict=False)
+
+try:
+    from . import upgrade_github_cell
+
+    _BUILTIN_CLI_CELL_MODULES["upgrade_github_cell"] = upgrade_github_cell
+except Exception as _exc:
+    _record_discovery_error(f"{__name__}.upgrade_github_cell", _exc, strict=False)
 
 
 __all__ = [

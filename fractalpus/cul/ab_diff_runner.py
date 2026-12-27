@@ -45,6 +45,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -93,6 +94,61 @@ def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"Duplicate JSON key {key!r} is not allowed")
         obj[key] = value
     return obj
+
+
+def _emit_ab_diff_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.ab_diff_runner"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _extract_session_errors(events: Sequence[dict[str, Any]]) -> tuple[list[str], list[str]]:
@@ -465,7 +521,6 @@ def compare_tab_snapshots(
     cand_text_len = int(candidate.dom_state.get("text_length", 0) or 0)
     base_elems = int(baseline.dom_state.get("element_count", 0) or 0)
     cand_elems = int(candidate.dom_state.get("element_count", 0) or 0)
-    base_steps = baseline.dom_state.get("steps") or []
     cand_steps = candidate.dom_state.get("steps") or []
     step_failed = any(isinstance(s, dict) and s.get("ok") is False for s in cand_steps)
     dom_regressed = (
@@ -630,51 +685,86 @@ def compare_tab_snapshots(
     detected_verdict = "PASS" if not regressions else "FAIL"
 
     # Score blind assertions against detected checks/verdict without leaking expectations.
-    assertion_results: list[dict[str, Any]] = []
-    assertions_path: str | None = None
-    if assertions is not None:
-        assertions_path = assertions.get("path")
-        for entry in assertions.get("assertions", []):
-            expected = str(entry["expected_verdict"])
-            check_name = entry.get("check")
-            if check_name is not None:
-                if check_name not in checks:
-                    raise ValueError(
-                        f"Assertion {entry['id']!r} references unknown check {check_name!r}; "
-                        f"expected one of {sorted(_ALLOWED_CHECK_NAMES)}"
-                    )
-                actual = "PASS" if checks[check_name]["ok"] else "FAIL"
-            else:
-                actual = detected_verdict
-            passed = actual == expected
-            assertion_results.append(
-                {
-                    "id": entry["id"],
-                    "check": check_name,
-                    "expected_verdict": expected,
-                    "actual_verdict": actual,
-                    "passed": passed,
-                }
-            )
+    try:
+        assertion_results: list[dict[str, Any]] = []
+        assertions_path: str | None = None
+        if assertions is not None:
+            assertions_path = assertions.get("path")
+            for entry in assertions.get("assertions", []):
+                expected = str(entry["expected_verdict"])
+                check_name = entry.get("check")
+                if check_name is not None:
+                    if check_name not in checks:
+                        raise ValueError(
+                            f"Assertion {entry['id']!r} references unknown check {check_name!r}; "
+                            f"expected one of {sorted(_ALLOWED_CHECK_NAMES)}"
+                        )
+                    actual = "PASS" if checks[check_name]["ok"] else "FAIL"
+                else:
+                    actual = detected_verdict
+                passed = actual == expected
+                assertion_results.append(
+                    {
+                        "id": entry["id"],
+                        "check": check_name,
+                        "expected_verdict": expected,
+                        "actual_verdict": actual,
+                        "passed": passed,
+                    }
+                )
 
-    all_assertions_passed = all(r["passed"] for r in assertion_results)
-    final_verdict = "PASS" if (not regressions and all_assertions_passed) else "FAIL"
+        all_assertions_passed = all(r["passed"] for r in assertion_results)
+        final_verdict = "PASS" if (not regressions and all_assertions_passed) else "FAIL"
 
-    return ABDiffReceipt(
-        schema_version=SCHEMA_VERSION,
-        verdict=final_verdict,
-        ok=(final_verdict == "PASS"),
-        baseline_url=baseline.url,
-        candidate_url=candidate.url,
-        focus_stolen=total_focus_stolen,
-        checks=checks,
-        regressions=regressions,
-        assertions_applied=len(assertion_results),
-        assertions_path=assertions_path,
-        assertion_results=assertion_results,
-        baseline_snapshot=baseline,
-        candidate_snapshot=candidate,
+        receipt = ABDiffReceipt(
+            schema_version=SCHEMA_VERSION,
+            verdict=final_verdict,
+            ok=(final_verdict == "PASS"),
+            baseline_url=baseline.url,
+            candidate_url=candidate.url,
+            focus_stolen=total_focus_stolen,
+            checks=checks,
+            regressions=regressions,
+            assertions_applied=len(assertion_results),
+            assertions_path=assertions_path,
+            assertion_results=assertion_results,
+            baseline_snapshot=baseline,
+            candidate_snapshot=candidate,
+        )
+    except Exception:
+        _emit_ab_diff_decision_effect(
+            action="compare_tab_snapshots",
+            consumer_id="cul.ab_diff.verdict_consumer",
+            activation_mechanism="fractalpus/cul/ab_diff_runner.py:compare_tab_snapshots",
+            before="uncompared_snapshots",
+            after="comparison_error",
+            receipt_id=hashlib.sha256(
+                f"{baseline.url}|{candidate.url}|error".encode("utf-8")
+            ).hexdigest()[:12],
+            effective=False,
+            crashed=True,
+        )
+        raise
+
+    digest = hashlib.sha256(
+        f"{baseline.url}|{candidate.url}|{final_verdict}|{len(regressions)}".encode("utf-8")
+    ).hexdigest()[:12]
+    _emit_ab_diff_decision_effect(
+        action="compare_tab_snapshots",
+        consumer_id="cul.ab_diff.verdict_consumer",
+        activation_mechanism="fractalpus/cul/ab_diff_runner.py:compare_tab_snapshots",
+        before="uncompared_snapshots",
+        after=f"verdict:{final_verdict}",
+        receipt_id=f"ab_diff:{digest}",
+        effective=True,
+        detail={
+            "verdict": final_verdict,
+            "regressions": len(regressions),
+            "assertions_applied": len(assertion_results),
+            "focus_stolen": total_focus_stolen,
+        },
     )
+    return receipt
 
 
 async def _run_tab_journey(
@@ -1050,68 +1140,106 @@ async def run_ab_diff(
     jpeg_quality: int = 80,
 ) -> ABDiffReceipt:
     """Run a parallel 2-tab CDP A/B diff and return a structured receipt."""
-    validated_dir: Path | None = None
-    if screenshots_dir is not None:
-        from fractalpus.cul.visual_qa_runner import (
-            enforce_capture_ring_buffer,
-            validate_private_capture_path,
-            write_capture_metadata,
-        )
-
-        validated_dir = validate_private_capture_path(screenshots_dir)
-
-    assertions = load_blind_assertions(Path(assertions_path)) if assertions_path else None
-    journey = load_journey(Path(journey_path) if journey_path else None)
-
-    if runner is not None:
-        result = runner(
-            baseline_url,
-            candidate_url,
-            journey,
-            headless=headless,
-            timeout=timeout,
-        )
-        if asyncio.iscoroutine(result):
-            baseline_snap, candidate_snap = await result
-        else:
-            baseline_snap, candidate_snap = result
-    else:
-        baseline_snap, candidate_snap = await _run_live_two_tab(
-            baseline_url,
-            candidate_url,
-            journey,
-            headless=headless,
-            timeout=timeout,
-            screenshot_format=screenshot_format,
-            jpeg_quality=jpeg_quality,
-        )
-
-    if validated_dir is not None:
-        validated_dir.mkdir(parents=True, exist_ok=True)
-        fmt_is_jpeg = screenshot_format.lower() in {"jpeg", "jpg"}
-        for name, snap in (("baseline", baseline_snap), ("candidate", candidate_snap)):
-            raw = snap.screenshot_png_bytes
-            if not raw:
-                continue
-            if raw.startswith(b"\xff\xd8\xff"):
-                ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
-            elif raw.startswith(b"\x89PNG"):
-                ext, codec, qual = "png", "png", None
-            elif fmt_is_jpeg:
-                ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
-            else:
-                ext, codec, qual = "png", "png", None
-            out_path = validated_dir / f"{name}.{ext}"
-            out_path.write_bytes(raw)
-            write_capture_metadata(
-                out_path,
-                capture_root=validated_dir,
-                codec=codec,
-                quality=qual,
+    try:
+        validated_dir: Path | None = None
+        if screenshots_dir is not None:
+            from fractalpus.cul.visual_qa_runner import (
+                enforce_capture_ring_buffer,
+                validate_private_capture_path,
+                write_capture_metadata,
             )
-        enforce_capture_ring_buffer(validated_dir)
 
-    return compare_tab_snapshots(baseline_snap, candidate_snap, assertions=assertions)
+            validated_dir = validate_private_capture_path(screenshots_dir)
+
+        assertions = load_blind_assertions(Path(assertions_path)) if assertions_path else None
+        journey = load_journey(Path(journey_path) if journey_path else None)
+
+        if runner is not None:
+            result = runner(
+                baseline_url,
+                candidate_url,
+                journey,
+                headless=headless,
+                timeout=timeout,
+            )
+            if asyncio.iscoroutine(result):
+                baseline_snap, candidate_snap = await result
+            else:
+                baseline_snap, candidate_snap = result
+        else:
+            baseline_snap, candidate_snap = await _run_live_two_tab(
+                baseline_url,
+                candidate_url,
+                journey,
+                headless=headless,
+                timeout=timeout,
+                screenshot_format=screenshot_format,
+                jpeg_quality=jpeg_quality,
+            )
+
+        if validated_dir is not None:
+            validated_dir.mkdir(parents=True, exist_ok=True)
+            fmt_is_jpeg = screenshot_format.lower() in {"jpeg", "jpg"}
+            for name, snap in (("baseline", baseline_snap), ("candidate", candidate_snap)):
+                raw = snap.screenshot_png_bytes
+                if not raw:
+                    continue
+                if raw.startswith(b"\xff\xd8\xff"):
+                    ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
+                elif raw.startswith(b"\x89PNG"):
+                    ext, codec, qual = "png", "png", None
+                elif fmt_is_jpeg:
+                    ext, codec, qual = "jpg", "jpeg", int(jpeg_quality)
+                else:
+                    ext, codec, qual = "png", "png", None
+                out_path = validated_dir / f"{name}.{ext}"
+                out_path.write_bytes(raw)
+                write_capture_metadata(
+                    out_path,
+                    capture_root=validated_dir,
+                    codec=codec,
+                    quality=qual,
+                )
+            enforce_capture_ring_buffer(validated_dir)
+
+        receipt = compare_tab_snapshots(baseline_snap, candidate_snap, assertions=assertions)
+    except Exception:
+        _emit_ab_diff_decision_effect(
+            action="run_ab_diff",
+            consumer_id="cul.ab_diff.receipt_consumer",
+            activation_mechanism="fractalpus/cul/ab_diff_runner.py:run_ab_diff",
+            before="pending_ab_diff",
+            after="run_error",
+            receipt_id=hashlib.sha256(
+                f"{baseline_url}|{candidate_url}|error".encode("utf-8")
+            ).hexdigest()[:12],
+            effective=False,
+            crashed=True,
+        )
+        raise
+
+    digest = hashlib.sha256(
+        f"{baseline_url}|{candidate_url}|{receipt.verdict}|{len(receipt.regressions)}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:12]
+    _emit_ab_diff_decision_effect(
+        action="run_ab_diff",
+        consumer_id="cul.ab_diff.receipt_consumer",
+        activation_mechanism="fractalpus/cul/ab_diff_runner.py:run_ab_diff",
+        before="pending_ab_diff",
+        after=f"receipt:{receipt.verdict}",
+        receipt_id=f"ab_diff:{digest}",
+        effective=True,
+        detail={
+            "verdict": receipt.verdict,
+            "regressions": len(receipt.regressions),
+            "assertions_applied": receipt.assertions_applied,
+            "focus_stolen": receipt.focus_stolen,
+            "headless": bool(headless),
+        },
+    )
+    return receipt
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -1211,6 +1339,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception as exc:
+        _emit_ab_diff_decision_effect(
+            action="main",
+            consumer_id="cul.ab_diff.cli_output_consumer",
+            activation_mechanism="fractalpus/cul/ab_diff_runner.py:main",
+            before="cli_invoked",
+            after="cli_error",
+            receipt_id=hashlib.sha256(
+                f"{args.baseline_url}|{args.candidate_url}|cli_error".encode("utf-8")
+            ).hexdigest()[:12],
+            effective=False,
+            crashed=True,
+        )
         err_payload: dict[str, Any] = {
             "ok": False,
             "verdict": "FAIL",
@@ -1226,6 +1366,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(err_payload), file=sys.stderr)
         return 1
 
+    _emit_ab_diff_decision_effect(
+        action="main",
+        consumer_id="cul.ab_diff.cli_output_consumer",
+        activation_mechanism="fractalpus/cul/ab_diff_runner.py:main",
+        before="cli_invoked",
+        after=f"cli_verdict:{receipt.verdict}",
+        receipt_id=hashlib.sha256(
+            f"{args.baseline_url}|{args.candidate_url}|{receipt.verdict}".encode("utf-8")
+        ).hexdigest()[:12],
+        effective=True,
+        detail={
+            "verdict": receipt.verdict,
+            "regressions": len(receipt.regressions),
+            "output_written": bool(args.output),
+        },
+    )
     if args.json:
         print(json.dumps(payload, indent=2))
     else:

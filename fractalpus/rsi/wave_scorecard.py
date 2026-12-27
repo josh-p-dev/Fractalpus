@@ -408,6 +408,8 @@ def _compute_organ_effectiveness_kpi(
         ).strip()
         if not organ:
             continue
+        if organ in {"fractalpus.rsi.wave_scorecard", "rsi.wave_scorecard"}:
+            continue
         state = str(row.get("state") or "").strip().lower()
         if state in _NON_INVOCATION_STATES:
             known_organs.add(organ)
@@ -640,6 +642,78 @@ def _load_previous_scorecard(
     return None
 
 
+def _emit_rsi_decision_effect(
+    *,
+    organ_id: str,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: str | Path | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def compute_wave_scorecard(
     repo_root: str | Path,
     *,
@@ -653,6 +727,7 @@ def compute_wave_scorecard(
     smartscript_receipts: Sequence[Mapping[str, Any]] | None = None,
     mechanical_ops_receipts: Sequence[Mapping[str, Any]] | None = None,
     prev_scorecard: Mapping[str, Any] | None = None,
+    emit_ledger: bool = False,
 ) -> dict[str, Any]:
     """Compute the 6-KPI anti-theater Wave RSI Scorecard from receipts."""
     root = Path(repo_root)
@@ -710,7 +785,7 @@ def compute_wave_scorecard(
     kpi5 = _compute_reap_false_positive_kpi(eff_reaps, wave_id=eff_wave_id)
     kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech, wave_id=eff_wave_id)
 
-    return {
+    scorecard = {
         "schema_version": SCHEMA_VERSION,
         "wave_id": eff_wave_id,
         "computed_utc": _utc_now_iso(),
@@ -721,6 +796,8 @@ def compute_wave_scorecard(
         **kpi5,
         **kpi6,
     }
+    _ = emit_ledger
+    return scorecard
 
 
 def record_wave_scorecard(
@@ -737,12 +814,32 @@ def record_wave_scorecard(
         root,
         wave_id=wave_id,
         ops_dir=resolved_ops,
+        emit_ledger=False,
         **kwargs,
     )
     history_path = resolved_ops / "rsi" / "wave_scorecard.jsonl"
     latest_path = resolved_ops / "rsi" / "latest_wave_scorecard.json"
     _append_jsonl_atomic(history_path, scorecard)
     _atomic_write_json(latest_path, scorecard)
+    eff_wave_id = str(scorecard.get("wave_id") or wave_id or "wave-current").strip() or "wave-current"
+    _emit_rsi_decision_effect(
+        organ_id="fractalpus.rsi.wave_scorecard",
+        surface="stop",
+        event="rsi.wave_scorecard.recorded",
+        consumer_id="fractalpus.consolidation.sleep_engine_consumer",
+        activation_mechanism="fractalpus/rsi/wave_scorecard.py:record_wave_scorecard",
+        before=f"wave={eff_wave_id}:unrecorded",
+        after=f"recorded:live_eff={scorecard['live_effective_organs_count']}:unrealized={len(scorecard['unrealized_potential'])}",
+        receipt_id=f"scorecard:{eff_wave_id}:{scorecard['computed_utc']}",
+        effective=True,
+        ops_dir=resolved_ops,
+        detail={
+            "wave_id": eff_wave_id,
+            "live_invoked_organs_count": scorecard["live_invoked_organs_count"],
+            "live_effective_organs_count": scorecard["live_effective_organs_count"],
+            "unrealized_potential_count": len(scorecard["unrealized_potential"]),
+        },
+    )
     return scorecard, history_path, latest_path
 
 

@@ -15,14 +15,79 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import random
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from .allocator import ScoutTarget, VoIScoutAllocator, scan_repo_targets
+from fractalpus.voi_planner.token_accounting import (
+    get_voi_telemetry_provenance,
+    voi_telemetry_provenance,
+)
 
 RECEIPT_KIND = "deterministic_offline_parity"
+
+
+def _emit_benchmark_decision_effect(
+    *,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.voi_planner.benchmark"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_provenance = provenance or get_voi_telemetry_provenance()
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": "cli.status.voi_benchmark_consumer",
+        "activation_mechanism": "fractalpus.voi_planner.benchmark:run_voi_compute_benchmark",
+        "default_on": True,
+        "surface": "cli_status",
+        "event": "voi_planner.benchmark.compute_report_emitted",
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": eff_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase="cli_status:voi_planner.benchmark.compute_report_emitted",
+            invoked=True,
+            effective=bool(effective),
+            provenance=eff_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "surface": "cli_status",
+                "event": "voi_planner.benchmark.compute_report_emitted",
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -538,92 +603,107 @@ def run_voi_compute_benchmark(
     if num_tasks < 1:
         raise ValueError("num_tasks must be >= 1")
 
-    task_results: list[VoIBenchmarkTaskResult] = []
-    for idx in range(num_tasks):
-        spec = _TOPOLOGY_SPECS[idx % len(_TOPOLOGY_SPECS)]
-        rng = random.Random(seed + idx * 1009)
-        task_id = f"{idx + 1:02d}_{spec.slug}"
+    with voi_telemetry_provenance("synthetic_test"):
+        task_results: list[VoIBenchmarkTaskResult] = []
+        for idx in range(num_tasks):
+            spec = _TOPOLOGY_SPECS[idx % len(_TOPOLOGY_SPECS)]
+            rng = random.Random(seed + idx * 1009)
+            task_id = f"{idx + 1:02d}_{spec.slug}"
 
-        with tempfile.TemporaryDirectory(prefix=f"voi_bench_{spec.slug}_") as tmp_dir:
-            repo_root = Path(tmp_dir)
-            critical_ids = _write_scenario_repo(repo_root, spec, rng)
-            targets = scan_repo_targets(repo_root)
+            with tempfile.TemporaryDirectory(prefix=f"voi_bench_{spec.slug}_") as tmp_dir:
+                repo_root = Path(tmp_dir)
+                critical_ids = _write_scenario_repo(repo_root, spec, rng)
+                targets = scan_repo_targets(repo_root)
 
-        baseline_tokens = sum(t.estimated_tokens for t in targets)
-        baseline_scouted = {t.target_id for t in targets}
-        baseline_recall = (
-            len(baseline_scouted & critical_ids) / len(critical_ids)
-            if critical_ids
-            else 1.0
-        )
-
-        allocator = VoIScoutAllocator(
-            targets,
-            cost_per_1k_tokens=0.06,
-            cost_per_second=0.015,
-            use_jev=False,
-        )
-        oracle_fn = _make_oracle(critical_ids, rng)
-        loop_result = allocator.run_active_inference_loop(
-            oracle_fn,
-            critical_target_ids=sorted(critical_ids),
-        )
-        receipt = loop_result.stopping_receipt
-
-        voi_tokens = receipt.tokens_used
-        voi_scouted = set(loop_result.scouted_target_ids)
-        voi_recall = (
-            len(voi_scouted & critical_ids) / len(critical_ids)
-            if critical_ids
-            else 1.0
-        )
-        token_reduction_pct = (
-            ((baseline_tokens - voi_tokens) / baseline_tokens) * 100.0
-            if baseline_tokens > 0
-            else 0.0
-        )
-        recall_delta = voi_recall - baseline_recall
-
-        task_results.append(
-            VoIBenchmarkTaskResult(
-                task_id=task_id,
-                topology=spec.title,
-                num_files=len(targets),
-                num_critical_targets=len(critical_ids),
-                baseline_scouted_count=len(baseline_scouted),
-                voi_scouted_count=len(voi_scouted),
-                skipped_count=len(loop_result.skipped_target_ids),
-                baseline_tokens=baseline_tokens,
-                voi_tokens=voi_tokens,
-                token_reduction_pct=token_reduction_pct,
-                baseline_recall=baseline_recall,
-                voi_recall=voi_recall,
-                recall_delta=recall_delta,
-                stop_reason=receipt.stop_reason,
-                marginal_voi=receipt.marginal_voi,
-                scouting_cost=receipt.scouting_cost,
-                receipt_kind=receipt.receipt_kind,
+            baseline_tokens = sum(t.estimated_tokens for t in targets)
+            baseline_scouted = {t.target_id for t in targets}
+            baseline_recall = (
+                len(baseline_scouted & critical_ids) / len(critical_ids)
+                if critical_ids
+                else 1.0
             )
+
+            allocator = VoIScoutAllocator(
+                targets,
+                cost_per_1k_tokens=0.06,
+                cost_per_second=0.015,
+                use_jev=False,
+            )
+            oracle_fn = _make_oracle(critical_ids, rng)
+            loop_result = allocator.run_active_inference_loop(
+                oracle_fn,
+                critical_target_ids=sorted(critical_ids),
+            )
+            receipt = loop_result.stopping_receipt
+
+            voi_tokens = receipt.tokens_used
+            voi_scouted = set(loop_result.scouted_target_ids)
+            voi_recall = (
+                len(voi_scouted & critical_ids) / len(critical_ids)
+                if critical_ids
+                else 1.0
+            )
+            token_reduction_pct = (
+                ((baseline_tokens - voi_tokens) / baseline_tokens) * 100.0
+                if baseline_tokens > 0
+                else 0.0
+            )
+            recall_delta = voi_recall - baseline_recall
+
+            task_results.append(
+                VoIBenchmarkTaskResult(
+                    task_id=task_id,
+                    topology=spec.title,
+                    num_files=len(targets),
+                    num_critical_targets=len(critical_ids),
+                    baseline_scouted_count=len(baseline_scouted),
+                    voi_scouted_count=len(voi_scouted),
+                    skipped_count=len(loop_result.skipped_target_ids),
+                    baseline_tokens=baseline_tokens,
+                    voi_tokens=voi_tokens,
+                    token_reduction_pct=token_reduction_pct,
+                    baseline_recall=baseline_recall,
+                    voi_recall=voi_recall,
+                    recall_delta=recall_delta,
+                    stop_reason=receipt.stop_reason,
+                    marginal_voi=receipt.marginal_voi,
+                    scouting_cost=receipt.scouting_cost,
+                    receipt_kind=receipt.receipt_kind,
+                )
+            )
+
+        total_baseline_tokens = sum(t.baseline_tokens for t in task_results)
+        total_voi_tokens = sum(t.voi_tokens for t in task_results)
+        mean_token_reduction_pct = sum(t.token_reduction_pct for t in task_results) / len(task_results)
+        mean_baseline_recall = sum(t.baseline_recall for t in task_results) / len(task_results)
+        mean_voi_recall = sum(t.voi_recall for t in task_results) / len(task_results)
+        mean_recall_delta = sum(t.recall_delta for t in task_results) / len(task_results)
+        min_recall_delta = min(t.recall_delta for t in task_results)
+
+        report = VoIBenchmarkReport(
+            num_tasks=len(task_results),
+            seed=seed,
+            tasks=task_results,
+            mean_token_reduction_pct=mean_token_reduction_pct,
+            mean_recall_delta=mean_recall_delta,
+            min_recall_delta=min_recall_delta,
+            mean_baseline_recall=mean_baseline_recall,
+            mean_voi_recall=mean_voi_recall,
+            total_baseline_tokens=total_baseline_tokens,
+            total_voi_tokens=total_voi_tokens,
+            receipt_kind=RECEIPT_KIND,
         )
-
-    total_baseline_tokens = sum(t.baseline_tokens for t in task_results)
-    total_voi_tokens = sum(t.voi_tokens for t in task_results)
-    mean_token_reduction_pct = sum(t.token_reduction_pct for t in task_results) / len(task_results)
-    mean_baseline_recall = sum(t.baseline_recall for t in task_results) / len(task_results)
-    mean_voi_recall = sum(t.voi_recall for t in task_results) / len(task_results)
-    mean_recall_delta = sum(t.recall_delta for t in task_results) / len(task_results)
-    min_recall_delta = min(t.recall_delta for t in task_results)
-
-    return VoIBenchmarkReport(
-        num_tasks=len(task_results),
-        seed=seed,
-        tasks=task_results,
-        mean_token_reduction_pct=mean_token_reduction_pct,
-        mean_recall_delta=mean_recall_delta,
-        min_recall_delta=min_recall_delta,
-        mean_baseline_recall=mean_baseline_recall,
-        mean_voi_recall=mean_voi_recall,
-        total_baseline_tokens=total_baseline_tokens,
-        total_voi_tokens=total_voi_tokens,
-        receipt_kind=RECEIPT_KIND,
-    )
+        _emit_benchmark_decision_effect(
+            before="benchmark_pending",
+            after=f"report_emitted:tasks={len(task_results)}:reduction_pct={mean_token_reduction_pct:.2f}",
+            receipt_id=f"voi_bench:seed={seed}:tasks={len(task_results)}",
+            effective=True,
+            detail={
+                "num_tasks": len(task_results),
+                "seed": seed,
+                "mean_reduction_pct": round(mean_token_reduction_pct, 4),
+                "mean_recall_delta": round(mean_recall_delta, 6),
+                "receipt_kind": RECEIPT_KIND,
+            },
+        )
+    return report

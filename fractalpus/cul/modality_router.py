@@ -6,10 +6,12 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
 import inspect
 import json
 import logging
 import math
+import os
 import threading
 import time
 from enum import IntEnum
@@ -73,7 +75,28 @@ __all__ = [
     "build_ghost_hands_facade",
 ]
 
-JEV_MODEL_ID = "jev-1.16.0"
+def _resolve_jev_model_id() -> str:
+    """Resolve the hosted Jev model slug from scripts.config_loader SSOT."""
+    try:
+        from scripts import config_loader as cfg_mod
+
+        slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        for cfg_name in ("DEFAULT_CONFIG", "_FALLBACK_DEFAULTS"):
+            default_cfg = getattr(cfg_mod, cfg_name, None)
+            if isinstance(default_cfg, Mapping):
+                jev_cfg = default_cfg.get("jev")
+                if isinstance(jev_cfg, Mapping):
+                    model = jev_cfg.get("model")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
+JEV_MODEL_ID = _resolve_jev_model_id()
 JEV_STD_2027_INPUT_USD_PER_1M_TOKENS = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 JEV_TEXT_CALL_COST_USD = 0.000032
@@ -92,6 +115,61 @@ def estimate_jev_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
     return float(cost)
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_modality_router_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Any | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.modality_router"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul_modality:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 _STICKY_AUTH_FLAGS: tuple[str, ...] = (
     "challenge_detected",
@@ -355,7 +433,13 @@ class CulRouteResult:
 
     @property
     def success(self) -> bool:
-        return self.error is None and self.selected_tier is not None
+        if self.error is not None or self.selected_tier is None:
+            return False
+        if isinstance(self.value, dict) and (
+            self.value.get("ok") is False or bool(self.value.get("abstained", False))
+        ):
+            return False
+        return True
 
     @property
     def attempts(self) -> int:
@@ -502,6 +586,107 @@ class CulModalityRouter:
         _prechecked_policy: bool = False,
     ) -> CulRouteResult:
         """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
+        consumer_id = "fractalpus.cul.ghost_hands.modality_consumer"
+        activation_mechanism = "fractalpus/cul/ghost_hands.py:act_universal"
+        norm_surface = surface or "browser"
+        raw_q = "" if query is None else str(query)
+        q_hash = hashlib.sha256(raw_q.encode("utf-8", errors="replace")).hexdigest()[:12]
+        before = f"unrouted:{norm_surface}:len={len(raw_q)}:sha={q_hash}"
+        try:
+            res = self._route_impl(
+                query,
+                app_origin=app_origin,
+                route_pattern=route_pattern,
+                viewport_hash=viewport_hash,
+                worker_id=worker_id,
+                params=params,
+                min_confidence=min_confidence,
+                allow_free_tiers=allow_free_tiers,
+                allow_vision=allow_vision,
+                estimated_cost_usd=estimated_cost_usd,
+                lease_ttl_sec=lease_ttl_sec,
+                action=action,
+                surface=surface,
+                _prechecked_policy=_prechecked_policy,
+            )
+        except Exception as exc:
+            expected_gate = isinstance(
+                exc,
+                (
+                    AuthGateError,
+                    BudgetExhaustedError,
+                    PermissionDeniedError,
+                    TerminalUIError,
+                ),
+            )
+            _emit_modality_router_decision_effect(
+                action="route",
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=f"raised:{type(exc).__name__}",
+                receipt_id=f"route_err:{type(exc).__name__}:{time.time_ns()}",
+                effective=False,
+                crashed=not expected_gate,
+                detail={
+                    "error_type": type(exc).__name__,
+                    "expected_gate": expected_gate,
+                    "surface": norm_surface,
+                    "query_len": len(raw_q),
+                    "query_sha256_prefix": q_hash,
+                },
+            )
+            raise
+
+        eff = bool(res.success and res.selected_tier is not None)
+        tier_name = (
+            res.selected_tier.name if res.selected_tier is not None else "none"
+        )
+        after = (
+            f"tier:{tier_name}"
+            if eff
+            else f"unmatched:{type(res.error).__name__ if res.error else 'none'}"
+        )
+        _emit_modality_router_decision_effect(
+            action="route",
+            consumer_id=consumer_id,
+            activation_mechanism=activation_mechanism,
+            before=before,
+            after=after,
+            receipt_id=f"route:{tier_name}:{res.stats.attempts}:{time.time_ns()}",
+            effective=eff,
+            crashed=False,
+            detail={
+                "selected_tier": tier_name,
+                "attempts": res.stats.attempts,
+                "engine_tier": res.stats.engine_tier,
+                "demoted_to_cli_fs": bool(res.stats.demoted_to_cli_fs),
+                "surface": norm_surface,
+                "query_len": len(raw_q),
+                "query_sha256_prefix": q_hash,
+            },
+        )
+        return res
+
+    def _route_impl(
+        self,
+        query: str,
+        *,
+        app_origin: str,
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        worker_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        min_confidence: float | None = None,
+        allow_free_tiers: bool = True,
+        allow_vision: bool = True,
+        estimated_cost_usd: float | None = None,
+        lease_ttl_sec: float = 30.0,
+        action: str | None = None,
+        surface: str = "browser",
+        _prechecked_policy: bool = False,
+    ) -> CulRouteResult:
+        """Internal routing implementation wrapped by :meth:`route`."""
         stats = CulRouteStats()
         self._set_last_stats(stats)
 
@@ -1022,7 +1207,9 @@ class CulModalityRouter:
                 raise
             else:
                 abstained = isinstance(value, dict) and bool(value.get("abstained", False))
-                if not abstained:
+                explicit_ok_false = isinstance(value, dict) and value.get("ok") is False
+                vision_unsuccessful = abstained or explicit_ok_false
+                if not vision_unsuccessful:
                     stats.selected_tier = CulTier.VISION_FALLBACK
                 reported_cost = cost
                 if isinstance(value, dict):
@@ -1038,7 +1225,7 @@ class CulModalityRouter:
                     if (
                         self.enable_tier0_writeback
                         and not value.get("cache_written", False)
-                        and not value.get("abstained", False)
+                        and not vision_unsuccessful
                         and (value.get("tier0_writeback", False) or self.vision_pyramid is not None)
                     ):
                         bbox = value.get("bbox")
@@ -1102,7 +1289,7 @@ class CulModalityRouter:
 
                 stats.estimated_cost_usd = reported_cost
                 return CulRouteResult(
-                    selected_tier=None if abstained else CulTier.VISION_FALLBACK,
+                    selected_tier=None if vision_unsuccessful else CulTier.VISION_FALLBACK,
                     value=value,
                     stats=stats,
                     element_hit=None,

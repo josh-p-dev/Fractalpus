@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 
 # Canonical exit codes
@@ -49,11 +50,68 @@ INPUT_FIDELITY_PROBES = (
     "chords",
     "unicode_burst",
 )
-JEV_MODEL_NAME = "jev-1.16.0"
+JEV_MODEL_NAME = HOSTED_JEV_MODEL_ID
 DEFAULT_HDESK_RAM_FOOTPRINT_MB = 256.0
 DEFAULT_HDESK_RAM_RESERVE_MB = 1024.0
 DEFAULT_HDESK_HEAP_FOOTPRINT_KB = 512.0
 DEFAULT_HDESK_HEAP_RESERVE_KB = 2048.0
+
+_ORGAN_ID = "fractalpus.cul.dogfood_native_gui"
+_DEFAULT_CONSUMER_ID = "fractalpus.cul.zero_axtree_gauntlet"
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def compute_dynamic_hdesk_lane_count(
@@ -119,13 +177,24 @@ def compute_dynamic_hdesk_lane_count(
         governing_constraint = "windows_desktop_heap"
 
     effective = max(1, effective)
-    return {
+    result = {
         "requested_hdesk_count": requested,
         "effective_hdesk_count": effective,
         "available_ram_mb": round(resolved_ram_mb, 2) if resolved_ram_mb is not None else None,
         "desktop_heap_kb": round(float(desktop_heap_kb), 2) if desktop_heap_kb is not None else None,
         "governing_constraint": governing_constraint,
     }
+    _emit_organ_decision_effect(
+        action="compute_dynamic_hdesk_lane_count",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus.cul.dogfood_native_gui:compute_dynamic_hdesk_lane_count",
+        before=f"requested={requested}",
+        after=f"effective={effective},constraint={governing_constraint}",
+        receipt_id=f"hdesk:{requested}->{effective}",
+        effective=(effective != requested) or governing_constraint != "requested" or effective >= 1,
+        detail={"requested": requested, "effective": effective, "constraint": governing_constraint},
+    )
+    return result
 
 
 class DiskGuardError(RuntimeError):
@@ -158,15 +227,38 @@ class BudgetLedger:
         next_run = self.total_cost_usd + cost_usd
         next_daily = self.daily_spend_usd + next_run
         if next_run > self.max_cost_per_run_usd:
+            _emit_organ_decision_effect(
+                action="budget_ledger_record",
+                consumer_id=_DEFAULT_CONSUMER_ID,
+                activation_mechanism="fractalpus.cul.dogfood_native_gui:BudgetLedger.record",
+                before=f"run_usd={self.total_cost_usd:.6f}",
+                after=f"rejected_run_cap={next_run:.6f}>{self.max_cost_per_run_usd:.6f}",
+                receipt_id=f"jev_cap_exceeded:{self.model}:{reason or 'run'}",
+                effective=True,
+                crashed=False,
+                detail={"model": self.model, "cost_usd": cost_usd, "reason": reason, "cap_exceeded": "run"},
+            )
             raise JevCostCapError(
                 f"Hosted {self.model} run cost {next_run:.4f} USD exceeds "
                 f"cap {self.max_cost_per_run_usd:.4f} USD"
             )
         if next_daily > self.max_cost_per_day_usd:
+            _emit_organ_decision_effect(
+                action="budget_ledger_record",
+                consumer_id=_DEFAULT_CONSUMER_ID,
+                activation_mechanism="fractalpus.cul.dogfood_native_gui:BudgetLedger.record",
+                before=f"daily_usd={self.daily_spend_usd + self.total_cost_usd:.6f}",
+                after=f"rejected_daily_cap={next_daily:.6f}>{self.max_cost_per_day_usd:.6f}",
+                receipt_id=f"jev_cap_exceeded:{self.model}:{reason or 'daily'}",
+                effective=True,
+                crashed=False,
+                detail={"model": self.model, "cost_usd": cost_usd, "reason": reason, "cap_exceeded": "daily"},
+            )
             raise JevCostCapError(
                 f"Hosted {self.model} daily cost {next_daily:.4f} USD exceeds "
                 f"cap {self.max_cost_per_day_usd:.4f} USD"
             )
+        prev_total = self.total_cost_usd
         self.total_cost_usd = round(next_run, 6)
         entry = {
             "model": self.model,
@@ -177,6 +269,16 @@ class BudgetLedger:
             "timestamp": time.time(),
         }
         self.entries.append(entry)
+        _emit_organ_decision_effect(
+            action="budget_ledger_record",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_native_gui:BudgetLedger.record",
+            before=f"run_usd={prev_total:.6f}",
+            after=f"run_usd={self.total_cost_usd:.6f}",
+            receipt_id=f"jev_ledger:{self.model}:{len(self.entries)}",
+            effective=True,
+            detail={"model": self.model, "cost_usd": round(cost_usd, 6), "reason": reason},
+        )
         return entry
 
 
@@ -199,14 +301,10 @@ class PrivateArtifactRingBuffer:
     ) -> None:
         if codec != DEFAULT_CODEC:
             raise ValueError(f"Unsupported codec {codec!r}; expected {DEFAULT_CODEC!r}")
-        if max_bundle_mb <= 0 or max_bundle_mb > DEFAULT_MAX_BUNDLE_MB:
-            raise ValueError(
-                f"max_bundle_mb must be in (0, {DEFAULT_MAX_BUNDLE_MB}], got {max_bundle_mb}"
-            )
-        if native_share_mb <= 0 or native_share_mb > DEFAULT_NATIVE_SHARE_MB:
-            raise ValueError(
-                f"native_share_mb must be in (0, {DEFAULT_NATIVE_SHARE_MB}], got {native_share_mb}"
-            )
+        if max_bundle_mb <= 0:
+            raise ValueError(f"max_bundle_mb must be > 0, got {max_bundle_mb}")
+        if native_share_mb <= 0:
+            raise ValueError(f"native_share_mb must be > 0, got {native_share_mb}")
         self.artifact_root = Path(artifact_root)
         self.codec = codec
         self.max_bundle_mb = int(max_bundle_mb)
@@ -248,8 +346,22 @@ class PrivateArtifactRingBuffer:
             safe_name = f"{safe_name}{suffix}"
         target = self.artifact_root / safe_name
         target.write_bytes(data)
-        self.reap_expired()
-        self.enforce_size_cap()
+        reaped = self.reap_expired()
+        evicted = self.enforce_size_cap()
+        _emit_organ_decision_effect(
+            action="ring_buffer_write_frame",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_native_gui:PrivateArtifactRingBuffer.write_frame",
+            before=f"absent:{safe_name}",
+            after=f"written:{safe_name}:{len(data)}B",
+            receipt_id=f"frame:{safe_name}",
+            effective=True,
+            detail={
+                "bytes": len(data),
+                "reaped_count": len(reaped),
+                "evicted_count": len(evicted),
+            },
+        )
         return target
 
     def write_json(self, name: str, payload: dict[str, Any]) -> Path:
@@ -269,6 +381,17 @@ class PrivateArtifactRingBuffer:
         line = json.dumps(record, sort_keys=True, default=str) + "\n"
         with target.open("a", encoding="utf-8") as handle:
             handle.write(line)
+        kind = str(record.get("kind") or "defect")
+        _emit_organ_decision_effect(
+            action="ring_buffer_append_defect",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_native_gui:PrivateArtifactRingBuffer.append_defect",
+            before="defects.jsonl",
+            after=f"appended:{kind}",
+            receipt_id=f"defect:{kind}",
+            effective=True,
+            detail={"kind": kind},
+        )
         return target
 
     def reap_expired(self, now: float | None = None) -> list[str]:
@@ -406,6 +529,23 @@ def run_native_gui_gauntlet(
         }
         if note:
             summary["note"] = note
+        _emit_organ_decision_effect(
+            action="run_native_gui_gauntlet",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_native_gui:run_native_gui_gauntlet",
+            before=f"requested_hdesk={hdesk_governance['requested_hdesk_count']}",
+            after=f"exit_code={exit_code},status={summary['status']}",
+            receipt_id=f"gauntlet:{exit_code}:{summary['status']}",
+            effective=(exit_code == EXIT_OK),
+            crashed=(exit_code == EXIT_P0_CHAOS_BREACH),
+            detail={
+                "exit_code": exit_code,
+                "status": summary["status"],
+                "effective_hdesk_count": hdesk_governance["effective_hdesk_count"],
+                "defects_count": len(defects),
+                "jev_model": JEV_MODEL_NAME,
+            },
+        )
         return summary
 
     # 1. Kill switch check

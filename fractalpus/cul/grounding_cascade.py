@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -183,6 +184,63 @@ class GroundingReceipt:
             redacted_regions_count=int(data.get("redacted_regions_count", 0)),
             candidate_count=int(data.get("candidate_count", 0)),
         )
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    latency_ms: float = 0.0,
+    ops_dir: Any = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.grounding_cascade"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            latency_ms=float(latency_ms),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -453,17 +511,33 @@ def resolve_tier0_axtree(
 ) -> GroundingReceipt:
     """Resolve ``target`` against the accessibility tree in ``<15ms`` at ``$0``."""
     t0 = time.perf_counter()
+
+    def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
+        _emit_organ_decision_effect(
+            action="resolve_tier0_axtree",
+            consumer_id="cul.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier0_axtree",
+            before="target_unresolved",
+            after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
+            receipt_id=f"tier0:{target.target_id}",
+            effective=receipt.hit,
+            latency_ms=receipt.latency_ms,
+        )
+        return receipt
+
     if not ax_nodes:
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_0_AXTREE,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="axtree_empty",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=0,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_0_AXTREE,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="axtree_empty",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=0,
+            )
         )
 
     want_role = _norm_token(target.role)
@@ -472,15 +546,17 @@ def resolve_tier0_axtree(
 
     if not want_role and not want_name and not want_path:
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_0_AXTREE,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="axtree_selector_miss",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=len(ax_nodes),
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_0_AXTREE,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="axtree_selector_miss",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=len(ax_nodes),
+            )
         )
 
     best_node: AXNode | None = None
@@ -515,27 +591,31 @@ def resolve_tier0_axtree(
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
     if best_node is None:
-        return GroundingReceipt(
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_0_AXTREE,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="axtree_selector_miss",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=len(ax_nodes),
+            )
+        )
+
+    return _emit_and_return(
+        GroundingReceipt(
             tier_used=TIER_0_AXTREE,
             latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="axtree_selector_miss",
+            hit=True,
+            confidence=best_conf,
+            bbox=best_node.bbox,
+            center=_bbox_center(best_node.bbox),
             cost_usd_est=0.0,
             execution_kind=EXECUTION_KIND_LOCAL,
             candidate_count=len(ax_nodes),
         )
-
-    return GroundingReceipt(
-        tier_used=TIER_0_AXTREE,
-        latency_ms=latency_ms,
-        hit=True,
-        confidence=best_conf,
-        bbox=best_node.bbox,
-        center=_bbox_center(best_node.bbox),
-        cost_usd_est=0.0,
-        execution_kind=EXECUTION_KIND_LOCAL,
-        candidate_count=len(ax_nodes),
     )
 
 
@@ -556,9 +636,20 @@ def parse_dense_ui_regions(
     groups connected components into bounding boxes, applies IoU NMS, and
     attaches 64-bit dHash + relative layout geometry + ``kind_hint``.
     """
+    t0 = time.perf_counter()
     width, height, rgb = decode_image_rgb(image_bytes)
     n_px = width * height
     if n_px == 0:
+        _emit_organ_decision_effect(
+            action="parse_dense_ui_regions",
+            consumer_id="cul.grounding_cascade.visual_matcher",
+            activation_mechanism="fractalpus/cul/grounding_cascade.py:parse_dense_ui_regions",
+            before="raw_image_bytes",
+            after="regions:0",
+            receipt_id="parse_regions:0",
+            effective=False,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
         return []
 
     gray = bytearray(n_px)
@@ -690,6 +781,16 @@ def parse_dense_ui_regions(
                 kind_hint=_classify_region_kind(w, h, width, height),
             )
         )
+    _emit_organ_decision_effect(
+        action="parse_dense_ui_regions",
+        consumer_id="cul.grounding_cascade.visual_matcher",
+        activation_mechanism="fractalpus/cul/grounding_cascade.py:parse_dense_ui_regions",
+        before="raw_image_bytes",
+        after=f"regions:{len(candidates)}",
+        receipt_id=f"parse_regions:{len(candidates)}",
+        effective=bool(candidates),
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+    )
     return candidates
 
 
@@ -703,18 +804,34 @@ def resolve_tier1_visual_local(
 ) -> GroundingReceipt:
     """Match ``target`` locally at ``$0`` using dHash, box shape, and layout geometry."""
     t0 = time.perf_counter()
+
+    def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
+        _emit_organ_decision_effect(
+            action="resolve_tier1_visual_local",
+            consumer_id="cul.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier1_visual_local",
+            before="target_unresolved",
+            after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
+            receipt_id=f"tier1:{target.target_id}",
+            effective=receipt.hit,
+            latency_ms=receipt.latency_ms,
+        )
+        return receipt
+
     if candidates is None:
         if not image_bytes:
             latency_ms = (time.perf_counter() - t0) * 1000.0
-            return GroundingReceipt(
-                tier_used=TIER_1_VISUAL_LOCAL,
-                latency_ms=latency_ms,
-                hit=False,
-                confidence=0.0,
-                fallback_reason="no_image_bytes",
-                cost_usd_est=0.0,
-                execution_kind=EXECUTION_KIND_LOCAL,
-                candidate_count=0,
+            return _emit_and_return(
+                GroundingReceipt(
+                    tier_used=TIER_1_VISUAL_LOCAL,
+                    latency_ms=latency_ms,
+                    hit=False,
+                    confidence=0.0,
+                    fallback_reason="no_image_bytes",
+                    cost_usd_est=0.0,
+                    execution_kind=EXECUTION_KIND_LOCAL,
+                    candidate_count=0,
+                )
             )
         resolved_candidates = parse_dense_ui_regions(image_bytes)
     else:
@@ -722,15 +839,17 @@ def resolve_tier1_visual_local(
 
     if not resolved_candidates:
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_1_VISUAL_LOCAL,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="no_visual_candidates",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=0,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_1_VISUAL_LOCAL,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="no_visual_candidates",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=0,
+            )
         )
 
     has_dhash = target.expected_dhash is not None
@@ -738,15 +857,17 @@ def resolve_tier1_visual_local(
     has_bbox = target.expected_bbox is not None and _valid_bbox(target.expected_bbox)
     if not (has_dhash or has_anchor or has_bbox):
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_1_VISUAL_LOCAL,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="no_visual_signature",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=len(resolved_candidates),
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_1_VISUAL_LOCAL,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="no_visual_signature",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=len(resolved_candidates),
+            )
         )
 
     best_candidate: VisualRegionCandidate | None = None
@@ -796,39 +917,45 @@ def resolve_tier1_visual_local(
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
     if best_candidate is None or not any_within_hamming:
-        return GroundingReceipt(
-            tier_used=TIER_1_VISUAL_LOCAL,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="visual_hamming_exceeded",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=len(resolved_candidates),
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_1_VISUAL_LOCAL,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="visual_hamming_exceeded",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=len(resolved_candidates),
+            )
         )
 
     if best_score < min_confidence:
-        return GroundingReceipt(
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_1_VISUAL_LOCAL,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=round(best_score, 4),
+                fallback_reason="visual_match_below_threshold",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=len(resolved_candidates),
+            )
+        )
+
+    return _emit_and_return(
+        GroundingReceipt(
             tier_used=TIER_1_VISUAL_LOCAL,
             latency_ms=latency_ms,
-            hit=False,
+            hit=True,
             confidence=round(best_score, 4),
-            fallback_reason="visual_match_below_threshold",
+            bbox=best_candidate.bbox,
+            center=best_candidate.center,
             cost_usd_est=0.0,
             execution_kind=EXECUTION_KIND_LOCAL,
             candidate_count=len(resolved_candidates),
         )
-
-    return GroundingReceipt(
-        tier_used=TIER_1_VISUAL_LOCAL,
-        latency_ms=latency_ms,
-        hit=True,
-        confidence=round(best_score, 4),
-        bbox=best_candidate.bbox,
-        center=best_candidate.center,
-        cost_usd_est=0.0,
-        execution_kind=EXECUTION_KIND_LOCAL,
-        candidate_count=len(resolved_candidates),
     )
 
 
@@ -870,17 +997,33 @@ def resolve_tier1_5_som_zoom(
     ``execution_kind`` honestly (``local_zero_cost`` vs ``hosted_api``).
     """
     t0 = time.perf_counter()
+
+    def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
+        _emit_organ_decision_effect(
+            action="resolve_tier1_5_som_zoom",
+            consumer_id="cul.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier1_5_som_zoom",
+            before="target_unresolved",
+            after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
+            receipt_id=receipt.jev_call_id or f"tier1_5:{target.target_id}",
+            effective=receipt.hit,
+            latency_ms=receipt.latency_ms,
+        )
+        return receipt
+
     if not image_bytes:
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_1_5_SOM_ZOOM,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="no_image_bytes",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_LOCAL,
-            candidate_count=0,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_1_5_SOM_ZOOM,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="no_image_bytes",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                candidate_count=0,
+            )
         )
 
     # Normalize non-PNG (e.g. BMP) inputs with #000000 redaction before SoM overlay.
@@ -930,20 +1073,22 @@ def resolve_tier1_5_som_zoom(
     )
     fallback_reason = None if accepted else (som_res.fallback_reason or "som_zoom_below_threshold")
 
-    return GroundingReceipt(
-        tier_used=TIER_1_5_SOM_ZOOM,
-        latency_ms=latency_ms,
-        hit=accepted,
-        confidence=round(float(som_res.confidence), 4),
-        bbox=som_res.bbox_px if accepted else None,
-        center=som_res.click_xy if accepted else None,
-        fallback_reason=fallback_reason,
-        jev_call_id=som_res.jev_call_id if is_hosted else None,
-        cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
-        execution_kind=som_res.execution_kind,
-        model_id=som_res.model_id if is_hosted else None,
-        redacted_regions_count=redacted_count,
-        candidate_count=candidate_count,
+    return _emit_and_return(
+        GroundingReceipt(
+            tier_used=TIER_1_5_SOM_ZOOM,
+            latency_ms=latency_ms,
+            hit=accepted,
+            confidence=round(float(som_res.confidence), 4),
+            bbox=som_res.bbox_px if accepted else None,
+            center=som_res.click_xy if accepted else None,
+            fallback_reason=fallback_reason,
+            jev_call_id=som_res.jev_call_id if is_hosted else None,
+            cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
+            execution_kind=som_res.execution_kind,
+            model_id=som_res.model_id if is_hosted else None,
+            redacted_regions_count=redacted_count,
+            candidate_count=candidate_count,
+        )
     )
 
 
@@ -963,18 +1108,34 @@ def resolve_tier2_hosted_jev(
 ) -> GroundingReceipt:
     """Escalate to hosted Jev Vision after ``#000000`` redaction of sensitive regions."""
     t0 = time.perf_counter()
+
+    def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
+        _emit_organ_decision_effect(
+            action="resolve_tier2_hosted_jev",
+            consumer_id="cul.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier2_hosted_jev",
+            before="target_unresolved",
+            after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
+            receipt_id=receipt.jev_call_id or f"tier2:{target.target_id}",
+            effective=receipt.hit,
+            latency_ms=receipt.latency_ms,
+        )
+        return receipt
+
     if not image_bytes:
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return GroundingReceipt(
-            tier_used=TIER_2_HOSTED_JEV,
-            latency_ms=latency_ms,
-            hit=False,
-            confidence=0.0,
-            fallback_reason="no_image_bytes",
-            cost_usd_est=0.0,
-            execution_kind=EXECUTION_KIND_HOSTED_JEV,
-            model_id=HOSTED_JEV_MODEL_ID,
-            redacted_regions_count=0,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_2_HOSTED_JEV,
+                latency_ms=latency_ms,
+                hit=False,
+                confidence=0.0,
+                fallback_reason="no_image_bytes",
+                cost_usd_est=0.0,
+                execution_kind=EXECUTION_KIND_HOSTED_JEV,
+                model_id=HOSTED_JEV_MODEL_ID,
+                redacted_regions_count=0,
+            )
         )
 
     redacted_png, redacted_count = redact_sensitive_regions(
@@ -1023,20 +1184,22 @@ def resolve_tier2_hosted_jev(
             if cost <= 0.0:
                 est = estimate_hosted_jev_cost_usd(_estimate_tokens_for_image(width, height), 0)
                 cost = float(est or 0.0)
-            return GroundingReceipt(
-                tier_used=TIER_2_HOSTED_JEV,
-                latency_ms=raw.latency_ms if raw.latency_ms > 0 else measured_ms,
-                hit=raw.hit,
-                confidence=raw.confidence,
-                bbox=raw.bbox,
-                center=raw.center,
-                fallback_reason=raw.fallback_reason,
-                jev_call_id=call_id,
-                cost_usd_est=cost,
-                execution_kind=EXECUTION_KIND_HOSTED_JEV,
-                model_id=raw.model_id or HOSTED_JEV_MODEL_ID,
-                redacted_regions_count=redacted_count,
-                candidate_count=raw.candidate_count,
+            return _emit_and_return(
+                GroundingReceipt(
+                    tier_used=TIER_2_HOSTED_JEV,
+                    latency_ms=raw.latency_ms if raw.latency_ms > 0 else measured_ms,
+                    hit=raw.hit,
+                    confidence=raw.confidence,
+                    bbox=raw.bbox,
+                    center=raw.center,
+                    fallback_reason=raw.fallback_reason,
+                    jev_call_id=call_id,
+                    cost_usd_est=cost,
+                    execution_kind=EXECUTION_KIND_HOSTED_JEV,
+                    model_id=raw.model_id or HOSTED_JEV_MODEL_ID,
+                    redacted_regions_count=redacted_count,
+                    candidate_count=raw.candidate_count,
+                )
             )
         else:
             hit = bool(getattr(raw, "hit", False))
@@ -1068,19 +1231,21 @@ def resolve_tier2_hosted_jev(
             )
             cost_usd = float(estimate_hosted_jev_cost_usd(est_in, est_out) or 0.0)
 
-        return GroundingReceipt(
-            tier_used=TIER_2_HOSTED_JEV,
-            latency_ms=latency_ms,
-            hit=hit,
-            confidence=confidence,
-            bbox=bbox,
-            center=center,
-            fallback_reason=fallback_reason,
-            jev_call_id=str(call_id),
-            cost_usd_est=cost_usd,
-            execution_kind=EXECUTION_KIND_HOSTED_JEV,
-            model_id=model_id,
-            redacted_regions_count=redacted_count,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_2_HOSTED_JEV,
+                latency_ms=latency_ms,
+                hit=hit,
+                confidence=confidence,
+                bbox=bbox,
+                center=center,
+                fallback_reason=fallback_reason,
+                jev_call_id=str(call_id),
+                cost_usd_est=cost_usd,
+                execution_kind=EXECUTION_KIND_HOSTED_JEV,
+                model_id=model_id,
+                redacted_regions_count=redacted_count,
+            )
         )
 
     if pyramid is None:
@@ -1097,20 +1262,22 @@ def resolve_tier2_hosted_jev(
         measured_ms = (time.perf_counter() - t0) * 1000.0
         is_hosted = som_res.execution_kind == EXECUTION_KIND_HOSTED_JEV
         candidate_count = int(som_res.trace[0].get("candidate_count", 0)) if som_res.trace else 0
-        return GroundingReceipt(
-            tier_used=TIER_2_HOSTED_JEV,
-            latency_ms=float(som_res.latency_ms or measured_ms),
-            hit=bool(som_res.hit),
-            confidence=round(float(som_res.confidence), 4),
-            bbox=som_res.bbox_px,
-            center=som_res.click_xy,
-            fallback_reason=som_res.fallback_reason,
-            jev_call_id=som_res.jev_call_id if is_hosted else None,
-            cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
-            execution_kind=som_res.execution_kind,
-            model_id=som_res.model_id if is_hosted else None,
-            redacted_regions_count=redacted_count,
-            candidate_count=candidate_count,
+        return _emit_and_return(
+            GroundingReceipt(
+                tier_used=TIER_2_HOSTED_JEV,
+                latency_ms=float(som_res.latency_ms or measured_ms),
+                hit=bool(som_res.hit),
+                confidence=round(float(som_res.confidence), 4),
+                bbox=som_res.bbox_px,
+                center=som_res.click_xy,
+                fallback_reason=som_res.fallback_reason,
+                jev_call_id=som_res.jev_call_id if is_hosted else None,
+                cost_usd_est=float(som_res.estimated_cost_usd) if is_hosted else 0.0,
+                execution_kind=som_res.execution_kind,
+                model_id=som_res.model_id if is_hosted else None,
+                redacted_regions_count=redacted_count,
+                candidate_count=candidate_count,
+            )
         )
 
     active_pyramid = pyramid
@@ -1154,20 +1321,22 @@ def resolve_tier2_hosted_jev(
         )
         cost_usd = float(estimate_hosted_jev_cost_usd(est_in, est_out) or 0.0)
 
-    return GroundingReceipt(
-        tier_used=TIER_2_HOSTED_JEV,
-        latency_ms=float(getattr(result, "latency_ms", 0.0) or measured_ms),
-        hit=hit,
-        confidence=confidence,
-        bbox=bbox,
-        center=center,
-        fallback_reason=None if hit else (getattr(result, "abstain_reason", None) or "jev_abstained"),
-        jev_call_id=str(call_id),
-        cost_usd_est=cost_usd,
-        execution_kind=EXECUTION_KIND_HOSTED_JEV,
-        model_id=str(getattr(result, "answered_model", None) or HOSTED_JEV_MODEL_ID),
-        redacted_regions_count=redacted_count,
-        candidate_count=len(matches),
+    return _emit_and_return(
+        GroundingReceipt(
+            tier_used=TIER_2_HOSTED_JEV,
+            latency_ms=float(getattr(result, "latency_ms", 0.0) or measured_ms),
+            hit=hit,
+            confidence=confidence,
+            bbox=bbox,
+            center=center,
+            fallback_reason=None if hit else (getattr(result, "abstain_reason", None) or "jev_abstained"),
+            jev_call_id=str(call_id),
+            cost_usd_est=cost_usd,
+            execution_kind=EXECUTION_KIND_HOSTED_JEV,
+            model_id=str(getattr(result, "answered_model", None) or HOSTED_JEV_MODEL_ID),
+            redacted_regions_count=redacted_count,
+            candidate_count=len(matches),
+        )
     )
 
 
@@ -1216,10 +1385,23 @@ class TieredGroundingCascade:
         force_tier: str | None = None,
         visual_drift_detected: bool = False,
     ) -> GroundingReceipt:
+        def _record_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
+            self.receipts.append(receipt)
+            _emit_organ_decision_effect(
+                action="TieredGroundingCascade.ground",
+                consumer_id="cul.action_executor",
+                activation_mechanism="fractalpus/cul/grounding_cascade.py:TieredGroundingCascade.ground",
+                before="target_unresolved",
+                after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
+                receipt_id=receipt.jev_call_id or f"cascade:{target.target_id}:{receipt.tier_used}",
+                effective=receipt.hit,
+                latency_ms=receipt.latency_ms,
+            )
+            return receipt
+
         if force_tier == TIER_0_AXTREE:
             receipt = resolve_tier0_axtree(target, ax_nodes)
-            self.receipts.append(receipt)
-            return receipt
+            return _record_and_return(receipt)
 
         if force_tier == TIER_1_VISUAL_LOCAL:
             candidates = (
@@ -1238,8 +1420,7 @@ class TieredGroundingCascade:
                 max_hamming_distance=self.max_hamming_distance,
                 min_confidence=self.min_visual_confidence,
             )
-            self.receipts.append(receipt)
-            return receipt
+            return _record_and_return(receipt)
 
         if force_tier == TIER_1_5_SOM_ZOOM:
             receipt = resolve_tier1_5_som_zoom(
@@ -1251,8 +1432,7 @@ class TieredGroundingCascade:
                 min_box_px=self.min_box_px,
                 edge_threshold=self.edge_threshold,
             )
-            self.receipts.append(receipt)
-            return receipt
+            return _record_and_return(receipt)
 
         if force_tier == TIER_2_HOSTED_JEV:
             receipt = resolve_tier2_hosted_jev(
@@ -1263,8 +1443,7 @@ class TieredGroundingCascade:
                 som_grounder=self.som_grounder,
                 jpeg_quality=self.jpeg_quality,
             )
-            self.receipts.append(receipt)
-            return receipt
+            return _record_and_return(receipt)
 
         if force_tier is not None:
             raise ValueError(f"Unknown force_tier: {force_tier!r}")
@@ -1277,8 +1456,7 @@ class TieredGroundingCascade:
             r0 = resolve_tier0_axtree(target, ax_nodes)
             cumulative_latency_ms += r0.latency_ms
             if r0.hit:
-                self.receipts.append(r0)
-                return r0
+                return _record_and_return(r0)
             fallback_reason = r0.fallback_reason
         else:
             fallback_reason = "visual_drift_detected"
@@ -1314,8 +1492,7 @@ class TieredGroundingCascade:
                 execution_kind=EXECUTION_KIND_LOCAL,
                 candidate_count=r1.candidate_count,
             )
-            self.receipts.append(final)
-            return final
+            return _record_and_return(final)
 
         # Tier 1.5 (default-on, zero opt-in): Local $0 Set-of-Mark + iterative crop zoom.
         r1_5 = resolve_tier1_5_som_zoom(
@@ -1344,8 +1521,7 @@ class TieredGroundingCascade:
                 redacted_regions_count=r1_5.redacted_regions_count,
                 candidate_count=r1_5.candidate_count,
             )
-            self.receipts.append(final)
-            return final
+            return _record_and_return(final)
 
         # Tier 2: Hosted Jev Vision recovery with #000000 redaction (defaulting to SomZoomGrounder).
         r2 = resolve_tier2_hosted_jev(
@@ -1372,8 +1548,7 @@ class TieredGroundingCascade:
             redacted_regions_count=r2.redacted_regions_count,
             candidate_count=r2.candidate_count,
         )
-        self.receipts.append(final)
-        return final
+        return _record_and_return(final)
 
     def summary(self) -> dict[str, Any]:
         total = len(self.receipts)

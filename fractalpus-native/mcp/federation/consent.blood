@@ -62,6 +62,24 @@ pub struct FederationCapsule {
     pub metadata: std.SecureMap<str, str>,
 }
 
+pub struct ProofCarryingCapsule {
+    pub capsule_id: str,
+    pub source_path: str,
+    pub summary: str,
+    pub metadata: std.SecureMap<str, str>,
+    pub proof_digest: str,
+    pub consent_epoch: u64,
+    pub issuer_peer: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProofVerificationError {
+    EmptyProofDigest,
+    InvalidConsentEpoch,
+    EmptyCapsuleId,
+    IssuerMismatch,
+}
+
 pub struct PublishedCapsule {
     pub capsule_id: str,
     pub target_peer: str,
@@ -183,6 +201,67 @@ pub fn publish_capsule(
     let (red_summary, red_meta, red_count) =
         redact_capsule_fields(capsule.source_path, capsule.summary, capsule.metadata)?
     FederationConsent.audit_access("publish", token.peer, true)
+    PublishedCapsule {
+        capsule_id: capsule.capsule_id.clone(),
+        target_peer: token.peer.clone(),
+        redacted_summary: red_summary,
+        redacted_metadata: red_meta,
+        redactions_applied: red_count,
+    }
+}
+
+pub fn verify_proof_carrying_capsule(
+    token: ConsentToken,
+    capsule: ProofCarryingCapsule,
+) -> () fails { ProofVerificationError } {
+    if capsule.capsule_id.trim().is_empty() {
+        fail ProofVerificationError.EmptyCapsuleId
+    }
+    if capsule.proof_digest.trim().is_empty() {
+        fail ProofVerificationError.EmptyProofDigest
+    }
+    if capsule.consent_epoch == 0u64 || token.granted_epoch == 0u64 || capsule.consent_epoch != token.granted_epoch {
+        fail ProofVerificationError.InvalidConsentEpoch
+    }
+    if capsule.issuer_peer.trim().is_empty() || capsule.issuer_peer != token.peer {
+        fail ProofVerificationError.IssuerMismatch
+    }
+}
+
+pub fn verify_and_publish_proof_capsule(
+    token: ConsentToken,
+    capsule: ProofCarryingCapsule,
+) -> PublishedCapsule needs { FederationConsent } fails { ConsentError, RedactionError, ProofVerificationError } {
+    let st = FederationConsent.state()
+    try {
+        check_live_scope(st, token.peer, .Publish)?
+    } catch {
+        err => {
+            FederationConsent.audit_access("publish_proof", token.peer, false)
+            fail err
+        },
+    }
+    if token.op != .Publish {
+        FederationConsent.audit_access("publish_proof", token.peer, false)
+        fail ConsentError.TokenOpMismatch { expected: .Publish, actual: token.op }
+    }
+    try {
+        verify_proof_carrying_capsule(token, capsule)?
+    } catch {
+        err => {
+            FederationConsent.audit_access("publish_proof", token.peer, false)
+            fail err
+        },
+    }
+    let (red_summary, red_meta, red_count) = try {
+        redact_capsule_fields(capsule.source_path, capsule.summary, capsule.metadata)?
+    } catch {
+        err => {
+            FederationConsent.audit_access("publish_proof", token.peer, false)
+            fail err
+        },
+    }
+    FederationConsent.audit_access("publish_proof", token.peer, true)
     PublishedCapsule {
         capsule_id: capsule.capsule_id.clone(),
         target_peer: token.peer.clone(),

@@ -46,7 +46,11 @@ def test_real_fan_in(command, tmp_path):
         envelope = item["envelope"]
         assert envelope["kind"] == "HANDOFF"
         assert envelope["payload"]["arrivals"] == result["arrivals"]
-    (line,) = (ops / "capability_ledger.jsonl").read_text().splitlines()
+    (line,) = [
+        raw
+        for raw in (ops / "capability_ledger.jsonl").read_text().splitlines()
+        if json.loads(raw).get("capability_id") == "bus.milestone"
+    ]
     effect = json.loads(line)["detail"]["decision_effect"]
     assert effect["schema"] == "DecisionEffectV1"
     assert effect["wake_envelopes"] == result["deliveries"]
@@ -167,7 +171,11 @@ def test_replay_after_router_acceptance(command, tmp_path, monkeypatch):
     assert pending["wake_ids"]["@qa"] == wake_id
     assert command("arrive", *args)["complete"]
     assert delivered == [wake_id]
-    (line,) = (ops / "capability_ledger.jsonl").read_text().splitlines()
+    (line,) = [
+        raw
+        for raw in (ops / "capability_ledger.jsonl").read_text().splitlines()
+        if json.loads(raw).get("capability_id") == "bus.milestone"
+    ]
     wakes = json.loads(line)["detail"]["decision_effect"]["wake_envelopes"]
     assert wakes == command("status")["deliveries"] == {"@qa": wake_id}
 
@@ -180,6 +188,10 @@ def test_custom_ops_dir_isolated(command, tmp_path):
     state = command("status", ops_dir=ops)
     (item,) = list_inbox("@qa", ops_dir=ops)
     assert item["envelope"]["envelope_id"] == state["deliveries"]["@qa"]
-    (line,) = (ops / "capability_ledger.jsonl").read_text().splitlines()
+    (line,) = [
+        raw
+        for raw in (ops / "capability_ledger.jsonl").read_text().splitlines()
+        if json.loads(raw).get("capability_id") == "bus.milestone"
+    ]
     assert json.loads(line)["event_id"] == state["ledger_event"]
     assert not (tmp_path / ".ops").exists()

@@ -100,13 +100,53 @@ def _try_native_architect_compile(
     emit_ledger: bool = False,
 ) -> dict[str, Any]:
     """Run verified ``fractalpus-native architect`` scan (+ wave-compile) with circuit-breaker & parity gate."""
-    from fractalpus.native_cutover.circuit_breaker import CircuitState
+    from contextlib import nullcontext
+
+    from fractalpus.native_cutover.circuit_breaker import (
+        CircuitState,
+        suppress_native_cutover_ledger,
+    )
     from fractalpus.native_cutover.dispatcher import (
         NativeHotPathDispatcher,
         emit_native_dispatch_ledger,
     )
     from fractalpus.native_cutover.manifest import UNIFIED_BINARY_TARGET
     from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    with (nullcontext() if emit_ledger else suppress_native_cutover_ledger()):
+        return _try_native_architect_compile_impl(
+            root,
+            files=files,
+            include_tests=include_tests,
+            hot_lock_loc_threshold=hot_lock_loc_threshold,
+            hot_lock_fan_in_churn_threshold=hot_lock_fan_in_churn_threshold,
+            target_files=target_files,
+            timeout_s=timeout_s,
+            emit_ledger=emit_ledger,
+            CircuitState=CircuitState,
+            NativeHotPathDispatcher=NativeHotPathDispatcher,
+            emit_native_dispatch_ledger=emit_native_dispatch_ledger,
+            UNIFIED_BINARY_TARGET=UNIFIED_BINARY_TARGET,
+            windows_silent_subprocess_kwargs=windows_silent_subprocess_kwargs,
+        )
+
+
+def _try_native_architect_compile_impl(
+    root: Path,
+    *,
+    files: Sequence[str],
+    include_tests: bool,
+    hot_lock_loc_threshold: int,
+    hot_lock_fan_in_churn_threshold: int,
+    target_files: Sequence[str] | None,
+    timeout_s: float,
+    emit_ledger: bool,
+    CircuitState: Any,
+    NativeHotPathDispatcher: Any,
+    emit_native_dispatch_ledger: Any,
+    UNIFIED_BINARY_TARGET: str,
+    windows_silent_subprocess_kwargs: Any,
+) -> dict[str, Any]:
 
     t0 = time.perf_counter()
     dispatcher = NativeHotPathDispatcher(root, timeout_s=timeout_s)
@@ -1256,6 +1296,69 @@ def _build_bus_launch_manifest(
     return manifest
 
 
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1 + DecisionEffectV1 2-event telemetry emitter."""
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:  # noqa: BLE001
+        return None
+    organ_id = "fractalpus.architect.wave_compiler"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _emit_ledger_event(
     receipt: dict[str, Any], state: str, **detail: Any
 ) -> None:
@@ -1344,9 +1447,10 @@ def compile_parallel_wave(
         include_tests=include_tests,
     )
     file_set = set(files)
+    should_emit = bool(emit_ledger and not dry_run)
     run_id = f"wave-compile-{uuid.uuid4().hex[:12]}"
     ledger_receipt: dict[str, Any] = {"recorded": False, "skipped": True}
-    if emit_ledger and not dry_run:
+    if should_emit:
         ledger_receipt = {
             "recorded": False,
             "ledger_path": (root / ".ops" / "capability_ledger.jsonl").as_posix(),
@@ -1430,6 +1534,18 @@ def compile_parallel_wave(
         }
         if not dry_run:
             _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
+            if should_emit:
+                _emit_architect_decision_effect(
+                    action="compile_parallel_wave",
+                    consumer_id="fractalpus.architect.cli:wave-compile",
+                    activation_mechanism="fractalpus.architect.wave_compiler:compile_parallel_wave",
+                    before="files=0",
+                    after="lanes=0",
+                    receipt_id=str(ledger_receipt.get("execution_id") or run_id),
+                    effective=False,
+                    ops_dir=root / ".ops",
+                    detail={"granularity": granularity, "file_count": 0, "lane_count": 0},
+                )
         return report
 
     # Stage 2: Blood-first native scan (with Python fallback circuit-breaker) + AST Conflict Cones
@@ -1469,6 +1585,7 @@ def compile_parallel_wave(
             top_n=max(20, len(files)),
             max_commits=max_commits,
             exclude_tests=not include_tests,
+            emit_ledger=should_emit,
         )
         if isinstance(native_scan, Mapping):
             scan_report.setdefault("swarm_parallelism_score", native_scan.get("swarm_parallelism_score"))
@@ -1476,6 +1593,7 @@ def compile_parallel_wave(
     symbol_graph = ast_conflict_cones.build_symbol_graph(
         root,
         exclude_tests=not include_tests,
+        emit_ledger=should_emit,
     )
 
     # Count actual lines of every file directly
@@ -1568,7 +1686,7 @@ def compile_parallel_wave(
         plan_obj: dict[str, Any] | None = None
         proposed_cells: list[dict[str, Any]] = []
         try:
-            plan_obj = plan_strangler_split(path, repo_path=root)
+            plan_obj = plan_strangler_split(path, repo_path=root, emit_ledger=False)
             raw_cells = plan_obj.get("cells") if isinstance(plan_obj, Mapping) else None
             if isinstance(raw_cells, list):
                 proposed_cells = raw_cells
@@ -1760,7 +1878,10 @@ def compile_parallel_wave(
     cone_input = [{"lane": ln["slot"], "owned_globs": ln["owned_globs"]} for ln in all_lanes]
     try:
         cone_raw = ast_conflict_cones.compute_conflict_cones(
-            root, cone_input, exclude_tests=not include_tests
+            root,
+            cone_input,
+            exclude_tests=not include_tests,
+            emit_ledger=should_emit,
         )
         cones = cone_raw["cones"]
         if (
@@ -1930,15 +2051,39 @@ def compile_parallel_wave(
 
     if not dry_run:
         _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
-        if files and all_lanes and cone_succeeded and ledger_receipt.get("invoked_event_id"):
-            _emit_ledger_event(
-                ledger_receipt,
-                "effective",
-                granularity=granularity,
-                file_count=len(files),
-                lane_count=len(all_lanes),
-                stage0_strangler_count=len(stage0_lanes),
-                micro_lane_count=len(micro_lanes),
+        if should_emit:
+            eff_ok = bool(files and all_lanes and cone_succeeded and ledger_receipt.get("invoked_event_id"))
+            if eff_ok:
+                _emit_ledger_event(
+                    ledger_receipt,
+                    "effective",
+                    granularity=granularity,
+                    file_count=len(files),
+                    lane_count=len(all_lanes),
+                    stage0_strangler_count=len(stage0_lanes),
+                    micro_lane_count=len(micro_lanes),
+                )
+            _emit_architect_decision_effect(
+                action="compile_parallel_wave",
+                consumer_id="fractalpus.architect.cli:wave-compile",
+                activation_mechanism="fractalpus.architect.wave_compiler:compile_parallel_wave",
+                before=f"files={len(files)}",
+                after=(
+                    f"lanes={len(all_lanes)}:stage0={len(stage0_lanes)}:micro={len(micro_lanes)}"
+                    if eff_ok
+                    else f"blocked:cone_succeeded={cone_succeeded}"
+                ),
+                receipt_id=str(ledger_receipt.get("execution_id") or run_id),
+                effective=eff_ok,
+                ops_dir=root / ".ops",
+                detail={
+                    "granularity": granularity,
+                    "file_count": len(files),
+                    "lane_count": len(all_lanes),
+                    "stage0_strangler_count": len(stage0_lanes),
+                    "micro_lane_count": len(micro_lanes),
+                    "cone_succeeded": cone_succeeded,
+                },
             )
 
     return report

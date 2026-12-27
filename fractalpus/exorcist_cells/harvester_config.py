@@ -17,6 +17,7 @@ from .models import (
     _STUB_STATUS_KEY_NAMES,
     _TOML_KV_NUM_RE,
     _TOML_SECTION_RE,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -253,9 +254,23 @@ def _find_json_key_line(lines: Sequence[str], leaf_key: str, used: set[int]) -> 
 def _harvest_json_numeric_constants(
     rel: str, text: str, out: list[dict[str, Any]]
 ) -> None:
+    before_len = len(out)
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, ValueError):
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.harvester_config",
+            action="harvest_json_numeric_constants",
+            consumer_id="exorcist.structural_inventory_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.harvester_config:_harvest_json_numeric_constants"
+            ),
+            before=f"json:{rel}:constants={before_len}",
+            after=f"json:{rel}:decode_error",
+            receipt_id=f"json_const:{rel}:error",
+            effective=False,
+            detail={"path": rel, "extracted_count": 0, "parse_ok": False},
+        )
         return
     lines = text.splitlines()
     used_lines: set[int] = set()
@@ -285,6 +300,20 @@ def _harvest_json_numeric_constants(
                     _walk(item, f"{prefix}[{idx}]")
 
     _walk(data, "")
+    extracted = len(out) - before_len
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.harvester_config",
+        action="harvest_json_numeric_constants",
+        consumer_id="exorcist.structural_inventory_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.harvester_config:_harvest_json_numeric_constants"
+        ),
+        before=f"json:{rel}:constants={before_len}",
+        after=f"json:{rel}:constants={len(out)}",
+        receipt_id=f"json_const:{rel}:extracted={extracted}",
+        effective=bool(extracted),
+        detail={"path": rel, "extracted_count": extracted, "parse_ok": True},
+    )
 
 
 def _harvest_toml_numeric_constants_fallback(
@@ -322,49 +351,69 @@ def _harvest_toml_numeric_constants_fallback(
 def _harvest_toml_numeric_constants(
     rel: str, text: str, out: list[dict[str, Any]]
 ) -> None:
+    before_len = len(out)
+    parser = "tomllib"
+    data: dict[str, Any] | None = None
     if tomllib is None:
+        parser = "fallback"
         _harvest_toml_numeric_constants_fallback(rel, text, out)
-        return
-    try:
-        data = tomllib.loads(text)
-    except (ValueError, Exception):
-        _harvest_toml_numeric_constants_fallback(rel, text, out)
-        return
+    else:
+        try:
+            data = tomllib.loads(text)
+        except (ValueError, Exception):
+            parser = "fallback"
+            _harvest_toml_numeric_constants_fallback(rel, text, out)
 
-    lines = text.splitlines()
-    line_map: dict[str, int] = {}
-    section = ""
-    for line_no, line in enumerate(lines, start=1):
-        sec_m = _TOML_SECTION_RE.match(line)
-        if sec_m:
-            section = sec_m.group(1).strip()
-            continue
-        kv_m = _TOML_KV_NUM_RE.match(line)
-        if kv_m:
-            key = kv_m.group(2)
-            full = f"{section}.{key}" if section else key
-            line_map.setdefault(full, line_no)
+    if data is not None:
+        lines = text.splitlines()
+        line_map: dict[str, int] = {}
+        section = ""
+        for line_no, line in enumerate(lines, start=1):
+            sec_m = _TOML_SECTION_RE.match(line)
+            if sec_m:
+                section = sec_m.group(1).strip()
+                continue
+            kv_m = _TOML_KV_NUM_RE.match(line)
+            if kv_m:
+                key = kv_m.group(2)
+                full = f"{section}.{key}" if section else key
+                line_map.setdefault(full, line_no)
 
-    def _walk(obj: Any, prefix: str) -> None:
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                key_path = f"{prefix}.{k}" if prefix else str(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    line_no = line_map.get(key_path, 1)
-                    out.append(
-                        {
-                            "path": rel,
-                            "line": line_no,
-                            "symbol": key_path,
-                            "value": v,
-                            "context_comment": _context_comment_for_line(
-                                lines, line_no
-                            ),
-                            "source_kind": "toml_config",
-                            "snippet": _line_snippet(lines, line_no),
-                        }
-                    )
-                elif isinstance(v, dict):
-                    _walk(v, key_path)
+        def _walk(obj: Any, prefix: str) -> None:
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    key_path = f"{prefix}.{k}" if prefix else str(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        line_no = line_map.get(key_path, 1)
+                        out.append(
+                            {
+                                "path": rel,
+                                "line": line_no,
+                                "symbol": key_path,
+                                "value": v,
+                                "context_comment": _context_comment_for_line(
+                                    lines, line_no
+                                ),
+                                "source_kind": "toml_config",
+                                "snippet": _line_snippet(lines, line_no),
+                            }
+                        )
+                    elif isinstance(v, dict):
+                        _walk(v, key_path)
 
-    _walk(data, "")
+        _walk(data, "")
+
+    extracted = len(out) - before_len
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.harvester_config",
+        action="harvest_toml_numeric_constants",
+        consumer_id="exorcist.structural_inventory_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.harvester_config:_harvest_toml_numeric_constants"
+        ),
+        before=f"toml:{rel}:constants={before_len}",
+        after=f"toml:{rel}:constants={len(out)}",
+        receipt_id=f"toml_const:{rel}:extracted={extracted}",
+        effective=bool(extracted),
+        detail={"path": rel, "extracted_count": extracted, "parser": parser},
+    )

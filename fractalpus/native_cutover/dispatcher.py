@@ -50,7 +50,78 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _OPT_OUT_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _PROVENANCE_LIVE = "live_execution"
+_ORGAN_ID = "fractalpus.native_cutover.dispatcher"
+_SURFACE = "bus_pre_dispatch"
+_EVENT = "native_hot_path_dispatch_verified"
+_CONSUMER_ID = "native_cutover.manager_dispatch_consumer"
+_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/manager.py:NativeCutoverManager.dispatch_hot_path"
+)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _emit_dispatcher_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        eff_ops: Path | str | None = None
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": _ACTIVATION_MECHANISM,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": _PROVENANCE_LIVE,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    merged_detail: dict[str, Any] = {
+        "surface": _SURFACE,
+        "event": _EVENT,
+        "action": action,
+        **(detail or {}),
+    }
+    merged_detail.pop("target", None)
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"native_cutover:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=_PROVENANCE_LIVE,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=merged_detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 EXTENDED_NATIVE_DOMAINS: tuple[str, ...] = ("lifecycle", "sys-ffi")
 SUPPORTED_DISPATCH_DOMAINS: tuple[str, ...] = (*UNIFIED_CRATE_DOMAINS, *EXTENDED_NATIVE_DOMAINS)
 _DOMAIN_ALIASES: dict[str, str] = {
@@ -543,6 +614,22 @@ class NativeHotPathDispatcher:
             binary_sha256=binary_sha256,
             fallback_reason=reason,
         )
+        _emit_dispatcher_decision_effect(
+            action="dispatch_fallback",
+            before=f"dispatch_pending:{domain}",
+            after=f"fallback:{reason}",
+            receipt_id=f"fallback:{domain}:{reason}",
+            effective=False,
+            crashed=bool(
+                reason.startswith("native_os_error") or reason == "native_timeout"
+            ),
+            ops_dir=self.ledger_path.parent,
+            detail={
+                "domain": domain,
+                "used_native": False,
+                "fallback_reason": reason,
+            },
+        )
         return DispatchResult(
             value=value,
             used_native=False,
@@ -969,6 +1056,20 @@ class NativeHotPathDispatcher:
                             binary_sha256=actual_sha256, fallback_reason=override_reason,
                             extra_details={"bucket_a_safety_override": True},
                         )
+                        _emit_dispatcher_decision_effect(
+                            action="bucket_a_safety_override",
+                            before=f"dispatch_pending:{domain}",
+                            after=f"bucket_a_override:{override_reason}",
+                            receipt_id=f"bucket_a:{domain}:{override_reason}",
+                            effective=False,
+                            ops_dir=self.ledger_path.parent,
+                            detail={
+                                "domain": domain,
+                                "used_native": False,
+                                "fallback_reason": override_reason,
+                                "bucket_a_safety_override": True,
+                            },
+                        )
                         return DispatchResult(
                             value=py_checked, used_native=False, domain=domain,
                             reason=override_reason, elapsed_ms=elapsed_ms,
@@ -987,6 +1088,20 @@ class NativeHotPathDispatcher:
                 python_baseline_ms=python_baseline_ms,
                 binary_sha256=actual_sha256,
                 extra_details={"verdict_verified_parity": verdict_verified_parity},
+            )
+            _emit_dispatcher_decision_effect(
+                action="dispatch_native_verified",
+                before=f"dispatch_pending:{domain}",
+                after=f"native_verified:{domain}",
+                receipt_id=f"dispatch:{domain}:{actual_sha256[:12]}",
+                effective=True,
+                ops_dir=self.ledger_path.parent,
+                detail={
+                    "domain": domain,
+                    "used_native": True,
+                    "binary_sha256": actual_sha256,
+                    "verdict_verified_parity": verdict_verified_parity,
+                },
             )
             return DispatchResult(
                 value=parsed_value,

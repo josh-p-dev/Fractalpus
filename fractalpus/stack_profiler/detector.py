@@ -416,6 +416,40 @@ def _dedupe_preserve(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+def _has_recorded_stack_profile_commands(
+    ops_dir: Path, selected_commands: dict[str, list[str]],
+) -> bool:
+    """Return True if *ops_dir* already logged these exact selected stack commands."""
+    ledger = ops_dir / "capability_ledger.jsonl"
+    if not ledger.is_file():
+        return False
+    import json
+
+    try:
+        for raw_line in ledger.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            if row.get("capability_id") != __name__:
+                continue
+            detail = row.get("detail")
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("event") != "stack_profile_commands_selected":
+                continue
+            effect = detail.get("decision_effect")
+            if isinstance(effect, dict):
+                delta = effect.get("behavioral_delta")
+                if isinstance(delta, dict) and delta.get("after") == selected_commands:
+                    return True
+    except (OSError, json.JSONDecodeError):
+        return False
+    return False
+
+
 def profile_repo(
     repo_root: str | Path,
     *,
@@ -485,15 +519,21 @@ def profile_repo(
         onboarding_readiness=readiness,
     )
     if record_session:
-        from fractalpus.autophagy.runtime import record_consumer_decision
+        selected_commands = {
+            kind: commands
+            for kind, commands in report.recommended_commands.items()
+            if commands
+        }
+        if not _has_recorded_stack_profile_commands(session_ops, selected_commands):
+            from fractalpus.autophagy.runtime import record_consumer_decision
 
-        record_consumer_decision(
-            session_ops,
-            producer=__name__,
-            consumer="fractalpus.stack_profiler.detector.StackProfileReport",
-            phase="session_start",
-            event="stack_profile_commands_selected",
-            before={},
-            after={kind: commands for kind, commands in report.recommended_commands.items() if commands},
-        )
+            record_consumer_decision(
+                session_ops,
+                producer=__name__,
+                consumer="fractalpus.stack_profiler.detector.StackProfileReport",
+                phase="session_start",
+                event="stack_profile_commands_selected",
+                before={},
+                after=selected_commands,
+            )
     return report

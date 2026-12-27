@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 from typing import Any, Callable
 
 from .envelope import EnvelopeKind, EnvelopePriority, redact_payload
@@ -92,6 +93,68 @@ _STOP_EVENTS = frozenset({
 
 _DONE_PATH_IN_CMD_RE = re.compile(r"""["']?([^\s"'|;&><]*DONE\.json)["']?""", re.IGNORECASE)
 _GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_EMIT_GUARD = threading.local()
+
+
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if getattr(_EMIT_GUARD, "active", False):
+        return None
+    _EMIT_GUARD.active = True
+    try:
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+        except Exception:
+            return None
+        organ_id = "fractalpus.comms.auto_push"
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+            "provenance": "live_execution",
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": bool(effective),
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        try:
+            return record_organ_activation(
+                organ_id,
+                phase=f"comms:{action}",
+                invoked=True,
+                effective=bool(effective),
+                provenance="live_execution",
+                decision_contract=contract,
+                decision_effect=effect,
+                detail={"action": action, **(detail or {})},
+                ops_dir=eff_ops,
+            )
+        except Exception:
+            return None
+    finally:
+        _EMIT_GUARD.active = False
 
 
 def _utc_now_iso() -> str:
@@ -652,8 +715,24 @@ def handle_auto_push_event(
                     "kind": EnvelopeKind.HEARTBEAT_ALERT.value,
                     "to": "@parent",
                     "silence_marker": silence_marker,
+                    "receipt_key": alert_idem,
                     "result": alert_result,
                 })
+
+    _emit_comms_decision_effect(
+        ops_dir=resolved_ops,
+        action="handle_auto_push_event",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/auto_push.py:handle_auto_push_event",
+        effective=bool(triggered),
+        before="event_received",
+        after="pushed_or_marked" if triggered else ("duplicate_suppressed" if duplicate_suppressed else "no_trigger"),
+        receipt_id=str(
+            actions[0].get("receipt_key")
+            if actions
+            else (silence_marker or _sha256_hex([event_name or "event", cid]))
+        ),
+    )
 
     return {
         "ok": True,

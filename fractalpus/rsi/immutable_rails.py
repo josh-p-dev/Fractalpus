@@ -11,12 +11,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
 import subprocess
 import sys
 import textwrap
+import threading
 from typing import Any, Callable
 
 from ._io import sha256_canonical_json, sha256_file
@@ -25,6 +27,87 @@ from .events import emit_event
 IMMUTABLE_RAIL_EXIT_CODE = 3
 _MAX_AST_FOLD_DEPTH = 16
 _MAX_FOLDED_STR_LEN = 4096
+
+_TELEMETRY_SUPPRESS = threading.local()
+
+
+def _telemetry_suppressed() -> bool:
+    return int(getattr(_TELEMETRY_SUPPRESS, "depth", 0)) > 0
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.immutable_rails"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 IMMUTABLE_EXACT_FILES: tuple[str, ...] = (
     "hooks/guard_universal_safety.py",
@@ -2611,46 +2694,83 @@ def check_diff_immutable(
     check_embedded_paths: bool | None = None,
 ) -> None:
     """Fail closed (exit 3) if a file path, diff, or content update violates NC-RAIL-01..05."""
-    check_path_immutable(target_path, repo_root=repo_root, ops_dir=ops_dir, allow_config_file=False)
-    rel = normalize_repo_relpath(target_path, repo_root=repo_root)
-    should_check_embedded = (
-        (rel != "__pr_diff__") if check_embedded_paths is None else bool(check_embedded_paths)
-    )
-    if should_check_embedded:
-        _check_embedded_diff_headers(diff_text, rel, repo_root, ops_dir)
-    added_lines, removed_lines = _extract_diff_lines(diff_text)
-    ctx = _DiffContext(
-        rel=rel,
-        diff_text=diff_text,
-        added_blob="\n".join(added_lines),
-        removed_blob="\n".join(removed_lines),
-        before_text=before_text,
-        after_text=after_text,
-        deleted=deleted,
-        ops_dir=ops_dir,
-    )
-    _check_config_diff_rules(ctx)
-    _check_ast_symbol_rules(ctx)
-    _check_bypass_and_env_rules(ctx)
-    _check_guard_test_rules(ctx)
-    if not ctx.deleted and ctx.rel.lower().endswith(".py"):
-        if ctx.after_text is not None and "EVOLVE-BLOCK-START" in ctx.after_text:
-            check_evolve_block_capability_proof(
-                ctx.rel,
-                ctx.after_text,
-                ops_dir=ctx.ops_dir,
+    try:
+        check_path_immutable(target_path, repo_root=repo_root, ops_dir=ops_dir, allow_config_file=False)
+        rel = normalize_repo_relpath(target_path, repo_root=repo_root)
+        should_check_embedded = (
+            (rel != "__pr_diff__") if check_embedded_paths is None else bool(check_embedded_paths)
+        )
+        if should_check_embedded:
+            _check_embedded_diff_headers(diff_text, rel, repo_root, ops_dir)
+        added_lines, removed_lines = _extract_diff_lines(diff_text)
+        ctx = _DiffContext(
+            rel=rel,
+            diff_text=diff_text,
+            added_blob="\n".join(added_lines),
+            removed_blob="\n".join(removed_lines),
+            before_text=before_text,
+            after_text=after_text,
+            deleted=deleted,
+            ops_dir=ops_dir,
+        )
+        _check_config_diff_rules(ctx)
+        _check_ast_symbol_rules(ctx)
+        _check_bypass_and_env_rules(ctx)
+        _check_guard_test_rules(ctx)
+        if not ctx.deleted and ctx.rel.lower().endswith(".py"):
+            if ctx.after_text is not None and "EVOLVE-BLOCK-START" in ctx.after_text:
+                check_evolve_block_capability_proof(
+                    ctx.rel,
+                    ctx.after_text,
+                    ops_dir=ctx.ops_dir,
+                )
+            elif (
+                ctx.after_text is None
+                and ctx.diff_text
+                and not _is_unified_diff(ctx.diff_text)
+                and "EVOLVE-BLOCK-START" in ctx.diff_text
+            ):
+                check_evolve_block_capability_proof(
+                    ctx.rel,
+                    ctx.diff_text,
+                    ops_dir=ctx.ops_dir,
+                )
+    except ImmutableRailViolation as exc:
+        if not _telemetry_suppressed():
+            _emit_rsi_decision_effect(
+                action="check_diff_immutable",
+                consumer_id="hooks.guards.pr_verify_gate_consumer",
+                activation_mechanism="fractalpus/rsi/immutable_rails.py:check_diff_immutable",
+                surface="pre_tool_use",
+                event="rsi.immutable_rails.guard_evaluated",
+                before=f"diff_unchecked:{target_path}",
+                after=f"diff_blocked:{exc.violation_code}",
+                receipt_id=f"rail-diff:{exc.violation_code}:{exc.target or target_path}",
+                effective=True,
+                ops_dir=ops_dir,
+                detail={
+                    "verdict": "blocked",
+                    "blocked": True,
+                    "violations_caught": 1,
+                    "violation_code": exc.violation_code,
+                    "gate_exit_code": IMMUTABLE_RAIL_EXIT_CODE,
+                },
             )
-        elif (
-            ctx.after_text is None
-            and ctx.diff_text
-            and not _is_unified_diff(ctx.diff_text)
-            and "EVOLVE-BLOCK-START" in ctx.diff_text
-        ):
-            check_evolve_block_capability_proof(
-                ctx.rel,
-                ctx.diff_text,
-                ops_dir=ctx.ops_dir,
-            )
+        raise
+    if not _telemetry_suppressed():
+        _emit_rsi_decision_effect(
+            action="check_diff_immutable",
+            consumer_id="hooks.guards.pr_verify_gate_consumer",
+            activation_mechanism="fractalpus/rsi/immutable_rails.py:check_diff_immutable",
+            surface="pre_tool_use",
+            event="rsi.immutable_rails.guard_evaluated",
+            before=f"diff_unchecked:{rel}",
+            after=f"diff_allowed:{rel}",
+            receipt_id=f"rail-diff:allowed:{rel or 'root'}",
+            effective=True,
+            ops_dir=ops_dir,
+            detail={"verdict": "allowed", "target": rel},
+        )
 
 
 def check_evolve_block_capability_proof(
@@ -2704,18 +2824,64 @@ def assert_mutation_allowed(
     ops_dir: Path | str | None = None,
 ) -> None:
     """Assert that a batch of target/deleted paths, diff text, and config changes pass all rails."""
-    for target in target_paths:
-        check_diff_immutable(target, diff_text, deleted=False, repo_root=repo_root, ops_dir=ops_dir)
-    for target in deleted_paths:
-        check_diff_immutable(target, diff_text, deleted=True, repo_root=repo_root, ops_dir=ops_dir)
-    if config_before is not None or config_after is not None:
-        config_target = ".ops/fractalpus.json"
-        for candidate in (*target_paths, *deleted_paths):
-            norm = normalize_repo_relpath(candidate, repo_root=repo_root)
-            if norm in _CONFIG_FILES:
-                config_target = norm
-                break
-        check_config_mutation(config_target, config_before, config_after, ops_dir=ops_dir)
+    blocked_exc: ImmutableRailViolation | None = None
+    _TELEMETRY_SUPPRESS.depth = int(getattr(_TELEMETRY_SUPPRESS, "depth", 0)) + 1
+    try:
+        for target in target_paths:
+            check_diff_immutable(target, diff_text, deleted=False, repo_root=repo_root, ops_dir=ops_dir)
+        for target in deleted_paths:
+            check_diff_immutable(target, diff_text, deleted=True, repo_root=repo_root, ops_dir=ops_dir)
+        if config_before is not None or config_after is not None:
+            config_target = ".ops/fractalpus.json"
+            for candidate in (*target_paths, *deleted_paths):
+                norm = normalize_repo_relpath(candidate, repo_root=repo_root)
+                if norm in _CONFIG_FILES:
+                    config_target = norm
+                    break
+            check_config_mutation(config_target, config_before, config_after, ops_dir=ops_dir)
+    except ImmutableRailViolation as exc:
+        blocked_exc = exc
+        raise
+    finally:
+        _TELEMETRY_SUPPRESS.depth = max(0, int(getattr(_TELEMETRY_SUPPRESS, "depth", 1)) - 1)
+        if blocked_exc is not None and not _telemetry_suppressed():
+            _emit_rsi_decision_effect(
+                action="assert_mutation_allowed",
+                consumer_id="hooks.guards.pr_verify_gate_consumer",
+                activation_mechanism="fractalpus/rsi/immutable_rails.py:assert_mutation_allowed",
+                surface="pre_tool_use",
+                event="rsi.immutable_rails.guard_evaluated",
+                before=f"mutation_unchecked:targets={len(target_paths)}",
+                after=f"mutation_blocked:{blocked_exc.violation_code}",
+                receipt_id=f"rail-mutation:blocked:{blocked_exc.violation_code}",
+                effective=True,
+                ops_dir=ops_dir,
+                detail={
+                    "verdict": "blocked",
+                    "blocked": True,
+                    "violations_caught": 1,
+                    "violation_code": blocked_exc.violation_code,
+                    "gate_exit_code": IMMUTABLE_RAIL_EXIT_CODE,
+                },
+            )
+    if not _telemetry_suppressed():
+        _emit_rsi_decision_effect(
+            action="assert_mutation_allowed",
+            consumer_id="hooks.guards.pr_verify_gate_consumer",
+            activation_mechanism="fractalpus/rsi/immutable_rails.py:assert_mutation_allowed",
+            surface="pre_tool_use",
+            event="rsi.immutable_rails.guard_evaluated",
+            before=f"mutation_unchecked:targets={len(target_paths)}",
+            after=f"mutation_allowed:targets={len(target_paths)}",
+            receipt_id=f"rail-mutation:allowed:{len(target_paths)}:{len(deleted_paths)}",
+            effective=True,
+            ops_dir=ops_dir,
+            detail={
+                "verdict": "allowed",
+                "target_count": len(target_paths),
+                "deleted_count": len(deleted_paths),
+            },
+        )
 
 
 def _collect_manifest_relpaths(root: Path, paths: Sequence[Path | str] | None) -> list[str]:
@@ -3007,27 +3173,43 @@ def _self_check_allow_probes() -> list[tuple[str, Callable[[], None]]]:
 def run_self_check() -> dict[str, Any]:
     """Run deterministic in-memory probes for NC-RAIL-01..05 and benign positive controls."""
     probes: list[dict[str, Any]] = []
-    for name, expected, fn in (*_self_check_block_probes(), *_self_check_env_cfg_test_probes()):
-        try:
-            fn()
-        except ImmutableRailViolation as exc:
-            ok = exc.exit_code == IMMUTABLE_RAIL_EXIT_CODE and exc.violation_code == expected
-            probes.append({"probe": name, "ok": ok, "expected": expected, "actual": exc.violation_code})
-        except Exception as exc:
-            probes.append({"probe": name, "ok": False, "expected": expected, "actual": f"ERR:{type(exc).__name__}"})
-        else:
-            probes.append({"probe": name, "ok": False, "expected": expected, "actual": "ALLOW"})
+    _TELEMETRY_SUPPRESS.depth = int(getattr(_TELEMETRY_SUPPRESS, "depth", 0)) + 1
+    try:
+        for name, expected, fn in (*_self_check_block_probes(), *_self_check_env_cfg_test_probes()):
+            try:
+                fn()
+            except ImmutableRailViolation as exc:
+                ok = exc.exit_code == IMMUTABLE_RAIL_EXIT_CODE and exc.violation_code == expected
+                probes.append({"probe": name, "ok": ok, "expected": expected, "actual": exc.violation_code})
+            except Exception as exc:
+                probes.append({"probe": name, "ok": False, "expected": expected, "actual": f"ERR:{type(exc).__name__}"})
+            else:
+                probes.append({"probe": name, "ok": False, "expected": expected, "actual": "ALLOW"})
 
-    for name, fn in _self_check_allow_probes():
-        try:
-            fn()
-        except Exception as exc:
-            probes.append({"probe": name, "ok": False, "expected": "ALLOW", "actual": str(exc)})
-        else:
-            probes.append({"probe": name, "ok": True, "expected": "ALLOW", "actual": "ALLOW"})
+        for name, fn in _self_check_allow_probes():
+            try:
+                fn()
+            except Exception as exc:
+                probes.append({"probe": name, "ok": False, "expected": "ALLOW", "actual": str(exc)})
+            else:
+                probes.append({"probe": name, "ok": True, "expected": "ALLOW", "actual": "ALLOW"})
+    finally:
+        _TELEMETRY_SUPPRESS.depth = max(0, int(getattr(_TELEMETRY_SUPPRESS, "depth", 1)) - 1)
 
     passed = sum(1 for p in probes if p["ok"])
     all_ok = passed == len(probes)
+    _emit_rsi_decision_effect(
+        action="run_self_check",
+        consumer_id="hooks.guards.pr_verify_gate_consumer",
+        activation_mechanism="fractalpus/rsi/immutable_rails.py:run_self_check",
+        surface="pre_tool_use",
+        event="rsi.immutable_rails.guard_evaluated",
+        before="self_check:unverified",
+        after=f"self_check:{passed}/{len(probes)}",
+        receipt_id=f"rail-selfcheck:{passed}of{len(probes)}",
+        effective=all_ok,
+        detail={"passed": passed, "total": len(probes), "ok": all_ok},
+    )
     return {
         "ok": all_ok,
         "exit_code": 0 if all_ok else IMMUTABLE_RAIL_EXIT_CODE,

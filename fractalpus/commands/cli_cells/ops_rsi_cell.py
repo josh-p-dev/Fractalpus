@@ -171,6 +171,35 @@ def cmd_quorum(args: argparse.Namespace) -> int:
     return 2
 
 
+def _inspect_octopus_ledger_status(repo_root: Path) -> dict[str, Any]:
+    try:
+        from fractalpus.mcp_server.octopus_ledger_tools import (
+            call_octopus_ledger_tool,
+            list_octopus_ledger_tools,
+        )
+
+        tools = list_octopus_ledger_tools()
+        tool_names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
+        backlog = call_octopus_ledger_tool(
+            "octopus_integration_backlog", {}, repo_root=repo_root
+        )
+        effects = call_octopus_ledger_tool(
+            "octopus_verify_decision_effects", {}, repo_root=repo_root
+        )
+        return {
+            "ok": True,
+            "tool_names": tool_names,
+            "integration_backlog": backlog,
+            "decision_effects": effects,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -179,15 +208,25 @@ def cmd_dogfood_run(args: argparse.Namespace) -> int:
         else __import__("fractalpus.commands.cul_cmd", fromlist=["_cul_discover_repo_root"])._cul_discover_repo_root(Path.cwd().resolve())
     )
     ops_dir = Path(args.ops_dir).expanduser().resolve() if args.ops_dir else (repo_root / ".ops" / "dogfood")
+    unit_only = bool(getattr(args, "unit_only", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
         from fractalpus.self_host_dogfood import run_self_host_dogfood_cycle
 
         report = run_self_host_dogfood_cycle(
             repo_root=repo_root,
             ops_dir=ops_dir,
-            live_mode=not bool(args.unit_only),
+            live_mode=not unit_only,
         )
         payload = report.to_dict()
+        if not unit_only and not dry_run:
+            payload["octopus_ledger_mcp"] = _inspect_octopus_ledger_status(repo_root)
+        else:
+            payload["octopus_ledger_mcp"] = {
+                "ok": True,
+                "skipped": True,
+                "reason": "unit_only" if unit_only else "dry_run",
+            }
         if args.json_out:
             out_path = Path(args.json_out)
             out_path.parent.mkdir(parents=True, exist_ok=True)

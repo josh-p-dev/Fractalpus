@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,6 +14,72 @@ from .retire import audit_retirements
 
 RETIRE_AUDIT_EVERY_N_WAVES = 3
 _ADAPTER_STATE_REL = Path("rsi") / "adapter_state.json"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.adapter"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": surface,
+        "event": event,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def on_launch_brief(
@@ -28,8 +95,10 @@ def on_launch_brief(
     wave_id: str | None = None,
 ) -> str:
     """Enrich a launch brief with pre-flight RSI context. Always fail-open."""
+    enriched = brief_text
+    effective = False
     try:
-        return enrich_launch_brief(
+        enriched = enrich_launch_brief(
             repo_root=repo_root,
             ops_dir=ops_dir,
             slot=slot,
@@ -40,8 +109,24 @@ def on_launch_brief(
             brief_text=brief_text,
             wave_id=wave_id,
         )
+        effective = True
     except Exception:
-        return brief_text
+        enriched = brief_text
+        effective = False
+    _emit_rsi_decision_effect(
+        surface="session_start",
+        event="rsi.adapter.launch_brief_emitted",
+        consumer_id="org_bus.launch_brief_consumer",
+        activation_mechanism="fractalpus.rsi.adapter:on_launch_brief",
+        before=f"brief_chars={len(brief_text)}",
+        after=f"enriched_chars={len(enriched)}",
+        receipt_id=f"launch_brief:{slot}:{wave_id or 'default'}",
+        effective=effective,
+        crashed=not effective,
+        ops_dir=ops_dir,
+        detail={"slot": slot, "wave_id": wave_id or "default"},
+    )
+    return enriched
 
 
 def _load_wave_count(state_path: Path) -> int:
@@ -107,8 +192,22 @@ def on_retire_closeout(
     except Exception as exc:
         errors.append(f"adapter: {type(exc).__name__}: {exc}")
 
+    ok = len(errors) == 0
+    _emit_rsi_decision_effect(
+        surface="stop",
+        event="rsi.adapter.retire_closeout_completed",
+        consumer_id="org_bus.retire_closeout_consumer",
+        activation_mechanism="fractalpus.rsi.adapter:on_retire_closeout",
+        before=f"wave_id={wave_id or 'default'}",
+        after=f"wave_count={wave_count}:ok={ok}",
+        receipt_id=f"retire_closeout:{wave_id or 'default'}:{wave_count}",
+        effective=ok,
+        crashed=not ok,
+        ops_dir=ops_dir,
+        detail={"wave_id": wave_id or "default", "wave_count": wave_count, "error_count": len(errors)},
+    )
     return {
-        "ok": len(errors) == 0,
+        "ok": ok,
         "harvest": harvest_result,
         "retire": retire_result,
         "wave_count": wave_count,

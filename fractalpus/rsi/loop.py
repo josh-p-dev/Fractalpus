@@ -9,6 +9,7 @@ Pure Python 3.10+ standard library implementation (`python -I` compatible).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
@@ -107,6 +109,84 @@ def _extract_candidate_target_paths(candidate: Mapping[str, Any] | None) -> list
     if isinstance(raw, (list, tuple)):
         return [str(p).strip() for p in raw if str(p).strip()]
     return []
+
+
+_ORGAN_ID = "fractalpus.rsi.loop"
+_CONSUMER_ID = "fractalpus.rsi.cli_and_daemon_consumer"
+_SURFACE = "stop"
+_EVENT = "rsi.loop.cycle_completed"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    if dry_run:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else str(provenance or "live_execution")
+    eff = False if dry_run else bool(effective)
+    eff_crashed = False if dry_run else bool(crashed)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": activation_mechanism,
+        "surface": _SURFACE,
+        "event": _EVENT,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if eff_crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"rsi:{_SURFACE}:{_EVENT}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _emit_rsi_event(
@@ -404,6 +484,7 @@ class MetaRSILoop:
         )
         self.baseline_sha256: str = compute_policy_sha256(self._baseline_policy)
         self._ops_dir: Path | None = Path(ops_dir) if ops_dir is not None else None
+        self._dry_run: bool = False
         self.scientist = AnytimeScientist(
             config=AnytimeConfig(
                 alpha=self.config.alpha,
@@ -439,12 +520,13 @@ class MetaRSILoop:
                 f"immutable_rails unavailable; failing closed (exit 3): {exc}"
             ) from exc
 
+        effective_ops_dir = None if getattr(self, "_dry_run", False) else self._ops_dir
         assert_mutation_allowed(
             target_paths,
             diff_text=diff_text,
             deleted_paths=deleted_paths,
             repo_root=repo_root,
-            ops_dir=self._ops_dir,
+            ops_dir=effective_ops_dir,
         )
 
     def _mine_telemetry(
@@ -688,8 +770,41 @@ class MetaRSILoop:
         target_paths: Sequence[Path | str] | None = None,
         diff_text: str = "",
         no_jev: bool | None = None,
+        dry_run: bool = False,
     ) -> MetaRSICycleReport:
         """Execute one closed Meta-RSI cycle and return a MetaRSICycleReport."""
+        effective_dry_run = bool(dry_run or getattr(self, "_dry_run", False))
+        effective_ops_dir = None if effective_dry_run else self._ops_dir
+        if effective_dry_run:
+            from ._io import suppress_rsi_telemetry
+
+            cm: contextlib.AbstractContextManager[None] = suppress_rsi_telemetry()
+        else:
+            cm = contextlib.nullcontext()
+        with cm:
+            return self._run_cycle_impl(
+                telemetry_records,
+                baseline_score=baseline_score,
+                observations=observations,
+                target_paths=target_paths,
+                diff_text=diff_text,
+                no_jev=no_jev,
+                effective_dry_run=effective_dry_run,
+                effective_ops_dir=effective_ops_dir,
+            )
+
+    def _run_cycle_impl(
+        self,
+        telemetry_records: Sequence[Mapping[str, Any]] | Any | None = None,
+        *,
+        baseline_score: float = 0.0,
+        observations: Sequence[float] | None = None,
+        target_paths: Sequence[Path | str] | None = None,
+        diff_text: str = "",
+        no_jev: bool | None = None,
+        effective_dry_run: bool = False,
+        effective_ops_dir: Path | None = None,
+    ) -> MetaRSICycleReport:
         if telemetry_records is None:
             records: list[Mapping[str, Any]] = []
         elif hasattr(telemetry_records, "records"):
@@ -738,12 +853,14 @@ class MetaRSILoop:
 
         immutable_violation_reason = ""
         if paths_to_check or diff_text:
+            prev_dry_run = getattr(self, "_dry_run", False)
+            self._dry_run = effective_dry_run
             try:
                 self.check_mutation_allowed(paths_to_check, diff_text=diff_text)
             except Exception as exc:
                 immutable_violation_reason = f"immutable_rail_violation:{exc}"
                 _emit_rsi_event(
-                    self._ops_dir,
+                    effective_ops_dir,
                     "rsi.mutation_rejected_immutable",
                     {
                         "cycle_id": self.config.cycle_id,
@@ -752,6 +869,8 @@ class MetaRSILoop:
                         "reason": immutable_violation_reason,
                     },
                 )
+            finally:
+                self._dry_run = prev_dry_run
 
         if immutable_violation_reason:
             packet: ShadowPRProposalPacket | None = None
@@ -777,7 +896,7 @@ class MetaRSILoop:
                     rollback_reason=immutable_violation_reason,
                     status="REJECTED_IMMUTABLE",
                 )
-            return MetaRSICycleReport(
+            report = MetaRSICycleReport(
                 cycle_id=self.config.cycle_id,
                 baseline_sha256=self.baseline_sha256,
                 candidate_sha256=candidate_sha256,
@@ -797,6 +916,25 @@ class MetaRSILoop:
                 rollback_reason=immutable_violation_reason,
                 proposal_packet=packet,
             )
+            if not effective_dry_run:
+                _emit_rsi_decision_effect(
+                    activation_mechanism="fractalpus/rsi/loop.py:MetaRSILoop.run_cycle",
+                    before=f"cycle={self.config.cycle_id}:baseline={self.baseline_sha256[:12]}",
+                    after="status=REJECTED_IMMUTABLE:rollback=True",
+                    receipt_id=f"meta_rsi:{self.config.cycle_id}:{report.provenance_sha256[:12]}",
+                    effective=False,
+                    crashed=False,
+                    provenance="live_execution",
+                    dry_run=False,
+                    ops_dir=effective_ops_dir,
+                    detail={
+                        "cycle_id": self.config.cycle_id,
+                        "selected_candidate_id": selected_id,
+                        "rollback_trigger": True,
+                        "rollback_reason": immutable_violation_reason,
+                    },
+                )
+            return report
 
         # Run BettingEProcess + SymmetricEProcess on observations
         betting_proc = BettingEProcess(mu0=0.0, bounds=self.config.value_bounds)
@@ -822,6 +960,7 @@ class MetaRSILoop:
             observations=obs_seq,
             ess=actual_ess,
             clipping_rate=actual_clipping,
+            dry_run=effective_dry_run,
         )
         e_value = sci_receipt.e_value
         sym_e_value = math.exp(min(700.0, sym_proc.promotion_log_e))
@@ -893,7 +1032,7 @@ class MetaRSILoop:
                 status=packet_status,
             )
 
-        return MetaRSICycleReport(
+        report = MetaRSICycleReport(
             cycle_id=self.config.cycle_id,
             baseline_sha256=self.baseline_sha256,
             candidate_sha256=candidate_sha256,
@@ -913,6 +1052,53 @@ class MetaRSILoop:
             rollback_reason=rollback_reason,
             proposal_packet=packet,
         )
+        lane_a_unavailable = report.lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
+        lane_b_unavailable = (
+            report.lane_b_backend == "run_calibrated_mega_m_benchmark_unavailable"
+        )
+        degraded = bool(
+            lane_a_unavailable
+            or lane_b_unavailable
+            or report.lane_a_backend.endswith("Error")
+            or report.lane_b_backend.endswith("_error")
+        )
+        has_proposal_or_candidate = (
+            report.proposal_packet is not None
+            or report.selected_candidate_id is not None
+        )
+        verdict_upper = (report.scientist_verdict or "").upper()
+        cycle_effective = (
+            (not effective_dry_run)
+            and (not report.rollback_trigger)
+            and (not degraded)
+            and (verdict_upper == "CONFIRMED")
+            and has_proposal_or_candidate
+        )
+        cycle_crashed = (not effective_dry_run) and (verdict_upper == "ERROR")
+        if not effective_dry_run:
+            _emit_rsi_decision_effect(
+                activation_mechanism="fractalpus/rsi/loop.py:MetaRSILoop.run_cycle",
+                before=f"cycle={self.config.cycle_id}:baseline={self.baseline_sha256[:12]}",
+                after=f"verdict={verdict}:status={packet_status}:rollback={rollback_trigger}",
+                receipt_id=f"meta_rsi:{self.config.cycle_id}:{report.provenance_sha256[:12]}",
+                effective=cycle_effective,
+                crashed=cycle_crashed,
+                provenance="live_execution",
+                dry_run=False,
+                ops_dir=effective_ops_dir,
+                detail={
+                    "cycle_id": self.config.cycle_id,
+                    "scientist_verdict": verdict,
+                    "selected_candidate_id": selected_id,
+                    "mined_signal_count": len(signals),
+                    "mutation_candidate_count": len(candidates),
+                    "rollback_trigger": rollback_trigger,
+                    "degraded": degraded,
+                    "lane_a_backend": lane_a_backend,
+                    "lane_b_backend": lane_b_backend,
+                },
+            )
+        return report
 
     def consult_preflight(
         self,
@@ -1097,6 +1283,18 @@ class MetaRSILoop:
             "gate": gate,
         }
 
+    def read_lineage_history(
+        self,
+        *,
+        mutation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read mutation lineage entries via ``fractalpus.rsi.lineage``."""
+        from fractalpus.rsi.lineage import read_lineage
+
+        if self._ops_dir is None:
+            return []
+        return read_lineage(self._ops_dir, mutation_id=mutation_id)
+
 
 def run_cycle(
     ops_dir: Path | str = Path(".ops"),
@@ -1114,77 +1312,122 @@ def run_cycle(
     ops_path = Path(ops_dir)
     repo_path = Path(repo_root)
 
-    from fractalpus.rsi.harvest import harvest_wave
+    if dry_run:
+        from ._io import suppress_rsi_telemetry
 
-    harvest_result = harvest_wave(ops_path, wave_id=wave_id, dry_run=dry_run)
-    snapshot_id = harvest_result.get("snapshot_id")
-    cycle_id = f"cycle-{snapshot_id or wave_id or 'default'}"
+        cm: contextlib.AbstractContextManager[None] = suppress_rsi_telemetry()
+    else:
+        cm = contextlib.nullcontext()
 
-    cfg = MetaRSIConfig(cycle_id=cycle_id, auto_merge=False, no_jev=True)
-    loop = MetaRSILoop(config=cfg, ops_dir=None if dry_run else ops_path)
-    report = loop.run_cycle([])
+    with cm:
+        from fractalpus.rsi.harvest import harvest_wave
 
-    proposals_count = 1 if report.proposal_packet is not None else 0
-    lane_a_unavailable = report.lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
-    lane_b_unavailable = report.lane_b_backend == "run_calibrated_mega_m_benchmark_unavailable"
-    degraded = bool(
-        lane_a_unavailable
-        or lane_b_unavailable
-        or report.lane_a_backend.endswith("Error")
-    )
-    status = (
-        "dry_run"
-        if dry_run
-        else (
-            "rollback_triggered"
-            if report.rollback_trigger
+        harvest_result = harvest_wave(ops_path, wave_id=wave_id, dry_run=dry_run)
+        snapshot_id = harvest_result.get("snapshot_id")
+        cycle_id = f"cycle-{snapshot_id or wave_id or 'default'}"
+
+        cfg = MetaRSIConfig(cycle_id=cycle_id, auto_merge=False, no_jev=True)
+        loop = MetaRSILoop(config=cfg, ops_dir=None if dry_run else ops_path)
+        loop._dry_run = bool(dry_run)
+        report = loop.run_cycle([])
+
+        proposals_count = 1 if report.proposal_packet is not None else 0
+        lane_a_unavailable = report.lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
+        lane_b_unavailable = report.lane_b_backend == "run_calibrated_mega_m_benchmark_unavailable"
+        degraded = bool(
+            lane_a_unavailable
+            or lane_b_unavailable
+            or report.lane_a_backend.endswith("Error")
+            or report.lane_b_backend.endswith("_error")
+        )
+        status = (
+            "dry_run"
+            if dry_run
             else (
-                "degraded_backend_unavailable"
-                if (lane_a_unavailable and report.scientist_verdict == "INCONCLUSIVE")
-                else "completed"
+                "rollback_triggered"
+                if report.rollback_trigger
+                else (
+                    "degraded_backend_unavailable"
+                    if (lane_a_unavailable and report.scientist_verdict == "INCONCLUSIVE")
+                    else "completed"
+                )
             )
         )
-    )
 
-    result: dict[str, Any] = {
-        "cycle_id": report.cycle_id,
-        "snapshot_id": snapshot_id,
-        "wave_id": wave_id,
-        "dry_run": bool(dry_run),
-        "ops_dir": str(ops_path),
-        "repo_root": str(repo_path),
-        "harvest": harvest_result,
-        "proposals_count": proposals_count,
-        "status": status,
-        "lane_a_backend": report.lane_a_backend,
-        "lane_b_backend": report.lane_b_backend,
-        "degraded": degraded,
-        "auto_merge": False,
-        "report": report.to_dict(),
-    }
+        result: dict[str, Any] = {
+            "cycle_id": report.cycle_id,
+            "snapshot_id": snapshot_id,
+            "wave_id": wave_id,
+            "dry_run": bool(dry_run),
+            "ops_dir": str(ops_path),
+            "repo_root": str(repo_path),
+            "harvest": harvest_result,
+            "proposals_count": proposals_count,
+            "status": status,
+            "lane_a_backend": report.lane_a_backend,
+            "lane_b_backend": report.lane_b_backend,
+            "degraded": degraded,
+            "auto_merge": False,
+            "report": report.to_dict(),
+        }
 
-    if not dry_run:
-        _emit_rsi_event(
-            ops_path,
-            "rsi.cycle_completed",
-            {
-                "cycle_id": report.cycle_id,
-                "snapshot_id": snapshot_id,
-                "wave_id": wave_id,
-                "repo_root": str(repo_path),
-                "status": status,
-                "proposals_count": proposals_count,
-                "auto_merge": False,
-                "scientist_verdict": report.scientist_verdict,
-                "rollback_trigger": report.rollback_trigger,
-                "rollback_reason": report.rollback_reason,
-                "provenance_sha256": report.provenance_sha256,
-            },
-            source="rsi.loop.run_cycle",
-            idempotency_key=f"cycle:{snapshot_id}",
+        if not dry_run:
+            _emit_rsi_event(
+                ops_path,
+                "rsi.cycle_completed",
+                {
+                    "cycle_id": report.cycle_id,
+                    "snapshot_id": snapshot_id,
+                    "wave_id": wave_id,
+                    "repo_root": str(repo_path),
+                    "status": status,
+                    "proposals_count": proposals_count,
+                    "auto_merge": False,
+                    "scientist_verdict": report.scientist_verdict,
+                    "rollback_trigger": report.rollback_trigger,
+                    "rollback_reason": report.rollback_reason,
+                    "provenance_sha256": report.provenance_sha256,
+                },
+                source="rsi.loop.run_cycle",
+                idempotency_key=f"cycle:{snapshot_id}",
+            )
+
+        has_proposal_or_candidate = (
+            report.proposal_packet is not None
+            or report.selected_candidate_id is not None
         )
+        verdict_upper = (report.scientist_verdict or "").upper()
+        cycle_effective = (
+            (not dry_run)
+            and (not report.rollback_trigger)
+            and (not degraded)
+            and (verdict_upper == "CONFIRMED")
+            and has_proposal_or_candidate
+        )
+        cycle_crashed = (not dry_run) and (verdict_upper == "ERROR")
+        if not dry_run:
+            _emit_rsi_decision_effect(
+                activation_mechanism="fractalpus/rsi/loop.py:run_cycle",
+                before=f"cycle={report.cycle_id}:wave={wave_id or 'default'}:pending",
+                after=f"status={status}:verdict={report.scientist_verdict}:proposals={proposals_count}",
+                receipt_id=f"loop_cycle:{report.cycle_id}:{report.provenance_sha256[:12]}",
+                effective=cycle_effective,
+                crashed=cycle_crashed,
+                provenance="live_execution",
+                dry_run=False,
+                ops_dir=ops_path,
+                detail={
+                    "cycle_id": report.cycle_id,
+                    "snapshot_id": snapshot_id,
+                    "wave_id": wave_id,
+                    "status": status,
+                    "proposals_count": proposals_count,
+                    "degraded": degraded,
+                    "rollback_trigger": report.rollback_trigger,
+                },
+            )
 
-    return result
+        return result
 
 
 def _build_parser() -> argparse.ArgumentParser:

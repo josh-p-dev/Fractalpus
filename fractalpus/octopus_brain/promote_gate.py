@@ -775,6 +775,7 @@ def shadow_verify_and_promote(
     repo_root: Path | str,
     *,
     execution_id: str = "",
+    emit_telemetry: bool = True,
 ) -> dict[str, Any]:
     """Classify, shadow-verify (2x deterministic), and promote or queue a candidate."""
     # Freeze one JSON representation for classification, shadowing and activation.
@@ -806,18 +807,19 @@ def shadow_verify_and_promote(
             "approval_nonce": nonce,
             "reasons": classification["reasons"],
         }
-        _emit_decision_effect_safe(
-            "fractalpus.octopus_brain.promote_gate",
-            consumer_id="octopus_brain.cycle_promotion_consumer",
-            activation_mechanism="session_start:self_tooling_cycle_completed",
-            phase="session_start",
-            before=f"candidate:{candidate_id}",
-            after=f"status:{result['status']}",
-            receipt_id=execution_id or candidate_id,
-            effective=(result["status"] == "promoted"),
-            repo_root=root,
-            execution_id=execution_id or None,
-        )
+        if emit_telemetry:
+            _emit_decision_effect_safe(
+                "fractalpus.octopus_brain.promote_gate",
+                consumer_id="octopus_brain.cycle_promotion_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                phase="session_start",
+                before=f"candidate:{candidate_id}",
+                after=f"status:{result['status']}",
+                receipt_id=execution_id or candidate_id,
+                effective=(result["status"] == "promoted"),
+                repo_root=root,
+                execution_id=execution_id or None,
+            )
         return result
 
     # TIER_A_SAFE: isolated shadow execution x2
@@ -869,18 +871,19 @@ def shadow_verify_and_promote(
             "reasons": reject_reasons,
             "shadow_receipt": shadow_receipt,
         }
-        _emit_decision_effect_safe(
-            "fractalpus.octopus_brain.promote_gate",
-            consumer_id="octopus_brain.cycle_promotion_consumer",
-            activation_mechanism="session_start:self_tooling_cycle_completed",
-            phase="session_start",
-            before=f"candidate:{candidate_id}",
-            after=f"status:{result['status']}",
-            receipt_id=execution_id or candidate_id,
-            effective=(result["status"] == "promoted"),
-            repo_root=root,
-            execution_id=execution_id or None,
-        )
+        if emit_telemetry:
+            _emit_decision_effect_safe(
+                "fractalpus.octopus_brain.promote_gate",
+                consumer_id="octopus_brain.cycle_promotion_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                phase="session_start",
+                before=f"candidate:{candidate_id}",
+                after=f"status:{result['status']}",
+                receipt_id=execution_id or candidate_id,
+                effective=(result["status"] == "promoted"),
+                repo_root=root,
+                execution_id=execution_id or None,
+            )
         return result
 
     record = {
@@ -895,18 +898,19 @@ def shadow_verify_and_promote(
         result = _activate(files, record)
     result["toast"] = f"[Octopus Auto-Promoted TIER_A] {candidate_id} (deterministic x2, {avg_ms:.1f}ms)"
     result["shadow_receipt"] = shadow_receipt
-    _emit_decision_effect_safe(
-        "fractalpus.octopus_brain.promote_gate",
-        consumer_id="octopus_brain.cycle_promotion_consumer",
-        activation_mechanism="session_start:self_tooling_cycle_completed",
-        phase="session_start",
-        before=f"candidate:{candidate_id}",
-        after=f"status:{result['status']}",
-        receipt_id=execution_id or candidate_id,
-        effective=(result["status"] == "promoted"),
-        repo_root=root,
-        execution_id=execution_id or None,
-    )
+    if emit_telemetry:
+        _emit_decision_effect_safe(
+            "fractalpus.octopus_brain.promote_gate",
+            consumer_id="octopus_brain.cycle_promotion_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            phase="session_start",
+            before=f"candidate:{candidate_id}",
+            after=f"status:{result['status']}",
+            receipt_id=execution_id or candidate_id,
+            effective=(result["status"] == "promoted"),
+            repo_root=root,
+            execution_id=execution_id or None,
+        )
     return result
 
 

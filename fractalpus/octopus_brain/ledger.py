@@ -308,7 +308,7 @@ def emit_organ_event(
     detail: dict[str, Any] | None = None,
     execution_id: str = "",
     parent_event_id: str | None = None,
-    provenance: str = "live_execution",
+    provenance: str = "live",
     wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Atomically append a single-line JSONL organ event to the capability ledger."""
@@ -345,7 +345,7 @@ def emit_organ_event(
         "kind": str(kind),
         "stage": str(state),
         "state": str(state),
-        "provenance": _canonicalize_provenance(provenance),
+        "provenance": provenance,
         "detail": merged_detail,
     }
     if resolved_wave:
@@ -416,7 +416,7 @@ def record_organ_result(
     ms_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
     wave_id: str | None = None,
-    provenance: str = "live_execution",
+    provenance: str = "live",
 ) -> int:
     """Record a single invocation and link any successful result to it."""
     # The producer persists its original ID (including the empty default).
@@ -431,7 +431,7 @@ def record_organ_result(
         state="invoked",
         execution_id=exec_id,
         detail=detail,
-        provenance=canon_prov,
+        provenance=provenance,
         wave_id=resolved_wave or None,
     )
     is_eff = effective is True
@@ -466,7 +466,7 @@ def record_organ_result(
         tokens_saved_est=tokens_saved_est,
         ms_saved=ms_saved,
         detail=eff_detail,
-        provenance=canon_prov,
+        provenance=provenance,
         wave_id=resolved_wave or None,
     )
     return 2

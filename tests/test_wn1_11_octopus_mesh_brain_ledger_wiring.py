@@ -10,10 +10,14 @@ import pytest
 import fractalpus.octopus_brain as octopus_brain
 import fractalpus.octopus_ledger as octopus_ledger
 import fractalpus.octopus_mesh as octopus_mesh
-from fractalpus.octopus_brain.cycle import run_self_tooling_cycle
+from fractalpus.octopus_brain.cycle import (
+    arm_self_tooling_cycle_session_start,
+    run_self_tooling_cycle,
+)
 from fractalpus.octopus_brain.ledger import (
     emit_brain_ledger_decision_effect,
     emit_organ_event as brain_emit_organ_event,
+    read_ledger_events as brain_read_ledger_events,
     record_organ_result,
 )
 from fractalpus.octopus_brain.promote_gate import (
@@ -320,7 +324,22 @@ def test_eval_release_pipeline_arm_and_invocations(tmp_path: Path) -> None:
         activation_mechanism="session_start:eval_release_pipeline.session_start.arm",
     )
 
-    onboard = run_polyglot_onboard(tmp_path, repo_root=tmp_path)
+    onboard_default = run_polyglot_onboard(tmp_path, repo_root=tmp_path)
+    assert onboard_default["ok"] is True
+    assert (
+        _events_for_organ(
+            ops_dir,
+            "fractalpus.octopus_mesh.eval_release_pipeline",
+            execution_id=f"{onboard_default['execution_id']}:decision_effect",
+        )
+        == []
+    )
+
+    onboard = run_polyglot_onboard(
+        tmp_path,
+        repo_root=tmp_path,
+        options={"emit_pipeline_receipt": True},
+    )
     assert onboard["ok"] is True
     onboard_events = _events_for_organ(
         ops_dir,
@@ -329,8 +348,27 @@ def test_eval_release_pipeline_arm_and_invocations(tmp_path: Path) -> None:
     )
     _assert_no_verified_effective(onboard_events)
 
-    rel = run_release_intelligence(
+    rel_default = run_release_intelligence(
         {"version": "1.2.3", "commit_log": "feat: x"},
+        repo_root=tmp_path,
+    )
+    assert rel_default["ok"] is True
+    assert rel_default["outcome_label"] == "UNOBSERVED"
+    assert (
+        _events_for_organ(
+            ops_dir,
+            "fractalpus.octopus_mesh.eval_release_pipeline",
+            execution_id=f"{rel_default['execution_id']}:decision_effect",
+        )
+        == []
+    )
+
+    rel = run_release_intelligence(
+        {
+            "version": "1.2.3",
+            "commit_log": "feat: x",
+            "emit_pipeline_receipt": True,
+        },
         repo_root=tmp_path,
     )
     assert rel["ok"] is True
@@ -346,7 +384,21 @@ def test_eval_release_pipeline_arm_and_invocations(tmp_path: Path) -> None:
 def test_eval_release_pipeline_empty_probes_no_effective_credit(tmp_path: Path) -> None:
     """Finding 1: empty/skipped live probes must emit zero effective credit."""
     ops_dir = _init_ops(tmp_path)
-    res = run_live_probes_pipeline([], repo_root=tmp_path)
+    res_default = run_live_probes_pipeline([], repo_root=tmp_path)
+    assert res_default["execution_id"]
+    assert (
+        _events_for_organ(
+            ops_dir,
+            "fractalpus.octopus_mesh.eval_release_pipeline",
+            execution_id=f"{res_default['execution_id']}:decision_effect",
+        )
+        == []
+    )
+
+    res = run_live_probes_pipeline(
+        {"probe_ids": [], "emit_pipeline_receipt": True},
+        repo_root=tmp_path,
+    )
     assert res["execution_id"]
     probe_events = _events_for_organ(
         ops_dir,
@@ -367,6 +419,7 @@ def test_eval_release_pipeline_dry_run_overrides_explicit_live_provenance(
             "commit_log": "feat: dry-run override check",
             "dry_run": True,
             "provenance": "live_execution",
+            "emit_pipeline_receipt": True,
         },
         repo_root=tmp_path,
     )
@@ -595,8 +648,27 @@ def test_octopus_brain_public_reexports() -> None:
 
 
 def test_brain_cycle_emits_verified_telemetry_and_preserves_pillar4(tmp_path: Path) -> None:
+    # Default run_self_tooling_cycle emits only organ rows (no cycle/promote_gate rows).
+    default_root = tmp_path / "default_cycle"
+    default_ops = _init_ops(default_root)
+    default_report = run_self_tooling_cycle(default_root)
+    assert default_report["execution_id"]
+    assert (default_ops / "octopus_tools" / "last_cycle.json").is_file()
+    assert _events_for_organ(default_ops, "fractalpus.octopus_brain.cycle") == []
+    assert _events_for_organ(default_ops, "fractalpus.octopus_brain.promote_gate") == []
+    default_rows = read_ledger_events(ops_dir=default_ops)
+    assert default_rows
+    assert all(
+        row.get("organ_id")
+        not in {
+            "fractalpus.octopus_brain.cycle",
+            "fractalpus.octopus_brain.promote_gate",
+        }
+        for row in default_rows
+    )
+
     ops_dir = _init_ops(tmp_path)
-    report = run_self_tooling_cycle(tmp_path)
+    report = run_self_tooling_cycle(tmp_path, emit_cycle_receipt=True)
     assert report["execution_id"]
     # Finding 6: last_cycle.json must exist on disk when completion receipt is emitted.
     last_cycle_path = ops_dir / "octopus_tools" / "last_cycle.json"
@@ -620,6 +692,30 @@ def test_brain_cycle_emits_verified_telemetry_and_preserves_pillar4(tmp_path: Pa
         assert entry["compost_eligible"] is False
 
 
+def test_brain_cycle_session_start_arm_emits_verified_telemetry(tmp_path: Path) -> None:
+    ops_dir = _init_ops(tmp_path)
+    armed = arm_self_tooling_cycle_session_start(tmp_path)
+    assert armed["ok"] is True
+    assert armed["armed"] is True
+    assert armed["phase"] == "session_start"
+    assert armed["consumer_id"] == "session_start.self_tooling_consumer"
+    assert armed["activation_mechanism"] == "session_start:self_tooling_cycle_completed"
+    assert armed["execution_id"]
+
+    arm_events = _events_for_organ(
+        ops_dir,
+        "fractalpus.octopus_brain.cycle",
+        execution_id=armed["execution_id"],
+    )
+    _assert_verified_effective_pair(
+        arm_events,
+        organ_id="fractalpus.octopus_brain.cycle",
+        consumer_id="session_start.self_tooling_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+    )
+    assert all(ev.get("phase") == "session_start" for ev in arm_events)
+
+
 def test_brain_cycle_fails_closed_without_completion_receipt_when_persist_fails(
     tmp_path: Path,
 ) -> None:
@@ -630,7 +726,11 @@ def test_brain_cycle_fails_closed_without_completion_receipt_when_persist_fails(
     (blocker / "occupied.txt").write_text("cannot replace dir", encoding="utf-8")
 
     with pytest.raises(OSError):
-        run_self_tooling_cycle(tmp_path, execution_id="exec-cycle-persist-fail")
+        run_self_tooling_cycle(
+            tmp_path,
+            execution_id="exec-cycle-persist-fail",
+            emit_cycle_receipt=True,
+        )
 
     cycle_events = _events_for_organ(
         ops_dir,
@@ -640,7 +740,7 @@ def test_brain_cycle_fails_closed_without_completion_receipt_when_persist_fails(
     assert cycle_events == []
 
 
-def test_brain_ledger_normalizes_legacy_provenance_and_records_decision_effect(
+def test_brain_ledger_preserves_legacy_provenance_and_records_decision_effect(
     tmp_path: Path,
 ) -> None:
     ops_dir = _init_ops(tmp_path)
@@ -651,7 +751,7 @@ def test_brain_ledger_normalizes_legacy_provenance_and_records_decision_effect(
         execution_id="exec-legacy-prov",
         provenance="live",
     )
-    assert legacy_ev["provenance"] == "live_execution"
+    assert legacy_ev["provenance"] == "live"
 
     count = record_organ_result(
         tmp_path,
@@ -661,17 +761,19 @@ def test_brain_ledger_normalizes_legacy_provenance_and_records_decision_effect(
     )
     assert count >= 1
 
-    # Inline DecisionEffectV1 metadata attached to effective event without extra rows.
+    # Raw organ rows preserve legacy "live" while inline DecisionEffectV1 stays canonical.
     cap_events = [
         ev
-        for ev in read_ledger_events(ops_dir=ops_dir)
+        for ev in brain_read_ledger_events(tmp_path)
         if ev.get("capability_id") == "cognitive_profiler"
         and ev.get("execution_id") == "exec-brain-ledger-ok"
     ]
     assert [ev["stage"] for ev in cap_events] == ["invoked", "effective"]
+    assert all(ev["provenance"] == "live" for ev in cap_events)
     eff_detail = cap_events[-1]["detail"]
     assert eff_detail["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert eff_detail["decision_effect"]["schema_version"] == "DecisionEffectV1"
+    assert eff_detail["decision_effect"]["provenance"] == "live_execution"
     assert eff_detail["decision_effect_state"] == "EFFECTIVE"
     assert eff_detail["operational_credit"] == 1.0
 
@@ -714,7 +816,31 @@ def test_brain_ledger_normalizes_legacy_provenance_and_records_decision_effect(
 def test_promote_gate_tier_a_execute_rollback_and_tier_b_pending(tmp_path: Path) -> None:
     ops_dir = _init_ops(tmp_path)
 
-    # Tier-A pure sort_lines transform -> promoted
+    # emit_telemetry=False writes zero promote_gate events.
+    silent_tier_a = {
+        "candidate_id": "sort_lines_silent",
+        "kind": "transform",
+        "side_effects": "pure",
+        "transform": "sort_lines",
+        "sample_input": {"text": "b\na\nc\n"},
+    }
+    silent = shadow_verify_and_promote(
+        silent_tier_a,
+        tmp_path,
+        execution_id="exec-promote-silent",
+        emit_telemetry=False,
+    )
+    assert silent["status"] == "promoted"
+    assert (
+        _events_for_organ(
+            ops_dir,
+            "fractalpus.octopus_brain.promote_gate",
+            execution_id="exec-promote-silent",
+        )
+        == []
+    )
+
+    # Tier-A pure sort_lines transform -> promoted (default emit_telemetry=True)
     tier_a = {
         "candidate_id": "sort_lines_demo",
         "kind": "transform",
@@ -780,5 +906,6 @@ def test_promote_gate_tier_a_execute_rollback_and_tier_b_pending(tmp_path: Path)
     }
     assert "exec-promote-a" in exec_pairs
     assert "exec-promote-b" not in exec_pairs
+    assert "exec-promote-silent" not in exec_pairs
     # Promote + execute + rollback each produce an effective pair with distinct execution IDs.
     assert len(exec_pairs) >= 3

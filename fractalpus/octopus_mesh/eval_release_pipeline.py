@@ -716,26 +716,27 @@ def run_arena_eval(
 
     agg_label = reduce_outcome_labels(organ_labels)
     ok = agg_label is not OutcomeLabel.UNSOUND
-    _emit_mesh_decision_effect(
-        _EVAL_RELEASE_ORGAN_ID,
-        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
-        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
-        before="pending:run_arena_eval",
-        after=f"completed:run_arena_eval:{agg_label.value}",
-        receipt_id=execution_id,
-        phase="session_start",
-        effective=can_credit and agg_label is OutcomeLabel.SOUND,
-        crashed=False,
-        provenance=_spec_provenance(spec),
-        repo_root=ledger_root,
-        execution_id=f"{execution_id}:decision_effect",
-        detail={
-            "pipeline": "run_arena_eval",
-            "outcome_label": agg_label.value,
-            "organs_invoked": organs_invoked,
-            "ok": ok,
-        },
-    )
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_arena_eval",
+            after=f"completed:run_arena_eval:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_arena_eval",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": ok,
@@ -796,26 +797,27 @@ def run_transfer_gate(
             "passed_checks": transfer_gate_result.get("passed_checks", 0),
         },
     )
-    _emit_mesh_decision_effect(
-        _EVAL_RELEASE_ORGAN_ID,
-        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
-        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
-        before="pending:run_transfer_gate",
-        after=f"completed:run_transfer_gate:{lbl.value}",
-        receipt_id=execution_id,
-        phase="session_start",
-        effective=can_credit and gate_ok and lbl is OutcomeLabel.SOUND,
-        crashed=False,
-        provenance=_spec_provenance(options),
-        repo_root=ledger_root,
-        execution_id=f"{execution_id}:decision_effect",
-        detail={
-            "pipeline": "run_transfer_gate",
-            "outcome_label": lbl.value,
-            "organs_invoked": organs_invoked,
-            "ok": gate_ok,
-        },
-    )
+    if bool((options or {}).get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_transfer_gate",
+            after=f"completed:run_transfer_gate:{lbl.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and gate_ok and lbl is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(options),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_transfer_gate",
+                "outcome_label": lbl.value,
+                "organs_invoked": organs_invoked,
+                "ok": gate_ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": gate_ok,
@@ -907,26 +909,27 @@ def run_polyglot_onboard(
         },
     )
     ok = lbl is OutcomeLabel.SOUND
-    _emit_mesh_decision_effect(
-        _EVAL_RELEASE_ORGAN_ID,
-        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
-        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
-        before="pending:run_polyglot_onboard",
-        after=f"completed:run_polyglot_onboard:{onboard_result.get('mode', 'error')}:{lbl.value}",
-        receipt_id=execution_id,
-        phase="session_start",
-        effective=can_credit and lbl is OutcomeLabel.SOUND and bool(onboard_result.get("applied_config_path")),
-        crashed=False,
-        provenance=_spec_provenance(opts),
-        repo_root=ledger_root,
-        execution_id=f"{execution_id}:decision_effect",
-        detail={
-            "pipeline": "run_polyglot_onboard",
-            "outcome_label": lbl.value,
-            "organs_invoked": organs_invoked,
-            "ok": ok,
-        },
-    )
+    if bool(opts.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_polyglot_onboard",
+            after=f"completed:run_polyglot_onboard:{onboard_result.get('mode', 'error')}:{lbl.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and lbl is OutcomeLabel.SOUND and bool(onboard_result.get("applied_config_path")),
+            crashed=False,
+            provenance=_spec_provenance(opts),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_polyglot_onboard",
+                "outcome_label": lbl.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": ok,
@@ -1173,27 +1176,28 @@ def run_release_intelligence(
 
     agg_label = reduce_outcome_labels(organ_labels)
     ok = agg_label is not OutcomeLabel.UNSOUND
-    _emit_mesh_decision_effect(
-        _EVAL_RELEASE_ORGAN_ID,
-        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
-        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
-        before="pending:run_release_intelligence",
-        after=f"completed:run_release_intelligence:{agg_label.value}",
-        receipt_id=execution_id,
-        phase="session_start",
-        effective=can_credit and agg_label is OutcomeLabel.SOUND,
-        crashed=False,
-        provenance=_spec_provenance(spec),
-        ops_dir=ops_dir if ops_dir.is_dir() else None,
-        repo_root=resolved_root,
-        execution_id=f"{execution_id}:decision_effect",
-        detail={
-            "pipeline": "run_release_intelligence",
-            "outcome_label": agg_label.value,
-            "organs_invoked": organs_invoked,
-            "ok": ok,
-        },
-    )
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_release_intelligence",
+            after=f"completed:run_release_intelligence:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            ops_dir=ops_dir if ops_dir.is_dir() else None,
+            repo_root=resolved_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_release_intelligence",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": ok,
@@ -1363,26 +1367,27 @@ def run_live_probes_pipeline(
 
     agg_label = reduce_outcome_labels(organ_labels)
     ok = agg_label is not OutcomeLabel.UNSOUND
-    _emit_mesh_decision_effect(
-        _EVAL_RELEASE_ORGAN_ID,
-        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
-        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
-        before="pending:run_live_probes_pipeline",
-        after=f"completed:run_live_probes_pipeline:{agg_label.value}",
-        receipt_id=execution_id,
-        phase="session_start",
-        effective=can_credit and agg_label is OutcomeLabel.SOUND and verified_count > 0,
-        crashed=False,
-        provenance=_spec_provenance(spec),
-        repo_root=resolved_root,
-        execution_id=f"{execution_id}:decision_effect",
-        detail={
-            "pipeline": "run_live_probes_pipeline",
-            "outcome_label": agg_label.value,
-            "organs_invoked": organs_invoked,
-            "ok": ok,
-        },
-    )
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_live_probes_pipeline",
+            after=f"completed:run_live_probes_pipeline:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND and verified_count > 0,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            repo_root=resolved_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_live_probes_pipeline",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": ok,

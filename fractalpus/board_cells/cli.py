@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from . import _common
 from ._common import _facade_attr
 from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
 from .drift_helpers import cmd_board
@@ -230,7 +231,36 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help()
         return 2
     handler = _facade_attr(func.__name__, func)
-    return handler(args)
+    rc = handler(args)
+    emit_fn = getattr(_common, "emit_board_decision_receipt", None)
+    if callable(emit_fn):
+        cmd_name = str(getattr(args, "cmd", "") or "")
+        producer_id = str(getattr(handler, "__module__", "") or "fractalpus.board_cells.cli")
+        if producer_id == "fractalpus.board_cells.cli":
+            producer_id = f"fractalpus.board_cells.{cmd_name or 'command'}"
+        rc_int = int(rc) if rc is not None else 0
+        ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+        is_crashed = (
+            rc_int not in (0, 1)
+            if cmd_name in {"audit", "apply-plan", "roadmap-export"}
+            else rc_int != 0
+        )
+        emit_fn(
+            producer_id=producer_id,
+            consumer_id="fractalpus.board_cells.cli",
+            activation_mechanism="fractalpus.board_cells.cli:main",
+            provenance="dry_run" if bool(getattr(args, "dry_run", False)) else "live_execution",
+            ops_dir=ops_dir_arg,
+            event_type="invoked",
+            behavioral_delta={
+                "changed": False,
+                "before": {"cmd": cmd_name, "dispatched": False},
+                "after": {"cmd": cmd_name, "dispatched": True, "exit_code": rc_int},
+                "receipt_id": f"board-cli:{cmd_name}:{rc_int}",
+            },
+            crashed=is_crashed,
+        )
+    return rc
 
 
 if __name__ == "__main__":

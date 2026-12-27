@@ -9,13 +9,15 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 from pathlib import Path
 from typing import Any, Iterator
 
-from fractalpus.commands import CommandSpec
+from fractalpus.commands import CommandSpec, register_command
 from fractalpus.commands._shared import get_cli_module
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _DAY0_BUDGET_SECONDS = 3.0
 _TRANSPORT_ERROR_TOKENS = (
@@ -54,6 +56,7 @@ _CHECKSUM_MISMATCH_TOKENS = (
     "tamper",
 )
 _SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$")
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _DEFER_DAY0_AWAKENING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fractalpus_defer_day0_awakening",
     default=False,
@@ -472,22 +475,566 @@ def _format_day0_line(info: dict[str, Any]) -> str:
     return f"  day0     : [warn] {warning}"
 
 
+def _resolve_repo_root(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "repo_root", None) or getattr(args, "repo", None)
+    return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
+
+
+def _resolve_plugins_dir(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "plugins_dir", None)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return Path.home() / ".gemini" / "config" / "plugins"
+
+
+def _resolve_home_dir(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "home_dir", None)
+    return Path(raw).expanduser().resolve() if raw else Path.home()
+
+
+def _resolve_git_commit_sha(repo_root: Path, target_ref: str) -> str:
+    ref = str(target_ref or "").strip()
+    if not ref or not (repo_root / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _is_valid_commit_sha(value: str) -> bool:
+    return bool(_HEX_COMMIT_RE.match(value))
+
+
+def _shas_match(a: str, b: str) -> bool:
+    if not _is_valid_commit_sha(a) or not _is_valid_commit_sha(b):
+        return False
+    a_low = a.lower()
+    b_low = b.lower()
+    return a_low == b_low or a_low.startswith(b_low) or b_low.startswith(a_low)
+
+
+def _is_local_head_at_or_ahead(repo_root: Path, activated_sha: str) -> bool:
+    act = str(activated_sha or "").strip()
+    head_sha = _resolve_git_commit_sha(repo_root, "HEAD")
+    if not act or not head_sha:
+        return False
+    if _shas_match(head_sha, act):
+        return True
+    if not _is_valid_commit_sha(act) or not _is_valid_commit_sha(head_sha):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", act, head_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _read_lockfile_commit_sha(repo_root: Path) -> str:
+    lock_path = repo_root / ".ops" / "fractalpus.lock.json"
+    if not lock_path.is_file():
+        return ""
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    if isinstance(data, dict):
+        return str(data.get("commit_sha") or "").strip()
+    return ""
+
+
+def _legacy_installer_eviction_context(plugins_dir: Path) -> contextlib.AbstractContextManager[Any]:
+    try:
+        from fractalpus.upgrade_cells.shadow_eviction import resilient_shadow_eviction_context
+    except ImportError:
+        try:
+            from fractalpus.upgrade_cells import resilient_shadow_eviction_context
+        except ImportError:
+            return contextlib.nullcontext()
+    return resilient_shadow_eviction_context(plugins_dir)
+
+
+def _should_check_monotonic_guard(
+    args: argparse.Namespace,
+    repo_dir: Path,
+    plugins_dir: Path,
+) -> bool:
+    _ = (args, plugins_dir)
+    return (repo_dir / ".git").exists()
+
+
+def _run_monotonic_guard(
+    *,
+    repo_root: Path,
+    plugins_dir: Path,
+    target_ref: str,
+    exact_tag: bool,
+    target_sha: str | None = None,
+) -> dict[str, Any]:
+    from fractalpus.upgrade_cells import evaluate_monotonic_guard
+
+    resolved_sha = (
+        str(target_sha).strip()
+        if target_sha is not None and str(target_sha).strip()
+        else _resolve_git_commit_sha(repo_root, target_ref)
+    )
+    return evaluate_monotonic_guard(
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        target_commit_sha=resolved_sha,
+        target_ref=target_ref,
+        exact_tag=exact_tag,
+    )
+
+
+def _run_local_main_sync_upgrade(
+    args: argparse.Namespace,
+    *,
+    upgrade_runner: Any,
+    repo_root: Path,
+    plugins_dir: Path,
+    home_dir: Path,
+) -> dict[str, Any]:
+    from fractalpus.upgrade_cells import run_local_main_with_full_sync
+
+    return run_local_main_with_full_sync(
+        args,
+        upgrade_runner=upgrade_runner,
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        home_dir=home_dir,
+    )
+
+
+def _finalize_github_activation(
+    *,
+    repo_root: Path,
+    plugins_dir: Path,
+    home_dir: Path,
+    target_ref: str,
+    payload: dict[str, Any] | None,
+    cli: Any,
+    resolved_remote_sha: str = "",
+    native_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from fractalpus.upgrade_cells import (
+        build_activation_receipt,
+        compute_file_sha256,
+        default_user_local_bin_native_path,
+        evict_shadow_plugin_dirs_resilient,
+        probe_all_local_pythons,
+        read_plugin_json_version,
+        write_activation_receipts,
+    )
+
+    _ = target_ref
+    info: dict[str, Any] = {}
+    if plugins_dir.is_dir():
+        info["shadow_eviction"] = evict_shadow_plugin_dirs_resilient(plugins_dir)
+
+    plugin_dir = plugins_dir / "fractalpus"
+    if plugin_dir.is_dir():
+        plugin_json_version = read_plugin_json_version(plugin_dir)
+        activated_version = ""
+        activated_commit_sha = ""
+        if isinstance(payload, dict):
+            activated_version = str(
+                payload.get("installed_version")
+                or payload.get("latest_release")
+                or payload.get("version")
+                or ""
+            ).strip()
+            activated_commit_sha = str(
+                payload.get("commit_sha")
+                or payload.get("activated_commit_sha")
+                or ""
+            ).strip()
+        if not activated_version:
+            activated_version = plugin_json_version
+        if not activated_version:
+            try:
+                activated_version = str(cli.get_plugin_version() or "").strip()
+            except Exception:
+                activated_version = ""
+        if not activated_commit_sha:
+            activated_commit_sha = _read_lockfile_commit_sha(repo_root)
+        if not activated_commit_sha:
+            activated_commit_sha = str(resolved_remote_sha or "").strip()
+        python_sites = probe_all_local_pythons(repo_root=repo_root)
+        native_sha = ""
+        if isinstance(native_info, dict) and native_info.get("native_binaries_refresh") == "refreshed":
+            raw_native_path = str(native_info.get("native_binaries_path") or "").strip()
+            candidate_path = Path(raw_native_path) if raw_native_path else Path()
+            if raw_native_path and candidate_path.is_file():
+                native_path = candidate_path
+            else:
+                native_path = default_user_local_bin_native_path(home_dir=home_dir)
+            if native_path.is_file():
+                native_sha = compute_file_sha256(native_path)
+        receipt = build_activation_receipt(
+            activated_version=activated_version,
+            activated_commit_sha=activated_commit_sha,
+            python_site_packages=python_sites,
+            plugin_json_version=plugin_json_version,
+            native_binary_sha256=native_sha,
+            recycled_mcp_pids=[],
+            source="github_upgrade",
+        )
+        written = write_activation_receipts(
+            receipt,
+            repo_root=repo_root,
+            plugins_dir=plugins_dir,
+        )
+        info["activation_receipt"] = receipt
+        info["activation_receipt_paths"] = written
+    return info
+
+
+def _run_live_release_gate(
+    *,
+    repo_root: Path,
+    plugins_dir: Path,
+    home_dir: Path,
+    auto_recycle_stale_mcp: bool = True,
+    evict_shadows: bool = True,
+) -> dict[str, Any]:
+    from fractalpus.release_activation_gate import verify_live_release
+
+    return verify_live_release(
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        home_dir=home_dir,
+        auto_recycle_stale_mcp=auto_recycle_stale_mcp,
+        evict_shadows=evict_shadows,
+    )
+
+
+def _format_local_main_line(result: dict[str, Any]) -> str:
+    status = "ok" if result.get("ok") else "failed"
+    detail = str(result.get("error") or result.get("reason") or "").strip()
+    suffix = f" ({detail})" if detail else ""
+    return f"  local_main: [{status}]{suffix}"
+
+
+def _format_live_release_gate_line(gate: dict[str, Any]) -> str:
+    status = "PASS" if gate.get("ok") else "FAIL"
+    tag = str(gate.get("latest_release_tag") or "").strip()
+    errors = list(gate.get("errors") or [])
+    parts = [f"status={status}"]
+    if tag:
+        parts.append(f"latest_tag={tag}")
+    if errors:
+        parts.append(f"errors={len(errors)}")
+    line = f"  live_gate: [{'ok' if gate.get('ok') else 'fail'}] {' '.join(parts)}"
+    if errors:
+        line += "\n" + "\n".join(f"    ! {err}" for err in errors)
+    return line
+
+
+def _format_activation_line(info: dict[str, Any]) -> str:
+    parts: list[str] = []
+    eviction = info.get("shadow_eviction")
+    if isinstance(eviction, dict):
+        evicted_n = len(eviction.get("evicted") or [])
+        deferred_n = len(eviction.get("deferred") or [])
+        parts.append(f"shadows_evicted={evicted_n}")
+        if deferred_n:
+            parts.append(f"shadows_deferred={deferred_n}")
+    paths = info.get("activation_receipt_paths")
+    if isinstance(paths, dict) and paths:
+        parts.append(f"receipts={len(paths)}")
+    detail = " ".join(parts) if parts else "noop"
+    return f"  activation: [{detail}]"
+
+
+def _emit_local_main_result(
+    args: argparse.Namespace,
+    result: dict[str, Any],
+    *,
+    resolved_repo: Path,
+    resolved_plugins: Path,
+    resolved_home: Path,
+    guard: dict[str, Any] | None = None,
+) -> int:
+    if guard is not None:
+        result["monotonic_guard"] = guard
+    raw_rc = result.get("rc", result.get("exit_code"))
+    if result.get("ok"):
+        rc = 0
+    elif isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc != 0:
+        rc = raw_rc
+    else:
+        rc = 1
+    if getattr(args, "verify_live_release", False) and result.get("ok"):
+        dry_run = bool(getattr(args, "dry_run", False))
+        gate = _run_live_release_gate(
+            repo_root=resolved_repo,
+            plugins_dir=resolved_plugins,
+            home_dir=resolved_home,
+            auto_recycle_stale_mcp=not dry_run,
+            evict_shadows=not dry_run,
+        )
+        result["live_release_gate"] = gate
+        if not gate.get("ok"):
+            result["ok"] = False
+            result["rc"] = 1
+            rc = 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        if guard is not None:
+            print(f"  monotonic_guard: [{guard.get('recommended_action', 'chain_local_main')}] {guard.get('reason', '')}")
+        print(_format_local_main_line(result))
+        if "live_release_gate" in result:
+            print(_format_live_release_gate_line(result["live_release_gate"]))
+    return rc
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     if getattr(args, "local_main", False):
+        if getattr(args, "check", False):
+            msg = "--local-main cannot be combined with --check."
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"[local-upgrade] ERROR: {msg}", file=sys.stderr)
+            return 2
         from fractalpus.commands.cli_cells import upgrade_cell
 
-        return int(upgrade_cell.cmd_upgrade(args))
+        resolved_repo = _resolve_repo_root(args)
+        resolved_plugins = _resolve_plugins_dir(args)
+        resolved_home = _resolve_home_dir(args)
+        if getattr(args, "json", False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = _run_local_main_sync_upgrade(
+                    args,
+                    upgrade_runner=upgrade_cell.cmd_upgrade,
+                    repo_root=resolved_repo,
+                    plugins_dir=resolved_plugins,
+                    home_dir=resolved_home,
+                )
+        else:
+            result = _run_local_main_sync_upgrade(
+                args,
+                upgrade_runner=upgrade_cell.cmd_upgrade,
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+            )
+        return _emit_local_main_result(
+            args,
+            result,
+            resolved_repo=resolved_repo,
+            resolved_plugins=resolved_plugins,
+            resolved_home=resolved_home,
+        )
 
     cli = get_cli_module()
+    dry_run = bool(getattr(args, "dry_run", False))
     should_refresh = _should_refresh_cul_binaries(args)
     should_awaken = _should_run_day0_awakening(args)
-    if not should_refresh and not should_awaken:
+    should_verify_gate = (
+        bool(getattr(args, "verify_live_release", False))
+        and not getattr(args, "check", False)
+    )
+    if not should_refresh and not should_awaken and not should_verify_gate:
         return int(cli.cmd_upgrade(args))
 
-    if getattr(args, "json", False):
+    repo_dir = _resolve_repo_root(args)
+    plugins_dir = _resolve_plugins_dir(args)
+    resolved_home = _resolve_home_dir(args)
+    effective_args = args
+    target_ref = str(getattr(args, "ref", None) or "main").strip() or "main"
+    resolved_latest_sha: str | None = None
+
+    if should_refresh and bool(getattr(args, "latest", False)):
+        fetch_rel_fn = getattr(cli, "_fetch_latest_github_release", None)
+        if not callable(fetch_rel_fn):
+            from fractalpus.commands.cli_cells._upgrade_github_helpers import (
+                _fetch_latest_github_release as fetch_rel_fn,
+            )
+        try:
+            release = fetch_rel_fn()
+            latest_tag = str(release.get("tag_name") or "").strip() if isinstance(release, dict) else ""
+            if not latest_tag:
+                raise RuntimeError("GitHub latest release response missing tag_name")
+        except Exception as exc:
+            msg = f"failed to resolve latest release: {exc}"
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        target_ref = latest_tag
+        if isinstance(release, dict):
+            for sha_key in ("commit_sha", "sha"):
+                cand_sha = str(release.get(sha_key) or "").strip()
+                if _is_valid_commit_sha(cand_sha):
+                    resolved_latest_sha = cand_sha
+                    break
+        effective_args = argparse.Namespace(**vars(args))
+        effective_args.ref = latest_tag
+        effective_args.from_github = True
+        effective_args.latest = False
+
+    if (
+        should_refresh
+        and not (repo_dir / ".git").exists()
+        and not bool(getattr(effective_args, "exact_tag", False))
+        and not resolved_latest_sha
+    ):
+        resolve_ref_fn = getattr(cli, "_resolve_github_ref", None)
+        if callable(resolve_ref_fn):
+            repo_slug = str(
+                getattr(effective_args, "github_repo", None)
+                or getattr(cli, "DEFAULT_GITHUB_REPO", "josh-p-dev/Fractalpus")
+            ).strip()
+            try:
+                ref_info = resolve_ref_fn(repo_slug, target_ref)
+                if isinstance(ref_info, dict) and ref_info.get("ok"):
+                    cand_sha = str(ref_info.get("commit_sha") or "").strip()
+                    if _is_valid_commit_sha(cand_sha):
+                        resolved_latest_sha = cand_sha
+            except Exception:
+                pass
+
+    guard: dict[str, Any] | None = None
+    if should_refresh and _should_check_monotonic_guard(effective_args, repo_dir, plugins_dir):
+        guard = _run_monotonic_guard(
+            repo_root=repo_dir,
+            plugins_dir=plugins_dir,
+            target_ref=target_ref,
+            exact_tag=bool(getattr(effective_args, "exact_tag", False)),
+            target_sha=resolved_latest_sha,
+        )
+        is_downgrade_blocked = False
+        if not guard.get("allow_github_overwrite", True) and guard.get("recommended_action") == "chain_local_main":
+            activated_sha = str(guard.get("activated_commit_sha") or "").strip()
+            if _is_local_head_at_or_ahead(repo_dir, activated_sha):
+                from fractalpus.commands.cli_cells import upgrade_cell
+
+                local_main_args = argparse.Namespace(**vars(effective_args))
+                local_main_args.local_main = True
+                local_main_args.from_github = False
+                local_main_args.auto_upgrade = False
+                local_main_args.latest = False
+                local_main_args.check = False
+                if getattr(local_main_args, "json", False):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = _run_local_main_sync_upgrade(
+                            local_main_args,
+                            upgrade_runner=upgrade_cell.cmd_upgrade,
+                            repo_root=repo_dir,
+                            plugins_dir=plugins_dir,
+                            home_dir=resolved_home,
+                        )
+                else:
+                    result = _run_local_main_sync_upgrade(
+                        local_main_args,
+                        upgrade_runner=upgrade_cell.cmd_upgrade,
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                    )
+                return _emit_local_main_result(
+                    local_main_args,
+                    result,
+                    resolved_repo=repo_dir,
+                    resolved_plugins=plugins_dir,
+                    resolved_home=resolved_home,
+                    guard=guard,
+                )
+            is_downgrade_blocked = True
+            guard = dict(guard)
+            guard["recommended_action"] = "metadata_sync_only"
+            guard["reason"] = (
+                f"Blocked downgrade: local HEAD is older than or cannot be verified against "
+                f"activated commit {activated_sha or '<missing>'}; metadata sync only."
+            )
+
+        force_equal_sha = (
+            guard.get("recommended_action") == "metadata_sync_only"
+            and bool(getattr(effective_args, "force", False))
+            and not is_downgrade_blocked
+        )
+        if (
+            not guard.get("allow_github_overwrite", True)
+            and guard.get("recommended_action") == "metadata_sync_only"
+            and not force_equal_sha
+        ):
+            sync_result: dict[str, Any] = {
+                "ok": True,
+                "rc": 0,
+                "status": "metadata_sync_only",
+                "changed": False,
+                "monotonic_guard": guard,
+            }
+            rc = 0
+            if should_verify_gate:
+                gate = _run_live_release_gate(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=not dry_run,
+                    evict_shadows=not dry_run,
+                )
+                sync_result["live_release_gate"] = gate
+                if not gate.get("ok"):
+                    sync_result["ok"] = False
+                    sync_result["rc"] = 1
+                    rc = 1
+            if getattr(effective_args, "json", False):
+                print(json.dumps(sync_result, indent=2))
+            else:
+                print(f"  monotonic_guard: [metadata_sync_only] {guard.get('reason', '')}")
+                if "live_release_gate" in sync_result:
+                    print(_format_live_release_gate_line(sync_result["live_release_gate"]))
+            return rc
+
+        if not guard.get("allow_github_overwrite", True) and not force_equal_sha:
+            action = str(guard.get("recommended_action") or "block_unverified")
+            reason = str(guard.get("reason") or "blocked by monotonic guard")
+            blocked_result: dict[str, Any] = {
+                "ok": False,
+                "rc": 1,
+                "status": action,
+                "changed": False,
+                "monotonic_guard": guard,
+                "reason": reason,
+            }
+            if getattr(effective_args, "json", False):
+                print(json.dumps(blocked_result, indent=2))
+            else:
+                print(f"error: monotonic_guard [{action}] {reason}", file=sys.stderr)
+            return 1
+
+    if getattr(effective_args, "json", False):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = int(cli.cmd_upgrade(args))
+            if should_refresh:
+                with _legacy_installer_eviction_context(plugins_dir):
+                    rc = int(cli.cmd_upgrade(effective_args))
+            else:
+                rc = int(cli.cmd_upgrade(effective_args))
         raw_out = buf.getvalue()
         if rc != 0:
             sys.stdout.write(raw_out)
@@ -496,30 +1043,116 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             payload = json.loads(raw_out)
         except (ValueError, json.JSONDecodeError):
             sys.stdout.write(raw_out)
+            if should_verify_gate:
+                gate = _run_live_release_gate(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=not dry_run,
+                    evict_shadows=not dry_run,
+                )
+                if not gate.get("ok"):
+                    return 1
             return rc
         if not isinstance(payload, dict):
             sys.stdout.write(raw_out)
+            if should_verify_gate:
+                gate = _run_live_release_gate(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=not dry_run,
+                    evict_shadows=not dry_run,
+                )
+                if not gate.get("ok"):
+                    return 1
             return rc
         if should_refresh:
-            cul_info = _refresh_cul_binaries(args=args, payload=payload, cli=cli)
+            cul_info = _refresh_cul_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(cul_info)
-            native_info = _refresh_native_blood_binaries(args=args, payload=payload, cli=cli)
+            native_info = _refresh_native_blood_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(native_info)
+            should_finalize_activation = (
+                bool(getattr(effective_args, "plugins_dir", None))
+                or bool(getattr(effective_args, "verify_live_release", False))
+                or bool(payload.get("plugin_refresh"))
+            )
+            if should_finalize_activation:
+                resolved_remote_sha = str(resolved_latest_sha or "").strip()
+                activation_info = _finalize_github_activation(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    target_ref=target_ref,
+                    payload=payload,
+                    cli=cli,
+                    resolved_remote_sha=resolved_remote_sha,
+                    native_info=native_info,
+                )
+                for key, value in activation_info.items():
+                    if key not in payload:
+                        payload[key] = value
         if should_awaken:
-            payload["day0_awakening"] = _run_day0_awakening(args=args, payload=payload)
+            payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
+        if should_verify_gate:
+            gate = _run_live_release_gate(
+                repo_root=repo_dir,
+                plugins_dir=plugins_dir,
+                home_dir=resolved_home,
+                auto_recycle_stale_mcp=not dry_run,
+                evict_shadows=not dry_run,
+            )
+            payload["live_release_gate"] = gate
+            if not gate.get("ok"):
+                payload["ok"] = False
+                rc = 1
         print(json.dumps(payload, indent=2))
         return rc
 
-    rc = int(cli.cmd_upgrade(args))
+    if should_refresh:
+        with _legacy_installer_eviction_context(plugins_dir):
+            rc = int(cli.cmd_upgrade(effective_args))
+    else:
+        rc = int(cli.cmd_upgrade(effective_args))
     if rc == 0:
         if should_refresh:
-            cul_info = _refresh_cul_binaries(args=args, payload=None, cli=cli)
+            cul_info = _refresh_cul_binaries(args=effective_args, payload=None, cli=cli)
             print(_format_cul_refresh_line(cul_info))
-            native_info = _refresh_native_blood_binaries(args=args, payload=None, cli=cli)
+            native_info = _refresh_native_blood_binaries(args=effective_args, payload=None, cli=cli)
             print(_format_native_refresh_line(native_info))
+            should_finalize_activation = (
+                bool(getattr(effective_args, "plugins_dir", None))
+                or bool(getattr(effective_args, "verify_live_release", False))
+                or (plugins_dir / "fractalpus").is_dir()
+            )
+            if should_finalize_activation:
+                resolved_remote_sha = str(resolved_latest_sha or "").strip()
+                activation_info = _finalize_github_activation(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    target_ref=target_ref,
+                    payload=None,
+                    cli=cli,
+                    resolved_remote_sha=resolved_remote_sha,
+                    native_info=native_info,
+                )
+                if activation_info:
+                    print(_format_activation_line(activation_info))
         if should_awaken:
-            day0_info = _run_day0_awakening(args=args, payload=None)
+            day0_info = _run_day0_awakening(args=effective_args, payload=None)
             print(_format_day0_line(day0_info))
+        if should_verify_gate:
+            gate = _run_live_release_gate(
+                repo_root=repo_dir,
+                plugins_dir=plugins_dir,
+                home_dir=resolved_home,
+                auto_recycle_stale_mcp=not dry_run,
+                evict_shadows=not dry_run,
+            )
+            print(_format_live_release_gate_line(gate))
+            if not gate.get("ok"):
+                rc = 1
     return rc
 
 
@@ -604,9 +1237,59 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         action="store_true",
         help="Force rebuilding and staging unified native Blood binary during --local-main.",
     )
+    p_upgrade.add_argument(
+        "--exact-tag",
+        action="store_true",
+        help="Allow explicit downgrade/pin to an exact older git tag, overriding the monotonic anti-downgrade guard.",
+    )
+    p_upgrade.add_argument(
+        "--verify-live-release",
+        action="store_true",
+        help="Run the fail-closed live release activation gate after upgrade.",
+    )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
     return p_upgrade
+
+
+def register_verify_live_release_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> argparse.ArgumentParser:
+    p_verify = subparsers.add_parser(
+        "verify-live-release",
+        help="Verify live release activation across all local Pythons, plugin.json, native binary, and MCP PIDs.",
+    )
+    p_verify.add_argument("--repo", help="Repository directory to verify (defaults to cwd).")
+    p_verify.add_argument("--repo-root", default=None, help="Repository checkout root (overrides --repo).")
+    p_verify.add_argument("--plugins-dir", default=None, help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+    p_verify.add_argument("--home-dir", default=None, help="Home directory containing .local/bin/fractalpus-native.")
+    p_verify.add_argument("--no-recycle-mcp", action="store_true", help="Report stale MCP server PIDs without recycling them.")
+    p_verify.add_argument("--no-evict-shadows", action="store_true", help="Skip shadow plugin directory eviction.")
+    p_verify.add_argument("--json", action="store_true", help="Output JSON.")
+    p_verify.set_defaults(func=cmd_verify_live_release)
+    return p_verify
+
+
+@register_command(
+    name="verify-live-release",
+    help="Verify live release activation across all local Pythons, plugin.json, native binary, and MCP PIDs.",
+    register_parser=register_verify_live_release_parser,
+    group="core",
+)
+def cmd_verify_live_release(args: argparse.Namespace) -> int:
+    """Run the fail-closed live release activation gate."""
+    result = _run_live_release_gate(
+        repo_root=_resolve_repo_root(args),
+        plugins_dir=_resolve_plugins_dir(args),
+        home_dir=_resolve_home_dir(args),
+        auto_recycle_stale_mcp=not bool(getattr(args, "no_recycle_mcp", False)),
+        evict_shadows=not bool(getattr(args, "no_evict_shadows", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(_format_live_release_gate_line(result))
+    return 0 if result.get("ok") else 1
 
 
 COMMAND_SPEC = CommandSpec(

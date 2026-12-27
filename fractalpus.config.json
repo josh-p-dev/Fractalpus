@@ -66,39 +66,45 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 450,
-    "red_steps": 600,
-    "yellow_turns": 60,
-    "red_turns": 75,
-    "yellow_context_pct": 0.45,
-    "red_context_pct": 0.65,
+    "yellow_steps": 240,
+    "red_steps": 320,
+    "yellow_turns": 45,
+    "red_turns": 60,
+    "yellow_context_pct": 0.28,
+    "red_context_pct": 0.36,
     "context_window_tokens": 1000000,
-    "yellow_transcript_mb": 1.0,
-    "red_transcript_mb": 2.5,
+    "yellow_transcript_mb": 0.55,
+    "red_transcript_mb": 0.72,
     "pcp_rotation_compactions": 1,
-    "red_compactions": 2,
+    "red_compactions": 1,
     "max_pcp_chars": 8192,
     "max_single_pin_chars": 400,
     "max_pins_block_chars": 1600,
     "max_current_chars": 4096,
     "by_level": {
       "L0": {
-        "yellow_turns": 120,
-        "red_turns": 150,
-        "yellow_steps": 700,
-        "red_steps": 900
+        "yellow_turns": 75,
+        "red_turns": 95,
+        "yellow_steps": 280,
+        "red_steps": 360
       },
       "L1": {
-        "yellow_turns": 60,
-        "red_turns": 75
+        "yellow_turns": 45,
+        "red_turns": 60,
+        "yellow_steps": 240,
+        "red_steps": 320
       },
       "L2": {
-        "yellow_turns": 60,
-        "red_turns": 75
+        "yellow_turns": 45,
+        "red_turns": 60,
+        "yellow_steps": 240,
+        "red_steps": 320
       },
       "L3": {
-        "yellow_turns": 60,
-        "red_turns": 75
+        "yellow_turns": 45,
+        "red_turns": 60,
+        "yellow_steps": 240,
+        "red_steps": 320
       }
     }
   },

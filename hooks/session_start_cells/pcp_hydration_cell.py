@@ -24,40 +24,26 @@ from typing import Any
 _HOOKS_DIR = Path(__file__).resolve().parent.parent
 _SCRIPTS_DIR = _HOOKS_DIR.parent / "scripts"
 
-def _load_script_module(module_name: str):
-    path = _SCRIPTS_DIR / f"{module_name}.py"
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {module_name} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    inserted = module_name not in sys.modules
-    if inserted:
-        sys.modules[module_name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        if inserted:
-            sys.modules.pop(module_name, None)
-        raise
-    return mod
+def _load_sibling_cell(cell_name: str):
+    pkg = sys.modules.get("hooks.session_start_cells")
+    if pkg is None:
+        init_path = Path(__file__).resolve().parent / "__init__.py"
+        spec = importlib.util.spec_from_file_location("hooks.session_start_cells", str(init_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load {cell_name}")
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules["hooks.session_start_cells"] = pkg
+        spec.loader.exec_module(pkg)
+    return pkg.load_cell(cell_name)
 
 
-def _load_parity_cell():
-    init_path = Path(__file__).resolve().parent / "__init__.py"
-    spec = importlib.util.spec_from_file_location("hooks.session_start_cells", str(init_path))
-    if spec is not None and spec.loader is not None:
-        pkg = sys.modules.get("hooks.session_start_cells")
-        if pkg is None:
-            pkg = importlib.util.module_from_spec(spec)
-            sys.modules["hooks.session_start_cells"] = pkg
-            spec.loader.exec_module(pkg)
-        return pkg.load_cell("parity_alert_cell")
-    raise ImportError("Unable to load parity_alert_cell")
-
-
-_parity_cell = _load_parity_cell()
+_parity_cell = _load_sibling_cell("parity_alert_cell")
+_inbox_cell = _load_sibling_cell("inbox_drain_cell")
 read_cached_parity_alert = _parity_cell.read_cached_parity_alert
-config_loader = _load_script_module("config_loader")
+_hook_envelope = _inbox_cell._hook_envelope
+_record_degraded_organ = _inbox_cell._record_degraded_organ
+_load_script_module = _inbox_cell._load_script_module
+config_loader = _inbox_cell.config_loader
 
 MAX_CURRENT_CHARS = 4096
 _BASELINE_COMMENT_RE = re.compile(r"<!--\s*fractalpus:baseline=([0-9a-fA-F]{7,40})\s*-->")
@@ -307,7 +293,7 @@ def _load_autonomic_bootstrap() -> Any:
         _AUTONOMIC_BOOTSTRAP_MOD = existing
         return existing
 
-    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
+    mod_path = _HOOKS_DIR.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
     if mod_path.is_file():
         try:
             spec = importlib.util.spec_from_file_location(mod_name, mod_path)
@@ -368,7 +354,7 @@ def _load_portal_composer() -> Any:
         _PORTAL_COMPOSER_MOD = existing
         return existing
 
-    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "portal_composer.py"
+    mod_path = _HOOKS_DIR.parent / "fractalpus" / "portal_composer.py"
     if mod_path.is_file():
         try:
             spec = importlib.util.spec_from_file_location(mod_name, mod_path)

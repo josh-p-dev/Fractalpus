@@ -10,6 +10,7 @@ Reads stdin once and runs active PreToolUse hooks in deterministic order:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -113,6 +114,7 @@ def _log_stderr(prefix: str, detail: str) -> None:
 _SAFETY_TOOLS: frozenset[str] = frozenset({
     "run_command",
     "read_file",
+    "view_file",
     "edit_file",
     "write_file",
     "write_to_file",
@@ -831,6 +833,11 @@ def try_native_pre_tool_use_handoff(
     drain_inbox: bool = True,
 ) -> dict[str, Any] | None:
     """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` (or standalone/legacy) binary."""
+    if drain_inbox:
+        # Direct callers own the drain. The dispatcher checks before handing off.
+        safety_deny = _run_universal_safety_guard(payload, event)
+        if safety_deny is not None:
+            return safety_deny
     nc = _get_native_cutover()
     res = nc.try_native_hook_phase(
         "pre-tool-use",
@@ -842,7 +849,7 @@ def try_native_pre_tool_use_handoff(
     if not res.ok or not isinstance(res.response, dict):
         return None
     native_resp = res.response
-    if res.certified_s0:
+    if res.certified_s0 and not drain_inbox:
         if len(_VERIFIED_NATIVE_RESP_IDS) > 128:
             _VERIFIED_NATIVE_RESP_IDS.clear()
         _VERIFIED_NATIVE_RESP_IDS.add(id(native_resp))
@@ -905,6 +912,45 @@ def _load_guard_cell(name: str) -> Any:
     return module
 
 
+def _patch_scan_parts(patch: str) -> tuple[str, str]:
+    """Separate intact path headers from additions, ignoring removals and context."""
+    headers, additions = [], []
+    lines = patch.splitlines()
+    in_hunk = False
+    for i, line in enumerate(lines):
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        # Plain unified diffs can start another file without a diff --git marker.
+        if line.startswith(("*** ", "diff --git ")) or (
+            line.startswith(("--- ", "---\t")) and i + 2 < len(lines)
+            and lines[i + 1].startswith(("+++ ", "+++\t")) and lines[i + 2].startswith("@@")
+        ):
+            in_hunk = False
+            headers.append(line)
+        elif not in_hunk and line.startswith(("--- ", "---\t", "+++ ", "+++\t")):
+            headers.append(line)
+        elif line.startswith("+"):
+            additions.append(line)
+    return "\n".join(headers), "\n".join(additions)
+
+
+def _patch_guard_view(data: dict[str, Any]) -> dict[str, Any]:
+    """Keep patch targets and additions for the topology guard's second scan."""
+    view = data.copy()
+    for key, value in data.items():
+        if key.lower() not in {
+            "toolcall", "tool_input", "toolinput", "args", "arguments", "parameters",
+            "patch", "input", "content", "text", "diff", "diff_text", "difftext",
+        }:
+            continue
+        if isinstance(value, dict):
+            view[key] = _patch_guard_view(value)
+        elif isinstance(value, str):
+            view[key] = "\n".join(_patch_scan_parts(value))
+    return view
+
+
 def _run_bucket_a_secret_scan(
     event: Any,
     env: Any,
@@ -914,11 +960,23 @@ def _run_bucket_a_secret_scan(
     try:
         qmod = _load_guard_cell("octopus_quality_reflex_guard")
         tool_args = event.tool_input if isinstance(getattr(event, "tool_input", None), dict) else {}
+        is_patch = event.tool_name.lower() == "apply_patch"
+        # Patch aliases must not also be scanned as whole-file writes.
+        scan_args = tool_args
+        if is_patch:
+            scan_args = {k: v for k, v in tool_args.items() if k.lower() not in ("content", "text")}
         changed_files, file_contents, diff_text = qmod._extract_targets_and_contents(
             payload if isinstance(payload, dict) else {},
-            tool_args,
+            scan_args,
         )
-        command = str(qmod._extract_command_text(tool_args) or "")
+        if is_patch:
+            additions = []
+            for patch in (diff_text, *qmod._extract_patch_texts(tool_args)):
+                headers, added = _patch_scan_parts(patch)
+                changed_files.extend(qmod._extract_target_paths("apply_patch", {"patch": headers}))
+                additions.append(added)
+            diff_text = "\n".join(additions)
+        command = qmod._extract_command_text(tool_args)
         rule = qmod._scan_bucket_a(changed_files, file_contents, diff_text, command)
         if rule:
             return env.format_hook_response(
@@ -940,16 +998,38 @@ def _run_bucket_a_secret_scan(
 
 
 def _run_universal_safety_guard(
-    event: Any,
-    env: Any,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any],
+    event: Any | None = None,
 ) -> dict[str, Any] | None:
     """Run Bucket-A pure-stdlib `guard_universal_safety` + secret scan (fail-closed on deny or error)."""
-    tool_lower = str(event.tool_name or "").strip().lower()
+    env = _get_envelope()
+    if event is None:
+        event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    tool_lower = str(event.tool_name or payload.get("toolName") or "").strip().lower()
+    if tool_lower in {"exec_command", "terminal"}:
+        tool_lower = "run_command"
     if tool_lower not in _SAFETY_TOOLS and tool_lower != "":
         return None
     try:
         safety_mod = _load_sibling_module("guard_universal_safety")
+        # The envelope only keeps dict inputs. Preserve raw commands and patches
+        # for both stdlib checks without changing the payload sent to native.
+        qmod = _load_guard_cell("octopus_quality_reflex_guard")
+        args = event.tool_input or qmod._extract_tool_args(payload)
+        call = payload.get("toolCall")
+        raw = call.get("args") if isinstance(call, dict) else None
+        if not isinstance(raw, str):
+            raw = qmod._get_first_str(payload, ("tool_input", "toolInput", "input", "args", "arguments"))
+        if tool_lower == "apply_patch" and not args:
+            args = {"patch": raw or payload.get("patch")}
+        if tool_lower in safety_mod._SHELL_TOOL_NAMES:
+            command = (
+                qmod._extract_command_text(args) or args.get("commandLine")
+                or qmod._extract_command_text(payload) or payload.get("commandLine") or raw
+            )
+            if command:
+                args = {**args, "CommandLine": command}
+        event = replace(event, tool_name=tool_lower, tool_input=args)
         safety_res = safety_mod._evaluate_hook_event(event)
         if isinstance(safety_res, dict) and str(safety_res.get("decision") or "").lower() in {"deny", "block"}:
             return env.format_hook_response(
@@ -991,20 +1071,19 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
-    if allow_native:
+    safety_deny = _run_universal_safety_guard(payload, event)
+    # Native hooks can acknowledge inbox messages themselves. Only sessionless
+    # calls can safely collect a native verdict after a Python denial.
+    if allow_native and (safety_deny is None or not _extract_inbox_conv_id(payload, event)):
         native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
         if native_resp is not None:
             certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
             _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
             if _is_deny_response(native_resp):
                 return native_resp
-            # v5.0.0 S0 re-scan composting: only skip Python S0 guards when a real
-            # SHA-256-verified native binary certified S0 ALLOW (and not double-checking).
-            # Uncertified/monkeypatched dicts still run defense-in-depth safety & staleness.
+            if safety_deny is not None:
+                return safety_deny
             if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
-                safety_deny = _run_universal_safety_guard(event, env, payload=payload)
-                if safety_deny is not None:
-                    return safety_deny
                 stale_deny = _run_shift_staleness_pre_tool_use(payload)
                 if stale_deny is not None:
                     return stale_deny
@@ -1021,7 +1100,6 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     extras: dict[str, Any] = {}
 
     # 1. guard_universal_safety (fail-closed)
-    safety_deny = _run_universal_safety_guard(event, env, payload=payload)
     if safety_deny is not None:
         return safety_deny
 
@@ -1034,7 +1112,8 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     if tool_lower in _TOPOLOGY_TOOLS:
         try:
             topo_mod = _load_sibling_module("fractal_topology_guard")
-            topo_res = topo_mod.handle_payload(payload)
+            guard_payload = _patch_guard_view(payload) if tool_lower == "apply_patch" else payload
+            topo_res = topo_mod.handle_payload(guard_payload)
             if _is_deny_response(topo_res):
                 return topo_res
             _collect_advisories(topo_res, additional_contexts, system_messages, extras)

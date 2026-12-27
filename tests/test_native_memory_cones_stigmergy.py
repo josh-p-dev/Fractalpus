@@ -230,6 +230,53 @@ def test_circuit_breaker_fallback_on_absent_unpromoted_tampered_and_error(tmp_pa
     assert tampered.fallback_reason and tampered.fallback_reason.startswith("tampered:")
     assert tampered_stub.breaker.get_state("memory").state == CircuitState.OPEN
 
+    # Non-dict / overflow hop_distance fails closed to Python + records breaker failure.
+    bad_payload = {"ok": True, "results": [{"record_id": "rec-keep", "score": 1.0, "hop_distance": 1e400}]}
+    bad_json_exe, bad_json_sha = _make_fake_native_memory_script(tmp_path / "overflow_bin", bad_payload)
+    overflow_stub = _StubDispatcher(repo, bad_json_exe, bad_json_sha)
+    overflow_res = inject_cone_memory(
+        repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False,
+        native_dispatcher=overflow_stub,
+    )
+    assert overflow_res.native_used is False
+    assert overflow_res.fallback_reason == "native_malformed_result"
+    assert overflow_stub.breaker.get_state("memory").failure_count >= 1
+
+    # Missing promotion receipt fails closed when require_verdict=True on real dispatcher.
+    real_disp = NativeHotPathDispatcher(repo, install_root=tmp_path / "bin", search_path=False)
+    unpromoted_real = inject_cone_memory(
+        repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False,
+        native_dispatcher=real_disp,
+    )
+    assert unpromoted_real.native_used is False
+
+    # Half-open breaker probe records failure when resolver raises.
+    ho_breaker = NativeCircuitBreaker(repo / ".ops" / "native_circuit_breaker.json", cooldown_s=0.0)
+    ho_breaker.trip_open("memory", "seed_open")
+    ho_stub = _StubDispatcher(repo, exe, sha)
+    ho_stub.breaker = ho_breaker
+    ho_stub.resolve_verified_unified_binary = lambda: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    ho_res = inject_cone_memory(
+        repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False,
+        native_dispatcher=ho_stub,
+    )
+    assert ho_res.native_used is False
+    assert ho_res.fallback_reason == "resolver_error:RuntimeError"
+    assert ho_breaker.get_state("memory").probe_in_flight is False
+
+    # Relative repo path resolves pyramid cleanly (no double subrepo/subrepo).
+    import os
+    old_cwd = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        rel_res = inject_cone_memory(
+            "repo", owned_globs=["alpha/**"], ops_dir=None, record_ledger=False,
+            native_dispatcher=_StubDispatcher(repo, exe, sha),
+        )
+        assert rel_res.effective is True
+    finally:
+        os.chdir(old_cwd)
+
 
 def test_capsule_ledger_disk_and_corrupt_revocation_enforcement(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
@@ -271,13 +318,47 @@ def test_capsule_ledger_disk_and_corrupt_revocation_enforcement(tmp_path: Path) 
     )
     assert [h["record_id"] for h in res_disk.ppr_hits] == ["plain-1"]
 
-    # Corrupt revocation store fails closed for capsule-backed records only.
-    ledger_path.write_text("{not valid json", encoding="utf-8")
-    res_corrupt = inject_cone_memory(
+    # Corrupt revocation store (truncated JSON, empty JSON, invalid field type) fails closed for capsules.
+    for bad_text in ("{not valid json", "   ", json.dumps({"revoked": "cap-live-1"})):
+        ledger_path.write_text(bad_text, encoding="utf-8")
+        res_corrupt = inject_cone_memory(
+            repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False, use_native=False,
+        )
+        assert [h["record_id"] for h in res_corrupt.ppr_hits] == ["plain-1"]
+        assert res_corrupt.revoked_dropped >= 1
+
+    # Signer key revocation resolves capsule_id -> key_id from capsule ledger.
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "capsules": {"cap-live-1": {"capsule_id": "cap-live-1", "signature": {"key_id": "key-bad"}}},
+                "receipts": {},
+                "revoked": [],
+                "revoked_key_ids": ["key-bad"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_signer = inject_cone_memory(
         repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False, use_native=False,
     )
-    assert [h["record_id"] for h in res_corrupt.ppr_hits] == ["plain-1"]
-    assert res_corrupt.revoked_dropped >= 1
+    assert [h["record_id"] for h in res_signer.ppr_hits] == ["plain-1"]
+    assert res_signer.revoked_dropped >= 1
+
+    # Revocation tombstone following an active record with same record_id wins.
+    _write_jsonl(
+        ops_dir / "research" / "prior_art_pyramid.jsonl",
+        [
+            {"record_id": "tomb-1", "kind": "claim", "summary": "STALE_TOMB alpha router", "t_valid": "2026-01-01T00:00:00Z", "globs": ["alpha/**"]},
+            {"record_id": "tomb-1", "kind": "claim", "status": "revoked", "summary": "REVOKED", "t_valid": "2026-01-02T00:00:00Z", "globs": ["alpha/**"]},
+            {"record_id": "live-1", "kind": "claim", "summary": "LIVE_KEEP alpha router", "t_valid": "2026-01-01T00:00:00Z", "globs": ["alpha/**"]},
+        ],
+    )
+    ledger_path.unlink()
+    res_tomb = inject_cone_memory(
+        repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False, use_native=False,
+    )
+    assert [h["record_id"] for h in res_tomb.ppr_hits] == ["live-1"]
 
 
 def test_warm_cone_latency_budget_and_live_binary_smoke(tmp_path: Path) -> None:
@@ -348,9 +429,32 @@ def test_hook_dispatchers_stigmergic_feedback_and_canary(tmp_path: Path, monkeyp
     assert res3["stigmergyFeedback"]["repel"] >= 1.0
     assert "[STIGMERGY]" in res3.get("additionalContext", "")
 
-    pre_res = dispatch_pre_invocation({"cwd": str(repo), "conversation_id": "cid-stig-1"})
-    assert "[STIGMERGY]" in pre_res.get("additionalContext", "")
-    assert "repel:cmd:pytest" in pre_res.get("additionalContext", "")
+    # Env-var assignment prefix never leaks into pheromone keys or advisories.
+    secret_cmd_res = dispatch_post_tool_use({
+        "cwd": str(repo),
+        "conversation_id": "cid-stig-1",
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "PASSWORD=testmarker42 pytest tests/unit"},
+        "toolResult": {"exitCode": 1},
+    })
+    assert "testmarker42" not in json.dumps(secret_cmd_res)
+    assert secret_cmd_res["stigmergyFeedback"]["key"] == "cmd:pytest"
+    assert secret_cmd_res["stigmergyFeedback"]["kind"] == "repel"
+
+    # Relative file edit resolves against workspace and matches glob filter in pre_invocation.
+    dispatch_post_tool_use({
+        "cwd": str(repo),
+        "conversation_id": "cid-stig-1",
+        "tool_name": "edit_file",
+        "tool_input": {"Path": "src/a.py"},
+        "toolResult": {"exitCode": 1},
+    })
+    pre_res = dispatch_pre_invocation({"cwd": str(repo), "conversation_id": "cid-stig-1", "owned_globs": ["src/**"]})
+    assert "injectSteps" in pre_res and pre_res.get("terminationBehavior") == ""
+    pre_text = json.dumps(pre_res)
+    assert "[STIGMERGY]" in pre_text
+    assert "file:src/a.py" in pre_text
+    assert "testmarker42" not in pre_text
 
     monkeypatch.setenv("FRACTALPUS_DISABLE_STIGMERGY_HOOKS", "1")
     optout_res = dispatch_pre_invocation({"cwd": str(repo), "conversation_id": "cid-stig-1"})
@@ -359,4 +463,7 @@ def test_hook_dispatchers_stigmergic_feedback_and_canary(tmp_path: Path, monkeyp
     assert audit_hooks_pure_stdlib(REPO_ROOT / "hooks") == []
     canary = run_hook_isolation_canary(REPO_ROOT, isolated=True)
     assert canary["ok"] is True, canary
-    assert len(canary["probes"]) == 5
+    assert {p["name"] for p in canary["probes"]} == {
+        "benign_command", "benign_edit", "secret_command", "forbidden_write", "session_start",
+    }
+    assert all(p["ok"] is True for p in canary["probes"])

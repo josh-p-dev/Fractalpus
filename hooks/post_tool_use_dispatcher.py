@@ -305,35 +305,63 @@ def _extract_stigmergy_feedback_key(
         raw_p = args.get(path_key)
         if isinstance(raw_p, str) and raw_p.strip():
             p = Path(raw_p.strip())
+            resolved_ws = workspace.resolve()
+            resolved_p = (p if p.is_absolute() else resolved_ws / p).resolve()
             try:
-                rel = p.resolve().relative_to(workspace.resolve()).as_posix()
+                rel = resolved_p.relative_to(resolved_ws).as_posix()
                 return f"file:{rel}"
             except (OSError, ValueError):
                 return f"file:{p.name}" if p.name else f"tool:{tool_lower}"
     for cmd_key in ("CommandLine", "command", "cmd"):
         raw_c = args.get(cmd_key)
         if isinstance(raw_c, str) and raw_c.strip():
-            first = raw_c.strip().split()[0].strip("'\"`")
+            # Skip leading shell env-assignment prefixes (e.g. PASSWORD=... pytest)
+            # so secret values never leak into pheromone keys or advisories.
+            tokens = [t.strip("'\"`") for t in raw_c.strip().split() if t.strip("'\"`")]
+            first = ""
+            for tok in tokens:
+                if tok in ("env", "sudo", "command"):
+                    continue
+                if "=" in tok:
+                    continue
+                first = tok
+                break
+            if not first:
+                return f"tool:{tool_lower}"
             exe = Path(first).name.lower().removesuffix(".exe")
             safe_exe = "".join(ch for ch in exe if ch.isalnum() or ch in "._-")[:32]
-            if safe_exe:
+            if safe_exe and not safe_exe.startswith(("sk-", "ghp_", "glpat-", "akia")):
                 return f"cmd:{safe_exe}"
     return f"tool:{tool_lower}"
 
 
 def _infer_tool_succeeded(payload: dict[str, Any]) -> bool:
+    try:
+        ptu_mod = _load_sibling_module("post_tool_use")
+        extractor = getattr(ptu_mod, "_extract_outcome_fields", None)
+        if callable(extractor):
+            exit_code, is_error, _diag = extractor(payload)
+            if is_error or (exit_code is not None and exit_code != 0):
+                return False
+    except Exception:
+        pass
     for err_flag in ("is_error", "isError"):
         if payload.get(err_flag) is True:
             return False
     if payload.get("error"):
         return False
-    for container_key in ("tool_response", "toolResponse", "tool_result", "result"):
+    for container_key in ("tool_response", "toolResponse", "tool_result", "toolResult", "result"):
         resp = payload.get(container_key)
         if not isinstance(resp, dict):
             continue
         if resp.get("is_error") is True or resp.get("isError") is True:
             return False
         if resp.get("ok") is False or resp.get("success") is False:
+            return False
+        status_raw = resp.get("status")
+        if isinstance(status_raw, str) and status_raw.strip().lower() in (
+            "error", "err", "fail", "failed", "exception", "timeout",
+        ):
             return False
         for rc_key in ("exit_code", "exitCode", "returncode", "return_code"):
             rc = resp.get(rc_key)

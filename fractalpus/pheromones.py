@@ -10,6 +10,7 @@ Pure Python 3.10+ stdlib implementation providing:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import math
 import os
@@ -363,13 +364,24 @@ class PheromoneBlackboard:
             entries = self._read_entries()
         finally:
             self._release_lock(lock_fd)
-        candidate_keys = sorted(
-            {
-                e.key
-                for e in entries
-                if safe_filter is None or e.key in safe_filter
-            }
-        )
+
+        def _matches_filter(entry_key: str) -> bool:
+            if safe_filter is None:
+                return True
+            if entry_key in safe_filter:
+                return True
+            norm_key = entry_key.removeprefix("file:").replace("\\", "/").lstrip("./")
+            for pat in safe_filter:
+                norm_pat = pat.removeprefix("file:").replace("\\", "/").lstrip("./")
+                if entry_key == pat or norm_key == norm_pat:
+                    return True
+                if fnmatch.fnmatchcase(norm_key, norm_pat):
+                    return True
+                if norm_pat.endswith("/**") and norm_key.startswith(norm_pat[:-2]):
+                    return True
+            return False
+
+        candidate_keys = sorted({e.key for e in entries if _matches_filter(e.key)})
         scored: list[PheromoneSignal] = []
         for k in candidate_keys:
             sig = self._sense_from_entries(entries, k, ts)

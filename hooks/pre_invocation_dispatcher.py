@@ -252,8 +252,15 @@ def dispatch_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     # 4. Default-ON stigmergic pheromone context (pure-stdlib safe, fail-open)
     try:
         stig_ctx = _sense_stigmergic_context(payload)
-        if stig_ctx and stig_ctx not in additional_contexts:
-            additional_contexts.append(stig_ctx)
+        if stig_ctx:
+            stig_res = env.format_hook_response(
+                harness=harness,
+                event_type=env.EventType.PRE_INVOCATION,
+                additional_context=stig_ctx,
+            )
+            _collect_pre_invocation_output(
+                stig_res, inject_steps, system_messages, additional_contexts, termination_behavior
+            )
     except Exception as exc:
         _log_stderr("stigmergic_bus_bridge degraded", f"{type(exc).__name__}: {exc}")
 

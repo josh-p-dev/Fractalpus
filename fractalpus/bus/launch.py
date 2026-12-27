@@ -727,6 +727,10 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             if raw_entry_goal is not None and raw_entry_goal is not False and norm_bus_lvl != "l0":
                 raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
 
+            entry.pop("l0_goal_applied", None)
+            entry.pop("l0_goal_line_1", None)
+            entry.pop("l0_goal_source", None)
+
             if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
                 brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
             cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
@@ -811,8 +815,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     configured_l0_model=resolved_model,
                 )
                 if _lane_goal_meta:
-                    entry["goal_mode"] = True
+                    entry["l0_goal_applied"] = True
                     entry["l0_goal_line_1"] = _lane_goal_meta["line_1"]
+                    entry["l0_goal_source"] = _lane_goal_meta["source"]
             entry["model"] = resolved_model
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
@@ -828,6 +833,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
+                "goal_key": (entry.get("goal_directive"), entry.get("goal"), entry.get("goal_mode")),
                 "entry": entry,
                 "out_dir": out_dir,
                 "brief_path": brief_path_str,
@@ -892,7 +898,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
                 pf = verified_preflight.get(slot_name)
                 live_brief_path = str(live_entry.get("brief_path") or live_entry.get("brief_file") or "").strip()
-                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != live_brief_path:
+                live_goal_key = (
+                    live_entry.get("goal_directive"),
+                    live_entry.get("goal"),
+                    live_entry.get("goal_mode"),
+                )
+                if (
+                    pf is None
+                    or pf["gh_key"] != live_gh_key
+                    or pf["brief_path"] != live_brief_path
+                    or pf.get("goal_key") != live_goal_key
+                ):
                     needs_retry = True
                     break
 
@@ -901,6 +917,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 entry.pop("worktree_pool", None)
                 entry.pop("dispatch_policy", None)
                 entry.pop("effective_concurrency_cap", None)
+                entry.pop("l0_goal_applied", None)
+                entry.pop("l0_goal_line_1", None)
+                entry.pop("l0_goal_source", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",
@@ -912,8 +931,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     "dispatch_policy",
                     "effective_concurrency_cap",
                     "worktree_pool",
-                    "goal_mode",
+                    "l0_goal_applied",
                     "l0_goal_line_1",
+                    "l0_goal_source",
                 ):
                     if k in pf_entry:
                         entry[k] = copy.deepcopy(pf_entry[k])

@@ -462,6 +462,8 @@ def route_model_for_role(
 
     if is_explicit_pin:
         model = config_loader.resolve_model_alias(explicit_stripped, cfg)
+    elif norm_lvl == "l0":
+        model = config_loader.resolve_model("l0", cfg=cfg)
     elif norm_role in norm_overrides:
         raw_ov = norm_overrides[norm_role]
         if raw_ov.lower() in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
@@ -474,8 +476,6 @@ def route_model_for_role(
         model = auto_tx_model
     elif gear_model:
         model = gear_model
-    elif norm_lvl == "l0":
-        model = config_loader.resolve_model("l0", cfg=cfg)
     elif norm_lvl == "l3":
         model = _resolve_tier_model_safe("l3", cfg=cfg, cwd=cwd)
     elif norm_role == "chief_of_staff":

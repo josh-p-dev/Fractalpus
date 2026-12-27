@@ -24,11 +24,58 @@ _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "gemini-4-carbon-high",
     "gemini-carbon-high",
 })
+_L0_MODEL_EQUIVALENCE_GROUPS: tuple[frozenset[str], ...] = (
+    _L0_CARBON_MODEL_EQUIVALENTS,
+    frozenset({"gemini-4-neon-xhigh", "gemini-neon-xhigh"}),
+    frozenset({"gemini-4-neon-high", "gemini-neon-high"}),
+)
+_EXPLICIT_L0_TOKENS: frozenset[str] = frozenset({"0", "l0", "level0", "level-0", "level_0"})
 _LEADING_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _LEADING_SWARM_RE = re.compile(r"^/swarm(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _LEADING_GOAL_RE = re.compile(r"^/goal(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _ACTIVE_GOAL_DIRECTIVE_MARKER = "## Active Mission Goal Directive"
+_GOAL_DIRECTIVE_START_MARKER = "<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START -->"
+_GOAL_DIRECTIVE_END_MARKER = "<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:END -->"
+_GOAL_DIRECTIVE_BLOCK_RE = re.compile(
+    r"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START -->.*?<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:END -->[ \t]*\r?\n*",
+    re.DOTALL,
+)
+_LEGACY_GOAL_DIRECTIVE_BLOCK_RE = re.compile(
+    r"(?:^|\n)## Active Mission Goal Directive\r?\n(?:- \*\*[^\n]*\r?\n)*\r?\n*",
+)
 _GOAL_LINE_1_MAX_CHARS = 280
+
+
+def _is_explicit_l0_level(level: str) -> bool:
+    """Return True strictly for explicit L0 level tokens (never defaulting unknown levels to L0)."""
+    raw = str(level or "").strip()
+    if not raw:
+        return False
+    # Enforce L4+ ceiling check via normalize_bus_level without trusting its default="l0" fallback.
+    normalize_bus_level(raw)
+    return raw.lower() in _EXPLICIT_L0_TOKENS
+
+
+def _l0_models_equivalent(requested: str, returned: str) -> bool:
+    req = str(requested or "").strip().lower()
+    ret = str(returned or "").strip().lower()
+    if not req or not ret:
+        return True
+    if req == ret:
+        return True
+    return any(req in grp and ret in grp for grp in _L0_MODEL_EQUIVALENCE_GROUPS)
+
+
+def _strip_auto_goal_directive_block(body: str) -> tuple[str, bool]:
+    """Remove any previously auto-generated L0 goal directive block, returning ``(cleaned, found)``."""
+    text = str(body or "")
+    if _GOAL_DIRECTIVE_START_MARKER in text and _GOAL_DIRECTIVE_END_MARKER in text:
+        cleaned, count = _GOAL_DIRECTIVE_BLOCK_RE.subn("", text, count=1)
+        return cleaned.lstrip("\r\n"), count > 0
+    if _ACTIVE_GOAL_DIRECTIVE_MARKER in text:
+        cleaned, count = _LEGACY_GOAL_DIRECTIVE_BLOCK_RE.subn("\n", text, count=1)
+        return cleaned.lstrip("\r\n"), count > 0
+    return text, False
 
 
 def _split_leading_slash_line(text: str) -> tuple[str, str]:
@@ -211,7 +258,7 @@ def _format_goal_directive_section(
     explicit_summary: str = "",
     configured_l0_model: str = "",
 ) -> str:
-    lines: list[str] = [_ACTIVE_GOAL_DIRECTIVE_MARKER]
+    lines: list[str] = [_GOAL_DIRECTIVE_START_MARKER, _ACTIVE_GOAL_DIRECTIVE_MARKER]
     if contract:
         if contract.get("revision") is not None:
             lines.append(f"- **Mission Revision:** `{contract['revision']}`")
@@ -228,7 +275,10 @@ def _format_goal_directive_section(
         if configured_l0_model:
             lines.append(f"- **Configured L0 Model:** `{configured_l0_model}`")
         lines.append(f"- **Goal Directive:** {explicit_summary}")
-    return "\n".join(lines) if len(lines) > 1 else ""
+    if len(lines) <= 2:
+        return ""
+    lines.append(_GOAL_DIRECTIVE_END_MARKER)
+    return "\n".join(lines)
 
 
 def apply_l0_goal_prompt(
@@ -244,20 +294,35 @@ def apply_l0_goal_prompt(
 ) -> tuple[str, dict[str, Any] | None]:
     """Ensure L0 ``CreateConversation`` prompts invoke ``/goal `` on line 1 when goal mode is active.
 
-    Strictly scoped to L0 conversations; non-L0 levels (L1/L2/L3/worker) are returned unchanged.
-    Idempotent: re-applying to an already-normalized prompt yields identical output.
+    Strictly scoped to L0 conversations; non-L0 levels (L1/L2/L3/worker) and unknown levels
+    are returned unchanged. Reconciles previously auto-generated directives against the current
+    mission so mission replacement, explicit directive override, and deactivation never leak
+    stale goals. Idempotent when mission state is unchanged.
     """
     raw_level = str(level or "").strip()
-    is_l0 = (bool(raw_level) and normalize_bus_level(raw_level) == "l0") or (
-        not raw_level and bool(allow_l0)
-    )
+    is_l0 = _is_explicit_l0_level(raw_level) if raw_level else bool(allow_l0)
     if not is_l0:
         return prompt_text, None
 
     contract = load_active_l0_goal_contract(cwd=cwd, ops_dir=ops_dir)
     explicit_str = explicit_goal.strip() if isinstance(explicit_goal, str) else ""
     explicit_enabled = (explicit_goal is True) or bool(explicit_str)
+
+    text = str(prompt_text or "")
+    stripped = text.lstrip()
+    nl_idx = stripped.find("\n")
+    first_line = stripped if nl_idx == -1 else stripped[:nl_idx].rstrip("\r")
+    rest = "" if nl_idx == -1 else stripped[nl_idx + 1 :].lstrip("\r\n")
+    cleaned_rest, had_generated_block = _strip_auto_goal_directive_block(rest)
+
     if contract is None and not explicit_enabled:
+        # If this prompt came from an auto-generated goal handoff whose mission was later
+        # deactivated/superseded, strip the stale generated `/goal` line and directive block.
+        if had_generated_block and _LEADING_GOAL_RE.match(first_line):
+            cleaned_out = cleaned_rest
+            if cleaned_out and not cleaned_out.endswith("\n"):
+                cleaned_out += "\n"
+            return cleaned_out, None
         return prompt_text, None
 
     eff_l0_model = str(configured_l0_model or "").strip()
@@ -277,31 +342,27 @@ def apply_l0_goal_prompt(
         or "Continue active L0 shift mission until Founder stop_condition is met."
     )
 
-    text = str(prompt_text or "")
-    stripped = text.lstrip()
-    nl_idx = stripped.find("\n")
-    first_line = stripped if nl_idx == -1 else stripped[:nl_idx].rstrip("\r")
-    rest = "" if nl_idx == -1 else stripped[nl_idx + 1 :].lstrip("\r\n")
-
     if _LEADING_GOAL_RE.match(first_line):
         existing_after = first_line[len("/goal") :].strip()
-        line_1 = f"/goal {existing_after}" if existing_after else f"/goal {default_summary}"
-        body = rest
+        if explicit_str or had_generated_block or not existing_after:
+            # Reconcile stale auto-generated or explicitly replaced `/goal` line against current mission.
+            line_1 = f"/goal {default_summary}"
+        else:
+            line_1 = f"/goal {existing_after}"
+        body = cleaned_rest
     elif _LEADING_SWARM_RE.match(first_line):
         # L0 never spawns native /swarm workers; replace leading /swarm with real /goal.
         line_1 = f"/goal {default_summary}"
-        body = rest
+        body = cleaned_rest
     else:
         line_1 = f"/goal {default_summary}"
-        body = text.lstrip("\r\n")
+        body, _ = _strip_auto_goal_directive_block(text.lstrip("\r\n"))
 
-    directive_section = ""
-    if _ACTIVE_GOAL_DIRECTIVE_MARKER not in body:
-        directive_section = _format_goal_directive_section(
-            contract,
-            explicit_summary=explicit_str,
-            configured_l0_model=eff_l0_model,
-        )
+    directive_section = _format_goal_directive_section(
+        contract,
+        explicit_summary=explicit_str,
+        configured_l0_model=eff_l0_model,
+    )
 
     parts = [line_1]
     if directive_section:
@@ -316,9 +377,9 @@ def apply_l0_goal_prompt(
         "goal_mode": True,
         "line_1": line_1,
         "l0_model": eff_l0_model,
-        "stop_condition": (contract or {}).get("stop_condition") or explicit_str,
+        "stop_condition": explicit_str or (contract or {}).get("stop_condition") or "",
         "revision": (contract or {}).get("revision"),
-        "source": "mission_json" if contract is not None else "explicit_flag",
+        "source": "explicit_flag" if explicit_str else ("mission_json" if contract is not None else "explicit_flag"),
     }
     return final_prompt, meta
 
@@ -371,9 +432,7 @@ def _verify_returned_model(
     ).strip().lower()
     if not returned:
         return
-    eff_allow_l0 = bool(allow_l0) or (
-        bool(str(level or "").strip()) and normalize_bus_level(level) == "l0"
-    )
+    eff_allow_l0 = bool(allow_l0) or _is_explicit_l0_level(level)
     cfg = config_loader.load_config(cwd)
     banned, _ = config_loader.is_model_banned(returned, allow_l0=eff_allow_l0, cwd=cwd, cfg=cfg)
     if banned:
@@ -414,6 +473,19 @@ def _verify_returned_model(
             conversation_id=cid,
             returned_model=returned,
         )
+    if eff_allow_l0 and str(requested or "").strip():
+        req_resolved = config_loader.resolve_model_alias(str(requested).strip(), cfg).lower()
+        ret_resolved = config_loader.resolve_model_alias(returned, cfg).lower()
+        if not _l0_models_equivalent(req_resolved, ret_resolved):
+            cid = str(conv_d.get("id") or "").strip()
+            raise PostCreateVerificationError(
+                f"ConversationService silently downgraded or mismatched L0 model: "
+                f"requested {requested!r} but got {returned!r}"
+                + (f" (conversation_id={cid!r})" if cid else "")
+                + ".",
+                conversation_id=cid,
+                returned_model=returned,
+            )
 
 
 def _is_not_found_error(exc: BaseException) -> bool:
@@ -477,9 +549,7 @@ def create_full_conversation(
     explicit_goal: bool | str | None = None,
 ) -> tuple[dict[str, Any], str]:
     ob = get_org_bus()
-    eff_allow_l0 = bool(allow_l0) or (
-        bool(str(level or "").strip()) and normalize_bus_level(level) == "l0"
-    )
+    eff_allow_l0 = bool(allow_l0) or _is_explicit_l0_level(level)
     ob.validate_child_model(model, allow_l0=eff_allow_l0, cwd=cwd)
     try:
         from fractalpus.bus._title_guard import format_sidebar_title

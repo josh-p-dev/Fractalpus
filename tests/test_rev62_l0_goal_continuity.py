@@ -730,3 +730,313 @@ def test_build_dry_role_prompt_preserves_both_goal_and_swarm_on_line_1(tmp_path:
     assert cont["allow_l0"] is True
     assert cont["goal_mode"] is True
     assert cont["slash_goal_line_1"].startswith("/goal ")
+
+
+def test_rotate_shift_validates_l0_successor_before_retiring_old_cid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    repo = tmp_path / "repo_bad_l0"
+    _write_repo_ops(
+        repo,
+        config={
+            "antigravity_project_id": "proj-rev62-test",
+            "models": {
+                "l0": "claude-opus-4",
+                "l1": "gemini-4-neon-high",
+                "l2": "gemini-4-neon-medium",
+                "worker": "gemini-helium-medium",
+            },
+        },
+        mission=_sample_rev62_mission(),
+    )
+    retired_calls: list[str] = []
+
+    def fake_retire(cid: str, **kwargs: Any) -> dict[str, Any]:
+        retired_calls.append(cid)
+        return {"retired": cid, "archived": True}
+
+    ns = type(
+        "Args",
+        (),
+        {
+            "shift_id": "l0-bad-model",
+            "role_level": "L0",
+            "conversation_id": "cid-old-l0",
+            "new_conversation_id": "",
+            "parent_cid": "human",
+            "trigger_level": "yellow",
+            "trigger_reason": ["yellow"],
+            "intent": "rotate",
+            "next_move": [],
+            "manifest": "",
+            "repo_root": str(repo),
+            "ops_dir": "",
+            "current_md": "",
+            "handoff_out": str(tmp_path / "hf_bad"),
+            "no_retire": False,
+            "dry_run": False,
+            "archive": True,
+            "recursive": False,
+            "shifts_dir": "",
+            "artifact_dir": "",
+        },
+    )()
+
+    with pytest.raises(ValueError, match="banned"):
+        org_bus_supervisor.cmd_rotate_shift(
+            ns,
+            retire_fn=fake_retire,
+            snapshot_fn=lambda **kw: {
+                "collected_utc": "2026-12-27T03:00:00Z",
+                "repo_root": str(repo),
+                "ops_dir": str(repo / ".ops"),
+                "git_head": "ae79a08",
+                "git_status": "## main",
+                "worktrees": [],
+                "open_prs": [],
+                "open_issues": [],
+                "children": [],
+            },
+        )
+    assert retired_calls == []
+
+
+def test_l0_goal_reconciles_mission_replacement_deactivation_and_explicit_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    repo = tmp_path / "repo_reconcile"
+    _write_repo_ops(repo, mission=_sample_rev62_mission(stop_condition="Mission First Directive"))
+
+    first_prompt, meta1 = conversation_create_cell.apply_l0_goal_prompt(
+        "# Handoff Body\nKeep going.\n",
+        level="L0",
+        cwd=repo,
+    )
+    assert meta1 is not None
+    assert first_prompt.startswith("/goal Mission First Directive\n")
+    assert "Mission First Directive" in first_prompt
+
+    # Replace MISSION.json with a new mission: re-applying MUST update both line 1 and directive block.
+    _write_repo_ops(
+        repo,
+        mission=_sample_rev62_mission(revision=63, stop_condition="Mission Second Directive"),
+    )
+    second_prompt, meta2 = conversation_create_cell.apply_l0_goal_prompt(
+        first_prompt,
+        level="L0",
+        cwd=repo,
+    )
+    assert meta2 is not None
+    assert second_prompt.startswith("/goal Mission Second Directive\n")
+    assert "Mission Second Directive" in second_prompt
+    assert "Mission First Directive" not in second_prompt
+    assert "# Handoff Body" in second_prompt
+
+    # Explicit replacement directive overrides current line 1 cleanly.
+    override_prompt, meta_ov = conversation_create_cell.apply_l0_goal_prompt(
+        second_prompt,
+        level="L0",
+        cwd=repo,
+        explicit_goal="Explicit Override Directive",
+    )
+    assert meta_ov is not None
+    assert override_prompt.startswith("/goal Explicit Override Directive\n")
+    assert "# Handoff Body" in override_prompt
+
+    # Deactivating MISSION.json strips the auto-generated `/goal` and directive block.
+    _write_repo_ops(
+        repo,
+        mission=_sample_rev62_mission(status="completed", stop_condition="Mission Second Directive"),
+    )
+    deactivated_prompt, meta_off = conversation_create_cell.apply_l0_goal_prompt(
+        second_prompt,
+        level="L0",
+        cwd=repo,
+    )
+    assert meta_off is None
+    assert not deactivated_prompt.startswith("/goal ")
+    assert "Mission Second Directive" not in deactivated_prompt
+    assert "# Handoff Body" in deactivated_prompt
+
+
+def test_l0_silent_downgrade_quarantined_and_unknown_level_denied_l0_privileges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    repo = tmp_path / "repo_downgrade"
+    _write_repo_ops(repo, mission=_sample_rev62_mission())
+
+    # Server silently downgrading Carbon -> Neon High for L0 MUST raise PostCreateVerificationError.
+    monkeypatch.setattr(
+        org_bus,
+        "call_cs",
+        lambda method, payload: {"conversation": {"id": "cid-downgraded", "model": "gemini-4-neon-high"}},
+    )
+    with pytest.raises(
+        conversation_create_cell.PostCreateVerificationError,
+        match="silently downgraded or mismatched L0 model",
+    ) as exc_info:
+        org_bus.create_full_conversation(
+            project_id="proj-rev62-test",
+            title="[L0] No Silent Downgrade",
+            model="gemini-4-carbon-high",
+            tags=["l0"],
+            prompt_text="# L0\nWork.",
+            level="L0",
+            cwd=repo,
+        )
+    assert exc_info.value.conversation_id == "cid-downgraded"
+    assert exc_info.value.returned_model == "gemini-4-neon-high"
+
+    # Unknown level must NOT default to L0 authorization.
+    with pytest.raises(ValueError, match="forbidden"):
+        org_bus.create_full_conversation(
+            project_id="proj-rev62-test",
+            title="Unknown Level Carbon",
+            model="gemini-4-carbon-high",
+            tags=[],
+            prompt_text="# Unknown\nWork.",
+            level="invalid-level",
+            cwd=repo,
+        )
+
+
+def test_relative_ops_dir_anchored_to_target_repo_and_role_override_does_not_downgrade_l0(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    caller_repo = tmp_path / "caller_repo"
+    target_repo = tmp_path / "target_repo"
+    _write_repo_ops(caller_repo, mission=_sample_rev62_mission(stop_condition="Caller Repo Mission"))
+    (caller_repo / "custom_ops").mkdir(parents=True, exist_ok=True)
+    (caller_repo / "custom_ops" / "MISSION.json").write_text(
+        json.dumps(_sample_rev62_mission(stop_condition="Caller Custom Ops Mission")),
+        encoding="utf-8",
+    )
+
+    _write_repo_ops(
+        target_repo,
+        config={
+            "antigravity_project_id": "proj-target",
+            "models": {
+                "l0": "gemini-4-carbon-high",
+                "l1": "gemini-4-neon-high",
+                "l2": "gemini-4-neon-medium",
+                "worker": "gemini-helium-medium",
+                "role_overrides": {"coordinator": "gemini-4-neon-high"},
+            },
+        },
+        mission=_sample_rev62_mission(stop_condition="Target Default Mission"),
+    )
+    (target_repo / "custom_ops").mkdir(parents=True, exist_ok=True)
+    (target_repo / "custom_ops" / "MISSION.json").write_text(
+        json.dumps(_sample_rev62_mission(stop_condition="Target Custom Ops Mission")),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(caller_repo)
+    cont = org_bus_supervisor.resolve_l0_rotation_continuity(
+        target_repo,
+        ops_dir="custom_ops",
+    )
+    assert cont["model"] == "gemini-4-carbon-high"
+    assert cont["active_goal_directive"] == "Target Custom Ops Mission"
+    assert "Caller" not in cont["slash_goal_line_1"]
+
+    # role_overrides.coordinator must not silently downgrade L0 away from models.l0
+    routed_l0 = role_routing_cell.route_model_for_role(
+        "L0",
+        "coordinator",
+        cwd=target_repo,
+        use_jev=False,
+        emit_ledger=False,
+    )
+    assert routed_l0 == "gemini-4-carbon-high"
+
+
+def test_manifest_auto_goal_does_not_stick_after_mission_deactivation_on_force_relaunch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    repo = tmp_path / "repo_sticky"
+    _write_repo_ops(repo, mission=_sample_rev62_mission(stop_condition="Active Mission A"))
+
+    brief = tmp_path / "l0_brief.md"
+    brief.write_text("# Plain L0 Shift\nDo work.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest_sticky.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "project_id": "proj-rev62-test",
+                "no_gh_issue": True,
+                "conversations": [
+                    {
+                        "slot": "l0_slot",
+                        "title": "[L0] Shift Sticky Check",
+                        "level": "L0",
+                        "role": "coordinator",
+                        "brief_file": str(brief),
+                        "output_dir": str(tmp_path / "out_sticky"),
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    prompts_sent: list[str] = []
+
+    def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
+        prompts_sent.append(payload["prompt"][0]["text"])
+        return {"conversation": {"id": f"cid-sticky-{len(prompts_sent)}", "model": payload["model"]}}
+
+    monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py",
+            "launch",
+            "--manifest",
+            str(manifest_path),
+            "--repo-root",
+            str(repo),
+            "--shifts-dir",
+            str(tmp_path / "shifts_sticky"),
+        ],
+    )
+    assert org_bus.main() == 0
+    assert len(prompts_sent) == 1
+    assert prompts_sent[0].startswith("/goal Active Mission A\n")
+
+    # Deactivate MISSION.json and force-relaunch: MUST NOT resurrect /goal!
+    _write_repo_ops(repo, mission=_sample_rev62_mission(status="completed", stop_condition="Active Mission A"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py",
+            "launch",
+            "--manifest",
+            str(manifest_path),
+            "--force-relaunch",
+            "--repo-root",
+            str(repo),
+            "--shifts-dir",
+            str(tmp_path / "shifts_sticky"),
+        ],
+    )
+    assert org_bus.main() == 0
+    assert len(prompts_sent) == 2
+    assert not prompts_sent[1].startswith("/goal ")
+    assert "# Plain L0 Shift" in prompts_sent[1]

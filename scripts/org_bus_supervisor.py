@@ -124,6 +124,20 @@ def _load_l0_goal_helpers() -> tuple[Any, Any]:
         return mod.apply_l0_goal_prompt, mod.load_active_l0_goal_contract
 
 
+def _resolve_anchored_ops_dir(
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | str | None,
+) -> pathlib.Path | None:
+    """Anchor a relative ``ops_dir`` override to ``repo_root`` (never caller CWD)."""
+    raw = str(ops_dir or "").strip()
+    if not raw:
+        return None
+    p = pathlib.Path(raw)
+    if p.is_absolute():
+        return p
+    return (repo_root / p).resolve()
+
+
 def resolve_l0_rotation_continuity(
     repo_root: pathlib.Path | str,
     *,
@@ -132,15 +146,27 @@ def resolve_l0_rotation_continuity(
     explicit_goal: bool | str | None = None,
     load_config_fn: Any = None,
 ) -> dict[str, Any]:
-    """Resolve authoritative L0 model (e.g. ``gemini-4-carbon-high``) and active ``/goal`` directive."""
+    """Resolve and validate authoritative L0 model (e.g. ``gemini-4-carbon-high``) and active ``/goal`` directive."""
     root_path = pathlib.Path(repo_root).resolve()
+    anchored_ops = _resolve_anchored_ops_dir(root_path, ops_dir)
     cl = _load_sibling_module("config_loader")
     loaded_cfg = cfg if isinstance(cfg, dict) else (
         load_config_fn(root_path) if callable(load_config_fn) else cl.load_config(root_path)
     )
     l0_model = cl.resolve_model("l0", cfg=loaded_cfg)
+    banned, hit = cl.is_model_banned(l0_model, allow_l0=True, cfg=loaded_cfg)
+    if banned:
+        raise ValueError(
+            f"Configured L0 model {l0_model!r} is banned for L0 rotation (substring {hit!r})."
+        )
+    allowed_l0 = {str(m).strip().lower() for m in cl.resolve_allowed_models(allow_l0=True, cfg=loaded_cfg)}
+    if allowed_l0 and l0_model.strip().lower() not in allowed_l0:
+        raise ValueError(
+            f"Configured L0 model {l0_model!r} is not in allowed L0 models {sorted(allowed_l0)}."
+        )
+
     _apply_goal, _load_contract = _load_l0_goal_helpers()
-    contract = _load_contract(cwd=root_path, ops_dir=ops_dir)
+    contract = _load_contract(cwd=root_path, ops_dir=anchored_ops)
     explicit_str = explicit_goal.strip() if isinstance(explicit_goal, str) else ""
     goal_active = (contract is not None) or (explicit_goal is True) or bool(explicit_str)
     sample_prompt, goal_meta = _apply_goal(
@@ -148,7 +174,7 @@ def resolve_l0_rotation_continuity(
         level="L0",
         allow_l0=True,
         cwd=root_path,
-        ops_dir=ops_dir,
+        ops_dir=anchored_ops,
         explicit_goal=explicit_goal,
         configured_l0_model=l0_model,
     )
@@ -183,6 +209,21 @@ def cmd_rotate_shift(
             **deps,
         )
 
+    # Validate L0 successor model & mission continuity BEFORE running lifecycle retirement.
+    repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
+    repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+    anchored_ops = _resolve_anchored_ops_dir(repo_root, ops_dir_arg)
+    explicit_goal = getattr(args, "goal", None)
+    load_cfg_fn = deps.get("load_config_fn")
+    continuity = resolve_l0_rotation_continuity(
+        repo_root,
+        ops_dir=anchored_ops,
+        explicit_goal=explicit_goal,
+        load_config_fn=load_cfg_fn,
+    )
+    apply_goal_fn, _ = _load_l0_goal_helpers()
+
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = _ORIG_CMD_ROTATE_SHIFT(
@@ -204,25 +245,13 @@ def cmd_rotate_shift(
         sys.stdout.flush()
         return rc
 
-    repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
-    repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
-    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
-    explicit_goal = getattr(args, "goal", None)
-    load_cfg_fn = deps.get("load_config_fn")
-    continuity = resolve_l0_rotation_continuity(
-        repo_root,
-        ops_dir=ops_dir_arg,
-        explicit_goal=explicit_goal,
-        load_config_fn=load_cfg_fn,
-    )
-
     dry_run = bool(getattr(args, "dry_run", False))
     handoff_json_path = pathlib.Path(str(receipt.get("handoff_json") or ""))
     handoff_md_path = pathlib.Path(str(receipt.get("handoff_md") or ""))
-    apply_goal_fn, _ = _load_l0_goal_helpers()
+    continuity_errors: list[str] = []
 
-    if not dry_run and handoff_json_path.is_file():
-        hf_data = _sup._read_json_dict_quiet(handoff_json_path)
+    if not dry_run:
+        hf_data = _sup._read_json_dict_quiet(handoff_json_path) if handoff_json_path.is_file() else None
         if isinstance(hf_data, dict):
             hf_data["l0_model"] = continuity["model"]
             hf_data["goal_mode"] = bool(continuity["goal_mode"])
@@ -247,12 +276,18 @@ def cmd_rotate_shift(
                 receipt["handoff_valid"] = len(errs) == 0
                 if errs and rc == 0:
                     rc = 1
+        else:
+            continuity_errors.append(f"unreadable_handoff_json:{handoff_json_path}")
 
-    if not dry_run and handoff_md_path.is_file():
-        try:
-            md_text = handoff_md_path.read_text(encoding="utf-8-sig")
-        except OSError:
-            md_text = ""
+        md_text = ""
+        if handoff_md_path.is_file():
+            try:
+                md_text = handoff_md_path.read_text(encoding="utf-8-sig")
+            except OSError as exc:
+                continuity_errors.append(f"unreadable_handoff_md:{handoff_md_path}:{exc}")
+        else:
+            continuity_errors.append(f"missing_handoff_md:{handoff_md_path}")
+
         if md_text:
             if continuity["goal_mode"]:
                 md_text, _ = apply_goal_fn(
@@ -260,7 +295,7 @@ def cmd_rotate_shift(
                     level="L0",
                     allow_l0=True,
                     cwd=repo_root,
-                    ops_dir=ops_dir_arg,
+                    ops_dir=anchored_ops,
                     explicit_goal=explicit_goal,
                     title=str(getattr(args, "shift_id", "") or ""),
                     configured_l0_model=continuity["model"],
@@ -268,6 +303,11 @@ def cmd_rotate_shift(
             elif f"`{continuity['model']}`" not in md_text:
                 md_text = f"{md_text.rstrip()}\n\n- **Configured L0 Model:** `{continuity['model']}`\n"
             _sup._atomic_write_text(handoff_md_path, md_text)
+
+    if continuity_errors:
+        receipt["l0_continuity_errors"] = continuity_errors
+        receipt["handoff_valid"] = False
+        rc = 1
 
     receipt["l0_continuity"] = {
         "model": continuity["model"],

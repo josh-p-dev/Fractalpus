@@ -476,3 +476,18 @@ def test_astra_p1_cures_stagnation_unevaluated_planner_and_scorecard(tmp_path: P
     )
     assert sc["autophagy_due"] == []
     assert sc["live_invoked_organs_count"] == 0
+
+    # Verify close_wave live wiring of wave_scorecard (dry_run non-mutating, live writes latest JSON)
+    import argparse
+    from fractalpus.bus.close_wave import _record_wave_scorecard
+
+    ns = argparse.Namespace(wave="w2", repo_root=str(repo), ops_dir=str(ops_dir), dry_run=True)
+    dry_rcpt = _record_wave_scorecard(ns, repo_root=repo, ops_dir=ops_dir, wave_id="w2", dry_run=True)
+    assert dry_rcpt["ok"] is True
+    assert dry_rcpt["dry_run"] is True
+    assert not (ops_dir / "rsi" / "latest_wave_scorecard.json").exists()
+
+    live_rcpt = _record_wave_scorecard(ns, repo_root=repo, ops_dir=ops_dir, wave_id="w2", dry_run=False)
+    assert live_rcpt["ok"] is True
+    assert live_rcpt["dry_run"] is False
+    assert (ops_dir / "rsi" / "latest_wave_scorecard.json").is_file()

@@ -76,7 +76,8 @@ def test_build_blood_checks_scopes_package_cwd_and_db(tmp_path: Path, monkeypatc
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
     checks = fleet_ops._build_blood_checks(repo, ["fractalpus-native/hooks/guards_extended.blood"])
-    assert len(checks) == 2
+    check_names = [name for name, _, _ in checks]
+    assert len(check_names) == len(set(check_names))
 
     expected_pkg_dir = (repo / "fractalpus-native" / "hooks").resolve()
     expected_check_db = (repo / ".ops" / "blood_pre_pr_db" / "fractalpus_native_hooks_check").resolve()

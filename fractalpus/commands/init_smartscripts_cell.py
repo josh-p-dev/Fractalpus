@@ -30,6 +30,23 @@ _INSTALL_NATIVE_HELP = (
     "Synchronously download and verify the unified native Blood binary from GitHub Releases during init."
 )
 _DAY0_BUDGET_SECONDS = 3.0
+_MANAGED_END_MARKER = "<!-- FRACTALPUS:MANAGED:END -->"
+_PLAYBOOK_HEADING = "### 4-System Yin-Yang Keys & Full Power Playbook"
+_PLAYBOOK_SECTION = (
+    "### 4-System Yin-Yang Keys & Full Power Playbook\n"
+    "- **[HIGHLY RECOMMENDED] Keys (echo-free):** "
+    "`fractalpus keys set --both --prompt --whitelist-recommended --verify-live` "
+    "(OpenRouter `deepseek/deepseek-v4.1-flash-1214` + Jev `jev-1.16.0`; hooks/SmartScripts/Auto-Composer/HyperSquadRunner, offline fail-open).\n"
+    "- **4-System Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + "
+    "`Jev S1` (`act/escalate/hold`, `fractalpus jev-craft`) + "
+    "`Embedded DeepSeek S2` (`intel`, `embedded_s2`, `compose`, `HyperSquadRunner`) + "
+    "`Frontier L0-L4` (`bus launch --manifest`, `launch-sniper`).\n"
+    "- **Ghost Hands (`MAX CUL v4`):** `fractalpus cul` / `hands`.\n"
+    "- **23-Tool MCP & `C5` Tablets:** `octopus_brain`, `wave_compile`, "
+    "`octopus_quality`, `epistemic_tablets`, `astra_sniper`.\n"
+    "- **Quality/Races/Media:** `verify-falsify`, `bon-mav race`, "
+    "`humanizer`, `podcast`.\n"
+)
 _TRANSPORT_ERROR_TOKENS = (
     "download_sha256sums_failed",
     "download_manifest_failed",
@@ -378,6 +395,60 @@ def _format_stacks(summary: dict[str, Any]) -> str:
     return ", ".join(summary.get("detected_stacks") or []) or "none"
 
 
+def _inject_four_system_playbook(repo_dir: Path) -> bool:
+    """Idempotently inject the compact 4-System playbook before MANAGED:END."""
+    agents_path = repo_dir / "AGENTS.md"
+    if not agents_path.is_file():
+        return False
+    text = agents_path.read_text(encoding="utf-8", errors="replace")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if _PLAYBOOK_HEADING in normalized or _MANAGED_END_MARKER not in normalized:
+        return False
+    before, sep, after = normalized.partition(_MANAGED_END_MARKER)
+    prefix = before.rstrip("\n")
+    updated = f"{prefix}\n\n{_PLAYBOOK_SECTION}{sep}{after}"
+    agents_path.write_text(updated, encoding="utf-8", newline="\n")
+    return True
+
+
+def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None:
+    """Fast (<5ms), zero-network, fail-soft key gitignore, playbook & status step."""
+    try:
+        from fractalpus.polyglot_onboard import (
+            RECOMMENDED_KEYS_SETUP_COMMAND,
+            check_recommended_keys_presence,
+            ensure_ghost_hands_gitignore,
+        )
+    except Exception:
+        return
+
+    try:
+        ensure_ghost_hands_gitignore(repo_dir, dry_run=False)
+    except Exception:
+        pass
+
+    try:
+        _inject_four_system_playbook(repo_dir)
+    except Exception:
+        pass
+
+    if is_json:
+        return
+
+    try:
+        status = check_recommended_keys_presence(repo_dir)
+        or_ok = bool(status["openrouter"]["configured"])
+        jev_ok = bool(status["jev"]["configured"])
+        state_word = "ready" if (or_ok and jev_ok) else "missing"
+        print(
+            f"[4-System Keys] [HIGHLY RECOMMENDED] ({state_word}: "
+            f"OPENROUTER_API_KEY={or_ok}, JEV_API_KEY={jev_ok}) — "
+            f"setup/verify: {RECOMMENDED_KEYS_SETUP_COMMAND}"
+        )
+    except Exception:
+        pass
+
+
 def _seed_repos_for_upgrade(
     args: argparse.Namespace,
     payload: dict[str, Any] | None = None,
@@ -476,6 +547,7 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     with _bounded_day0_contention_scan(day0_deadline):
         rc = int(base_init(args))
     if rc == 0:
+        repo_dir = Path(getattr(args, "repo_dir", ".")).expanduser().resolve()
         allow_network = bool(
             getattr(args, "install_native", False)
             or os.environ.get("FRACTALPUS_INIT_SYNC_NATIVE_INSTALL") == "1"
@@ -483,6 +555,7 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
         native_info = _maybe_auto_install_native_binary(args, allow_network=allow_network)
         status = native_info.get("native_binaries_refresh")
         is_json = bool(getattr(args, "json", False))
+        _apply_post_init_keys_and_playbook(repo_dir, is_json=is_json)
         if status == "refreshed" and not is_json:
             print(
                 f"[NativeBin] installed {native_info.get('native_binaries_tag', '')} "
@@ -512,7 +585,6 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     if rc == 0 and not getattr(args, "no_smartscripts", False):
-        repo_dir = Path(getattr(args, "repo_dir", ".")).expanduser().resolve()
         try:
             from fractalpus.smartscripts.fleet_starter_pack import (
                 seed_default_smartscripts,

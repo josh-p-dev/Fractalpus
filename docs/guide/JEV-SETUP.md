@@ -1,33 +1,43 @@
 # Unified OpenRouter + Jev Keys & Auto-Routing Onboarding Guide (`v4.0.0+`)
 
-> **Single Source of Truth** for configuring **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214`) and **Jev System-1** (`jev-1.16.0`) in any Fractalpus or downstream repository.
-> **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), strictly optional with deterministic offline parity. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
+> **Single Source of Truth** for configuring **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214`) **`[HIGHLY RECOMMENDED]`** and **Jev System-1** (`jev-1.16.0`) **`[HIGHLY RECOMMENDED]`** in any Fractalpus or downstream repository.
+> **Automatic Orchestration:** Once configured, **Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation — with zero-crash offline fail-open fallback if skipped.
+> **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), never local-only or zero-cost execution. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
 ---
 
 ## 10-Second Quickstart (Windows / macOS / Linux — Echo-Free)
 
-Store your keys securely in `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write, **never** committed to git, **never** echoed to stdout/logs) and whitelist the recommended model family in one command:
+Configure **both** **`[HIGHLY RECOMMENDED]`** providers securely in `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write, **never** committed to git, **never** echoed to stdout/logs), whitelist the recommended model family, and verify live in **one cross-OS command**:
 
 ```bash
-# 1. Set your OpenRouter key (hidden prompt) + whitelist recommended DeepSeek v4.1 Flash 1214 + verify live
-fractalpus keys set --openrouter --prompt --whitelist-recommended --verify-live
+# 1. Set both OpenRouter + Jev (hidden cross-OS prompt) + whitelist recommended model + verify live
+fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
-# 2. Set your optional Jev System-1 key (hidden prompt) + verify live
-fractalpus keys set --jev --prompt --verify-live
-
-# 3. Check non-sensitive status at any time
+# 2. Check non-sensitive status at any time
 fractalpus keys status
+```
+
+`--prompt` uses Python's cross-OS `getpass.getpass()`, so macOS `zsh`, Linux `bash`, and Windows `PowerShell` behave identically with **zero shell `read -s` portability traps**.
+
+### Single-Provider, Windows Registry & Non-Interactive Options
+
+Set a single provider if needed:
+
+```bash
+fractalpus keys set --openrouter --prompt --whitelist-recommended --verify-live
+fractalpus keys set --jev --prompt --verify-live
 ```
 
 On Windows, add `--persist-user-env` to also write directly to `HKCU\Environment` via `winreg` (your secret never touches a subprocess `argv`):
 
 ```powershell
+fractalpus keys set --both --prompt --persist-user-env --whitelist-recommended --verify-live
 fractalpus keys set --openrouter --prompt --persist-user-env --whitelist-recommended
 fractalpus keys set --jev --prompt --persist-user-env
 ```
 
-You can also pipe from a local secret file or stdin:
+You can also load from a local secret file or stdin:
 
 ```bash
 fractalpus keys set --openrouter --from-file ~/.secrets/openrouter.key
@@ -38,14 +48,23 @@ cat ~/.secrets/jev.key | fractalpus keys set --jev --stdin
 1. Process environment variable (`OPENROUTER_API_KEY` / `JEV_API_KEY`)
 2. Key-file environment variable (`OPENROUTER_API_KEY_FILE` / `JEV_API_KEY_FILE`)
 3. Untracked repo-local `.ops/fractalpus.local.json` (`openrouter_key_file` / `jev_key_file`)
-4. Global machine store `~/.fractalpus/secrets.json` (`0o600` on POSIX)
-5. Windows user environment registry (`HKCU\Environment` via `winreg`)
+4. Untracked repo-local `.ops/` keyfiles — auto-detected and reported by `fractalpus keys status` as `local_ops_keyfile:<filename>`:
+   - `<repo>/.ops/.jev.key`, `<repo>/.ops/jev.key`
+   - `<repo>/.ops/.openrouter.key`, `<repo>/.ops/openrouter.key`
+5. Global machine store `~/.fractalpus/secrets.json` (`0o600` on POSIX)
+6. Windows user environment registry (`HKCU\Environment` via `winreg`)
+
+> **Secret Protection:** `.gitignore` protects `.ops/`, `.ops/*key*`, and `.ops/.*key*`, alongside `.ops/fractalpus.local.json` and global `~/.fractalpus/secrets.json` outside git. Never commit keyfiles or paste raw API keys into chat.
 
 ---
 
-## Why We Recommend `deepseek/deepseek-v4.1-flash-1214` (Recommended) + `jev-1.16.0`
+## `[HIGHLY RECOMMENDED]` Pair: `deepseek/deepseek-v4.1-flash-1214` + `jev-1.16.0`
 
-When onboarding a downstream repository, `fractalpus keys whitelist --recommended` sets **`deepseek/deepseek-v4.1-flash-1214`** as the default embedded LLM with automatic 59-provider routing:
+Configuring **both** OpenRouter and Jev together unlocks Fractalpus's full automated runtime. **Once configured, Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation — with zero-crash offline fail-open fallback if either key is skipped.
+
+### OpenRouter: `deepseek/deepseek-v4.1-flash-1214` `[HIGHLY RECOMMENDED]`
+
+`fractalpus keys whitelist --recommended` sets **`deepseek/deepseek-v4.1-flash-1214`** as the default embedded LLM with automatic 59-provider routing:
 
 - **Dec 14, 2026 CED Sparse MoE Architecture:** `1.0M` context window, native **parallel tool calling**, and shorter completion times than Flash 1017.
 - **Unbeatable Effective Cost:** Listed at **`$0.02 / 1M` input** and **`$0.10 / 1M` output** — and with **95%+ KV-cache hits** on repetitive agent/repo prefixes, weighted-average effective input drops to **`~$0.00677 / 1M`**.
@@ -55,7 +74,11 @@ When onboarding a downstream repository, `fractalpus keys whitelist --recommende
   - **Terminal-Bench 4.1:** `55.6%` (`#20/166`)
   - **Coding Agent Index:** `49.0`
   - **Intelligence Index:** `40.0` (`#16/46`)
-- **Companion System-1 Reflex (`jev-1.16.0`):** Hosted Typesafe AI reflex engine (`$0.021 / 1M` input promo through `2026-12-31 UTC`, **`$0` output**) for sub-second triage, deliverable auditing, and PostToolUse tile filtering.
+
+### Jev System-1: `jev-1.16.0` `[HIGHLY RECOMMENDED]`
+
+- **Hosted Typesafe AI Reflex Engine (`https://api.typesafe.ai`):** `$0.021 / 1M` input promo through `2026-12-31 UTC`, **`$0` output**, for sub-second triage, deliverable auditing, and PostToolUse tile filtering.
+- **Hosted-Jev Honesty:** Jev calls go over HTTPS to Typesafe's hosted API (never claim local-only or zero-cost Jev execution); local deterministic tiers (UIA/DXGI/DOM/SmartScripts) remain `$0` local.
 
 ---
 
@@ -73,8 +96,9 @@ Preview any routing decision with `fractalpus keys route --task <kind> --explain
 
 ---
 
-## Verify or Cleanly Skip Jev (Offline-Safe Fail-Open)
+## Verify Live Endpoints & Offline Fail-Open Behavior
 
+- **Verify Jev against Typesafe's real endpoints:** `fractalpus keys verify --provider jev` performs `GET /v1/models` plus a minimal `POST /v1/systemone` 1-noul check.
 - **Verify both providers:** `fractalpus keys verify --provider all` (or `fractalpus doctor --json`).
-- **Cleanly skip Jev:** Jev System-1 is **strictly optional** and fail-open. When `JEV_API_KEY` is unset or you are offline/air-gapped, Fractalpus automatically falls back to deterministic offline heuristics (`scripts/jev_gates.py`, `fractalpus/live_probes.py`) without blocking agents, hooks, or CI.
+- **Zero-crash offline fail-open fallback:** Both providers are `[HIGHLY RECOMMENDED]`, yet if a key is unset or you are offline/air-gapped, Fractalpus cleanly fails open to deterministic offline heuristics (`scripts/jev_gates.py`, `fractalpus/live_probes.py`) without crashing or blocking agents, hooks, or CI.
 - **Clear stored keys:** `fractalpus keys clear --all` (or `--openrouter` / `--jev`).

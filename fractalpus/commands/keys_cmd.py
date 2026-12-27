@@ -80,34 +80,84 @@ def _read_secret_from_input(args: argparse.Namespace, provider: str) -> str:
 
 
 def _handle_set(args: argparse.Namespace) -> int:
-    provider = "openrouter" if args.openrouter else ("jev" if args.jev else None)
-    if provider is None:
-        msg = "Specify either --openrouter or --jev."
+    multi = bool(getattr(args, "both", False) or getattr(args, "all", False))
+    if multi:
+        targets: tuple[str, ...] = ("openrouter", "jev")
+        single_provider: str | None = None
+    elif args.openrouter:
+        targets = ("openrouter",)
+        single_provider = "openrouter"
+    elif args.jev:
+        targets = ("jev",)
+        single_provider = "jev"
+    else:
+        msg = "Specify --openrouter, --jev, --both, or --all."
         if args.json:
             print(json.dumps({"ok": False, "error": msg}))
         else:
             print(f"error: {msg}", file=sys.stderr)
         return 2
 
-    try:
-        secret_value = _read_secret_from_input(args, provider)
-        result = set_key(
-            provider,
-            secret_value,
-            persist_user_env=bool(args.persist_user_env),
+    if multi and (getattr(args, "from_file", None) or getattr(args, "stdin", False)):
+        msg = (
+            "--both/--all cannot be combined with --from-file or --stdin. "
+            "Use --prompt to enter both keys interactively, or set each provider "
+            "individually with --openrouter/--jev and --from-file/--stdin."
         )
+        if args.json:
+            print(json.dumps({"ok": False, "providers": list(targets), "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    try:
+        secrets_to_set: list[tuple[str, str]] = []
+        if multi:
+            for prov in targets:
+                prompt_label = f"Enter {prov.upper()} API key (input hidden): "
+                raw = getpass.getpass(prompt_label).strip()
+                if not raw:
+                    raise ValueError(f"No key entered for {prov}.")
+                secrets_to_set.append((prov, raw))
+        else:
+            assert single_provider is not None
+            secrets_to_set.append((single_provider, _read_secret_from_input(args, single_provider)))
+
+        saved_results: list[dict[str, Any]] = []
+        for prov, secret_value in secrets_to_set:
+            saved_results.append(
+                set_key(
+                    prov,
+                    secret_value,
+                    persist_user_env=bool(args.persist_user_env),
+                )
+            )
     except Exception as exc:
         err_msg = str(exc)
         if args.json:
-            print(json.dumps({"ok": False, "provider": provider, "error": err_msg}))
+            err_payload: dict[str, Any] = {"ok": False, "error": err_msg}
+            if multi:
+                err_payload["providers"] = list(targets)
+            else:
+                err_payload["provider"] = single_provider
+            print(json.dumps(err_payload))
         else:
             print(f"error: {err_msg}", file=sys.stderr)
         return 1
 
-    output: dict[str, Any] = {"ok": True, "set": result}
+    if multi:
+        output: dict[str, Any] = {
+            "ok": True,
+            "set": saved_results,
+            "results": {r["provider"]: r for r in saved_results},
+        }
+    else:
+        output = {"ok": True, "set": saved_results[0]}
+
     lines = [
-        f"Saved {provider} key to {result['store_path']}"
-        + (" (and Windows HKCU\\Environment)" if result.get("persisted_user_env") else "")
+        f"Saved {r['provider']} key to {r['store_path']}"
+        + (" (and Windows HKCU\\Environment)" if r.get("persisted_user_env") else "")
+        for r in saved_results
     ]
 
     if args.whitelist_recommended:
@@ -119,14 +169,29 @@ def _handle_set(args: argparse.Namespace) -> int:
         )
 
     if args.verify_live:
-        ver = verify_live(provider=provider, repo_root=Path.cwd())
+        verify_target = "all" if multi else (single_provider or "all")
+        ver = verify_live(provider=verify_target, repo_root=Path.cwd())
         output["verify"] = ver
         output["ok"] = bool(ver.get("ok"))
-        prov_res = ver["results"].get(provider, {})
-        if prov_res.get("ok"):
-            lines.append(f"Live verification PASSED for {provider} ({prov_res.get('model')}).")
+        if multi:
+            for prov, prov_res in ver["results"].items():
+                if prov_res.get("ok"):
+                    lines.append(
+                        f"  [PASS] {prov} ({prov_res.get('model')}) via {prov_res.get('source')}"
+                    )
+                else:
+                    lines.append(f"  [FAIL] {prov}: {prov_res.get('error')}")
         else:
-            lines.append(f"Live verification FAILED for {provider}: {prov_res.get('error')}")
+            assert single_provider is not None
+            prov_res = ver["results"].get(single_provider, {})
+            if prov_res.get("ok"):
+                lines.append(
+                    f"Live verification PASSED for {single_provider} ({prov_res.get('model')})."
+                )
+            else:
+                lines.append(
+                    f"Live verification FAILED for {single_provider}: {prov_res.get('error')}"
+                )
 
     _emit(output, as_json=bool(args.json), lines=lines)
     return 0 if output["ok"] else 1
@@ -255,10 +320,12 @@ def register_keys_parser(
     p_status.set_defaults(func=cmd_keys)
 
     # set
-    p_set = sub.add_parser("set", help="Store OpenRouter or Jev API key echo-free.")
+    p_set = sub.add_parser("set", help="Store OpenRouter and/or Jev API key(s) echo-free.")
     prov_group = p_set.add_mutually_exclusive_group(required=True)
     prov_group.add_argument("--openrouter", action="store_true", help="Set OPENROUTER_API_KEY.")
     prov_group.add_argument("--jev", action="store_true", help="Set JEV_API_KEY.")
+    prov_group.add_argument("--both", action="store_true", help="Set both OPENROUTER_API_KEY and JEV_API_KEY interactively.")
+    prov_group.add_argument("--all", action="store_true", help="Alias for --both (set both OpenRouter and Jev keys interactively).")
     src_group = p_set.add_mutually_exclusive_group()
     src_group.add_argument("--from-file", default=None, help="Read key from a local file.")
     src_group.add_argument("--stdin", action="store_true", help="Read key from stdin.")

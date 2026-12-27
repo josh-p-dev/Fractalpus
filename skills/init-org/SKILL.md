@@ -17,7 +17,7 @@ fractalpus config        # inspect/update unified config
 fractalpus preset balanced
 fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>
 ```
-**QualityMaxx Defaults (`fractalpus.config.json`):** `L0=gemini-4-neon-xhigh`, `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `worker/subagent=gemini-helium-medium`. **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
+**Flagship Defaults (`fractalpus.config.json`):** `L0=gemini-4-carbon-high` (`Orchestrator · Carbon High` / `Orchestrator (Carbon)`), `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `worker/subagent=gemini-helium-medium`, `#unlimited` parallelism (`null` across all tiers). **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
 ## Polyglot & Interactive Onboarding CLI
 Run the polyglot onboarder or zero-friction wrapper to detect language stacks, stamp `.ops/fractalpus.json` (with `unlimited` concurrency and default-ON Ghost Hands), and update `.gitignore`:
@@ -92,6 +92,8 @@ Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json`:
     "captures_outside_git": true,
     "capture_gitignore_patterns": [
       ".ops/",
+      ".ops/*key*",
+      ".ops/.*key*",
       ".ops/captures/",
       "*.cul-capture.png",
       "*.cul-capture.mp4"
@@ -102,20 +104,26 @@ Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json`:
 
 - **Tier A (`tier_a_autonomous: true`):** Autonomous, hyper-parallel isolated browser/desktop execution for safe observation, navigation, verification, and non-destructive QA.
 - **Tier B (`tier_b_require_human_confirm: true`):** Auto-pauses for explicit human confirmation before payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
-- **Hard Privacy `.gitignore`:** Onboarding ensures the repository `.gitignore` excludes `.ops/` and raw capture artifacts (`.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`), keeping captures strictly outside git history (`captures_outside_git: true`, `hard_privacy_rail: true`).
-- **Hosted-Jev Honesty:** Jev Vision and System-1 triage call the hosted `jev-1.16.0` API with verifiable receipts; report exact hosted-API execution and receipts honestly rather than claiming offline or zero-cost inference.
+- **Hard Privacy `.gitignore`:** Onboarding ensures the repository `.gitignore` excludes `.ops/`, `.ops/*key*`, `.ops/.*key*`, and raw capture artifacts (`.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`), keeping captures and local keys strictly outside git history (`captures_outside_git: true`, `hard_privacy_rail: true`).
+- **Hosted-Jev Honesty:** Jev Vision and System-1 triage call the hosted `jev-1.16.0` API (`https://api.typesafe.ai`) with verifiable receipts; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
-## Automatic Transmission (`jev-1.16.0`) & `JEV_API_KEY`
-Onboarding stamps Automatic Transmission enabled by default (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, all 4 gears with `fanout_cap: null`, and compact `shift_budgets`).
+## 4-System Yin-Yang Intelligence Keys (`OpenRouter + Jev`) — `[HIGHLY RECOMMENDED]`
+Onboarding elevates **OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`)** together as a first-class **`[HIGHLY RECOMMENDED]`** setup step (with Automatic Transmission enabled by default: `adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `jev.enabled: true`, `jev.model: "jev-1.16.0"`, all 4 gears `fanout_cap: null`):
 
-- **Tier Gearing Range ROI:** Hosted `jev-1.16.0` System-1 classifies each task in `~134 ms` for `~$0.00003/call` and shifts `eco -> cruise -> high -> overdrive` dynamically inside each tier's configured model range.
-- **Setting up `JEV_API_KEY`:** Export `JEV_API_KEY` pointing to `https://api.typesafe.ai/v1/systemone` (TypeSafe Std 2027 `$0.042/1M` input tokens = ~30,000 System-1 calls per `$1`) to unlock:
-  - Live Automatic Transmission model routing (`live_hooks.route_model`)
-  - Real-time `done_audit` anti-theater verification (`live_hooks.done_audit`)
-  - Ghost Hands Vision grounding fallback
-  - Semantic Anti-Sandbagging / `/exorcise` councils
-- **Graceful Fallback:** When `JEV_API_KEY` is unset or offline, Fractalpus degrades cleanly to deterministic multi-signal gear shifting.
-- **Zero Secrets:** Never print or commit `JEV_API_KEY` values; onboarding performs a boolean presence check only (`configured: true|false`).
+```bash
+fractalpus keys set --both --prompt --whitelist-recommended --verify-live
+```
+
+- **Cross-OS Echo-Free Safety:** Uses Python's `getpass.getpass()`, avoiding shell `read -s` differences across macOS `zsh`, Linux `bash`, and Windows `PowerShell` while never echoing secrets to stdout, logs, or shell history.
+- **Automatic Orchestration:** Once configured, **Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation.
+- **Offline Fail-Open:** If skipped or offline, Fractalpus falls back cleanly with **zero-crash offline fail-open fallback** to deterministic local heuristics.
+- **Zero Secrets & Status Check:** Check `fractalpus keys status` (boolean/source check only, never prints key bytes). Never commit `~/.fractalpus/secrets.json`, `.ops/*key*`, or `.ops/.*key*`. See [`docs/guide/JEV-SETUP.md`](../../docs/guide/JEV-SETUP.md) for full details.
+
+## How Downstream Agents Use Fractalpus's Full Power
+1. **4-System Yin-Yang Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds) + `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
+2. **Ghost Hands (`MAX CUL v4`):** `fractalpus cul` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper`.
+4. **Shift-Left Quality, Speculative Coding Races & Media:** `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
 
 ## Manual / Agent-Guided Flow
 ### Step 1: Discover Repo Ground Truth
@@ -133,7 +141,7 @@ Never silently delete existing `AGENTS.md` safety rules; migrate and verify cove
    - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "human"`, `superseded_by: null`.
    - `CURRENT.md` (`<= 80` lines): Goal, Active Fronts, Recent Landings, Blockers, Next Decision.
    - `pcp/project.md` (`<= 1.5 KB`): Overlay for `/pcp` dynamic matrix (`pcp/levels/*.md` x `pcp/roles/*.md` discovered at runtime).
-   - Repo `.gitignore`: Exclude `.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`.
+   - Repo `.gitignore`: Exclude `.ops/`, `.ops/*key*`, `.ops/.*key*`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`.
    - `.ops/.gitignore`: Ignore `shifts/`, `worktrees/`, and `captures/`.
 4. **`.codex/` bridge:** Copy `templates/codex_run_hook.py` -> `.codex/run_hook.py` and `templates/codex_hooks.json` -> `.codex/hooks.json` (UTF-8 no BOM; no hardcoded usernames).
 5. **Culture ledger (optional):** `.ops/GRAVEYARD.md`, `.ops/SCOREBOARD.md` (`/borax-party`).

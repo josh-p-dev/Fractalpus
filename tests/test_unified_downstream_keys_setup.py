@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
+from fractalpus.cli import main as cli_main
 from fractalpus.commands.keys_cmd import COMMAND_SPEC, register_keys_parser
 from fractalpus.intel.provider_router import (
     EU_OPENROUTER_BASE_URL,
@@ -20,6 +23,7 @@ from fractalpus.intel.provider_router import (
     why_recommended_deepseek_v41_1214,
 )
 from fractalpus.keys_setup import (
+    DEFAULT_JEV_MODEL,
     DEFAULT_WHITELIST_MODELS,
     clear_key,
     configure_model_whitelist,
@@ -28,6 +32,7 @@ from fractalpus.keys_setup import (
     set_key,
     verify_live,
 )
+from fractalpus import polyglot_onboard
 from fractalpus.smartscripts.model_autoroute_pack import (
     MODEL_AUTOROUTE_SMARTSCRIPT_ID,
     build_model_autoroute_manifest,
@@ -237,34 +242,82 @@ def test_why_recommended_and_smartscript_manifest(tmp_path: Path) -> None:
     assert mat2["changed"] is False
 
 
+@contextlib.contextmanager
+def _run_loopback_server(
+    handler_cls: type[BaseHTTPRequestHandler],
+) -> Iterator[str]:
+    server = HTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def _send_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: Any,
+) -> None:
+    raw = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
 def test_verify_live_loopback_http_server_and_redaction(tmp_path: Path) -> None:
     received: list[dict[str, Any]] = []
     secret_or = "sk" + "-or-loopback-synthetic-12345"
     secret_jev = "jev" + "-loopback-synthetic-67890"
 
     class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            received.append(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": None,
+                }
+            )
+            if self.path == "/v1/models":
+                _send_json(self, 200, {"models": ["jev-1.16.0", "jev-latest"]})
+                return
+            _send_json(self, 404, {"error": "not found"})
+
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            received.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-            resp = json.dumps(
-                {"choices": [{"message": {"content": "OK"}}]}
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(resp)))
-            self.end_headers()
-            self.wfile.write(resp)
+            received.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body,
+                }
+            )
+            if self.path == "/chat/completions":
+                _send_json(self, 200, {"choices": [{"message": {"content": "OK"}}]})
+                return
+            if self.path == "/v1/systemone":
+                _send_json(
+                    self,
+                    200,
+                    {"model": "jev-1.16.0", "answers": {"health": {"noul": 0.95}}},
+                )
+                return
+            _send_json(self, 404, {"error": "not found"})
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base = f"http://127.0.0.1:{port}"
+    with _run_loopback_server(_Handler) as base:
         res = verify_live(
             provider="all",
             env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
@@ -272,20 +325,34 @@ def test_verify_live_loopback_http_server_and_redaction(tmp_path: Path) -> None:
             jev_base_url=base,
             allow_windows_registry=False,
         )
-    finally:
-        server.shutdown()
-        server.server_close()
 
     assert res["ok"] is True
     assert res["results"]["openrouter"]["ok"] is True
     assert res["results"]["jev"]["ok"] is True
+    assert res["results"]["jev"]["models_endpoint_ok"] is True
+    assert res["results"]["jev"]["systemone_ok"] is True
+    assert res["results"]["jev"]["available_models"] == ["jev-1.16.0", "jev-latest"]
     serialized = json.dumps(res)
     assert secret_or not in serialized
     assert secret_jev not in serialized
-    assert len(received) == 2
+
+    assert [(r["method"], r["path"]) for r in received] == [
+        ("POST", "/chat/completions"),
+        ("GET", "/v1/models"),
+        ("POST", "/v1/systemone"),
+    ]
+    assert received[0]["auth"] == f"Bearer {secret_or}"
     assert received[0]["body"]["model"] == RECOMMENDED_MODEL
     assert received[0]["body"]["reasoning"] == {"effort": "none"}
-    assert received[1]["body"]["model"] == "jev-1.16.0"
+
+    assert received[1]["auth"] == f"Bearer {secret_jev}"
+    assert received[2]["auth"] == f"Bearer {secret_jev}"
+    jev_body = received[2]["body"]
+    assert jev_body["model"] == DEFAULT_JEV_MODEL
+    assert isinstance(jev_body["state"], dict)
+    assert jev_body["questions"]["health"]["type"] == "noul"
+    assert isinstance(jev_body["questions"]["health"]["instructions"], str)
+    assert jev_body["questions"]["health"]["instructions"].strip()
 
 
 def test_fetch_endpoints_snapshot_offline_fallback() -> None:
@@ -317,3 +384,816 @@ def test_cli_command_spec_and_route_subcommand(capsys: pytest.CaptureFixture[str
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "floor"
     assert out["why_recommended"]["recommended_model"] == RECOMMENDED_MODEL
+
+
+# ---------------------------------------------------------------------------
+# 1. Real loopback HTTP tests for verify_live (Jev + OpenRouter + redaction)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "models_payload,expected_models",
+    [
+        ({"models": ["jev-1.16.0", "jev-latest"]}, ["jev-1.16.0", "jev-latest"]),
+        (
+            {"models": [{"id": "jev-1.16.0"}, {"name": "jev-preview"}]},
+            ["jev-1.16.0", "jev-preview"],
+        ),
+        ({"data": ["jev-1.16.0", "jev-latest"]}, ["jev-1.16.0", "jev-latest"]),
+        (
+            {"data": [{"id": "jev-1.16.0"}, {"name": "jev-preview"}]},
+            ["jev-1.16.0", "jev-preview"],
+        ),
+    ],
+)
+def test_verify_live_jev_models_response_shapes(
+    models_payload: dict[str, Any],
+    expected_models: list[str],
+) -> None:
+    secret_jev = "jev" + "-shape-synthetic-0001"
+    seen: list[tuple[str, str, str | None]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            seen.append(("GET", self.path, self.headers.get("Authorization")))
+            if self.path == "/v1/models":
+                _send_json(self, 200, models_payload)
+                return
+            _send_json(self, 404, {"error": "unexpected path"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen.append(("POST", self.path, self.headers.get("Authorization")))
+            assert self.path == "/v1/systemone"
+            assert body["model"] == DEFAULT_JEV_MODEL
+            assert isinstance(body["state"], dict)
+            assert body["questions"]["health"]["type"] == "noul"
+            assert isinstance(body["questions"]["health"]["instructions"], str)
+            assert body["questions"]["health"]["instructions"].strip()
+            _send_json(
+                self,
+                200,
+                {"model": "jev-1.16.0", "answers": {"health": {"noul": 0.95}}},
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="jev",
+            env={"JEV_API_KEY": secret_jev},
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is True
+    jev = res["results"]["jev"]
+    assert jev["ok"] is True
+    assert jev["status_code"] == 200
+    assert jev["models_endpoint_ok"] is True
+    assert jev["systemone_ok"] is True
+    assert jev["available_models"] == expected_models
+    assert jev["error"] is None
+    assert secret_jev not in json.dumps(res)
+    assert seen == [
+        ("GET", "/v1/models", f"Bearer {secret_jev}"),
+        ("POST", "/v1/systemone", f"Bearer {secret_jev}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case_name,models_resp,sys_resp,expect_models_ok,expect_sys_ok",
+    [
+        (
+            "models_404",
+            (404, {"error": "not found"}),
+            (200, {"model": "jev-1.16.0", "answers": {"health": {"noul": 0.95}}}),
+            False,
+            True,
+        ),
+        (
+            "systemone_404",
+            (200, {"models": ["jev-1.16.0"]}),
+            (404, {"error": "missing endpoint"}),
+            True,
+            False,
+        ),
+        (
+            "both_401",
+            (401, {"error": "unauthorized"}),
+            (401, {"error": "unauthorized"}),
+            False,
+            False,
+        ),
+        (
+            "missing_answers",
+            (200, {"models": ["jev-1.16.0"]}),
+            (200, {"model": "jev-1.16.0"}),
+            True,
+            False,
+        ),
+        (
+            "invalid_answers_type",
+            (200, {"models": ["jev-1.16.0"]}),
+            (200, {"model": "jev-1.16.0", "answers": "not-a-dict"}),
+            True,
+            False,
+        ),
+    ],
+)
+def test_verify_live_jev_failure_modes(
+    case_name: str,
+    models_resp: tuple[int, dict[str, Any]],
+    sys_resp: tuple[int, dict[str, Any]],
+    expect_models_ok: bool,
+    expect_sys_ok: bool,
+) -> None:
+    secret_jev = "jev" + f"-fail-{case_name}-9999"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, models_resp[0], models_resp[1])
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            _send_json(self, sys_resp[0], sys_resp[1])
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="jev",
+            env={"JEV_API_KEY": secret_jev},
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is False
+    jev = res["results"]["jev"]
+    assert jev["ok"] is False
+    assert jev["models_endpoint_ok"] is expect_models_ok
+    assert jev["systemone_ok"] is expect_sys_ok
+    assert jev["error"]
+    assert secret_jev not in json.dumps(res)
+
+
+def test_verify_live_strict_redaction_when_server_echoes_secret() -> None:
+    secret_or = "sk" + "-or-echo-leak-test-5555"
+    secret_jev = "jev" + "-echo-leak-test-6666"
+
+    class _ErrorEchoHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 401, {"error": f"bad bearer {secret_jev}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/chat/completions":
+                _send_json(self, 401, {"error": f"rejected key {secret_or}"})
+                return
+            _send_json(self, 401, {"error": f"rejected key {secret_jev}"})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_ErrorEchoHandler) as base:
+        res_err = verify_live(
+            provider="all",
+            env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res_err["ok"] is False
+    serialized_err = json.dumps(res_err)
+    assert secret_or not in serialized_err
+    assert secret_jev not in serialized_err
+    assert "[REDACTED]" in serialized_err
+
+    class _OkEchoHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"models": [f"echo-{secret_jev}"]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/chat/completions":
+                _send_json(
+                    self,
+                    200,
+                    {"choices": [{"message": {"content": f"ok-{secret_or}"}}]},
+                )
+                return
+            _send_json(
+                self,
+                200,
+                {
+                    "model": f"model-{secret_jev}",
+                    "answers": {"health": {"note": f"ans-{secret_jev}"}},
+                },
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_OkEchoHandler) as base:
+        res_ok = verify_live(
+            provider="all",
+            env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res_ok["ok"] is True
+    serialized_ok = json.dumps(res_ok)
+    assert secret_or not in serialized_ok
+    assert secret_jev not in serialized_ok
+
+
+def test_verify_live_truncation_boundary_redaction() -> None:
+    secret_or = "sk" + "-or-v1-TRUNCBOUNDARY-OPENROUTER-9999"
+    secret_jev = "jev" + "-v1-TRUNCBOUNDARY-TYPESAFE-8888"
+    prefix_or = secret_or[:6]
+    prefix_jev = secret_jev[:6]
+
+    # Case 1: reply_preview 40-char boundary ('x' * 30 + secret)
+    class _PreviewBoundaryHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"models": ["jev-1.16.0"]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/chat/completions":
+                _send_json(
+                    self,
+                    200,
+                    {"choices": [{"message": {"content": ("x" * 30) + secret_or}}]},
+                )
+                return
+            _send_json(
+                self,
+                200,
+                {
+                    "model": "jev-1.16.0",
+                    "answers": {"health": ("x" * 30) + secret_jev},
+                },
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_PreviewBoundaryHandler) as base:
+        res_preview = verify_live(
+            provider="all",
+            env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res_preview["ok"] is True
+    ser_preview = json.dumps(res_preview)
+    assert prefix_or not in ser_preview
+    assert prefix_jev not in ser_preview
+    assert "[REDACTED]" in res_preview["results"]["openrouter"]["reply_preview"]
+    assert "[REDACTED]" in res_preview["results"]["jev"]["reply_preview"]
+    assert prefix_or not in res_preview["results"]["openrouter"]["reply_preview"]
+    assert prefix_jev not in res_preview["results"]["jev"]["reply_preview"]
+
+    # Case 2: HTTP error body 200-char boundary ('x' * 190 + secret)
+    class _ErrorBoundaryHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = (("x" * 190) + secret_jev).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            sec = secret_or if self.path == "/chat/completions" else secret_jev
+            body = (("x" * 190) + sec).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_ErrorBoundaryHandler) as base:
+        res_err = verify_live(
+            provider="all",
+            env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res_err["ok"] is False
+    ser_err = json.dumps(res_err)
+    assert prefix_or not in ser_err
+    assert prefix_jev not in ser_err
+
+    # Case 3: non-JSON raw 200 body 200-char boundary ('x' * 190 + secret)
+    class _RawBoundaryHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = (("x" * 190) + secret_jev).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            sec = secret_or if self.path == "/chat/completions" else secret_jev
+            body = (("x" * 190) + sec).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_RawBoundaryHandler) as base:
+        res_raw = verify_live(
+            provider="all",
+            env={"OPENROUTER_API_KEY": secret_or, "JEV_API_KEY": secret_jev},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res_raw["ok"] is False
+    ser_raw = json.dumps(res_raw)
+    assert prefix_or not in ser_raw
+    assert prefix_jev not in ser_raw
+
+
+# ---------------------------------------------------------------------------
+# 2. resolve_key repo-local .ops/ keyfiles & full precedence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "provider,filename",
+    [
+        ("jev", ".jev.key"),
+        ("jev", "jev.key"),
+        ("openrouter", ".openrouter.key"),
+        ("openrouter", "openrouter.key"),
+    ],
+)
+def test_resolve_key_local_ops_keyfiles_autodetect(
+    tmp_path: Path,
+    provider: str,
+    filename: str,
+) -> None:
+    secret_val = f"synthetic-{provider}-{filename.strip('.')}-key-4242"
+    repo_root = tmp_path / "repo"
+    ops_dir = repo_root / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / filename).write_text(secret_val + "\n", encoding="utf-8")
+
+    secrets_path = tmp_path / "secrets.json"
+    val, src = resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert val == secret_val
+    assert src == f"local_ops_keyfile:{filename}"
+
+    status = keys_status(
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert status["providers"][provider]["configured"] is True
+    assert status["providers"][provider]["source"] == f"local_ops_keyfile:{filename}"
+    assert secret_val not in json.dumps(status)
+
+
+@pytest.mark.parametrize(
+    "provider,env_var,file_env_var,local_field,dot_keyfile,plain_keyfile",
+    [
+        (
+            "openrouter",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_API_KEY_FILE",
+            "openrouter_api_key",
+            ".openrouter.key",
+            "openrouter.key",
+        ),
+        (
+            "jev",
+            "JEV_API_KEY",
+            "JEV_API_KEY_FILE",
+            "jev_api_key",
+            ".jev.key",
+            "jev.key",
+        ),
+    ],
+)
+def test_resolve_key_full_precedence_and_zero_leak(
+    tmp_path: Path,
+    provider: str,
+    env_var: str,
+    file_env_var: str,
+    local_field: str,
+    dot_keyfile: str,
+    plain_keyfile: str,
+) -> None:
+    s_env = f"syn-{provider}-1-env"
+    s_envfile = f"syn-{provider}-2-envfile"
+    s_localjson = f"syn-{provider}-3-localjson"
+    s_dotkey = f"syn-{provider}-4-dotkey"
+    s_plainkey = f"syn-{provider}-5-plainkey"
+    s_global = f"syn-{provider}-6-global"
+    all_secrets = (s_env, s_envfile, s_localjson, s_dotkey, s_plainkey, s_global)
+
+    env_key_file = tmp_path / f"{provider}_env.key"
+    env_key_file.write_text(s_envfile + "\n", encoding="utf-8")
+
+    repo_root = tmp_path / "repo"
+    ops_dir = repo_root / ".ops"
+    ops_dir.mkdir(parents=True)
+    local_json = ops_dir / "fractalpus.local.json"
+    local_json.write_text(json.dumps({local_field: s_localjson}), encoding="utf-8")
+    dot_path = ops_dir / dot_keyfile
+    dot_path.write_text(s_dotkey + "\n", encoding="utf-8")
+    plain_path = ops_dir / plain_keyfile
+    plain_path.write_text(s_plainkey + "\n", encoding="utf-8")
+
+    secrets_path = tmp_path / "secrets.json"
+    set_res = set_key(provider, s_global, secrets_path=secrets_path)
+    assert set_res["ok"] is True
+    for s in all_secrets:
+        assert s not in json.dumps(set_res)
+
+    # 1. Direct env wins over everything
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={env_var: s_env, file_env_var: str(env_key_file)},
+        allow_windows_registry=False,
+    ) == (s_env, f"env:{env_var}")
+
+    # 2. Env file wins over local JSON, keyfiles, global store
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={file_env_var: str(env_key_file)},
+        allow_windows_registry=False,
+    ) == (s_envfile, f"env_file:{file_env_var}")
+
+    # 3. .ops/fractalpus.local.json wins over keyfiles & global store
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (s_localjson, "local_json:inline")
+
+    # 4. .ops/.*.key wins over .ops/*.key & global store
+    local_json.unlink()
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (s_dotkey, f"local_ops_keyfile:{dot_keyfile}")
+
+    # 5. .ops/*.key wins over global store
+    dot_path.unlink()
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (s_plainkey, f"local_ops_keyfile:{plain_keyfile}")
+
+    # 6. Global store wins when no repo-local overrides exist
+    plain_path.unlink()
+    assert resolve_key(
+        provider,
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (s_global, "global_secrets:inline")
+
+    # Zero leaks in keys_status and clear_key
+    status = keys_status(
+        repo_root=repo_root,
+        secrets_path=secrets_path,
+        env={env_var: s_env},
+        allow_windows_registry=False,
+    )
+    clr = clear_key(provider, clear_user_env=False, secrets_path=secrets_path)
+    for blob in (json.dumps(status), json.dumps(clr)):
+        for s in all_secrets:
+            assert s not in blob
+
+
+# ---------------------------------------------------------------------------
+# 3. CLI `fractalpus keys set --both / --all` tests
+# ---------------------------------------------------------------------------
+
+
+def _build_keys_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    register_keys_parser(sub)
+    return parser
+
+
+@pytest.mark.parametrize("flag", ["--both", "--all"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_keys_set_both_and_all_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+    as_json: bool,
+) -> None:
+    import fractalpus.commands.keys_cmd as keys_cmd_mod
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secret_or = "sk" + "-or-prompt-synthetic-1111"
+    secret_jev = "jev" + "-prompt-synthetic-2222"
+    secrets_path = tmp_path / "isolated_secrets.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    prompts_seen: list[str] = []
+    answers = iter([secret_or, secret_jev])
+
+    def _fake_getpass(prompt: str = "") -> str:
+        prompts_seen.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr(keys_cmd_mod.getpass, "getpass", _fake_getpass)
+
+    wl_calls: list[dict[str, Any]] = []
+
+    def _fake_whitelist(**kwargs: Any) -> dict[str, Any]:
+        wl_calls.append(kwargs)
+        return {
+            "ok": True,
+            "default_model": RECOMMENDED_MODEL,
+            "whitelisted_models": list(DEFAULT_WHITELIST_MODELS),
+            "updated_paths": [str(tmp_path / "config.json")],
+        }
+
+    verify_calls: list[dict[str, Any]] = []
+
+    def _fake_verify(**kwargs: Any) -> dict[str, Any]:
+        verify_calls.append(kwargs)
+        return {
+            "ok": True,
+            "results": {
+                "openrouter": {
+                    "ok": True,
+                    "configured": True,
+                    "source": "global_secrets:inline",
+                    "model": RECOMMENDED_MODEL,
+                    "error": None,
+                },
+                "jev": {
+                    "ok": True,
+                    "configured": True,
+                    "source": "global_secrets:inline",
+                    "model": DEFAULT_JEV_MODEL,
+                    "error": None,
+                },
+            },
+        }
+
+    monkeypatch.setattr(keys_cmd_mod, "configure_model_whitelist", _fake_whitelist)
+    monkeypatch.setattr(keys_cmd_mod, "verify_live", _fake_verify)
+
+    argv = [
+        "keys",
+        "set",
+        flag,
+        "--prompt",
+        "--whitelist-recommended",
+        "--verify-live",
+    ]
+    if as_json:
+        argv.append("--json")
+
+    parser = _build_keys_parser()
+    ns = parser.parse_args(argv)
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert len(prompts_seen) == 2
+    assert "OPENROUTER" in prompts_seen[0].upper()
+    assert "JEV" in prompts_seen[1].upper()
+
+    saved = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert saved["openrouter_api_key"] == secret_or
+    assert saved["jev_api_key"] == secret_jev
+
+    assert len(wl_calls) == 1
+    assert len(verify_calls) == 1
+    assert verify_calls[0]["provider"] == "all"
+
+    assert secret_or not in captured.out
+    assert secret_jev not in captured.out
+    assert secret_or not in captured.err
+    assert secret_jev not in captured.err
+
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["ok"] is True
+        assert payload["verify"]["ok"] is True
+        assert {"openrouter", "jev"}.issubset(payload["results"])
+    else:
+        assert "[PASS] openrouter" in captured.out
+        assert "[PASS] jev" in captured.out
+
+
+@pytest.mark.parametrize("multi_flag", ["--both", "--all"])
+@pytest.mark.parametrize("source_flag", ["--stdin", "--from-file"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_keys_set_multi_rejects_stdin_and_from_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    multi_flag: str,
+    source_flag: str,
+    as_json: bool,
+) -> None:
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secrets_path = tmp_path / "should_not_exist.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    secret_val = "sk" + "-or-rejected-input-7777"
+    argv = ["keys", "set", multi_flag, source_flag]
+    if source_flag == "--from-file":
+        key_file = tmp_path / "key.txt"
+        key_file.write_text(secret_val, encoding="utf-8")
+        argv.append(str(key_file))
+    if as_json:
+        argv.append("--json")
+
+    parser = _build_keys_parser()
+    ns = parser.parse_args(argv)
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    assert not secrets_path.exists()
+    assert secret_val not in captured.out
+    assert secret_val not in captured.err
+
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert "error" in payload and payload["error"]
+    else:
+        assert "error:" in captured.err.lower()
+
+
+# ---------------------------------------------------------------------------
+# 4. Onboarding & `fractalpus init` tests
+# ---------------------------------------------------------------------------
+
+
+def test_polyglot_onboard_gitignore_key_patterns_and_zero_write_guarantees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_jev = "jev" + "-onboard-env-synthetic-3333"
+    monkeypatch.setenv("JEV_API_KEY", secret_jev)
+
+    repo = tmp_path / "cold_repo"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+    # check_jev_api_key_presence stays backward compatible & never leaks key
+    jev_presence = polyglot_onboard.check_jev_api_key_presence()
+    assert {"env_var", "configured", "endpoint", "fallback"}.issubset(jev_presence)
+    assert jev_presence["env_var"] == "JEV_API_KEY"
+    assert jev_presence["configured"] is True
+    assert secret_jev not in json.dumps(jev_presence)
+
+    # synthesize_ops_config & preview_onboarding remain zero-disk-write
+    ops_cfg = polyglot_onboard.synthesize_ops_config(repo)
+    assert isinstance(ops_cfg, dict)
+    assert not (repo / ".ops").exists()
+    assert not (repo / ".gitignore").exists()
+
+    preview = polyglot_onboard.preview_onboarding(repo)
+    assert preview["jev_api_key_status"]["configured"] is True
+    assert secret_jev not in json.dumps(preview)
+    assert not (repo / ".ops").exists()
+    assert not (repo / ".gitignore").exists()
+
+    # ensure_ghost_hands_gitignore dry_run writes nothing, real run adds key patterns
+    dry = polyglot_onboard.ensure_ghost_hands_gitignore(repo, dry_run=True)
+    assert dry["updated"] is False
+    assert ".ops/*key*" in dry["patterns_added"]
+    assert ".ops/.*key*" in dry["patterns_added"]
+    assert not (repo / ".gitignore").exists()
+
+    applied = polyglot_onboard.ensure_ghost_hands_gitignore(repo, dry_run=False)
+    assert applied["updated"] is True
+    assert ".ops/*key*" in applied["patterns_added"]
+    assert ".ops/.*key*" in applied["patterns_added"]
+    gi_lines = {
+        line.strip()
+        for line in (repo / ".gitignore").read_text(encoding="utf-8").splitlines()
+    }
+    assert ".ops/*key*" in gi_lines
+    assert ".ops/.*key*" in gi_lines
+
+    second = polyglot_onboard.ensure_ghost_hands_gitignore(repo, dry_run=False)
+    assert second["updated"] is False
+    assert second["patterns_added"] == []
+
+
+def test_fractalpus_init_gitignore_playbook_idempotency_and_no_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_or = "sk" + "-or-init-synthetic-8888"
+    secret_jev = "jev" + "-init-synthetic-9999"
+    monkeypatch.setenv("OPENROUTER_API_KEY", secret_or)
+    monkeypatch.setenv("JEV_API_KEY", secret_jev)
+
+    repo = tmp_path / "init_repo"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+    # First init
+    rc1 = cli_main(["init", str(repo), "--no-smartscripts", "--skip-native-binaries"])
+    cap1 = capsys.readouterr()
+    assert rc1 == 0
+    assert "[4-System Keys]" in cap1.out
+    assert "[HIGHLY RECOMMENDED]" in cap1.out
+    assert secret_or not in cap1.out and secret_or not in cap1.err
+    assert secret_jev not in cap1.out and secret_jev not in cap1.err
+
+    gi_lines = {
+        line.strip()
+        for line in (repo / ".gitignore").read_text(encoding="utf-8").splitlines()
+    }
+    assert ".ops/*key*" in gi_lines
+    assert ".ops/.*key*" in gi_lines
+
+    agents_path = repo / "AGENTS.md"
+    agents_1 = agents_path.read_text(encoding="utf-8")
+    assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_1
+    assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_1
+    assert agents_1.count("4-System Yin-Yang Keys & Full Power Playbook") == 1
+    assert len(agents_1.encode("utf-8")) <= 4608
+    assert secret_or not in agents_1 and secret_jev not in agents_1
+
+    # Second init must be idempotent (no duplicate playbook heading)
+    rc2 = cli_main(["init", str(repo), "--no-smartscripts", "--skip-native-binaries"])
+    cap2 = capsys.readouterr()
+    assert rc2 == 0
+    assert "[4-System Keys]" in cap2.out
+    assert "[HIGHLY RECOMMENDED]" in cap2.out
+    assert secret_or not in cap2.out and secret_or not in cap2.err
+    assert secret_jev not in cap2.out and secret_jev not in cap2.err
+
+    agents_2 = agents_path.read_text(encoding="utf-8")
+    assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_2
+    assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_2
+    assert agents_2.count("4-System Yin-Yang Keys & Full Power Playbook") == 1
+    assert len(agents_2.encode("utf-8")) <= 4608
+    assert secret_or not in agents_2 and secret_jev not in agents_2
+
+    ops_cfg_text = (repo / ".ops" / "fractalpus.json").read_text(encoding="utf-8")
+    assert secret_or not in ops_cfg_text and secret_jev not in ops_cfg_text

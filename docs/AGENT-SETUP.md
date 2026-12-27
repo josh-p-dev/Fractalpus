@@ -112,14 +112,27 @@ Files stamped by `fractalpus init`:
 - **Universal Stack-Aware Auto-Profiler (`<3s` via `init --auto` / `stack-profile`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. Run `fractalpus stack-profile --summary` for a compact `<2KB` single-line JSON repo profile or `fractalpus stack-profile --pre-pr-plan` for a deterministic stack-adaptive pre-PR verification plan. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`). Pass `--fix` to auto-fix `.ops/fractalpus.lock.json` version drift and orphaned staging directories.
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md).
-- **Rev 40 QualityMaxx `eco` gear defaults:** `eco` routes `l0` to `gemini-4-neon-xhigh`, `l1` to `gemini-4-neon-high` / `gemini-helium-high`, `l2` / `l3` / `worker` to `gemini-helium-medium`, `peer_sniper` to `gemini-4-neon-medium`, and `native_verifier` to `gemini-4-neon-high`.
+- **Flagship `models.l0` & `eco` gear defaults:** `models.l0` defaults to **`Orchestrator · Carbon High`** (`Orchestrator (Carbon)` / `gemini-4-carbon-high`). Under `gears.eco`, `l0` currently routes to `gemini-4-neon-xhigh`, `l1` to `gemini-4-neon-high` / `gemini-helium-high`, `l2` / `l3` / `worker` to `gemini-helium-medium`, `peer_sniper` to `gemini-4-neon-medium`, and `native_verifier` to `gemini-4-neon-high`.
+
+### 4-System Yin-Yang Keys (`OpenRouter + Jev` — `[HIGHLY RECOMMENDED]`)
+
+Configure **OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`)** together in one cross-OS, echo-free command:
+
+```bash
+fractalpus keys set --both --prompt --whitelist-recommended --verify-live
+```
+
+- **Cross-OS Echo-Free Safety:** Uses Python's `getpass.getpass()`, so macOS `zsh`, Linux `bash`, and Windows `PowerShell` users never hit shell `read -s` syntax differences or leak secrets to stdout/history.
+- **Automatic Orchestration:** Once configured, **Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation.
+- **Offline Fail-Open & Secret Hygiene:** If skipped or offline, Fractalpus degrades cleanly with **zero-crash offline fail-open fallback** to deterministic local heuristics. Keep `.ops/`, `.ops/*key*`, and `.ops/.*key*` in `.gitignore`, and check non-sensitive status via `fractalpus keys status`.
+- **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional); only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [`JEV-SETUP.md`](guide/JEV-SETUP.md).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
 > **Live Release Summary (`v5.0.0` — Auto-Synced):**
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `95` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `98` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.0.0` from `CHANGELOG.md`):**
 >   - **`<5ms` Direct Native Blood Hooks & Zero-Import CLI Hot-Path:** Cuts over `hooks.json` directly to native Blood (`<5ms` execution, `#2718` `json_secure.blood` linked-worktree CWD parity, 3-Layer Anti-Brick…
 >   - **`20/20` 3-OS Static `fractalpus-native` Binary + `-NativeOnly` Zero-Python Install Option:** Ships SHA-256-verified static native Blood (`v0.0.23`) binaries across Windows, Linux, and macOS spanning all…
@@ -132,13 +145,13 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 95 Top-Level Commands — v5.0.0)
+## 4. Native CLI Reference (All 98 Top-Level Commands — v5.0.0)
 
-Fractalpus `v5.0.0` exposes **95 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.0.0` exposes **98 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 95 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 98 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -262,6 +275,8 @@ Key nested v3 surfaces:
 | `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
 | `fractalpus verify-falsify` | `[--diff-base <ref>] [--compile-graveyard] [--json]` | Shift-left counterfactual verification & executable Astra-to-graveyard antibody compiler |
 | `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
+| `fractalpus perturbation` | `audit [options]` | Audit Jev/S1 packs and repository gates against SS-09/SS-10/SS-11 and render `LegibleNetScoreboardV2` |
+| `fractalpus rubric-antibodies` | `rubric-optimize\|antibodies-compile\|antibodies-check` | Diagnose/optimize Jev rubrics and compile/check negative-ledger antibodies |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 
@@ -401,7 +416,7 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `l0` | `string` | `"gemini-4-neon-xhigh"` | Executive coordinator model (**Central Mantle**) |
+| `l0` | `string` | `"gemini-4-carbon-high"` | Executive coordinator model (**Central Mantle** — flagship `Orchestrator · Carbon High` / `Orchestrator (Carbon)`) |
 | `l1` | `string` | `"gemini-4-neon-high"` | Domain lead / shift lead model (**Primary Arms**) |
 | `l2` | `string` | `"gemini-4-neon-medium"` | Coordination & execution lead model (**Sub-Branches**) |
 | `l3` | `string` | `"gemini-helium-high"` | Mode A scoped `L3` execution & verification lead model |
@@ -553,7 +568,7 @@ Ghost Hands is **default-ON** (`ghost_hands.enabled: true`): **Tier-A** runs aut
 
 #### `jev` (Hosted System-1 Reflex API)
 
-`jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity).
+`jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Configure together with OpenRouter via `fractalpus keys set --both --prompt --whitelist-recommended --verify-live` (see Section 3 and [`JEV-SETUP.md`](guide/JEV-SETUP.md)).
 
 | Key | Type | Default |
 | :--- | :--- | :--- |
@@ -599,9 +614,9 @@ fractalpus preset balanced --repo /path/to/your-repo
 fractalpus preset frontier-heavy --repo /path/to/your-repo
 fractalpus preset budget-fast --repo /path/to/your-repo
 
-# Update specific tiers and/or bans atomically
+# Update specific tiers and/or bans atomically (flagship L0 = Orchestrator · Carbon High)
 fractalpus models set \
-  --l0 gemini-4-neon-xhigh \
+  --l0 gemini-4-carbon-high \
   --l1 gemini-4-neon-high \
   --l2 gemini-4-neon-medium \
   --l3 gemini-helium-high \
@@ -654,7 +669,16 @@ fractalpus models show --repo /path/to/your-repo --json
 
 ---
 
-## 12. Troubleshooting
+## 12. How Downstream Agents Use Fractalpus's Full Power
+
+1. **4-System Yin-Yang Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds) + `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
+2. **Ghost Hands (`MAX CUL v4`):** `fractalpus cul` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper`.
+4. **Shift-Left Quality, Speculative Coding Races & Media:** `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
+
+---
+
+## 13. Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |

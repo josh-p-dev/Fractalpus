@@ -9,8 +9,9 @@ Resolution precedence (identical for both providers):
 1. Process environment variable (`OPENROUTER_API_KEY` / `JEV_API_KEY`)
 2. Key-file environment variable (`OPENROUTER_API_KEY_FILE` / `JEV_API_KEY_FILE`)
 3. Untracked repo-local `.ops/fractalpus.local.json`
-4. Global machine store `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write)
-5. Windows user environment registry (`HKCU\\Environment` via `winreg`)
+4. Repo-local `.ops/` keyfiles (`.ops/.jev.key`, `.ops/jev.key`, `.ops/.openrouter.key`, `.ops/openrouter.key`)
+5. Global machine store `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write)
+6. Windows user environment registry (`HKCU\\Environment` via `winreg`)
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import urllib.request
 
 __all__ = [
     "DEFAULT_JEV_BASE_URL",
+    "DEFAULT_JEV_MODEL",
     "DEFAULT_OPENROUTER_BASE_URL",
     "DEFAULT_RECOMMENDED_MODEL",
     "DEFAULT_WHITELIST_MODELS",
@@ -40,8 +42,29 @@ __all__ = [
     "verify_live",
 ]
 
+
+def _resolve_default_jev_model() -> str:
+    """Resolve the canonical Jev model slug with safe standalone/wheel fallback."""
+    try:
+        from fractalpus.jev_cells.transport_retry import DEFAULT_MODEL as _jev_default_model
+
+        if isinstance(_jev_default_model, str) and _jev_default_model.strip():
+            return _jev_default_model.strip()
+    except Exception:
+        pass
+    try:
+        from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _jev_slug  # type: ignore[import-not-found]
+
+        if isinstance(_jev_slug, str) and _jev_slug.strip():
+            return _jev_slug.strip()
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai"
+DEFAULT_JEV_MODEL = _resolve_default_jev_model()
 DEFAULT_RECOMMENDED_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_WHITELIST_MODELS: tuple[str, ...] = (
     "deepseek/deepseek-v4.1-flash-1214",
@@ -72,6 +95,12 @@ _PROVIDER_SPECS: dict[str, dict[str, str]] = {
 }
 
 
+_PROVIDER_LOCAL_KEYFILES: dict[str, tuple[str, ...]] = {
+    "openrouter": (".openrouter.key", "openrouter.key"),
+    "jev": (".jev.key", "jev.key"),
+}
+
+
 def default_secrets_path() -> Path:
     """Return the default global machine secrets store path."""
     return Path.home() / ".fractalpus" / "secrets.json"
@@ -93,7 +122,10 @@ def _normalize_provider(provider: str) -> str:
 
 def _read_text_secret_file(path_value: str | Path) -> str | None:
     try:
-        raw = Path(path_value).expanduser().read_text(encoding="utf-8")
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            return None
+        raw = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     cleaned = raw.strip()
@@ -217,7 +249,8 @@ def resolve_key(
 
     # 3. Repo-local untracked .ops/fractalpus.local.json
     if repo_root is not None:
-        local_cfg_path = Path(repo_root).expanduser() / ".ops" / "fractalpus.local.json"
+        ops_dir = Path(repo_root).expanduser() / ".ops"
+        local_cfg_path = ops_dir / "fractalpus.local.json"
         local_cfg = _read_json_dict(local_cfg_path)
         local_file = str(local_cfg.get(spec["local_file_field"], "") or "").strip()
         if local_file:
@@ -227,6 +260,12 @@ def resolve_key(
         local_val = str(local_cfg.get(spec["local_key_field"], "") or "").strip()
         if local_val:
             return local_val, "local_json:inline"
+
+        # 3b. Repo-local .ops/ keyfiles (e.g. .ops/.jev.key, .ops/jev.key)
+        for filename in _PROVIDER_LOCAL_KEYFILES.get(prov, ()):
+            keyfile_val = _read_text_secret_file(ops_dir / filename)
+            if keyfile_val:
+                return keyfile_val, f"local_ops_keyfile:{filename}"
 
     # 4. Global machine store ~/.fractalpus/secrets.json
     store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
@@ -371,6 +410,73 @@ def _redact_secret(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+def _get_json(
+    url: str,
+    api_key: str,
+    *,
+    timeout_s: float,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any] | None, str | None]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "fractalpus-keys-setup/1.0",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                return status, parsed if isinstance(parsed, dict) else {"raw": parsed}, None
+            except json.JSONDecodeError:
+                return status, None, _redact_secret(raw, api_key)[:200]
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = _redact_secret(
+                exc.read().decode("utf-8", errors="replace"),
+                api_key,
+            )[:200]
+        except Exception:
+            pass
+        return int(exc.code), None, _redact_secret(f"HTTP {exc.code}: {err_body or exc.reason}", api_key)
+    except Exception as exc:
+        return 0, None, _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+
+
+def _parse_models_response(data: Mapping[str, Any] | None) -> list[str]:
+    """Extract model IDs/names from ``{"models": [...]}`` or ``{"data": [...]}``."""
+    if not isinstance(data, Mapping):
+        return []
+    raw_items: Any = None
+    for key in ("models", "data"):
+        candidate = data.get(key)
+        if isinstance(candidate, list):
+            raw_items = candidate
+            break
+    if not isinstance(raw_items, list):
+        return []
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        name: str | None = None
+        if isinstance(item, str):
+            name = item.strip()
+        elif isinstance(item, Mapping):
+            for field in ("id", "name"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    name = val.strip()
+                    break
+        if name and name not in seen:
+            seen.add(name)
+            models.append(name)
+    return models
+
+
 def _post_json(
     url: str,
     payload: Mapping[str, Any],
@@ -396,11 +502,14 @@ def _post_json(
                 parsed = json.loads(raw)
                 return status, parsed if isinstance(parsed, dict) else {"raw": parsed}, None
             except json.JSONDecodeError:
-                return status, None, _redact_secret(raw[:200], api_key)
+                return status, None, _redact_secret(raw, api_key)[:200]
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            err_body = _redact_secret(
+                exc.read().decode("utf-8", errors="replace"),
+                api_key,
+            )[:200]
         except Exception:
             pass
         return int(exc.code), None, _redact_secret(f"HTTP {exc.code}: {err_body or exc.reason}", api_key)
@@ -437,7 +546,8 @@ def verify_live(
 
     - OpenRouter: ``deepseek/deepseek-v4.1-flash-1214`` with
       ``reasoning={"effort": "none"}`` and safe ``content or ""``.
-    - Jev: minimal ``noul`` check on ``jev-1.16.0``.
+    - Jev: ``GET /v1/models`` plus minimal ``POST /v1/systemone`` 1-``noul``
+      check on ``DEFAULT_JEV_MODEL``.
 
     Never returns or leaks API key bytes in any field or error message.
     """
@@ -472,34 +582,107 @@ def verify_live(
                 "reasoning": {"effort": "none"},
             }
             status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
-            content = _extract_chat_content(parsed)
+            content = _redact_secret(_extract_chat_content(parsed), api_key)[:40]
+            safe_err = _redact_secret(err, api_key) if err is not None else None
             results[prov] = {
-                "ok": 200 <= status < 300 and err is None,
+                "ok": 200 <= status < 300 and safe_err is None,
                 "configured": True,
                 "source": source,
                 "status_code": status,
                 "model": DEFAULT_RECOMMENDED_MODEL,
-                "reply_preview": content[:40],
-                "error": err,
+                "reply_preview": content,
+                "error": safe_err,
             }
         else:
             base = (jev_base_url or DEFAULT_JEV_BASE_URL).rstrip("/")
-            url = f"{base}/v1/chat/completions"
+            models_url = f"{base}/v1/models"
+            m_status, m_parsed, m_err = _get_json(models_url, api_key, timeout_s=timeout_s)
+            models_endpoint_ok = bool(200 <= m_status < 300 and m_err is None)
+            available_models = [
+                _redact_secret(m, api_key) for m in _parse_models_response(m_parsed)
+            ]
+
+            sys_url = f"{base}/v1/systemone"
             payload = {
-                "model": "jev-1.16.0",
-                "messages": [{"role": "user", "content": "noul"}],
-                "max_tokens": 8,
+                "model": DEFAULT_JEV_MODEL,
+                "state": {"ping": "ok"},
+                "questions": {
+                    "health": {
+                        "type": "noul",
+                        "instructions": "Is this health-check ping present and valid?",
+                    }
+                },
             }
-            status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
-            content = _extract_chat_content(parsed)
+            if m_status == 0 and not models_endpoint_ok:
+                s_status, s_parsed, s_err = 0, None, m_err
+            else:
+                s_status, s_parsed, s_err = _post_json(sys_url, payload, api_key, timeout_s=timeout_s)
+
+            has_answers = (
+                isinstance(s_parsed, Mapping)
+                and isinstance(s_parsed.get("answers"), Mapping)
+            )
+            model_field_ok = (
+                not isinstance(s_parsed, Mapping)
+                or "model" not in s_parsed
+                or isinstance(s_parsed.get("model"), str)
+            )
+            systemone_ok = bool(
+                200 <= s_status < 300
+                and s_err is None
+                and has_answers
+                and model_field_ok
+            )
+
+            raw_model = s_parsed.get("model") if isinstance(s_parsed, Mapping) else None
+            answered_model = _redact_secret(
+                str(raw_model).strip()
+                if isinstance(raw_model, str) and raw_model.strip()
+                else DEFAULT_JEV_MODEL,
+                api_key,
+            )
+
+            reply_preview = ""
+            if has_answers and isinstance(s_parsed, Mapping):
+                answers_map = s_parsed["answers"]
+                health_ans = answers_map.get("health") if isinstance(answers_map, Mapping) else None
+                if isinstance(health_ans, Mapping):
+                    preview_raw = json.dumps(health_ans, separators=(",", ":"))
+                elif health_ans is not None:
+                    preview_raw = str(health_ans)
+                else:
+                    preview_raw = json.dumps(dict(answers_map), separators=(",", ":"))
+                reply_preview = _redact_secret(preview_raw, api_key)[:40]
+
+            error_parts: list[str] = []
+            if not models_endpoint_ok:
+                error_parts.append(
+                    _redact_secret(m_err or f"/v1/models returned HTTP {m_status}", api_key)
+                )
+            if not systemone_ok:
+                if s_err is not None:
+                    if not (m_status == 0 and s_err == m_err):
+                        error_parts.append(_redact_secret(s_err, api_key))
+                elif not (200 <= s_status < 300):
+                    error_parts.append(f"/v1/systemone returned HTTP {s_status}")
+                elif not has_answers:
+                    error_parts.append("invalid /v1/systemone response: missing answers object")
+                elif not model_field_ok:
+                    error_parts.append("invalid /v1/systemone response: model field is not a string")
+
+            safe_error = _redact_secret("; ".join(error_parts), api_key) if error_parts else None
+            jev_ok = bool(models_endpoint_ok and systemone_ok)
             results[prov] = {
-                "ok": 200 <= status < 300 and err is None,
+                "ok": jev_ok,
                 "configured": True,
                 "source": source,
-                "status_code": status,
-                "model": "jev-1.16.0",
-                "reply_preview": content[:40],
-                "error": err,
+                "status_code": s_status if s_status else m_status,
+                "model": answered_model,
+                "models_endpoint_ok": models_endpoint_ok,
+                "systemone_ok": systemone_ok,
+                "available_models": available_models,
+                "reply_preview": reply_preview,
+                "error": safe_error,
             }
 
     overall_ok = all(item["ok"] for item in results.values())

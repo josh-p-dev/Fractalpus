@@ -14,55 +14,75 @@
 2. **Python & `pip`:** `python --version` / `python3 --version` (require 3.10+) and `pip` availability.
 3. **Git State:** `git remote get-url origin` (public vs private visibility, personal vs org GitHub account), and whether `main` is unborn (`git rev-parse --verify HEAD`).
 4. **GitHub CLI (`gh`):** `gh auth status` (authenticated account, repo/project scopes).
-5. **Installed Peer CLIs & Keys:** Check `claude --version`, `codex --version`, and whether `JEV_API_KEY` is already set in the environment (never print or log secret values).
+5. **Installed Peer CLIs & Intelligence Keys:** Check `claude --version`, `codex --version`, and run `fractalpus keys status` to inspect BOTH `OPENROUTER_API_KEY` and `JEV_API_KEY` (boolean/source status only — never print or log secret values).
 6. **Stack Profile & Live Organism State:** Run `<3s` repo profiling (`fractalpus stack-profile --summary`), `fractalpus status`, and `fractalpus doctor --json` (plus check `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`).
 
 ---
 
-## `v3.9.0` Runtime Defaults (Orient Briefly, Don't Lecture)
+## `v5.0.0+` Sovereign Yin-Yang Native-First Defaults (Orient Briefly, Don't Lecture)
 
+- **Native Blood S0 Hooks (`<5ms`):** `fractalpus-native` executes lifecycle hooks directly in native Blood (`<5ms` hot path, zero third-party deps).
+- **4-System Yin-Yang Intelligence Stack:** Unites `Blood S0` (deterministic `<5ms` substrate) + `Jev S1` (`jev-1.16.0` hosted reflex) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via OpenRouter) + `Frontier L0–L4 Swarm` (coordinated multi-agent execution).
+- **Push-First Comms v2:** Zero per-agent `bus watch` polling — children push via `send_message` / `fractalpus bus send` (`@l0`, `@cos`, `@parent`, `#pr-ready`), backed by durable `.ops/bus_inbox/` and ONE singleton `autopilot` heartbeat watchdog.
+- **Ghost Hands `MAX CUL v4` Default-ON + Hard Privacy Rail:** Tier-A runs autonomous isolated browser/desktop actuation; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
+- **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Exposes `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` across harnesses.
 - **Unified Living CLI:** 15 crisp domain verbs (`fractalpus --help`: `init`, `status`, `doctor`, `bus`, `board`, `ship`, `hands`, `memory`, `evolve`, `autopilot`, `config`, `eval`, `architect`, `exorcise`, `upgrade`) plus `--all` for backward-compatible legacy commands.
-- **Rev 43 Push-First Comms v2:** Zero per-agent `bus watch` polling — children push via `send_message` / `fractalpus bus send` (`@l0`, `@cos`, `@parent`, `#pr-ready`), backed by durable `.ops/bus_inbox/` and ONE singleton `autopilot` heartbeat watchdog.
-- **Ghost Hands Default-ON + Hard Privacy Rail:** Tier-A runs autonomous browser/desktop actuation in isolated virtual desktops/tab groups; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
 
 ---
 
 ## Phase 1 — Day-1 Branching Interview
 
 Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
-- **A) Quick Recommended Setup** *(defaults to Rev 40 QualityMaxx tiering, auto-detected GitHub board, and safe `.ops/` hygiene)*
+- **A) Quick Recommended Setup** *(defaults to flagship `L0 = Orchestrator · Carbon High` tiering, `[HIGHLY RECOMMENDED]` Yin-Yang keys, auto-detected GitHub board, and safe `.ops/` hygiene)*
 - **B) Customize Setup** *(walk through the 4 decisions below)*
 - **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../../fractalpus.config.json) before committing)*
 
-### Decision 1: QualityMaxx Model Tiering & Auto-Transmission (`fractalpus config`)
-Interview the user about their preferred **gearing ratio & budget**, and explain clearly how **Rev 40 QualityMaxx** pairs frontier executive reasoning with high-throughput Helium leaf workers. In `v3.9.0`, **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
-- `L0 = gemini-4-neon-xhigh`
+### Decision 1: Flagship Model Tiering & Auto-Transmission (`fractalpus config`)
+Interview the user about their preferred **gearing ratio & budget**, and explain clearly how Fractalpus pairs the flagship **`L0 = Orchestrator · Carbon High`** (`Orchestrator (Carbon)` / `gemini-4-carbon-high`) executive tier with high-throughput Neon/Helium workers. **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
+- `L0 = gemini-4-carbon-high` (`Orchestrator (Carbon)` — recommended flagship executive orchestrator)
 - `L1 = gemini-4-neon-high`
-- `L2 = gemini-4-neon-medium` *(or `gemini-helium-high`)*
+- `L2 = gemini-4-neon-medium`
 - `L3 = gemini-helium-high`
 - `L3 subagent / worker / subagent = gemini-helium-medium`
 
 Offer these options:
-- **QualityMaxx Default (Recommended):** `L0=gemini-4-neon-xhigh`, `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium` (or `gemini-helium-high`), `L3=gemini-helium-high`, `L3 subagent / worker / subagent=gemini-helium-medium` (Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`).
+- **Flagship Default (Recommended):** `L0=gemini-4-carbon-high` (`Orchestrator (Carbon)`), `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `L3 subagent / worker / subagent=gemini-helium-medium` (Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`).
 - **High-Throughput / Value:** Maximum worker parallelism at lower token cost (`fractalpus config gear eco` or `fractalpus config preset`).
 - **Overdrive / Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`fractalpus config gear high` / `overdrive`).
 - **Custom:** User-specified tier slugs and gearing ratio via `fractalpus config models` / `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
 
-### Decision 2: Cross-Family Second-Opinion Peer Review (Optional)
+### Decision 2: 4-System Yin-Yang Intelligence Keys — `[HIGHLY RECOMMENDED]`
+Present **OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`)** together as a first-class **`[HIGHLY RECOMMENDED]`** onboarding step right after Model Tiering:
+
+```bash
+fractalpus keys set --both --prompt --whitelist-recommended --verify-live
+```
+
+- **Cross-OS Echo-Free Safety:** Uses Python's `getpass.getpass()`, so macOS `zsh`, Linux `bash`, and Windows `PowerShell` users never hit shell `read -s` syntax differences or echo secrets into chat/history.
+- **Automatic Orchestration:** Once configured, **Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation.
+- **Offline Fail-Open:** If skipped or offline, Fractalpus degrades cleanly with **zero-crash offline fail-open fallback** to deterministic local heuristics.
+- **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional); only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [`JEV-SETUP.md`](JEV-SETUP.md) for precedence, 59-provider auto-routing, and verification details.
+
+### Decision 3: Cross-Family Second-Opinion Peer Review (Optional)
 If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscriptions), offer a **low-pressure pitch**:
 - 1-pass cap, minimal usage, and multiplies fast Antigravity models with an independent second opinion.
 - Link to [`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md) for setup and configuration.
 
-### Decision 3: Hosted Jev System-1 Reflex Engine (Optional)
-- `jev-1.16.0` is an optional **hosted HTTPS API** (`https://api.typesafe.ai`, with deterministic offline parity when unset) used for fast-path routing, PR triage, and Auto-Transmission telemetry.
-- Link to [`JEV-SETUP.md`](JEV-SETUP.md) for installation and wiring.
-
 ### Decision 4: Edge Cases & Repo Hygiene
 Handle automatically based on Phase 0 findings, and link to [`AGENT-SETUP.md`](../AGENT-SETUP.md) for details:
-- **Private vs. Public Repos:** `.ops/` gitignore policy, `fractalpus oss-shield`, and zero-secret safety.
+- **Private vs. Public Repos:** `.ops/`, `.ops/*key*`, and `.ops/.*key*` gitignore protection, `fractalpus oss-shield`, and zero-secret safety.
 - **GitHub Issues / Project v2:** Bind `github.repo` when `gh` is authenticated; otherwise default to local-first.
 - **Unborn `main`:** Pass `--bootstrap-main` if `HEAD` does not exist yet.
 - **Windows:** Configure `safe.directory` if needed, use `--mode copy` for plugin install, and enforce UTF-8 without BOM.
+
+---
+
+## How Downstream Agents Use Fractalpus's Full Power
+
+1. **4-System Yin-Yang Stack:** Combine `Blood S0` (`<5ms` `fractalpus-native`), `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`), `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds), and `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
+2. **Ghost Hands (`MAX CUL v4`):** Run `fractalpus cul` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Expose `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` to any MCP-compatible harness.
+4. **Shift-Left Quality, Speculative Coding Races & Media:** Use `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
 
 ---
 

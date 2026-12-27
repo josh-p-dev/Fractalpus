@@ -1489,14 +1489,23 @@ def audit_split_brain_parity(
     )
 
     mismatches: list[str] = []
+    warnings: list[str] = []
     remediations: list[str] = []
 
     failed_py = [str(r.get("interpreter") or "unknown") for r in py_rows if not r.get("ok")]
     if failed_py:
-        mismatches.append(f"python_import_failed:{len(failed_py)}")
-        remediations.append(
-            f"Install/repair fractalpus on failing interpreter(s): {', '.join(failed_py)}."
-        )
+        if python_versions is not None:
+            mismatches.append(f"python_import_failed:{len(failed_py)}")
+            remediations.append(
+                f"Install/repair fractalpus on failing interpreter(s): {', '.join(failed_py)}."
+            )
+        else:
+            # In ambient PATH scans (e.g., isolated wheel-smoke venvs), record uninstalled
+            # secondary interpreters as warnings instead of hard-failing doctor.
+            warnings.append(f"python_import_uninstalled:{len(failed_py)}")
+            remediations.append(
+                f"Optional: install/align fractalpus on secondary interpreter(s) if used by hooks/MCP: {', '.join(failed_py)}."
+            )
     if len(py_vers) > 1:
         mismatches.append(f"python_version_split_brain:{','.join(py_vers)}")
         remediations.append(
@@ -1519,10 +1528,16 @@ def audit_split_brain_parity(
         )
 
     if native_info["error"] is not None:
-        mismatches.append(f"native_binary_integrity:{native_info['error']}")
-        remediations.append(
-            "Reinstall unified fractalpus-native via `install.ps1 -Targets native` / `install.sh --targets native` (verifies fractalpus-native-SHA256SUMS.txt or SHA256SUMS.txt)."
-        )
+        if native_info["error"] == "checksum_missing" and native_binary is None:
+            warnings.append("native_binary_unverified:checksum_missing")
+            remediations.append(
+                "Add sidecar SHA256SUMS.txt or reinstall unified fractalpus-native via `install.ps1 -Targets native` / `install.sh --targets native`."
+            )
+        else:
+            mismatches.append(f"native_binary_integrity:{native_info['error']}")
+            remediations.append(
+                "Reinstall unified fractalpus-native via `install.ps1 -Targets native` / `install.sh --targets native` (verifies fractalpus-native-SHA256SUMS.txt or SHA256SUMS.txt)."
+            )
 
     tool_count = mcp_info.get("tool_count")
     if isinstance(tool_count, int) and not isinstance(tool_count, bool) and tool_count < min_mcp_tools:
@@ -1567,6 +1582,7 @@ def audit_split_brain_parity(
         "legacy_org_config": legacy_org_cfg.is_file(),
         "hook_canary_command": canary_cmd,
         "mismatches": mismatches,
+        "warnings": warnings,
         "remediations": remediations,
     }
 
@@ -1579,7 +1595,7 @@ def _check_parity_split_brain(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
         native_binary=ctx.get("native_bin"),
         mcp_status=ctx.get("mcp_status"),
     )
-    if receipt["ok"]:
+    if receipt["ok"] and not receipt.get("warnings"):
         return _make_check(
             cid,
             severity="ERROR",
@@ -1591,6 +1607,17 @@ def _check_parity_split_brain(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
                 f"mcp_tools={receipt['mcp'].get('tool_count')})."
             ),
             evidence=receipt,
+        )
+    if receipt["ok"] and receipt.get("warnings"):
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Parity OK with warning(s): {', '.join(receipt['warnings'])}",
+            root_cause="Ambient interpreter or unverified native binary without sidecar SHA256SUMS.txt detected.",
+            evidence=receipt,
+            remediation=" ".join(receipt["remediations"]),
         )
     return _make_check(
         cid,

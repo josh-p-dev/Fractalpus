@@ -218,6 +218,10 @@ priv fn syntax_bquote_escapes(syntax: DiffCommentSyntax) -> bool {
     !(syntax is .Go)
 }
 
+priv fn syntax_nested_block_comments(syntax: DiffCommentSyntax) -> bool {
+    syntax is .Rust
+}
+
 priv fn detect_diff_comment_syntax_from_path(raw_path: str) -> Option<DiffCommentSyntax> {
     let p = ascii_lower_str(raw_path.trim())
     if p.is_empty() || p == "/dev/null" {
@@ -564,27 +568,32 @@ priv fn normalize_code_horizontal_ws(
     }
 }
 
-priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommentSyntax) -> bool {
+priv fn hunk_initial_block_comment_depth(raw_lines: Vec<str>, syntax: DiffCommentSyntax) -> u64 {
     if syntax is .HashOnly {
-        return false
+        return 0u64
     }
     let allow_bquote = syntax_allows_bquote(syntax)
     let bquote_escapes = syntax_bquote_escapes(syntax)
+    let nested_bc = syntax_nested_block_comments(syntax)
     let in_bq = false
     let bq_escaped = false
+    let depth = 0u64
+    let needed_open = 0u64
+    let saw_any_open = false
     let n = raw_lines.len()
     loop (li: u64 = 0u64) {
         if li >= n {
-            break false
+            break needed_open
         }
         let line = raw_lines[li].clone()
         let slen = line.len()
         let in_dq = false
         let in_sq = false
         let escaped = false
-        let saw = loop (i: u64 = 0u64) {
+        let i = 0u64
+        loop () {
             if i >= slen {
-                break 0u8
+                break
             }
             let b = line.byte(i)
             if in_bq {
@@ -596,7 +605,8 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
                     in_bq = false
                     bq_escaped = false
                 }
-                continue(i + 1u64)
+                i = i + 1u64
+                continue
             }
             if in_dq {
                 if escaped {
@@ -606,7 +616,8 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
                 } else if b == 34u8 {
                     in_dq = false
                 }
-                continue(i + 1u64)
+                i = i + 1u64
+                continue
             }
             if in_sq {
                 if escaped {
@@ -616,37 +627,48 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
                 } else if b == 39u8 {
                     in_sq = false
                 }
-                continue(i + 1u64)
+                i = i + 1u64
+                continue
             }
-            if b == 34u8 {
-                in_dq = true
-                continue(i + 1u64)
-            }
-            if b == 39u8 && starts_squote_literal_at(line, i, syntax) {
-                in_sq = true
-                continue(i + 1u64)
-            }
-            if allow_bquote && b == 96u8 {
-                in_bq = true
-                bq_escaped = false
-                continue(i + 1u64)
-            }
-            if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
-                break 0u8
+            if depth == 0u64 {
+                if b == 34u8 {
+                    in_dq = true
+                    i = i + 1u64
+                    continue
+                }
+                if b == 39u8 && starts_squote_literal_at(line, i, syntax) {
+                    in_sq = true
+                    i = i + 1u64
+                    continue
+                }
+                if allow_bquote && b == 96u8 {
+                    in_bq = true
+                    bq_escaped = false
+                    i = i + 1u64
+                    continue
+                }
+                if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
+                    break
+                }
             }
             if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 42u8 {
-                break 1u8
+                if nested_bc || depth == 0u64 {
+                    depth = depth + 1u64
+                    saw_any_open = true
+                }
+                i = i + 2u64
+                continue
             }
             if b == 42u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
-                break 2u8
+                if depth > 0u64 {
+                    depth = depth - 1u64
+                } else if nested_bc || !saw_any_open {
+                    needed_open = needed_open + 1u64
+                }
+                i = i + 2u64
+                continue
             }
-            continue(i + 1u64)
-        }
-        if saw == 1u8 {
-            return false
-        }
-        if saw == 2u8 {
-            return true
+            i = i + 1u64
         }
         continue(li + 1u64)
     }
@@ -745,7 +767,7 @@ priv fn block_comment_needs_separator(prev: u8, next: u8) -> bool {
 priv fn strip_line_comments(
     s: str,
     syntax: DiffCommentSyntax,
-    mut in_block_comment: bool,
+    mut bc_depth: u64,
     mut in_bquote: bool,
     preserve_indent: bool,
 ) -> str {
@@ -753,6 +775,7 @@ priv fn strip_line_comments(
     let allow_slash = !(syntax is .HashOnly)
     let allow_bquote = syntax_allows_bquote(syntax)
     let bquote_escapes = syntax_bquote_escapes(syntax)
+    let nested_bc = syntax_nested_block_comments(syntax)
     let started_in_bquote = allow_bquote && in_bquote
     let n = s.len()
     let buf = std.bytes.Bytes.with_capacity(n)
@@ -767,10 +790,14 @@ priv fn strip_line_comments(
             break
         }
         let b = s.byte(i)
-        if in_block_comment {
+        if bc_depth > 0u64 {
+            if nested_bc && b == 47u8 && i + 1u64 < n && s.byte(i + 1u64) == 42u8 {
+                bc_depth = bc_depth + 1u64
+                continue(i + 2u64)
+            }
             if b == 42u8 && i + 1u64 < n && s.byte(i + 1u64) == 47u8 {
-                in_block_comment = false
-                if has_last_byte {
+                bc_depth = bc_depth - 1u64
+                if bc_depth == 0u64 && has_last_byte {
                     pending_bc_sep = true
                 }
                 continue(i + 2u64)
@@ -824,7 +851,7 @@ priv fn strip_line_comments(
             break
         }
         if allow_slash && b == 47u8 && i + 1u64 < n && s.byte(i + 1u64) == 42u8 {
-            in_block_comment = true
+            bc_depth = 1u64
             continue(i + 2u64)
         }
         if pending_bc_sep {
@@ -853,6 +880,82 @@ priv fn strip_line_comments(
     normalize_code_horizontal_ws(out, preserve_indent, syntax, started_in_bquote)
 }
 
+priv fn py_trailing_is_comment_or_empty(tail: str) -> bool {
+    let t = tail.trim()
+    t.is_empty() || str_starts_with(t, "#")
+}
+
+priv fn update_py_expr_context(
+    line: str,
+    mut paren_depth: u64,
+    mut prev_continues: bool,
+) {
+    let n = line.len()
+    let in_dq = false
+    let in_sq = false
+    let escaped = false
+    let last_code_byte: u8 = 0u8
+    let saw_code = false
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = line.byte(i)
+        if in_dq {
+            saw_code = true
+            last_code_byte = b
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_dq = false
+            }
+            continue(i + 1u64)
+        }
+        if in_sq {
+            saw_code = true
+            last_code_byte = b
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 39u8 {
+                in_sq = false
+            }
+            continue(i + 1u64)
+        }
+        if b == 35u8 {
+            break
+        }
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            continue(i + 1u64)
+        }
+        saw_code = true
+        last_code_byte = b
+        if b == 34u8 {
+            in_dq = true
+        } else if b == 39u8 {
+            in_sq = true
+        } else if b == 40u8 || b == 91u8 || b == 123u8 {
+            paren_depth = paren_depth + 1u64
+        } else if (b == 41u8 || b == 93u8 || b == 125u8) && paren_depth > 0u64 {
+            paren_depth = paren_depth - 1u64
+        }
+        continue(i + 1u64)
+    }
+    if saw_code {
+        prev_continues = last_code_byte == 92u8
+            || last_code_byte == 61u8
+            || last_code_byte == 44u8
+            || last_code_byte == 43u8
+            || last_code_byte == 45u8
+            || last_code_byte == 42u8
+            || last_code_byte == 47u8
+            || last_code_byte == 37u8
+    }
+}
+
 priv fn docstring_open_offset(trimmed: str, delim: str) -> Option<u64> {
     if str_starts_with(trimmed, delim) {
         return .Some(3u64)
@@ -873,17 +976,22 @@ priv fn extract_executable_lines(
     raw_lines: Vec<str>,
     syntax: DiffCommentSyntax,
     preserve_indent: bool,
-    mut in_block_comment: bool,
+    mut bc_depth: u64,
 ) -> Vec<str> {
     let strip_docstrings = (syntax is .HashOnly) || (syntax is .Both)
     let exec: Vec<str> = []
     let in_dq = false
     let in_sq = false
+    let cand_doc_lines: Vec<str> = []
+    let in_exec_dq = false
+    let in_exec_sq = false
+    let py_paren_depth = 0u64
+    let py_prev_continues = false
     let in_bquote = false
-    if !in_block_comment && hunk_starts_inside_block_comment(raw_lines, syntax) {
-        in_block_comment = true
+    if bc_depth == 0u64 {
+        bc_depth = hunk_initial_block_comment_depth(raw_lines, syntax)
     }
-    if !in_block_comment && hunk_is_pure_block_comment_body(raw_lines, syntax) {
+    if bc_depth == 0u64 && hunk_is_pure_block_comment_body(raw_lines, syntax) {
         return exec
     }
     let dq = "\"\"\""
@@ -895,61 +1003,143 @@ priv fn extract_executable_lines(
         }
         let cur = raw_lines[i].clone()
         loop () {
-            if in_block_comment || in_bquote {
-                let code_after = strip_line_comments(cur, syntax, mut in_block_comment, mut in_bquote, preserve_indent)
+            if bc_depth > 0u64 || in_bquote {
+                let code_after = strip_line_comments(cur, syntax, mut bc_depth, mut in_bquote, preserve_indent)
                 if !code_after.is_empty() {
                     exec.push(code_after)
                 }
                 break
             }
+            if strip_docstrings && (in_exec_dq || in_exec_sq) {
+                let delim = if in_exec_dq { dq } else { sq }
+                if str_find_from(cur, delim, 0u64) is .Some(pos) {
+                    let prefix = ledger_slice_owned(cur, 0u64, pos + 3u64)
+                    let tail = ledger_slice_owned(cur, pos + 3u64, cur.len())
+                    let norm_tail = strip_line_comments(tail, syntax, mut bc_depth, mut in_bquote, false)
+                    let combined = if norm_tail.is_empty() { prefix } else { "$prefix $norm_tail" }
+                    if !combined.trim().is_empty() {
+                        exec.push(combined)
+                    }
+                    in_exec_dq = false
+                    in_exec_sq = false
+                    update_py_expr_context(tail, mut py_paren_depth, mut py_prev_continues)
+                } else {
+                    exec.push(cur.clone())
+                }
+                break
+            }
             let trimmed = cur.trim()
             if trimmed.is_empty() {
+                if in_dq || in_sq {
+                    cand_doc_lines.push(cur.clone())
+                }
                 break
             }
             if strip_docstrings {
                 if in_dq {
+                    cand_doc_lines.push(cur.clone())
                     let .Some(pos) = str_find_from(trimmed, dq, 0u64) else {
                         break
                     }
                     in_dq = false
-                    cur = ledger_slice_owned(trimmed, pos + 3u64, trimmed.len())
-                    continue
+                    let tail = ledger_slice_owned(trimmed, pos + 3u64, trimmed.len())
+                    if py_trailing_is_comment_or_empty(tail) {
+                        cand_doc_lines = []
+                        break
+                    }
+                    // Trailing expression tokens (e.g. `""",` or `""")`) prove this triple-quoted string is executable code!
+                    loop (ci: u64 = 0u64) {
+                        if ci >= cand_doc_lines.len() {
+                            break
+                        }
+                        exec.push(cand_doc_lines[ci].clone())
+                        continue(ci + 1u64)
+                    }
+                    cand_doc_lines = []
+                    update_py_expr_context(tail, mut py_paren_depth, mut py_prev_continues)
+                    break
                 }
                 if in_sq {
+                    cand_doc_lines.push(cur.clone())
                     let .Some(pos) = str_find_from(trimmed, sq, 0u64) else {
                         break
                     }
                     in_sq = false
-                    cur = ledger_slice_owned(trimmed, pos + 3u64, trimmed.len())
-                    continue
+                    let tail = ledger_slice_owned(trimmed, pos + 3u64, trimmed.len())
+                    if py_trailing_is_comment_or_empty(tail) {
+                        cand_doc_lines = []
+                        break
+                    }
+                    loop (ci: u64 = 0u64) {
+                        if ci >= cand_doc_lines.len() {
+                            break
+                        }
+                        exec.push(cand_doc_lines[ci].clone())
+                        continue(ci + 1u64)
+                    }
+                    cand_doc_lines = []
+                    update_py_expr_context(tail, mut py_paren_depth, mut py_prev_continues)
+                    break
                 }
             }
             if is_comment_only_trimmed(trimmed, syntax) {
                 break
             }
             if strip_docstrings {
+                let is_stmt_docstring_ctx = py_paren_depth == 0u64 && !py_prev_continues
                 if docstring_open_offset(trimmed, dq) is .Some(off) {
                     let rest = ledger_slice_owned(trimmed, off, trimmed.len())
                     if str_find_from(rest, dq, 0u64) is .Some(end_pos) {
-                        cur = ledger_slice_owned(rest, end_pos + 3u64, rest.len())
-                        continue
+                        let tail = ledger_slice_owned(rest, end_pos + 3u64, rest.len())
+                        if is_stmt_docstring_ctx && py_trailing_is_comment_or_empty(tail) {
+                            break
+                        }
+                        let code_line = strip_line_comments(cur, syntax, mut bc_depth, mut in_bquote, preserve_indent)
+                        if !code_line.is_empty() {
+                            exec.push(code_line)
+                        }
+                        update_py_expr_context(tail, mut py_paren_depth, mut py_prev_continues)
+                        break
                     }
-                    in_dq = true
+                    if is_stmt_docstring_ctx {
+                        in_dq = true
+                        cand_doc_lines = [cur.clone()]
+                        break
+                    }
+                    in_exec_dq = true
+                    exec.push(cur.clone())
                     break
                 }
                 if docstring_open_offset(trimmed, sq) is .Some(off) {
                     let rest = ledger_slice_owned(trimmed, off, trimmed.len())
                     if str_find_from(rest, sq, 0u64) is .Some(end_pos) {
-                        cur = ledger_slice_owned(rest, end_pos + 3u64, rest.len())
-                        continue
+                        let tail = ledger_slice_owned(rest, end_pos + 3u64, rest.len())
+                        if is_stmt_docstring_ctx && py_trailing_is_comment_or_empty(tail) {
+                            break
+                        }
+                        let code_line = strip_line_comments(cur, syntax, mut bc_depth, mut in_bquote, preserve_indent)
+                        if !code_line.is_empty() {
+                            exec.push(code_line)
+                        }
+                        update_py_expr_context(tail, mut py_paren_depth, mut py_prev_continues)
+                        break
                     }
-                    in_sq = true
+                    if is_stmt_docstring_ctx {
+                        in_sq = true
+                        cand_doc_lines = [cur.clone()]
+                        break
+                    }
+                    in_exec_sq = true
+                    exec.push(cur.clone())
                     break
                 }
             }
-            let code_only = strip_line_comments(cur, syntax, mut in_block_comment, mut in_bquote, preserve_indent)
+            let code_only = strip_line_comments(cur, syntax, mut bc_depth, mut in_bquote, preserve_indent)
             if !code_only.is_empty() {
                 exec.push(code_only)
+            }
+            if strip_docstrings {
+                update_py_expr_context(cur, mut py_paren_depth, mut py_prev_continues)
             }
             break
         }
@@ -979,11 +1169,11 @@ priv fn hunk_has_executable_change(
     after_raw: Vec<str>,
     syntax: DiffCommentSyntax,
     preserve_indent: bool,
-    mut before_in_bc: bool,
-    mut after_in_bc: bool,
+    mut before_bc_depth: u64,
+    mut after_bc_depth: u64,
 ) -> bool {
-    let before_exec = extract_executable_lines(before_raw, syntax, preserve_indent, mut before_in_bc)
-    let after_exec = extract_executable_lines(after_raw, syntax, preserve_indent, mut after_in_bc)
+    let before_exec = extract_executable_lines(before_raw, syntax, preserve_indent, mut before_bc_depth)
+    let after_exec = extract_executable_lines(after_raw, syntax, preserve_indent, mut after_bc_depth)
     !str_vecs_equal(before_exec, after_exec)
 }
 
@@ -1000,8 +1190,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
     let in_hunk = false
     let cur_syntax: DiffCommentSyntax = .Both
     let cur_preserve_indent = false
-    let before_in_bc = false
-    let after_in_bc = false
+    let before_bc_depth = 0u64
+    let after_bc_depth = 0u64
     let n = lines.len()
 
     loop (i: u64 = 0u64) {
@@ -1016,8 +1206,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                     after_raw,
                     cur_syntax,
                     cur_preserve_indent,
-                    mut before_in_bc,
-                    mut after_in_bc,
+                    mut before_bc_depth,
+                    mut after_bc_depth,
                 ) {
                     return false
                 }
@@ -1027,8 +1217,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             hunk_has_changes = false
             in_hunk = false
             has_unified_marker = true
-            before_in_bc = false
-            after_in_bc = false
+            before_bc_depth = 0u64
+            after_bc_depth = 0u64
             let gp = extract_git_diff_path(line)
             cur_syntax = detect_diff_comment_syntax_from_path(gp) ?? .Both
             cur_preserve_indent = detect_diff_indent_sensitive_from_path(gp) ?? false
@@ -1046,8 +1236,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                     after_raw,
                     cur_syntax,
                     cur_preserve_indent,
-                    mut before_in_bc,
-                    mut after_in_bc,
+                    mut before_bc_depth,
+                    mut after_bc_depth,
                 ) {
                     return false
                 }
@@ -1058,8 +1248,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                 cur_preserve_indent = false
             }
             in_hunk = false
-            before_in_bc = false
-            after_in_bc = false
+            before_bc_depth = 0u64
+            after_bc_depth = 0u64
             has_unified_marker = true
             let p = extract_path_header_token(line, 4u64)
             if detect_diff_comment_syntax_from_path(p) is .Some(syn) {
@@ -1088,8 +1278,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                     after_raw,
                     cur_syntax,
                     cur_preserve_indent,
-                    mut before_in_bc,
-                    mut after_in_bc,
+                    mut before_bc_depth,
+                    mut after_bc_depth,
                 ) {
                     return false
                 }
@@ -1099,8 +1289,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             hunk_has_changes = false
             in_hunk = true
             has_unified_marker = true
-            before_in_bc = false
-            after_in_bc = false
+            before_bc_depth = 0u64
+            after_bc_depth = 0u64
             continue(i + 1u64)
         }
         if !in_hunk && ledger_is_diff_header_line(line) {
@@ -1139,8 +1329,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                 after_raw,
                 cur_syntax,
                 cur_preserve_indent,
-                mut before_in_bc,
-                mut after_in_bc,
+                mut before_bc_depth,
+                mut after_bc_depth,
             ) {
                 return false
             }
@@ -1148,8 +1338,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
         return true
     }
 
-    let raw_in_bc = false
-    let raw_exec = extract_executable_lines(non_header_raw, .Both, false, mut raw_in_bc)
+    let raw_bc_depth = 0u64
+    let raw_exec = extract_executable_lines(non_header_raw, .Both, false, mut raw_bc_depth)
     raw_exec.len() == 0u64
 }
 
@@ -2140,8 +2330,12 @@ priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
 priv fn recompute_savings_status(mut s: SignedSavings) {
     if s.non_finite_rejected > 0u64 {
         s.net_positive = false
-        if s.reject_reason != "i64_token_overflow"
-            && s.reject_reason != "conflicting_savings_alias" {
+        if s.reject_reason.is_empty()
+            || s.reject_reason == "no_observations"
+            || s.reject_reason == "zero_net_savings"
+            || s.reject_reason == "negative_net_savings_ms"
+            || s.reject_reason == "negative_net_savings_tokens"
+            || s.reject_reason == "negative_net_savings_usd" {
             s.reject_reason = "non_finite_value"
         }
     } else if s.observations == 0u64 {
@@ -2579,58 +2773,286 @@ priv fn collect_measured_benefit_savings(
     }
 }
 
-priv fn value_is_explicitly_ineffective(v: std.json.Value, depth: u64, skip_containers: bool) -> bool {
+priv struct SavingsEffAcc {
+    explicit_false: bool,
+    claims_effective: bool,
+    has_num_eff: bool,
+    num_eff: u64,
+    lifecycle_state: str,
+    failed: bool,
+    files_checked: u64,
+    findings: u64,
+    findings_count: u64,
+    verified_actions: u64,
+    remediations: u64,
+    prevented: u64,
+    violations: u64,
+    blocked: bool,
+    error_reason: str,
+}
+
+priv fn collect_savings_effectiveness_check(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: SavingsEffAcc,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
     if depth > MAX_JSON_RECURSION_DEPTH {
-        return false
+        acc.error_reason = "json_depth_exceeded"
+        return
     }
     match v {
         .Object { keys, values } => {
             let n = keys.len()
+            let is_detail = depth > 0u64
+            let local_state = ""
+            let local_status = ""
             loop (i: u64 = 0u64) {
-                if i >= n {
-                    break false
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
                 }
                 let k = keys.get(i)
                 if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
                     continue(i + 1u64)
                 }
                 let val = values.get(i)
-                if k == "effective" {
-                    if val is .Bool { value } {
-                        if !value {
-                            return true
+                if k == "state" {
+                    match val {
+                        .Null => {}
+                        .Str { value } => { local_state = value.clone() }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
                         }
-                    } else if strict_parse_i64(val) is .Some(n_eff) {
-                        if n_eff == 0i64 {
-                            return true
+                    }
+                } else if k == "status" {
+                    match val {
+                        .Null => {}
+                        .Str { value } => { local_status = value.clone() }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
+                        }
+                    }
+                } else if k == "effective" {
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if value {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            } else {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            }
+                        }
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_claim"
+                                return
+                            }
+                            if acc.has_num_eff && acc.num_eff != u {
+                                acc.error_reason = "conflicting_effective_claim"
+                                return
+                            }
+                            acc.has_num_eff = true
+                            acc.num_eff = u
+                            if u == 0u64 {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            } else {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
                         }
                     }
                 } else if k == "effective_count" {
-                    if strict_parse_i64(val) is .Some(n_ec) {
-                        if n_ec == 0i64 {
-                            return true
+                    match val {
+                        .Null => {}
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_claim"
+                                return
+                            }
+                            if acc.has_num_eff && acc.num_eff != u {
+                                acc.error_reason = "conflicting_effective_claim"
+                                return
+                            }
+                            acc.has_num_eff = true
+                            acc.num_eff = u
+                            if u == 0u64 {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            } else {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
                         }
                     }
                 } else if k == "success" {
-                    if val is .Bool { value } {
-                        if !value {
-                            return true
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if !value {
+                                acc.failed = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
+                        }
+                    }
+                } else if k == "blocked" {
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if value {
+                                acc.blocked = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
+                        }
+                    }
+                } else if k == "files_checked"
+                    || k == "findings"
+                    || k == "findings_count"
+                    || k == "verified_actions"
+                    || k == "remediations"
+                    || k == "prevented_defects"
+                    || k == "prevented"
+                    || k == "violations_caught"
+                    || k == "violations" {
+                    match val {
+                        .Null => {}
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_metrics"
+                                return
+                            }
+                            if k == "files_checked" && u > acc.files_checked { acc.files_checked = u }
+                            else if k == "findings" && u > acc.findings { acc.findings = u }
+                            else if k == "findings_count" && u > acc.findings_count { acc.findings_count = u }
+                            else if k == "verified_actions" && u > acc.verified_actions { acc.verified_actions = u }
+                            else if k == "remediations" && u > acc.remediations { acc.remediations = u }
+                            else if (k == "prevented_defects" || k == "prevented") && u > acc.prevented { acc.prevented = u }
+                            else if (k == "violations_caught" || k == "violations") && u > acc.violations { acc.violations = u }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
                         }
                     }
                 } else if is_allowed_savings_subtree_key(k) {
-                    if value_is_explicitly_ineffective(val, depth + 1u64, skip_containers) {
-                        return true
-                    }
+                    collect_savings_effectiveness_check(val, depth + 1u64, skip_containers, mut acc)
                 }
                 continue(i + 1u64)
             }
+            if !acc.error_reason.is_empty() {
+                return
+            }
+            if !is_detail && !local_state.is_empty() && !local_status.is_empty() && local_state != local_status {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
+            if is_detail && !local_state.is_empty() && is_lifecycle_state_str(local_status) && local_state != local_status {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
+            let eff_state = if !local_state.is_empty() {
+                local_state
+            } else if !is_detail || is_lifecycle_state_str(local_status) {
+                local_status
+            } else {
+                ""
+            }
+            if is_lifecycle_state_str(eff_state) {
+                if !acc.lifecycle_state.is_empty() && acc.lifecycle_state != eff_state {
+                    acc.error_reason = "conflicting_effective_claim"
+                    return
+                }
+                acc.lifecycle_state = eff_state.clone()
+            }
+            if eff_state == "effective" {
+                if acc.explicit_false {
+                    acc.error_reason = "conflicting_effective_claim"
+                    return
+                }
+                acc.claims_effective = true
+            }
+            if (acc.lifecycle_state == "available" || acc.lifecycle_state == "enabled") && acc.claims_effective {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
         }
-        _ => false,
+        _ => {}
     }
 }
 
 priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_containers: bool) {
-    let is_ineffective = value_is_explicitly_ineffective(v, 0u64, skip_containers)
+    let eff_acc = SavingsEffAcc {
+        explicit_false: false,
+        claims_effective: false,
+        has_num_eff: false,
+        num_eff: 0u64,
+        lifecycle_state: "",
+        failed: false,
+        files_checked: 0u64,
+        findings: 0u64,
+        findings_count: 0u64,
+        verified_actions: 0u64,
+        remediations: 0u64,
+        prevented: 0u64,
+        violations: 0u64,
+        blocked: false,
+        error_reason: "",
+    }
+    collect_savings_effectiveness_check(v, 0u64, skip_containers, mut eff_acc)
+    if !eff_acc.error_reason.is_empty() {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        s.net_positive = false
+        s.reject_reason = eff_acc.error_reason
+        return
+    }
+    let is_zero_finding = eff_acc.files_checked > 0u64
+        && eff_acc.findings == 0u64
+        && eff_acc.findings_count == 0u64
+        && eff_acc.verified_actions == 0u64
+        && eff_acc.remediations == 0u64
+        && eff_acc.prevented == 0u64
+        && eff_acc.violations == 0u64
+        && !eff_acc.blocked
+    let is_ineffective = eff_acc.explicit_false || eff_acc.failed || is_zero_finding
     let is_dogfood = value_has_dogfood_flag(v, 0u64, skip_containers)
     if is_dogfood {
         let outer_acc = CollectedSavings {
@@ -3258,98 +3680,6 @@ priv fn merge_inflation_metrics_map(
     if !blocked { blocked = smap_get_bool(dm, "blocked") ?? false }
 }
 
-priv fn is_zero_finding_inflation(m: std.SecureMap<str, std.json.Value>) -> bool needs { std.sys.Random } {
-    let files_checked = strict_parse_u64_default0(m, "files_checked")
-    let findings = strict_parse_u64_default0(m, "findings")
-    let findings_count = strict_parse_u64_default0(m, "findings_count")
-    let verified_actions = strict_parse_u64_default0(m, "verified_actions")
-    let remediations = strict_parse_u64_default0(m, "remediations")
-    let prevented = strict_parse_u64_default0(m, "prevented_defects")
-    let prevented_short = strict_parse_u64_default0(m, "prevented")
-    let violations = strict_parse_u64_default0(m, "violations_caught")
-    let violations_short = strict_parse_u64_default0(m, "violations")
-    let blocked = smap_get_bool(m, "blocked") ?? false
-
-    if m.get_view_str("detail") is .Some(dv) {
-        let dm_opt = try {
-            val_to_secure_map(dv)?
-        } catch {
-            std.sys.IoError { .. } => return true,
-        }
-        if dm_opt is .Some(dm) {
-            merge_inflation_metrics_map(
-                dm,
-                mut files_checked,
-                mut findings,
-                mut findings_count,
-                mut verified_actions,
-                mut remediations,
-                mut prevented,
-                mut prevented_short,
-                mut violations,
-                mut violations_short,
-                mut blocked,
-            )
-        }
-    }
-
-    if m.get_view_str("provenance") is .Some(pv) {
-        let pm_opt = try {
-            val_to_secure_map(pv)?
-        } catch {
-            std.sys.IoError { .. } => return true,
-        }
-        if pm_opt is .Some(pm) {
-            merge_inflation_metrics_map(
-                pm,
-                mut files_checked,
-                mut findings,
-                mut findings_count,
-                mut verified_actions,
-                mut remediations,
-                mut prevented,
-                mut prevented_short,
-                mut violations,
-                mut violations_short,
-                mut blocked,
-            )
-            if pm.get_view_str("detail") is .Some(pdv) {
-                let pdm_opt = try {
-                    val_to_secure_map(pdv)?
-                } catch {
-                    std.sys.IoError { .. } => return true,
-                }
-                if pdm_opt is .Some(pdm) {
-                    merge_inflation_metrics_map(
-                        pdm,
-                        mut files_checked,
-                        mut findings,
-                        mut findings_count,
-                        mut verified_actions,
-                        mut remediations,
-                        mut prevented,
-                        mut prevented_short,
-                        mut violations,
-                        mut violations_short,
-                        mut blocked,
-                    )
-                }
-            }
-        }
-    }
-
-    files_checked > 0u64
-        && findings == 0u64
-        && findings_count == 0u64
-        && verified_actions == 0u64
-        && remediations == 0u64
-        && prevented == 0u64
-        && prevented_short == 0u64
-        && violations == 0u64
-        && violations_short == 0u64
-        && !blocked
-}
-
 priv struct EffectiveClaimDecode {
     claims_effective: bool,
     error_reason: str,
@@ -3371,7 +3701,14 @@ priv fn strict_parse_nonneg_u64_value(v: std.json.Value) -> Option<u64> {
 }
 
 priv fn is_lifecycle_state_str(s: str) -> bool {
-    s == "invoked" || s == "executed" || s == "effective"
+    s == "available"
+        || s == "enabled"
+        || s == "discovered"
+        || s == "selected"
+        || s == "verified"
+        || s == "invoked"
+        || s == "executed"
+        || s == "effective"
 }
 
 priv struct EffectiveClaimMapResult {
@@ -3496,6 +3833,9 @@ priv fn decode_effective_claim_map(
         || (has_eff_bool && eff_bool)
         || (has_eff_num && eff_num > 0u64)
         || (has_eff_count && eff_count > 0u64)
+    if (lc_state == "available" || lc_state == "enabled") && claims {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
     let has_explicit = state_claims || has_eff_bool || has_eff_num || has_eff_count
     let has_num = has_eff_num || has_eff_count
     let num_val = if has_eff_num { eff_num } else { eff_count }
@@ -3532,17 +3872,22 @@ priv fn merge_effective_claim_res(
     if base.has_num && child.has_num && base.num_val != child.num_val {
         return effective_claim_map_err("conflicting_effective_claim")
     }
+    let merged_lc = if !base.lifecycle_state.is_empty() {
+        base.lifecycle_state.clone()
+    } else {
+        child.lifecycle_state.clone()
+    }
+    let merged_claims = base.claims_effective || child.claims_effective
+    if (merged_lc == "available" || merged_lc == "enabled") && merged_claims {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
     EffectiveClaimMapResult {
         has_explicit_claim: base.has_explicit_claim || child.has_explicit_claim,
-        claims_effective: base.claims_effective || child.claims_effective,
+        claims_effective: merged_claims,
         explicit_false: base.explicit_false || child.explicit_false,
         has_num: base.has_num || child.has_num,
         num_val: if base.has_num { base.num_val } else { child.num_val },
-        lifecycle_state: if !base.lifecycle_state.is_empty() {
-            base.lifecycle_state.clone()
-        } else {
-            child.lifecycle_state.clone()
-        },
+        lifecycle_state: merged_lc,
         error_reason: "",
     }
 }
@@ -3629,6 +3974,214 @@ priv fn decode_effective_claim(
     }
 }
 
+priv struct LedgerExecEvidence {
+    files_checked: u64,
+    findings: u64,
+    findings_count: u64,
+    verified_actions: u64,
+    remediations: u64,
+    prevented: u64,
+    prevented_short: u64,
+    violations: u64,
+    violations_short: u64,
+    blocked: bool,
+    failed: bool,
+    non_live: bool,
+    row_poison: bool,
+}
+
+priv struct LedgerParsedEvent {
+    organ_id: str,
+    execution_id: str,
+    receipt_id: str,
+    claims_effective: bool,
+    eff_dec_error: bool,
+    ev_evidence: LedgerExecEvidence,
+}
+
+priv fn ledger_max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn extract_str_from_event_tree(
+    ev: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> str needs { std.sys.Random } {
+    if smap_get_str(ev, key) is .Some(s) {
+        let tr = s.trim()
+        if !tr.is_empty() {
+            return tr.clone()
+        }
+    }
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+        if dm_opt is .Some(dm) {
+            if smap_get_str(dm, key) is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    return tr.clone()
+                }
+            }
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+        if pm_opt is .Some(pm) {
+            if smap_get_str(pm, key) is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    return tr.clone()
+                }
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => return "",
+                }
+                if pdm_opt is .Some(pdm) {
+                    if smap_get_str(pdm, key) is .Some(s) {
+                        let tr = s.trim()
+                        if !tr.is_empty() {
+                            return tr.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_ledger_organ_id(ev: std.SecureMap<str, std.json.Value>) -> str needs { std.sys.Random } {
+    let raw = extract_str_from_event_tree(ev, "organ_id")
+    if raw.is_empty() {
+        raw = extract_str_from_event_tree(ev, "capability_id")
+    }
+    if raw.is_empty() {
+        raw = extract_str_from_event_tree(ev, "organ")
+    }
+    if str_starts_with(raw, "organ:") && raw.len() > 6u64 {
+        let stripped = ledger_slice_owned(raw, 6u64, raw.len()).trim()
+        if !stripped.is_empty() {
+            return stripped.clone()
+        }
+    }
+    raw
+}
+
+priv fn extract_ledger_exec_evidence(
+    ev: std.SecureMap<str, std.json.Value>,
+    row_poison: bool,
+) -> LedgerExecEvidence needs { std.sys.Random } {
+    let files_checked = strict_parse_u64_default0(ev, "files_checked")
+    let findings = strict_parse_u64_default0(ev, "findings")
+    let findings_count = strict_parse_u64_default0(ev, "findings_count")
+    let verified_actions = strict_parse_u64_default0(ev, "verified_actions")
+    let remediations = strict_parse_u64_default0(ev, "remediations")
+    let prevented = strict_parse_u64_default0(ev, "prevented_defects")
+    let prevented_short = strict_parse_u64_default0(ev, "prevented")
+    let violations = strict_parse_u64_default0(ev, "violations_caught")
+    let violations_short = strict_parse_u64_default0(ev, "violations")
+    let blocked = smap_get_bool(ev, "blocked") ?? false
+
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if dm_opt is .Some(dm) {
+            merge_inflation_metrics_map(
+                dm,
+                mut files_checked,
+                mut findings,
+                mut findings_count,
+                mut verified_actions,
+                mut remediations,
+                mut prevented,
+                mut prevented_short,
+                mut violations,
+                mut violations_short,
+                mut blocked,
+            )
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if pm_opt is .Some(pm) {
+            merge_inflation_metrics_map(
+                pm,
+                mut files_checked,
+                mut findings,
+                mut findings_count,
+                mut verified_actions,
+                mut remediations,
+                mut prevented,
+                mut prevented_short,
+                mut violations,
+                mut violations_short,
+                mut blocked,
+            )
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if pdm_opt is .Some(pdm) {
+                    merge_inflation_metrics_map(
+                        pdm,
+                        mut files_checked,
+                        mut findings,
+                        mut findings_count,
+                        mut verified_actions,
+                        mut remediations,
+                        mut prevented,
+                        mut prevented_short,
+                        mut violations,
+                        mut violations_short,
+                        mut blocked,
+                    )
+                }
+            }
+        }
+    }
+    LedgerExecEvidence {
+        files_checked: files_checked,
+        findings: findings,
+        findings_count: findings_count,
+        verified_actions: verified_actions,
+        remediations: remediations,
+        prevented: prevented,
+        prevented_short: prevented_short,
+        violations: violations,
+        violations_short: violations_short,
+        blocked: blocked,
+        failed: is_failed_execution_in_map(ev),
+        non_live: provenance_non_live_in_map(ev),
+        row_poison: row_poison,
+    }
+}
+
+priv fn ledger_exec_key(organ_id: str, id_part: str) -> str {
+    let o_len = organ_id.len()
+    let i_len = id_part.len()
+    "${o_len}:${organ_id}|${i_len}:${id_part}"
+}
+
 priv fn audit_capability_ledger_jsonl_scoped(
     jsonl: str,
     expected_cand: str,
@@ -3636,6 +4189,21 @@ priv fn audit_capability_ledger_jsonl_scoped(
     expected_hyp: str,
 ) -> Option<LedgerVisibilityReport> needs { std.sys.Random } {
     let counts = try {
+        std.SecureMap.new<str, u64>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let receipt_to_exec = try {
+        std.SecureMap.new<str, str>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let exec_ev_map = try {
+        std.SecureMap.new<str, LedgerExecEvidence>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let exec_counted = try {
         std.SecureMap.new<str, u64>()?
     } catch {
         std.sys.IoError { .. } => return .None,
@@ -3651,10 +4219,12 @@ priv fn audit_capability_ledger_jsonl_scoped(
     let scope_cand = expected_cand.clone()
     let scope_base = expected_base.clone()
     let scope_hyp = expected_hyp.clone()
+    let parsed: Vec<LedgerParsedEvent> = []
 
     let cleaned = strip_utf8_bom_ledger(jsonl)
     let lines = split_lines_owned(cleaned)
     let n = lines.len()
+    // Pass 1: decode events, count kinds, run unconditional per-row checks, and alias receipt_id -> execution_id.
     loop (i: u64 = 0u64) {
         if i >= n {
             break
@@ -3750,24 +4320,143 @@ priv fn audit_capability_ledger_jsonl_scoped(
         }
 
         let eff_dec = decode_effective_claim(ev)
-        if !eff_dec.error_reason.is_empty() {
-            if audit_error.is_empty() {
-                audit_error = eff_dec.error_reason.clone()
+        let eff_dec_err = !eff_dec.error_reason.is_empty()
+        if eff_dec_err && audit_error.is_empty() {
+            audit_error = eff_dec.error_reason.clone()
+        }
+
+        let org_id = extract_ledger_organ_id(ev)
+        let exec_id = extract_str_from_event_tree(ev, "execution_id")
+        let rcpt_id = extract_str_from_event_tree(ev, "receipt_id")
+        if !exec_id.is_empty() && !rcpt_id.is_empty() {
+            let rk = ledger_exec_key(org_id, rcpt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .None => {
+                    receipt_to_exec.insert(move rk, exec_id.clone())
+                }
+                .Some(existing_exec) => {
+                    if existing_exec != exec_id && audit_error.is_empty() {
+                        audit_error = "conflicting_execution_id"
+                    }
+                }
             }
+        }
+
+        let row_poison = metrics_err.is_some()
+            || carryover_err.is_some()
+            || prov_err.is_some()
+            || scope_err.is_some()
+        let ev_ev = extract_ledger_exec_evidence(ev, row_poison)
+        parsed.push(LedgerParsedEvent {
+            organ_id: org_id,
+            execution_id: exec_id,
+            receipt_id: rcpt_id,
+            claims_effective: eff_dec.claims_effective,
+            eff_dec_error: eff_dec_err,
+            ev_evidence: ev_ev,
+        })
+        continue(i + 1u64)
+    }
+
+    // Pass 1b: merge lifecycle evidence per canonical (organ_id, execution_id/receipt_id) before awarding credit.
+    let pn = parsed.len()
+    loop (i: u64 = 0u64) {
+        if i >= pn {
+            break
+        }
+        let p: view LedgerParsedEvent = parsed[i]
+        let dedup_id = if !p.execution_id.is_empty() {
+            "exec:${p.execution_id}"
+        } else if !p.receipt_id.is_empty() {
+            let rk = ledger_exec_key(p.organ_id, p.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped) => "exec:${mapped}",
+                .None => "receipt:${p.receipt_id}",
+            }
+        } else {
+            ""
+        }
+        if !dedup_id.is_empty() {
+            let ek = ledger_exec_key(p.organ_id, dedup_id)
+            match exec_ev_map.index_of_str_opt(ek) {
+                .None => {
+                    exec_ev_map.insert(move ek, p.ev_evidence.clone())
+                }
+                .Some(idx) => {
+                    let vals: [LedgerExecEvidence] = exec_ev_map.values_view_mut()
+                    let cur = vals[idx].clone()
+                    let nxt = p.ev_evidence.clone()
+                    vals[idx] = LedgerExecEvidence {
+                        files_checked: ledger_max_u64(cur.files_checked, nxt.files_checked),
+                        findings: ledger_max_u64(cur.findings, nxt.findings),
+                        findings_count: ledger_max_u64(cur.findings_count, nxt.findings_count),
+                        verified_actions: ledger_max_u64(cur.verified_actions, nxt.verified_actions),
+                        remediations: ledger_max_u64(cur.remediations, nxt.remediations),
+                        prevented: ledger_max_u64(cur.prevented, nxt.prevented),
+                        prevented_short: ledger_max_u64(cur.prevented_short, nxt.prevented_short),
+                        violations: ledger_max_u64(cur.violations, nxt.violations),
+                        violations_short: ledger_max_u64(cur.violations_short, nxt.violations_short),
+                        blocked: cur.blocked || nxt.blocked,
+                        failed: cur.failed || nxt.failed,
+                        non_live: cur.non_live || nxt.non_live,
+                        row_poison: cur.row_poison || nxt.row_poison,
+                    }
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+
+    // Pass 2: classify effective claims using merged execution evidence (order-independent).
+    let ev_ro: [LedgerExecEvidence] = exec_ev_map.values_view()
+    loop (i: u64 = 0u64) {
+        if i >= pn {
+            break
+        }
+        let p: view LedgerParsedEvent = parsed[i]
+        if p.eff_dec_error {
             fake_effective_rejected = fake_effective_rejected + 1u64
-        } else if eff_dec.claims_effective {
-            if metrics_err.is_some()
-                || is_zero_finding_inflation(ev)
-                || is_failed_execution_in_map(ev)
-                || provenance_non_live_in_map(ev)
-                || carryover_err.is_some()
-                || prov_err.is_some()
-                || scope_err.is_some()
-            {
-                fake_effective_rejected = fake_effective_rejected + 1u64
-            } else {
-                effective_accepted = effective_accepted + 1u64
+            continue(i + 1u64)
+        }
+        if !p.claims_effective {
+            continue(i + 1u64)
+        }
+        let dedup_id = if !p.execution_id.is_empty() {
+            "exec:${p.execution_id}"
+        } else if !p.receipt_id.is_empty() {
+            let rk = ledger_exec_key(p.organ_id, p.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped) => "exec:${mapped}",
+                .None => "receipt:${p.receipt_id}",
             }
+        } else {
+            ""
+        }
+        let merged = p.ev_evidence.clone()
+        if !dedup_id.is_empty() {
+            let ek = ledger_exec_key(p.organ_id, dedup_id)
+            if exec_counted.index_of_str_opt(ek).is_some() {
+                continue(i + 1u64)
+            }
+            exec_counted.insert(ek.clone(), 1u64)
+            if exec_ev_map.index_of_str_opt(ek) is .Some(idx) {
+                merged = ev_ro[idx].clone()
+            }
+        }
+        let zero_finding = merged.files_checked > 0u64
+            && merged.findings == 0u64
+            && merged.findings_count == 0u64
+            && merged.verified_actions == 0u64
+            && merged.remediations == 0u64
+            && merged.prevented == 0u64
+            && merged.prevented_short == 0u64
+            && merged.violations == 0u64
+            && merged.violations_short == 0u64
+            && !merged.blocked
+        if zero_finding || merged.failed || merged.non_live || merged.row_poison {
+            fake_effective_rejected = fake_effective_rejected + 1u64
+        } else {
+            effective_accepted = effective_accepted + 1u64
         }
         continue(i + 1u64)
     }
@@ -4011,6 +4700,10 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
     }
 
     // --- Group 2: 17 comment / # cost / docstring keyword diffs ---
+    let slash = "/"
+    let star = "*"
+    let bo = "${slash}${star}"
+    let bc = "${star}${slash}"
     let comment_diffs: Vec<str> = [
         "# cost",
         "// cost",
@@ -4027,7 +4720,7 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         "--- a/e.py\n+++ b/e.py\n@@ -0,0 +1,3 @@\n+\"\"\"\n+optimize cost\n+\"\"\"\n",
         "--- a/f.py\n+++ b/f.py\n@@ -0,0 +1,1 @@\n+\"\"\"inline doc\"\"\"\n",
         "--- a/g.py\n+++ b/g.py\n@@ -1,2 +1,2 @@\n-# a\n+# b\n-   # c\n+   # d\n",
-        "   # indented hash comment with speedup",
+        "--- a/nested.rs\n+++ b/nested.rs\n@@ -1,1 +1,1 @@\n-${bo} outer ${bo} inner ${bc} old ${bc}\n+${bo} outer ${bo} inner ${bc} faster ${bc}\n",
         "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-const MSG: &'static str = \"ok\"; // old\n+const MSG: &'static str = \"ok\"; // faster\n",
     ]
     loop (i: u64 = 0u64) {

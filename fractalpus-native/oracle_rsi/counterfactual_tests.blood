@@ -1411,6 +1411,48 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         assert cf_contains(r_fle, "\"reject_reason\":\"fake_effective_inflation\"")
         assert cf_contains(r_fle, "\"effective_accepted\":0")
         assert cf_contains(r_fle, "\"fake_effective_rejected\":1")
+
+        // Pass-8 P1 #1: Split execution evidence (effective + executed with detail.success:false or zero-finding scan
+        // sharing execution_id) is merged before awarding credit in BOTH row orders.
+        let split_fail_a = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ_id\":\"fail_sp\",\"execution_id\":\"ex-fsp\",\"state\":\"effective\"},{\"organ_id\":\"fail_sp\",\"execution_id\":\"ex-fsp\",\"state\":\"executed\",\"detail\":{\"success\":false}}]}"
+        let split_fail_b = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ_id\":\"fail_sp\",\"execution_id\":\"ex-fsp\",\"state\":\"executed\",\"detail\":{\"success\":false}},{\"organ_id\":\"fail_sp\",\"execution_id\":\"ex-fsp\",\"state\":\"effective\"}]}"
+        let r_sfa = evaluate_counterfactual_json(split_fail_a)
+        let r_sfb = evaluate_counterfactual_json(split_fail_b)
+        assert cf_contains(r_sfa, "\"ok\":false")
+        assert cf_contains(r_sfa, "\"effective_accepted\":0")
+        assert cf_contains(r_sfa, "\"fake_effective_rejected\":1")
+        assert cf_contains(r_sfb, "\"ok\":false")
+        assert cf_contains(r_sfb, "\"effective_accepted\":0")
+        assert cf_contains(r_sfb, "\"fake_effective_rejected\":1")
+
+        let split_zf_a = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ_id\":\"zf_sp\",\"execution_id\":\"ex-zf\",\"state\":\"effective\"},{\"organ_id\":\"zf_sp\",\"execution_id\":\"ex-zf\",\"state\":\"executed\",\"files_checked\":42,\"findings\":0}]}"
+        let r_szfa = evaluate_counterfactual_json(split_zf_a)
+        assert cf_contains(r_szfa, "\"ok\":false")
+        assert cf_contains(r_szfa, "\"effective_accepted\":0")
+        assert cf_contains(r_szfa, "\"fake_effective_rejected\":1")
+
+        // Pass-8 P1 #2: Malformed effective flags and zero-finding fake-effective rows in savings fail closed.
+        let mal_eff_sav = evaluate_savings_json("[{\"effective\":\"false\",\"saved_ms\":250},{\"saved_ms\":-50}]")
+        assert !mal_eff_sav.net_positive
+        assert mal_eff_sav.non_finite_rejected == 1u64
+        assert mal_eff_sav.reject_reason == "malformed_effective_claim"
+
+        let zf_eff_sav = evaluate_savings_json("[{\"effective\":1,\"files_checked\":5,\"findings\":0,\"saved_ms\":250},{\"saved_ms\":-50}]")
+        assert !zf_eff_sav.net_positive
+        assert cf_approx_eq(zf_eff_sav.net_saved_ms, -50.0, 1e-9)
+        assert zf_eff_sav.reject_reason == "negative_net_savings_ms"
+
+        // Pass-8 P1 #6: Canonical lifecycle states (available/enabled) conflict with nested state:"effective" or effective:true.
+        let avail_conflict = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"status\":\"available\",\"detail\":{\"state\":\"effective\"}}]}"
+        let r_ac = evaluate_counterfactual_json(avail_conflict)
+        assert cf_contains(r_ac, "\"ok\":false")
+        assert cf_contains(r_ac, "\"reject_reason\":\"conflicting_effective_claim\"")
+        assert cf_contains(r_ac, "\"effective_accepted\":0")
+
+        let enab_conflict = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"status\":\"enabled\",\"effective\":true}]}"
+        let r_ec = evaluate_counterfactual_json(enab_conflict)
+        assert cf_contains(r_ec, "\"ok\":false")
+        assert cf_contains(r_ec, "\"reject_reason\":\"conflicting_effective_claim\"")
     }
 
     // Pass-4 P1 #6: Operator-adjacent inline block comment (return x/*note*/+1;) normalizes to return x+1; (null/comment diff).
@@ -1457,4 +1499,18 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
 
     let go_raw_url = "--- a/main.go\n+++ b/main.go\n@@ -1,1 +1,1 @@\n-const u = `https://old`\n+const u = `https://new`\n"
     assert !is_null_or_comment_diff(go_raw_url)
+
+    // Pass-8 P1 #7: Rust nested block comments track nesting depth; comment-only edits rejected, trailing code edits accepted.
+    let rs_nested_comment = "--- a/nested.rs\n+++ b/nested.rs\n@@ -1,1 +1,1 @@\n-${bo} outer ${bo} inner ${bc} old ${bc}\n+${bo} outer ${bo} inner ${bc} faster ${bc}\n"
+    assert is_null_or_comment_diff(rs_nested_comment)
+
+    let rs_nested_code = "--- a/nested.rs\n+++ b/nested.rs\n@@ -1,1 +1,1 @@\n-${bo} outer ${bo} inner ${bc} old ${bc} let x = 1;\n+${bo} outer ${bo} inner ${bc} faster ${bc} let x = 2;\n"
+    assert !is_null_or_comment_diff(rs_nested_code)
+
+    // Pass-8 P2 #9: Python triple-quoted strings in expression context (cursor.execute(...) or list items) are executable code!
+    let py_sql_arg = "--- a/db.py\n+++ b/db.py\n@@ -1,5 +1,5 @@\n cursor.execute(\n     \"\"\"\n-    SELECT 1\n+    SELECT 2\n     \"\"\"\n )\n"
+    assert !is_null_or_comment_diff(py_sql_arg)
+
+    let py_list_tq = "--- a/db.py\n+++ b/db.py\n@@ -1,3 +1,3 @@\n items = [\n-    \"\"\"old\"\"\",\n+    \"\"\"new\"\"\",\n ]\n"
+    assert !is_null_or_comment_diff(py_list_tq)
 }

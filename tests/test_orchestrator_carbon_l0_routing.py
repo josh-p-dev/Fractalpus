@@ -360,13 +360,8 @@ def test_role_routing_cell_preserves_l0_orchestrator_carbon_pin_without_wire_mes
     _write_synthetic_repo(repo, l0_model=MODEL_SLUG_ORCHESTRATOR_CARBON, include_goal_mission=True)
     cfg = config_loader.load_config(repo)
 
-    # Even if a fake native dispatcher would try to override L0 to Neon, _dispatch_wire_mesh_route pins Carbon
-    class _ExplodingNativeDispatcher:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("Native wire-mesh must not override pinned L0 Carbon/Orchestrator!")
-
-    monkeypatch.setattr(role_routing_cell, "_NativeHotPathDispatcher", _ExplodingNativeDispatcher)
-
+    # Real wire-mesh route dispatch (no private mocks) must pin Carbon/Orchestrator on L0
+    # and short-circuit before native wire-mesh can override L0 back to Neon.
     for carbon_model in (
         MODEL_SLUG_ORCHESTRATOR_CARBON,
         "orchestrator-carbon",

@@ -128,7 +128,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
   `fractalpus epistemic` · `fractalpus eval` · `fractalpus evo-daemon` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fleet` · `fractalpus gear` · `fractalpus gh-browser-farm`
   `fractalpus gh-cerebellum` · `fractalpus gh-gauntlet` · `fractalpus gh-portal` · `fractalpus gh-screenspot` · `fractalpus gh-som-zoom` · `fractalpus graveyard` · `fractalpus hands` · `fractalpus humanizer`
   `fractalpus init` · `fractalpus install` · `fractalpus intel` · `fractalpus jev` · `fractalpus jev-craft` · `fractalpus jit` · `fractalpus keys` · `fractalpus leaderboard` · `fractalpus live-probes` · `fractalpus mcp`
-  `fractalpus memory` · `fractalpus merkle` · `fractalpus metabolic` · `fractalpus metrics` · `fractalpus models` · `fractalpus native-cutover` · `fractalpus neuro-pbt` · `fractalpus octopus-census`
+  `fractalpus memory` · `fractalpus merkle` · `fractalpus metrics` · `fractalpus models` · `fractalpus native-cutover` · `fractalpus neuro-pbt` · `fractalpus octopus-census`
   `fractalpus onboard` · `fractalpus oss-shield` · `fractalpus peer-review` · `fractalpus pheromones` · `fractalpus podcast` · `fractalpus preset` · `fractalpus profile` · `fractalpus proof-verify` · `fractalpus quorum`
   `fractalpus race` · `fractalpus route` · `fractalpus rsi` · `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus smartscripts`
   `fractalpus specialization` · `fractalpus stack-profile` · `fractalpus status` · `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team`

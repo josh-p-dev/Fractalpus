@@ -256,7 +256,6 @@ Key nested v3 surfaces:
 | `fractalpus mcp` | `[args...]` | Zero-dependency Living-Organism MCP server and bridge |
 | `fractalpus memory` | `[args...]` | HippoRAG-2 bi-temporal provenance hypergraph and PPR recall |
 | `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
-| `fractalpus metabolic` | `scout\|hunt\|audit\|queue\|dossier\|ledger` | Operation Ouroboros MetabolicLedger, Jev-calibrated OpportunityEV VoI, and autopoiesis ratio CLI |
 | `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
 | `fractalpus podcast` | `probe-tts\|plan\|compile-cues\|render\|verify` | Composable Kokoro-82M GPU podcast cue compiler, renderer, and fail-closed verifier |
 | `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |

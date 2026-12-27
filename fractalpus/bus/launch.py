@@ -15,6 +15,11 @@ import uuid
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.bus_cells.conversation_create_cell import (
+    apply_l0_goal_prompt,
+    prepend_preserving_leading_slash_command,
+    preserve_leading_slash_command_across,
+)
 
 __all__ = [
     "_append_push_closeout_mandate",
@@ -713,12 +718,26 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     cwd=resolved_cwd,
                 )
 
+            raw_entry_goal = entry.get("goal_directive")
+            if raw_entry_goal is None:
+                if entry.get("goal") is not None:
+                    raw_entry_goal = entry.get("goal")
+                elif entry.get("goal_mode") is True:
+                    raw_entry_goal = True
+            if raw_entry_goal is not None and raw_entry_goal is not False and norm_bus_lvl != "l0":
+                raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+
+            entry.pop("l0_goal_applied", None)
+            entry.pop("l0_goal_line_1", None)
+            entry.pop("l0_goal_source", None)
+
             if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
                 brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
             cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
             if cap_header:
-                brief_text = f"{cap_header}\n\n{brief_text}"
+                brief_text = prepend_preserving_leading_slash_command(cap_header, brief_text)
             _rsi_root = resolved_cwd or pathlib.Path.cwd()
+            _pre_rsi_brief = brief_text
             brief_text = ob._enrich_brief_with_rsi(
                 repo_root=_rsi_root,
                 ops_dir=_rsi_root / ".ops",
@@ -730,6 +749,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 brief_text=brief_text,
                 wave_id=str(snap_manifest.get("wave_id") or "") or None,
             )
+            brief_text = preserve_leading_slash_command_across(_pre_rsi_brief, brief_text)
             _lane_parent_cid = str(
                 entry.get("parent_conversation_id")
                 or entry.get("parent_cid")
@@ -784,6 +804,20 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 slot=slot_name,
                 epic=epic_val,
             )
+            if norm_bus_lvl == "l0":
+                brief_text, _lane_goal_meta = apply_l0_goal_prompt(
+                    brief_text,
+                    level=pcp_level,
+                    allow_l0=True,
+                    cwd=resolved_cwd,
+                    explicit_goal=raw_entry_goal if raw_entry_goal is not False else None,
+                    title=str(entry.get("title") or ""),
+                    configured_l0_model=resolved_model,
+                )
+                if _lane_goal_meta:
+                    entry["l0_goal_applied"] = True
+                    entry["l0_goal_line_1"] = _lane_goal_meta["line_1"]
+                    entry["l0_goal_source"] = _lane_goal_meta["source"]
             entry["model"] = resolved_model
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
@@ -799,6 +833,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
+                "goal_key": (entry.get("goal_directive"), entry.get("goal"), entry.get("goal_mode")),
                 "entry": entry,
                 "out_dir": out_dir,
                 "brief_path": brief_path_str,
@@ -863,7 +898,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
                 pf = verified_preflight.get(slot_name)
                 live_brief_path = str(live_entry.get("brief_path") or live_entry.get("brief_file") or "").strip()
-                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != live_brief_path:
+                live_goal_key = (
+                    live_entry.get("goal_directive"),
+                    live_entry.get("goal"),
+                    live_entry.get("goal_mode"),
+                )
+                if (
+                    pf is None
+                    or pf["gh_key"] != live_gh_key
+                    or pf["brief_path"] != live_brief_path
+                    or pf.get("goal_key") != live_goal_key
+                ):
                     needs_retry = True
                     break
 
@@ -872,6 +917,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 entry.pop("worktree_pool", None)
                 entry.pop("dispatch_policy", None)
                 entry.pop("effective_concurrency_cap", None)
+                entry.pop("l0_goal_applied", None)
+                entry.pop("l0_goal_line_1", None)
+                entry.pop("l0_goal_source", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",
@@ -883,6 +931,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     "dispatch_policy",
                     "effective_concurrency_cap",
                     "worktree_pool",
+                    "l0_goal_applied",
+                    "l0_goal_line_1",
+                    "l0_goal_source",
                 ):
                     if k in pf_entry:
                         entry[k] = copy.deepcopy(pf_entry[k])
@@ -1609,11 +1660,15 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     if args.allow_l0_model and norm_bus_lvl != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
 
+    raw_goal_arg = getattr(args, "goal", None)
+    if raw_goal_arg is not None and raw_goal_arg is not False and norm_bus_lvl != "l0":
+        raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+
     if bool(getattr(args, "auto_role_layer", False)):
         brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
     cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
     if cap_header:
-        brief_text = f"{cap_header}\n\n{brief_text}"
+        brief_text = prepend_preserving_leading_slash_command(cap_header, brief_text)
     scar_block = ob.format_scars_for_launch(
         resolved_cwd or pathlib.Path.cwd(),
         owned_globs=owned_globs,
@@ -1633,7 +1688,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         scope_id=str(getattr(args, "slot", "") or ""),
     )
     if _capsule_inj:
-        brief_text = f"{_capsule_inj}\n\n{brief_text}"
+        brief_text = prepend_preserving_leading_slash_command(_capsule_inj, brief_text)
+    _pre_rsi_brief = brief_text
     brief_text = ob._enrich_brief_with_rsi(
         repo_root=_rsi_root,
         ops_dir=_rsi_root / ".ops",
@@ -1645,6 +1701,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         brief_text=brief_text,
         wave_id=str(getattr(args, "wave_id", "") or "") or None,
     )
+    brief_text = preserve_leading_slash_command_across(_pre_rsi_brief, brief_text)
     _one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
         pool_brief = _format_lane_pool_brief_section(lane_pool_plan) + "\n" + _worker_setup(lane_pool_plan)
@@ -1676,6 +1733,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
+    l0_goal_meta: dict[str, Any] | None = None
+    if norm_bus_lvl == "l0":
+        brief_text, l0_goal_meta = apply_l0_goal_prompt(
+            brief_text,
+            level=pcp_level,
+            allow_l0=True,
+            cwd=resolved_cwd,
+            explicit_goal=raw_goal_arg if raw_goal_arg is not False else None,
+            title=str(getattr(args, "title", "") or ""),
+            configured_l0_model=resolved_model,
+        )
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(
@@ -1899,6 +1967,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         rec["parent_issue"] = parent_issue_val
     if is_no_gh:
         rec["no_gh_issue"] = True
+    if l0_goal_meta:
+        rec["goal_mode"] = True
+        rec["l0_goal_line_1"] = l0_goal_meta["line_1"]
     if reg_path is not None:
         ob._commit_reservation_record_locked(
             reg_path,
@@ -2044,6 +2115,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         card_extra["sniper"] = True
         if sniper_files:
             card_extra["sniper_files"] = list(sniper_files)
+    if l0_goal_meta:
+        card_extra["goal_mode"] = True
+        card_extra["l0_goal_line_1"] = l0_goal_meta["line_1"]
     ob._patch_written_shift_cards(written_cards, card_extra)
 
     rec["pcp_level"] = pcp_level
@@ -2178,7 +2252,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
     p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
-    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow configured L0 model (e.g. gemini-4-carbon-high) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--goal", nargs="?", const=True, default=None, help="For L0 only: invoke real `/goal` on line 1 of CreateConversation prompt (optional directive string; also auto-activated from active .ops/MISSION.json)")
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")

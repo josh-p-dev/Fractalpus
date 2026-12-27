@@ -1826,8 +1826,133 @@ def _handle_evolve(args: argparse.Namespace) -> int:
         return 1
 
 
+def _dispatch_bus_fast(bus_args: list[str]) -> int | None:
+    """Lazy fast-path for lightweight ``fractalpus bus`` help, validation, and dry-run.
+
+    Avoids eagerly loading ``scripts/org_bus.py`` and heavy optional subsystems
+    (sqlite3/BudgetLedger, stigmergic bridge, auto-transmission, arena, etc.)
+    for ``bus retire --help``, ``bus status --help``, ``bus retire`` flag
+    validation errors, and ``bus retire --dry-run`` on explicit CIDs.
+    Returns ``None`` to fall back to the full ``org_bus`` dispatcher.
+    """
+    if not bus_args:
+        return None
+    subcmd = bus_args[0]
+    if subcmd not in ("retire", "status"):
+        return None
+
+    # Honor monkeypatches when org_bus or fractalpus_cli is already active in-process.
+    if (
+        "scripts.org_bus" in sys.modules
+        or "org_bus" in sys.modules
+        or "scripts.fractalpus_cli" in sys.modules
+        or "fractalpus_cli" in sys.modules
+    ):
+        return None
+
+    has_help = any(tok in ("-h", "--help") for tok in bus_args)
+
+    if subcmd == "status":
+        if not has_help:
+            return None
+        import argparse
+        import types
+
+        from fractalpus.bus.status import register_status_commands
+
+        class _FastManifestAction(argparse.Action):
+            def __call__(self, parser, namespace, values, option_string=None):
+                cur = getattr(namespace, self.dest, None)
+                if not cur:
+                    setattr(namespace, self.dest, values)
+                elif isinstance(cur, list):
+                    cur.append(values)
+                else:
+                    setattr(namespace, self.dest, [cur, values])
+
+        ap = argparse.ArgumentParser(prog="fractalpus bus", allow_abbrev=False)
+        sub = ap.add_subparsers(dest="cmd")
+        stub = types.SimpleNamespace(_ManifestCompatAction=_FastManifestAction)
+        register_status_commands(sub, org_bus_mod=stub)
+        try:
+            ap.parse_args(bus_args)
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else (0 if not exc.code else 2)
+        return 0
+
+    # subcmd == "retire"
+    import argparse
+    import json
+
+    from fractalpus.bus.retire import (
+        _should_skip_auto_reap,
+        execute_batch_retire,
+        register_retire_commands,
+        resolve_retire_targets,
+    )
+
+    ap = argparse.ArgumentParser(prog="fractalpus bus", allow_abbrev=False)
+    sub = ap.add_subparsers(dest="cmd")
+    register_retire_commands(sub)
+    try:
+        parsed = ap.parse_args(bus_args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else (0 if not exc.code else 2)
+
+    target = resolve_retire_targets(parsed)
+    if not target.get("ok"):
+        err_payload: dict[str, Any] = {"error": target["error"]}
+        if target.get("conflicting_flags"):
+            err_payload["conflicting_flags"] = target["conflicting_flags"]
+        print(json.dumps(err_payload), file=sys.stderr, flush=True)
+        return 2
+
+    if not bool(getattr(parsed, "dry_run", False)):
+        return None
+
+    mode = target["mode"]
+    archive_flag = bool(getattr(parsed, "archive", True))
+    raw_recursive = getattr(parsed, "recursive", None)
+    recursive_flag = True if raw_recursive is None else bool(raw_recursive)
+
+    if mode == "single":
+        print(
+            json.dumps(
+                {
+                    "conversation_id": target["conversation_id"],
+                    "dry_run": True,
+                    "planned_archive": archive_flag,
+                    "planned_recursive": recursive_flag,
+                }
+            ),
+            flush=True,
+        )
+        return 0
+
+    if mode == "batch":
+        payload, rc = execute_batch_retire(
+            target["cids"],
+            retire_one_fn=lambda _cid: {},
+            archive=archive_flag,
+            recursive=recursive_flag,
+            dry_run=True,
+            skip_auto_reap=_should_skip_auto_reap(parsed),
+            skip_worktree_cleanup=bool(getattr(parsed, "no_worktree_cleanup", False)),
+        )
+        print(json.dumps(payload), flush=True)
+        return rc
+
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if effective_argv in (["--version"], ["-V"]):
+        from ._paths import get_plugin_root
+
+        print(f"fractalpus {_fast_get_plugin_version(get_plugin_root().resolve())}")
+        return 0
 
     domain_resolved = False
     try:
@@ -1866,6 +1991,13 @@ def main(argv: list[str] | None = None) -> int:
         parsed_status = _parse_status_fast_args(effective_argv[1:])
         if parsed_status is not None:
             return _handle_status_fast(*parsed_status)
+    if effective_argv and effective_argv[0] == "bus":
+        fast_bus_rc = _dispatch_bus_fast(effective_argv[1:])
+        if fast_bus_rc is not None:
+            return int(fast_bus_rc)
+        from fractalpus.commands.bus_cmd import _dispatch_bus
+
+        return int(_dispatch_bus(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "hands":
         if len(effective_argv) >= 2 and effective_argv[1] == "status":
             parsed_hands_status = _parse_hands_status_fast_args(effective_argv[2:])
@@ -1880,8 +2012,13 @@ def main(argv: list[str] | None = None) -> int:
         args = hands_root.parse_args(effective_argv)
         return _handle_hands(args)
     if effective_argv and effective_argv[0] == "evolve":
-        parser = build_parser()
-        args = parser.parse_args(effective_argv)
+        import argparse
+
+        evolve_root = argparse.ArgumentParser(prog="fractalpus")
+        _add_evolve_subparser(evolve_root)
+        if callable(enrich_domain_subparsers):
+            enrich_domain_subparsers(evolve_root)
+        args = evolve_root.parse_args(effective_argv)
         return _handle_evolve(args)
     if effective_argv and effective_argv[0] == "ci-local":
         from fractalpus import ci_local

@@ -20,6 +20,13 @@ import tempfile
 from typing import Any
 import uuid
 
+from fractalpus.effective_work import (
+    STATUS_ACTIVE_EFFECTIVE,
+    STATUS_ACTIVE_LOW_EFFECT,
+    STATUS_UNREALIZED_POTENTIAL,
+    classify_organ_utilization,
+)
+
 from .ledger import _resolve_active_wave_id, record_organ_result, summarize_organ_ledger
 from .promote_gate import shadow_verify_and_promote
 
@@ -228,6 +235,28 @@ def run_self_tooling_cycle(
     roi.update(reported_totals)
 
     ledger_summary = summarize_organ_ledger(repo_path)
+    unrealized_potential: list[str] = []
+    active_low_effect: list[str] = []
+    active_effective: list[str] = []
+    per_organ_utilization: dict[str, dict[str, Any]] = {}
+    for cap_id, stats in sorted(ledger_summary.items()):
+        util = classify_organ_utilization(
+            invoked=int(stats.get("invoked", 0)),
+            effective=int(stats.get("effective", 0)),
+        )
+        per_organ_utilization[cap_id] = {
+            "utilization_state": util["status"],
+            "recommended_action": util["recommended_action"],
+            "compost_eligible": False,
+            "diagnostic_checks": list(util["diagnostic_checks"]),
+        }
+        if util["status"] == STATUS_UNREALIZED_POTENTIAL:
+            unrealized_potential.append(cap_id)
+        elif util["status"] == STATUS_ACTIVE_LOW_EFFECT:
+            active_low_effect.append(cap_id)
+        elif util["status"] == STATUS_ACTIVE_EFFECTIVE:
+            active_effective.append(cap_id)
+
     last_cycle_path = repo_path / _LAST_CYCLE_RELPATH
     report: dict[str, Any] = {
         "execution_id": exec_id,
@@ -238,6 +267,12 @@ def run_self_tooling_cycle(
         "rejected": rejected,
         "toasts": toasts,
         "ledger_summary": ledger_summary,
+        "utilization_summary": {
+            "unrealized_potential": unrealized_potential,
+            "active_low_effect": active_low_effect,
+            "active_effective": active_effective,
+            "per_organ": per_organ_utilization,
+        },
         "last_cycle_path": str(last_cycle_path),
     }
     _atomic_write_json(last_cycle_path, report)

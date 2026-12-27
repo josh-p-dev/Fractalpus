@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,121 @@ _BLOOD_DEP_SOURCE = re.compile(r"source\s*:\s*\.Blood\b")
 _HAZARDS = re.compile(r"\bstd\s*\.\s*(Unsafe|SecureMap)\b")
 _MANIFEST_FILES = ("package.blood", "blood.toml", "main.blood")
 _NEGATIVE_FIXTURE_DIRS = {"neg_compile_test", "negative_compile"}
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+UNIFIED_NATIVE_DOMAINS: tuple[str, ...] = (
+    "hooks", "status", "bus-comms", "autopilot", "smartscripts", "architect", "memory",
+    "mcp", "oracle", "board", "octopus-brain", "quality-gates", "wire-mesh", "kernel",
+)
+OPTIONAL_UNIFIED_DOMAINS: tuple[str, ...] = ("lifecycle", "sys_ffi")
+_DEFAULT_PYTHON_BASELINE_MS = 60.0
+_DOMAIN_PROBE_ARGS: dict[str, tuple[str, ...]] = {
+    "status": ("--json",),
+    "board": ("health",),
+    "kernel": ("health", "--json"),
+    "lifecycle": ("self-test", "--json"),
+}
+
+
+def discover_unified_domains(repo_root: Path | str) -> tuple[str, ...]:
+    """Return all unified native domains, including lifecycle & sys_ffi when present."""
+    native = Path(repo_root).resolve() / "fractalpus-native"
+    return tuple([*UNIFIED_NATIVE_DOMAINS, *(d for d in OPTIONAL_UNIFIED_DOMAINS if (native / d).is_dir())])
+
+
+def emit_native_blood_receipt(
+    ledger_path: Path | str, *, crate: str, used_native: bool, latency_ms: float,
+    python_baseline_ms: float | None = None, binary_sha256: str = "",
+    fallback_reason: str = "", phase: str = "runner", execution_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Emit honest `native_blood.<crate>` receipts with canonical `live_execution` provenance."""
+    from fractalpus.smartscripts.recorder import PROVENANCE_LIVE, emit_capability_ledger_event
+
+    norm = _NON_ALNUM_RE.sub("_", str(crate).strip().lower()).strip("_") or "native"
+    cap_id = f"native_blood.{norm}"
+    baseline = float(python_baseline_ms if python_baseline_ms is not None else _DEFAULT_PYTHON_BASELINE_MS)
+    elapsed = round(max(0.0, float(latency_ms)), 3)
+    saved_ms = round(baseline - elapsed, 3) if used_native else 0.0
+    exec_id = execution_id or uuid.uuid4().hex
+    base = {"target": crate, "crate": norm, "phase": phase, "used_native": bool(used_native), "binary_sha256": str(binary_sha256 or "")}
+    evt1 = emit_capability_ledger_event(
+        ledger_path, capability_id=cap_id, kind="native_blood", state="invoked",
+        detail=base, execution_id=exec_id, parent_event_id=None, provenance=PROVENANCE_LIVE,
+    )
+    out = {**base, "latency_ms": elapsed, "native_ms": elapsed if used_native else None, "python_baseline_ms": round(baseline, 3), "saved_ms": saved_ms}
+    if not used_native:
+        out["fallback_reason"] = str(fallback_reason or "native_unavailable")
+    evt2 = emit_capability_ledger_event(
+        ledger_path, capability_id=cap_id, kind="native_blood", state="effective" if used_native else "terminal_run",
+        detail=out, execution_id=exec_id, parent_event_id=evt1["event_id"], provenance=PROVENANCE_LIVE,
+    )
+    return [evt1, evt2]
+
+
+def _probe_stdout_semantically_ok(stdout_text: str) -> tuple[bool, str]:
+    text = (stdout_text or "").strip()
+    if not text:
+        return False, "empty_stdout"
+    if text.startswith("{"):
+        try:
+            obj = json.loads(
+                text,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non_finite:{c}")),
+            )
+        except (json.JSONDecodeError, ValueError) as exc:
+            return False, f"invalid_json:{exc}"
+        if not isinstance(obj, dict):
+            return False, "non_object_json"
+        if obj.get("ok") is False or bool(obj.get("error")):
+            return False, "semantic_error_envelope"
+    return True, "ok"
+
+
+def probe_unified_binary_domains(
+    repo_root: Path | str = ".", *, domains: Sequence[str] | None = None,
+    install_root: Path | str | None = None, record_ledger: bool = True,
+    ledger_path: Path | str | None = None, timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Exercise all discovered unified native domains via verified `fractalpus-native` binary."""
+    from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+
+    root = Path(repo_root).resolve()
+    resolved_ledger = Path(ledger_path).expanduser().resolve() if ledger_path is not None else root / ".ops" / "capability_ledger.jsonl"
+    target_domains = tuple(domains) if domains is not None else discover_unified_domains(root)
+    dispatcher = NativeHotPathDispatcher(root, install_root=install_root, ledger_path=resolved_ledger, timeout_s=timeout_s)
+    exe, vr, source = dispatcher.resolve_verified_unified_binary()
+    results: dict[str, dict[str, Any]] = {}
+    effective_count = 0
+    for dom in target_domains:
+        if exe is None or not vr.verified:
+            reason = f"{'tampered' if vr.tampered else 'binary_unavailable'}:{vr.reason}"
+            ok_native, latency_ms, saved_ms, sha = False, 0.0, 0.0, (vr.actual_sha256 if vr.tampered else None)
+        else:
+            measured = _measure(
+                dispatcher._build_argv_for_domain(exe, dom.replace("_", "-"), _DOMAIN_PROBE_ARGS.get(dom, ("--version",))),
+                root,
+                timeout=timeout_s,
+            )
+            latency_ms = float(measured.get("latency_ms") or 0.0)
+            rc_ok = measured.get("returncode") == 0
+            sem_ok, sem_reason = _probe_stdout_semantically_ok(measured.get("stdout", "")) if rc_ok else (False, "")
+            ok_native = rc_ok and sem_ok
+            saved_ms = round(_DEFAULT_PYTHON_BASELINE_MS - latency_ms, 3) if ok_native else 0.0
+            reason = "ok" if ok_native else (sem_reason if rc_ok else (measured.get("stderr") or f"exit:{measured.get('returncode')}"))
+            sha = vr.actual_sha256
+        effective_count += int(ok_native)
+        results[dom] = {"domain": dom, "used_native": ok_native, "reason": reason, "latency_ms": round(latency_ms, 3), "saved_ms": saved_ms, "binary_sha256": sha}
+        if record_ledger:
+            emit_native_blood_receipt(
+                resolved_ledger, crate=dom, used_native=ok_native, latency_ms=latency_ms,
+                binary_sha256=vr.actual_sha256 or "", fallback_reason="" if ok_native else reason, phase="domain_probe",
+            )
+    return {
+        "ok": effective_count > 0 and effective_count == len(target_domains),
+        "binary_path": str(exe) if exe is not None else None,
+        "binary_sha256": vr.actual_sha256 if vr.verified else None,
+        "source": source, "domains_total": len(target_domains), "domains_effective": effective_count, "domains": results,
+    }
 
 
 def discover_crates(repo_root: Path | str) -> list[Path]:
@@ -122,7 +238,7 @@ def resolve_blood_binary(repo_root: Path | str) -> Path | None:
     return None
 
 
-def _measure(argv: list[str], cwd: Path) -> dict[str, Any]:
+def _measure(argv: list[str], cwd: Path, *, timeout: float | None = None) -> dict[str, Any]:
     env = os.environ.copy()
     if os.name == "nt" and not shutil.which("clang"):
         llvm = Path(env.get("ProgramFiles", "C:/Program Files")) / "LLVM" / "bin"
@@ -138,9 +254,13 @@ def _measure(argv: list[str], cwd: Path) -> dict[str, Any]:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired:
+        elapsed = (time.perf_counter_ns() - start) / 1_000_000
+        return {"argv": argv, "returncode": None, "latency_ms": elapsed, "stdout": "", "stderr": "timeout"}
     except OSError as exc:
-        return {"argv": argv, "returncode": None, "latency_ms": None, "stderr": str(exc)}
+        return {"argv": argv, "returncode": None, "latency_ms": None, "stdout": "", "stderr": str(exc)}
     elapsed = (time.perf_counter_ns() - start) / 1_000_000
     return {
         "argv": argv,
@@ -398,6 +518,31 @@ def _exercise(
 def _record(path: Path, report: dict[str, Any]) -> None:
     from fractalpus.smartscripts.recorder import emit_capability_ledger_event
 
+    baseline_ms = (
+        float(report["python_cli_startup"]["latency_ms"])
+        if isinstance(report.get("python_cli_startup"), dict)
+        and report["python_cli_startup"].get("latency_ms") is not None
+        else _DEFAULT_PYTHON_BASELINE_MS
+    )
+    for row in report.get("crates", ()):
+        steps = row.get("steps") or {}
+        exec_step = steps.get("execute")
+        if not isinstance(exec_step, dict):
+            continue
+        self_test = steps.get("self_test")
+        st_ok = True if self_test is None else (self_test.get("returncode") == 0 and self_test.get("ok") is True)
+        crate_ok = row.get("status") == "ok" and exec_step.get("returncode") == 0 and st_ok
+        lat_ms = float(exec_step.get("latency_ms") or 0.0)
+        emit_native_blood_receipt(
+            path,
+            crate=str(row.get("name") or "native"),
+            used_native=crate_ok,
+            latency_ms=lat_ms,
+            python_baseline_ms=baseline_ms,
+            fallback_reason="" if crate_ok else str(row.get("error") or row.get("status") or "native_execute_failed"),
+            phase="blood_bench",
+        )
+
     detail = {k: report[k] for k in ("status", "crate_count", "latency_ms", "blood_bin")}
     detail["scope"] = "native" if report["python_cli_startup"] else "static_audit"
     detail["checked_count"] = sum(
@@ -522,6 +667,7 @@ def run_blood_bench(
         "blood_bin": str(blood) if blood else None,
         "crate_count": len(rows),
         "crates": rows,
+        "unified_domains": list(discover_unified_domains(root)),
         "python_cli_startup": baseline,
         "errors": errors,
         "latency_ms": (time.perf_counter_ns() - start) / 1_000_000,

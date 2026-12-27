@@ -23,7 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .effective_work import is_live_event, observed_savings
+from .effective_work import (
+    STATUS_ACTIVE_EFFECTIVE,
+    STATUS_ACTIVE_LOW_EFFECT,
+    STATUS_UNREALIZED_POTENTIAL,
+    classify_organ_utilization,
+    is_live_event,
+    observed_savings,
+)
 from .organ_probes import (
     discover_organ_probes,  # noqa: F401
     get_organ_probe_registry,
@@ -420,6 +427,9 @@ def summarize_organ_effective_work(
 
     passing_organs: list[str] = []
     failing_organs: list[str] = []
+    unrealized_potential_organs: list[str] = []
+    active_low_effect_organs: list[str] = []
+    active_effective_organs: list[str] = []
     for oid in target_ids:
         entry = per_organ[oid]
         passed = bool(
@@ -427,7 +437,21 @@ def summarize_organ_effective_work(
             and entry["effective"] > 0
             and entry["effective_with_benefit"] > 0
         )
+        util = classify_organ_utilization(
+            invoked=entry["invoked"],
+            effective=entry["effective_with_benefit"],
+        )
         entry["passed"] = passed
+        entry["utilization_state"] = util["status"]
+        entry["recommended_action"] = util["recommended_action"]
+        entry["compost_eligible"] = False
+        entry["diagnostic_checks"] = list(util["diagnostic_checks"])
+        if util["status"] == STATUS_UNREALIZED_POTENTIAL:
+            unrealized_potential_organs.append(oid)
+        elif util["status"] == STATUS_ACTIVE_LOW_EFFECT:
+            active_low_effect_organs.append(oid)
+        else:
+            active_effective_organs.append(oid)
         if passed:
             passing_organs.append(oid)
         else:
@@ -441,6 +465,9 @@ def summarize_organ_effective_work(
         "corrupt_lines": corrupt_lines,
         "passing_organs": passing_organs,
         "failing_organs": failing_organs,
+        "unrealized_potential_organs": unrealized_potential_organs,
+        "active_low_effect_organs": active_low_effect_organs,
+        "active_effective_organs": active_effective_organs,
         "per_organ": per_organ,
     }
 
@@ -469,13 +496,18 @@ def record_organ_effectiveness_wave(
             continue
         stats = per_organ.get(oid, {}) if isinstance(per_organ, Mapping) else {}
         mb = stats.get("measured_benefit", {}) if isinstance(stats, Mapping) else {}
+        invoked_n = int(stats.get("invoked", 0)) if isinstance(stats, Mapping) else 0
+        effective_n = int(stats.get("effective_with_benefit", 0)) if isinstance(stats, Mapping) else 0
+        util = classify_organ_utilization(invoked=invoked_n, effective=effective_n)
         record = {
             "schema_version": SCHEMA_VERSION,
             "wave_id": str(wave_id),
             "timestamp_utc": timestamp_utc,
             "organ_id": oid,
-            "invoked": int(stats.get("invoked", 0)) if isinstance(stats, Mapping) else 0,
-            "effective": int(stats.get("effective_with_benefit", 0)) if isinstance(stats, Mapping) else 0,
+            "invoked": invoked_n,
+            "effective": effective_n,
+            "utilization_state": util["status"],
+            "recommended_action": util["recommended_action"],
             "measured_benefit": {
                 "saved_ms": float(mb.get("saved_ms", 0.0)) if isinstance(mb, Mapping) else 0.0,
                 "tokens_saved": int(mb.get("tokens_saved", 0)) if isinstance(mb, Mapping) else 0,
@@ -613,6 +645,11 @@ def run_organ_activation_audit(
     elif gate_enabled:
         auto_enabled_reason = "strict"
 
+    for o in organs:
+        oid = o["id"]
+        if oid in gate_per_organ:
+            o["utilization_state"] = gate_per_organ[oid]["utilization_state"]
+
     gate_failing_organs: list[str] = []
     if gate_enabled:
         for o in organs:
@@ -624,41 +661,61 @@ def run_organ_activation_audit(
             effective = stats["effective"]
             effective_with_benefit = stats["effective_with_benefit"]
             measured_benefit = stats["measured_benefit"]
+            utilization_state = stats["utilization_state"]
             evidence = {
                 "invoked": invoked,
                 "effective": effective,
                 "effective_with_benefit": effective_with_benefit,
                 "measured_benefit": measured_benefit,
+                "utilization_state": utilization_state,
+                "recommended_action": stats["recommended_action"],
             }
             if stats["passed"]:
                 o["levels"]["l5_effective_work"] = _make_level(
                     "pass",
                     (
-                        f"Effective work verified (invoked={invoked}, "
-                        f"effective={effective}, effective_with_benefit={effective_with_benefit})."
+                        f"Effective work verified [{STATUS_ACTIVE_EFFECTIVE}] "
+                        f"(invoked={invoked}, effective={effective}, "
+                        f"effective_with_benefit={effective_with_benefit})."
                     ),
                     evidence,
                 )
             else:
+                if utilization_state == STATUS_UNREALIZED_POTENTIAL:
+                    fail_detail = (
+                        f"EffectiveWorkGate failed [{STATUS_UNREALIZED_POTENTIAL}]: "
+                        f"invoked=0, effective={effective}, "
+                        f"effective_with_benefit={effective_with_benefit} "
+                        "(zero invocation is an unresolved integration/discovery gap, "
+                        "never evidence of negative utility — diagnose and wire, never delete)."
+                    )
+                    remediation_msg = (
+                        f"Diagnose trigger, discovery, and consumer wiring for {oid} "
+                        "(UNREALIZED_POTENTIAL; never delete on invoked=0) and exercise it "
+                        "in live execution so .ops/capability_ledger.jsonl records verified benefit."
+                    )
+                else:
+                    fail_detail = (
+                        f"EffectiveWorkGate failed [{STATUS_ACTIVE_LOW_EFFECT}]: "
+                        f"invoked={invoked}, effective={effective}, "
+                        f"effective_with_benefit={effective_with_benefit} "
+                        "(all three must be > 0; investigate, tune, and comparatively evaluate "
+                        "before considering retirement)."
+                    )
+                    remediation_msg = (
+                        f"Investigate and tune {oid} (ACTIVE_LOW_EFFECT) so live runs in "
+                        ".ops/capability_ledger.jsonl record positive measured benefit, or run "
+                        "a fair comparative evaluation."
+                    )
                 o["levels"]["l5_effective_work"] = _make_level(
                     "fail",
-                    (
-                        f"EffectiveWorkGate failed: invoked={invoked}, effective={effective}, "
-                        f"effective_with_benefit={effective_with_benefit} "
-                        "(all three must be > 0)."
-                    ),
+                    fail_detail,
                     evidence,
                 )
                 if o["verdict"] not in STRICT_FAILING_VERDICTS:
                     o["verdict"] = "INEFFECTIVE_SHELFWARE"
-                    o["reason"] = (
-                        f"EffectiveWorkGate failed: invoked={invoked}, effective={effective}, "
-                        f"effective_with_benefit={effective_with_benefit}."
-                    )
-                    o["remediation"] = (
-                        f"Exercise {oid} in a live or dogfood run so .ops/capability_ledger.jsonl "
-                        "records invoked>0, effective>0, and positive measured benefit."
-                    )
+                    o["reason"] = fail_detail
+                    o["remediation"] = remediation_msg
                 gate_failing_organs.append(oid)
     elif strict_wiring:
         for o in organs:
@@ -728,6 +785,11 @@ def run_organ_activation_audit(
             "auto_enabled_reason": auto_enabled_reason,
             "passed": gate_passed,
             "failing_organs": gate_failing_organs,
+            "utilization_buckets": {
+                "unrealized_potential": effective_work_summary["unrealized_potential_organs"],
+                "active_low_effect": effective_work_summary["active_low_effect_organs"],
+                "active_effective": effective_work_summary["active_effective_organs"],
+            },
             "per_organ": gate_per_organ,
         },
         "organs": organs,

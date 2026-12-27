@@ -1,0 +1,1925 @@
+#!/usr/bin/env python3
+"""Fail-Closed Must-Be-Wired CI Gate & Blood-Aware Wiring Auditor (Rev 61 + Rev 62).
+
+Pure Python 3.10+ stdlib (``python -I`` / ``PYTHONPATH=""`` safe).
+
+Enforces 4 mandatory rules + Rev 62 Pillars 4 & 6:
+  - RULE 1 (Reachability + Real Downstream Consumption): Every non-exempt organ
+    under ``fractalpus/`` or ``fractalpus-native/`` must be statically reachable
+    from a live non-test entrypoint AND have real downstream consumption (not an
+    unused import, TYPE_CHECKING-only import, or silently swallowed no-op call).
+  - RULE 2 (No sys.modules-Only Dead Wiring): Rejects ``sys.modules.get('fractalpus.*')``
+    without a real import fallback in the same scope.
+  - RULE 3 (Live Entrypoint Behavioral Test): Every PR introducing a new organ
+    must include a test invoking a live entrypoint with behavioral assertions.
+  - RULE 4 (Ledger Provenance Schema): Every write to ``capability_ledger.jsonl``
+    must pass canonical string provenance ('live_execution' | 'dry_run' | 'synthetic_test').
+  - PILLAR 4 (Reverse Inactivity Interpretation): Organs with ``invoked == 0`` are
+    classified as ``INTEGRATION_GAP`` or ``UNREALIZED_POTENTIAL`` — NEVER compost/delete.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from collections import defaultdict, deque
+from datetime import date, datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+from typing import Any, Iterable, Sequence
+import uuid
+
+SCHEMA_VERSION = "1.0"
+CANONICAL_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})
+EXEMPT_BASENAMES = frozenset(
+    {"types.py", "models.py", "schema.py", "constants.py", "__init__.py", "__main__.py"}
+)
+_EXCLUDED_BLOOD_DIRS = frozenset(
+    {"neg_compile_test", "negative_compile", "target", ".blood-cache"}
+)
+_EXEMPT_TAG_RE = re.compile(r"#\s*wiring-exempt\s*:(.*)$", re.IGNORECASE)
+_EXEMPT_FIELDS_RE = re.compile(
+    r"reason\s*=\s*(?P<reason>.+?)\s+expiry\s*=\s*(?P<expiry>\d{4}-\d{2}-\d{2})\b"
+    r"|expiry\s*=\s*(?P<expiry2>\d{4}-\d{2}-\d{2})\s+reason\s*=\s*(?P<reason2>.+?)\s*$",
+    re.IGNORECASE,
+)
+_HOOK_PY_PATH_RE = re.compile(r"(?:\./)?(hooks/[A-Za-z0-9_./-]+\.py)\b")
+_BLOOD_PKG_NAME_RE = re.compile(r'^\s*name\s*:\s*"([^"]+)"', re.MULTILINE)
+_BLOOD_DEP_PATH_RE = re.compile(
+    r'Dep\s*\{\s*name\s*:\s*"([^"]+)"[^}]*\.Path\s*\{\s*path\s*:\s*"([^"]+)"',
+    re.DOTALL,
+)
+_BLOOD_MEMBERS_RE = re.compile(r"members\s*:\s*\[([^\]]*)\]", re.DOTALL)
+_BLOOD_QUOTED_RE = re.compile(r'"([^"]+)"')
+_BLOOD_TEST_FN_RE = re.compile(r"(?:@test\b|\bfn\s+test_[A-Za-z0-9_]*\s*\()")
+_LEDGER_WRITER_MARKERS = (
+    "capability_ledger.jsonl",
+    "LEDGER_FILENAME",
+    "emit_organ_event",
+    "record_organ_activation",
+    "emit_capability_event",
+    "record_capability_event",
+)
+_LEDGER_CALL_NAMES = frozenset(
+    {
+        "emit_organ_event",
+        "record_organ_activation",
+        "emit_capability_event",
+        "record_capability_event",
+    }
+)
+_KNOWN_LIVE_ENTRYPOINTS = frozenset(
+    {
+        "fractalpus/cli.py",
+        "fractalpus/commands/__init__.py",
+        "fractalpus/bus/__init__.py",
+        "fractalpus/mcp_server/server.py",
+        "fractalpus/mcp_server/tools.py",
+        "fractalpus/autopilot/__init__.py",
+        "fractalpus/autopilot/daemon_supervisor.py",
+        "fractalpus/autopilot/heartbeat_supervisor.py",
+        "fractalpus/supervisor/__init__.py",
+        "fractalpus/consolidation/__init__.py",
+        "fractalpus/consolidation/sleep_engine.py",
+        "fractalpus/octopus_bootstrap/__init__.py",
+        "fractalpus/octopus_bootstrap/day0.py",
+        "scripts/fractalpus_cli.py",
+        "scripts/org_bus.py",
+        "scripts/init_org.py",
+        "scripts/upgrade.py",
+        "scripts/anti_theater_guard.py",
+        "scripts/check_organ_wiring.py",
+    }
+)
+
+
+def _norm_path(raw: str) -> str:
+    return raw.replace("\\", "/").lstrip("./")
+
+
+def _path_to_module_id(rel_path: str) -> str:
+    parts = list(Path(rel_path).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _module_package(rel_path: str, module_id: str) -> str:
+    if rel_path.endswith("/__init__.py") or rel_path == "__init__.py":
+        return module_id
+    return module_id.rsplit(".", 1)[0] if "." in module_id else ""
+
+
+def _is_test_rel_path(rel_path: str) -> bool:
+    norm = _norm_path(rel_path)
+    parts = Path(norm).parts
+    lower_parts = [p.lower() for p in parts]
+    if any(p in {"tests", "test", "__pycache__", "neg_compile_test", "negative_compile"} for p in lower_parts):
+        return True
+    name = Path(norm).name.lower()
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith("_tests.blood")
+        or name.endswith("_test.blood")
+    )
+
+
+def _is_static_exempt_python(rel_path: str) -> str | None:
+    norm = _norm_path(rel_path)
+    if _is_test_rel_path(norm):
+        return "test_file"
+    name = Path(norm).name
+    if name in EXEMPT_BASENAMES:
+        return f"exempt_basename:{name}"
+    if name.startswith("_"):
+        return "private_helper"
+    return None
+
+
+def parse_wiring_exemption(source: str, today: date) -> dict[str, Any] | None:
+    """Parse ``# wiring-exempt: reason=<...> expiry=YYYY-MM-DD`` comment."""
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        tag = _EXEMPT_TAG_RE.search(line)
+        if not tag:
+            continue
+        body = tag.group(1).strip()
+        match = _EXEMPT_FIELDS_RE.search(body)
+        if not match:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        reason = (match.group("reason") or match.group("reason2") or "").strip().strip('"').strip("'")
+        expiry_str = (match.group("expiry") or match.group("expiry2") or "").strip()
+        if not reason or reason in {"<...>", "TODO", "TBD"}:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        try:
+            expiry_date = date.fromisoformat(expiry_str)
+        except ValueError:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        if today > expiry_date:
+            return {
+                "status": "expired",
+                "line": lineno,
+                "reason": reason,
+                "expiry": expiry_str,
+                "today": today.isoformat(),
+            }
+        return {
+            "status": "valid",
+            "line": lineno,
+            "reason": reason,
+            "expiry": expiry_str,
+        }
+    return None
+
+
+def parse_active_hooks_from_json(repo_root: Path) -> set[str]:
+    """Dynamically parse active ``hooks/*.py`` entrypoints from ``hooks.json``."""
+    hooks_json = repo_root / "hooks.json"
+    if not hooks_json.is_file():
+        return set()
+    try:
+        data = json.loads(hooks_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+
+    active: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("enabled") is False:
+                return
+            cmd = node.get("command")
+            if isinstance(cmd, str):
+                for m in _HOOK_PY_PATH_RE.finditer(cmd.replace("\\", "/")):
+                    active.add(_norm_path(m.group(1)))
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    if isinstance(data, dict):
+        for group in data.values():
+            _walk(group)
+    return active
+
+
+def _is_type_checking_if(node: ast.If) -> bool:
+    test = node.test
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _iter_runtime_nodes(tree: ast.AST) -> Iterable[ast.AST]:
+    """Walk AST skipping ``if TYPE_CHECKING:`` branches."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.If) and _is_type_checking_if(current):
+            stack.extend(current.orelse)
+            continue
+        yield current
+        stack.extend(ast.iter_child_nodes(current))
+
+
+def _resolve_relative_import(package: str, level: int, module: str | None) -> str | None:
+    pkg_parts = package.split(".") if package else []
+    up = level - 1
+    if up > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else pkg_parts
+    if module:
+        base_parts = base_parts + module.split(".")
+    resolved = ".".join(part for part in base_parts if part)
+    return resolved or None
+
+
+def _declares_cell_registration(tree: ast.Module, package: str) -> str | None:
+    """Return parent registry package when module self-registers as a cell."""
+    rules: dict[str, tuple[str, str, str]] = {
+        "fractalpus.commands": ("COMMAND_SPEC", "CommandSpec", "register_command"),
+        "fractalpus.bus": ("BUS_COMMAND_SPEC", "BusCommandSpec", "register_bus_command"),
+        "fractalpus.organ_probes": ("ORGAN_PROBE", "OrganProbe", "register_organ_probe"),
+    }
+    for prefix, (spec_name, ctor_name, dec_name) in rules.items():
+        if package != prefix and not package.startswith(prefix + "."):
+            continue
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == spec_name for t in node.targets)
+                and isinstance(node.value, ast.Call)
+                and (
+                    (isinstance(node.value.func, ast.Name) and node.value.func.id == ctor_name)
+                    or (isinstance(node.value.func, ast.Attribute) and node.value.func.attr == ctor_name)
+                )
+            ):
+                return prefix
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                isinstance(d, ast.Call)
+                and (
+                    (isinstance(d.func, ast.Name) and d.func.id == dec_name)
+                    or (isinstance(d.func, ast.Attribute) and d.func.attr == dec_name)
+                )
+                for d in node.decorator_list
+            ):
+                return prefix
+            if (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and (
+                    (isinstance(node.value.func, ast.Name) and node.value.func.id == dec_name)
+                    or (isinstance(node.value.func, ast.Attribute) and node.value.func.attr == dec_name)
+                )
+            ):
+                return prefix
+    return None
+
+
+def _extract_dynamic_import_literal(node: ast.Call) -> str | None:
+    func = node.func
+    is_dyn = (isinstance(func, ast.Name) and func.id == "__import__") or (
+        isinstance(func, ast.Attribute) and func.attr == "import_module"
+    )
+    if not is_dyn or not node.args:
+        return None
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        val = first.value.strip()
+        if val.startswith("fractalpus"):
+            return val
+    return None
+
+
+def _resolve_target_module(name: str, known_modules: set[str]) -> str | None:
+    if name in known_modules:
+        return name
+    if name.startswith("fractalpus."):
+        parts = name.split(".")
+        for idx in range(len(parts) - 1, 0, -1):
+            cand = ".".join(parts[:idx])
+            if cand in known_modules:
+                return cand
+    return None
+
+
+def _extract_runtime_import_bindings(
+    tree: ast.Module,
+    *,
+    package: str,
+    known_modules: set[str],
+) -> tuple[set[str], dict[str, list[tuple[str, str | None]]]]:
+    """Return (edge_targets, {target_module: [(local_name, attr_tail_or_None), ...]})."""
+    edges: set[str] = set()
+    bindings: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+
+    for node in _iter_runtime_nodes(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                resolved = _resolve_target_module(alias.name, known_modules)
+                if not resolved:
+                    continue
+                edges.add(resolved)
+                if alias.asname:
+                    bindings[resolved].append((alias.asname, None))
+                else:
+                    root_name = alias.name.split(".", 1)[0]
+                    tail = alias.name.split(".", 1)[1] if "." in alias.name else None
+                    bindings[resolved].append((root_name, tail))
+        elif isinstance(node, ast.ImportFrom):
+            base = (
+                _resolve_relative_import(package, node.level, node.module)
+                if node.level > 0
+                else node.module
+            )
+            if not base:
+                continue
+            resolved_base = _resolve_target_module(base, known_modules)
+            if resolved_base:
+                edges.add(resolved_base)
+            for alias in node.names:
+                if alias.name == "*":
+                    if resolved_base:
+                        bindings[resolved_base].append(("*", None))
+                    continue
+                sub = f"{base}.{alias.name}"
+                local = alias.asname or alias.name
+                if sub in known_modules:
+                    edges.add(sub)
+                    bindings[sub].append((local, None))
+                elif resolved_base:
+                    bindings[resolved_base].append((local, None))
+        elif isinstance(node, ast.Call):
+            dyn = _extract_dynamic_import_literal(node)
+            if not dyn:
+                continue
+            resolved = _resolve_target_module(dyn, known_modules)
+            if resolved:
+                edges.add(resolved)
+                bindings[resolved].append(("__dynamic__", None))
+
+    return edges, bindings
+
+
+def _is_silent_except_handler(handler: ast.ExceptHandler) -> bool:
+    if not handler.body:
+        return True
+    if len(handler.body) == 1:
+        stmt = handler.body[0]
+        if isinstance(stmt, ast.Pass):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+            return True
+        if isinstance(stmt, ast.Return) and (
+            stmt.value is None
+            or (isinstance(stmt.value, ast.Constant) and stmt.value.value in (None, False, 0))
+        ):
+            return True
+    return False
+
+
+def _node_references_binding(node: ast.AST, local_name: str, attr_tail: str | None) -> bool:
+    if local_name in {"*", "__dynamic__"}:
+        return True
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id == local_name and isinstance(sub.ctx, ast.Load):
+            if not attr_tail:
+                return True
+        if attr_tail and isinstance(sub, ast.Attribute):
+            # Reconstruct dotted attribute chain a.b.c
+            chain: list[str] = []
+            cur: ast.AST = sub
+            while isinstance(cur, ast.Attribute):
+                chain.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name) and cur.id == local_name:
+                chain.reverse()
+                full_tail = ".".join(chain)
+                if full_tail == attr_tail or full_tail.startswith(attr_tail + "."):
+                    return True
+    return False
+
+
+def _is_all_assignment(stmt: ast.stmt) -> bool:
+    return isinstance(stmt, ast.Assign) and all(
+        isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
+    )
+
+
+def _collect_loaded_names(stmts: list[ast.stmt], skip_node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for stmt in stmts:
+        if stmt is skip_node:
+            continue
+        for sub in _iter_runtime_nodes(stmt):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                names.add(sub.id)
+    return names
+
+
+def _scope_has_real_consumption(
+    stmts: list[ast.stmt],
+    binding_list: list[tuple[str, str | None]],
+    *,
+    in_silent_try: bool = False,
+) -> bool:
+    """Return True if any statement in ``stmts`` genuinely consumes an imported binding."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)) or _is_all_assignment(stmt):
+            continue
+        if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
+            if _scope_has_real_consumption(stmt.orelse, binding_list, in_silent_try=in_silent_try):
+                return True
+            continue
+        if isinstance(stmt, ast.Try):
+            silent = bool(stmt.handlers) and all(_is_silent_except_handler(h) for h in stmt.handlers)
+            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=in_silent_try or silent):
+                return True
+            if _scope_has_real_consumption(stmt.orelse, binding_list, in_silent_try=in_silent_try):
+                return True
+            if _scope_has_real_consumption(stmt.finalbody, binding_list, in_silent_try=in_silent_try):
+                return True
+            for h in stmt.handlers:
+                if _scope_has_real_consumption(h.body, binding_list, in_silent_try=in_silent_try):
+                    return True
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(
+                _node_references_binding(d, name, tail)
+                for d in stmt.decorator_list
+                for name, tail in binding_list
+            ):
+                return True
+            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=False):
+                return True
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            if any(
+                _node_references_binding(b, name, tail)
+                for b in (*stmt.bases, *stmt.decorator_list)
+                for name, tail in binding_list
+            ):
+                return True
+            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=False):
+                return True
+            continue
+        if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+            header_nodes: list[ast.AST] = []
+            if isinstance(stmt, (ast.If, ast.While)):
+                header_nodes.append(stmt.test)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                header_nodes.append(stmt.iter)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                header_nodes.extend(item.context_expr for item in stmt.items)
+            if any(
+                _node_references_binding(h, name, tail)
+                for h in header_nodes
+                for name, tail in binding_list
+            ):
+                return True
+            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=in_silent_try):
+                return True
+            orelse = getattr(stmt, "orelse", [])
+            if orelse and _scope_has_real_consumption(orelse, binding_list, in_silent_try=in_silent_try):
+                return True
+            continue
+
+        # Leaf statements: Assign, AnnAssign, AugAssign, Return, Yield, Assert, Raise, Expr
+        if isinstance(stmt, (ast.Return, ast.Assert, ast.Raise)):
+            if any(_node_references_binding(stmt, name, tail) for name, tail in binding_list):
+                return True
+            continue
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            value = stmt.value
+            if value is None:
+                continue
+            if not any(_node_references_binding(value, name, tail) for name, tail in binding_list):
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            # Assigning into an attribute/subscript mutates downstream state directly.
+            if any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets):
+                return True
+            assigned_names = {
+                sub.id
+                for t in targets
+                for sub in ast.walk(t)
+                if isinstance(sub, ast.Name) and sub.id != "_"
+            }
+            if not assigned_names:
+                continue
+            loaded_elsewhere = _collect_loaded_names(stmts, skip_node=stmt)
+            if assigned_names & loaded_elsewhere:
+                return True
+            # Module-level constant/spec exports used by callers (e.g. COMMAND_SPEC = ...)
+            if any(n.isupper() for n in assigned_names):
+                return True
+            continue
+        if isinstance(stmt, ast.Expr):
+            val = stmt.value
+            if isinstance(val, ast.Call):
+                # Passing the imported symbol/result as an argument to another call consumes it.
+                arg_nodes = [*val.args, *(kw.value for kw in val.keywords)]
+                if any(
+                    _node_references_binding(arg, name, tail)
+                    for arg in arg_nodes
+                    for name, tail in binding_list
+                ):
+                    return True
+                # Direct call `mod.fn(...)` as bare Expr: reject if swallowed in silent try
+                # OR zero-arg discarded ping; allow state-mutating calls with non-literal state args
+                # outside silent try.
+                if any(_node_references_binding(val.func, name, tail) for name, tail in binding_list):
+                    if in_silent_try:
+                        continue
+                    has_state_arg = any(
+                        not isinstance(a, ast.Constant) for a in arg_nodes
+                    )
+                    if has_state_arg:
+                        return True
+            elif any(_node_references_binding(val, name, tail) for name, tail in binding_list):
+                # Bare attribute/name expression does not consume anything.
+                continue
+
+    return False
+
+
+def _dynamic_import_consumed(tree: ast.Module, target_mod: str) -> bool:
+    """Return True only if ``import_module(target_mod)`` / ``__import__(target_mod)`` is consumed."""
+    def _matches_target(call: ast.Call) -> bool:
+        dyn = _extract_dynamic_import_literal(call)
+        return bool(dyn and (dyn == target_mod or dyn.startswith(target_mod + ".")))
+
+    def _stmts_consume(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
+                if _stmts_consume(stmt.orelse):
+                    return True
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if _stmts_consume(stmt.body):
+                    return True
+                continue
+            if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)):
+                for branch_name in ("body", "orelse", "finalbody"):
+                    branch = getattr(stmt, branch_name, None)
+                    if branch and _stmts_consume(branch):
+                        return True
+                for h in getattr(stmt, "handlers", ()):
+                    if _stmts_consume(h.body):
+                        return True
+                continue
+            if isinstance(stmt, (ast.Return, ast.Assert, ast.Raise)):
+                if any(isinstance(sub, ast.Call) and _matches_target(sub) for sub in ast.walk(stmt)):
+                    return True
+                continue
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                if val is None or not any(
+                    isinstance(sub, ast.Call) and _matches_target(sub) for sub in ast.walk(val)
+                ):
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets):
+                    return True
+                assigned = {
+                    sub.id
+                    for t in targets
+                    for sub in ast.walk(t)
+                    if isinstance(sub, ast.Name) and not sub.id.startswith("_")
+                }
+                if assigned and (assigned & _collect_loaded_names(stmts, skip_node=stmt)):
+                    return True
+                continue
+            if isinstance(stmt, ast.Expr):
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Call):
+                        if _matches_target(sub.value):
+                            return True
+                    if isinstance(sub, ast.Call) and not _matches_target(sub):
+                        args = [*sub.args, *(kw.value for kw in sub.keywords)]
+                        if any(
+                            isinstance(a, ast.Call) and _matches_target(a)
+                            for arg in args
+                            for a in ast.walk(arg)
+                        ):
+                            return True
+        return False
+
+    return _stmts_consume(tree.body)
+
+
+def _consumer_uses_target(
+    tree: ast.Module,
+    target_mod: str,
+    bindings_by_target: dict[str, list[tuple[str, str | None]]],
+) -> bool:
+    binding_list = bindings_by_target.get(target_mod)
+    if not binding_list:
+        return False
+    non_dyn = [(n, t) for n, t in binding_list if n != "__dynamic__"]
+    if non_dyn and _scope_has_real_consumption(tree.body, non_dyn):
+        return True
+    if any(name == "__dynamic__" for name, _ in binding_list):
+        return _dynamic_import_consumed(tree, target_mod)
+    return False
+
+
+def _walk_scope_nodes(scope: ast.AST) -> Iterable[ast.AST]:
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield current
+        stack.extend(ast.iter_child_nodes(current))
+
+
+def _is_sys_modules_attr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "modules"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    )
+
+
+def scan_sys_modules_dead_wiring(source: str, rel_path: str) -> list[dict[str, Any]]:
+    """RULE 2: Reject ``sys.modules.get('fractalpus.*')`` without a real import fallback."""
+    tree = ast.parse(source, filename=rel_path)
+    findings: list[dict[str, Any]] = []
+
+    # Collect module-level real imports as valid fallbacks too.
+    module_imports: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for a in stmt.names:
+                module_imports.add(a.name)
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+            module_imports.add(stmt.module)
+            for a in stmt.names:
+                module_imports.add(f"{stmt.module}.{a.name}")
+
+    scopes: list[ast.AST] = [tree]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(node)
+
+    for scope in scopes:
+        if isinstance(scope, ast.FunctionDef) and scope.name == "get_facade_module":
+            continue
+        lookups: list[tuple[int, str]] = []
+        scope_imports: set[str] = set(module_imports)
+        dyn_literal_targets: set[str] = set()
+        has_var_dynamic_loader = False
+
+        for node in _walk_scope_nodes(scope):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    scope_imports.add(a.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                scope_imports.add(stmt_mod := node.module)
+                for a in node.names:
+                    scope_imports.add(f"{stmt_mod}.{a.name}")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                fname = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+                if fname in {"import_module", "spec_from_file_location", "__import__"}:
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        dyn_literal_targets.add(node.args[0].value.strip())
+                    else:
+                        has_var_dynamic_loader = True
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "get"
+                    and _is_sys_modules_attr(func.value)
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("fractalpus")
+                ):
+                    lookups.append((getattr(node, "lineno", 1), node.args[0].value))
+
+        if has_var_dynamic_loader:
+            continue
+        for lineno, target in lookups:
+            if any(
+                imp == target or imp.startswith(target + ".")
+                for imp in (*scope_imports, *dyn_literal_targets)
+            ):
+                continue
+            findings.append(
+                {
+                    "rule": "sys_modules_dead_wiring",
+                    "file": _norm_path(rel_path),
+                    "line": lineno,
+                    "organ_id": target,
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Dead sys.modules-only wiring: sys.modules.get({target!r}) has no real "
+                        "import / importlib fallback in scope."
+                    ),
+                    "remediation": f"Import {target} directly (or via importlib.import_module) when absent from sys.modules.",
+                }
+            )
+    return findings
+
+
+def _is_bad_provenance_expr(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Dict):
+        return "dict literal"
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return f"{type(node).__name__.lower()} literal"
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        return "dict(...) call"
+    if isinstance(node, ast.IfExp):
+        return _is_bad_provenance_expr(node.body) or _is_bad_provenance_expr(node.orelse)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            if node.value not in CANONICAL_PROVENANCES:
+                return f"non-canonical string {node.value!r}"
+            return None
+        return f"non-string constant {node.value!r}"
+    return None
+
+
+def scan_ledger_provenance(source: str, rel_path: str) -> list[dict[str, Any]]:
+    """RULE 4: Enforce canonical string provenance on all capability_ledger.jsonl writes."""
+    if not any(marker in source for marker in _LEDGER_WRITER_MARKERS):
+        return []
+    tree = ast.parse(source, filename=rel_path)
+    findings: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "provenance" and val is not None:
+                    bad = _is_bad_provenance_expr(val)
+                    lineno = getattr(val, "lineno", getattr(node, "lineno", 1))
+                    if bad and lineno not in seen:
+                        seen.add(lineno)
+                        findings.append(
+                            {
+                                "rule": "invalid_ledger_provenance",
+                                "file": _norm_path(rel_path),
+                                "line": lineno,
+                                "message": (
+                                    f"capability_ledger.jsonl record sets 'provenance' to {bad}; "
+                                    f"must be one of {sorted(CANONICAL_PROVENANCES)}."
+                                ),
+                                "remediation": "Pass canonical string provenance ('live_execution' | 'dry_run' | 'synthetic_test') and move metadata into 'detail'.",
+                            }
+                        )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            fname = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+            if fname in _LEDGER_CALL_NAMES:
+                for kw in node.keywords:
+                    if kw.arg == "provenance":
+                        bad = _is_bad_provenance_expr(kw.value)
+                        lineno = getattr(kw.value, "lineno", getattr(node, "lineno", 1))
+                        if bad and lineno not in seen:
+                            seen.add(lineno)
+                            findings.append(
+                                {
+                                    "rule": "invalid_ledger_provenance",
+                                    "file": _norm_path(rel_path),
+                                    "line": lineno,
+                                    "message": (
+                                        f"{fname}(..., provenance=...) passes {bad}; "
+                                        f"must be one of {sorted(CANONICAL_PROVENANCES)}."
+                                    ),
+                                    "remediation": "Pass canonical string provenance ('live_execution' | 'dry_run' | 'synthetic_test').",
+                                }
+                            )
+    return findings
+
+
+def _strip_blood_comments(text: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
+    """Discover Blood crates, workspace members, CLI dependency closure, and callsites."""
+    native_root = repo_root / "fractalpus-native"
+    crates: dict[str, dict[str, Any]] = {}
+    if not native_root.is_dir():
+        return {"crates": crates, "members": set(), "cli_closure": set(), "consumed_crates": set()}
+
+    members: set[str] = set()
+    ws_file = native_root / "workspace.blood"
+    if ws_file.is_file():
+        ws_clean = _strip_blood_comments(ws_file.read_text(encoding="utf-8", errors="ignore"))
+        m = _BLOOD_MEMBERS_RE.search(ws_clean)
+        if m:
+            for raw_member in _BLOOD_QUOTED_RE.findall(m.group(1)):
+                norm = _norm_path(raw_member)
+                members.add("." if norm in {"", "."} else norm)
+
+    path_to_crate_dir: dict[Path, str] = {}
+    for pkg_file in sorted(native_root.rglob("package.blood")):
+        rel_parts = pkg_file.relative_to(native_root).parts
+        if any(p in _EXCLUDED_BLOOD_DIRS for p in rel_parts):
+            continue
+        raw = _strip_blood_comments(pkg_file.read_text(encoding="utf-8", errors="ignore"))
+        name_m = _BLOOD_PKG_NAME_RE.search(raw)
+        if not name_m:
+            continue
+        crate_name = name_m.group(1).strip()
+        crate_dir = pkg_file.parent
+        rel_dir = crate_dir.relative_to(native_root).as_posix()
+        rel_dir = "." if rel_dir in {"", "."} else rel_dir
+        deps_rel: list[tuple[str, Path]] = []
+        for dep_name, dep_path in _BLOOD_DEP_PATH_RE.findall(raw):
+            deps_rel.append((dep_name.strip(), (crate_dir / dep_path).resolve()))
+        crates[rel_dir] = {
+            "organ_id": f"native.{crate_name}",
+            "crate_name": crate_name,
+            "rel_dir": rel_dir,
+            "rel_path": pkg_file.relative_to(repo_root).as_posix(),
+            "in_workspace": rel_dir in members,
+            "deps_resolved": deps_rel,
+            "dep_dirs": [],
+        }
+        path_to_crate_dir[crate_dir.resolve()] = rel_dir
+
+    for info in crates.values():
+        dep_dirs: list[str] = []
+        for _dep_name, dep_abs in info["deps_resolved"]:
+            target_dir = path_to_crate_dir.get(dep_abs)
+            if target_dir:
+                dep_dirs.append(target_dir)
+        info["dep_dirs"] = dep_dirs
+
+    # Transitive dependency closure from cli/package.blood
+    cli_closure: set[str] = set()
+    if "cli" in crates:
+        q: deque[str] = deque(["cli"])
+        cli_closure.add("cli")
+        while q:
+            cur = q.popleft()
+            for dep_dir in crates[cur]["dep_dirs"]:
+                if dep_dir not in cli_closure:
+                    cli_closure.add(dep_dir)
+                    q.append(dep_dir)
+
+    # Check non-test .blood source consumption for every crate in cli_closure
+    consumed_crates: set[str] = set()
+    if "." in crates and crates["."]["in_workspace"]:
+        consumed_crates.add(".")
+    if "cli" in crates and crates["cli"]["in_workspace"]:
+        consumed_crates.add("cli")
+
+    # Collect non-test .blood source text per crate dir
+    crate_sources: dict[str, str] = {}
+    for rel_dir in cli_closure:
+        cdir = native_root if rel_dir == "." else native_root / rel_dir
+        chunks: list[str] = []
+        for bfile in sorted(cdir.glob("*.blood")):
+            if bfile.name == "package.blood" or _is_test_rel_path(bfile.name):
+                continue
+            try:
+                chunks.append(_strip_blood_comments(bfile.read_text(encoding="utf-8", errors="ignore")))
+            except OSError:
+                continue
+        crate_sources[rel_dir] = "\n".join(chunks)
+
+    for rel_dir in cli_closure:
+        if rel_dir in {"cli", "."}:
+            continue
+        cname = crates[rel_dir]["crate_name"]
+        # Require an executable callsite (not bare `use <crate>`).
+        alt_ns = cname.replace("_", ".") if cname.startswith("fractalpus_") else cname
+        pat = re.compile(
+            rf"\b(?:{re.escape(cname)}|{re.escape(alt_ns)})\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\("
+            rf"|\b{re.escape(cname.removeprefix('fractalpus_'))}_self_check\s*\("
+        )
+        for caller_dir in cli_closure:
+            if rel_dir not in crates[caller_dir]["dep_dirs"]:
+                continue
+            if pat.search(crate_sources.get(caller_dir, "")):
+                consumed_crates.add(rel_dir)
+                break
+
+    return {
+        "crates": crates,
+        "members": members,
+        "cli_closure": cli_closure,
+        "consumed_crates": consumed_crates,
+    }
+
+
+def _build_python_graph(
+    repo_root: Path,
+    *,
+    target_organs_hint: set[str] | None = None,
+) -> dict[str, Any]:
+    active_hooks = parse_active_hooks_from_json(repo_root)
+    py_organs: dict[str, str] = {}  # module_id -> rel_path
+    all_nodes: set[str] = set()
+    rel_paths: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    parse_errors: list[dict[str, str]] = []
+
+    for sub in ("fractalpus", "hooks", "scripts"):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            rel = py_file.relative_to(repo_root).as_posix()
+            if _is_test_rel_path(rel):
+                continue
+            mod_id = _path_to_module_id(rel)
+            if not mod_id:
+                continue
+            all_nodes.add(mod_id)
+            rel_paths[mod_id] = rel
+            if sub == "fractalpus":
+                py_organs[mod_id] = rel
+            try:
+                sources[mod_id] = py_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                parse_errors.append({"file": rel, "error": str(exc)})
+
+    entrypoint_roots: set[str] = set()
+    for mod_id, rel in rel_paths.items():
+        if rel in active_hooks or rel in _KNOWN_LIVE_ENTRYPOINTS or rel.endswith("/__main__.py"):
+            entrypoint_roots.add(mod_id)
+
+    # Sound demand-driven AST parsing in diff_gate mode: only parse files whose
+    # text can possibly import or register modules on a backward path from targets.
+    trees: dict[str, ast.Module] = {}
+    graph: dict[str, set[str]] = defaultdict(set)
+    reverse_consumers: dict[str, set[str]] = defaultdict(set)
+    bindings_by_consumer: dict[str, dict[str, list[tuple[str, str | None]]]] = {}
+    registered_cells: set[str] = set()
+
+    def _parse_and_link(mod_id: str) -> None:
+        if mod_id in trees:
+            return
+        src = sources.get(mod_id)
+        if src is None:
+            return
+        rel = rel_paths[mod_id]
+        try:
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError as exc:
+            parse_errors.append({"file": rel, "error": str(exc)})
+            return
+        trees[mod_id] = tree
+        pkg = _module_package(rel, mod_id)
+        if not Path(rel).name.startswith("_"):
+            reg_parent = _declares_cell_registration(tree, pkg)
+            if reg_parent:
+                graph[reg_parent].add(mod_id)
+                reverse_consumers[mod_id].add(reg_parent)
+                registered_cells.add(mod_id)
+        if rel.endswith("/__init__.py") and "discover_cell_names" in src and '.glob("*.py")' in src:
+            prefix = mod_id + "."
+            for sib_id, sib_rel in py_organs.items():
+                if sib_id.startswith(prefix) and "." not in sib_id[len(prefix) :]:
+                    if not Path(sib_rel).name.startswith("_"):
+                        graph[mod_id].add(sib_id)
+                        reverse_consumers[sib_id].add(mod_id)
+                        registered_cells.add(sib_id)
+        edges, bindings = _extract_runtime_import_bindings(
+            tree, package=pkg, known_modules=all_nodes
+        )
+        edges.discard(mod_id)
+        if edges:
+            graph[mod_id].update(edges)
+            for tgt in edges:
+                reverse_consumers[tgt].add(mod_id)
+        bindings_by_consumer[mod_id] = bindings
+
+    if target_organs_hint is not None:
+        # Backward sound-superset expansion from target organs to live entrypoints.
+        expanded: set[str] = set()
+        frontier: deque[str] = deque(sorted(target_organs_hint & all_nodes))
+        for m in list(frontier):
+            _parse_and_link(m)
+            for parent_reg in reverse_consumers.get(m, ()):
+                if parent_reg not in expanded:
+                    frontier.append(parent_reg)
+        while frontier:
+            tgt = frontier.popleft()
+            if tgt in expanded:
+                continue
+            expanded.add(tgt)
+            if tgt in entrypoint_roots:
+                continue
+            tgt_parts = tgt.split(".")
+            stem = tgt_parts[-1]
+            parent_pkg = ".".join(tgt_parts[:-1]) if len(tgt_parts) > 1 else ""
+            parent_leaf = tgt_parts[-2] if len(tgt_parts) > 1 else ""
+            rel_scope_prefix = ".".join(tgt_parts[:2]) if len(tgt_parts) >= 3 else parent_pkg
+            if parent_pkg in all_nodes and parent_pkg not in trees:
+                _parse_and_link(parent_pkg)
+                if tgt in graph.get(parent_pkg, ()) and parent_pkg not in expanded:
+                    frontier.append(parent_pkg)
+            for cand_id, cand_src in sources.items():
+                if cand_id == tgt or cand_id in trees:
+                    continue
+                if stem not in cand_src:
+                    continue
+                is_abs_cand = (not parent_leaf) or (parent_leaf in cand_src)
+                is_rel_cand = (
+                    bool(rel_scope_prefix)
+                    and (cand_id == rel_scope_prefix or cand_id.startswith(rel_scope_prefix + "."))
+                    and "from ." in cand_src
+                )
+                if not (is_abs_cand or is_rel_cand):
+                    continue
+                _parse_and_link(cand_id)
+                if tgt in graph.get(cand_id, ()) and cand_id not in expanded:
+                    frontier.append(cand_id)
+            for consumer in list(reverse_consumers.get(tgt, ())):
+                if consumer not in expanded:
+                    frontier.append(consumer)
+    else:
+        for mod_id in sorted(sources):
+            _parse_and_link(mod_id)
+
+    # BFS reachability from live entrypoint roots
+    reachable_from: dict[str, set[str]] = defaultdict(set)
+    for root in sorted(entrypoint_roots):
+        if root not in graph and root not in trees and target_organs_hint is not None:
+            continue
+        visited = {root}
+        q: deque[str] = deque([root])
+        while q:
+            cur = q.popleft()
+            reachable_from[cur].add(root)
+            for nxt in graph.get(cur, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+
+    return {
+        "py_organs": py_organs,
+        "entrypoint_roots": entrypoint_roots,
+        "reachable_from": {k: sorted(v) for k, v in reachable_from.items()},
+        "reverse_consumers": reverse_consumers,
+        "bindings_by_consumer": bindings_by_consumer,
+        "registered_cells": registered_cells,
+        "trees": trees,
+        "rel_paths": rel_paths,
+        "sources": sources,
+        "parse_errors": parse_errors,
+    }
+
+
+def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> bool:
+    if mod_id in py_graph["entrypoint_roots"] or mod_id in py_graph["registered_cells"]:
+        return True
+    reachable = py_graph["reachable_from"]
+    reverse_consumers = py_graph["reverse_consumers"]
+    bindings_by_consumer = py_graph["bindings_by_consumer"]
+    trees = py_graph["trees"]
+    rel_paths = py_graph["rel_paths"]
+
+    # Walk direct consumers and trace through package __init__.py re-exports.
+    queue: deque[str] = deque([mod_id])
+    seen: set[str] = {mod_id}
+    while queue:
+        target = queue.popleft()
+        for consumer in reverse_consumers.get(target, ()):
+            if consumer not in reachable:
+                continue
+            tree = trees.get(consumer)
+            if tree is None:
+                continue
+            if _consumer_uses_target(tree, target, bindings_by_consumer.get(consumer, {})):
+                return True
+            # Package __init__.py re-export bridge
+            if rel_paths.get(consumer, "").endswith("/__init__.py") and consumer not in seen:
+                seen.add(consumer)
+                queue.append(consumer)
+    return False
+
+
+def _is_nontrivial_assert(node: ast.Assert) -> bool:
+    test = node.test
+    if isinstance(test, ast.Constant):
+        return False
+    # Reject bare `assert mod is not None` when mod is only an imported module name.
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.IsNot)
+        and isinstance(test.left, ast.Name)
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        return False
+    return True
+
+
+def _test_has_behavioral_assertion(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and _is_nontrivial_assert(node):
+            return True
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+            if name in {"raises", "assertEqual", "assertIn", "assertNotEqual"}:
+                return True
+    return False
+
+
+def _test_invokes_entrypoint_ast(
+    tree: ast.Module,
+    target_modules: set[str],
+    target_paths: set[str],
+) -> bool:
+    """AST-only check: test must import+call an entrypoint/consumer OR execute it via subprocess/CLI."""
+    imported_locals: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in target_modules:
+                    imported_locals[alias.asname or alias.name.split(".", 1)[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    if node.module in target_modules:
+                        imported_locals["*"] = node.module
+                    continue
+                full = f"{node.module}.{alias.name}"
+                if full in target_modules:
+                    imported_locals[alias.asname or alias.name] = full
+                elif node.module in target_modules:
+                    imported_locals[alias.asname or alias.name] = node.module
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # 1) Direct call to an imported entrypoint/consumer symbol or attribute (`session_start.main(...)`)
+        root_name: str | None = None
+        cur: ast.AST = func
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            root_name = cur.id
+        if root_name and root_name in imported_locals:
+            return True
+        # 2) Subprocess / CLI / dynamic invocation referencing entrypoint path or module in call args
+        str_args = [
+            sub.value
+            for arg in (*node.args, *(kw.value for kw in node.keywords))
+            for sub in ast.walk(arg)
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+        ]
+        if any(
+            any(tok in s.replace("\\", "/") for tok in (*target_modules, *target_paths))
+            for s in str_args
+        ):
+            return True
+    return False
+
+
+def _check_python_live_entrypoint_test(
+    repo_root: Path,
+    mod_id: str,
+    entrypoints: list[str],
+    consumers: set[str],
+    candidate_test_paths: list[str],
+) -> bool:
+    """RULE 3 + Pillar 6: Verify at least one test invokes a live entrypoint with assertions (AST-only)."""
+    target_modules: set[str] = {ep for ep in (*entrypoints, *consumers) if ep != mod_id}
+    if mod_id in entrypoints:
+        target_modules.add(mod_id)
+    target_paths: set[str] = {m.replace(".", "/") + ".py" for m in target_modules}
+
+    for rel in candidate_test_paths:
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        try:
+            src = full.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+        if not _test_has_behavioral_assertion(tree):
+            continue
+        if _test_invokes_entrypoint_ast(tree, target_modules, target_paths):
+            return True
+    return False
+
+
+def _check_blood_live_entrypoint_test(
+    repo_root: Path,
+    crate_name: str,
+    rel_dir: str,
+    candidate_blood_tests: list[str],
+) -> bool:
+    alt_ns = crate_name.replace("_", ".") if crate_name.startswith("fractalpus_") else crate_name
+    call_pat = re.compile(
+        rf"\b(?:{re.escape(crate_name)}|{re.escape(alt_ns)})\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\("
+        rf"|\b(?:route_args|run_cli_args|run_cli)\s*\("
+    )
+    for rel in candidate_blood_tests:
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        src = _strip_blood_comments(full.read_text(encoding="utf-8", errors="ignore"))
+        if not _BLOOD_TEST_FN_RE.search(src):
+            continue
+        if call_pat.search(src) and (
+            crate_name in src
+            or alt_ns in src
+            or rel.startswith(f"fractalpus-native/{rel_dir}/")
+        ):
+            return True
+    return False
+
+
+def _git_changed_files(repo_root: Path, diff_base: str) -> tuple[dict[str, str], str | None]:
+    """Return ({rel_path: status 'A'|'M'|...}, error_or_None) across base...HEAD + working tree."""
+    status_map: dict[str, str] = {}
+
+    def _run_git(args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    proc = _run_git(["diff", "--name-status", f"{diff_base}...HEAD"])
+    if proc is None:
+        return {}, "git executable unavailable"
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return {}, msg[0] if msg else f"git diff failed for {diff_base}"
+
+    def _parse_name_status(output: str) -> None:
+        for line in output.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            code = parts[0].strip()
+            path = _norm_path(parts[-1].strip())
+            if code.startswith("D"):
+                status_map.pop(path, None)
+            elif code.startswith("A"):
+                status_map[path] = "A"
+            elif path not in status_map:
+                status_map[path] = "M"
+
+    _parse_name_status(proc.stdout)
+    for extra in (["diff", "--name-status", "--cached"], ["diff", "--name-status"]):
+        p2 = _run_git(extra)
+        if p2 is None:
+            return {}, f"git {' '.join(extra)} unavailable"
+        if p2.returncode != 0:
+            msg = (p2.stderr or p2.stdout or "").strip().splitlines()
+            return {}, msg[0] if msg else f"git {' '.join(extra)} failed"
+        _parse_name_status(p2.stdout)
+
+    untracked = _run_git(["ls-files", "--others", "--exclude-standard"])
+    if untracked is None:
+        return {}, "git ls-files unavailable"
+    if untracked.returncode != 0:
+        msg = (untracked.stderr or untracked.stdout or "").strip().splitlines()
+        return {}, msg[0] if msg else "git ls-files failed"
+    for raw in untracked.stdout.splitlines():
+        p = _norm_path(raw.strip())
+        if p:
+            status_map[p] = "A"
+
+    return status_map, None
+
+
+def _discover_removed_wiring_targets(
+    repo_root: Path,
+    diff_base: str,
+    changed_status: dict[str, str],
+) -> tuple[set[str], set[str]]:
+    """Detect existing Python organs or Blood crates whose wiring was removed in this diff."""
+    py_recheck: set[str] = set()
+    blood_recheck: set[str] = set()
+
+    def _run_git(args: list[str]) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            return proc.stdout if proc.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    # 1) Removed Python imports or hooks.json entries across committed + staged + unstaged diffs.
+    py_or_hook_changed = any(
+        p == "hooks.json" or p.endswith(".py") for p in changed_status
+    )
+    if py_or_hook_changed:
+        diff_chunks = [
+            _run_git(["diff", "--unified=0", f"{diff_base}...HEAD", "--", "*.py", "hooks.json"]),
+            _run_git(["diff", "--unified=0", "--cached", "--", "*.py", "hooks.json"]),
+            _run_git(["diff", "--unified=0", "--", "*.py", "hooks.json"]),
+        ]
+        removed_hooks: set[str] = set()
+        imp_re = re.compile(
+            r"\b(?:from|import)\s+(fractalpus(?:\.[A-Za-z_][A-Za-z0-9_]*)+)"
+            r"|import_module\s*\(\s*['\"](fractalpus(?:\.[A-Za-z_][A-Za-z0-9_]*)+)['\"]"
+        )
+        for chunk in diff_chunks:
+            for line in chunk.splitlines():
+                if not line.startswith("-") or line.startswith("---"):
+                    continue
+                body = line[1:]
+                for m in imp_re.finditer(body):
+                    mod = m.group(1) or m.group(2)
+                    if mod:
+                        py_recheck.add(mod)
+                for hm in _HOOK_PY_PATH_RE.finditer(body.replace("\\", "/")):
+                    removed_hooks.add(_norm_path(hm.group(1)))
+        for hook_rel in removed_hooks:
+            hook_path = repo_root / hook_rel
+            if hook_path.is_file():
+                try:
+                    hsrc = hook_path.read_text(encoding="utf-8", errors="ignore")
+                    for m in imp_re.finditer(hsrc):
+                        mod = m.group(1) or m.group(2)
+                        if mod:
+                            py_recheck.add(mod)
+                except OSError:
+                    pass
+
+    # 2) Blood manifests/CLI edits: compare base workspace.blood & cli/package.blood vs HEAD.
+    blood_wiring_touched = any(
+        p == "fractalpus-native/workspace.blood"
+        or p.startswith("fractalpus-native/cli/")
+        or p.endswith("/package.blood")
+        for p in changed_status
+    )
+    if blood_wiring_touched:
+        base_ws = _strip_blood_comments(_run_git(["show", f"{diff_base}:fractalpus-native/workspace.blood"]))
+        m = _BLOOD_MEMBERS_RE.search(base_ws)
+        if m:
+            for raw_member in _BLOOD_QUOTED_RE.findall(m.group(1)):
+                norm = _norm_path(raw_member)
+                blood_recheck.add("." if norm in {"", "."} else norm)
+        base_cli_pkg = _strip_blood_comments(
+            _run_git(["show", f"{diff_base}:fractalpus-native/cli/package.blood"])
+        )
+        for _dep_name, dep_path in _BLOOD_DEP_PATH_RE.findall(base_cli_pkg):
+            rel_dir = _norm_path(dep_path.removeprefix("../"))
+            if rel_dir:
+                blood_recheck.add(rel_dir)
+
+    return py_recheck, blood_recheck
+
+
+def _read_invoked_counts(repo_root: Path) -> dict[str, int]:
+    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
+    counts: dict[str, int] = defaultdict(int)
+    if not ledger_path.is_file():
+        return counts
+    try:
+        with ledger_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                prov = ev.get("provenance")
+                if isinstance(prov, str) and prov in {"dry_run", "synthetic_test"}:
+                    continue
+                state = str(ev.get("state") or ev.get("event_type") or "").lower()
+                if state in {"invoked", "executed"}:
+                    oid = str(ev.get("organ_id") or ev.get("capability_id") or "").strip()
+                    if oid:
+                        counts[oid] += 1
+    except OSError:
+        return counts
+    return counts
+
+
+def _emit_gate_ledger_receipt(
+    repo_root: Path,
+    *,
+    passed: bool,
+    violations_blocked: int,
+    mode: str,
+    latency_ms: float,
+) -> None:
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        record_organ_activation(
+            "organ:must_be_wired_gate",
+            phase="ci_gate",
+            invoked=True,
+            effective=True,
+            latency_ms=latency_ms,
+            detail={
+                "mode": mode,
+                "passed": passed,
+                "violations_blocked": violations_blocked,
+            },
+            ops_dir=ops_dir,
+            kind="ci_gate",
+        )
+        return
+    except Exception:
+        pass
+    # Pure-stdlib fallback (python -I / PYTHONPATH="" safe)
+    try:
+        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        exec_id = uuid.uuid4().hex
+        base = {
+            "schema_version": "1.0",
+            "execution_id": exec_id,
+            "capability_id": "organ:must_be_wired_gate",
+            "organ_id": "organ:must_be_wired_gate",
+            "kind": "ci_gate",
+            "phase": "ci_gate",
+            "ts_utc": ts,
+            "timestamp_utc": ts,
+            "provenance": "live_execution",
+            "latency_ms": round(latency_ms, 3),
+            "tokens_saved_est": 0,
+            "cost_usd_saved": 0.0,
+            "detail": {
+                "mode": mode,
+                "passed": passed,
+                "violations_blocked": violations_blocked,
+            },
+        }
+        rows = [
+            {**base, "event_id": uuid.uuid4().hex, "event_type": "invoked", "state": "invoked"},
+            {**base, "event_id": uuid.uuid4().hex, "event_type": "effective", "state": "effective"},
+        ]
+        with (ops_dir / "capability_ledger.jsonl").open("a", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    except OSError:
+        return
+
+
+def audit_organ_wiring(
+    repo_root: Path,
+    *,
+    diff_base: str | None = None,
+    full_audit: bool = False,
+    today: date | None = None,
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Run fail-closed Must-Be-Wired wiring audit (diff-scoped or full-repo)."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve()
+    today_date = today or datetime.now(timezone.utc).date()
+    mode = "full_audit" if full_audit or not diff_base else "diff_gate"
+
+    changed_status: dict[str, str] = {}
+    diff_error: str | None = None
+    if mode == "diff_gate" and diff_base:
+        changed_status, diff_error = _git_changed_files(root, diff_base)
+
+    target_hint: set[str] | None = None
+    recheck_py_organs: set[str] = set()
+    recheck_blood_dirs: set[str] = set()
+    has_blood_changes = True
+    if mode == "diff_gate":
+        if diff_base and not diff_error:
+            recheck_py_organs, recheck_blood_dirs = _discover_removed_wiring_targets(
+                root, diff_base, changed_status
+            )
+        changed_py_organs = {
+            _path_to_module_id(rel)
+            for rel in changed_status
+            if rel.startswith("fractalpus/")
+            and rel.endswith(".py")
+            and not _is_test_rel_path(rel)
+            and _is_static_exempt_python(rel) is None
+        }
+        changed_py_organs.discard("")
+        target_hint = changed_py_organs | recheck_py_organs
+        has_blood_changes = bool(recheck_blood_dirs) or any(
+            rel.startswith("fractalpus-native/") and not _is_test_rel_path(rel)
+            for rel in changed_status
+        )
+
+    py_graph = (
+        _build_python_graph(root, target_organs_hint=target_hint)
+        if (target_hint is None or target_hint)
+        else {
+            "py_organs": {},
+            "entrypoint_roots": set(),
+            "reachable_from": {},
+            "reverse_consumers": defaultdict(set),
+            "bindings_by_consumer": {},
+            "registered_cells": set(),
+            "trees": {},
+            "rel_paths": {},
+            "sources": {},
+            "parse_errors": [],
+        }
+    )
+    blood = (
+        discover_blood_workspace(root)
+        if has_blood_changes
+        else {"crates": {}, "members": set(), "cli_closure": set(), "consumed_crates": set()}
+    )
+    invoked_counts = _read_invoked_counts(root) if (mode == "full_audit" or target_hint or has_blood_changes) else {}
+
+    findings: list[dict[str, Any]] = []
+    exemptions: list[dict[str, Any]] = []
+    organs_report: list[dict[str, Any]] = []
+
+    if diff_error:
+        findings.append(
+            {
+                "rule": "diff_base_unavailable",
+                "file": "",
+                "line": 0,
+                "message": f"Fail-closed: unable to compute git diff against {diff_base!r}: {diff_error}",
+                "remediation": "Ensure git ref exists (e.g. git fetch origin main) or pass a valid --diff-base.",
+            }
+        )
+
+    # Determine in-scope Python organs & scan files
+    py_organs: dict[str, str] = py_graph["py_organs"]
+    if mode == "diff_gate":
+        target_py_organs = {
+            mod_id: rel
+            for mod_id, rel in py_organs.items()
+            if rel in changed_status or mod_id in recheck_py_organs
+        }
+        rule24_files = [
+            rel
+            for rel in sorted(changed_status)
+            if rel.endswith(".py")
+            and not _is_test_rel_path(rel)
+            and (rel.startswith("hooks/") or rel.startswith("scripts/") or rel.startswith("fractalpus/"))
+        ]
+        candidate_py_tests = [
+            rel for rel in sorted(changed_status) if rel.startswith("tests/") and rel.endswith(".py")
+        ]
+        candidate_blood_tests = [
+            rel
+            for rel in sorted(changed_status)
+            if rel.startswith("fractalpus-native/") and _is_test_rel_path(rel) and rel.endswith(".blood")
+        ]
+    else:
+        target_py_organs = dict(py_organs)
+        rule24_files = sorted(py_graph["rel_paths"].values())
+        tests_dir = root / "tests"
+        candidate_py_tests = (
+            [p.relative_to(root).as_posix() for p in sorted(tests_dir.rglob("*.py")) if "__pycache__" not in p.parts]
+            if tests_dir.is_dir()
+            else []
+        )
+        native_dir = root / "fractalpus-native"
+        candidate_blood_tests = (
+            [
+                p.relative_to(root).as_posix()
+                for p in sorted(native_dir.rglob("*_tests.blood"))
+                if not any(part in _EXCLUDED_BLOOD_DIRS for part in p.parts)
+            ]
+            if native_dir.is_dir()
+            else []
+        )
+
+    # Evaluate Python organs (RULE 1 + Pillar 6 + RULE 3)
+    for mod_id, rel in sorted(target_py_organs.items()):
+        static_ex = _is_static_exempt_python(rel)
+        if static_ex:
+            exemptions.append({"organ_id": mod_id, "file": rel, "reason": static_ex})
+            continue
+
+        src = py_graph["sources"].get(mod_id, "")
+        ex = parse_wiring_exemption(src, today_date)
+        if ex:
+            if ex["status"] == "valid":
+                exemptions.append({"organ_id": mod_id, "file": rel, **ex})
+                continue
+            rule = "expired_wiring_exemption" if ex["status"] == "expired" else "malformed_wiring_exemption"
+            findings.append(
+                {
+                    "rule": rule,
+                    "file": rel,
+                    "line": ex["line"],
+                    "organ_id": mod_id,
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Expired # wiring-exempt (expiry={ex['expiry']} < {ex['today']})."
+                        if ex["status"] == "expired"
+                        else "Malformed # wiring-exempt comment; required format: # wiring-exempt: reason=<...> expiry=YYYY-MM-DD."
+                    ),
+                    "remediation": "Wire the organ into a default-ON live entrypoint with real downstream consumption.",
+                }
+            )
+            continue
+
+        entrypoints = py_graph["reachable_from"].get(mod_id, [])
+        wired = bool(entrypoints)
+        consumed = _has_real_downstream_consumption(mod_id, py_graph) if wired else False
+        invoked = invoked_counts.get(mod_id, 0) + invoked_counts.get(f"organ:{Path(rel).stem}", 0)
+        classification = (
+            "ACTIVE"
+            if invoked > 0
+            else ("UNREALIZED_POTENTIAL" if wired else "INTEGRATION_GAP")
+        )
+        organs_report.append(
+            {
+                "organ_id": mod_id,
+                "layer": "python",
+                "file": rel,
+                "wired": wired,
+                "consumed": consumed,
+                "reachable_from": entrypoints,
+                "invoked": invoked,
+                "classification": classification,
+                "compost_eligible": False,
+            }
+        )
+
+        if not wired:
+            findings.append(
+                {
+                    "rule": "unwired_organ",
+                    "file": rel,
+                    "line": 1,
+                    "organ_id": mod_id,
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Organ {mod_id!r} is not statically reachable from any live non-test entrypoint "
+                        "(INTEGRATION_GAP — never compost/delete on invoked==0)."
+                    ),
+                    "remediation": "Wire into hooks.json, fractalpus/bus, fractalpus/cli+commands, mcp_server, autopilot, consolidation, or bootstrap.",
+                }
+            )
+        elif not consumed:
+            findings.append(
+                {
+                    "rule": "static_import_theater",
+                    "file": rel,
+                    "line": 1,
+                    "organ_id": mod_id,
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Organ {mod_id!r} is statically imported from {entrypoints} but has no real "
+                        "downstream consumption (unused import, TYPE_CHECKING-only, or discarded swallowed call)."
+                    ),
+                    "remediation": "Consume its return value or alter downstream state at a real live callsite.",
+                }
+            )
+
+        # RULE 3: Newly added organs require a live-entrypoint behavioral test.
+        if mode == "diff_gate" and changed_status.get(rel) == "A" and wired:
+            consumers = py_graph["reverse_consumers"].get(mod_id, set())
+            if not _check_python_live_entrypoint_test(
+                root, mod_id, entrypoints, consumers, candidate_py_tests
+            ):
+                findings.append(
+                    {
+                        "rule": "missing_live_entrypoint_test",
+                        "file": rel,
+                        "line": 1,
+                        "organ_id": mod_id,
+                        "classification": "INTEGRATION_GAP",
+                        "message": (
+                            f"New organ {mod_id!r} has no diff-touched test under tests/ invoking its "
+                            f"live entrypoint ({entrypoints}) with behavioral assertions."
+                        ),
+                        "remediation": "Add a test under tests/ that invokes the live entrypoint/consumer and asserts downstream behavior.",
+                    }
+                )
+
+    # Evaluate Blood native crates (RULE 1 + Pillar 6 + RULE 3)
+    crates = blood["crates"]
+    for rel_dir, info in sorted(crates.items()):
+        pkg_rel = info["rel_path"]
+        prefix = "fractalpus-native/" if rel_dir == "." else f"fractalpus-native/{rel_dir}/"
+        if mode == "diff_gate":
+            touched_paths = [
+                p
+                for p in changed_status
+                if p == pkg_rel or (rel_dir != "." and p.startswith(prefix) and not _is_test_rel_path(p))
+            ]
+            if not touched_paths and rel_dir not in recheck_blood_dirs:
+                continue
+            is_new_crate = changed_status.get(pkg_rel) == "A"
+        else:
+            is_new_crate = False
+
+        wired = bool(info["in_workspace"] and (rel_dir in blood["cli_closure"] or rel_dir == "."))
+        consumed = rel_dir in blood["consumed_crates"]
+        invoked = invoked_counts.get(info["organ_id"], 0) + invoked_counts.get(info["crate_name"], 0)
+        classification = (
+            "ACTIVE"
+            if invoked > 0
+            else ("UNREALIZED_POTENTIAL" if wired else "INTEGRATION_GAP")
+        )
+        organs_report.append(
+            {
+                "organ_id": info["organ_id"],
+                "layer": "blood_native",
+                "file": pkg_rel,
+                "wired": wired,
+                "consumed": consumed,
+                "in_workspace": info["in_workspace"],
+                "in_cli_closure": rel_dir in blood["cli_closure"],
+                "invoked": invoked,
+                "classification": classification,
+                "compost_eligible": False,
+            }
+        )
+        if not wired:
+            findings.append(
+                {
+                    "rule": "unwired_blood_crate",
+                    "file": pkg_rel,
+                    "line": 1,
+                    "organ_id": info["organ_id"],
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Blood crate {info['crate_name']!r} is not wired in both "
+                        "fractalpus-native/workspace.blood and cli/package.blood dependency closure."
+                    ),
+                    "remediation": "Add crate to workspace.blood members[] and depend/dispatch from cli/package.blood + cli/main.blood.",
+                }
+            )
+        elif not consumed:
+            findings.append(
+                {
+                    "rule": "static_import_theater",
+                    "file": pkg_rel,
+                    "line": 1,
+                    "organ_id": info["organ_id"],
+                    "classification": "INTEGRATION_GAP",
+                    "message": (
+                        f"Blood crate {info['crate_name']!r} is listed in package.blood deps "
+                        "but never invoked in non-test consumer .blood source."
+                    ),
+                    "remediation": "Dispatch or invoke the crate from cli/main.blood or its consuming crate.",
+                }
+            )
+        if is_new_crate and wired:
+            if not _check_blood_live_entrypoint_test(
+                root, info["crate_name"], rel_dir, candidate_blood_tests
+            ):
+                findings.append(
+                    {
+                        "rule": "missing_live_entrypoint_test",
+                        "file": pkg_rel,
+                        "line": 1,
+                        "organ_id": info["organ_id"],
+                        "classification": "INTEGRATION_GAP",
+                        "message": (
+                            f"New Blood crate {info['crate_name']!r} has no diff-touched *_tests.blood "
+                            "exercising it."
+                        ),
+                        "remediation": "Add a *_tests.blood test exercising the crate entrypoint/dispatch.",
+                    }
+                )
+
+    # RULE 2 + RULE 4 across in-scope Python files
+    extra_parse_errors: list[dict[str, str]] = []
+    for rel in rule24_files:
+        full = root / rel
+        if not full.is_file():
+            continue
+        try:
+            src = full.read_text(encoding="utf-8")
+            findings.extend(scan_sys_modules_dead_wiring(src, rel))
+            findings.extend(scan_ledger_provenance(src, rel))
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            extra_parse_errors.append({"file": rel, "error": str(exc)})
+
+    findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
+    parse_errors = (
+        [e for e in py_graph["parse_errors"] if e["file"] in changed_status]
+        if mode == "diff_gate"
+        else list(py_graph["parse_errors"])
+    )
+    seen_parse_files = {e["file"] for e in parse_errors}
+    for err in extra_parse_errors:
+        if err["file"] not in seen_parse_files:
+            parse_errors.append(err)
+            seen_parse_files.add(err["file"])
+    passed = not findings and not parse_errors
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    if emit_ledger:
+        _emit_gate_ledger_receipt(
+            root,
+            passed=passed,
+            violations_blocked=len(findings),
+            mode=mode,
+            latency_ms=latency_ms,
+        )
+
+    counts = {
+        "organs_checked": len(organs_report),
+        "wired_and_consumed": sum(1 for o in organs_report if o["wired"] and o["consumed"]),
+        "integration_gaps": sum(1 for o in organs_report if o["classification"] == "INTEGRATION_GAP"),
+        "unrealized_potential": sum(
+            1 for o in organs_report if o["classification"] == "UNREALIZED_POTENTIAL"
+        ),
+        "active": sum(1 for o in organs_report if o["classification"] == "ACTIVE"),
+        "exemptions": len(exemptions),
+        "findings": len(findings),
+        "parse_errors": len(parse_errors),
+    }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "diff_base": diff_base if mode == "diff_gate" else None,
+        "repo_root": str(root),
+        "passed": passed,
+        "latency_ms": round(latency_ms, 2),
+        "counts": counts,
+        "findings": findings,
+        "parse_errors": parse_errors,
+        "exemptions": exemptions,
+        "organs": organs_report,
+    }
+
+
+def _format_text(report: dict[str, Any]) -> str:
+    c = report["counts"]
+    status = "OK" if report["passed"] else "FAIL"
+    lines = [
+        (
+            f"{status} [{report['mode']}]: checked={c['organs_checked']} "
+            f"wired={c['wired_and_consumed']} gaps={c['integration_gaps']} "
+            f"unrealized={c['unrealized_potential']} findings={c['findings']} "
+            f"({report['latency_ms']:.1f}ms)"
+        )
+    ]
+    for item in report["findings"]:
+        lines.append(f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}")
+    for err in report["parse_errors"]:
+        lines.append(f"  [parse_error] {err['file']} - {err['error']}")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fail-closed Must-Be-Wired CI gate & Blood-aware organ wiring auditor."
+    )
+    parser.add_argument("--repo-root", default=".", help="Repository root path.")
+    parser.add_argument("--diff-base", default=None, help="Git ref for diff-scoped PR gate.")
+    parser.add_argument("--full-audit", action="store_true", help="Run repo-wide organ wiring census.")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 on any finding or parse error.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+    parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+    parser.add_argument("--today", default=None, help="Override UTC date (YYYY-MM-DD) for expiry tests.")
+    parser.add_argument("--no-ledger", action="store_true", help="Skip emitting capability_ledger.jsonl receipt.")
+    args = parser.parse_args(argv)
+
+    today_val = date.fromisoformat(args.today) if args.today else None
+    report = audit_organ_wiring(
+        Path(args.repo_root),
+        diff_base=args.diff_base,
+        full_audit=args.full_audit,
+        today=today_val,
+        emit_ledger=not args.no_ledger,
+    )
+    if args.as_json or args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(_format_text(report))
+    if args.strict and not report["passed"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

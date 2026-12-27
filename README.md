@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 3.9.8" src="https://img.shields.io/badge/version-3.9.8-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 4.0.0" src="https://img.shields.io/badge/version-4.0.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+ and Native Blood" src="https://img.shields.io/badge/runtime-Python%203.10%2B%20%2B%20Blood-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -43,7 +43,7 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.8/fractalpus-3.9.8-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v4.0.0/fractalpus-4.0.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --auto              # <3s stack-aware repo profiling + lockfile
 fractalpus status                   # 277ms live org state & shift health
@@ -61,11 +61,11 @@ fractalpus capabilities --verify-live
 
 <a id="whats-live"></a>
 <!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:START -->
-## What's Live in v3.9.8
+## What's Live in v4.0.0
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
-| **Unified `14`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |
+| **Unified `16`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |
 | **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |
 | **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |
 | **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |
@@ -101,23 +101,24 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v3.9.8` | `pyproject.toml` |
+| **Version** | `v4.0.0` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `88` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `19` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `70` | `scripts/*.py` |
-| **Core Python Modules** | `651` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `14` | `fractalpus-native/*/package.blood` |
+| **Live Scripts** | `72` | `scripts/*.py` |
+| **Core Python Modules** | `657` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `16` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
-| **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
-| **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
+| **Model Defaults (Rev 40)** | L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
+| **Shift Budgets (Turns)** | L0 `120/150` · L1–L3 `60/75` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills · 14 Blood crates)</summary>
+<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills · 16 Blood crates)</summary>
 
-- **Native Blood Crates (14):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `kernel` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `quality_gates` · `smartscripts` · `wire_mesh`
+- **Native Blood Crates (16):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `quality_gates` · `smartscripts`
+  `sys_ffi` · `wire_mesh`
 - **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
 - **Skills (19):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer`
   `/research-plan` · `/rsi-loop` · `/shift-handoff` · `/upgrade`

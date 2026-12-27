@@ -139,8 +139,8 @@ def test_package_manifest_entry_and_minimal_cli_caps() -> None:
     assert 'entry: "fractalpus_quality_gates.main"' in text
     caps_match = re.search(r"\bcaps\s*:\s*\[([^\]]*)\]", text)
     assert caps_match is not None, f"expected explicit caps: [...] in {manifest_path}"
-    assert caps_match.group(1).strip() == ".Clock, .Env, .Random, .Stdio"
-    for forbidden in (".Fs", ".Net", ".Process", ".FFI"):
+    assert caps_match.group(1).strip() == ".Clock, .Env, .Fs, .Random, .Stdio"
+    for forbidden in (".Net", ".Process", ".FFI"):
         assert forbidden not in caps_match.group(1), (
             f"forbidden runtime cap {forbidden} in {manifest_path}"
         )

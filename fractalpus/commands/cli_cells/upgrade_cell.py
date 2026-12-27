@@ -34,6 +34,18 @@ from fractalpus.commands.cli_cells.upgrade_github_cell import _cmd_upgrade_from_
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    if getattr(args, "local_main", False):
+        if getattr(args, "check", False):
+            msg = "--local-main cannot be combined with --check."
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"[local-upgrade] ERROR: {msg}", file=sys.stderr)
+            return 2
+        from fractalpus.local_self_upgrade import run_local_self_upgrade_cli
+
+        return int(run_local_self_upgrade_cli(args))
+
     default_plugins_fn = _lazy_install_helper(
         "_default_plugins_parent_dir",
         lambda: Path.home() / ".gemini" / "config" / "plugins",
@@ -444,6 +456,26 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | None = None) -> None:
         "--allow-downgrade",
         action="store_true",
         help="Allow `upgrade --latest` to install a release older than the currently installed version.",
+    )
+    p_upgrade.add_argument(
+        "--local-main",
+        action="store_true",
+        help="Run canary-shielded local self-upgrade directly from a verified local main checkout.",
+    )
+    p_upgrade.add_argument(
+        "--repo-root",
+        default=None,
+        help="Local repository checkout root for --local-main (defaults to --repo or cwd).",
+    )
+    p_upgrade.add_argument(
+        "--skip-native",
+        action="store_true",
+        help="Skip rebuilding/staging unified native Blood binary during --local-main.",
+    )
+    p_upgrade.add_argument(
+        "--rebuild-native",
+        action="store_true",
+        help="Force rebuilding and staging unified native Blood binary during --local-main.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

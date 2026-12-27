@@ -643,15 +643,25 @@ def test_launch_capability_events_honest_effective_for_worktree_pool_and_archite
     ac_inv = [r for r in rows if r["capability_id"] == "architect_cones" and r["state"] == "invoked"]
     ac_eff = [r for r in rows if r["capability_id"] == "architect_cones" and r["state"] == "effective"]
 
+    def _event_measured_benefit(row: dict[str, Any]) -> dict[str, Any]:
+        for container in (row.get("detail"), row.get("provenance"), row):
+            if isinstance(container, dict) and isinstance(container.get("measured_benefit"), dict):
+                return container["measured_benefit"]
+        return {}
+
     assert len(wp_inv) == 2
     assert len(wp_eff) == 1
-    assert wp_eff[0]["provenance"]["wave_id"] == "rev57-wave-launch"
-    assert wp_eff[0]["provenance"]["measured_benefit"]["saved_ms"] == 120.0
+    assert extract_wave_id(wp_eff[0]) == "rev57-wave-launch"
+    wp_prov = wp_eff[0].get("provenance")
+    assert wp_prov == "live_execution" or (isinstance(wp_prov, dict) and wp_prov.get("source") == "live_execution")
+    assert _event_measured_benefit(wp_eff[0]).get("saved_ms") == 120.0
 
     assert len(ac_inv) == 2
     assert len(ac_eff) == 1
-    assert ac_eff[0]["provenance"]["wave_id"] == "rev57-wave-launch"
-    assert ac_eff[0]["provenance"]["measured_benefit"]["collisions_prevented"] == 1
+    assert extract_wave_id(ac_eff[0]) == "rev57-wave-launch"
+    ac_prov = ac_eff[0].get("provenance")
+    assert ac_prov == "live_execution" or (isinstance(ac_prov, dict) and ac_prov.get("source") == "live_execution")
+    assert _event_measured_benefit(ac_eff[0]).get("collisions_prevented") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -714,50 +724,77 @@ def test_autophagy_exempts_bucket_a_prevention_guard_while_composting_productivi
 
     rows: list[dict[str, Any]] = []
     for wave in ("rev57-w1", "rev57-w2"):
+        for run_idx in (1, 2):
+            rows.append(
+                {
+                    "schema_version": "1.0",
+                    "execution_id": f"exec-oss-{wave}-{run_idx}",
+                    "capability_id": "oss_shield",
+                    "kind": "octopus_reflex",
+                    "state": "invoked",
+                    "provenance": "live_execution",
+                    "detail": {"wave_id": wave, "organ_role": "prevention_guard", "bucket": "A"},
+                }
+            )
+            rows.append(
+                {
+                    "schema_version": "1.0",
+                    "execution_id": f"exec-elegance-{wave}-{run_idx}",
+                    "capability_id": "elegance_gate",
+                    "kind": "octopus_reflex",
+                    "state": "invoked",
+                    "provenance": "live_execution",
+                    "detail": {
+                        "wave_id": wave,
+                        "organ_role": "productivity_organ",
+                        "comparative_evaluation": {
+                            "evaluated": True,
+                            "marginal_utility": -0.2,
+                            "redundant": True,
+                        },
+                    },
+                }
+            )
         rows.append(
             {
                 "schema_version": "1.0",
-                "execution_id": f"exec-oss-{wave}",
-                "capability_id": "oss_shield",
+                "execution_id": f"exec-unused-{wave}",
+                "capability_id": "unused_productivity_organ",
                 "kind": "octopus_reflex",
-                "state": "invoked",
-                "provenance": "live_execution",
-                "detail": {"wave_id": wave, "organ_role": "prevention_guard", "bucket": "A"},
-            }
-        )
-        rows.append(
-            {
-                "schema_version": "1.0",
-                "execution_id": f"exec-elegance-{wave}",
-                "capability_id": "elegance_gate",
-                "kind": "octopus_reflex",
-                "state": "invoked",
+                "state": "available",
                 "provenance": "live_execution",
                 "detail": {"wave_id": wave, "organ_role": "productivity_organ"},
             }
         )
     _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
 
-    # Runtime autophagy
+    # Runtime autophagy: Bucket-A guard protected, invoked==0 is integration_gap (never composted),
+    # fairly integrated + comparatively redundant productivity organ -> review_for_compost.
     rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
     assert rt["observation_waves_seen"] == 2
     assert rt["eligible_for_pruning"] is True
     compost_ids_rt = {c["capability_id"] for c in rt["compost_recommendations"]}
     assert "oss_shield" not in compost_ids_rt
+    assert "unused_productivity_organ" not in compost_ids_rt
     assert "elegance_gate" in compost_ids_rt
+    assert rt["organ_scores"]["unused_productivity_organ"]["status"] == "integration_gap"
+    assert rt["organ_scores"]["unused_productivity_organ"]["compost_candidate"] is False
+    assert rt["organ_scores"]["unused_productivity_organ"]["recommended_action"] == "diagnose_and_integrate"
     assert rt["organ_scores"]["oss_shield"]["organ_class"] == "prevention_guard"
     assert rt["organ_scores"]["oss_shield"]["status"] == "protected_prevention_guard"
     assert rt["organ_scores"]["oss_shield"]["compost_candidate"] is False
-    assert rt["organ_scores"]["oss_shield"]["eligible_exposure_count"] == 2
+    assert rt["organ_scores"]["oss_shield"]["eligible_exposure_count"] == 4
     assert "oss_shield" in rt["protected_prevention_guards"]
 
     # Consolidation autophagy
     cons = detect_borax_shelfware_organs(
         ops_dir,
         min_zero_effective_waves=2,
-        organ_ids=["oss_shield", "elegance_gate"],
+        organ_ids=["oss_shield", "elegance_gate", "unused_productivity_organ"],
     )
     assert "oss_shield" not in cons["compost_ids"]
+    assert "unused_productivity_organ" not in cons["compost_ids"]
+    assert "unused_productivity_organ" in cons["integration_gap_ids"]
     assert "elegance_gate" in cons["compost_ids"]
     protected = {p["organ_id"]: p for p in cons["protected_prevention_guards"]}
     assert "oss_shield" in protected
@@ -1193,8 +1230,10 @@ def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
     cons = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2, organ_ids=["no_prov_organ"])
     assert rt["organ_scores"]["no_prov_organ"]["effective"] == 0
     assert rt["organ_scores"]["no_prov_organ"]["ms_saved"] == 0.0
-    assert rt["organ_scores"]["no_prov_organ"]["compost_candidate"] is True
-    assert "no_prov_organ" in cons["compost_ids"]
+    assert rt["organ_scores"]["no_prov_organ"]["status"] == "active_low_effect"
+    assert rt["organ_scores"]["no_prov_organ"]["compost_candidate"] is False
+    assert "no_prov_organ" not in cons["compost_ids"]
+    assert "no_prov_organ" in cons["active_low_effect_ids"]
 
     # Fractional tokens, estimate-only tokens, and measured_benefit=None with outer savings MUST be rejected
     assert has_observed_benefit({"detail": {"tokens_saved": 1.5}}) is False

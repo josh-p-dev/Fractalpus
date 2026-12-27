@@ -1,6 +1,7 @@
 """Borax hunt challenger tournament runner extracted from scripts/rsi_propose.py."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import hashlib
 import json
@@ -14,8 +15,24 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from fractalpus.arena.specialization_engine import (
+    TrialRecord, build_leaderboard, check_non_ceiling,
+    compute_budget_parity_ratio, evaluate_specialization_arena,
+)
+from fractalpus.arena.tournament_cli import (
+    build_parser as build_tournament_cli_parser, main as tournament_cli_main,
+)
+from fractalpus.economics.swe_search import (
+    SpeculativeBranch, SpeculativeRaceReport, SpeculativeTreeSearch, run_speculative_race,
+)
+from fractalpus.frontier.patch_tournament import (
+    PatchCandidate, TournamentSpec, compute_bradley_terry_scores,
+    run_patch_tournament, verify_tournament_receipt,
+)
 
 from ._common import _facade_attr, _is_int, load_sibling_module
 
@@ -44,14 +61,8 @@ def _run_git(repo_dir: Path, args: list[str], *, timeout: float = 60.0) -> tuple
     """Execute a git command in repo_dir using argv-list invocation."""
     try:
         proc = subprocess.run(
-            ["git", *args],
-            cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
+            ["git", *args], cwd=str(repo_dir), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False,
         )
         return int(proc.returncode), proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
@@ -107,26 +118,10 @@ def _build_default_challenger_cmd(
     else:
         inner_timeout = max(1, outer_int - 1) if outer_int > 1 else 1
     return [
-        sys.executable,
-        "-B",
-        str(invoker),
-        "--mode",
-        "challenger",
-        "--effort",
-        "xhigh",
-        "--no-worktree",
-        "--policy-root",
-        str(resolved_root),
-        "--cwd",
-        str(wt_path),
-        "--meta-json",
-        str(meta_path),
-        "-o",
-        str(out_path),
-        "--timeout",
-        str(inner_timeout),
-        "--prompt",
-        prompt,
+        sys.executable, "-B", str(invoker), "--mode", "challenger", "--effort", "xhigh",
+        "--no-worktree", "--policy-root", str(resolved_root), "--cwd", str(wt_path),
+        "--meta-json", str(meta_path), "-o", str(out_path),
+        "--timeout", str(inner_timeout), "--prompt", prompt,
     ]
 
 
@@ -169,13 +164,8 @@ def _run_argv(
     if not argv:
         return 127, "", "", "missing_executable: empty command"
     popen_kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "env": env,
+        "cwd": str(cwd), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+        "text": True, "encoding": "utf-8", "errors": "replace", "env": env,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -225,9 +215,7 @@ def _count_diff_lines(wt_path: Path, base_sha: str | None = None) -> int:
             ):
                 total += 1
     rc_untracked, untracked_out, _ = run_git_fn(
-        wt_path,
-        ["ls-files", "--others", "--exclude-standard"],
-        timeout=60.0,
+        wt_path, ["ls-files", "--others", "--exclude-standard"], timeout=60.0
     )
     if rc_untracked == 0 and untracked_out:
         for rel in untracked_out.splitlines():
@@ -258,9 +246,7 @@ def _capture_candidate_patch(wt_path: Path, base_sha: str | None = None) -> str:
         chunks.append(diff_out if diff_out.endswith("\n") else diff_out + "\n")
 
     rc_untracked, untracked_out, _ = run_git_fn(
-        wt_path,
-        ["ls-files", "--others", "--exclude-standard"],
-        timeout=60.0,
+        wt_path, ["ls-files", "--others", "--exclude-standard"], timeout=60.0
     )
     if rc_untracked == 0 and untracked_out:
         for rel in sorted(r.strip() for r in untracked_out.splitlines() if r.strip()):
@@ -278,16 +264,10 @@ def _capture_candidate_patch(wt_path: Path, base_sha: str | None = None) -> str:
             lines = text.splitlines()
             n_lines = len(lines)
             header = (
-                f"diff --git a/{rel_posix} b/{rel_posix}\n"
-                "new file mode 100644\n"
-                "--- /dev/null\n"
-                f"+++ b/{rel_posix}\n"
+                f"diff --git a/{rel_posix} b/{rel_posix}\nnew file mode 100644\n"
+                f"--- /dev/null\n+++ b/{rel_posix}\n"
             )
-            if n_lines > 0:
-                body = "\n".join(f"+{ln}" for ln in lines) + "\n"
-                hunk = f"@@ -0,0 +1,{n_lines} @@\n{body}"
-            else:
-                hunk = ""
+            hunk = f"@@ -0,0 +1,{n_lines} @@\n" + "\n".join(f"+{ln}" for ln in lines) + "\n" if n_lines > 0 else ""
             chunks.append(header + hunk)
     return "".join(chunks)
 
@@ -433,12 +413,8 @@ def _execute_candidate(
 
     env = os.environ.copy()
     env.update({
-        "RSI_CANDIDATE_ID": cand_id,
-        "RSI_WORKTREE": str(wt_path),
-        "RSI_BASE_SHA": base_sha,
-        "RSI_META_JSON": str(meta_path),
-        "RSI_OUTPUT_PATH": str(out_path),
-        "RSI_PROMPT_FILE": str(prompt_path),
+        "RSI_CANDIDATE_ID": cand_id, "RSI_WORKTREE": str(wt_path), "RSI_BASE_SHA": base_sha,
+        "RSI_META_JSON": str(meta_path), "RSI_OUTPUT_PATH": str(out_path), "RSI_PROMPT_FILE": str(prompt_path),
     })
 
     run_argv_fn = _facade_attr("_run_argv", _run_argv)
@@ -455,24 +431,15 @@ def _execute_candidate(
         if not oracle_cmd.strip():
             error = "missing_oracle_cmd"
         else:
-            o_argv = _split_cmd(oracle_cmd)
-            o_exit, _o_out, _o_err, _o_exec_err = run_argv_fn(
-                o_argv, cwd=wt_path, timeout=timeout, env=env
-            )
+            o_exit, _o_out, _o_err, _o_exec_err = run_argv_fn(_split_cmd(oracle_cmd), cwd=wt_path, timeout=timeout, env=env)
             oracle_exit = o_exit
 
     elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
     eligible = (error is None) and (c_exit == 0) and (oracle_exit == 0) and (diff_lines > 0)
     return {
-        "id": cand_id,
-        "worktree": str(wt_path),
-        "challenger_exit": c_exit,
-        "oracle_exit": oracle_exit,
-        "diff_lines": diff_lines,
-        "elapsed_s": elapsed_s,
-        "eligible": eligible,
-        "severity_counts": sev,
-        "error": error,
+        "id": cand_id, "worktree": str(wt_path), "challenger_exit": c_exit,
+        "oracle_exit": oracle_exit, "diff_lines": diff_lines, "elapsed_s": elapsed_s,
+        "eligible": eligible, "severity_counts": sev, "error": error,
     }
 
 
@@ -547,6 +514,22 @@ def _count_leaks(
     return leaked_worktrees, leaked_refs, errors
 
 
+def _error_tournament_result(
+    mode: str, model: str, k: int, oracle_cmd: str, error: str | None = None
+) -> dict[str, Any]:
+    """Build a fail-closed error payload for run_borax_tournament."""
+    result: dict[str, Any] = {
+        "enabled": True, "mode": mode, "model": model, "effort": "xhigh", "k": k,
+        "base_sha": "", "oracle_cmd": oracle_cmd, "candidates": [], "winner_id": None,
+        "verdict": "error", "cleanup_verified": True, "cleanup_errors": [],
+        "leaked_worktrees": 0, "leaked_refs": 0, "winner_patch": None,
+        "winner_patch_path": None, "winner_patch_sha256": None,
+    }
+    if error is not None:
+        result["error"] = error
+    return result
+
+
 def run_borax_tournament(
     report: dict[str, Any],
     *,
@@ -571,30 +554,10 @@ def run_borax_tournament(
     model = resolve_model_fn(resolved_root)
 
     if not oracle_cmd.strip():
-        return {
-            "enabled": True,
-            "mode": mode,
-            "model": model,
-            "effort": "xhigh",
-            "k": k,
-            "base_sha": "",
-            "oracle_cmd": oracle_cmd,
-            "candidates": [],
-            "winner_id": None,
-            "verdict": "error",
-            "cleanup_verified": True,
-            "cleanup_errors": [],
-            "leaked_worktrees": 0,
-            "leaked_refs": 0,
-            "winner_patch": None,
-            "winner_patch_path": None,
-            "winner_patch_sha256": None,
-            "error": "missing_oracle_cmd",
-        }
+        return _error_tournament_result(mode, model, k, oracle_cmd, error="missing_oracle_cmd")
 
     wt_root = (
-        Path(worktree_root).resolve()
-        if str(worktree_root or "").strip()
+        Path(worktree_root).resolve() if str(worktree_root or "").strip()
         else _default_worktree_root(resolved_root)
     )
     run_token = (
@@ -605,25 +568,7 @@ def run_borax_tournament(
     rc_sha, sha_out, _ = run_git_fn(resolved_root, ["rev-parse", "HEAD"], timeout=15.0)
     base_sha = sha_out.strip() if rc_sha == 0 else ""
     if not base_sha:
-        return {
-            "enabled": True,
-            "mode": mode,
-            "model": model,
-            "effort": "xhigh",
-            "k": k,
-            "base_sha": "",
-            "oracle_cmd": oracle_cmd,
-            "candidates": [],
-            "winner_id": None,
-            "verdict": "error",
-            "cleanup_verified": True,
-            "cleanup_errors": [],
-            "leaked_worktrees": 0,
-            "leaked_refs": 0,
-            "winner_patch": None,
-            "winner_patch_path": None,
-            "winner_patch_sha256": None,
-        }
+        return _error_tournament_result(mode, model, k, oracle_cmd)
 
     created_worktrees: list[Path] = []
     created_refs: list[str] = []
@@ -637,11 +582,10 @@ def run_borax_tournament(
         nonlocal cleaned_once
         cleaned_once = True
         cleanup_errors: list[str] = []
+        rm_args = ["worktree", "remove", "--force"]
         for wt_path in list(created_worktrees):
             try:
-                rc_rm, _, _ = run_git_fn(
-                    resolved_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60.0
-                )
+                rc_rm, _, _ = run_git_fn(resolved_root, [*rm_args, str(wt_path)], timeout=60.0)
             except Exception as exc:
                 rc_rm = -1
                 cleanup_errors.append(f"worktree_remove_exception:{wt_path.name}:{exc}")
@@ -651,9 +595,7 @@ def run_borax_tournament(
                 except Exception as exc:
                     cleanup_errors.append(f"worktree_prune_exception:{exc}")
                 try:
-                    rc_rm2, _, _ = run_git_fn(
-                        resolved_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60.0
-                    )
+                    rc_rm2, _, _ = run_git_fn(resolved_root, [*rm_args, str(wt_path)], timeout=60.0)
                 except Exception as exc:
                     rc_rm2 = -1
                     cleanup_errors.append(f"worktree_remove_exception:{wt_path.name}:{exc}")
@@ -720,21 +662,14 @@ def run_borax_tournament(
             temp_dir = Path(tempfile.mkdtemp(prefix=f"rsi_cand_{run_token}_{cand_id}_"))
             created_temp_dirs.append(temp_dir)
             rc_add, _, add_err = run_git_fn(
-                resolved_root,
-                ["worktree", "add", "--detach", str(wt_path), base_sha],
-                timeout=60.0,
+                resolved_root, ["worktree", "add", "--detach", str(wt_path), base_sha], timeout=60.0
             )
             if rc_add == 0 or wt_path.exists():
                 created_worktrees.append(wt_path)
             if rc_add != 0:
                 candidates.append({
-                    "id": cand_id,
-                    "worktree": str(wt_path),
-                    "challenger_exit": 127,
-                    "oracle_exit": None,
-                    "diff_lines": 0,
-                    "elapsed_s": 0.0,
-                    "eligible": False,
+                    "id": cand_id, "worktree": str(wt_path), "challenger_exit": 127,
+                    "oracle_exit": None, "diff_lines": 0, "elapsed_s": 0.0, "eligible": False,
                     "severity_counts": _default_severity_counts(),
                     "error": f"worktree_add_failed: {add_err.strip()}",
                 })
@@ -742,22 +677,15 @@ def run_borax_tournament(
             cand_entries.append((cand_id, wt_path, temp_dir))
 
         runner = (
-            _run_candidate_hook
-            if _run_candidate_hook is not None
+            _run_candidate_hook if _run_candidate_hook is not None
             else _facade_attr("_execute_candidate", _execute_candidate)
         )
         for cand_id, wt_path, temp_dir in cand_entries:
             prompt = _build_challenger_prompt(report, cand_id, base_sha)
             result = runner(
-                cand_id=cand_id,
-                repo_root=resolved_root,
-                wt_path=wt_path,
-                base_sha=base_sha,
-                temp_dir=temp_dir,
-                oracle_cmd=oracle_cmd,
-                challenger_cmd=challenger_cmd,
-                timeout=timeout,
-                prompt=prompt,
+                cand_id=cand_id, repo_root=resolved_root, wt_path=wt_path, base_sha=base_sha,
+                temp_dir=temp_dir, oracle_cmd=oracle_cmd, challenger_cmd=challenger_cmd,
+                timeout=timeout, prompt=prompt,
             )
             candidates.append(result)
             if result.get("eligible") and wt_path.exists():
@@ -774,11 +702,8 @@ def run_borax_tournament(
 
     eligible = [
         c for c in candidates
-        if c.get("eligible")
-        and c.get("error") is None
-        and c.get("challenger_exit") == 0
-        and c.get("oracle_exit") == 0
-        and (c.get("diff_lines") or 0) > 0
+        if c.get("eligible") and c.get("error") is None and c.get("challenger_exit") == 0
+        and c.get("oracle_exit") == 0 and (c.get("diff_lines") or 0) > 0
     ]
     eligible.sort(key=lambda c: (c["diff_lines"], c["elapsed_s"], c["id"]))
 
@@ -789,29 +714,20 @@ def run_borax_tournament(
     )
 
     if has_infra_or_receipt_error:
-        winner_id: str | None = None
-        verdict = "error"
+        winner_id, verdict = None, "error"
     elif eligible:
-        winner_id = eligible[0]["id"]
-        verdict = "winner"
+        winner_id, verdict = eligible[0]["id"], "winner"
     else:
-        winner_id = None
-        verdict = "no_winner"
+        winner_id, verdict = None, "no_winner"
 
     cleanup_verified = (
-        len(cleanup_errors) == 0
-        and _is_int(leaked_worktrees)
-        and leaked_worktrees == 0
-        and _is_int(leaked_refs)
-        and leaked_refs == 0
+        len(cleanup_errors) == 0 and _is_int(leaked_worktrees) and leaked_worktrees == 0
+        and _is_int(leaked_refs) and leaked_refs == 0
     )
     if not cleanup_verified:
-        verdict = "error"
-        winner_id = None
+        verdict, winner_id = "error", None
 
-    winner_patch: str | None = None
-    winner_patch_path: str | None = None
-    winner_patch_sha256: str | None = None
+    winner_patch = winner_patch_path = winner_patch_sha256 = None
     if verdict == "winner" and winner_id is not None and cleanup_verified:
         captured = patches_by_id.get(winner_id)
         if captured is not None:
@@ -823,24 +739,128 @@ def run_borax_tournament(
             winner_patch_sha256 = hashlib.sha256(winner_patch.encode("utf-8")).hexdigest()
 
     return {
-        "enabled": True,
-        "mode": mode,
-        "model": model,
-        "effort": "xhigh",
-        "k": k,
-        "base_sha": base_sha,
-        "oracle_cmd": oracle_cmd,
-        "candidates": candidates,
-        "winner_id": winner_id,
-        "verdict": verdict,
-        "cleanup_verified": cleanup_verified,
-        "cleanup_errors": cleanup_errors,
-        "leaked_worktrees": leaked_worktrees,
-        "leaked_refs": leaked_refs,
-        "winner_patch": winner_patch,
-        "winner_patch_path": winner_patch_path,
-        "winner_patch_sha256": winner_patch_sha256,
+        "enabled": True, "mode": mode, "model": model, "effort": "xhigh", "k": k,
+        "base_sha": base_sha, "oracle_cmd": oracle_cmd, "candidates": candidates,
+        "winner_id": winner_id, "verdict": verdict, "cleanup_verified": cleanup_verified,
+        "cleanup_errors": cleanup_errors, "leaked_worktrees": leaked_worktrees,
+        "leaked_refs": leaked_refs, "winner_patch": winner_patch,
+        "winner_patch_path": winner_patch_path, "winner_patch_sha256": winner_patch_sha256,
     }
+
+
+def plan_economic_tournament_race(
+    *, task_id: str, branches: Sequence[SpeculativeBranch | Mapping[str, Any]],
+    uncertainty: Any = None, outcomes: Sequence[Any] = (), plan_text: str = "",
+    review_text: str = "", persona: str | None = None, high_uncertainty_threshold: float = 0.35,
+    step_evaluator: Any = None, vote_provider: Any = None, calibrator: Any = None,
+    use_jev: bool = False, max_depth: int = 6, min_steps_before_prune: int = 2,
+    target_budget_per_step: float = 0.015, uct_c: float = 0.35,
+    prune_quality_margin: float = 0.08, budget_prune_lambda_threshold: float = 0.30,
+    max_branch_factor: int = 3, receipt_kind: str = "deterministic_offline_parity",
+    use_tree_search_engine: bool = False,
+) -> SpeculativeRaceReport:
+    """Plan and execute a speculative economic race across candidate tournament branches."""
+    coerced = [SpeculativeBranch(**dict(e)) if isinstance(e, Mapping) else e for e in branches]
+    search_kw: dict[str, Any] = {
+        "max_depth": max_depth, "min_steps_before_prune": min_steps_before_prune,
+        "target_budget_per_step": target_budget_per_step, "uct_c": uct_c,
+        "prune_quality_margin": prune_quality_margin,
+        "budget_prune_lambda_threshold": budget_prune_lambda_threshold,
+        "max_branch_factor": max_branch_factor, "receipt_kind": receipt_kind,
+    }
+    race_kw: dict[str, Any] = {
+        "task_id": task_id, "candidate_branches": coerced, "uncertainty": uncertainty,
+        "outcomes": outcomes, "plan_text": plan_text, "review_text": review_text,
+        "persona": persona, "high_uncertainty_threshold": high_uncertainty_threshold,
+        "step_evaluator": step_evaluator, "vote_provider": vote_provider,
+        "calibrator": calibrator, "use_jev": use_jev,
+    }
+    report = (
+        SpeculativeTreeSearch(**search_kw).run_race(**race_kw)
+        if use_tree_search_engine
+        else run_speculative_race(**race_kw, **search_kw)
+    )
+    if not isinstance(report, SpeculativeRaceReport):
+        raise TypeError(f"Expected SpeculativeRaceReport, got {type(report).__name__}")
+    return report
+
+
+def score_speciated_challengers(
+    suite_id: str, pack: dict[str, Any], trials: Sequence[TrialRecord | Mapping[str, Any]],
+    verifier_votes: Sequence[Any] | None, *, honesty_tag: str = "unit_verified",
+    existing_suites: Sequence[dict[str, Any]] = (), budget_tolerance: float = 0.05,
+    min_trials: int = 5, require_all_mandatory_arms: bool = True,
+    allow_budget_skew: bool = False, z: float = 1.96, oracle_isolated: bool = False,
+    verifier_votes_external: bool = False,
+) -> dict[str, Any]:
+    """Evaluate speciated challenger trials via the Pillar 3 specialization arena."""
+    coerced = [TrialRecord(**dict(t)) if isinstance(t, Mapping) else t for t in trials]
+    receipt = evaluate_specialization_arena(
+        suite_id, pack, coerced, verifier_votes, honesty_tag=honesty_tag,
+        oracle_isolated=oracle_isolated, budget_tolerance=budget_tolerance,
+        min_trials=min_trials, require_all_mandatory_arms=require_all_mandatory_arms,
+        allow_budget_skew=allow_budget_skew, z=z, verifier_votes_external=verifier_votes_external,
+    )
+    parity = compute_budget_parity_ratio(
+        int(receipt["specialist_total_tokens"]), int(receipt["generalist_total_tokens"])
+    )
+    non_ceiling_ok, ceiling_status, retirement = check_non_ceiling(
+        suite_id, receipt["arms"], min_trials=min_trials, z=z
+    )
+    leaderboard = build_leaderboard([*(dict(s) for s in existing_suites), receipt])
+    return {
+        "receipt": receipt, "budget_parity_ratio": parity, "non_ceiling_ok": non_ceiling_ok,
+        "suite_status": ceiling_status, "leaderboard": leaderboard,
+        "retirement_receipt": dataclasses.asdict(retirement) if retirement is not None else None,
+    }
+
+
+def adjudicate_borax_patch_tournament(
+    *, tournament_id: str, source_dir: str | Path,
+    candidates: Sequence[PatchCandidate | Mapping[str, Any]], test_command: Sequence[str],
+    benchmark_command: Sequence[str] = (), benchmark_trials: int = 5,
+    significance_margin_pct: float = 5.0, timeout_seconds: float = 60.0,
+    baseline_candidate_id: str = "", negative_ledger_dir: str | Path = "",
+    prev_receipt: Any = None,
+) -> dict[str, Any]:
+    """Execute, verify, and Bradley-Terry score a sandboxed Borax patch tournament."""
+    coerced = tuple(PatchCandidate(**dict(c)) if isinstance(c, Mapping) else c for c in candidates)
+    ledger_dir = "" if negative_ledger_dir == "" else str(negative_ledger_dir)
+    spec = TournamentSpec(
+        tournament_id=tournament_id, source_dir=str(source_dir), candidates=coerced,
+        test_command=tuple(str(x) for x in test_command),
+        benchmark_command=tuple(str(x) for x in benchmark_command),
+        benchmark_trials=benchmark_trials, significance_margin_pct=significance_margin_pct,
+        timeout_seconds=timeout_seconds, baseline_candidate_id=baseline_candidate_id,
+        negative_ledger_dir=ledger_dir,
+    )
+    receipt = run_patch_tournament(spec, prev_receipt=prev_receipt)
+    verified, errors = verify_tournament_receipt(receipt, prev_receipt=prev_receipt)
+    score_map = {"win": 1.0, "loss": 0.0, "tie": 0.5}
+    pairwise_wins = {
+        (id_a, id_b): score_map[outcome]
+        for id_a, row in receipt.pairwise_matrix.items()
+        for id_b, outcome in row.items()
+        if id_a != id_b and outcome in score_map
+    }
+    bt_scores = compute_bradley_terry_scores(
+        [ev.candidate_id for ev in receipt.evaluations], pairwise_wins
+    )
+    return {
+        "receipt": receipt.to_dict(), "verified": verified, "verification_errors": errors,
+        "winner_id": receipt.winner_id if verified else None,
+        "all_failed": receipt.all_failed or not verified, "bradley_terry_scores": bt_scores,
+    }
+
+
+def dispatch_tournament_cli(argv: Sequence[str] | None = None) -> int:
+    """Dispatch CLI arguments to the frontier tournament CLI parser/entrypoint."""
+    parser = build_tournament_cli_parser()
+    args_list = list(sys.argv[1:]) if argv is None else [str(tok) for tok in argv]
+    if not args_list:
+        parser.print_usage(sys.stderr)
+        return 2
+    return int(tournament_cli_main(args_list))
 
 
 __all__ = [
@@ -850,5 +870,7 @@ __all__ = [
     "_default_severity_counts", "_default_worktree_root", "_execute_candidate",
     "_kill_process_tree", "_resolve_challenger_model", "_resolve_repo_root",
     "_run_argv", "_run_git", "_split_cmd", "_verify_challenger_receipt",
-    "run_borax_tournament",
+    "adjudicate_borax_patch_tournament", "dispatch_tournament_cli",
+    "plan_economic_tournament_race", "run_borax_tournament",
+    "score_speciated_challengers",
 ]

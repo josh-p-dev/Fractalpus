@@ -1,0 +1,505 @@
+"""Out-of-CWD Python site-packages probing and atomic live-release activation receipts.
+
+Zero hardcoded usernames or machine-local paths. Passes ``CREATE_NO_WINDOW`` on every
+Windows subprocess call. All interpreter probes run with ``-I`` from the system temp
+directory so working-directory imports can never mask a stale or editable install.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable
+
+from fractalpus.local_self_upgrade import discover_local_python_interpreters
+
+SCHEMA_VERSION: str = "1.0"
+REPO_RECEIPT_REL_PATH: Path = Path(".ops") / "live_release_activation_receipt.json"
+PLUGIN_RECEIPT_NAME: str = ".activation_receipt.json"
+
+_NO_WINDOW_FLAGS: int = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+)
+_PLUGIN_JSON_CANDIDATES: tuple[Path, ...] = (
+    Path("plugin.json"),
+    Path(".claude-plugin") / "plugin.json",
+    Path(".codex-plugin") / "plugin.json",
+)
+
+_PROBE_SNIPPET: str = (
+    "import importlib.metadata, importlib.util, json, os, site, sysconfig\n"
+    "def _norm(p):\n"
+    "    return os.path.normcase(os.path.realpath(p)).replace('\\\\', '/').rstrip('/').lower()\n"
+    "version = ''\n"
+    "pkg_loc = ''\n"
+    "errors = []\n"
+    "try:\n"
+    "    version = str(importlib.metadata.version('fractalpus') or '').strip()\n"
+    "except Exception as exc:\n"
+    "    errors.append(f'metadata: {type(exc).__name__}: {exc}')\n"
+    "try:\n"
+    "    spec = importlib.util.find_spec('fractalpus')\n"
+    "    if spec is not None:\n"
+    "        origin = getattr(spec, 'origin', None)\n"
+    "        if origin and origin not in ('built-in', 'frozen'):\n"
+    "            pkg_loc = str(origin)\n"
+    "        else:\n"
+    "            locs = list(getattr(spec, 'submodule_search_locations', None) or [])\n"
+    "            if locs:\n"
+    "                pkg_loc = str(locs[0])\n"
+    "except Exception as exc:\n"
+    "    errors.append(f'find_spec: {type(exc).__name__}: {exc}')\n"
+    "site_roots = set()\n"
+    "try:\n"
+    "    for p in site.getsitepackages():\n"
+    "        if p:\n"
+    "            site_roots.add(_norm(p))\n"
+    "except Exception:\n"
+    "    pass\n"
+    "for key in ('purelib', 'platlib'):\n"
+    "    try:\n"
+    "        p = sysconfig.get_path(key)\n"
+    "        if p:\n"
+    "            site_roots.add(_norm(p))\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "is_site = False\n"
+    "if pkg_loc:\n"
+    "    loc_norm = _norm(pkg_loc)\n"
+    "    parts = [part for part in loc_norm.split('/') if part]\n"
+    "    if 'site-packages' in parts or 'dist-packages' in parts:\n"
+    "        is_site = True\n"
+    "    else:\n"
+    "        for root in site_roots:\n"
+    "            if root and (loc_norm == root or loc_norm.startswith(root + '/')):\n"
+    "                is_site = True\n"
+    "                break\n"
+    "print(json.dumps({\n"
+    "    'version': version,\n"
+    "    'package_location': pkg_loc,\n"
+    "    'is_site_packages': is_site,\n"
+    "    'error': '; '.join(errors),\n"
+    "}))\n"
+)
+
+
+_TRANSIENT_WINERRORS: tuple[int, ...] = (5, 32, 33)
+_TRANSIENT_ERRNOS: tuple[int, ...] = tuple(
+    code
+    for code in (
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EBUSY", None),
+        getattr(errno, "ETXTBSY", None),
+    )
+    if code is not None
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware ``datetime``, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_transient_lock_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        winerror = getattr(exc, "winerror", None)
+        if winerror in _TRANSIENT_WINERRORS:
+            return True
+        if exc.errno in _TRANSIENT_ERRNOS:
+            return True
+    return False
+
+
+def _is_windows_apps_path(candidate: str | Path) -> bool:
+    parts = [p.lower() for p in Path(str(candidate)).parts]
+    return "windowsapps" in parts
+
+
+def _default_plugins_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins"
+
+
+def _atomic_write_bytes(
+    dest: Path,
+    data: bytes,
+    *,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    attempts = max(1, int(max_attempts))
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(tmp_path, dest)
+                tmp_path = None
+                return
+            except OSError as exc:
+                if _is_transient_lock_error(exc) and attempt < attempts:
+                    if retry_delay_s > 0:
+                        time.sleep(retry_delay_s * attempt)
+                    continue
+                raise
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def probe_python_site_packages_version(
+    python_exe: str | Path,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Probe an interpreter under ``-I`` outside repo CWD for installed ``fractalpus``.
+
+    Verifies both ``importlib.metadata.version("fractalpus")`` and the resolved
+    ``importlib.util.find_spec("fractalpus")`` location so editable installs pointing
+    at a repo checkout are reported as ``is_site_packages=False`` and ``ok=False``.
+    """
+    interpreter = str(python_exe)
+    result: dict[str, Any] = {
+        "interpreter": interpreter,
+        "ok": False,
+        "version": "",
+        "package_location": "",
+        "is_site_packages": False,
+        "error": "",
+    }
+    if not interpreter.strip():
+        result["error"] = "empty interpreter path"
+        return result
+
+    try:
+        proc = subprocess.run(
+            [interpreter, "-I", "-c", _PROBE_SNIPPET],
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        result["error"] = f"probe timed out after {timeout}s"
+        return result
+    except (OSError, ValueError) as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        result["error"] = (
+            f"probe exited with rc={proc.returncode}: {detail}"
+            if detail
+            else f"probe exited with rc={proc.returncode}"
+        )
+        return result
+
+    raw_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not raw_lines:
+        result["error"] = "probe produced empty stdout"
+        return result
+
+    try:
+        payload = json.loads(raw_lines[-1])
+    except (json.JSONDecodeError, ValueError) as exc:
+        result["error"] = f"invalid JSON from probe: {exc}"
+        return result
+
+    if not isinstance(payload, dict):
+        result["error"] = "probe JSON payload was not an object"
+        return result
+
+    version = str(payload.get("version") or "").strip()
+    package_location = str(payload.get("package_location") or "").strip()
+    is_site_packages = bool(payload.get("is_site_packages"))
+    snippet_error = str(payload.get("error") or "").strip()
+
+    ok = bool(version) and is_site_packages
+    error = snippet_error
+    if not ok and not error:
+        if not version:
+            error = "fractalpus package version not found"
+        elif not is_site_packages:
+            error = (
+                f"package location is outside site-packages/dist-packages: "
+                f"{package_location or '<missing>'}"
+            )
+    elif not ok and not is_site_packages and "site-packages" not in error:
+        error = (
+            f"{error}; package location is outside site-packages/dist-packages: "
+            f"{package_location or '<missing>'}"
+        )
+
+    result["ok"] = ok
+    result["version"] = version
+    result["package_location"] = package_location
+    result["is_site_packages"] = is_site_packages
+    result["error"] = "" if ok else error
+    return result
+
+
+def probe_all_local_pythons(
+    *,
+    repo_root: Path | None = None,
+    extra_interpreters: list[str] | None = None,
+    probe_where: bool = True,
+    prober: Callable[[str | Path], dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Discover local Python interpreters and probe each for ``fractalpus``."""
+    interpreters = discover_local_python_interpreters(
+        repo_root=repo_root,
+        extra_interpreters=extra_interpreters,
+        probe_where=probe_where,
+    )
+
+    seen_normcase: set[str] = set()
+    ordered: list[str] = []
+    for interp in interpreters:
+        norm = os.path.normcase(interp)
+        if norm in seen_normcase:
+            continue
+        seen_normcase.add(norm)
+        seen_normcase.add(os.path.normcase(os.path.realpath(interp)))
+        ordered.append(interp)
+
+    if prober is not None and extra_interpreters:
+        for raw_item in extra_interpreters:
+            cleaned = str(raw_item).strip()
+            if not cleaned or _is_windows_apps_path(cleaned):
+                continue
+            norm = os.path.normcase(cleaned)
+            norm_real = os.path.normcase(os.path.realpath(cleaned))
+            if norm in seen_normcase or norm_real in seen_normcase:
+                continue
+            seen_normcase.add(norm)
+            seen_normcase.add(norm_real)
+            ordered.append(cleaned)
+
+    probe_fn = prober if prober is not None else probe_python_site_packages_version
+    return {interp: probe_fn(interp) for interp in ordered}
+
+
+def compute_file_sha256(path: Path | str | None) -> str:
+    """Return lowercase hex SHA-256 of ``path``, or ``''`` if missing or unreadable."""
+    if path is None:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    target = Path(raw)
+    try:
+        if not target.is_file():
+            return ""
+        hasher = hashlib.sha256()
+        with target.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest().lower()
+    except OSError:
+        return ""
+
+
+def read_plugin_json_version(plugin_dir: Path) -> str:
+    """Read and return stripped ``version`` from the first valid plugin manifest."""
+    base = Path(plugin_dir)
+    for rel_path in _PLUGIN_JSON_CANDIDATES:
+        manifest = base / rel_path
+        try:
+            if not manifest.is_file():
+                continue
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(data, dict):
+            ver = str(data.get("version") or "").strip()
+            if ver:
+                return ver
+    return ""
+
+
+def build_activation_receipt(
+    *,
+    activated_version: str,
+    activated_commit_sha: str,
+    python_site_packages: dict[str, dict[str, Any]],
+    plugin_json_version: str,
+    native_binary_sha256: str,
+    recycled_mcp_pids: list[int],
+    activated_utc: str | None = None,
+    source: str = "upgrade",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a normalized live-release activation receipt dictionary."""
+    clean_utc = (
+        str(activated_utc).strip()
+        if activated_utc is not None and str(activated_utc).strip()
+        else _utc_now_iso()
+    )
+    clean_pids: list[int] = []
+    for pid in recycled_mcp_pids:
+        if isinstance(pid, bool):
+            continue
+        try:
+            clean_pids.append(int(pid))
+        except (TypeError, ValueError):
+            continue
+
+    receipt: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "activated_version": str(activated_version or "").strip(),
+        "activated_commit_sha": str(activated_commit_sha or "").strip(),
+        "3x_python_site_packages": dict(python_site_packages),
+        "plugin_json_version": str(plugin_json_version or "").strip(),
+        "native_binary_sha256": str(native_binary_sha256 or "").strip().lower(),
+        "recycled_mcp_pids": clean_pids,
+        "activated_utc": clean_utc,
+        "source": str(source or "upgrade").strip() or "upgrade",
+    }
+    if extra:
+        for key, value in extra.items():
+            if key not in receipt:
+                receipt[key] = value
+    return receipt
+
+
+def _load_receipt_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_activation_receipts(
+    receipt: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically write activation receipt JSON to repo and/or plugin locations.
+
+    Defaults both locations only when both arguments are ``None``. When only one
+    argument is provided, writes strictly that location. Catches
+    ``PermissionError``/``OSError`` independently per target so a locked file
+    never prevents writing the other receipt.
+    """
+    if repo_root is None and plugins_dir is None:
+        repo_root = Path.cwd()
+        plugins_dir = _default_plugins_dir()
+
+    payload = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    written: dict[str, Any] = {}
+    write_errors: dict[str, str] = {}
+
+    if repo_root is not None:
+        repo_path = (Path(repo_root).expanduser() / REPO_RECEIPT_REL_PATH).resolve()
+        try:
+            _atomic_write_bytes(repo_path, payload)
+            written["repo_receipt"] = str(repo_path)
+        except (PermissionError, OSError) as exc:
+            write_errors["repo_receipt"] = str(exc)
+
+    if plugins_dir is not None:
+        plugin_path = (
+            Path(plugins_dir).expanduser() / "fractalpus" / PLUGIN_RECEIPT_NAME
+        ).resolve()
+        try:
+            _atomic_write_bytes(plugin_path, payload)
+            written["plugin_receipt"] = str(plugin_path)
+        except (PermissionError, OSError) as exc:
+            write_errors["plugin_receipt"] = str(exc)
+
+    if write_errors:
+        written["write_errors"] = write_errors
+
+    return written
+
+
+def read_activation_receipt(
+    *,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read the freshest valid JSON-object activation receipt across repo and plugin.
+
+    Defaults both locations only when both arguments are ``None``. When both
+    receipts exist and are valid dicts, compares ``activated_utc`` timestamps and
+    prefers the plugin (live host) receipt on ties or unparseable repo timestamps.
+    """
+    if repo_root is None and plugins_dir is None:
+        repo_root = Path.cwd()
+        plugins_dir = _default_plugins_dir()
+
+    repo_data: dict[str, Any] | None = None
+    plugin_data: dict[str, Any] | None = None
+
+    if repo_root is not None:
+        repo_data = _load_receipt_dict(
+            Path(repo_root).expanduser() / REPO_RECEIPT_REL_PATH
+        )
+    if plugins_dir is not None:
+        plugin_data = _load_receipt_dict(
+            Path(plugins_dir).expanduser() / "fractalpus" / PLUGIN_RECEIPT_NAME
+        )
+
+    if repo_data is not None and plugin_data is None:
+        return repo_data
+    if plugin_data is not None and repo_data is None:
+        return plugin_data
+    if repo_data is None and plugin_data is None:
+        return None
+
+    assert repo_data is not None and plugin_data is not None
+    plugin_ts = _parse_utc_timestamp(plugin_data.get("activated_utc"))
+    repo_ts = _parse_utc_timestamp(repo_data.get("activated_utc"))
+    if plugin_ts is not None and repo_ts is not None:
+        return plugin_data if plugin_ts >= repo_ts else repo_data
+    if repo_ts is None:
+        return plugin_data
+    return repo_data

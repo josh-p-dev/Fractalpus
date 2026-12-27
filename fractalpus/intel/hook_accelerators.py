@@ -127,7 +127,7 @@ def _call_embedded_openrouter(
     base_url: str | None = None,
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-    max_tokens: int = 400,
+    max_tokens: int | None = None,
 ) -> str | None:
     """Invoke embedded OpenRouter via optional ``openrouter_client`` or pure-stdlib HTTP."""
     if not api_key or is_embedded_llm_disabled():
@@ -166,8 +166,9 @@ def _call_embedded_openrouter(
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.1,
-        "max_tokens": max_tokens,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -323,7 +324,7 @@ def summarize_spooled_output(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=320,
+            max_tokens=None,
         )
         if llm_text:
             llm_lines = [ln.strip() for ln in llm_text.splitlines() if ln.strip()][:8]
@@ -409,7 +410,7 @@ def synthesize_lane_briefing(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=280,
+            max_tokens=None,
         )
         if llm_text:
             clamped = _clamp_words(llm_text, max_words)
@@ -468,7 +469,7 @@ def distill_trace_candidates(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=450,
+            max_tokens=None,
         )
         if llm_text:
             candidate_str = llm_text.strip()

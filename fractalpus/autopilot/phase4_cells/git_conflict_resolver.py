@@ -14,10 +14,6 @@ from fractalpus.autopilot.phase4_cells._shared import (
 from fractalpus.autopilot.phase4_cells.ast_merge_engine import (
     run_semistructured_ast_merge,
 )
-from fractalpus.autopilot.phase4_cells.gate_runner import (
-    normalize_ast_merge_driver,
-    run_phase4_semantic_gate,
-)
 
 
 def resolve_git_conflicts_semantically(
@@ -33,6 +29,11 @@ def resolve_git_conflicts_semantically(
     timeout_s: float = 60.0,
 ) -> SemistructuredMergeResult:
     """Resolve real git merge conflicts using semistructured AST merge + fail-closed Phase-4 gate."""
+    from fractalpus.autopilot.phase4_cells.gate_runner import (
+        normalize_ast_merge_driver,
+        run_phase4_semantic_gate,
+    )
+
     _normalize_driver = _facade_attr(
         "normalize_ast_merge_driver", normalize_ast_merge_driver
     )
@@ -66,7 +67,34 @@ def resolve_git_conflicts_semantically(
         ok, text = _git_show(spec)
         return text if ok else ""
 
-    unmerged_files = sorted(set(_git_lines(["diff", "--name-only", "--diff-filter=U"])))
+    def _fail_discovery(err: str) -> SemistructuredMergeResult:
+        return SemistructuredMergeResult(
+            ok=False,
+            driver_requested=driver_requested,
+            driver_used="builtin_ast" if driver_requested == "auto" else driver_requested,
+            merged_files=(),
+            conflict_files=(),
+            phase4_result=None,
+            verdict="REJECT_MERGE_CONFLICT",
+            repair_packet={
+                "verdict": "REJECT_MERGE_CONFLICT",
+                "conflict_files": [],
+                "error": err,
+            },
+            error=err,
+        )
+
+    if not root.is_dir():
+        return _fail_discovery(f"Repository root does not exist or is not a directory: '{root}'")
+    rc_wt, out_wt, err_wt = _git(["rev-parse", "--is-inside-work-tree"])
+    if rc_wt != 0 or out_wt.strip().lower() != "true":
+        detail = (err_wt or out_wt or f"rc={rc_wt}").strip()
+        return _fail_discovery(f"Repository root '{root}' is not inside a git work tree: {detail}")
+    rc_u, out_u, err_u = _git(["diff", "--name-only", "--diff-filter=U"])
+    if rc_u != 0:
+        detail = (err_u or out_u or f"rc={rc_u}").strip()
+        return _fail_discovery(f"Failed to list unmerged git files (rc={rc_u}): {detail}")
+    unmerged_files = sorted({_norm_rel(ln) for ln in out_u.splitlines() if _norm_rel(ln)})
 
     rc_mh, out_mh, _ = _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
     has_merge_head = rc_mh == 0 and bool(out_mh.strip())

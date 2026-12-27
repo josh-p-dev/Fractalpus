@@ -1,7 +1,7 @@
 """Dynamic discovery and PEP 562 symbol resolution for ``fractalpus.board_cells``.
 
 Cells are discovered automatically from ``*.py`` files in this package
-(excluding ``__init__.py``). A cached AST index maps top-level definitions
+(excluding ``__init__.py`` and ``__main__.py``). A cached AST index maps top-level definitions
 to the cell that owns them so symbols resolve cleanly without hardcoded
 registries.
 """
@@ -37,6 +37,11 @@ def set_facade_module(mod: ModuleType | None) -> None:
     global _FACADE_MODULE
     _FACADE_MODULE = mod
     common_mod = sys.modules.get("fractalpus.board_cells._common")
+    if common_mod is None:
+        try:
+            common_mod = importlib.import_module("fractalpus.board_cells._common")
+        except ModuleNotFoundError:
+            common_mod = load_cell("_common")
     if common_mod is not None and hasattr(common_mod, "set_facade_module"):
         common_mod.set_facade_module(mod)
 
@@ -52,7 +57,7 @@ def discover_cell_names(*, include_private: bool = False) -> list[str]:
     """Return sorted module stems of cell files in this package."""
     stems: list[str] = []
     for path in sorted(_CELLS_DIR.glob("*.py")):
-        if not path.is_file() or path.name == "__init__.py":
+        if not path.is_file() or path.name in {"__init__.py", "__main__.py"}:
             continue
         if not include_private and path.name.startswith("_"):
             continue

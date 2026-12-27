@@ -6,8 +6,11 @@ import os
 import sys
 import time
 from collections.abc import Sequence
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    # On Python 3.10–3.12, importing pathlib also loads urllib.parse.
+    from pathlib import Path
 
 NATIVE_HOTPATH_DOMAINS: tuple[str, ...] = (
     "status", "bus", "mcp", "hooks", "intel", "quality", "architect",
@@ -59,6 +62,8 @@ def _sha256_file(path: Path) -> str:
 
 
 def _lookup_sha256sums(sums_path: Path, filename: str) -> str | None:
+    from pathlib import Path
+
     try:
         text = sums_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -88,6 +93,7 @@ def _lookup_sha256sums(sums_path: Path, filename: str) -> str | None:
 
 def _candidate_binary_paths(repo_root: Path | None) -> list[Path]:
     import shutil
+    from pathlib import Path
 
     names = (
         ("fractalpus-native.exe", "fractalpus-native")
@@ -178,6 +184,7 @@ def record_native_portal_receipt(
     import json
     import uuid
     from datetime import datetime, timezone
+    from pathlib import Path
 
     norm = _normalize_domain(domain)
     cap_id = f"native_blood.{norm}"
@@ -232,6 +239,8 @@ def record_native_portal_receipt(
 
 
 def _resolve_ledger_path(repo_root: Path | None, ledger_path: Path | None) -> Path | None:
+    from pathlib import Path
+
     if ledger_path is not None:
         return Path(ledger_path)
     base = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()

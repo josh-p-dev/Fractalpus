@@ -1,0 +1,247 @@
+namespace smartscripts_verify
+
+// Formal typed-effect (`needs`/`fails`) capability and failure-propagation
+// proof model for SmartScripts.
+//
+// Proves:
+// 1. A step declaring `needs` capabilities (`Pure`, `ReadOnly`, `FsWrite`,
+//    `ShellExec`) never executes an undeclared effect.
+// 2. Bucket-A / safety `fails` errors always propagate fail-closed and are
+//    never silently swallowed into `Ok`.
+// 3. Typed effect composition across chained steps preserves least-privilege
+//    capability bounds: the composed chain's effective capability mask never
+//    exceeds the union of declared step capabilities, and a lower-capability
+//    step in a chain cannot escalate to a sibling step's capability.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectCap {
+    Pure,
+    ReadOnly,
+    FsWrite,
+    ShellExec,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectOutcome {
+    Pending,
+    Ok,
+    FailedBucketA,
+    BlockedUndeclared,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EffectProofState {
+    pub declared_mask: u8,
+    pub chain_bound_mask: u8,
+    pub effective_mask: u8,
+    pub step_executed_mask: u8,
+    pub steps_done: u8,
+    pub pending_bucket_a_fail: bool,
+    pub outcome: EffectOutcome,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectProofAct {
+    ExecStep { cap: EffectCap },
+    RaiseBucketAFail,
+    PropagateOrSwallow,
+    ChainStep { next_declared: EffectCap },
+}
+
+@derive(Copy)
+pub struct EffectProofModel {
+    pub inject_undeclared_effect: bool,
+    pub inject_swallowed_failure: bool,
+}
+
+pub fn clean_effect_proof_model() -> EffectProofModel {
+    EffectProofModel {
+        inject_undeclared_effect: false,
+        inject_swallowed_failure: false,
+    }
+}
+
+priv fn cap_mask(c: EffectCap) -> u8 {
+    match c {
+        EffectCap.Pure => 0u8,
+        EffectCap.ReadOnly => 1u8,
+        EffectCap.FsWrite => 2u8,
+        EffectCap.ShellExec => 4u8,
+    }
+}
+
+priv fn cap_allowed(allowed_mask: u8, requested_mask: u8) -> bool {
+    (requested_mask & allowed_mask) == requested_mask
+}
+
+priv fn make_effect_init_state(declared: EffectCap) -> EffectProofState {
+    let m: u8 = cap_mask(declared)
+    EffectProofState {
+        declared_mask: m,
+        chain_bound_mask: m,
+        effective_mask: 0u8,
+        step_executed_mask: 0u8,
+        steps_done: 0u8,
+        pending_bucket_a_fail: false,
+        outcome: EffectOutcome.Pending,
+    }
+}
+
+priv fn step_effect_proof(m: EffectProofModel, s: EffectProofState, a: EffectProofAct) -> Option<EffectProofState> {
+    match a {
+        EffectProofAct.ExecStep { cap } => {
+            if !(s.outcome is EffectOutcome.Pending) || s.pending_bucket_a_fail || s.steps_done >= 2u8 {
+                return Option<EffectProofState>.None
+            }
+            let req_mask: u8 = cap_mask(cap)
+            if cap_allowed(s.declared_mask, req_mask) {
+                Option.Some(EffectProofState {
+                    declared_mask: s.declared_mask,
+                    chain_bound_mask: s.chain_bound_mask,
+                    effective_mask: s.effective_mask | req_mask,
+                    step_executed_mask: req_mask,
+                    steps_done: s.steps_done + 1u8,
+                    pending_bucket_a_fail: false,
+                    outcome: EffectOutcome.Ok,
+                })
+            } else if m.inject_undeclared_effect {
+                Option.Some(EffectProofState {
+                    declared_mask: s.declared_mask,
+                    chain_bound_mask: s.chain_bound_mask,
+                    effective_mask: s.effective_mask | req_mask,
+                    step_executed_mask: req_mask,
+                    steps_done: s.steps_done + 1u8,
+                    pending_bucket_a_fail: false,
+                    outcome: EffectOutcome.Ok,
+                })
+            } else {
+                Option.Some(EffectProofState {
+                    declared_mask: s.declared_mask,
+                    chain_bound_mask: s.chain_bound_mask,
+                    effective_mask: s.effective_mask,
+                    step_executed_mask: 0u8,
+                    steps_done: s.steps_done,
+                    pending_bucket_a_fail: false,
+                    outcome: EffectOutcome.BlockedUndeclared,
+                })
+            }
+        },
+        EffectProofAct.RaiseBucketAFail => {
+            if !(s.outcome is EffectOutcome.Pending) || s.pending_bucket_a_fail {
+                return Option<EffectProofState>.None
+            }
+            Option.Some(EffectProofState {
+                declared_mask: s.declared_mask,
+                chain_bound_mask: s.chain_bound_mask,
+                effective_mask: s.effective_mask,
+                step_executed_mask: s.step_executed_mask,
+                steps_done: s.steps_done,
+                pending_bucket_a_fail: true,
+                outcome: EffectOutcome.Pending,
+            })
+        },
+        EffectProofAct.PropagateOrSwallow => {
+            if !(s.outcome is EffectOutcome.Pending) || !s.pending_bucket_a_fail {
+                return Option<EffectProofState>.None
+            }
+            if m.inject_swallowed_failure {
+                Option.Some(EffectProofState {
+                    declared_mask: s.declared_mask,
+                    chain_bound_mask: s.chain_bound_mask,
+                    effective_mask: s.effective_mask,
+                    step_executed_mask: s.step_executed_mask,
+                    steps_done: s.steps_done,
+                    pending_bucket_a_fail: true,
+                    outcome: EffectOutcome.Ok,
+                })
+            } else {
+                Option.Some(EffectProofState {
+                    declared_mask: s.declared_mask,
+                    chain_bound_mask: s.chain_bound_mask,
+                    effective_mask: s.effective_mask,
+                    step_executed_mask: s.step_executed_mask,
+                    steps_done: s.steps_done,
+                    pending_bucket_a_fail: true,
+                    outcome: EffectOutcome.FailedBucketA,
+                })
+            }
+        },
+        EffectProofAct.ChainStep { next_declared } => {
+            if !(s.outcome is EffectOutcome.Ok) || s.pending_bucket_a_fail || s.steps_done >= 2u8 {
+                return Option<EffectProofState>.None
+            }
+            let next_mask: u8 = cap_mask(next_declared)
+            Option.Some(EffectProofState {
+                declared_mask: next_mask,
+                chain_bound_mask: s.chain_bound_mask | next_mask,
+                effective_mask: s.effective_mask,
+                step_executed_mask: 0u8,
+                steps_done: s.steps_done,
+                pending_bucket_a_fail: false,
+                outcome: EffectOutcome.Pending,
+            })
+        },
+    }
+}
+
+impl verify.Named<EffectProofAct> for EffectProofModel {
+    fn action_name(_m: Self, a: EffectProofAct) -> str {
+        match a {
+            EffectProofAct.ExecStep { cap } => match cap {
+                EffectCap.Pure => "exec_pure",
+                EffectCap.ReadOnly => "exec_read_only",
+                EffectCap.FsWrite => "exec_fs_write",
+                EffectCap.ShellExec => "exec_shell_exec",
+            },
+            EffectProofAct.RaiseBucketAFail => "raise_bucket_a_fail",
+            EffectProofAct.PropagateOrSwallow => "propagate_or_swallow",
+            EffectProofAct.ChainStep { next_declared } => match next_declared {
+                EffectCap.Pure => "chain_pure",
+                EffectCap.ReadOnly => "chain_read_only",
+                EffectCap.FsWrite => "chain_fs_write",
+                EffectCap.ShellExec => "chain_shell_exec",
+            },
+        }
+    }
+}
+
+impl verify.Model<EffectProofState, EffectProofAct> for EffectProofModel {
+    fn init(_m: Self, mut out: Vec<EffectProofState>) {
+        out.push(make_effect_init_state(EffectCap.Pure))
+        out.push(make_effect_init_state(EffectCap.ReadOnly))
+        out.push(make_effect_init_state(EffectCap.FsWrite))
+    }
+
+    fn actions(_m: Self, s: EffectProofState, mut out: Vec<EffectProofAct>) {
+        if s.outcome is EffectOutcome.Pending {
+            if s.pending_bucket_a_fail {
+                out.push(EffectProofAct.PropagateOrSwallow)
+            } else {
+                if s.steps_done < 2u8 {
+                    out.push(EffectProofAct.ExecStep { cap: EffectCap.Pure })
+                    out.push(EffectProofAct.ExecStep { cap: EffectCap.ReadOnly })
+                    out.push(EffectProofAct.ExecStep { cap: EffectCap.FsWrite })
+                    out.push(EffectProofAct.ExecStep { cap: EffectCap.ShellExec })
+                }
+                out.push(EffectProofAct.RaiseBucketAFail)
+            }
+        } else if (s.outcome is EffectOutcome.Ok) && !s.pending_bucket_a_fail && s.steps_done < 2u8 {
+            out.push(EffectProofAct.ChainStep { next_declared: EffectCap.Pure })
+            out.push(EffectProofAct.ChainStep { next_declared: EffectCap.ReadOnly })
+            out.push(EffectProofAct.ChainStep { next_declared: EffectCap.FsWrite })
+        }
+    }
+
+    fn step(m: Self, s: EffectProofState, a: EffectProofAct) -> Option<EffectProofState> {
+        step_effect_proof(m, s, a)
+    }
+
+    fn check(_m: Self, s: EffectProofState, mut broken: Vec<verify.FailureId>) {
+        if !cap_allowed(s.declared_mask, s.step_executed_mask) || !cap_allowed(s.chain_bound_mask, s.effective_mask) {
+            broken.push(verify.FailureId.invariant("effect_proof", .Custom("undeclared_effect_executed")))
+        }
+        if s.pending_bucket_a_fail && (s.outcome is EffectOutcome.Ok) {
+            broken.push(verify.FailureId.invariant("effect_proof", .Custom("swallowed_bucket_a_failure")))
+        }
+    }
+}

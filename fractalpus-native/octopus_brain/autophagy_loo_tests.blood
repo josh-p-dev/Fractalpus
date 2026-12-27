@@ -1102,5 +1102,79 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         let r_kob = ap_loo_score_ledger_jsonl(key_ord_b, 0.001, 3u64)?
         assert r_kob.contains("\"ok\":true")
         assert r_kob.contains("\"genuine_effective\":1")
+
+        // Shift-Left Pass-6 P1 #3: LOO conflict extrema check (max - min <= 1e-6) rejects [0, 9e-7, 1.8e-6] in ALL 6 permutations!
+        let d0: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0}"
+        let d1: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0000009}"
+        let d2: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0000018}"
+        let p012: [str] = [d0.clone(), d1.clone(), d2.clone()]
+        let p021: [str] = [d0.clone(), d2.clone(), d1.clone()]
+        let p102: [str] = [d1.clone(), d0.clone(), d2.clone()]
+        let p120: [str] = [d1.clone(), d2.clone(), d0.clone()]
+        let p201: [str] = [d2.clone(), d0.clone(), d1.clone()]
+        let p210: [str] = [d2.clone(), d1.clone(), d0.clone()]
+        assert ap_loo_score_ledger_jsonl(p012, 0.001, 3u64)?.contains("\"ok\":false")
+        assert ap_loo_score_ledger_jsonl(p021, 0.001, 3u64)?.contains("\"ok\":false")
+        assert ap_loo_score_ledger_jsonl(p102, 0.001, 3u64)?.contains("\"ok\":false")
+        assert ap_loo_score_ledger_jsonl(p120, 0.001, 3u64)?.contains("\"ok\":false")
+        assert ap_loo_score_ledger_jsonl(p201, 0.001, 3u64)?.contains("\"ok\":false")
+        assert ap_loo_score_ledger_jsonl(p210, 0.001, 3u64)?.contains("\"ok\":false")
+
+        // Shift-Left Pass-6 P1 #4: tokens_saved_est inside dogfood measured_benefit does NOT earn genuine effectiveness.
+        let est_dogfood: [str] = [
+            "{\"organ_id\":\"df_est\",\"path\":\"fractalpus/experimental/df_e.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"tokens_saved_est\":10}}}"
+        ]
+        let r_dfe = ap_loo_score_ledger_jsonl(est_dogfood, 0.001, 3u64)?
+        assert r_dfe.contains("\"ok\":true")
+        assert r_dfe.contains("\"genuine_effective\":0")
+        assert r_dfe.contains("\"fake_effective_rejected\":1")
+        assert r_dfe.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left Pass-6 P1 #5: Shared file path reconciles KEEP_EFFECTIVE + DELETE (zero deletions in both orders) and deduplicates reclaimed tokens for co-deleted organs.
+        let shared_keep_a: [str] = [
+            "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_ska = ap_loo_score_ledger_jsonl(shared_keep_a, 0.001, 3u64)?
+        assert r_ska.contains("\"ok\":true")
+        assert r_ska.contains("\"deletion_count\":0")
+        assert r_ska.contains("\"kept_count\":2")
+        assert !r_ska.contains("\"action\":\"DELETE\"")
+
+        let shared_keep_b: [str] = [
+            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_skb = ap_loo_score_ledger_jsonl(shared_keep_b, 0.001, 3u64)?
+        assert r_skb.contains("\"ok\":true")
+        assert r_skb.contains("\"deletion_count\":0")
+        assert r_skb.contains("\"kept_count\":2")
+        assert !r_skb.contains("\"action\":\"DELETE\"")
+
+        let shared_del_dedup: [str] = [
+            "{\"organ_id\":\"del_a\",\"path\":\"fractalpus/experimental/co_del.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"del_b\",\"path\":\"./fractalpus/experimental\\\\co_del.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_sdd = ap_loo_score_ledger_jsonl(shared_del_dedup, 0.001, 3u64)?
+        assert r_sdd.contains("\"ok\":true")
+        assert r_sdd.contains("\"deletion_count\":2")
+        assert r_sdd.contains("\"total_tokens_reclaimed\":1000")
+
+        // Shift-Left Pass-6 P2 #6: Explicit invoked:2 + implicit state:"executed" deduplicates symmetrically to 2 in BOTH row orders.
+        let sym_inv_a: [str] = [
+            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"invoked\":2,\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"state\":\"executed\",\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_sia = ap_loo_score_ledger_jsonl(sym_inv_a, 0.001, 3u64)?
+        assert r_sia.contains("\"ok\":true")
+        assert r_sia.contains("\"invoked\":2")
+
+        let sym_inv_b: [str] = [
+            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"state\":\"executed\",\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"invoked\":2,\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_sib = ap_loo_score_ledger_jsonl(sym_inv_b, 0.001, 3u64)?
+        assert r_sib.contains("\"ok\":true")
+        assert r_sib.contains("\"invoked\":2")
     }
 }

@@ -918,6 +918,7 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
     let non_header_raw: Vec<str> = []
     let has_unified_marker = false
     let hunk_has_changes = false
+    let in_hunk = false
     let cur_syntax: DiffCommentSyntax = .Both
     let cur_preserve_indent = false
     let before_in_bc = false
@@ -945,6 +946,7 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             before_raw = []
             after_raw = []
             hunk_has_changes = false
+            in_hunk = false
             has_unified_marker = true
             before_in_bc = false
             after_in_bc = false
@@ -953,7 +955,12 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             cur_preserve_indent = detect_diff_indent_sensitive_from_path(gp) ?? false
             continue(i + 1u64)
         }
-        if str_starts_with(line, "--- ") {
+        let is_file_old_header = str_starts_with(line, "--- ")
+            && (!in_hunk
+                || (i + 1u64 < n
+                    && str_starts_with(lines[i + 1u64], "+++ ")
+                    && (i + 2u64 >= n || str_starts_with(lines[i + 2u64], "@@ "))))
+        if is_file_old_header {
             if hunk_has_changes {
                 if hunk_has_executable_change(
                     before_raw,
@@ -971,6 +978,7 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
                 cur_syntax = .Both
                 cur_preserve_indent = false
             }
+            in_hunk = false
             before_in_bc = false
             after_in_bc = false
             has_unified_marker = true
@@ -983,7 +991,7 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             }
             continue(i + 1u64)
         }
-        if str_starts_with(line, "+++ ") {
+        if !in_hunk && str_starts_with(line, "+++ ") {
             has_unified_marker = true
             let p = extract_path_header_token(line, 4u64)
             if detect_diff_comment_syntax_from_path(p) is .Some(syn) {
@@ -1010,21 +1018,27 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
             before_raw = []
             after_raw = []
             hunk_has_changes = false
+            in_hunk = true
             has_unified_marker = true
             before_in_bc = false
             after_in_bc = false
             continue(i + 1u64)
         }
-        if ledger_is_diff_header_line(line) {
+        if !in_hunk && ledger_is_diff_header_line(line) {
+            continue(i + 1u64)
+        }
+        if str_starts_with(line, "\\ No newline at end of file") {
             continue(i + 1u64)
         }
         if str_starts_with(line, "+") {
             has_unified_marker = true
             hunk_has_changes = true
+            in_hunk = true
             after_raw.push(ledger_slice_owned(line, 1u64, line.len()))
         } else if str_starts_with(line, "-") {
             has_unified_marker = true
             hunk_has_changes = true
+            in_hunk = true
             before_raw.push(ledger_slice_owned(line, 1u64, line.len()))
         } else {
             let ctx = if str_starts_with(line, " ") {
@@ -2308,6 +2322,50 @@ priv fn collect_measured_benefit_savings(
     }
 }
 
+priv fn value_is_explicitly_ineffective(v: std.json.Value, depth: u64, skip_containers: bool) -> bool {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break false
+                }
+                let k = keys.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                let val = values.get(i)
+                if k == "effective" {
+                    if val is .Bool { value } {
+                        if !value {
+                            return true
+                        }
+                    } else if strict_parse_i64(val) is .Some(n_eff) {
+                        if n_eff == 0i64 {
+                            return true
+                        }
+                    }
+                } else if k == "effective_count" {
+                    if strict_parse_i64(val) is .Some(n_ec) {
+                        if n_ec == 0i64 {
+                            return true
+                        }
+                    }
+                } else if k == "detail" || k == "provenance" {
+                    if value_is_explicitly_ineffective(val, depth + 1u64, skip_containers) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => false,
+    }
+}
+
 priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_containers: bool) {
     let acc = CollectedSavings {
         has_ms: false,
@@ -2318,14 +2376,24 @@ priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_conta
         usd_saved: 0.0,
         error_reason: "",
     }
-    if value_has_dogfood_flag(v, 0u64, skip_containers) {
+    let is_ineffective = value_is_explicitly_ineffective(v, 0u64, skip_containers)
+    let is_dogfood = value_has_dogfood_flag(v, 0u64, skip_containers)
+    if is_dogfood {
         let found_mb = false
         collect_measured_benefit_savings(v, 0u64, skip_containers, mut found_mb, mut acc)
         if !found_mb {
+            // Unmeasured dogfood cannot earn positive credit, but signed losses must still be preserved.
+            collect_savings_from_value(v, 0u64, skip_containers, mut acc)
+            if !acc.error_reason.is_empty() {
+                s.non_finite_rejected = s.non_finite_rejected + 1u64
+                s.net_positive = false
+                s.reject_reason = acc.error_reason
+                return
+            }
             s.record(SavingsObservation {
-                saved_ms: 0.0,
-                tokens_saved: 0i64,
-                usd_saved: 0.0,
+                saved_ms: if acc.saved_ms < 0.0 { acc.saved_ms } else { 0.0 },
+                tokens_saved: if acc.tokens_saved < 0i64 { acc.tokens_saved } else { 0i64 },
+                usd_saved: if acc.usd_saved < 0.0 { acc.usd_saved } else { 0.0 },
             })
             return
         }
@@ -2338,10 +2406,13 @@ priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_conta
         s.reject_reason = acc.error_reason
         return
     }
+    let final_ms = if is_ineffective && acc.saved_ms > 0.0 { 0.0 } else { acc.saved_ms }
+    let final_tok = if is_ineffective && acc.tokens_saved > 0i64 { 0i64 } else { acc.tokens_saved }
+    let final_usd = if is_ineffective && acc.usd_saved > 0.0 { 0.0 } else { acc.usd_saved }
     s.record(SavingsObservation {
-        saved_ms: acc.saved_ms,
-        tokens_saved: acc.tokens_saved,
-        usd_saved: acc.usd_saved,
+        saved_ms: final_ms,
+        tokens_saved: final_tok,
+        usd_saved: final_usd,
     })
 }
 
@@ -3081,17 +3152,53 @@ priv fn decode_effective_claim_map(
     }
 }
 
+priv fn merge_effective_claim_res(
+    base: EffectiveClaimMapResult,
+    child: EffectiveClaimMapResult,
+) -> EffectiveClaimMapResult {
+    if !base.error_reason.is_empty() {
+        return effective_claim_map_err(base.error_reason)
+    }
+    if !child.error_reason.is_empty() {
+        return effective_claim_map_err(child.error_reason)
+    }
+    if !base.lifecycle_state.is_empty()
+        && !child.lifecycle_state.is_empty()
+        && base.lifecycle_state != child.lifecycle_state {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    if (base.claims_effective && child.explicit_false)
+        || (base.explicit_false && child.claims_effective) {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    if base.has_num && child.has_num && base.num_val != child.num_val {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    EffectiveClaimMapResult {
+        has_explicit_claim: base.has_explicit_claim || child.has_explicit_claim,
+        claims_effective: base.claims_effective || child.claims_effective,
+        explicit_false: base.explicit_false || child.explicit_false,
+        has_num: base.has_num || child.has_num,
+        num_val: if base.has_num { base.num_val } else { child.num_val },
+        lifecycle_state: if !base.lifecycle_state.is_empty() {
+            base.lifecycle_state.clone()
+        } else {
+            child.lifecycle_state.clone()
+        },
+        error_reason: "",
+    }
+}
+
 priv fn decode_effective_claim(
     ev: std.SecureMap<str, std.json.Value>,
 ) -> EffectiveClaimDecode needs { std.sys.Random } {
-    let root_res = decode_effective_claim_map(ev, false)
-    if !root_res.error_reason.is_empty() {
+    let merged = decode_effective_claim_map(ev, false)
+    if !merged.error_reason.is_empty() {
         return EffectiveClaimDecode {
             claims_effective: false,
-            error_reason: root_res.error_reason,
+            error_reason: merged.error_reason,
         }
     }
-    let claims = root_res.claims_effective
     if ev.get_view_str("detail") is .Some(dv) {
         let dm_opt = try {
             val_to_secure_map(dv)?
@@ -3105,40 +3212,61 @@ priv fn decode_effective_claim(
         }
         if dm_opt is .Some(dm) {
             let det_res = decode_effective_claim_map(dm, true)
-            if !det_res.error_reason.is_empty() {
+            merged = merge_effective_claim_res(merged, det_res)
+            if !merged.error_reason.is_empty() {
                 return EffectiveClaimDecode {
                     claims_effective: false,
-                    error_reason: det_res.error_reason,
+                    error_reason: merged.error_reason,
                 }
             }
-            if !root_res.lifecycle_state.is_empty()
-                && !det_res.lifecycle_state.is_empty()
-                && root_res.lifecycle_state != det_res.lifecycle_state {
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => {
                 return EffectiveClaimDecode {
                     claims_effective: false,
-                    error_reason: "conflicting_effective_claim",
+                    error_reason: "secure_map_io_error",
                 }
             }
-            if (root_res.claims_effective && det_res.explicit_false)
-                || (root_res.explicit_false && det_res.claims_effective) {
+        }
+        if pm_opt is .Some(pm) {
+            let prov_res = decode_effective_claim_map(pm, true)
+            merged = merge_effective_claim_res(merged, prov_res)
+            if !merged.error_reason.is_empty() {
                 return EffectiveClaimDecode {
                     claims_effective: false,
-                    error_reason: "conflicting_effective_claim",
+                    error_reason: merged.error_reason,
                 }
             }
-            if root_res.has_num && det_res.has_num && root_res.num_val != det_res.num_val {
-                return EffectiveClaimDecode {
-                    claims_effective: false,
-                    error_reason: "conflicting_effective_claim",
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        return EffectiveClaimDecode {
+                            claims_effective: false,
+                            error_reason: "secure_map_io_error",
+                        }
+                    }
                 }
-            }
-            if det_res.has_explicit_claim && det_res.claims_effective {
-                claims = true
+                if pdm_opt is .Some(pdm) {
+                    let pdet_res = decode_effective_claim_map(pdm, true)
+                    merged = merge_effective_claim_res(merged, pdet_res)
+                    if !merged.error_reason.is_empty() {
+                        return EffectiveClaimDecode {
+                            claims_effective: false,
+                            error_reason: merged.error_reason,
+                        }
+                    }
+                }
             }
         }
     }
     EffectiveClaimDecode {
-        claims_effective: claims,
+        claims_effective: merged.claims_effective,
         error_reason: "",
     }
 }

@@ -1351,6 +1351,25 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         assert !unmeas_df_sav.net_positive
         assert cf_approx_eq(unmeas_df_sav.net_saved_ms, -50.0, 1e-9)
         assert unmeas_df_sav.reject_reason == "negative_net_savings_ms"
+
+        // Pass-6 P1 #1: Ineffective observation (effective_count:0 / effective:0 / effective:false) never earns positive savings while preserving signed losses.
+        let ineff_sav = evaluate_savings_json("[{\"effective_count\":0,\"saved_ms\":250},{\"saved_ms\":-50}]")
+        assert !ineff_sav.net_positive
+        assert cf_approx_eq(ineff_sav.net_saved_ms, -50.0, 1e-9)
+        assert ineff_sav.reject_reason == "negative_net_savings_ms"
+
+        let ineff_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"effective_count\":0,\"saved_ms\":250},{\"saved_ms\":-50}]}"
+        let r_ineff = evaluate_counterfactual_json(ineff_payload)
+        assert cf_contains(r_ineff, "\"ok\":false")
+        assert cf_contains(r_ineff, "\"reject_reason\":\"negative_net_savings_ms\"")
+
+        // Pass-6 P1 #2: Nested fake-effective claim inside provenance.detail fails closed as fake_effective_inflation.
+        let nested_prov_det_fake = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"provenance\":{\"kind\":\"organ\",\"detail\":{\"state\":\"effective\",\"files_checked\":5,\"findings\":0}}}]}"
+        let r_npdf = evaluate_counterfactual_json(nested_prov_det_fake)
+        assert cf_contains(r_npdf, "\"ok\":false")
+        assert cf_contains(r_npdf, "\"reject_reason\":\"fake_effective_inflation\"")
+        assert cf_contains(r_npdf, "\"effective_accepted\":0")
+        assert cf_contains(r_npdf, "\"fake_effective_rejected\":1")
     }
 
     // Pass-4 P1 #6: Operator-adjacent inline block comment (return x/*note*/+1;) normalizes to return x+1; (null/comment diff).
@@ -1380,4 +1399,8 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
 
     let rs_char_change = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-let c: char = '/';\n+let c: char = '#';\n"
     assert !is_null_or_comment_diff(rs_char_change)
+
+    // Pass-6 P2 #7: Adding `++ counter;` inside a C++ hunk produces `+++ counter;` which is an executable change, NOT a file header!
+    let cpp_pre_inc = "--- a/cnt.cpp\n+++ b/cnt.cpp\n@@ -1,2 +1,3 @@\n int f(int& counter) {\n+++ counter;\n  return counter;\n }\n"
+    assert !is_null_or_comment_diff(cpp_pre_inc)
 }

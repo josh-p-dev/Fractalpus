@@ -1331,3 +1331,54 @@ def test_p1_11_pre_pr_verify_packaging_runs_python_and_deleted_blood_resolves_pa
     assert dry_del["skipped_python_scans"] is True
     assert any("check crates/demo" in a for a in dry_del["planned_actions"])
     assert any("test crates/demo" in a for a in dry_del["planned_actions"])
+
+
+def test_mind3_fleet_reseed_overwrite_resets_degraded_health_and_capability_index(
+    tmp_path: Path,
+) -> None:
+    """Mind 3 #2: Reseeding a degraded fleet skill with overwrite=True resets health.json and restores capability_index."""
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    fleet_ops.materialize_fleet_scripts(store_dir)
+
+    sdir = store_dir / "merge-closeout"
+    (sdir / "health.json").write_text(
+        json.dumps(
+            {
+                "skill_id": "merge-closeout",
+                "version": 1,
+                "health_state": "degraded",
+                "degraded": True,
+                "consecutive_failures": 3,
+                "versions": {"1": {"consecutive_failures": 3, "degraded": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sdir / "active.json").write_text(
+        json.dumps(
+            {
+                "skill_id": "merge-closeout",
+                "active_version": 1,
+                "health_state": "degraded",
+                "degraded": True,
+                "consecutive_failures": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fleet_ops.materialize_fleet_skill("merge-closeout", store_dir, overwrite=True)
+
+    health = json.loads((sdir / "health.json").read_text(encoding="utf-8"))
+    assert health["health_state"] == "healthy"
+    assert health["degraded"] is False
+    assert health["consecutive_failures"] == 0
+    assert health["versions"]["1"]["degraded"] is False
+
+    active = json.loads((sdir / "active.json").read_text(encoding="utf-8"))
+    assert active["health_state"] == "healthy"
+    assert active["degraded"] is False
+
+    cap_index = json.loads((store_dir / "capability_index.json").read_text(encoding="utf-8"))
+    indexed_ids = {entry["skill_id"] for entry in cap_index.get("skills", [])}
+    assert "merge-closeout" in indexed_ids

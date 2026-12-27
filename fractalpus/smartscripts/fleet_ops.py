@@ -38,12 +38,15 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptStep,
     _sha256_hex,
     generate_script_source,
+    refresh_capability_index,
 )
 from fractalpus.smartscripts.healer import (
     RepairProposal,
     RepairStrategy,
     SelfHealingEngine,
     StepFailureContext,
+    _health_lock,
+    _read_state_file,
     propose_deterministic_repair,
 )
 from fractalpus.smartscripts.runtime import (
@@ -2524,7 +2527,51 @@ def _materialize_fleet_skill(
         payload = _seed_manifest_payload(manifest)
         _atomic_write_json(manifest_path, payload)
         if overwrite or not active_path.exists():
-            _atomic_write_json(active_path, {"skill_id": skill_id, "active_version": 1})
+            with _health_lock(skill_dir):
+                _atomic_write_json(
+                    active_path,
+                    {
+                        "skill_id": skill_id,
+                        "active_version": 1,
+                        "health_state": "healthy",
+                        "degraded": False,
+                        "consecutive_failures": 0,
+                    },
+                )
+                health_path = skill_dir / "health.json"
+                if overwrite and health_path.is_file():
+                    try:
+                        health_data = _read_state_file(health_path)
+                    except (OSError, ValueError):
+                        health_data = {}
+                    health_data.update(
+                        {
+                            "skill_id": skill_id,
+                            "version": 1,
+                            "health_state": "healthy",
+                            "degraded": False,
+                            "consecutive_failures": 0,
+                            "transient_failures": 0,
+                            "structural_failures": 0,
+                            "cooling_until_utc": "",
+                            "half_open_probe": False,
+                            "last_recovery_utc": _utc_now_iso(),
+                        }
+                    )
+                    versions_map = health_data.get("versions")
+                    if isinstance(versions_map, dict):
+                        v1_entry = versions_map.get("1")
+                        if not isinstance(v1_entry, dict):
+                            v1_entry = {}
+                        v1_entry["consecutive_failures"] = 0
+                        v1_entry["degraded"] = False
+                        versions_map["1"] = v1_entry
+                    _atomic_write_json(health_path, health_data)
+                if overwrite:
+                    try:
+                        refresh_capability_index(store_dir)
+                    except Exception:
+                        pass
         return SmartScriptManifest.from_dict(payload), manifest_path, script_path, True
 
 

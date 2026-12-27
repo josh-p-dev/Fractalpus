@@ -9,6 +9,7 @@ from fractalpus.podcast.kokoro_driver import (
 )
 from fractalpus.podcast.pipeline import (
     compile_cues,
+    normalize_spoken_text,
     plan_episode,
     render_episode,
     verify_manifest,
@@ -18,6 +19,7 @@ __all__ = [
     "KOKORO_SAMPLE_RATE",
     "compile_cues",
     "discover_kokoro_runtime",
+    "normalize_spoken_text",
     "plan_episode",
     "render_episode",
     "run_kokoro_batch",

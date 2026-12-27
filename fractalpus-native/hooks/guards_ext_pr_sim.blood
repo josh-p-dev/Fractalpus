@@ -1,0 +1,811 @@
+namespace fractalpus_hooks
+
+// Guard 4 (PR Verify Gate): CD action extraction, directory/symlink checks, head-mutation detection, and env simulation.
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+priv enum GeCdAction {
+    NotCd,
+    Chdir(str),
+    ChdirPrev,
+    Pushd(str),
+    Popd,
+    Unresolved,
+}
+
+priv fn ge_is_dir_or_eval_cmd(base: str) -> bool {
+    base == "cd"
+        || base == "chdir"
+        || base == "pushd"
+        || base == "popd"
+        || base == "set-location"
+        || base == "sl"
+        || base == "push-location"
+        || base == "pop-location"
+        || base == "eval"
+        || base == "source"
+        || base == "."
+        || base == "invoke-expression"
+        || base == "iex"
+}
+
+priv fn ge_is_cd_wrapper_token(raw: str) -> bool {
+    let clean = ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(raw)))
+    if clean == "&" || ge_is_env_assignment_tok(clean) {
+        return true
+    }
+    let b = cmd_basename(clean)
+    b == "builtin" || b == "command" || b == "exec" || b == "env" || b == "nohup"
+        || b == "time" || b == "nice" || b == "stdbuf" || b == "sudo" || b == "timeout"
+        || b == "if" || b == "elif" || b == "elseif" || b == "while" || b == "until"
+        || b == "then" || b == "else" || b == "do" || b == "!"
+}
+
+pub fn ge_extract_cd_action(tokens: Vec<str>, shell: GeShellKind) -> GeCdAction {
+    if tokens.is_empty() {
+        return .NotCd
+    }
+    let first_raw = ge_trim(strip_shell_quotes(tokens[0]))
+    let first_unwrapped = ge_strip_leading_group_openers(first_raw)
+    let had_group_prefix = first_unwrapped.len() < first_raw.len()
+    let first_base = cmd_basename(first_unwrapped)
+    if first_base == "eval" || first_base == "source" || first_base == "."
+        || first_base == "invoke-expression" || first_base == "iex"
+    {
+        return .Unresolved
+    }
+    // Never simulate wrapped/prefixed directory commands (`builtin cd`, `command -v cd`,
+    // `env cd`, `if ... cd`, `(cd ...)`, `$x = Set-Location ...`): fail closed whenever
+    // a wrapped segment invokes or references a directory/eval command.
+    if had_group_prefix || ge_is_cd_wrapper_token(tokens[0]) || ge_is_ps_var_lhs(tokens[0]) {
+        loop (ti: u64 = 0) {
+            if ti >= tokens.len() { break }
+            let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[ti])))))
+            if ge_is_dir_or_eval_cmd(cmd_basename(clean)) {
+                return .Unresolved
+            }
+            continue(ti + 1)
+        }
+        return .NotCd
+    }
+    let start: u64 = 0
+    let base = first_base
+    let is_ps_only_dir = base == "set-location" || base == "sl" || base == "push-location" || base == "pop-location"
+    if is_ps_only_dir && shell != .PowerShell {
+        // PowerShell cmdlets fail in Bash/cmd and leave the shell in the original directory.
+        return .Unresolved
+    }
+    if base == "popd" || base == "pop-location" {
+        if start + 1 < tokens.len() {
+            return .Unresolved
+        }
+        return .Popd
+    }
+    let is_ps_cmdlet = base == "set-location" || base == "sl" || base == "push-location"
+    let is_push = base == "push-location" || base == "pushd"
+    let is_cd = is_push || base == "cd" || base == "chdir" || base == "set-location" || base == "sl"
+    if !is_cd {
+        return .NotCd
+    }
+    let target = ""
+    let has_target = false
+    let after_dd = false
+    loop (i: u64 = start + 1) {
+        if i >= tokens.len() { break }
+        let raw = ge_trim(strip_shell_quotes(tokens[i]))
+        let lo = ascii_lower(raw)
+        if !after_dd {
+            if raw == "--" {
+                after_dd = true
+                continue(i + 1)
+            }
+            if raw == "-" {
+                if has_target || is_ps_cmdlet { return .Unresolved }
+                target = "-"
+                has_target = true
+                continue(i + 1)
+            }
+            // Reject ambiguous shell-specific cd flags (`/d`, `-L`, `-P`, `-e`, `-@`, or
+            // PowerShell `-Path`/`-LiteralPath` on `cd`/`chdir`/`pushd`): they fail in one
+            // shell and leave execution in the original directory.
+            if lo == "/d" {
+                return .Unresolved
+            }
+            if is_ps_cmdlet {
+                if lo == "-path" || lo == "-literalpath" {
+                    if has_target || i + 1 >= tokens.len() { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(tokens[i + 1]))
+                    has_target = true
+                    continue(i + 2)
+                }
+                // PowerShell accepts `:` (`-Path:../wt1`, `-LiteralPath:../wt1`) and rejects `=`
+                // with NamedParameterNotFound while staying in the original directory.
+                if lo.starts_with("-path:") {
+                    if has_target { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(ge_slice(raw, 6, raw.len())))
+                    has_target = true
+                    continue(i + 1)
+                }
+                if lo.starts_with("-literalpath:") {
+                    if has_target { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(ge_slice(raw, 13, raw.len())))
+                    has_target = true
+                    continue(i + 1)
+                }
+            }
+            if raw.starts_with("-") || raw.starts_with("+") {
+                return .Unresolved
+            }
+        }
+        if has_target { return .Unresolved }
+        target = raw
+        has_target = true
+        continue(i + 1)
+    }
+    if !has_target || target.is_empty() {
+        return .Unresolved
+    }
+    if target == "-" {
+        if is_push || shell != .Bash { return .Unresolved }
+        return .ChdirPrev
+    }
+    if shell == .Bash && ge_contains_byte(target, 92) {
+        return .Unresolved
+    }
+    if target.starts_with("~") || target.contains("$") || target.contains("`")
+        || target.contains("%") || target.contains("*") || target.contains("?")
+        || target.contains(")") || target.contains("}")
+    {
+        return .Unresolved
+    }
+    if is_push { .Pushd(target) } else { .Chdir(target) }
+}
+
+pub enum GeCwdSim {
+    Unchanged,
+    Changed(str),
+    Ambiguous,
+}
+
+pub fn ge_tokenize_pr_segment(seg: str, shell: GeShellKind) -> TokenizedSegment {
+    let tk = tokenize_shell_segment(seg)
+    if tk.ok { return tk }
+    // Handle Windows/PowerShell directory paths ending in a trailing backslash
+    // (e.g. `Set-Location ..\wt1\; gh pr create`), ONLY on PowerShell/cmd.
+    if shell != .Bash && seg.ends_with("\\") && !seg.ends_with("\\\\") {
+        let trimmed = ge_slice(seg, 0, seg.len() - 1)
+        let retry = tokenize_shell_segment(trimmed)
+        if retry.ok { return retry }
+    }
+    tk
+}
+
+priv fn ge_is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ge_verify_no_symlink_ancestors(canon_path: str) -> bool needs { std.sys.Fs } {
+    let root = ""
+    let start_idx: u64 = 0
+    if ss_is_win_drive_prefix(canon_path) && canon_path.len() >= 3 && canon_path.byte(2) == 47 {
+        root = ge_slice(canon_path, 0, 3)
+        start_idx = 3
+    } else if canon_path.starts_with("/") {
+        root = "/"
+        start_idx = 1
+    } else {
+        return false
+    }
+    let rem = ge_slice(canon_path, start_idx, canon_path.len())
+    let cur = root
+    for seg in rem.split("/") {
+        if seg.is_empty() { continue }
+        cur = ss_join_canon_step(cur, seg)
+        if !ge_is_real_dir(cur) {
+            return false
+        }
+    }
+    true
+}
+
+// Stepwise, symlink-checked directory resolution: validates every traversed component
+// via `lstat` (requiring a real non-symlink directory) BEFORE collapsing `..`, so
+// symlink traversal (`cd -P ../wt1/link/..` or `cd ../wt1/link/..`), non-directory
+// targets (`cd ../wt1/file; gh pr create`), and nonexistent intermediates fail closed.
+pub fn ge_resolve_cd_target_stepwise(cur_canon: str, raw_target: str, shell: GeShellKind) -> Option<str> needs { std.sys.Fs } {
+    if ss_has_nul(raw_target) { return .None }
+    let trimmed = ge_trim(raw_target)
+    if shell == .Bash && ge_contains_byte(trimmed, 92) {
+        return .None
+    }
+    let norm = if shell == .Bash { trimmed } else { ss_normalize_slashes(trimmed) }
+    if norm.is_empty() { return .None }
+    let step = ""
+    let root_len: u64 = 1
+    let rel_part = norm.clone()
+    if ss_is_win_drive_prefix(norm) {
+        if norm.len() < 3 || norm.byte(2) != 47 {
+            return .None
+        }
+        step = ge_slice(norm, 0, 3)
+        root_len = 3
+        rel_part = ge_slice(norm, 3, norm.len())
+    } else if norm.starts_with("/") {
+        step = "/"
+        root_len = 1
+        rel_part = ge_slice(norm, 1, norm.len())
+    } else {
+        if !ge_verify_no_symlink_ancestors(cur_canon) {
+            return .None
+        }
+        step = cur_canon.clone()
+        root_len = if ss_is_win_drive_prefix(cur_canon) { 3 } else { 1 }
+    }
+    for seg in rel_part.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if step.len() > root_len && !ge_is_real_dir(step) {
+                return .None
+            }
+            if step.len() <= root_len {
+                return .None
+            }
+            let parent = parent_dir(step)
+            step = if parent.len() < root_len { ge_slice(step, 0, root_len) } else { parent }
+            if step.len() > root_len && !ge_is_real_dir(step) {
+                return .None
+            }
+            continue
+        }
+        let next_step = ss_join_canon_step(step, seg)
+        if !ge_is_real_dir(next_step) {
+            return .None
+        }
+        step = next_step
+    }
+    if step.len() > root_len && !ge_is_real_dir(step) {
+        return .None
+    }
+    .Some(step)
+}
+
+priv fn ge_is_safe_readonly_git_subcmd(sub: str) -> bool {
+    sub == "status"
+        || sub == "diff"
+        || sub == "log"
+        || sub == "show"
+        || sub == "rev-parse"
+        || sub == "rev-list"
+        || sub == "push"
+        || sub == "ls-remote"
+        || sub == "describe"
+        || sub == "shortlog"
+        || sub == "blame"
+        || sub == "grep"
+        || sub == "ls-files"
+        || sub == "ls-tree"
+        || sub == "cat-file"
+        || sub == "for-each-ref"
+        || sub == "show-ref"
+        || sub == "merge-base"
+        || sub == "check-ignore"
+        || sub == "version"
+        || sub == "help"
+        || sub == "diff-index"
+        || sub == "diff-tree"
+        || sub == "diff-files"
+        || sub == "name-rev"
+        || sub == "count-objects"
+}
+
+// Fail closed when a preceding command in the same shell invocation can mutate git HEAD
+// (e.g. `git switch`, `git checkout`, `git commit`, `git reset`, `git rebase`, `git cherry-pick`,
+// `git update-ref`, `git symbolic-ref`, unknown git aliases, `gh pr checkout`/`co`, `gh repo sync`).
+pub fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
+    let (_, start) = ge_find_cmd_start(tokens)
+    if start >= tokens.len() {
+        return false
+    }
+    let cmd_clean = ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[start])))
+    loop {
+        if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
+            cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
+            continue
+        }
+        break
+    }
+    let base = cmd_basename(cmd_clean)
+    if base == "git" {
+        let sub_idx = ge_git_subcommand_index(tokens, start)
+        loop (gi: u64 = start + 1) {
+            if gi >= sub_idx || gi >= tokens.len() { break }
+            let g_lo = ascii_lower(strip_shell_quotes(tokens[gi]))
+            if g_lo.contains("alias.") {
+                return true
+            }
+            continue(gi + 1)
+        }
+        if sub_idx >= tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[sub_idx]))))
+        if sub == "branch" {
+            return !ge_is_readonly_git_branch(tokens, sub_idx)
+        }
+        if sub == "fetch" {
+            let after_dd = false
+            return loop (fi: u64 = sub_idx + 1) {
+                if fi >= tokens.len() { break false }
+                let ft = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[fi])))
+                if !after_dd && ft == "--" {
+                    after_dd = true
+                    continue(fi + 1)
+                }
+                if !after_dd && ft.starts_with("-") {
+                    let flo = ascii_lower(ft)
+                    if flo == "--update-head-ok" {
+                        break true
+                    }
+                    if !ft.starts_with("--") && ft.len() >= 2 {
+                        let has_u = loop (k: u64 = 1) {
+                            if k >= ft.len() { break false }
+                            let ch = ft.byte(k)
+                            if ch == 117 { break true }
+                            if !is_ascii_alpha(ch) || ge_byte_in_str(ch, "ojSC") { break false }
+                            continue(k + 1)
+                        }
+                        if has_u { break true }
+                    }
+                    continue(fi + 1)
+                }
+                // Any explicit refspec (`src:dst`) in `git fetch` can update local branch refs.
+                if ge_contains_byte(ft, 58) {
+                    break true
+                }
+                continue(fi + 1)
+            }
+        }
+        return !ge_is_safe_readonly_git_subcmd(sub)
+    }
+    if base == "gh" {
+        let gi: u64 = start + 1
+        let grp = ""
+        loop {
+            if gi >= tokens.len() { return false }
+            let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[gi])))
+            if tok == "--" { return false }
+            if ge_parse_repo_flag_value(tok, tokens, gi, "") is .Some((_, next_i)) {
+                gi = next_i
+                continue
+            }
+            if tok.starts_with("-") {
+                gi += 1
+                continue
+            }
+            grp = ascii_lower(tok)
+            if grp != "pr" && grp != "repo" { return false }
+            gi += 1
+            break
+        }
+        loop {
+            if gi >= tokens.len() { return false }
+            let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[gi])))
+            if tok == "--" { return false }
+            if ge_parse_repo_flag_value(tok, tokens, gi, "") is .Some((_, next_i)) {
+                gi = next_i
+                continue
+            }
+            if tok.starts_with("-") {
+                gi += 1
+                continue
+            }
+            let sub = ascii_lower(tok)
+            if grp == "pr" {
+                return sub == "checkout" || sub == "co" || sub == "update-branch"
+            }
+            return sub == "sync" || sub == "set-default"
+        }
+    }
+    false
+}
+
+priv fn ge_split_env_kv(raw_tok: str) -> Option<(str, str)> {
+    let t = ge_trim(raw_tok)
+    if t.len() >= 2 && ((t.byte(0) == 39 && t.byte(t.len() - 1) == 39) || (t.byte(0) == 34 && t.byte(t.len() - 1) == 34)) {
+        t = ge_slice(t, 1, t.len() - 1)
+    }
+    let eq_pos: u64 = loop (k: u64 = 0) {
+        if k >= t.len() { break 0 }
+        if t.byte(k) == 61 { break k }
+        continue(k + 1)
+    }
+    if eq_pos == 0 {
+        return .None
+    }
+    let lhs = ascii_lower(ge_trim(ge_slice(t, 0, eq_pos)))
+    if lhs.starts_with("$$env:") {
+        lhs = ge_slice(lhs, 5, lhs.len())
+    } else if lhs.starts_with("env:\\") || lhs.starts_with("env:/") {
+        lhs = ge_slice(lhs, 5, lhs.len())
+    } else if lhs.starts_with("env:") {
+        lhs = ge_slice(lhs, 4, lhs.len())
+    }
+    if lhs.is_empty() {
+        return .None
+    }
+    let valid_lhs = loop (j: u64 = 0) {
+        if j >= lhs.len() { break true }
+        if !is_word_byte(lhs.byte(j)) { break false }
+        continue(j + 1)
+    }
+    if !valid_lhs {
+        return .None
+    }
+    let rhs = ge_trim(strip_shell_quotes(ge_slice(t, eq_pos + 1, t.len())))
+    .Some((lhs, rhs))
+}
+
+priv fn ge_apply_env_kv(move state: GeEnvState, key: str, val: str, conditional: bool) -> GeEnvState {
+    if key == "gh_repo" {
+        if conditional || val.is_empty() || ge_contains_byte(val, 36) || ge_contains_byte(val, 96) || ge_contains_byte(val, 37) {
+            state.gh_repo = ""
+            state.gh_repo_unset = false
+            state.gh_repo_invalid = true
+        } else {
+            let norm = ge_normalize_gh_repo(val)
+            if norm.is_empty() {
+                state.gh_repo = ""
+                state.gh_repo_unset = false
+                state.gh_repo_invalid = true
+            } else {
+                state.gh_repo = norm
+                state.gh_repo_unset = false
+                state.gh_repo_invalid = false
+            }
+        }
+    } else if key == "gh_host" {
+        let host = ascii_lower(ge_trim(val))
+        if conditional || ge_contains_byte(val, 36) || ge_contains_byte(val, 96) || ge_contains_byte(val, 37) {
+            state.gh_host_invalid = true
+        } else if !host.is_empty() && host != "github.com" {
+            state.gh_host_invalid = true
+        } else if host == "github.com" {
+            state.gh_host_invalid = false
+        }
+    }
+    state
+}
+
+pub fn ge_extract_prefix_env_state_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> GeEnvState {
+    let state = ge_empty_env_state()
+    let i: u64 = from_idx
+    while i < cmd_start && i < tokens.len() {
+        let tok = ge_strip_leading_group_openers(ge_trim(tokens[i]))
+        if ge_split_env_kv(tok) is .Some((k, v)) {
+            state = ge_apply_env_kv(move state, k, v, false)
+            i += 1
+            continue
+        }
+        let base = cmd_basename(tok)
+        if base == "env" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let raw_et = ge_trim(tokens[i])
+                let et = ge_trim(strip_shell_quotes(raw_et))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
+                }
+                if elo == "-i" || elo == "--ignore-environment" {
+                    state.gh_repo = ""
+                    state.gh_repo_unset = true
+                    state.gh_repo_invalid = false
+                    state.gh_host_invalid = false
+                    i += 1
+                    continue
+                }
+                if elo == "--unset" {
+                    if i + 1 < cmd_start && i + 1 < tokens.len() {
+                        let uvar = ascii_lower(ge_trim(strip_shell_quotes(tokens[i + 1])))
+                        if uvar == "gh_repo" {
+                            state.gh_repo = ""
+                            state.gh_repo_unset = true
+                            state.gh_repo_invalid = false
+                        } else if uvar == "gh_host" {
+                            state.gh_host_invalid = false
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                if elo.starts_with("--unset=") {
+                    let uvar = ascii_lower(ge_trim(ge_slice(et, 8, et.len())))
+                    if uvar == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if uvar == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    i += 1
+                    continue
+                }
+                if et.starts_with("-") && !et.starts_with("--") && et.len() >= 2 {
+                    let takes_next = false
+                    let unset_var = ""
+                    loop (k: u64 = 1) {
+                        if k >= et.len() { break }
+                        let ch = et.byte(k)
+                        if ch == 105 {
+                            state.gh_repo = ""
+                            state.gh_repo_unset = true
+                            state.gh_repo_invalid = false
+                            state.gh_host_invalid = false
+                        } else if ch == 117 {
+                            if k + 1 < et.len() {
+                                unset_var = ascii_lower(ge_slice(et, k + 1, et.len()))
+                            } else {
+                                takes_next = true
+                                if i + 1 < cmd_start && i + 1 < tokens.len() {
+                                    unset_var = ascii_lower(ge_trim(strip_shell_quotes(tokens[i + 1])))
+                                }
+                            }
+                            break
+                        } else if ch == 67 || ch == 83 {
+                            if k + 1 == et.len() { takes_next = true }
+                            break
+                        }
+                        continue(k + 1)
+                    }
+                    if unset_var == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if unset_var == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    if takes_next { i += 2 } else { i += 1 }
+                    continue
+                }
+                if elo == "--chdir" || elo == "--split-string" {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                if ge_split_env_kv(raw_et) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, false)
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    state
+}
+
+priv fn ge_env_var_name_from_ps_target(raw: str) -> str {
+    let lo = ascii_lower(ge_trim(strip_shell_quotes(raw)))
+    if lo.starts_with("$$env:") {
+        return ge_slice(lo, 5, lo.len())
+    }
+    if lo.starts_with("env:\\") || lo.starts_with("env:/") {
+        return ge_slice(lo, 5, lo.len())
+    }
+    if lo.starts_with("env:") {
+        return ge_slice(lo, 4, lo.len())
+    }
+    ""
+}
+
+priv fn ge_seg_dominates_target(segs: Vec<GeCmdSeg>, idx: u64, stop_idx: u64, compound_depth: u64) -> bool {
+    if idx >= segs.len() || compound_depth > 0 {
+        return false
+    }
+    let seg = segs[idx]
+    if seg.in_group || seg.prev_op == .Or || seg.prev_op == .Pipe || seg.prev_op == .Bg
+        || seg.next_op == .Pipe || seg.next_op == .Bg
+    {
+        return false
+    }
+    if seg.prev_op == .Start || seg.prev_op == .Seq {
+        return true
+    }
+    // For `&&`-guarded segments (`prev_op == .And`), this segment dominates `stop_idx`
+    // ONLY if every subsequent segment up to `stop_idx` stays in the same unbroken `&&` chain.
+    loop (k: u64 = idx + 1) {
+        if k > stop_idx || k >= segs.len() { break true }
+        if segs[k].prev_op != .And || segs[k].in_group {
+            break false
+        }
+        continue(k + 1)
+    }
+}
+
+pub fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64, shell: GeShellKind) -> GeEnvState {
+    let state = ge_empty_env_state()
+    let compound_depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= stop_idx || i >= segs.len() { break }
+        let seg = segs[i]
+        let tk = ge_tokenize_pr_segment(seg.text, shell)
+        if !tk.ok || tk.tokens.is_empty() {
+            let raw_lo = ascii_lower(seg.text)
+            if raw_lo.contains("gh_repo") {
+                state.gh_repo_invalid = true
+            }
+            if raw_lo.contains("gh_host") {
+                state.gh_host_invalid = true
+            }
+            continue(i + 1)
+        }
+        let tokens = tk.tokens
+        let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[0])))
+        if first_lo == "if" || first_lo == "for" || first_lo == "while"
+            || first_lo == "until" || first_lo == "case" || first_lo == "select"
+        {
+            compound_depth += 1
+        } else if (first_lo == "fi" || first_lo == "done" || first_lo == "esac") && compound_depth > 0 {
+            compound_depth -= 1
+        }
+        let conditional = !ge_seg_dominates_target(segs, i, stop_idx, compound_depth)
+        // Skip leading control-flow prefixes first so PowerShell `$env:GH_REPO = "val"`
+        // is not mis-skipped by `ge_skip_leading_env_and_call_op` (which treats `$env:...` as an env tok).
+        let cf_start = ge_skip_control_flow_prefix(tokens)
+        if cf_start > 0 {
+            conditional = true
+        }
+        if cf_start >= tokens.len() {
+            continue(i + 1)
+        }
+        // PowerShell spaced assignment: `$env:GH_REPO = "org/other"`
+        if cf_start + 2 < tokens.len() {
+            let ps_key = ge_env_var_name_from_ps_target(tokens[cf_start])
+            if !ps_key.is_empty() && ge_trim(tokens[cf_start + 1]) == "=" {
+                let ps_val = ge_trim(strip_shell_quotes(tokens[cf_start + 2]))
+                state = ge_apply_env_kv(move state, ps_key, ps_val, conditional)
+                continue(i + 1)
+            }
+        }
+        // Standalone bare shell assignments (e.g. `GH_REPO=org/other` or `$env:GH_REPO="org/other"`):
+        // ONLY when EVERY token in `cf_start..` is a direct `KEY=VAL` assignment — NEVER
+        // treat standalone `env GH_REPO=org/project;` (child process!) as mutating parent shell state.
+        let all_bare_kv = loop (ti: u64 = cf_start) {
+            if ti >= tokens.len() { break true }
+            if ge_split_env_kv(tokens[ti]) is .None { break false }
+            continue(ti + 1)
+        }
+        if all_bare_kv {
+            loop (ti: u64 = cf_start) {
+                if ti >= tokens.len() { break }
+                if ge_split_env_kv(tokens[ti]) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, conditional)
+                }
+                continue(ti + 1)
+            }
+            continue(i + 1)
+        }
+        let start = cf_start
+        let cmd_clean = ge_trim(strip_shell_quotes(tokens[start]))
+        loop {
+            if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
+                conditional = true
+                cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
+                continue
+            }
+            break
+        }
+        if ge_split_env_kv(cmd_clean) is .Some((k, v)) && start + 1 == tokens.len() {
+            state = ge_apply_env_kv(move state, k, v, conditional)
+            continue(i + 1)
+        }
+        let base = cmd_basename(cmd_clean)
+        if base == "builtin" && start + 1 < tokens.len() {
+            conditional = true
+            start += 1
+            base = cmd_basename(ge_trim(strip_shell_quotes(tokens[start])))
+        }
+        if base == "export" || base == "declare" || base == "typeset" || base == "set" {
+            loop (ti: u64 = start + 1) {
+                if ti >= tokens.len() { break }
+                let tok = ge_trim(tokens[ti])
+                if ge_split_env_kv(tok) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, conditional)
+                }
+                continue(ti + 1)
+            }
+        } else if base == "unset" {
+            if !conditional && shell == .Bash {
+                loop (ti: u64 = start + 1) {
+                    if ti >= tokens.len() { break }
+                    let uvar = ascii_lower(ge_trim(strip_shell_quotes(tokens[ti])))
+                    if uvar == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if uvar == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    continue(ti + 1)
+                }
+            }
+        } else if base == "set-item" || base == "si" || base == "new-item" || base == "ni" {
+            let ps_key = ""
+            let ps_val = ""
+            let has_val = false
+            loop (ti: u64 = start + 1) {
+                if ti >= tokens.len() { break }
+                let raw = ge_trim(strip_shell_quotes(tokens[ti]))
+                let lo = ascii_lower(raw)
+                if lo == "-path" || lo == "-literalpath" {
+                    if ti + 1 < tokens.len() {
+                        ps_key = ge_env_var_name_from_ps_target(tokens[ti + 1])
+                    }
+                    continue(ti + 2)
+                }
+                if lo.starts_with("-path:") {
+                    ps_key = ge_env_var_name_from_ps_target(ge_slice(raw, 6, raw.len()))
+                    continue(ti + 1)
+                }
+                if lo.starts_with("-literalpath:") {
+                    ps_key = ge_env_var_name_from_ps_target(ge_slice(raw, 13, raw.len()))
+                    continue(ti + 1)
+                }
+                if lo == "-value" {
+                    if ti + 1 < tokens.len() {
+                        ps_val = ge_trim(strip_shell_quotes(tokens[ti + 1]))
+                        has_val = true
+                    }
+                    continue(ti + 2)
+                }
+                if lo.starts_with("-value:") {
+                    ps_val = ge_trim(strip_shell_quotes(ge_slice(raw, 7, raw.len())))
+                    has_val = true
+                    continue(ti + 1)
+                }
+                if raw.starts_with("-") {
+                    continue(ti + 1)
+                }
+                if ps_key.is_empty() {
+                    ps_key = ge_env_var_name_from_ps_target(raw)
+                } else if !has_val {
+                    ps_val = raw
+                    has_val = true
+                }
+                continue(ti + 1)
+            }
+            if !ps_key.is_empty() {
+                state = ge_apply_env_kv(move state, ps_key, ps_val, conditional)
+            }
+        } else if base == "remove-item" || base == "ri" || base == "del" {
+            if !conditional && shell == .PowerShell {
+                loop (ti: u64 = start + 1) {
+                    if ti >= tokens.len() { break }
+                    let pk = ge_env_var_name_from_ps_target(tokens[ti])
+                    if pk == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if pk == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    continue(ti + 1)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    state
+}

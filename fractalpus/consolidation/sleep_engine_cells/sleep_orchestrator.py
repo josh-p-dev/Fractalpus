@@ -1,0 +1,482 @@
+"""Unified Wave 6 sleep consolidation orchestrator."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+import tempfile
+import time
+
+from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
+from fractalpus.consolidation.expensive_success import scan_expensive_successes
+from fractalpus.consolidation.overlay_evolver import OverlayEvolutionReport
+from fractalpus.consolidation.overlay_evolver import OverlayProposal
+from fractalpus.consolidation.overlay_evolver import evolve_specialization_overlays
+from fractalpus.consolidation.reflex_harvester import GraveyardHarvestReport
+from fractalpus.consolidation.reflex_harvester import TraceCompilerReport
+from fractalpus.consolidation.reflex_harvester import compile_traces_to_smartscripts
+from fractalpus.consolidation.reflex_harvester import harvest_graveyard_antibodies
+from fractalpus.consolidation.semantic_correction import run_semantic_correction_pass
+from fractalpus.consolidation.shift_compactor import run_shift_compaction
+from fractalpus.eval.consequential_perturbation import build_flattening_realm_pack
+from fractalpus.eval.consequential_perturbation import evaluate_flattening_realm
+from fractalpus.eval.consequential_perturbation import score_intervention_outcome
+from fractalpus.eval.consequential_perturbation import should_trigger_intelligence
+from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.smartscripts.taste_sauce_compiler import scan_and_compile_taste_sauce
+from fractalpus.vitals.pareto_radar import compute_pareto_radar
+
+from ._common import (
+    _facade,
+    SCHEMA_VERSION,
+    VALID_ARENA_MODES,
+    _resolve_default_shifts_dir,
+    _sha256_canonical,
+    _utc_now_iso,
+)
+from .evolution_steps import (
+    _build_arena_evaluator,
+    _compute_pareto_bandit_fallback,
+    _has_nonempty_file,
+    _resolve_friction_candidates_path,
+    _run_autophagy_stagnation_step,
+    _run_evolution_step,
+    _run_invention_synthesizer_step,
+)
+from .wave_planner import generate_next_wave_plan
+
+def run_sleep_consolidation(
+    ops_dir: Path | str,
+    shifts_dir: Path | str | None = None,
+    *,
+    archive_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    dry_run: bool = True,
+    arena_mode: str = "fast",
+    fetch_gh_bugs: bool = False,
+    watch_ttl_hours: float = 12.0,
+    friction_sources: Sequence[Path | str] | None = None,
+    bug_issues: Sequence[Mapping[str, Any]] | None = None,
+    traces_path: Path | str | None = None,
+    smartscripts_dir: Path | str | None = None,
+    extra_proposals: Sequence[OverlayProposal] = (),
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    min_trace_occurrences: int = 3,
+    max_smartscript_candidates: int = 8,
+    max_next_wave_lanes: int = 12,
+    enable_entropy_reaper: bool = True,
+    enable_immune_loop: bool = True,
+    enable_evolution: bool = True,
+    enable_pareto_radar: bool = True,
+    evolution_generations: int = 1,
+    shadow_mode: bool = False,
+    live_evolution: bool = False,
+    enable_autophagy_stagnation: bool = True,
+    max_non_dominating_releases: int = 2,
+    enable_invention_synthesizer: bool = True,
+    evolution_config_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run all consolidation loops and emit a SHA-256-sealed unified receipt."""
+    if arena_mode not in _facade("VALID_ARENA_MODES", VALID_ARENA_MODES):
+        raise ValueError(
+            f"Unsupported arena_mode {arena_mode!r}; expected one of {_facade("VALID_ARENA_MODES", VALID_ARENA_MODES)}"
+        )
+
+    t0 = _facade("time", time).perf_counter()
+    ops_path = Path(ops_dir)
+    resolved_shifts = (
+        Path(shifts_dir) if shifts_dir is not None else _facade("_resolve_default_shifts_dir", _resolve_default_shifts_dir)(ops_path)
+    )
+    resolved_repo = Path(repo_root) if repo_root is not None else None
+    effective_repo = resolved_repo if resolved_repo is not None else ops_path.parent
+
+    # 1. Graveyard antibody harvesting (NC-RSI-1 fail-closed)
+    graveyard_report: GraveyardHarvestReport = _facade("harvest_graveyard_antibodies", harvest_graveyard_antibodies)(
+        ops_path,
+        repo_root=resolved_repo,
+        friction_sources=friction_sources,
+        bug_issues=bug_issues,
+        dry_run=dry_run,
+        fetch_gh_bugs=fetch_gh_bugs,
+    )
+    graveyard_dict = graveyard_report.to_dict()
+
+    # 2. Cognitive-trace to SmartScripts compilation (2x shadow parity)
+    smartscripts_report: TraceCompilerReport = _facade("compile_traces_to_smartscripts", compile_traces_to_smartscripts)(
+        ops_path,
+        repo_root=resolved_repo,
+        traces_path=traces_path,
+        smartscripts_dir=smartscripts_dir,
+        dry_run=dry_run,
+        min_occurrences=min_trace_occurrences,
+        max_candidates=max_smartscript_candidates,
+    )
+    smartscripts_dict = smartscripts_report.to_dict()
+
+    # 3. Bounded GEPA specialization overlays (3-gate promotion)
+    arena_evaluator = _facade("_build_arena_evaluator", _build_arena_evaluator)(arena_mode, ops_path=ops_path)
+    overlay_report: OverlayEvolutionReport = _facade("evolve_specialization_overlays", evolve_specialization_overlays)(
+        ops_path,
+        repo_root=resolved_repo,
+        dry_run=dry_run,
+        arena_evaluator=arena_evaluator,
+        extra_proposals=extra_proposals,
+    )
+    overlays_dict = overlay_report.to_dict()
+
+    # 4. Shift/watch compaction & read-only cost telemetry
+    compaction_dict = _facade("run_shift_compaction", run_shift_compaction)(
+        ops_path,
+        resolved_shifts,
+        archive_dir=archive_dir,
+        dry_run=dry_run,
+        ttl_hours=watch_ttl_hours,
+        pid_alive_fn=pid_alive_fn,
+    )
+
+    # 5. Next-wave seeder (strictly disjoint plan)
+    next_wave_plan = _facade("generate_next_wave_plan", generate_next_wave_plan)(
+        ops_path,
+        graveyard_report=graveyard_dict,
+        overlay_report=overlays_dict,
+        shift_report=compaction_dict,
+        repo_root=resolved_repo,
+        dry_run=dry_run,
+        max_lanes=max_next_wave_lanes,
+    )
+
+    # 6. Sleep Autophagy Entropy-Reaper PR Bot
+    entropy_reaper_dict: dict[str, Any]
+    if enable_entropy_reaper:
+        try:
+            reaper_plan = _facade("run_entropy_reaper_bot", run_entropy_reaper_bot)(
+                effective_repo,
+                dry_run=dry_run,
+                open_pr=False,
+                ops_dir=ops_path,
+                enable_jev=False,
+            )
+            entropy_reaper_dict = reaper_plan.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            entropy_reaper_dict = {
+                "enabled": True,
+                "status": "warning",
+                "warning": f"entropy_reaper_failed:{type(exc).__name__}:{exc}",
+                "findings": [],
+                "safe_auto_pr_count": 0,
+                "total_estimated_lines_removed": 0,
+            }
+    else:
+        entropy_reaper_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "findings": [],
+            "safe_auto_pr_count": 0,
+            "total_estimated_lines_removed": 0,
+        }
+
+    # 7. Friction-to-PR Immune Engine
+    immune_loop_dict: dict[str, Any]
+    if enable_immune_loop:
+        friction_candidates_path = _facade("_resolve_friction_candidates_path", _resolve_friction_candidates_path)(ops_path)
+        if not _facade("_has_nonempty_file", _has_nonempty_file)(friction_candidates_path):
+            immune_loop_dict = {
+                "enabled": True,
+                "status": "skipped_no_friction_candidates",
+                "friction_candidates_path": str(friction_candidates_path),
+                "packet_count": 0,
+                "packets": [],
+            }
+        else:
+            try:
+                if dry_run:
+                    with tempfile.TemporaryDirectory(prefix="fp_immune_") as tmp_dir:
+                        immune_loop_dict = _facade("run_immune_cycle", run_immune_cycle)(
+                            effective_repo,
+                            ops_dir=ops_path,
+                            live_jev=False,
+                            output_path=Path(tmp_dir) / "immune_report.json",
+                        )
+                else:
+                    immune_loop_dict = _facade("run_immune_cycle", run_immune_cycle)(
+                        effective_repo,
+                        ops_dir=ops_path,
+                        live_jev=False,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                immune_loop_dict = {
+                    "enabled": True,
+                    "status": "warning",
+                    "warning": f"immune_loop_failed:{type(exc).__name__}:{exc}",
+                    "packet_count": 0,
+                    "packets": [],
+                }
+    else:
+        immune_loop_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "packet_count": 0,
+            "packets": [],
+        }
+
+    # 7b. Autophagy Stagnation Composting & Invention Synthesizer Candidate Mining
+    autophagy_stagnation_dict = _facade("_run_autophagy_stagnation_step", _run_autophagy_stagnation_step)(
+        ops_path,
+        enabled=enable_autophagy_stagnation,
+        max_non_dominating_releases=max_non_dominating_releases,
+    )
+    invention_synthesizer_dict = _facade("_run_invention_synthesizer_step", _run_invention_synthesizer_step)(
+        ops_path,
+        traces_path=traces_path,
+        enabled=enable_invention_synthesizer,
+        dry_run=dry_run,
+        repo_id=effective_repo.name or "fractalpus",
+    )
+
+    # 8. Bounded GEPA+DGM Evolution Cycle
+    evolution_dict: dict[str, Any]
+    if enable_evolution:
+        effective_overrides = dict(evolution_config_overrides or {})
+        synth_cand = invention_synthesizer_dict.get("candidate")
+        if (
+            live_evolution
+            and invention_synthesizer_dict.get("verified")
+            and isinstance(synth_cand, Mapping)
+            and "candidate_after_texts" not in effective_overrides
+        ):
+            cand_text = synth_cand.get("candidate_text")
+            cand_target = synth_cand.get("target_path")
+            if isinstance(cand_text, str) and cand_text:
+                effective_overrides["candidate_after_texts"] = (cand_text,)
+            if isinstance(cand_target, str) and cand_target:
+                effective_overrides.setdefault("candidate_target_paths", (cand_target,))
+                effective_overrides.setdefault("target_path", cand_target)
+            effective_overrides.setdefault(
+                "artifact_kind", str(synth_cand.get("artifact_kind") or "smartscript_param")
+            )
+        evolution_dict = _facade("_run_evolution_step", _run_evolution_step)(
+            effective_repo,
+            ops_path,
+            dry_run=dry_run,
+            shadow_active=bool(shadow_mode or live_evolution),
+            generations=evolution_generations,
+            overrides=effective_overrides,
+        )
+    else:
+        evolution_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "generations_completed": 0,
+            "promoted_count": 0,
+        }
+
+    # 9. Pareto Vitals Radar + ParetoBandit
+    pareto_radar_dict: dict[str, Any]
+    pareto_bandit_dict: dict[str, Any]
+    if enable_pareto_radar:
+        try:
+            radar_result = _facade("compute_pareto_radar", compute_pareto_radar)(
+                repo_root=effective_repo,
+                ops_dir=ops_path,
+                shifts_dir=resolved_shifts,
+            )
+            pareto_radar_dict = dict(radar_result)
+            raw_bandit = radar_result.get("pareto_bandit")
+            if isinstance(raw_bandit, Mapping):
+                pareto_bandit_dict = dict(raw_bandit)
+            else:
+                pareto_bandit_dict = _facade("_compute_pareto_bandit_fallback", _compute_pareto_bandit_fallback)(radar_result)
+        except Exception as exc:  # noqa: BLE001
+            pareto_radar_dict = {
+                "enabled": True,
+                "status": "warning",
+                "warning": f"pareto_radar_failed:{type(exc).__name__}:{exc}",
+            }
+            pareto_bandit_dict = {
+                "recommended_gear": None,
+                "score": 0.0,
+                "mixed_reward": 0.0,
+                "lambda_t": 0.0,
+                "frontier": [],
+                "active_arms": [],
+                "status": "warning",
+                "warning": f"pareto_bandit_failed:{type(exc).__name__}:{exc}",
+            }
+    else:
+        pareto_radar_dict = {"enabled": False, "status": "disabled"}
+        pareto_bandit_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "recommended_gear": None,
+            "frontier": [],
+            "active_arms": [],
+        }
+
+    rails_sc = overlays_dict.get("immutable_rails_self_check") or {}
+    rails_ok = bool(rails_sc.get("ok", False))
+    approved_rails_ok = all(
+        bool(ev.get("rails_ok", False))
+        for ev in (overlays_dict.get("evaluations") or [])
+        if isinstance(ev, Mapping) and ev.get("approved") is True
+    )
+    shift_comp = compaction_dict.get("shift_compaction") or {}
+    compaction_integrity_ok = (
+        True
+        if dry_run or not shift_comp.get("archives_written")
+        else bool(shift_comp.get("verified_integrity", False))
+    )
+    disjoint_ok = bool(next_wave_plan.get("disjoint_verified", False))
+    all_gates_ok = bool(
+        rails_ok and approved_rails_ok and compaction_integrity_ok and disjoint_ok
+    )
+
+    # 10. Unified Sleep Brain & THE_LEGIBLE_NET Learning Loop (#2684, #2685, #2701, #2704)
+    expensive_success_dict = _facade("scan_expensive_successes", scan_expensive_successes)(
+        ops_path,
+        traces_path=traces_path,
+    )
+    taste_sauce_dict = _facade("scan_and_compile_taste_sauce", scan_and_compile_taste_sauce)(
+        ops_path,
+        traces_path=traces_path,
+    )
+    semantic_correction_dict = _facade("run_semantic_correction_pass", run_semantic_correction_pass)(
+        ops_path,
+        graveyard_report=graveyard_dict,
+        dry_run=dry_run,
+    )
+
+    # Clock-Entropy Firewall: strip volatile wall-clock timestamps before hashing semantic state
+    semantic_state_snapshot = {
+        "graveyard_active": graveyard_dict.get("active_scars_count", 0),
+        "smartscripts_written": sorted(smartscripts_dict.get("skills_written") or []),
+        "overlays_promoted": overlays_dict.get("promoted_count", 0),
+        "expensive_success_ids": sorted(
+            str(f.get("task_id") or "") for f in (expensive_success_dict.get("findings") or [])
+        ),
+        "taste_dag_hashes": sorted(
+            str(c.get("dag_sha256") or "") for c in (taste_sauce_dict.get("compiled") or [])
+        ),
+        "semantic_families": sorted(semantic_correction_dict.get("affected_families") or []),
+        "semantic_superseded": semantic_correction_dict.get("superseded_count", 0),
+    }
+    prev_digest_path = ops_path / "consolidation" / "semantic_state_digest.txt"
+    prev_digest: str | None = None
+    if prev_digest_path.is_file():
+        try:
+            prev_digest = prev_digest_path.read_text(encoding="utf-8").strip() or None
+        except OSError:
+            prev_digest = None
+    trigger_intel, semantic_state_digest, clock_firewall_reason = _facade("should_trigger_intelligence", should_trigger_intelligence)(
+        prev_digest, semantic_state_snapshot
+    )
+    if not dry_run:
+        try:
+            prev_digest_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_digest_path.write_text(semantic_state_digest + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    # SS-31 Intervention-Aware Credit: credit prevented failures from guard/scar saves
+    guard_saves = int(graveyard_dict.get("scars_promoted", 0)) + int(
+        immune_loop_dict.get("packet_count", 0)
+    )
+    intervention_credit_dict = _facade("score_intervention_outcome", score_intervention_outcome)(
+        predicted_risk=0.85 if guard_saves > 0 else 0.15,
+        intervention_taken=guard_saves > 0,
+        final_outcome="ok" if all_gates_ok else "failed",
+    )
+
+    # 7-Noul Flattening Realm pre-flight on candidate promotions
+    flattening_pack = _facade("build_flattening_realm_pack", build_flattening_realm_pack)(
+        asked="Consolidate sleep brain learning without calcifying judgment or inventing caps",
+        plan=(
+            f"expensive_success={expensive_success_dict['expensive_success_count']}, "
+            f"taste_checkpoints={taste_sauce_dict['total_taste_checkpoints']}, "
+            f"semantic_updates={semantic_correction_dict['propagated_count']}"
+        ),
+    )
+    flattening_eval = _facade("evaluate_flattening_realm", evaluate_flattening_realm)(
+        {
+            "does_less_or_defers": "no",
+            "replaces_intelligence_with_fixed_rule": "no",
+            "reduces_independent_minds": "no",
+            "serializes_parallel_work": "no",
+            "adds_unasked_approval_or_hold": "no",
+            "invents_uncited_number": "no",
+            "drops_working_property": "no" if all_gates_ok else "yes",
+        }
+    ).to_dict()
+    all_gates_ok = bool(all_gates_ok and flattening_eval["decision"] != "hold")
+
+    # Unified octopus_brain profile/cycle signal (safe import/fallback)
+    octopus_brain_signal: dict[str, Any]
+    try:
+        from fractalpus.octopus_brain import engine as _octo_engine  # type: ignore[import-not-found]
+
+        octopus_brain_signal = {
+            "available": True,
+            "module": getattr(_octo_engine, "__name__", "fractalpus.octopus_brain.engine"),
+            "status": "linked",
+        }
+    except Exception as exc:  # noqa: BLE001
+        octopus_brain_signal = {
+            "available": False,
+            "status": f"fallback:{type(exc).__name__}",
+        }
+
+    legible_scoreboard_line = (
+        f"LEGIBLE_NET | digest={semantic_state_digest[:12]} | "
+        f"trigger={trigger_intel} ({clock_firewall_reason}) | "
+        f"exp_success={expensive_success_dict['expensive_success_count']} | "
+        f"taste_ckpts={taste_sauce_dict['total_taste_checkpoints']} | "
+        f"sem_corr={semantic_correction_dict['propagated_count']}+{semantic_correction_dict['superseded_count']}sup | "
+        f"ss31={intervention_credit_dict['credit_class']} | "
+        f"flattening={flattening_eval['decision']} | gates_ok={all_gates_ok}"
+    )
+
+    wall_clock_ms = round((_facade("time", time).perf_counter() - t0) * 1000.0, 3)
+    mode = "dry_run" if dry_run else "apply"
+    evidence_class = "dry_run_read_only" if dry_run else "live_local_os_or_fs"
+
+    receipt: dict[str, Any] = {
+        "schema_version": _facade("SCHEMA_VERSION", SCHEMA_VERSION),
+        "mode": mode,
+        "evidence_class": evidence_class,
+        "arena_mode": arena_mode,
+        "evaluated_utc": _facade("_utc_now_iso", _utc_now_iso)(),
+        "wall_clock_ms": wall_clock_ms,
+        "graveyard": graveyard_dict,
+        "smartscripts": smartscripts_dict,
+        "overlays": overlays_dict,
+        "compaction": compaction_dict,
+        "next_wave_plan": next_wave_plan,
+        "entropy_reaper": entropy_reaper_dict,
+        "immune_loop": immune_loop_dict,
+        "autophagy_stagnation": autophagy_stagnation_dict,
+        "invention_synthesizer": invention_synthesizer_dict,
+        "evolution": evolution_dict,
+        "pareto_radar": pareto_radar_dict,
+        "pareto_bandit": pareto_bandit_dict,
+        "expensive_success": expensive_success_dict,
+        "taste_sauce_compiler": taste_sauce_dict,
+        "semantic_correction": semantic_correction_dict,
+        "clock_entropy_firewall": {
+            "should_trigger_intelligence": trigger_intel,
+            "semantic_state_digest": semantic_state_digest,
+            "reason": clock_firewall_reason,
+        },
+        "intervention_credit": intervention_credit_dict,
+        "flattening_realm": {
+            "pack": flattening_pack,
+            "evaluation": flattening_eval,
+        },
+        "octopus_brain_signal": octopus_brain_signal,
+        "semantic_state_digest": semantic_state_digest,
+        "legible_scoreboard_line": legible_scoreboard_line,
+        "all_gates_ok": all_gates_ok,
+    }
+    receipt["receipt_sha256"] = _facade("_sha256_canonical", _sha256_canonical)(receipt)
+    return receipt

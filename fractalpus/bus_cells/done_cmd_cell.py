@@ -12,6 +12,60 @@ from typing import Any
 from ._shared import get_org_bus
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.done_cmd_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _enqueue_done_audit_recheck(
     ops_dir: pathlib.Path,
     *,
@@ -75,6 +129,17 @@ def _enqueue_done_audit_recheck(
         f"queued={queue_path}",
         file=sys.stderr,
     )
+    _emit_cell_decision_effect(
+        action="enqueue_done_audit_recheck",
+        effective=True,
+        consumer_id="org_bus.done_audit_recheck_consumer",
+        activation_mechanism="scripts/org_bus.py:cmd_validate",
+        before="audit_mismatch",
+        after="recheck_queued",
+        receipt_id=f"recheck:{entry['slot']}",
+        ops_dir=ops_dir,
+        detail={"source": source, "queue_path": str(queue_path)},
+    )
     return queue_path
 
 
@@ -82,6 +147,7 @@ def cmd_done(args: argparse.Namespace) -> int:
     """Atomically write, validate, and close out DONE.json + sibling shift card."""
     import hashlib
     ob = get_org_bus()
+    _done_ops_dir = pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())) / ".ops"
     slot = str(getattr(args, "slot", "") or "").strip()
     cid = str(getattr(args, "cid", "") or "").strip()
     raw_out = str(getattr(args, "out", "") or getattr(args, "file", "") or "").strip()
@@ -126,6 +192,17 @@ def cmd_done(args: argparse.Namespace) -> int:
                     "errors": ["coincident_output_and_deliverable_path"],
                     "warnings": [],
                 }
+                _emit_cell_decision_effect(
+                    action="cmd_done",
+                    effective=False,
+                    consumer_id="org_bus.done_closeout_consumer",
+                    activation_mechanism="scripts/org_bus.py:cmd_done",
+                    before="in_progress",
+                    after="validation_failed:coincident_path",
+                    receipt_id=f"done:{cid or slot or out_path.name}",
+                    ops_dir=_done_ops_dir,
+                    detail={"reason": "coincident_output_and_deliverable_path"},
+                )
                 print(json.dumps(report, indent=2), flush=True)
                 return 1
         except OSError:
@@ -203,6 +280,17 @@ def cmd_done(args: argparse.Namespace) -> int:
                     report.setdefault("warnings", []).append(
                         f"status {normalized_from!r} normalized to {canonical_status!r}"
                     )
+                _emit_cell_decision_effect(
+                    action="cmd_done",
+                    effective=False,
+                    consumer_id="org_bus.done_closeout_consumer",
+                    activation_mechanism="scripts/org_bus.py:cmd_done",
+                    before="in_progress",
+                    after="validation_failed",
+                    receipt_id=f"done:{cid or slot or out_path.name}",
+                    ops_dir=_done_ops_dir,
+                    detail={"status": canonical_status, "valid": False},
+                )
                 print(json.dumps(report, indent=2), flush=True)
                 return 1
             os.replace(tmp_path, out_path)
@@ -236,7 +324,6 @@ def cmd_done(args: argparse.Namespace) -> int:
     )
     if gh_warn:
         report.setdefault("warnings", []).append(gh_warn)
-    _done_ops_dir = pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())) / ".ops"
     _ver = ob._safe_dict(payload.get("verification"))
     _ver_ok = int(_ver.get("exit_code", 0) or 0) == 0 and int(_ver.get("tests_failed", 0) or 0) == 0
     ob._record_role_outcome_event(
@@ -251,16 +338,38 @@ def cmd_done(args: argparse.Namespace) -> int:
         first_pass_merge=bool(report.get("valid")) and _ver_ok,
         ci_passed=_ver_ok,
     )
+    _emit_cell_decision_effect(
+        action="cmd_done",
+        effective=bool(report.get("valid")),
+        consumer_id="org_bus.done_closeout_consumer",
+        activation_mechanism="scripts/org_bus.py:cmd_done",
+        before="in_progress",
+        after=f"closed:{canonical_status}" if report.get("valid") else "validation_failed",
+        receipt_id=f"done:{cid or slot or out_path.name}",
+        ops_dir=_done_ops_dir,
+        detail={"status": canonical_status, "valid": bool(report.get("valid"))},
+    )
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report.get("valid") else 1
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
     ob = get_org_bus()
+    _val_ops_dir = pathlib.Path.cwd() / ".ops"
     path = pathlib.Path(args.file)
     if args.kind == "done":
         report = ob.validate_done_sentinel(path, strict=bool(getattr(args, "strict", False)))
         if not report["valid"]:
+            _emit_cell_decision_effect(
+                action="cmd_validate",
+                effective=False,
+                consumer_id="org_bus.done_validation_consumer",
+                activation_mechanism="scripts/org_bus.py:cmd_validate",
+                before="unvalidated",
+                after=f"invalid:{args.kind}",
+                receipt_id=f"validate:{path.name}",
+                ops_dir=_val_ops_dir,
+            )
             print(json.dumps(report, indent=2), flush=True)
             return 1
         out: dict[str, Any] = {
@@ -328,12 +437,42 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 ci_passed=_ver_pass,
                 independent_verifier_passed=bool(report.get("valid")) and _ver_pass,
             )
+        _emit_cell_decision_effect(
+            action="cmd_validate",
+            effective=True,
+            consumer_id="org_bus.done_validation_consumer",
+            activation_mechanism="scripts/org_bus.py:cmd_validate",
+            before="unvalidated",
+            after=f"validated:{args.kind}",
+            receipt_id=f"validate:{path.name}",
+            ops_dir=_val_ops_dir,
+        )
         print(json.dumps(out), flush=True)
         return 0
     errs = ob.validate_json_packet(path, args.kind)
     if errs:
+        _emit_cell_decision_effect(
+            action="cmd_validate",
+            effective=False,
+            consumer_id="org_bus.done_validation_consumer",
+            activation_mechanism="scripts/org_bus.py:cmd_validate",
+            before="unvalidated",
+            after=f"invalid:{args.kind}",
+            receipt_id=f"validate:{path.name}",
+            ops_dir=_val_ops_dir,
+        )
         print(json.dumps({"valid": False, "errors": errs}, indent=2), flush=True)
         return 1
+    _emit_cell_decision_effect(
+        action="cmd_validate",
+        effective=True,
+        consumer_id="org_bus.done_validation_consumer",
+        activation_mechanism="scripts/org_bus.py:cmd_validate",
+        before="unvalidated",
+        after=f"validated:{args.kind}",
+        receipt_id=f"validate:{path.name}",
+        ops_dir=_val_ops_dir,
+    )
     print(json.dumps({"valid": True, "file": args.file, "kind": args.kind}), flush=True)
     return 0
 

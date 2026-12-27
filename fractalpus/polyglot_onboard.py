@@ -16,7 +16,7 @@ import shutil
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from fractalpus.stack_profiler import MCP_SERVER_HINT as _MCP_SERVER_HINT
 from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
@@ -63,6 +63,8 @@ GHOST_HANDS_GITIGNORE_PATTERNS: tuple[str, ...] = (
     "*.local.json",
     ".ops/",
     ".ops/captures/",
+    ".ops/*key*",
+    ".ops/.*key*",
     "*.cul-capture.png",
     "*.cul-capture.mp4",
 )
@@ -161,6 +163,12 @@ DEFAULT_SHIFT_BUDGETS_CONFIG: dict[str, Any] = {
 }
 
 
+RECOMMENDED_KEYS_SETUP_COMMAND = (
+    "fractalpus keys set --both --prompt --whitelist-recommended --verify-live"
+)
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+
+
 def check_jev_api_key_presence() -> dict[str, Any]:
     """Check whether ``JEV_API_KEY`` is set in the environment (boolean presence only).
 
@@ -172,6 +180,74 @@ def check_jev_api_key_presence() -> dict[str, Any]:
         "endpoint": "https://api.typesafe.ai/v1/systemone",
         "fallback": "deterministic_multi_signal_gear_shifting",
     }
+
+
+def check_recommended_keys_presence(
+    repo_path: Path | None = None,
+    *,
+    secrets_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_windows_registry: bool = True,
+) -> dict[str, Any]:
+    """Check boolean presence of recommended 4-System API keys (zero secret leak).
+
+    Delegates to ``fractalpus.keys_setup.keys_status`` so global
+    ``~/.fractalpus/secrets.json``, ``.ops/.jev.key``,
+    ``.ops/fractalpus.local.json``, and environment variables are all detected
+    consistently. NEVER returns, logs, or prints key bytes.
+    """
+    from fractalpus.keys_setup import keys_status
+
+    status = keys_status(
+        repo_root=repo_path,
+        secrets_path=secrets_path,
+        env=env,
+        allow_windows_registry=allow_windows_registry,
+    )
+    providers = status.get("providers") or {}
+    or_info = providers.get("openrouter") or {}
+    jev_info = providers.get("jev") or {}
+    openrouter_configured = bool(or_info.get("configured"))
+    jev_configured = bool(jev_info.get("configured"))
+    return {
+        "openrouter": {
+            "env_var": "OPENROUTER_API_KEY",
+            "model": DEFAULT_OPENROUTER_MODEL,
+            "priority": "HIGHLY RECOMMENDED",
+            "configured": openrouter_configured,
+            "source": or_info.get("source"),
+            "fallback": "zero_crash_offline_fail_open",
+        },
+        "jev": {
+            "env_var": "JEV_API_KEY",
+            "model": DEFAULT_JEV_CONFIG["model"],
+            "priority": "HIGHLY RECOMMENDED",
+            "configured": jev_configured,
+            "source": jev_info.get("source"),
+            "endpoint": "https://api.typesafe.ai/v1/systemone",
+            "fallback": "deterministic_multi_signal_gear_shifting",
+        },
+        "all_configured": openrouter_configured and jev_configured,
+        "setup_command": RECOMMENDED_KEYS_SETUP_COMMAND,
+    }
+
+
+def _format_recommended_keys_lines(keys_status: dict[str, Any]) -> list[str]:
+    """Format non-secret ``[HIGHLY RECOMMENDED]`` key setup lines for onboarding CLI."""
+    or_info = keys_status["openrouter"]
+    jev_info = keys_status["jev"]
+    return [
+        (
+            f"[HIGHLY RECOMMENDED] OpenRouter ({or_info['model']}) "
+            f"{or_info['env_var']} configured={or_info['configured']} | "
+            f"Jev ({jev_info['model']}) "
+            f"{jev_info['env_var']} configured={jev_info['configured']}"
+        ),
+        (
+            f"  [HIGHLY RECOMMENDED] Setup/verify both (echo-free): "
+            f"{keys_status['setup_command']}"
+        ),
+    ]
 
 _GHOST_HANDS_GITIGNORE_HEADER = "# Fractalpus Ghost Hands hard privacy rail"
 
@@ -1216,6 +1292,7 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
     disjoint_globs = ops_config["owned_globs"]
 
     jev_api_key_status = check_jev_api_key_presence()
+    recommended_keys_status = check_recommended_keys_presence(base)
     radar = _run_contention_radar(base, top_n=5)
     profile: dict[str, Any] = {
         "repo_path": str(base),
@@ -1230,6 +1307,7 @@ def preview_onboarding(repo_path: Path, **kwargs: Any) -> dict[str, Any]:
         "fast_gates": fast_gates,
         "disjoint_globs": disjoint_globs,
         "jev_api_key_status": jev_api_key_status,
+        "recommended_keys_status": recommended_keys_status,
         "contention_radar": radar,
         "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
         "hints": [brownfield_info["hint"]] if brownfield_info["hint"] else [],
@@ -1359,6 +1437,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"JEV_API_KEY configured: {jev_status['configured']} "
                     f"(fallback: {jev_status['fallback']})"
                 )
+                for key_line in _format_recommended_keys_lines(preview["recommended_keys_status"]):
+                    print(key_line)
                 radar = preview.get("contention_radar")
                 if radar is not None:
                     radar_summary = _format_contention_radar(radar)
@@ -1381,6 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ops_cfg = _safe_read_json(target)
     jev_api_key_status = check_jev_api_key_presence()
+    recommended_keys_status = check_recommended_keys_presence(repo)
     radar = _run_contention_radar(repo, top_n=5)
     if args.json:
         payload = {
@@ -1388,6 +1469,7 @@ def main(argv: list[str] | None = None) -> int:
             "ops_config_path": str(target),
             "ops_config": ops_cfg,
             "jev_api_key_status": jev_api_key_status,
+            "recommended_keys_status": recommended_keys_status,
             "contention_radar": radar,
             "dry_run": False,
             "brownfield_exorcise_hint": brownfield_info if brownfield_info["is_brownfield"] else None,
@@ -1421,6 +1503,8 @@ def main(argv: list[str] | None = None) -> int:
             f"JEV_API_KEY configured: {jev_api_key_status['configured']} "
             f"(fallback: {jev_api_key_status['fallback']})"
         )
+        for key_line in _format_recommended_keys_lines(recommended_keys_status):
+            print(key_line)
         if radar is not None:
             radar_summary = _format_contention_radar(radar)
             if radar_summary:

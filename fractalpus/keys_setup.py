@@ -9,13 +9,15 @@ Resolution precedence (identical for both providers):
 1. Process environment variable (`OPENROUTER_API_KEY` / `JEV_API_KEY`)
 2. Key-file environment variable (`OPENROUTER_API_KEY_FILE` / `JEV_API_KEY_FILE`)
 3. Untracked repo-local `.ops/fractalpus.local.json`
-4. Global machine store `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write)
-5. Windows user environment registry (`HKCU\\Environment` via `winreg`)
+4. Repo-local `.ops/` keyfiles (`.ops/.jev.key`, `.ops/jev.key`, `.ops/.openrouter.key`, `.ops/openrouter.key`)
+5. Global machine store `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write)
+6. Windows user environment registry (`HKCU\\Environment` via `winreg`)
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -27,6 +29,7 @@ import urllib.request
 
 __all__ = [
     "DEFAULT_JEV_BASE_URL",
+    "DEFAULT_JEV_MODEL",
     "DEFAULT_OPENROUTER_BASE_URL",
     "DEFAULT_RECOMMENDED_MODEL",
     "DEFAULT_WHITELIST_MODELS",
@@ -37,11 +40,33 @@ __all__ = [
     "keys_status",
     "resolve_key",
     "set_key",
+    "set_keys",
     "verify_live",
 ]
 
+
+def _resolve_default_jev_model() -> str:
+    """Resolve the canonical Jev model slug with safe standalone/wheel fallback."""
+    try:
+        from fractalpus.jev_cells.transport_retry import DEFAULT_MODEL as _jev_default_model
+
+        if isinstance(_jev_default_model, str) and _jev_default_model.strip():
+            return _jev_default_model.strip()
+    except Exception:
+        pass
+    try:
+        from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _jev_slug  # type: ignore[import-not-found]
+
+        if isinstance(_jev_slug, str) and _jev_slug.strip():
+            return _jev_slug.strip()
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai"
+DEFAULT_JEV_MODEL = _resolve_default_jev_model()
 DEFAULT_RECOMMENDED_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_WHITELIST_MODELS: tuple[str, ...] = (
     "deepseek/deepseek-v4.1-flash-1214",
@@ -72,6 +97,12 @@ _PROVIDER_SPECS: dict[str, dict[str, str]] = {
 }
 
 
+_PROVIDER_LOCAL_KEYFILES: dict[str, tuple[str, ...]] = {
+    "openrouter": (".openrouter.key", "openrouter.key"),
+    "jev": (".jev.key", "jev.key"),
+}
+
+
 def default_secrets_path() -> Path:
     """Return the default global machine secrets store path."""
     return Path.home() / ".fractalpus" / "secrets.json"
@@ -91,13 +122,41 @@ def _normalize_provider(provider: str) -> str:
     return norm
 
 
+def _has_disallowed_control_chars(value: str) -> bool:
+    """Return True if *value* contains CR, LF, or NUL control characters."""
+    return any(ch in value for ch in ("\r", "\n", "\x00"))
+
+
+def _validate_secret_value(provider: str, raw_value: str | None) -> str:
+    """Strip and validate a secret value without ever echoing it in errors."""
+    cleaned = str(raw_value or "").strip()
+    if not cleaned:
+        raise ValueError(f"Refusing to store an empty API key for provider {provider!r}.")
+    if _has_disallowed_control_chars(cleaned):
+        raise ValueError("Invalid API key format: contains disallowed control characters")
+    return cleaned
+
+
+def _is_valid_noul_value(val: Any) -> bool:
+    """Return True if *val* is a finite numeric probability in ``[0.0, 1.0]``."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    fval = float(val)
+    return math.isfinite(fval) and 0.0 <= fval <= 1.0
+
+
 def _read_text_secret_file(path_value: str | Path) -> str | None:
     try:
-        raw = Path(path_value).expanduser().read_text(encoding="utf-8")
-    except OSError:
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            return None
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
         return None
     cleaned = raw.strip()
-    return cleaned or None
+    if not cleaned or _has_disallowed_control_chars(cleaned):
+        return None
+    return cleaned
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
@@ -217,7 +276,8 @@ def resolve_key(
 
     # 3. Repo-local untracked .ops/fractalpus.local.json
     if repo_root is not None:
-        local_cfg_path = Path(repo_root).expanduser() / ".ops" / "fractalpus.local.json"
+        ops_dir = Path(repo_root).expanduser() / ".ops"
+        local_cfg_path = ops_dir / "fractalpus.local.json"
         local_cfg = _read_json_dict(local_cfg_path)
         local_file = str(local_cfg.get(spec["local_file_field"], "") or "").strip()
         if local_file:
@@ -227,6 +287,12 @@ def resolve_key(
         local_val = str(local_cfg.get(spec["local_key_field"], "") or "").strip()
         if local_val:
             return local_val, "local_json:inline"
+
+        # 3b. Repo-local .ops/ keyfiles (e.g. .ops/.jev.key, .ops/jev.key)
+        for filename in _PROVIDER_LOCAL_KEYFILES.get(prov, ()):
+            keyfile_val = _read_text_secret_file(ops_dir / filename)
+            if keyfile_val:
+                return keyfile_val, f"local_ops_keyfile:{filename}"
 
     # 4. Global machine store ~/.fractalpus/secrets.json
     store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
@@ -303,12 +369,9 @@ def set_key(
         loaded = _read_text_secret_file(from_file)
         if not loaded:
             raise ValueError(f"Key file is empty or unreadable: {from_file}")
-        secret_value = loaded
+        secret_value = _validate_secret_value(prov, loaded)
     else:
-        secret_value = str(value or "").strip()
-
-    if not secret_value:
-        raise ValueError(f"Refusing to store an empty API key for provider {prov!r}.")
+        secret_value = _validate_secret_value(prov, value)
 
     store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
     data = _read_json_dict(store)
@@ -325,6 +388,68 @@ def set_key(
         "store_path": str(store),
         "persisted_user_env": persisted_user_env,
         "configured": True,
+    }
+
+
+def set_keys(
+    values: Mapping[str, str],
+    *,
+    persist_user_env: bool = False,
+    secrets_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically persist multiple provider API keys in a single store write.
+
+    Validates all providers and secret values before touching disk. On Windows
+    with ``persist_user_env=True``, registry errors are captured per provider
+    by exception class name without rolling back the atomic secrets file or
+    leaking secret bytes.
+    """
+    if not values:
+        raise ValueError("No API keys provided.")
+
+    validated: dict[str, str] = {}
+    for raw_provider, raw_value in values.items():
+        prov = _normalize_provider(raw_provider)
+        validated[prov] = _validate_secret_value(prov, raw_value)
+
+    store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
+    data = _read_json_dict(store)
+    for prov, secret_value in validated.items():
+        data[_PROVIDER_SPECS[prov]["secret_key_field"]] = secret_value
+    _atomic_write_json(store, data, secret_mode=True)
+
+    persisted_user_env: dict[str, bool] = {}
+    registry_errors: dict[str, str] = {}
+    if persist_user_env:
+        for prov, secret_value in validated.items():
+            try:
+                persisted_user_env[prov] = bool(
+                    _write_windows_hkcu_env(_PROVIDER_SPECS[prov]["env_var"], secret_value)
+                )
+            except Exception as exc:
+                persisted_user_env[prov] = False
+                registry_errors[prov] = type(exc).__name__
+
+    results: dict[str, dict[str, Any]] = {}
+    for prov in validated:
+        entry: dict[str, Any] = {
+            "ok": True,
+            "provider": prov,
+            "store_path": str(store),
+            "persisted_user_env": bool(persisted_user_env.get(prov, False)),
+            "configured": True,
+        }
+        if prov in registry_errors:
+            entry["registry_error"] = registry_errors[prov]
+        results[prov] = entry
+
+    return {
+        "ok": True,
+        "providers": list(validated.keys()),
+        "store_path": str(store),
+        "persisted_user_env": any(persisted_user_env.values()),
+        "registry_errors": registry_errors,
+        "results": results,
     }
 
 
@@ -368,7 +493,97 @@ def clear_key(
 def _redact_secret(text: str, secret: str) -> str:
     if not secret:
         return text
-    return text.replace(secret, "[REDACTED]")
+    candidates: set[str] = {secret}
+    repr_val = repr(secret)
+    if repr_val:
+        candidates.add(repr_val)
+    if len(repr_val) >= 2:
+        inner = repr_val[1:-1]
+        if inner:
+            candidates.add(inner)
+    stripped = secret.strip()
+    if stripped:
+        candidates.add(stripped)
+    for line in secret.splitlines():
+        line_s = line.strip()
+        if len(line_s) >= 3:
+            candidates.add(line_s)
+    redacted = text
+    for cand in sorted(candidates, key=len, reverse=True):
+        if cand:
+            redacted = redacted.replace(cand, "[REDACTED]")
+    return redacted
+
+
+def _get_json(
+    url: str,
+    api_key: str,
+    *,
+    timeout_s: float,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any] | None, str | None]:
+    if _has_disallowed_control_chars(api_key):
+        return 0, None, "Invalid API key format: contains disallowed control characters"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "fractalpus-keys-setup/1.0",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                return status, parsed if isinstance(parsed, dict) else {"raw": parsed}, None
+            except json.JSONDecodeError:
+                return status, None, _redact_secret(raw, api_key)[:200]
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = _redact_secret(
+                exc.read().decode("utf-8", errors="replace"),
+                api_key,
+            )[:200]
+        except Exception:
+            pass
+        return int(exc.code), None, _redact_secret(f"HTTP {exc.code}: {err_body or exc.reason}", api_key)
+    except Exception as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+            return 0, None, f"{type(exc).__name__}: {type(exc.reason).__name__}"
+        return 0, None, f"{type(exc).__name__}"
+
+
+def _parse_models_response(data: Mapping[str, Any] | None) -> list[str]:
+    """Extract model IDs/names from ``{"models": [...]}`` or ``{"data": [...]}``."""
+    if not isinstance(data, Mapping):
+        return []
+    raw_items: Any = None
+    for key in ("models", "data"):
+        candidate = data.get(key)
+        if isinstance(candidate, list):
+            raw_items = candidate
+            break
+    if not isinstance(raw_items, list):
+        return []
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        name: str | None = None
+        if isinstance(item, str):
+            name = item.strip()
+        elif isinstance(item, Mapping):
+            for field in ("id", "name"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    name = val.strip()
+                    break
+        if name and name not in seen:
+            seen.add(name)
+            models.append(name)
+    return models
 
 
 def _post_json(
@@ -379,6 +594,8 @@ def _post_json(
     timeout_s: float,
     extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str | None]:
+    if _has_disallowed_control_chars(api_key):
+        return 0, None, "Invalid API key format: contains disallowed control characters"
     body = json.dumps(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -396,16 +613,21 @@ def _post_json(
                 parsed = json.loads(raw)
                 return status, parsed if isinstance(parsed, dict) else {"raw": parsed}, None
             except json.JSONDecodeError:
-                return status, None, _redact_secret(raw[:200], api_key)
+                return status, None, _redact_secret(raw, api_key)[:200]
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            err_body = _redact_secret(
+                exc.read().decode("utf-8", errors="replace"),
+                api_key,
+            )[:200]
         except Exception:
             pass
         return int(exc.code), None, _redact_secret(f"HTTP {exc.code}: {err_body or exc.reason}", api_key)
     except Exception as exc:
-        return 0, None, _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+            return 0, None, f"{type(exc).__name__}: {type(exc.reason).__name__}"
+        return 0, None, f"{type(exc).__name__}"
 
 
 def _extract_chat_content(data: Mapping[str, Any] | None) -> str:
@@ -432,13 +654,17 @@ def verify_live(
     jev_base_url: str | None = None,
     timeout_s: float = 15.0,
     allow_windows_registry: bool = True,
+    explicit_keys: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run minimal live API verification for OpenRouter and/or Jev.
 
     - OpenRouter: ``deepseek/deepseek-v4.1-flash-1214`` with
       ``reasoning={"effort": "none"}`` and safe ``content or ""``.
-    - Jev: minimal ``noul`` check on ``jev-1.16.0``.
+    - Jev: ``GET /v1/models`` plus minimal ``POST /v1/systemone`` 1-``noul``
+      check on ``DEFAULT_JEV_MODEL``.
 
+    When *explicit_keys* contains a provider, that exact submitted credential
+    is verified (ignoring ambient env vars, store, and registry).
     Never returns or leaks API key bytes in any field or error message.
     """
     norm = str(provider or "all").strip().lower()
@@ -446,21 +672,53 @@ def verify_live(
     results: dict[str, dict[str, Any]] = {}
 
     for prov in targets:
-        api_key, source = resolve_key(
-            prov,
-            repo_root=repo_root,
-            secrets_path=secrets_path,
-            env=env,
-            allow_windows_registry=allow_windows_registry,
-        )
-        if not api_key:
-            results[prov] = {
-                "ok": False,
-                "configured": False,
-                "source": None,
-                "error": f"{_PROVIDER_SPECS[prov]['env_var']} is not configured",
-            }
-            continue
+        if explicit_keys is not None and prov in explicit_keys:
+            raw_val = explicit_keys[prov]
+            raw_str = "" if raw_val is None else str(raw_val)
+            if _has_disallowed_control_chars(raw_str):
+                results[prov] = {
+                    "ok": False,
+                    "configured": True,
+                    "source": "submitted",
+                    "status_code": 0,
+                    "error": "Invalid API key format: contains disallowed control characters",
+                }
+                continue
+            api_key = raw_str.strip()
+            source: str | None = "submitted"
+            if not api_key:
+                results[prov] = {
+                    "ok": False,
+                    "configured": False,
+                    "source": None,
+                    "error": f"{_PROVIDER_SPECS[prov]['env_var']} is not configured",
+                }
+                continue
+        else:
+            api_key, source = resolve_key(
+                prov,
+                repo_root=repo_root,
+                secrets_path=secrets_path,
+                env=env,
+                allow_windows_registry=allow_windows_registry,
+            )
+            if not api_key:
+                results[prov] = {
+                    "ok": False,
+                    "configured": False,
+                    "source": None,
+                    "error": f"{_PROVIDER_SPECS[prov]['env_var']} is not configured",
+                }
+                continue
+            if _has_disallowed_control_chars(api_key):
+                results[prov] = {
+                    "ok": False,
+                    "configured": True,
+                    "source": source,
+                    "status_code": 0,
+                    "error": "Invalid API key format: contains disallowed control characters",
+                }
+                continue
 
         if prov == "openrouter":
             base = (openrouter_base_url or DEFAULT_OPENROUTER_BASE_URL).rstrip("/")
@@ -472,34 +730,151 @@ def verify_live(
                 "reasoning": {"effort": "none"},
             }
             status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
-            content = _extract_chat_content(parsed)
+            content = _redact_secret(_extract_chat_content(parsed), api_key)[:40]
+            safe_err = _redact_secret(err, api_key) if err is not None else None
+            is_mapping = isinstance(parsed, Mapping)
+            has_no_error = is_mapping and "error" not in parsed
+            choices = parsed.get("choices") if is_mapping else None
+            has_valid_choice = isinstance(choices, list) and any(
+                isinstance(entry, Mapping)
+                and (isinstance(entry.get("message"), Mapping) or isinstance(entry.get("text"), str))
+                for entry in choices
+            )
+            openrouter_ok = bool(
+                200 <= status < 300
+                and safe_err is None
+                and has_no_error
+                and has_valid_choice
+            )
+            if not openrouter_ok and safe_err is None:
+                if not (200 <= status < 300):
+                    safe_err = f"OpenRouter returned HTTP {status}"
+                elif not is_mapping:
+                    safe_err = "invalid OpenRouter response: expected JSON object"
+                elif "error" in parsed:
+                    safe_err = "OpenRouter returned error payload in HTTP 200 response"
+                elif not has_valid_choice:
+                    safe_err = "invalid OpenRouter response: missing valid choices entry"
+            if safe_err is not None:
+                safe_err = _redact_secret(safe_err, api_key)
             results[prov] = {
-                "ok": 200 <= status < 300 and err is None,
+                "ok": openrouter_ok,
                 "configured": True,
                 "source": source,
                 "status_code": status,
                 "model": DEFAULT_RECOMMENDED_MODEL,
-                "reply_preview": content[:40],
-                "error": err,
+                "reply_preview": content,
+                "error": safe_err,
             }
         else:
             base = (jev_base_url or DEFAULT_JEV_BASE_URL).rstrip("/")
-            url = f"{base}/v1/chat/completions"
+            models_url = f"{base}/v1/models"
+            m_status, m_parsed, m_err = _get_json(models_url, api_key, timeout_s=timeout_s)
+            m_is_mapping = isinstance(m_parsed, Mapping)
+            models_endpoint_ok = bool(
+                200 <= m_status < 300
+                and m_err is None
+                and m_is_mapping
+                and "error" not in m_parsed
+            )
+            available_models = [
+                _redact_secret(m, api_key) for m in _parse_models_response(m_parsed)
+            ]
+
+            sys_url = f"{base}/v1/systemone"
             payload = {
-                "model": "jev-1.16.0",
-                "messages": [{"role": "user", "content": "noul"}],
-                "max_tokens": 8,
+                "model": DEFAULT_JEV_MODEL,
+                "state": {"ping": "ok"},
+                "questions": {
+                    "health": {
+                        "type": "noul",
+                        "instructions": "Is this health-check ping present and valid?",
+                    }
+                },
             }
-            status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
-            content = _extract_chat_content(parsed)
+            if m_status == 0 and not models_endpoint_ok:
+                s_status, s_parsed, s_err = 0, None, m_err
+            else:
+                s_status, s_parsed, s_err = _post_json(sys_url, payload, api_key, timeout_s=timeout_s)
+
+            s_is_mapping = isinstance(s_parsed, Mapping)
+            s_no_error = s_is_mapping and "error" not in s_parsed
+            raw_model = s_parsed.get("model") if s_is_mapping else None
+            model_field_ok = isinstance(raw_model, str) and bool(raw_model.strip())
+            answers_map = s_parsed.get("answers") if s_is_mapping else None
+            has_answers = isinstance(answers_map, Mapping)
+            has_health = has_answers and "health" in answers_map
+            health_ans = answers_map.get("health") if has_health and isinstance(answers_map, Mapping) else None
+            noul_candidate = health_ans.get("noul") if isinstance(health_ans, Mapping) else health_ans
+            health_noul_ok = has_health and _is_valid_noul_value(noul_candidate)
+            systemone_ok = bool(
+                200 <= s_status < 300
+                and s_err is None
+                and s_no_error
+                and model_field_ok
+                and has_answers
+                and health_noul_ok
+            )
+
+            answered_model = _redact_secret(
+                str(raw_model).strip()
+                if isinstance(raw_model, str) and raw_model.strip()
+                else DEFAULT_JEV_MODEL,
+                api_key,
+            )
+
+            reply_preview = ""
+            if has_answers and isinstance(answers_map, Mapping):
+                if isinstance(health_ans, Mapping):
+                    preview_raw = json.dumps(health_ans, separators=(",", ":"))
+                elif health_ans is not None:
+                    preview_raw = str(health_ans)
+                else:
+                    preview_raw = json.dumps(dict(answers_map), separators=(",", ":"))
+                reply_preview = _redact_secret(preview_raw, api_key)[:40]
+
+            error_parts: list[str] = []
+            if not models_endpoint_ok:
+                if m_err is not None:
+                    error_parts.append(_redact_secret(m_err, api_key))
+                elif not (200 <= m_status < 300):
+                    error_parts.append(f"/v1/models returned HTTP {m_status}")
+                elif not m_is_mapping:
+                    error_parts.append("invalid /v1/models response: expected JSON object")
+                elif "error" in m_parsed:
+                    error_parts.append("/v1/models returned error payload in HTTP 200 response")
+            if not systemone_ok:
+                if s_err is not None:
+                    if not (m_status == 0 and s_err == m_err):
+                        error_parts.append(_redact_secret(s_err, api_key))
+                elif not (200 <= s_status < 300):
+                    error_parts.append(f"/v1/systemone returned HTTP {s_status}")
+                elif not s_is_mapping:
+                    error_parts.append("invalid /v1/systemone response: expected JSON object")
+                elif "error" in s_parsed:
+                    error_parts.append("/v1/systemone returned error payload in HTTP 200 response")
+                elif not model_field_ok:
+                    error_parts.append("invalid /v1/systemone response: missing or empty model string")
+                elif not has_answers:
+                    error_parts.append("invalid /v1/systemone response: missing answers object")
+                elif not has_health:
+                    error_parts.append("invalid /v1/systemone response: missing health answer")
+                elif not health_noul_ok:
+                    error_parts.append("invalid /v1/systemone response: invalid health noul value")
+
+            safe_error = _redact_secret("; ".join(error_parts), api_key) if error_parts else None
+            jev_ok = bool(models_endpoint_ok and systemone_ok)
             results[prov] = {
-                "ok": 200 <= status < 300 and err is None,
+                "ok": jev_ok,
                 "configured": True,
                 "source": source,
-                "status_code": status,
-                "model": "jev-1.16.0",
-                "reply_preview": content[:40],
-                "error": err,
+                "status_code": s_status if s_status else m_status,
+                "model": answered_model,
+                "models_endpoint_ok": models_endpoint_ok,
+                "systemone_ok": systemone_ok,
+                "available_models": available_models,
+                "reply_preview": reply_preview,
+                "error": safe_error,
             }
 
     overall_ok = all(item["ok"] for item in results.values())

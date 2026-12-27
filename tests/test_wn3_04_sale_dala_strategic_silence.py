@@ -709,6 +709,27 @@ def test_decision_telemetry_and_honest_provenance(tmp_path: Path) -> None:
     organs = {ev.get("organ_id") or ev.get("organ") for ev in events}
     assert any("sale_dala_auction" in str(o) for o in organs)
 
+    # Verify the real SALE ledger JSONL event is effective, live_execution, uses scoring_provenance,
+    # and passes evaluate_decision_effect_gates with zero failures.
+    sale_events = [
+        ev
+        for ev in events
+        if "sale_dala_auction" in str(ev.get("organ_id") or ev.get("organ"))
+        and ev.get("phase") == "dispatch"
+        and (ev.get("detail") or {}).get("mode") == "sale_auction"
+    ]
+    assert sale_events, f"No sale_auction event found in {events}"
+    sale_ev = sale_events[-1]
+    assert sale_ev.get("event_type") == "effective"
+    assert sale_ev.get("provenance") == "live_execution"
+    sale_detail = sale_ev.get("detail") or {}
+    assert sale_detail.get("scoring_provenance") == "deterministic_local"
+    assert "provenance" not in sale_detail
+    sale_gate_ev = evaluate_decision_effect_gates(sale_ev)
+    assert sale_gate_ev["effective_state"] == "EFFECTIVE"
+    assert sale_gate_ev["operational_credit"] == 1.0
+    assert sale_gate_ev["gate_failures"] == []
+
     batch_res = filter_board_messages(
         [
             BoardMessage(message_id="b-1", sender_id="w1", envelope_kind="PROGRESS", content="I agree", reported_value=0.0),
@@ -725,13 +746,22 @@ def test_decision_telemetry_and_honest_provenance(tmp_path: Path) -> None:
         reader_context_token_price=0.0005,
         emit_telemetry=False,
     )
-    sim_res = simulate_swarm_session(workers=6, tasks=10, seed=42, emit_telemetry=False)
+
+    sim_ops_dir = tmp_path / ".ops-sim"
+    sim_res = simulate_swarm_session(workers=6, tasks=10, seed=42, emit_telemetry=True, ops_dir=sim_ops_dir)
+    sim_events = _read_ledger_events(sim_ops_dir)
+    assert sim_events, "Expected simulation ledger record in sim_ops_dir"
+    sim_ev = sim_events[-1]
+    assert sim_ev.get("provenance") == "synthetic_test"
+    assert sim_ev.get("event_type") != "effective"
+    assert (sim_ev.get("cost_usd_saved") or 0.0) == 0.0
+    assert (sim_ev.get("tokens_saved_est") or 0) == 0
+    _assert_valid_decision_records(sim_res["decision_contract"], sim_res["decision_effect"], expect_changed=False)
 
     for label, contract, effect in (
         ("sale", sale_res.decision_contract, sale_res.decision_effect),
         ("dala_silence", dala_res.decision_contract, dala_res.decision_effect),
         ("dala_batch", batch_res["decision_contract"], batch_res["decision_effect"]),
-        ("simulate", sim_res["decision_contract"], sim_res["decision_effect"]),
     ):
         _assert_valid_decision_records(contract, effect, expect_changed=True)
         gate = evaluate_decision_effect_gates(None, contract=contract, effect=effect)
@@ -838,7 +868,26 @@ def test_cli_cell_auto_discovery_and_end_to_end_subprocesses() -> None:
     assert data_sim["command"] == "simulate"
     assert data_sim["safety_envelopes_dropped"] == 0
     assert data_sim["net_savings_usd"] > 0.0
-    _assert_valid_decision_records(data_sim["decision_contract"], data_sim["decision_effect"])
+    _assert_valid_decision_records(data_sim["decision_contract"], data_sim["decision_effect"], expect_changed=False)
+
+    # CLI filter-board on a batch containing only an exempt DONE message records no change.
+    done_only_payload = json.dumps(
+        [
+            {
+                "message_id": "d1",
+                "sender_id": "w1",
+                "content": "task complete",
+                "envelope_kind": "DONE",
+                "reported_value": 0.0,
+            },
+        ]
+    )
+    proc_done_only = _run_cli("sale-dala", "filter-board", "--messages-json", done_only_payload, "--json")
+    assert proc_done_only.returncode == 0, proc_done_only.stderr
+    data_done_only = json.loads(proc_done_only.stdout)
+    assert data_done_only["suppressed_count"] == 0
+    assert data_done_only["exempt_count"] == 1
+    assert data_done_only["decision_effect"]["behavioral_delta"]["changed"] is False
 
 
 def test_simulation_benchmark_across_seeds() -> None:
@@ -852,7 +901,7 @@ def test_simulation_benchmark_across_seeds() -> None:
         assert sim["safety_envelopes_dropped"] == 0
         assert sim["net_savings_usd"] > 0.0
         assert sim["provenance"] == "deterministic_local"
-        _assert_valid_decision_records(sim["decision_contract"], sim["decision_effect"])
+        _assert_valid_decision_records(sim["decision_contract"], sim["decision_effect"], expect_changed=False)
 
 
 def test_strategy_bid_validation_and_roundtrip() -> None:
@@ -880,3 +929,90 @@ def test_strategy_bid_validation_and_roundtrip() -> None:
         StrategyBid(bidder_id="neg-tok", model_tier="worker", estimated_tokens=-10)
     with pytest.raises(ValueError):
         StrategyBid(bidder_id="neg-cost", model_tier="worker", unit_token_cost_usd=-0.01)
+
+
+def test_peer_review_regressions_budget_gate_dup_id_and_claim_dedup() -> None:
+    """Regressions for over-budget pre-scoring, duplicate bidder_id identity, and repeated claim dedup."""
+    # 1. Rejected >150-token flagship bid must not call jev_scorer, inflate savings, or flip provenance.
+    called_ids: list[str] = []
+
+    def _recording_scorer(bid: StrategyBid) -> float:
+        called_ids.append(bid.bidder_id)
+        return 0.99
+
+    over_budget_flagship = StrategyBid(
+        bidder_id="huge-flagship",
+        model_tier="flagship",
+        approach=" ".join(f"tok{i}" for i in range(160)),
+        estimated_tokens=50000,
+        confidence=0.99,
+    )
+    compact_worker = StrategyBid(
+        bidder_id="small-worker",
+        model_tier="worker",
+        approach="fix boundary",
+        estimated_tokens=1000,
+        confidence=0.80,
+    )
+    res_rej = run_sale_auction(
+        [over_budget_flagship, compact_worker],
+        SaleAuctionConfig(task_value_usd=1.0, use_jev=True),
+        jev_scorer=_recording_scorer,
+        emit_telemetry=False,
+    )
+    assert "huge-flagship" not in called_ids
+    assert res_rej.winner is not None
+    assert res_rej.winner.bidder_id == "small-worker"
+    # Rejected 50k-token flagship ($3.00) must NOT inflate savings above the default 1k-token flagship baseline ($0.060 - $0.002 = $0.058).
+    assert math.isclose(res_rej.estimated_savings_usd, 0.058, rel_tol=1e-9, abs_tol=1e-12)
+
+    # Also verify provenance stays deterministic_local if ONLY an over-budget bid is supplied.
+    res_only_rej = run_sale_auction(
+        [over_budget_flagship],
+        SaleAuctionConfig(task_value_usd=1.0, use_jev=True),
+        jev_scorer=_recording_scorer,
+        emit_telemetry=False,
+    )
+    assert res_only_rej.winner is None
+    assert res_only_rej.provenance == "deterministic_local"
+
+    # 2. Duplicate bidder_id (dominated 100k-token bid after winning 1k-token bid) must not corrupt savings.
+    winner_bid = StrategyBid(
+        bidder_id="dup-id",
+        model_tier="specialist",
+        approach="targeted fix",
+        estimated_tokens=1000,
+        confidence=0.90,
+    )
+    dominated_dup = StrategyBid(
+        bidder_id="dup-id",
+        model_tier="specialist",
+        approach="bloated rewrite",
+        estimated_tokens=100000,
+        confidence=0.50,
+    )
+    eligible_flagship = StrategyBid(
+        bidder_id="ref-flag",
+        model_tier="flagship",
+        approach="targeted fix",
+        estimated_tokens=1000,
+        confidence=0.92,
+    )
+    res_dup = run_sale_auction(
+        [winner_bid, dominated_dup, eligible_flagship],
+        SaleAuctionConfig(task_value_usd=1.0),
+        emit_telemetry=False,
+    )
+    assert res_dup.winner is not None
+    assert res_dup.winner.bidder_id == "dup-id"
+    assert res_dup.flagship_avoided is True
+    # Savings must compare 1k-token specialist ($0.005) against 1k-token flagship ($0.060) = $0.055.
+    assert math.isclose(res_dup.estimated_savings_usd, 0.055, rel_tol=1e-9, abs_tol=1e-12)
+
+    # 3. Repeating an identical claim 3x awards the exact same marginal info gain as 1x.
+    gain_once = compute_marginal_info_gain("updated parser boundary check", claims=("claim-a",))
+    gain_thrice = compute_marginal_info_gain(
+        "updated parser boundary check",
+        claims=("claim-a", "claim-a", "claim-a"),
+    )
+    assert math.isclose(gain_once, gain_thrice, rel_tol=0.0, abs_tol=1e-12)

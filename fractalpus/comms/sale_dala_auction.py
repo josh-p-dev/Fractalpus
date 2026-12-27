@@ -230,6 +230,7 @@ def _emit_activation(
     cost_usd_saved: float = 0.0,
     ops_dir: str | Path | None = None,
     detail: dict[str, Any] | None = None,
+    ledger_provenance: str = "live_execution",
 ) -> Any:
     """Fail-open emitter bridge to ``fractalpus.octopus_ledger.emitter``."""
     try:
@@ -245,7 +246,7 @@ def _emit_activation(
             tokens_saved_est=tokens_saved_est,
             cost_usd_saved=cost_usd_saved,
             ops_dir=ops_dir,
-            provenance="live_execution",
+            provenance=ledger_provenance,
             decision_contract=contract,
             decision_effect=effect,
             detail=detail,
@@ -559,7 +560,11 @@ def run_sale_auction(
                 contract=contract,
                 effect=effect,
                 ops_dir=ops_dir,
-                detail={"mode": "sale_auction", "bid_count": 0, "provenance": provenance},
+                detail={
+                    "mode": "sale_auction",
+                    "bid_count": 0,
+                    "scoring_provenance": provenance,
+                },
             )
         return SaleAuctionResult(
             winner=None,
@@ -627,7 +632,7 @@ def run_sale_auction(
                     "mode": "sniper_bypass",
                     "winner": winner_eval.bidder_id,
                     "flagship_avoided": flagship_avoided,
-                    "provenance": provenance,
+                    "scoring_provenance": provenance,
                 },
             )
         return SaleAuctionResult(
@@ -653,6 +658,25 @@ def run_sale_auction(
             bid.approach, bid.expected_files, bid.verification_oracle
         )
         tok_cost = _bid_token_cost(bid, cfg)
+        if bid_tokens > cfg.max_bid_tokens:
+            exp_val = _bid_expected_value(bid, cfg)
+            net_util = round(exp_val - tok_cost, 8)
+            rejected.append(
+                BidEvaluation(
+                    bidder_id=bid.bidder_id,
+                    model_tier=bid.model_tier,
+                    overlay=bid.overlay,
+                    bid_token_count=bid_tokens,
+                    within_budget=False,
+                    expected_value_usd=exp_val,
+                    token_cost_usd=tok_cost,
+                    net_utility_usd=net_util,
+                    pareto_optimal=False,
+                    rejection_reason=f"bid_exceeds_token_limit:{bid_tokens}>{cfg.max_bid_tokens}",
+                )
+            )
+            continue
+
         if bid.model_tier.strip().lower() in flagship_tiers_lower:
             flagship_costs.append(tok_cost)
 
@@ -671,51 +695,35 @@ def run_sale_auction(
             exp_val = _bid_expected_value(bid, cfg)
 
         net_util = round(exp_val - tok_cost, 8)
-        if bid_tokens > cfg.max_bid_tokens:
-            rejected.append(
+        raw_eligible.append(
+            (
                 BidEvaluation(
                     bidder_id=bid.bidder_id,
                     model_tier=bid.model_tier,
                     overlay=bid.overlay,
                     bid_token_count=bid_tokens,
-                    within_budget=False,
+                    within_budget=True,
                     expected_value_usd=exp_val,
                     token_cost_usd=tok_cost,
                     net_utility_usd=net_util,
                     pareto_optimal=False,
-                    rejection_reason=f"bid_exceeds_token_limit:{bid_tokens}>{cfg.max_bid_tokens}",
-                )
+                    rejection_reason=None,
+                ),
+                bid,
             )
-        else:
-            raw_eligible.append(
-                (
-                    BidEvaluation(
-                        bidder_id=bid.bidder_id,
-                        model_tier=bid.model_tier,
-                        overlay=bid.overlay,
-                        bid_token_count=bid_tokens,
-                        within_budget=True,
-                        expected_value_usd=exp_val,
-                        token_cost_usd=tok_cost,
-                        net_utility_usd=net_util,
-                        pareto_optimal=False,
-                        rejection_reason=None,
-                    ),
-                    bid,
-                )
-            )
+        )
 
     if used_jev_score:
         provenance = "hosted_jev_1_16_0"
 
     eligible_evals = [item[0] for item in raw_eligible]
-    bid_by_id = {item[0].bidder_id: item[1] for item in raw_eligible}
     raw_frontier = compute_pareto_frontier(eligible_evals)
     frontier_ids = {id(ev) for ev in raw_frontier}
 
+    bid_by_eval_id: dict[int, StrategyBid] = {}
     final_eligible: list[BidEvaluation] = []
     final_frontier: list[BidEvaluation] = []
-    for ev in eligible_evals:
+    for ev, orig_bid in raw_eligible:
         is_opt = id(ev) in frontier_ids
         updated = BidEvaluation(
             bidder_id=ev.bidder_id,
@@ -729,6 +737,7 @@ def run_sale_auction(
             pareto_optimal=is_opt,
             rejection_reason=ev.rejection_reason,
         )
+        bid_by_eval_id[id(updated)] = orig_bid
         final_eligible.append(updated)
         if is_opt:
             final_frontier.append(updated)
@@ -749,7 +758,7 @@ def run_sale_auction(
     elif flagship_costs:
         savings = round(max(0.0, max(flagship_costs) - winner.token_cost_usd), 8)
     elif flagship_avoided:
-        winner_bid = bid_by_id.get(winner.bidder_id)
+        winner_bid = bid_by_eval_id.get(id(winner))
         winner_est_tokens = winner_bid.estimated_tokens if winner_bid is not None else 0
         baseline_flagship_cost = (
             float(winner_est_tokens) / 1000.0
@@ -784,7 +793,7 @@ def run_sale_auction(
                 "rejected_count": len(rejected),
                 "winner": winner.bidder_id if winner is not None else None,
                 "flagship_avoided": flagship_avoided,
-                "provenance": provenance,
+                "scoring_provenance": provenance,
             },
         )
 
@@ -1011,11 +1020,12 @@ def compute_marginal_info_gain(
                 break
 
     novel_token_count = 0 if (chatter_only or is_near_duplicate) else len(msg_tokens - prior_vocab)
-    novel_claim_count = sum(
-        1
-        for claim in claims
-        if str(claim).strip() and str(claim).strip().lower() not in prior_claim_norms
-    )
+    seen_novel_claims: set[str] = set()
+    for claim in claims:
+        norm_claim = str(claim).strip().lower()
+        if norm_claim and norm_claim not in prior_claim_norms and norm_claim not in seen_novel_claims:
+            seen_novel_claims.add(norm_claim)
+    novel_claim_count = len(seen_novel_claims)
 
     gain = (
         novel_token_count * float(token_weight)
@@ -1479,18 +1489,19 @@ def simulate_swarm_session(
             f"flagship={flagship_invocations_routed},net_saved={net_savings_usd}"
         ),
         receipt_id=receipt_id,
-        changed=(net_savings_usd > 0.0),
-        provenance="live_execution",
+        changed=False,
+        provenance="synthetic_test",
     )
     if emit_telemetry:
         _emit_activation(
             phase="simulation",
-            changed=(net_savings_usd > 0.0),
+            changed=False,
             contract=contract,
             effect=effect,
-            tokens_saved_est=tokens_saved * awake_readers,
-            cost_usd_saved=net_savings_usd,
+            tokens_saved_est=0,
+            cost_usd_saved=0.0,
             ops_dir=ops_dir,
+            ledger_provenance="synthetic_test",
             detail={
                 "seed": seed,
                 "workers": n_workers,
@@ -1498,6 +1509,7 @@ def simulate_swarm_session(
                 "board_token_reduction_pct": board_out["token_reduction_pct"],
                 "flagship_reduction_pct": flagship_reduction_pct,
                 "safety_envelopes_dropped": safety_envelopes_dropped,
+                "scoring_provenance": provenance,
             },
         )
 

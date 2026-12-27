@@ -28,6 +28,7 @@ def _emit_cli_activation(
     after: str,
     receipt_id: str,
     changed: bool = True,
+    provenance: str = "live_execution",
     tokens_saved_est: int = 0,
     cost_usd_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
@@ -44,7 +45,7 @@ def _emit_cli_activation(
         "schema_version": "DecisionEffectV1",
         "producer_id": ORGAN_ID,
         "claimed_state": "EFFECTIVE" if changed else "INVOKED",
-        "provenance": "live_execution",
+        "provenance": provenance,
         "crash_count": 0,
         "behavioral_delta": {
             "changed": bool(changed),
@@ -63,7 +64,7 @@ def _emit_cli_activation(
             effective=changed,
             tokens_saved_est=tokens_saved_est,
             cost_usd_saved=cost_usd_saved,
-            provenance="live_execution",
+            provenance=provenance,
             decision_contract=decision_contract,
             decision_effect=decision_effect,
             detail=detail,
@@ -141,7 +142,6 @@ def _handle_auction(args: argparse.Namespace) -> dict[str, Any]:
         max_bid_tokens=int(getattr(args, "max_bid_tokens", DEFAULT_MAX_BID_TOKENS)),
         task_value_usd=float(getattr(args, "task_value_usd", 1.0)),
         sniper_bypass=bool(getattr(args, "sniper_bypass", False)),
-        use_jev=bool(getattr(args, "use_jev", False)),
     )
     result = run_sale_auction(bids, config, consumer_id=ORGAN_ID)
     payload = result.to_dict()
@@ -154,11 +154,13 @@ def _handle_auction(args: argparse.Namespace) -> dict[str, Any]:
         after=f"winner={winner_id}",
         receipt_id=f"sale-auction:{len(bids)}:{winner_id}",
         changed=result.winner is not None,
-        cost_usd_saved=float(result.estimated_savings_usd),
+        provenance="live_execution",
+        tokens_saved_est=0,
+        cost_usd_saved=0.0,
         detail={
             "sniper_bypassed": bool(result.sniper_bypassed),
             "flagship_avoided": bool(result.flagship_avoided),
-            "provenance": result.provenance,
+            "scoring_provenance": result.provenance,
         },
     )
     return payload
@@ -189,19 +191,16 @@ def _handle_filter_board(args: argparse.Namespace) -> dict[str, Any]:
         ]
     payload["command"] = "filter-board"
 
-    tokens_saved = max(
-        0,
-        int(filtered.get("tokens_baseline", 0)) - int(filtered.get("tokens_allowed", 0)),
-    )
-    tokens_saved_weighted = tokens_saved * max(0, awake_readers)
+    suppressed_count = int(filtered.get("suppressed_count", 0))
     _emit_cli_activation(
         phase="filter-board",
         before=f"messages={len(raw_messages)}",
-        after=f"allowed={filtered.get('allowed_count', 0)},suppressed={filtered.get('suppressed_count', 0)}",
-        receipt_id=f"dala-filter:{len(raw_messages)}:{tokens_saved_weighted}",
-        changed=bool(filtered.get("suppressed_count", 0)) or bool(filtered.get("allowed_count", 0)),
-        tokens_saved_est=tokens_saved_weighted,
-        cost_usd_saved=float(tokens_saved_weighted) * float(reader_token_price),
+        after=f"allowed={filtered.get('allowed_count', 0)},suppressed={suppressed_count}",
+        receipt_id=f"dala-filter:{len(raw_messages)}:{suppressed_count}",
+        changed=suppressed_count > 0,
+        provenance="live_execution",
+        tokens_saved_est=0,
+        cost_usd_saved=0.0,
         detail={
             "awake_readers": awake_readers,
             "exempt_count": int(filtered.get("exempt_count", 0)),
@@ -224,23 +223,21 @@ def _handle_simulate(args: argparse.Namespace) -> dict[str, Any]:
     payload = dict(sim)
     payload["command"] = "simulate"
 
-    tokens_saved = max(
-        0,
-        int(sim.get("board_tokens_baseline", 0)) - int(sim.get("board_tokens_filtered", 0)),
-    )
     _emit_cli_activation(
         phase="simulate",
         before=f"workers={workers},tasks={tasks},seed={seed}",
         after=f"net_savings_usd={sim.get('net_savings_usd', 0.0)}",
         receipt_id=f"sale-dala-sim:{workers}:{tasks}:{seed}",
-        changed=float(sim.get("net_savings_usd", 0.0)) > 0.0,
-        tokens_saved_est=tokens_saved,
-        cost_usd_saved=max(0.0, float(sim.get("net_savings_usd", 0.0))),
+        changed=False,
+        provenance="synthetic_test",
+        tokens_saved_est=0,
+        cost_usd_saved=0.0,
         detail={
             "workers": workers,
             "tasks": tasks,
             "seed": seed,
             "safety_envelopes_dropped": int(sim.get("safety_envelopes_dropped", 0)),
+            "scoring_provenance": sim.get("provenance", "deterministic_local"),
         },
     )
     return payload
@@ -295,11 +292,6 @@ def register_parser(
         "--sniper-bypass",
         action="store_true",
         help="Bypass auction token overhead for 1-hop sniper fast-path dispatch.",
-    )
-    p_auction.add_argument(
-        "--use-jev",
-        action="store_true",
-        help="Activate hosted jev-1.16.0 scoring if configured; otherwise deterministic_local.",
     )
     p_auction.add_argument(
         "--json",

@@ -1237,6 +1237,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         return stale_deny
 
     # 2. fractal_topology_guard (fail-closed)
+    smartscript_ran_in_topology = False
     if tool_lower in _TOPOLOGY_TOOLS:
         try:
             topo_mod = _load_sibling_module("fractal_topology_guard")
@@ -1245,6 +1246,13 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
             if _is_deny_response(topo_res):
                 return topo_res
             _collect_advisories(topo_res, additional_contexts, system_messages, extras)
+            ws_root = topo_mod._resolve_workspace_root(guard_payload)
+            if (
+                bool(topo_mod._load_topology(ws_root).get("enforce_topology_hook", True))
+                and not _response_has_advisory(topo_res)
+                and (ws_root / ".ops").is_dir()
+            ):
+                smartscript_ran_in_topology = True
         except Exception as exc:
             detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
             _log_stderr("fractal_topology_guard failed (fail-closed)", detail)
@@ -1255,11 +1263,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 event_type=env.EventType.PRE_TOOL_USE,
             )
 
-    # 2.5 post-native autonomic anti-bypass guards (single-shot; smartscript skipped if topology guard ran)
+    # 2.5 post-native autonomic anti-bypass guards (single-shot; smartscript skipped only if topology ran it)
     auto_res = _run_post_native_autonomic_guards(
         payload,
         event,
-        include_smartscript=(tool_lower not in _TOPOLOGY_TOOLS),
+        include_smartscript=(not smartscript_ran_in_topology),
     )
     if _is_deny_response(auto_res):
         return auto_res

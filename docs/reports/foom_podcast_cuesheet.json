@@ -23,7 +23,7 @@
           "id": "ch_01_seg_0003",
           "pause_ms_after": 280,
           "speaker": "Maya",
-          "text": "Frontier Mega-Tracks M1 through M6 landed beside Wave 1, plus the first three Blood Wave 2 crates \u2014 SmartScripts, Polyglot Architect, and Living MCP \u2014 and Rev-47 default-ON memory federation. The organism had a reflex arc.",
+          "text": "Frontier Mega-Tracks M1 through M6 landed beside Wave 1, plus the first three Blood Wave 2 crates \u2014 SmartScripts, Polyglot Architect, and Living MCP \u2014 and Rev-47 default-ON MCP mount with consent-gated cross-project memory federation. The organism had a reflex arc.",
           "voice": "af_heart"
         }
       ],
@@ -144,7 +144,7 @@
       "title": "Chapter 6: Honest Scorecard & What's Sealed"
     }
   ],
-  "estimated_duration_seconds": 256.22,
+  "estimated_duration_seconds": 258.24,
   "max_chunk_chars": 420,
   "min_minutes": 3,
   "schema": "CueSheetV1",
@@ -153,7 +153,7 @@
     "Leo": "am_michael",
     "Maya": "af_heart"
   },
-  "total_words": 632,
+  "total_words": 637,
   "voices": [
     "af_heart",
     "am_michael"

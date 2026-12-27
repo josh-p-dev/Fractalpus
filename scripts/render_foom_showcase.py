@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
+import uuid
+import wave
 
 try:
     from fractalpus.humanizer.investigative_engine import (
@@ -29,7 +33,7 @@ try:
         compile_cues,
         discover_kokoro_runtime,
         plan_episode,
-        render_episode,
+        run_kokoro_batch,
         verify_manifest,
     )
     from fractalpus.smartscripts.humanizer_portal_pack import (
@@ -49,7 +53,7 @@ except ImportError:
         compile_cues,
         discover_kokoro_runtime,
         plan_episode,
-        render_episode,
+        run_kokoro_batch,
         verify_manifest,
     )
     from fractalpus.smartscripts.humanizer_portal_pack import (
@@ -313,6 +317,76 @@ def _assert_no_leaks(text: str, *, label: str) -> None:
         raise RuntimeError(f"Leak check failed for {label}: {', '.join(leaks)}")
 
 
+def _measure_audio_duration(audio_path: Path) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20.0,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                return float(proc.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if audio_path.suffix.lower() == ".wav":
+        with wave.open(str(audio_path), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            return float(frames) / float(rate) if rate else 0.0
+    return 0.0
+
+
+def _hash_invocation_artifacts(
+    run_dir: Path,
+    manifest: Mapping[str, Any],
+) -> dict[str, str]:
+    """Hash ONLY the exact files produced by this render invocation inside ``run_dir``."""
+    candidates: list[Path] = []
+    for ch in manifest.get("chapters") or []:
+        if isinstance(ch, Mapping) and ch.get("wav_path"):
+            candidates.append(Path(str(ch["wav_path"])))
+    for name in (
+        "cue_sheet.json",
+        "synth_manifest.json",
+        "podcast_receipt.json",
+        "podcast.wav",
+        "podcast.mp3",
+    ):
+        candidates.append(run_dir / name)
+
+    resolved_run = run_dir.resolve(strict=False)
+    hashes: dict[str, str] = {}
+    for path in candidates:
+        if not path.is_file():
+            continue
+        resolved = path.resolve(strict=False)
+        try:
+            rel_posix = resolved.relative_to(resolved_run).as_posix()
+        except ValueError:
+            rel_posix = resolved.name
+        hashes[rel_posix] = compute_sha256(resolved)
+
+    return dict(sorted(hashes.items()))
+
+
 def run_showcase(
     *,
     out_dir: Path | str,
@@ -429,20 +503,105 @@ def run_showcase(
     audio_hashes: dict[str, str] = {}
     manifest: dict[str, Any] | None = None
     verification: dict[str, Any] | None = None
+    cue_sheet_sha256_match: bool | None = None
     ok = True
 
     if render_audio and audio_out_dir is not None:
-        audio_dir_path = Path(audio_out_dir)
-        audio_dir_path.mkdir(parents=True, exist_ok=True)
-        render_res = render_episode(
-            script_path,
-            audio_dir_path,
-            min_minutes=min_minutes,
-            voices=voice_list,
-        )
-        manifest = dict(render_res.get("manifest") or {})
+        audio_root = Path(audio_out_dir)
+        audio_root.mkdir(parents=True, exist_ok=True)
+        run_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_dir = audio_root / f"run_{run_stamp}_{uuid.uuid4().hex[:8]}"
+        run_dir.mkdir(parents=True, exist_ok=False)
+
+        run_cue_path = run_dir / "cue_sheet.json"
+        run_cue_path.write_text(cuesheet_json, encoding="utf-8")
+        published_cue_sha = compute_sha256(cuesheet_path)
+        synthesized_cue_sha = compute_sha256(run_cue_path)
+        if published_cue_sha != synthesized_cue_sha:
+            raise RuntimeError(
+                "Published cuesheet SHA-256 does not match synthesized cue_sheet.json."
+            )
+        cue_sheet_sha256_match = True
+
+        manifest = dict(run_kokoro_batch(run_cue_path, run_dir, speed=1.0) or {})
+
+        chapter_wavs = [
+            Path(str(ch["wav_path"]))
+            for ch in manifest.get("chapters") or []
+            if isinstance(ch, Mapping) and ch.get("wav_path")
+        ]
+        podcast_wav = run_dir / "podcast.wav"
+        podcast_mp3 = run_dir / "podcast.mp3"
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and chapter_wavs and all(p.is_file() for p in chapter_wavs):
+            concat_list = run_dir / "concat_list.txt"
+            concat_lines = [f"file '{p.resolve().as_posix()}'" for p in chapter_wavs]
+            concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-af",
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+                    str(podcast_wav),
+                ],
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=True,
+                **windows_silent_subprocess_kwargs(),
+            )
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(podcast_wav),
+                    "-codec:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    str(podcast_mp3),
+                ],
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=True,
+                **windows_silent_subprocess_kwargs(),
+            )
+
+        final_audio = podcast_mp3 if podcast_mp3.is_file() else podcast_wav
+        if final_audio.is_file():
+            measured_duration = _measure_audio_duration(final_audio)
+        elif manifest.get("actual_duration_seconds") is not None:
+            measured_duration = float(manifest.get("actual_duration_seconds") or 0.0)
+        else:
+            measured_duration = sum(
+                float(ch.get("duration_seconds") or 0.0)
+                for ch in manifest.get("chapters") or []
+                if isinstance(ch, Mapping)
+            )
+        manifest["actual_duration_seconds"] = round(measured_duration, 3)
+
         verification = verify_manifest(manifest, min_minutes=min_minutes)
-        audio_hashes = hash_audio_artifacts(audio_dir_path)
+        podcast_receipt = {
+            "ok": bool(verification.get("ok")),
+            "cue_sheet_sha256": synthesized_cue_sha,
+            "cue_sheet_sha256_match": cue_sheet_sha256_match,
+            "manifest": manifest,
+            "verification": verification,
+        }
+        (run_dir / "podcast_receipt.json").write_text(
+            json.dumps(podcast_receipt, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        audio_hashes = _hash_invocation_artifacts(run_dir, manifest)
         audio_rendered = True
         ok = bool(verification.get("ok"))
 
@@ -510,6 +669,8 @@ def run_showcase(
         "tts_probe": safe_tts_probe,
         "audio_rendered": audio_rendered,
         "audio_hashes": audio_hashes,
+        "artifact_sha256": audio_hashes,
+        "cue_sheet_sha256_match": cue_sheet_sha256_match,
         "verification": verification,
     }
 
@@ -564,16 +725,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_chunk_chars=args.max_chunk_chars,
             audience=args.audience,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
+        scrubbed_error = scrub_public_text(str(exc))
+        exit_code = 2 if isinstance(exc, ValueError) else 1
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": scrubbed_error,
+                        "error_type": type(exc).__name__,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        print(f"ERROR: {scrubbed_error}", file=sys.stderr)
+        return exit_code
 
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))

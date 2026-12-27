@@ -379,3 +379,196 @@ def test_committed_showcase_artifacts_when_present() -> None:
 
     cuesheet = json.loads(COMMITTED_CUESHEET_PATH.read_text(encoding="utf-8"))
     _assert_valid_cuesheet(cuesheet)
+
+
+def test_stale_master_in_audio_out_dir_cannot_cause_false_pass_or_pollute_hashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_showcase_module()
+
+    audio_out = tmp_path / "reused_audio_out"
+    audio_out.mkdir(parents=True)
+    stale_mp3 = audio_out / "podcast.mp3"
+    stale_wav = audio_out / "stale_unrelated.wav"
+    stale_mp3.write_bytes(b"ID3-stale-master-that-must-be-ignored")
+    stale_wav.write_bytes(b"RIFF-stale-chapter-that-must-be-ignored")
+
+    def fake_run_kokoro_batch(
+        cue_path: Path | str,
+        run_dir: Path | str,
+        *,
+        speed: float = 1.0,
+        python_exe: str | None = None,
+    ) -> dict[str, Any]:
+        out = Path(run_dir)
+        ch_wav = out / "ch_01.wav"
+        ch_wav.write_bytes(b"RIFF-short-chapter-audio")
+        manifest = {
+            "actual_duration_seconds": 10.0,
+            "missing_segments": 0,
+            "silent_chapters": 0,
+            "chapters": [
+                {
+                    "id": "ch_01",
+                    "title": "Short Chapter",
+                    "duration_seconds": 10.0,
+                    "rms": 0.05,
+                    "is_silent": False,
+                    "missing_segments": 0,
+                    "wav_path": str(ch_wav),
+                }
+            ],
+        }
+        (out / "synth_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest
+
+    monkeypatch.setattr(mod, "run_kokoro_batch", fake_run_kokoro_batch)
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+
+    receipt = mod.run_showcase(
+        out_dir=tmp_path / "out_stale",
+        repo_root=REPO_ROOT,
+        audio_out_dir=audio_out,
+        render_audio=True,
+        deterministic=True,
+        min_minutes=1,
+    )
+
+    assert receipt["audio_rendered"] is True
+    assert receipt["ok"] is False
+    assert receipt["verification"]["ok"] is False
+    assert any("duration_below_minimum" in r for r in receipt["verification"]["reasons"])
+    assert receipt["cue_sheet_sha256_match"] is True
+
+    artifact_hashes = receipt["artifact_sha256"]
+    assert "ch_01.wav" in artifact_hashes
+    assert "cue_sheet.json" in artifact_hashes
+    assert "synth_manifest.json" in artifact_hashes
+    assert "podcast_receipt.json" in artifact_hashes
+    assert all("podcast.mp3" not in k for k in artifact_hashes)
+    assert all("stale_unrelated.wav" not in k for k in artifact_hashes)
+
+
+def test_non_default_max_chunk_chars_synthesizes_exact_published_cuesheet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_showcase_module()
+
+    observed: dict[str, Any] = {}
+
+    def fake_run_kokoro_batch(
+        cue_path: Path | str,
+        run_dir: Path | str,
+        *,
+        speed: float = 1.0,
+        python_exe: str | None = None,
+    ) -> dict[str, Any]:
+        cue_file = Path(cue_path)
+        observed["cue_sha256"] = hashlib.sha256(cue_file.read_bytes()).hexdigest()
+        observed["cuesheet"] = json.loads(cue_file.read_text(encoding="utf-8"))
+        out = Path(run_dir)
+        ch_wav = out / "ch_01.wav"
+        ch_wav.write_bytes(b"RIFF-valid-chapter-audio")
+        return {
+            "actual_duration_seconds": 75.0,
+            "missing_segments": 0,
+            "silent_chapters": 0,
+            "chapters": [
+                {
+                    "id": "ch_01",
+                    "title": "Chapter 1",
+                    "duration_seconds": 75.0,
+                    "rms": 0.05,
+                    "is_silent": False,
+                    "missing_segments": 0,
+                    "wav_path": str(ch_wav),
+                }
+            ],
+        }
+
+    monkeypatch.setattr(mod, "run_kokoro_batch", fake_run_kokoro_batch)
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+
+    out_dir = tmp_path / "out_chunk120"
+    receipt = mod.run_showcase(
+        out_dir=out_dir,
+        repo_root=REPO_ROOT,
+        audio_out_dir=tmp_path / "audio_chunk120",
+        render_audio=True,
+        deterministic=True,
+        min_minutes=1,
+        max_chunk_chars=120,
+    )
+
+    assert receipt["ok"] is True
+    assert receipt["cue_sheet_sha256_match"] is True
+    published_cue_path = out_dir / "foom_podcast_cuesheet.json"
+    assert observed["cue_sha256"] == hashlib.sha256(published_cue_path.read_bytes()).hexdigest()
+    for ch in observed["cuesheet"]["chapters"]:
+        for seg in ch["segments"]:
+            assert len(seg["text"]) <= 120
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_type",
+    [
+        (
+            lambda: subprocess.TimeoutExpired(
+                cmd=["python", "C:\\" + "Users\\" + "alice_example\\kokoro.py"],
+                timeout=30,
+            ),
+            "TimeoutExpired",
+        ),
+        (
+            lambda: subprocess.CalledProcessError(
+                returncode=1,
+                cmd=["ffmpeg", "D:\\" + "PrivateUser\\out.wav"],
+            ),
+            "CalledProcessError",
+        ),
+    ],
+)
+def test_cli_json_contract_handles_subprocess_render_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc_factory: Any,
+    expected_type: str,
+) -> None:
+    mod = _load_showcase_module()
+
+    def failing_kokoro_batch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise exc_factory()
+
+    monkeypatch.setattr(mod, "run_kokoro_batch", failing_kokoro_batch)
+
+    rc = mod.main(
+        [
+            "--out-dir",
+            str(tmp_path / "out_fail"),
+            "--audio-out-dir",
+            str(tmp_path / "audio_fail"),
+            "--render-audio",
+            "--deterministic",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["error_type"] == expected_type
+    assert "alice_example" not in payload["error"]
+    assert "PrivateUser" not in payload["error"]
+    assert detect_secret_or_path_leaks(payload["error"]) == []
+
+
+def test_committed_cuesheet_accurately_states_consent_gated_federation() -> None:
+    if not COMMITTED_CUESHEET_PATH.is_file():
+        pytest.skip("docs/reports/foom_podcast_cuesheet.json not yet present in this worktree")
+    raw = COMMITTED_CUESHEET_PATH.read_text(encoding="utf-8")
+    assert "default-ON memory federation" not in raw
+    assert "consent-gated cross-project memory federation" in raw

@@ -2,7 +2,7 @@
 
 **Fractalpus `v3.9.2` → `v5.0.0` (Draft): FOOM Evolution, `"Caught Ourselves Lying & Fixed It"`, and Live Kokoro-82M Podcast Showcase**
 
-> **Companion artifact:** [`docs/reports/foom_podcast_cuesheet.json`](foom_podcast_cuesheet.json) (`CueSheetV1`, 6 chapters, 15 segments, 632 spoken words, zero URLs/SHAs/paths).
+> **Companion artifact:** [`docs/reports/foom_podcast_cuesheet.json`](foom_podcast_cuesheet.json) (`CueSheetV1`, 6 chapters, 15 segments, 637 spoken words, zero URLs/SHAs/paths).
 > **Evidence & privacy note:** Grounded in `CHANGELOG.md`, `docs/FOOM_RECEIPT.md`, and live runs of `fractalpus humanizer investigate`, `fractalpus humanizer dialogue`, and `fractalpus podcast render`/`verify`. Binary `.wav` audio and scratch JSON receipts reside strictly outside git in the external render directory and are never committed.
 
 ---
@@ -122,34 +122,34 @@ From `docs/FOOM_RECEIPT.md`:
 ### Render & Fail-Closed Verification (`render --min-minutes 3` / `verify --min-minutes 3`)
 - **Command exit codes:** `plan` = `0`, `compile-cues` = `0`, `probe-tts` = `0`, `render` = `0`, `verify` = `0`.
 - **Plan target:** `min_minutes: 2`, `buffer_minutes: 1`, `target_minutes: 3`, `target_total_words: 444` (`74` words/chapter across `6` chapters at `148` WPM).
-- **Compiled `CueSheetV1`:** `docs/reports/foom_podcast_cuesheet.json` — `6` chapters, `15` segments, `632` spoken words (`estimated_duration_seconds: 256.22`), `max_chunk_chars: 420` (actual max segment length `396`), voices `Maya → af_heart` (`8` segments) and `Leo → am_michael` (`7` segments).
-- **Rendered `SynthManifestV1`:** `actual_duration_seconds: 320.311` (**`5.34` minutes**), `sample_rate: 24000 Hz`, `total_samples: 7,687,471`, `device: cuda`, `missing_segments: 0`, `silent_chapters: 0`.
+- **Compiled `CueSheetV1`:** `docs/reports/foom_podcast_cuesheet.json` — `6` chapters, `15` segments, `637` spoken words (`estimated_duration_seconds: 258.24`), `max_chunk_chars: 420` (actual max segment length `396`), voices `Maya → af_heart` (`8` segments) and `Leo → am_michael` (`7` segments).
+- **Rendered `SynthManifestV1`:** `actual_duration_seconds: 323.190` (**`5.39` minutes**), `sample_rate: 24000 Hz`, `total_samples: 7,756,553`, `device: cuda`, `missing_segments: 0`, `silent_chapters: 0`.
 - **Fail-closed `verify` verdict (`--min-minutes 3`, `180.0 s`):** **`ok: true`**, `missing_segments: 0`, `silent_chapters: 0`, `reasons: []`.
 
 ### Per-Chapter Audio Telemetry & RMS / Silence Check
 | Chapter | Title | Duration (s) | Samples | RMS | `is_silent` | Missing Segs | Voices |
 |---|---|---:|---:|---:|---|---:|---|
-| `ch_01` | Chapter 1: Intro & The v3.9.2 Spark | `56.068` | `1,345,641` | `0.047123` | `false` | `0` | `af_heart: 2, am_michael: 1` |
-| `ch_02` | Chapter 2: v4.0.0 FOOM and Zero Pop-ups | `48.547` | `1,165,130` | `0.046460` | `false` | `0` | `af_heart: 1, am_michael: 1` |
-| `ch_03` | Chapter 3: v4.1.0 The Legible Net | `64.385` | `1,545,243` | `0.044918` | `false` | `0` | `af_heart: 1, am_michael: 2` |
-| `ch_04` | Chapter 4: v5.0.0 Sovereign Yin-Yang Native-First | `46.438` | `1,114,506` | `0.042793` | `false` | `0` | `af_heart: 1, am_michael: 1` |
-| `ch_05` | Chapter 5: Caught Ourselves Lying & Fixed It | `49.472` | `1,187,318` | `0.047125` | `false` | `0` | `af_heart: 2, am_michael: 1` |
-| `ch_06` | Chapter 6: Honest Scorecard & What's Sealed | `55.401` | `1,329,633` | `0.045066` | `false` | `0` | `af_heart: 1, am_michael: 1` |
+| `ch_01` | Chapter 1: Intro & The v3.9.2 Spark | `58.943` | `1,414,627` | `0.047318` | `false` | `0` | `af_heart: 2, am_michael: 1` |
+| `ch_02` | Chapter 2: v4.0.0 FOOM and Zero Pop-ups | `48.551` | `1,165,218` | `0.046432` | `false` | `0` | `af_heart: 1, am_michael: 1` |
+| `ch_03` | Chapter 3: v4.1.0 The Legible Net | `64.385` | `1,545,248` | `0.044923` | `false` | `0` | `af_heart: 1, am_michael: 2` |
+| `ch_04` | Chapter 4: v5.0.0 Sovereign Yin-Yang Native-First | `46.438` | `1,114,505` | `0.042799` | `false` | `0` | `af_heart: 1, am_michael: 1` |
+| `ch_05` | Chapter 5: Caught Ourselves Lying & Fixed It | `49.472` | `1,187,322` | `0.047107` | `false` | `0` | `af_heart: 2, am_michael: 1` |
+| `ch_06` | Chapter 6: Honest Scorecard & What's Sealed | `55.401` | `1,329,633` | `0.045054` | `false` | `0` | `af_heart: 1, am_michael: 1` |
 
 ### Artifact SHA-256 Hashes
 | Artifact | Location | Size (bytes) | SHA-256 |
 |---|---|---:|---|
-| `ch_01.wav` | External render dir (untracked) | `5,382,644` | `6fea2be2433cd6dc06cf166c2939c696aa620a288806228a8a3704ca030056b7` |
-| `ch_02.wav` | External render dir (untracked) | `4,660,600` | `6e4e9875b51a5a0876ae35cbca11c24df5677fe11bdd3e512b77758d5a1a5341` |
-| `ch_03.wav` | External render dir (untracked) | `6,181,052` | `3e6a3595743b290c7a3570923da1a98b3599921d336a43fbd2cbc2f8484ea2e8` |
-| `ch_04.wav` | External render dir (untracked) | `4,458,104` | `4b3a24e1253b0d65abe532a9f7e3207311cb48ed20a5314473ff5dd75edc2fb6` |
-| `ch_05.wav` | External render dir (untracked) | `4,749,352` | `cf87166db9189fcb06a13436ae1482f5f509ed1bb522587834ff2e02d839ed7e` |
-| `ch_06.wav` | External render dir (untracked) | `5,318,612` | `3ceeaca7e133249e4252f841804744bd2db15971952578e1feb3b0d18ce752f7` |
-| `cue_sheet.json` | External render dir (untracked) | `7,766` | `58e4110674452ad0db5af8916ac3a69e6d44ec5d7cd3d9a3f6929dd8b23582d4` |
-| `synth_manifest.json` | External render dir (untracked) | `3,261` | `58fde4ceae35e9aedbd0364437fb9fdc3af46f3aafc7c743f4373280c9c81df5` |
-| `podcast_receipt.json` | External render dir (untracked) | `4,080` | `2e75531e198d6dc6c84dcc4dc6ac5d34c1eb11ee5dd1f90c23a723c487528c2d` |
+| `ch_01.wav` | External render dir (untracked) | `5,658,588` | `a044522f0e80a6419fddff72e08e3288246f236d886359ebaedf6b1c5f0465d9` |
+| `ch_02.wav` | External render dir (untracked) | `4,660,952` | `9d7bb13599a66ffb722a4988d45134445a017c1071fa43a0c55831fd5131ce9e` |
+| `ch_03.wav` | External render dir (untracked) | `6,181,072` | `036155933cf77b99f8f7224c63e77f4bc88f5e95c4a983e82c4aea1a5c1caafc` |
+| `ch_04.wav` | External render dir (untracked) | `4,458,100` | `20ff1e2ef671e16ea35aa8c45c08a6a8198023e0063c3d7ac61796d763b46074` |
+| `ch_05.wav` | External render dir (untracked) | `4,749,368` | `94f271a207edb8aba427807fe12719f1b1dcbf84b5c265d0d1f6c7029080b018` |
+| `ch_06.wav` | External render dir (untracked) | `5,318,612` | `6cf09c811cc1575b5617eb37225ca1c5ffc06070b723e4de5a0d57f63ecf5de2` |
+| `cue_sheet.json` | External render dir (untracked) | `7,809` | `fa4447c3ec3355347e5278f7c79747e8a949eb0b2cb7e7eac8d9c8d227aaed61` |
+| `synth_manifest.json` | External render dir (untracked) | `3,279` | `22b16a238375bd607c59f572a13988b8609df78d78cf1d8e71bf18d39e7cffaa` |
+| `podcast_receipt.json` | External render dir (untracked) | `3,814` | `05653c5c7653931b765277724d5940820c7c2375805082f73b7df33ec6c2e19a` |
 | `investigate_receipt.json` | External render dir (untracked) | `27,926` | `937fe1f535f181b7f398e6a6f41e660ca6e0398110aeb540401aafaed259577f` |
 | `dialogue_receipt.json` | External render dir (untracked) | `24,708` | `ffedd80340129f5b72d9a6d6dbb93e0d0b15d591c54964cc0b10086e26ee548c` |
-| `foom_podcast_cuesheet.json` | `docs/reports/foom_podcast_cuesheet.json` | `7,766` | `58e4110674452ad0db5af8916ac3a69e6d44ec5d7cd3d9a3f6929dd8b23582d4` |
+| `foom_podcast_cuesheet.json` | `docs/reports/foom_podcast_cuesheet.json` | `7,809` | `fa4447c3ec3355347e5278f7c79747e8a949eb0b2cb7e7eac8d9c8d227aaed61` |
 
 *(Note: `docs/reports/foom_podcast_cuesheet.json` and the render directory's `cue_sheet.json` are byte-identical.)*

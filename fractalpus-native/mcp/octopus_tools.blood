@@ -1,0 +1,3732 @@
+namespace fractalpus.mcp
+
+// Unified Octopus & Core MCP tools (17 of the 23 canonical tools).
+// All file reads are bounded to `repo_root` with forbidden capture/secret paths skipped,
+// all JSON parsing uses HashDoS-safe `std.json.decode_secure_map`, and zero external calls run.
+
+priv struct CheckEntry {
+    name: str,
+    ok: bool,
+    detail: str,
+}
+
+priv struct ExorciseEntry {
+    path: str,
+    lines: u64,
+    bytes: u64,
+}
+
+priv struct OrganStat {
+    name: str,
+    available: u64,
+    enabled: u64,
+    invoked: u64,
+    effective: u64,
+    tokens_saved_est: i64,
+    cost_usd_saved: f64,
+}
+
+priv enum ConfigReadOutcome {
+    Missing,
+    Unreadable(str),
+    InvalidJson,
+    Valid(std.SecureMap<str, std.json.Value>, str),
+}
+
+priv enum FlagBoolOutcome {
+    Absent,
+    Val(bool),
+    Malformed(str),
+}
+
+priv struct WaveTarget {
+    lane: str,
+    lane_index: u64,
+    pattern: str,
+}
+
+priv struct WaveConflict {
+    lane_a: str,
+    lane_b: str,
+    target_a: str,
+    target_b: str,
+}
+
+priv struct CrateStat {
+    dir: str,
+    name: str,
+    version: str,
+    entry: str,
+    has_caps: bool,
+    blood_files: u64,
+    lines: u64,
+}
+
+priv struct TabletEntry {
+    name: str,
+    path: str,
+    bytes: u64,
+    excerpt: str,
+}
+
+priv fn is_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _entries = std.sys.Fs.list(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn decode_json_map_opt(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    try {
+        .Some(std.json.decode_secure_map<std.json.Value>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn split_lines_nonempty(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let raw_lines = text.split("\n")
+    for line in raw_lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+// census.py checks the top level first, then the optional detail object.
+priv fn census_metric(m: std.SecureMap<str, std.json.Value>, key: str) -> f64 {
+    if m.get_view_str(key) is .Some(v) {
+        if mesh_parse_f64_val(v) is .Some(n) { return n }
+    }
+    if m.get_view_str("detail") is .Some(detail) {
+        if detail.get_view(key) is .Some(v) { return mesh_parse_f64_val(v) ?? 0.0 }
+    }
+    0.0
+}
+
+priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option<OrganStat> {
+    let raw_organ = match m.get_view_str("organ") {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => sv.to_owned().trim(),
+            .None => return .None,
+        },
+        .None => match m.get_view_str("organ_id") {
+            .Some(v) => match v.as_str_view() {
+                .Some(sv) => sv.to_owned().trim(),
+                .None => return .None,
+            },
+            .None => match m.get_view_str("capability_id") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(sv) => sv.to_owned().trim(),
+                    .None => return .None,
+                },
+                .None => return .None,
+            },
+        },
+    }
+    if raw_organ.is_empty() {
+        return .None
+    }
+
+    let status_opt: Option<str> = match m.get_view_str("status") {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => .Some(ascii_lower_str(sv.to_owned().trim())),
+            .None => return .None,
+        },
+        .None => match m.get_view_str("state") {
+            .Some(v) => match v.as_str_view() {
+                .Some(sv) => .Some(ascii_lower_str(sv.to_owned().trim())),
+                .None => return .None,
+            },
+            .None => match m.get_view_str("event_type") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(sv) => .Some(ascii_lower_str(sv.to_owned().trim())),
+                    .None => return .None,
+                },
+                .None => .None,
+            },
+        },
+    }
+
+    let available = 0u64
+    let enabled = 0u64
+    let invoked = 0u64
+    let effective = 0u64
+    match status_opt {
+        .Some(st) => {
+            // Lifecycle and health transitions count as events. Only executed
+            // is an alias for a counter in Python's _record_event_into_bucket.
+            if st == "available" {
+                available = 1u64
+            } else if st == "enabled" {
+                enabled = 1u64
+            } else if st == "invoked" || st == "executed" {
+                invoked = 1u64
+            } else if st == "effective" {
+                effective = 1u64
+            } else if st != "discovered" && st != "selected" && st != "verified"
+                && st != "degraded" && st != "quarantined" && st != "retired" && st != "disabled" {
+                return .None
+            }
+        },
+        .None => {
+            if m.get_view_str("invoked").is_none() && m.get_view_str("effective").is_none() {
+                return .None
+            }
+            if secure_get_bool(m, "invoked", false) { invoked = 1u64 }
+            if secure_get_bool(m, "effective", false) { effective = 1u64 }
+        },
+    }
+    .Some(OrganStat {
+        name: raw_organ,
+        available,
+        enabled,
+        invoked,
+        effective,
+        tokens_saved_est: census_metric(m, "tokens_saved_est").to_i64(),
+        cost_usd_saved: census_metric(m, "cost_usd_saved"),
+    })
+}
+
+priv fn count_ledger_stats(ledger_path: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Random } {
+    match read_file_classified(ledger_path) {
+        .Missing | .Unreadable(_) => (false, 0u64, 0u64, 0u64),
+        .Ok(text) => {
+            let lines = split_lines_nonempty(text)
+            let total_events: u64 = 0u64
+            let total_invoked: u64 = 0u64
+            let total_effective: u64 = 0u64
+            for i in 0u64..lines.len() {
+                match decode_json_map_opt(lines[i]) {
+                    .Some(m) => match parse_ledger_record_map(m) {
+                        .Some(rec) => {
+                            total_events = total_events + 1u64
+                            total_invoked = total_invoked + rec.invoked
+                            total_effective = total_effective + rec.effective
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+            (true, total_events, total_invoked, total_effective)
+        },
+    }
+}
+
+priv fn has_hooks_manifest(repo_root: str) -> bool needs { std.sys.Fs } {
+    let ops_hooks = canonicalize_path_lex(std.path.join(repo_root, ".ops/hooks.json"))
+    let sub_hooks = canonicalize_path_lex(std.path.join(repo_root, "hooks/hooks.json"))
+    let root_hooks = canonicalize_path_lex(std.path.join(repo_root, "hooks.json"))
+    path_exists_safe(ops_hooks) || path_exists_safe(sub_hooks) || path_exists_safe(root_hooks)
+}
+
+priv fn has_plugin_manifest(repo_root: str) -> bool needs { std.sys.Fs } {
+    let ops_plugin = canonicalize_path_lex(std.path.join(repo_root, ".ops/plugin.json"))
+    let root_plugin = canonicalize_path_lex(std.path.join(repo_root, "plugin.json"))
+    let claude_plugin = canonicalize_path_lex(std.path.join(repo_root, ".claude-plugin/plugin.json"))
+    let gemini_plugin = canonicalize_path_lex(std.path.join(repo_root, ".gemini-plugin/plugin.json"))
+    path_exists_safe(ops_plugin)
+        || path_exists_safe(root_plugin)
+        || path_exists_safe(claude_plugin)
+        || path_exists_safe(gemini_plugin)
+}
+
+priv fn push_str_vec_json(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn get_nested_bool_checked(
+    m: std.SecureMap<str, std.json.Value>,
+    section: str,
+    field: str,
+) -> FlagBoolOutcome {
+    match m.get_view_str(section) {
+        .None => .Absent,
+        .Some(sec) => {
+            if !sec.is_object() {
+                return .Malformed("section_${section}_not_object")
+            }
+            match sec.get_view(field) {
+                .None => .Absent,
+                .Some(v) => match v.as_bool() {
+                    .Some(b) => .Val(b),
+                    .None => .Malformed("flag_${section}_${field}_not_bool"),
+                },
+            }
+        },
+    }
+}
+
+priv fn get_nested_bool_2_checked(
+    m: std.SecureMap<str, std.json.Value>,
+    sec1: str,
+    sec2: str,
+    field: str,
+) -> FlagBoolOutcome {
+    match m.get_view_str(sec1) {
+        .None => .Absent,
+        .Some(s1) => {
+            if !s1.is_object() {
+                return .Malformed("section_${sec1}_not_object")
+            }
+            match s1.get_view(sec2) {
+                .None => .Absent,
+                .Some(s2) => {
+                    if !s2.is_object() {
+                        return .Malformed("section_${sec1}_${sec2}_not_object")
+                    }
+                    match s2.get_view(field) {
+                        .None => .Absent,
+                        .Some(v) => match v.as_bool() {
+                            .Some(b) => .Val(b),
+                            .None => .Malformed("flag_${sec1}_${sec2}_${field}_not_bool"),
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn read_config_classified(path: str) -> ConfigReadOutcome needs { std.sys.Fs, std.sys.Random } {
+    match read_file_classified(path) {
+        .Missing => .Missing,
+        .Unreadable(reason) => .Unreadable(reason),
+        .Ok(raw) => match decode_json_map_opt(raw) {
+            .Some(m) => .Valid(m, raw),
+            .None => .InvalidJson,
+        },
+    }
+}
+
+priv fn read_config_map(path: str) -> (bool, bool, Option<std.SecureMap<str, std.json.Value>>) needs { std.sys.Fs, std.sys.Random } {
+    match read_config_classified(path) {
+        .Missing => (false, false, .None),
+        .Unreadable(_) | .InvalidJson => (true, false, .None),
+        .Valid(m, _) => (true, true, .Some(m)),
+    }
+}
+
+// =========================================================================
+// Core Tool 2: fractalpus_vitals
+// =========================================================================
+
+pub fn tool_vitals(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ops_present = path_exists_safe(ops_dir)
+    let current_path = canonicalize_path_lex(std.path.join(ops_dir, "CURRENT.md"))
+    let mission_path = canonicalize_path_lex(std.path.join(ops_dir, "MISSION.json"))
+    let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
+
+    let current_opt = read_file_text_opt(current_path)
+    let current_present = match current_opt { .Some(_) => true, .None => false }
+    let current_lines: u64 = match current_opt { .Some(txt) => count_lines(txt), .None => 0u64 }
+    let mission_present = path_exists_safe(mission_path)
+    let hooks_present = has_hooks_manifest(repo_root)
+    let plugin_present = has_plugin_manifest(repo_root)
+
+    let (ledger_present, ledger_events, ledger_invoked, ledger_effective) = count_ledger_stats(ledger_path)
+    let consent_label = consent_state_label(load_consent_state(repo_root))
+
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"ok\":true,\"repo_root\":")
+    push_json_str(mut out, repo_root)
+    out.push_str(",\"ops_present\":")
+    push_bool(mut out, ops_present)
+    out.push_str(",\"current_present\":")
+    push_bool(mut out, current_present)
+    out.push_str(",\"current_lines\":")
+    push_u64(mut out, current_lines)
+    out.push_str(",\"mission_present\":")
+    push_bool(mut out, mission_present)
+    out.push_str(",\"hooks_present\":")
+    push_bool(mut out, hooks_present)
+    out.push_str(",\"plugin_present\":")
+    push_bool(mut out, plugin_present)
+    out.push_str(",\"ledger_present\":")
+    push_bool(mut out, ledger_present)
+    out.push_str(",\"ledger_events\":")
+    push_u64(mut out, ledger_events)
+    out.push_str(",\"ledger_invoked\":")
+    push_u64(mut out, ledger_invoked)
+    out.push_str(",\"ledger_effective\":")
+    push_u64(mut out, ledger_effective)
+    out.push_str(",\"federation_consent\":")
+    push_json_str(mut out, consent_label)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+}
+
+// =========================================================================
+// Core Tool 3: fractalpus_doctor
+// =========================================================================
+
+priv fn mission_scope_matches(repo_root: str, scope: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, repo_root, scope)
+    try {
+        let root = std.path.resolve(repo_root)?
+        if flavor is .Windows {
+            let resolved = std.path.resolve(path.replace("\\", "/"))?
+            ascii_lower_str(root) == ascii_lower_str(resolved)
+        } else {
+            root == std.path.resolve(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// Match scripts/pcp_engine.py's typed lifecycle and exact repository scope.
+priv fn mission_authority(repo_root: str, m: std.SecureMap<str, std.json.Value>) -> (bool, str) needs { std.sys.Fs } {
+    let status = match m.get_view_str("status") {
+        .None => return (false, "missing_status"),
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => ascii_lower_str(s.to_owned().trim()),
+            .None => return (false, "invalid_status_type"),
+        },
+    }
+    if status != "active" { return (false, "inactive_status:$status") }
+    if m.get_view_str("superseded_by") is .Some(sup) {
+        match sup {
+            .Null => {},
+            .Str { value } => {
+                if !value.trim().is_empty() { return (false, "superseded_by:$value") }
+            },
+            _ => return (false, "invalid_superseded_by_type"),
+        }
+    }
+    if m.get_view_str("revision") is .Some(rev) {
+        match rev {
+            .Null => {},
+            .Number { .. } => {
+                if secure_get_i64(m, "revision", 0) < 1 { return (false, "invalid_revision") }
+            },
+            _ => return (false, "invalid_revision"),
+        }
+    }
+    let scope = secure_get_str(m, "scope_repo", "").trim()
+    if scope.is_empty() { return (false, "missing_scope_repo") }
+    if !mission_scope_matches(repo_root, scope) { return (false, "scope_repo_mismatch:$scope") }
+    (true, status)
+}
+
+pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
+    let ops_cfg_path = canonicalize_path_lex(std.path.join(ops_dir, "fractalpus.json"))
+    let mission_path = canonicalize_path_lex(std.path.join(ops_dir, "MISSION.json"))
+    let current_path = canonicalize_path_lex(std.path.join(ops_dir, "CURRENT.md"))
+
+    let checks: Vec<CheckEntry> = Vec.new()
+    let healthy: bool = true
+
+    // 1. .ops directory
+    let ops_present = is_dir_safe(ops_dir)
+    if !ops_present {
+        healthy = false
+    }
+    checks.push(CheckEntry {
+        name: "ops_dir",
+        ok: ops_present,
+        detail: if ops_present { "present" } else { "missing" },
+    })
+
+    // 2. Config files JSON validity
+    let (base_present, base_valid, _base_map) = read_config_map(base_cfg_path)
+    let (ops_cfg_present, ops_cfg_valid, _ops_cfg_map) = read_config_map(ops_cfg_path)
+    if base_present && !base_valid {
+        healthy = false
+    }
+    if ops_cfg_present && !ops_cfg_valid {
+        healthy = false
+    }
+    if !base_present && !ops_cfg_present {
+        healthy = false
+    }
+    let cfg_ok = (base_present || ops_cfg_present) && (!base_present || base_valid) && (!ops_cfg_present || ops_cfg_valid)
+    let cfg_detail = if !base_present && !ops_cfg_present {
+        "missing"
+    } else if (base_present && !base_valid) || (ops_cfg_present && !ops_cfg_valid) {
+        "invalid_json"
+    } else if base_present && ops_cfg_present {
+        "base_and_override_valid"
+    } else if ops_cfg_present {
+        "override_valid"
+    } else {
+        "base_valid"
+    }
+    checks.push(CheckEntry { name: "fractalpus_config", ok: cfg_ok, detail: cfg_detail })
+
+    // 3. MISSION.json authority
+    let (mission_ok, mission_detail) = match read_config_classified(mission_path) {
+        .Missing => (false, "missing"),
+        .Unreadable(_) => (false, "unreadable"),
+        .InvalidJson => (false, "invalid_json"),
+        .Valid(mm, _) => mission_authority(repo_root, mm),
+    }
+    if !mission_ok {
+        healthy = false
+    }
+    checks.push(CheckEntry { name: "mission_json", ok: mission_ok, detail: mission_detail })
+
+    // 4. CURRENT.md
+    let current_ok = match read_file_text_opt(current_path) {
+        .Some(txt) => !txt.trim().is_empty(),
+        .None => false,
+    }
+    if !current_ok {
+        healthy = false
+    }
+    checks.push(CheckEntry {
+        name: "current_md",
+        ok: current_ok,
+        detail: if current_ok { "present_nonempty" } else { "missing_or_empty" },
+    })
+
+    // 5. hooks.json / plugin.json manifest presence (informational)
+    let hooks_present = has_hooks_manifest(repo_root)
+    let plugin_present = has_plugin_manifest(repo_root)
+    let manifest_detail = if hooks_present && plugin_present {
+        "hooks_and_plugin_present"
+    } else if hooks_present {
+        "hooks_present"
+    } else if plugin_present {
+        "plugin_present"
+    } else {
+        "absent"
+    }
+    checks.push(CheckEntry {
+        name: "manifests",
+        ok: hooks_present || plugin_present,
+        detail: manifest_detail,
+    })
+
+    // 6. Federation consent state (unasked/declined are safe fail-closed states)
+    let consent_label = consent_state_label(load_consent_state(repo_root))
+    checks.push(CheckEntry {
+        name: "federation_consent",
+        ok: true,
+        detail: consent_label,
+    })
+
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    for i in 0u64..checks.len() {
+        if checks[i].ok {
+            passed = passed + 1u64
+        } else {
+            failed = failed + 1u64
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"healthy\":")
+    push_bool(mut out, healthy)
+    out.push_str(",\"check_count\":")
+    push_u64(mut out, checks.len())
+    out.push_str(",\"passed_count\":")
+    push_u64(mut out, passed)
+    out.push_str(",\"failed_count\":")
+    push_u64(mut out, failed)
+    out.push_str(",\"checks\":[")
+    for i in 0u64..checks.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"name\":")
+        push_json_str(mut out, checks[i].name)
+        out.push_str(",\"ok\":")
+        push_bool(mut out, checks[i].ok)
+        out.push_str(",\"detail\":")
+        push_json_str(mut out, checks[i].detail)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"healthy\":false}" }
+}
+
+// =========================================================================
+// Core Tool 4: fractalpus_capabilities
+// =========================================================================
+
+pub fn tool_capabilities(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let ledger_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/capability_ledger.jsonl"))
+    let (ledger_present, total_events, total_invoked, total_effective) = count_ledger_stats(ledger_path)
+
+    let tools: Vec<str> = [
+        "fractalpus_status",
+        "fractalpus_vitals",
+        "fractalpus_doctor",
+        "fractalpus_capabilities",
+        "fractalpus_architect_scan",
+        "fractalpus_memory_query",
+        "fractalpus_smartscript_run",
+        "fractalpus_exorcise",
+        "bus_directory",
+        "bus_inbox",
+        "bus_send",
+        "federation_status",
+        "federation_registry",
+        "federation_publish",
+        "octopus_census",
+        "wave_compile",
+        "blood_bench",
+        "octopus_brain",
+        "octopus_quality",
+        "octopus_mesh",
+        "astra_sniper",
+        "epistemic_tablets",
+        "reopen_radar",
+    ]
+    let aliases: Vec<str> = [
+        "fractalpus_smartscripts_run",
+        "fractalpus_comms_send",
+        "fractalpus_federation_status",
+    ]
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"ok\":true,\"tool_count\":")
+    push_u64(mut out, tools.len())
+    out.push_str(",\"core_count\":14,\"octopus_count\":9,\"tools\":")
+    push_str_vec_json(mut out, tools)
+    out.push_str(",\"legacy_aliases\":")
+    push_str_vec_json(mut out, aliases)
+    out.push_str(",\"ledger_present\":")
+    push_bool(mut out, ledger_present)
+    out.push_str(",\"ledger_events\":")
+    push_u64(mut out, total_events)
+    out.push_str(",\"ledger_invoked\":")
+    push_u64(mut out, total_invoked)
+    out.push_str(",\"ledger_effective\":")
+    push_u64(mut out, total_effective)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"tool_count\":23}" }
+}
+
+// =========================================================================
+// Core Tool 8: fractalpus_exorcise
+// =========================================================================
+
+priv fn is_cruft_filename(name: str) -> bool {
+    ends_with_ci(name, ".tmp")
+        || ends_with_ci(name, ".bak")
+        || ends_with_ci(name, ".old")
+        || ends_with_ci(name, ".swp")
+        || name == ".DS_Store"
+        || name == "Thumbs.db"
+}
+
+priv fn walk_exorcise_dir(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    max_depth: u64,
+    line_threshold: u64,
+    allow_fed_read: bool,
+    mut counters: Vec<u64>,
+    mut monoliths: Vec<ExorciseEntry>,
+    mut cruft: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if !allow_fed_read && (is_protected_federation_artifact(child_rel) || is_protected_federation_artifact(child_abs)) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            walk_exorcise_dir(child_abs, child_rel, depth + 1u64, max_depth, line_threshold, allow_fed_read, mut counters, mut monoliths, mut cruft)
+        } else {
+            if is_cruft_filename(name) {
+                cruft.push(child_rel.clone())
+            }
+            match read_file_text_opt(child_abs) {
+                .Some(content) => {
+                    let lines = count_lines(content)
+                    let bytes = content.len()
+                    counters[0u64] = counters[0u64] + 1u64
+                    counters[1u64] = counters[1u64] + lines
+                    if lines >= line_threshold {
+                        monoliths.push(ExorciseEntry { path: child_rel, lines, bytes })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn count_dir_artifacts(abs_dir: str, depth: u64, max_depth: u64, allow_fed_read: bool) -> u64 needs { std.sys.Fs } {
+    if depth > max_depth {
+        return 0u64
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        if is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if !allow_fed_read && is_protected_federation_artifact(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            total = total + count_dir_artifacts(child_abs, depth + 1u64, max_depth, allow_fed_read)
+        } else {
+            total = total + 1u64
+        }
+    }
+    total
+}
+
+priv fn sort_exorcise_desc(mut items: Vec<ExorciseEntry>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 0u64..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if items[j].lines > items[best].lines {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = ExorciseEntry { path: items[i].path.clone(), lines: items[i].lines, bytes: items[i].bytes }
+            items[i] = ExorciseEntry { path: items[best].path.clone(), lines: items[best].lines, bytes: items[best].bytes }
+            items[best] = tmp
+        }
+    }
+}
+
+pub fn tool_exorcise(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let subpath = secure_get_str(args, "subpath", "")
+    let top_raw = secure_get_i64(args, "top_n", 15)
+    if top_raw < 1 || top_raw > 100 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_top_n\",\"minimum\":1,\"maximum\":100}" }
+    }
+    let top_n: u64 = top_raw.to_u64()
+    let thr_raw = secure_get_i64(args, "line_threshold", 400)
+    if thr_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_line_threshold\",\"minimum\":1}" }
+    }
+    let line_threshold: u64 = thr_raw.to_u64()
+
+    let safe_target = match validate_safe_repo_path(repo_root, subpath) {
+        .Some(p) => p,
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+    }
+    let allow_fed_read = federation_read_allowed(repo_root)
+    if !allow_fed_read && (is_protected_federation_artifact(subpath) || is_protected_federation_artifact(safe_target)) {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\"}" }
+    }
+
+    let counters: Vec<u64> = Vec.new()
+    counters.push(0u64)
+    counters.push(0u64)
+    let monoliths: Vec<ExorciseEntry> = Vec.new()
+    let cruft: Vec<str> = Vec.new()
+    walk_exorcise_dir(safe_target, "", 0u64, 8u64, line_threshold, allow_fed_read, mut counters, mut monoliths, mut cruft)
+    sort_exorcise_desc(mut monoliths)
+    let emit_n = if monoliths.len() < top_n { monoliths.len() } else { top_n }
+
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ops_present = is_dir_safe(ops_dir)
+    let ops_artifacts = if ops_present { count_dir_artifacts(ops_dir, 0u64, 5u64, allow_fed_read) } else { 0u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"mode\":\"read_only\",\"target\":")
+    push_json_str(mut out, subpath)
+    out.push_str(",\"total_files\":")
+    push_u64(mut out, counters[0u64])
+    out.push_str(",\"total_lines\":")
+    push_u64(mut out, counters[1u64])
+    out.push_str(",\"line_threshold\":")
+    push_u64(mut out, line_threshold)
+    out.push_str(",\"monolith_count\":")
+    push_u64(mut out, monoliths.len())
+    out.push_str(",\"monoliths\":[")
+    for i in 0u64..emit_n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, monoliths[i].path)
+        out.push_str(",\"lines\":")
+        push_u64(mut out, monoliths[i].lines)
+        out.push_str(",\"bytes\":")
+        push_u64(mut out, monoliths[i].bytes)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"cruft_count\":")
+    push_u64(mut out, cruft.len())
+    out.push_str(",\"cruft\":")
+    push_str_vec_json(mut out, cruft)
+    out.push_str(",\"ops_present\":")
+    push_bool(mut out, ops_present)
+    out.push_str(",\"ops_artifact_count\":")
+    push_u64(mut out, ops_artifacts)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"monolith_count\":0}" }
+}
+
+// =========================================================================
+// Core Tool 9: bus_directory
+// =========================================================================
+
+pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let dir_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_directory.json"))
+    match read_config_classified(dir_path) {
+        .Missing => return ToolCallOutcome {
+            ok: true,
+            effective: true,
+            payload_json: "{\"ok\":true,\"directory_present\":false,\"valid_json\":true,\"roles\":[],\"topics\":[],\"entry_count\":0}",
+        },
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(128u64)
+            eb.push_str("{\"ok\":false,\"error\":\"bus_directory_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"bus_directory_unreadable\"}" }
+        },
+        .InvalidJson => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_bus_directory_json\",\"directory_present\":true,\"valid_json\":false}",
+        },
+        .Valid(m, raw) => {
+            let (redacted_raw, _cnt) = redact_sensitive_text(slice_utf8_prefix(raw, 4000u64))
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"ok\":true,\"directory_present\":true,\"valid_json\":true,\"roles\":")
+            let has_roles = false
+            match m.get_view_str("roles") {
+                .Some(rv) => {
+                    has_roles = true
+                    encode_json_val_redacted(mut out, rv)
+                },
+                .None => match m.get_view_str("entries") {
+                    .Some(ev) => encode_json_val_redacted(mut out, ev),
+                    .None => out.push_str("[]"),
+                },
+            }
+            out.push_str(",\"entries\":")
+            match m.get_view_str("entries") {
+                .Some(ev) => encode_json_val_redacted(mut out, ev),
+                .None => out.push_str("{}"),
+            }
+            out.push_str(",\"topics\":")
+            match m.get_view_str("topics") {
+                .Some(tv) => encode_json_val_redacted(mut out, tv),
+                .None => out.push_str("[]"),
+            }
+            let count: u64 = 0u64
+            if has_roles {
+                match m.get_view_str("roles") {
+                    .Some(rv) => {
+                        if rv.is_array() || rv.is_object() {
+                            count = count + rv.len()
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match m.get_view_str("entries") {
+                .Some(ev) => {
+                    if ev.is_array() || ev.is_object() {
+                        count = count + ev.len()
+                    }
+                },
+                .None => (),
+            }
+            match m.get_view_str("topics") {
+                .Some(tv) => {
+                    if tv.is_array() || tv.is_object() {
+                        count = count + tv.len()
+                    }
+                },
+                .None => (),
+            }
+            out.push_str(",\"entry_count\":")
+            push_u64(mut out, count)
+            out.push_str(",\"raw\":")
+            push_json_str(mut out, redacted_raw)
+            out.push_byte(125u8)
+            return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"directory_present\":true}" }
+        },
+    }
+}
+
+// =========================================================================
+// Core Tool 10: bus_inbox
+// =========================================================================
+
+priv fn bus_cursor_json(recipient: str, last_seq: i64, last_acked_seq: i64, keys: Vec<str>) -> std.bytes.Bytes
+    needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":\"1.0\",\"recipient_key\":")
+    push_json_str(mut out, recipient)
+    out.push_str(",\"last_seq\":$last_seq,\"last_acked_seq\":$last_acked_seq,\"acked_idempotency_keys\":")
+    fed_json_push_str_array(mut out, keys)
+    out.push_str(",\"updated_at_utc\":")
+    push_json_str(mut out, iso_utc_ns(std.sys.Clock.wall().ns))
+    out.push_byte(125u8)
+    out
+}
+
+pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let topic_filter = secure_get_str(args, "topic", "").trim()
+    let recip_filter = secure_get_str(args, "recipient", "").trim()
+    let limit_raw = secure_get_i64(args, "limit", 20)
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
+
+    let inbox_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_inbox"))
+    let ack = secure_get_bool(args, "ack", false)
+    if ack && recip_filter.is_empty() { return bus_failure("ack_requires_recipient") }
+    let cid = bus_safe_cid(recip_filter)
+    let cursor_path = std.path.join(inbox_dir, "$cid.cursor.json")
+    let entries = match list_dir_classified(inbox_dir) {
+        .Ok(es) => es,
+        .Missing => return ToolCallOutcome {
+            ok: true,
+            effective: true,
+            payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
+        },
+        .Unreadable(_) => return bus_failure("inbox_unreadable"),
+    }
+
+    let total_files: u64 = 0u64
+    let matched: u64 = 0u64
+    let msgs = std.bytes.Bytes.with_capacity(512u64)
+    msgs.push_byte(91u8)
+
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let is_json = ends_with_ci(name, ".json")
+        let is_jsonl = ends_with_ci(name, ".jsonl")
+        if ends_with_ci(name, ".cursor.json") || name == "_rotation_journal.jsonl" || (!is_json && !is_jsonl) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(inbox_dir, name))
+        if is_forbidden_secret_path(child_abs) || is_forbidden_secret_path(name) {
+            continue
+        }
+        // Acknowledgement is opt-in and scoped to one exact native queue.
+        if ack && name != "$cid.jsonl" { continue }
+        total_files += 1u64
+        if matched >= limit { continue }
+        // Take only one recipient's sentinel at a time, through both replacements.
+        let lock = try {
+            bus_lock(inbox_dir, name)?
+        } catch {
+            std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
+        }
+        defer release_bus_lock(move lock)
+        let raw = match read_file_classified(child_abs) {
+            .Missing => continue,
+            .Unreadable(_) => return bus_failure("spool_unreadable"),
+            .Ok(text) => text,
+        }
+        let last_seq = 0i64
+        let last_acked_seq = 0i64
+        let keys: Vec<str> = []
+        if ack {
+            match read_file_classified(cursor_path) {
+                .Missing => (),
+                .Unreadable(_) => return bus_failure("cursor_unreadable"),
+                .Ok(text) => {
+                    let cursor = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => return bus_failure("cursor_corrupt"),
+                    }
+                    if !cursor.is_object() { return bus_failure("cursor_corrupt") }
+                    if cursor.get_view("acked_idempotency_keys") is .Some(items) {
+                        if check_str_array_val(items, "acked_idempotency_keys") is .Some(_) {
+                            return bus_failure("cursor_corrupt")
+                        }
+                    }
+                    keys = val_get_str_list(cursor, "acked_idempotency_keys")
+                    last_seq = std.num.max(0i64, val_get_i64(cursor, "last_seq", 0i64))
+                    last_acked_seq = std.num.max(0i64, val_get_i64(cursor, "last_acked_seq", 0i64))
+                },
+            }
+        }
+        let records: Vec<str> = if is_jsonl { raw.split("\n") } else { [raw] }
+        let keep = std.bytes.Bytes.new()
+        let before = matched
+        for line in records {
+            if is_jsonl && line.trim().is_empty() { continue }
+            let record = try {
+                std.json.Value.parse(line)?
+            } catch {
+                std.json.Bad { .. } => return bus_failure("spool_corrupt"),
+            }
+            if !record.is_object() { return bus_failure("spool_corrupt") }
+            let env = match record.get_view("envelope") {
+                .Some(nested) => nested.to_owned(),
+                .None => record.clone(),
+            }
+            if !env.is_object() { return bus_failure("spool_corrupt") }
+            let msg_id = val_get_str(env, "envelope_id", val_get_str(env, "id", val_get_str(env, "idempotency_key", val_get_str(record, "idempotency_key", ""))))
+            let topic = val_get_str(env, "topic", val_get_str(env, "subject", val_get_str(env, "kind", "")))
+            let recip = val_get_str(record, "recipient_key", val_get_str(env, "recipient", val_get_str(env, "to", val_get_str(env, "recipient_cid", val_get_str(env, "target", "")))))
+            // Legacy addressed MCP .json mirrors can outlive the native drain.
+            if is_json && !recip.is_empty() && val_get_str(env, "schema_version", "") == "comms_envelope.v1" {
+                continue
+            }
+            let recip_ok = if ack { recip == recip_filter } else {
+                recip_filter.is_empty() || find_substr_ci(recip, recip_filter) is .Some(_)
+            }
+            let topic_ok = topic_filter.is_empty() || find_substr_ci(topic, topic_filter) is .Some(_)
+            let seq = val_get_i64(record, "seq", 0i64)
+            last_seq = std.num.max(last_seq, seq)
+            // The selection decision belongs to this line. An envelope_id can
+            // legitimately be shared by multiple independent deliveries.
+            if !recip_ok || !topic_ok || matched >= limit {
+                if ack {
+                    keep.push_str(line)
+                    keep.push_byte(10u8)
+                }
+                continue
+            }
+            if ack {
+                let idem = val_get_str(record, "idempotency_key", "").trim()
+                if idem.is_empty() { idem = val_get_str(env, "idempotency_key", "").trim() }
+                if !idem.is_empty() && !vec_contains_str(keys, idem) { keys.push(idem) }
+                last_acked_seq = std.num.max(last_acked_seq, seq)
+            }
+            if matched > 0u64 { msgs.push_byte(44u8) }
+            msgs.push_str("{\"file\":")
+            push_json_str(mut msgs, name)
+            msgs.push_str(",\"id\":")
+            push_json_str(mut msgs, msg_id)
+            msgs.push_str(",\"topic\":")
+            push_json_str(mut msgs, topic)
+            msgs.push_str(",\"priority\":")
+            push_json_str(mut msgs, val_get_str(env, "priority", "NORMAL"))
+            msgs.push_str(",\"sender\":")
+            push_json_str(mut msgs, val_get_str(env, "sender_cid", val_get_str(env, "sender", val_get_str(env, "from", ""))))
+            msgs.push_str(",\"recipient\":")
+            push_json_str(mut msgs, recip)
+            msgs.push_str(",\"created_epoch_sec\":")
+            push_i64(mut msgs, val_get_i64(env, "created_epoch_sec", 0i64))
+            msgs.push_str(",\"kind\":")
+            push_json_str(mut msgs, val_get_str(env, "kind", ""))
+            msgs.push_str(",\"message\":")
+            let (message, _) = redact_sensitive_text(val_get_str(env, "message", ""))
+            push_json_str(mut msgs, message)
+            msgs.push_str(",\"payload\":")
+            match env.get_view("payload") {
+                .Some(pv) => encode_json_val_redacted(mut msgs, pv),
+                .None => match env.get_view("body") {
+                    .Some(bv) => encode_json_val_redacted(mut msgs, bv),
+                    .None => msgs.push_str("\"\""),
+                },
+            }
+            msgs.push_byte(125u8)
+            matched += 1u64
+        }
+        if ack && matched > before {
+            let cursor = bus_cursor_json(recip_filter, last_seq, last_acked_seq, keys)
+            try {
+                // Publish replay protection before removing any returned rows.
+                std.sys.Fs.write_atomic(cursor_path, cursor.view_of())?
+                std.sys.Fs.write_atomic(child_abs, keep.view_of())?
+            } catch {
+                std.sys.IoError { .. } => return bus_failure("spool_ack_failed"),
+            }
+        }
+    }
+    msgs.push_byte(93u8)
+
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"ok\":true,\"inbox_present\":true,\"total_files\":")
+    push_u64(mut out, total_files)
+    out.push_str(",\"count\":")
+    push_u64(mut out, matched)
+    out.push_str(",\"messages\":")
+    out.push_str(msgs.to_str() ?? "[]")
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"messages\":[]}" }
+}
+
+// =========================================================================
+// Core Tool 13: federation_registry
+// =========================================================================
+
+pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let state = load_consent_state(repo_root)
+    match state {
+        .Unasked => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"unasked\"}",
+        },
+        .Declined => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"declined\"}",
+        },
+        .Granted(scope) => {
+            if !scope.allow_read {
+                return ToolCallOutcome {
+                    ok: false,
+                    effective: false,
+                    payload_json: "{\"ok\":false,\"error\":\"read_not_allowed\",\"consent_state\":\"granted\"}",
+                }
+            }
+            let reg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/federation_mesh.json"))
+            match read_file_classified(reg_path) {
+                .Missing => {
+                    let out = std.bytes.Bytes.with_capacity(256u64)
+                    out.push_str("{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false,\"valid_json\":true,\"allow_read\":")
+                    push_bool(mut out, scope.allow_read)
+                    out.push_str(",\"allow_publish\":")
+                    push_bool(mut out, scope.allow_publish)
+                    out.push_str(",\"approved_peers\":")
+                    push_str_vec_json(mut out, scope.peers)
+                    out.push_str(",\"repos\":{},\"peers\":[]}")
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false}" }
+                },
+                .Unreadable(reason) => {
+                    let eb = std.bytes.Bytes.with_capacity(160u64)
+                    eb.push_str("{\"ok\":false,\"consent_state\":\"granted\",\"error\":\"registry_unreadable\",\"detail\":")
+                    push_json_str(mut eb, reason)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"registry_unreadable\"}" }
+                },
+                .Ok(raw) => {
+                    let parsed_opt = decode_json_map_opt(raw)
+                    let valid = match parsed_opt { .Some(_) => true, .None => false }
+                    let redacted_raw = match parsed_opt {
+                        .Some(m) => {
+                            let rbuf = std.bytes.Bytes.with_capacity(256u64)
+                            rbuf.push_byte(123u8)
+                            let ks = m.keys_view()
+                            for ki in 0u64..ks.len() {
+                                if ki > 0u64 { rbuf.push_byte(44u8) }
+                                let k = ks[ki].clone()
+                                push_json_str(mut rbuf, k)
+                                rbuf.push_byte(58u8)
+                                if is_sensitive_key_name(k) {
+                                    push_json_str(mut rbuf, "[REDACTED]")
+                                } else {
+                                    match m.get_view_str(k) {
+                                        .Some(kv) => encode_json_val_redacted(mut rbuf, kv),
+                                        .None => rbuf.push_str("null"),
+                                    }
+                                }
+                            }
+                            rbuf.push_byte(125u8)
+                            slice_utf8_prefix(rbuf.to_str() ?? "{}", 4000u64)
+                        },
+                        .None => {
+                            let (red, _cnt) = redact_sensitive_text(slice_utf8_prefix(raw, 4000u64))
+                            red
+                        },
+                    }
+                    let out = std.bytes.Bytes.with_capacity(512u64)
+                    out.push_str("{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true,\"valid_json\":")
+                    push_bool(mut out, valid)
+                    out.push_str(",\"allow_read\":")
+                    push_bool(mut out, scope.allow_read)
+                    out.push_str(",\"allow_publish\":")
+                    push_bool(mut out, scope.allow_publish)
+                    out.push_str(",\"approved_peers\":")
+                    push_str_vec_json(mut out, scope.peers)
+                    out.push_str(",\"raw\":")
+                    push_json_str(mut out, redacted_raw)
+                    // Python stores a map keyed by repo_id. Keep the MCP peers
+                    // array as a projection of that one authoritative map.
+                    let repos: Option<std.json.Value> = match parsed_opt {
+                        .Some(m) => match m.get_view_str("repos") {
+                            .Some(value) => .Some(value.to_owned()),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    out.push_str(",\"repos\":")
+                    match repos {
+                        .Some(rv) if rv.is_object() => encode_json_val_redacted(mut out, rv),
+                        _ => out.push_str("{}"),
+                    }
+                    out.push_str(",\"peers\":[")
+                    if repos is .Some(rv) {
+                        match rv {
+                            .Object { keys, values } => {
+                                for i in 0u64..keys.len() {
+                                    if i > 0u64 { out.push_byte(44u8) }
+                                    if is_sensitive_key_name(keys[i]) {
+                                        push_json_str(mut out, "[REDACTED]")
+                                    } else {
+                                        encode_json_val_redacted(mut out, values[i])
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    out.push_byte(93u8)
+                    out.push_byte(125u8)
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true}" }
+                },
+            }
+        },
+    }
+}
+
+// =========================================================================
+// Core Tool 14: federation_publish
+// =========================================================================
+
+pub fn tool_federation_publish(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state = load_consent_state(repo_root)
+    match state {
+        .Unasked => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"consent_unasked\",\"allowed\":false,\"consent_state\":\"unasked\"}",
+        },
+        .Declined => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"consent_declined\",\"allowed\":false,\"consent_state\":\"declined\"}",
+        },
+        .Granted(scope) => {
+            if !scope.allow_publish {
+                return ToolCallOutcome {
+                    ok: false,
+                    effective: false,
+                    payload_json: "{\"ok\":false,\"error\":\"publish_not_allowed\",\"allowed\":false,\"consent_state\":\"granted\"}",
+                }
+            }
+            let peer = secure_get_str(args, "peer", "")
+            let content = secure_get_str(args, "content", "")
+            let source_path = secure_get_str(args, "source_path", "")
+            if !source_path.is_empty() && is_unsafe_path_syntax(source_path) {
+                return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+            }
+            let payload = build_publish_preview_json(repo_root, PublishPreviewRequest {
+                peer: move peer,
+                content: move content,
+                source_path: move source_path,
+            })
+            let allowed = payload.contains("\"allowed\":true")
+            return ToolCallOutcome { ok: allowed, effective: allowed, payload_json: payload }
+        },
+    }
+}
+
+// =========================================================================
+// Unified Octopus Tool 15: octopus_census
+// =========================================================================
+
+priv fn find_organ_idx(items: Vec<OrganStat>, name: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Rank on aggregate dollars at census.py's six-decimal precision.
+priv fn census_cost(cost: f64) -> f64 {
+    let scaled = cost * 1_000_000.0
+    if std.f64.abs(scaled) >= 4_503_599_627_370_496.0 { return cost }
+    let lower = std.f64.floor(scaled)
+    let fraction = scaled - lower
+    if fraction > 0.5 || (fraction == 0.5 && lower.to_i64() % 2i64 != 0i64) {
+        (lower + 1.0) / 1_000_000.0
+    } else {
+        lower / 1_000_000.0
+    }
+}
+
+priv fn compare_census_roi(a: OrganStat, b: OrganStat) -> std.Ordering {
+    let ac = census_cost(a.cost_usd_saved)
+    let bc = census_cost(b.cost_usd_saved)
+    if ac > bc { return .Less }
+    if ac < bc { return .Greater }
+    if a.tokens_saved_est > b.tokens_saved_est { return .Less }
+    if a.tokens_saved_est < b.tokens_saved_est { return .Greater }
+    if a.effective > b.effective { return .Less }
+    if a.effective < b.effective { return .Greater }
+    if a.invoked > b.invoked { return .Less }
+    if a.invoked < b.invoked { return .Greater }
+    a.name.cmp(b.name)
+}
+
+// Hold the writer's literal .jsonl.lock through the last read so rotation
+// cannot move an event between segments while we take the snapshot.
+priv fn census_snapshot(ops_dir: str, path: str, timeout_ms: i64) -> ReadFileOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let exists = std.sys.Fs.exists(ops_dir) catch {
+        std.sys.IoError { .. } => return .Unreadable("ops_dir_stat_failed"),
+    }
+    if !exists { return .Missing }
+    let guard = lock_ledger_file("$path.lock", timeout_ms) catch {
+        std.sys.IoError { .. } => return .Unreadable("ledger_lock_failed"),
+    }
+    defer release_ledger_file(move guard)
+    let buf = std.bytes.Bytes.new()
+    let part = 1u64
+    loop {
+        match read_file_classified("$path.$part") {
+            .Missing => break,
+            .Unreadable(reason) => return .Unreadable(reason),
+            .Ok(segment) => {
+                buf.push_str(segment)
+                buf.push_byte(10u8)
+            },
+        }
+        part += 1u64
+    }
+    let active = std.sys.Fs.read(path) catch {
+        err => {
+            if err.kind != .NotFound { return .Unreadable("io_read_error") }
+            if part == 1u64 { return .Missing }
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+    // Like wire_mesh, exclude only a torn final record in the active segment.
+    let end = active.len()
+    while end > 0u64 && active[end - 1u64] != 10u8 { end -= 1u64 }
+    if end < active.len() {
+        let complete = ledger_complete_tail(active.view_of()[end..active.len()]) catch {
+            std.sys.IoError { .. } => return .Unreadable("tail_decode_failed"),
+        }
+        if complete { end = active.len() }
+    }
+    buf.push_bytes(active.view_of()[0u64..end])
+    let text = std.bytes.Bytes.into_str(move buf) catch {
+        std.Malformed => return .Unreadable("invalid_utf8"),
+    }
+    .Ok(text)
+}
+
+pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ledger_path = std.path.join(ops_dir, "capability_ledger.jsonl")
+    let organs: Vec<OrganStat> = Vec.new()
+    let total_events: u64 = 0u64
+    let total_available: u64 = 0u64
+    let total_enabled: u64 = 0u64
+    let total_invoked: u64 = 0u64
+    let total_effective: u64 = 0u64
+    let malformed_lines: u64 = 0u64
+    let ledger_present = false
+
+    match census_snapshot(ops_dir, ledger_path, 5000i64) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(128u64)
+            eb.push_str("{\"ok\":false,\"error\":\"ledger_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"ledger_unreadable\"}" }
+        },
+        .Ok(text) => {
+            ledger_present = true
+            let lines = split_lines_nonempty(text)
+            for i in 0u64..lines.len() {
+                match decode_json_map_opt(lines[i]) {
+                    .Some(m) => match parse_ledger_record_map(m) {
+                        .Some(rec) => {
+                            total_events = total_events + 1u64
+                            total_available = total_available + rec.available
+                            total_enabled = total_enabled + rec.enabled
+                            total_invoked = total_invoked + rec.invoked
+                            total_effective = total_effective + rec.effective
+                            match find_organ_idx(organs, rec.name) {
+                                .Some(idx) => {
+                                    organs[idx] = OrganStat {
+                                        name: organs[idx].name.clone(),
+                                        available: organs[idx].available + rec.available,
+                                        enabled: organs[idx].enabled + rec.enabled,
+                                        invoked: organs[idx].invoked + rec.invoked,
+                                        effective: organs[idx].effective + rec.effective,
+                                        tokens_saved_est: organs[idx].tokens_saved_est.saturating_add(rec.tokens_saved_est),
+                                        cost_usd_saved: organs[idx].cost_usd_saved + rec.cost_usd_saved,
+                                    }
+                                },
+                                .None => organs.push(rec),
+                            }
+                        },
+                        .None => malformed_lines = malformed_lines + 1u64,
+                    },
+                    .None => malformed_lines = malformed_lines + 1u64,
+                }
+            }
+        },
+    }
+
+    if malformed_lines > 0u64 {
+        let eb = std.bytes.Bytes.with_capacity(160u64)
+        eb.push_str("{\"ok\":false,\"error\":\"malformed_ledger\",\"ledger_present\":true,\"malformed_lines\":")
+        push_u64(mut eb, malformed_lines)
+        eb.push_str(",\"parsed_events\":")
+        push_u64(mut eb, total_events)
+        eb.push_byte(125u8)
+        return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"malformed_ledger\"}" }
+    }
+
+    organs.sort_by(|a: OrganStat, b: OrganStat| compare_census_roi(a, b))
+    let top_roi: Vec<str> = Vec.new()
+    let autophagy: Vec<str> = Vec.new()
+    for i in 0u64..organs.len() {
+        if top_roi.len() < 5u64 {
+            top_roi.push(organs[i].name.clone())
+        }
+        if organs[i].invoked == 0u64 && organs[i].effective == 0u64 {
+            autophagy.push(organs[i].name.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"ledger_present\":")
+    push_bool(mut out, ledger_present)
+    out.push_str(",\"total_events\":")
+    push_u64(mut out, total_events)
+    out.push_str(",\"total_available\":")
+    push_u64(mut out, total_available)
+    out.push_str(",\"total_enabled\":")
+    push_u64(mut out, total_enabled)
+    out.push_str(",\"total_invoked\":")
+    push_u64(mut out, total_invoked)
+    out.push_str(",\"total_effective\":")
+    push_u64(mut out, total_effective)
+    out.push_str(",\"organs\":[")
+    for i in 0u64..organs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"organ\":")
+        push_json_str(mut out, organs[i].name)
+        out.push_str(",\"available\":")
+        push_u64(mut out, organs[i].available)
+        out.push_str(",\"enabled\":")
+        push_u64(mut out, organs[i].enabled)
+        out.push_str(",\"invoked\":")
+        push_u64(mut out, organs[i].invoked)
+        out.push_str(",\"effective\":")
+        push_u64(mut out, organs[i].effective)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"top_roi\":")
+    push_str_vec_json(mut out, top_roi)
+    out.push_str(",\"autophagy_candidates\":")
+    push_str_vec_json(mut out, autophagy)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"total_events\":0}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 16: wave_compile
+// (Sound POSIX glob normalizer + char-class fnmatch + brace/inline-globstar
+//  expansion + DP overlap matching + strict fail-closed manifest validation)
+// =========================================================================
+
+@derive(Copy)
+priv struct WaveClassMatch {
+    matched: bool,
+    next_idx: u64,
+}
+
+priv fn wave_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wave_contains_byte(s: str, target: u8) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn wave_is_glob_segment(seg: str) -> bool {
+    let n = seg.len()
+    for i in 0u64..n {
+        let b = seg.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_has_unclosed_bracket(seg: str) -> bool {
+    let n = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 91u8 {
+            let j: u64 = i + 1u64
+            if j < n && seg.byte(j) == 33u8 {
+                j += 1u64
+            }
+            if j < n && seg.byte(j) == 93u8 {
+                j += 1u64
+            }
+            while j < n && seg.byte(j) != 93u8 {
+                j += 1u64
+            }
+            if j >= n {
+                return true
+            }
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn wave_normalize_glob(pattern: str) -> Option<str> {
+    let raw = pattern.trim()
+    if raw.is_empty() || is_unsafe_root_or_path(raw) {
+        return .None
+    }
+    let posix = raw.replace("\\", "/")
+    if posix.starts_with("/") {
+        return .None
+    }
+    if posix.len() >= 2u64 && wave_is_ascii_alpha(posix.byte(0u64)) && posix.byte(1u64) == 58u8 {
+        if posix.len() == 2u64 || posix.byte(2u64) == 47u8 {
+            return .None
+        }
+    }
+    let raw_parts = posix.split("/")
+    let parts: Vec<str> = Vec.new()
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." || wave_has_unclosed_bracket(seg) {
+            return .None
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.lower(std.text.join(parts, "/")))
+}
+
+priv fn wave_literal_extension(seg: str) -> Option<str> {
+    let n = seg.len()
+    let has_dot = false
+    let dot: u64 = 0u64
+    for i in 0u64..n {
+        if seg.byte(i) == 46u8 {
+            has_dot = true
+            dot = i
+        }
+    }
+    if !has_dot || dot == 0u64 {
+        return .None
+    }
+    let ext = wave_slice_str(seg, dot + 1u64, n)
+    if ext.is_empty() || wave_is_glob_segment(ext) {
+        return .None
+    }
+    .Some(ext)
+}
+
+priv fn wave_literal_prefix(seg: str) -> str {
+    let n = seg.len()
+    for i in 0u64..n {
+        let b = seg.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 123u8 {
+            return wave_slice_str(seg, 0u64, i)
+        }
+    }
+    seg.clone()
+}
+
+priv fn wave_str_to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn wave_match_char_class(pat: [u32], start_idx: u64, ch: u32) -> Option<WaveClassMatch> {
+    let plen = pat.len()
+    let j: u64 = start_idx + 1u64
+    let negate = false
+    if j < plen && pat[j] == 33u32 {
+        negate = true
+        j += 1u64
+    }
+    let scan: u64 = j
+    if scan < plen && pat[scan] == 93u32 {
+        scan += 1u64
+    }
+    while scan < plen && pat[scan] != 93u32 {
+        scan += 1u64
+    }
+    if scan >= plen {
+        return .None
+    }
+    let found = false
+    let k: u64 = j
+    while k < scan {
+        if k + 2u64 < scan && pat[k + 1u64] == 45u32 {
+            let lo = pat[k]
+            let hi = pat[k + 2u64]
+            if ch >= lo && ch <= hi {
+                found = true
+            }
+            k += 3u64
+        } else {
+            if ch == pat[k] {
+                found = true
+            }
+            k += 1u64
+        }
+    }
+    let matched = if negate { !found } else { found }
+    .Some(WaveClassMatch { matched, next_idx: scan + 1u64 })
+}
+
+priv fn wave_fnmatchcase(name: str, pat: str) -> bool {
+    let n_chars = wave_str_to_chars(name)
+    let p_chars = wave_str_to_chars(pat)
+    let nlen = n_chars.len()
+    let plen = p_chars.len()
+    let ni: u64 = 0u64
+    let pi: u64 = 0u64
+    let has_star = false
+    let star_pi: u64 = 0u64
+    let star_ni: u64 = 0u64
+
+    while ni < nlen {
+        if pi < plen {
+            let pc = p_chars[pi]
+            if pc == 42u32 {
+                has_star = true
+                star_pi = pi + 1u64
+                star_ni = ni
+                pi += 1u64
+                continue
+            }
+            if pc == 63u32 {
+                ni += 1u64
+                pi += 1u64
+                continue
+            }
+            if pc == 91u32 {
+                if wave_match_char_class(p_chars.view_of(), pi, n_chars[ni]) is .Some(res) {
+                    if res.matched {
+                        ni += 1u64
+                        pi = res.next_idx
+                        continue
+                    }
+                } else if n_chars[ni] == 91u32 {
+                    ni += 1u64
+                    pi += 1u64
+                    continue
+                }
+            } else if pc == n_chars[ni] {
+                ni += 1u64
+                pi += 1u64
+                continue
+            }
+        }
+        if has_star {
+            star_ni += 1u64
+            ni = star_ni
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < plen && p_chars[pi] == 42u32 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn wave_segment_may_overlap(pa: str, pb: str) -> bool {
+    let ga = wave_is_glob_segment(pa)
+    let gb = wave_is_glob_segment(pb)
+    if !ga && !gb {
+        return pa == pb
+    }
+    if ga && !gb {
+        return wave_fnmatchcase(pb, pa)
+    }
+    if gb && !ga {
+        return wave_fnmatchcase(pa, pb)
+    }
+    let ea = wave_literal_extension(pa)
+    let eb = wave_literal_extension(pb)
+    if ea is .Some(ext_a) {
+        if eb is .Some(ext_b) {
+            if ext_a != ext_b {
+                return false
+            }
+        }
+    }
+    let pre_a = wave_literal_prefix(pa)
+    let pre_b = wave_literal_prefix(pb)
+    if !pre_a.is_empty() && !pre_b.is_empty() {
+        if !pre_a.starts_with(pre_b) && !pre_b.starts_with(pre_a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wave_split_top_braces(inner: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = inner.len()
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = inner.byte(i)
+        if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            parts.push(wave_slice_str(inner, start, i))
+            start = i + 1u64
+        }
+    }
+    parts.push(wave_slice_str(inner, start, n))
+    parts
+}
+
+priv fn wave_expand_brace_seg(seg: str, depth: u64) -> Vec<str> {
+    if depth > 12u64 {
+        return ["*"]
+    }
+    let n = seg.len()
+    let i: u64 = 0u64
+    let found = false
+    let open_idx: u64 = 0u64
+    let close_idx: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 123u8 {
+            let bd: u64 = 1u64
+            let j: u64 = i + 1u64
+            let has_comma = false
+            while j < n && bd > 0u64 {
+                let b = seg.byte(j)
+                if b == 123u8 { bd += 1u64 }
+                else if b == 125u8 { bd -= 1u64 }
+                else if b == 44u8 && bd == 1u64 { has_comma = true }
+                j += 1u64
+            }
+            if bd == 0u64 && has_comma {
+                found = true
+                open_idx = i
+                close_idx = j - 1u64
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return [seg.clone()]
+    }
+    let prefix = wave_slice_str(seg, 0u64, open_idx)
+    let inner = wave_slice_str(seg, open_idx + 1u64, close_idx)
+    let suffix = wave_slice_str(seg, close_idx + 1u64, n)
+    let alts = wave_split_top_braces(inner)
+    let suf_vars = wave_expand_brace_seg(suffix, depth + 1u64)
+    let out: Vec<str> = Vec.new()
+    for alt in alts {
+        let alt_vars = wave_expand_brace_seg(alt, depth + 1u64)
+        for av in alt_vars {
+            for sv in suf_vars {
+                if out.len() >= 64u64 {
+                    return ["*"]
+                }
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(prefix)
+                buf.push_str(av)
+                buf.push_str(sv)
+                out.push(buf.to_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn wave_expand_brace_segs(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_brace = for seg in segs {
+        if wave_contains_byte(seg, 123u8) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        let copy: Vec<str> = Vec.new()
+        for seg in segs { copy.push(seg.clone()) }
+        return [copy]
+    }
+    let variants: Vec<Vec<str>> = [[]]
+    for seg in segs {
+        let seg_vars = wave_expand_brace_seg(seg, 0u64)
+        if variants.len() * seg_vars.len() > 64u64 {
+            for v in mut variants {
+                v.push("*")
+            }
+            continue
+        }
+        let next: Vec<Vec<str>> = Vec.new()
+        for v in variants {
+            for sv in seg_vars {
+                let nv: Vec<str> = Vec.new()
+                for item in v { nv.push(item.clone()) }
+                if !sv.is_empty() && sv != "." {
+                    nv.push(sv.clone())
+                }
+                next.push(move nv)
+            }
+        }
+        variants = move next
+    }
+    variants
+}
+
+priv fn wave_split_globstar_runs(seg: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = seg.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 42u8 {
+            let run_end = i
+            while run_end < n && seg.byte(run_end) == 42u8 {
+                run_end += 1u64
+            }
+            if run_end - i >= 2u64 {
+                parts.push(wave_slice_str(seg, start, i))
+                start = run_end
+            }
+            i = run_end
+        } else {
+            i += 1u64
+        }
+    }
+    parts.push(wave_slice_str(seg, start, n))
+    parts
+}
+
+priv fn wave_collapse_globstar_runs(seg: str) -> str {
+    let n = seg.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 42u8 {
+            let run_end = i
+            while run_end < n && seg.byte(run_end) == 42u8 {
+                run_end += 1u64
+            }
+            out.push_byte(42u8)
+            i = run_end
+        } else {
+            out.push_byte(seg.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wave_expand_inline_globstars(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_inline = for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_inline {
+        let copy: Vec<str> = Vec.new()
+        for seg in segs { copy.push(seg.clone()) }
+        return [copy]
+    }
+    let multi: Vec<str> = Vec.new()
+    let single: Vec<str> = Vec.new()
+    for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            let parts = wave_split_globstar_runs(seg)
+            let plen = parts.len()
+            for idx in 0u64..plen {
+                if idx > 0u64 {
+                    multi.push("**")
+                }
+                let part = parts[idx]
+                if !part.is_empty() {
+                    let buf = std.bytes.Bytes.new()
+                    if idx > 0u64 { buf.push_byte(42u8) }
+                    buf.push_str(part)
+                    if idx + 1u64 < plen { buf.push_byte(42u8) }
+                    multi.push(buf.to_str() ?? "")
+                }
+            }
+            single.push(wave_collapse_globstar_runs(seg))
+        } else {
+            multi.push(seg.clone())
+            single.push(seg.clone())
+        }
+    }
+    [multi, single]
+}
+
+priv fn wave_expand_all_variants(lower_norm: str) -> Vec<Vec<str>> {
+    let braced = wave_expand_brace_segs(lower_norm.split("/"))
+    let out: Vec<Vec<str>> = Vec.new()
+    for bv in braced {
+        let expanded = wave_expand_inline_globstars(bv)
+        for ev in expanded {
+            let copy: Vec<str> = Vec.new()
+            for s in ev { copy.push(s.clone()) }
+            out.push(move copy)
+        }
+    }
+    out
+}
+
+priv fn wave_strict_segments_overlap(sa: [str], sb: [str]) -> bool {
+    let la = sa.len()
+    let lb = sb.len()
+    let head: u64 = 0u64
+    while head < la && head < lb && sa[head] != "**" && sb[head] != "**" {
+        if !wave_segment_may_overlap(sa[head], sb[head]) {
+            return false
+        }
+        head += 1u64
+    }
+    if head == la && head == lb {
+        return true
+    }
+    if head == la {
+        for r in head..lb {
+            if sb[r] != "**" { return false }
+        }
+        return true
+    }
+    if head == lb {
+        for r in head..la {
+            if sa[r] != "**" { return false }
+        }
+        return true
+    }
+    let tail_a = la
+    let tail_b = lb
+    while tail_a > head && tail_b > head && sa[tail_a - 1u64] != "**" && sb[tail_b - 1u64] != "**" {
+        if !wave_segment_may_overlap(sa[tail_a - 1u64], sb[tail_b - 1u64]) {
+            return false
+        }
+        tail_a -= 1u64
+        tail_b -= 1u64
+    }
+    let ra = tail_a - head
+    let rb = tail_b - head
+    if ra == 0u64 && rb == 0u64 {
+        return true
+    }
+    let cols = rb + 1u64
+    let dp = Vec.filled<bool>((ra + 1u64) * cols, false)
+    dp[ra * cols + rb] = true
+    let ri: u64 = 0u64
+    while ri <= ra {
+        let i = ra - ri
+        let rj: u64 = 0u64
+        while rj <= rb {
+            let j = rb - rj
+            if !(i == ra && j == rb) {
+                let val = false
+                if i < ra && sa[head + i] == "**" {
+                    val = dp[(i + 1u64) * cols + j] || (j < rb && dp[i * cols + (j + 1u64)])
+                } else if j < rb && sb[head + j] == "**" {
+                    val = dp[i * cols + (j + 1u64)] || (i < ra && dp[(i + 1u64) * cols + j])
+                } else if i < ra && j < rb {
+                    val = wave_segment_may_overlap(sa[head + i], sb[head + j]) && dp[(i + 1u64) * cols + (j + 1u64)]
+                }
+                dp[i * cols + j] = val
+            }
+            rj += 1u64
+        }
+        ri += 1u64
+    }
+    dp[0u64]
+}
+
+priv fn wave_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
+    let la = sa.len()
+    let lb = sb.len()
+    if la == 0u64 || lb == 0u64 {
+        return la == 0u64 && lb == 0u64
+    }
+    let p: u64 = 0u64
+    while p < la && p < lb && sa[p] != "**" && sb[p] != "**" {
+        if !wave_segment_may_overlap(sa[p], sb[p]) {
+            return false
+        }
+        p += 1u64
+    }
+    if wave_strict_segments_overlap(sa, sb) {
+        return true
+    }
+    let last_a = sa[la - 1u64]
+    if last_a != "**" {
+        for k in 1u64..lb {
+            let prev_b = sb[k - 1u64]
+            if prev_b != "**" && wave_segment_may_overlap(last_a, prev_b) {
+                if wave_strict_segments_overlap(sa, sb[0u64..k]) {
+                    return true
+                }
+            }
+        }
+    }
+    let last_b = sb[lb - 1u64]
+    if last_b != "**" {
+        for k in 1u64..la {
+            let prev_a = sa[k - 1u64]
+            if prev_a != "**" && wave_segment_may_overlap(last_b, prev_a) {
+                if wave_strict_segments_overlap(sb, sa[0u64..k]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn wave_patterns_overlap(a: str, b: str) -> bool {
+    let na = match wave_normalize_glob(a) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let nb = match wave_normalize_glob(b) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    if na == nb {
+        return true
+    }
+    let va = wave_expand_all_variants(na)
+    let vb = wave_expand_all_variants(nb)
+    for sa in va {
+        for sb in vb {
+            if wave_segment_pair_overlaps(sa.view_of(), sb.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_strict_str_array(v: std.json.Value, field_label: str, mut dst: Vec<str>) -> Option<str> {
+    if !v.is_array() {
+        return .Some("invalid_target_type:${field_label}_must_be_array")
+    }
+    let n = v.len()
+    for i in 0u64..n {
+        match v.at_view(i) {
+            .Some(item) => match item.as_str_view() {
+                .Some(sv) => {
+                    let s = sv.to_owned().trim()
+                    if s.is_empty() {
+                        return .Some("empty_target_pattern:${field_label}")
+                    }
+                    match wave_normalize_glob(s) {
+                        .Some(_) => dst.push(move s),
+                        .None => return .Some("invalid_glob_pattern:${s}"),
+                    }
+                },
+                .None => return .Some("invalid_target_element:${field_label}_must_contain_strings"),
+            },
+            .None => return .Some("invalid_target_element:${field_label}_must_contain_strings"),
+        }
+    }
+    .None
+}
+
+priv fn has_unrecognized_target_key_val(obj: std.json.Value) -> Option<str> {
+    let bad_keys = ["target", "glob", "file", "path", "paths", "owned_files", "owned_paths", "patterns"]
+    for k in bad_keys {
+        if obj.get_view(k).is_some() {
+            return .Some("unrecognized_target_key:${k}")
+        }
+    }
+    .None
+}
+
+priv fn has_unrecognized_target_key_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    let bad_keys = ["target", "glob", "file", "paths", "owned_files", "owned_paths", "patterns"]
+    for k in bad_keys {
+        if m.get_view_str(k).is_some() {
+            return .Some("unrecognized_target_key:${k}")
+        }
+    }
+    .None
+}
+
+priv fn collect_lane_targets_strict(
+    lanes_val: std.json.Value,
+    mut targets: Vec<WaveTarget>,
+    mut lane_count: Vec<u64>,
+    mut seen_lanes: Vec<str>,
+    mut duplicate_lanes: Vec<str>,
+) -> Option<str> {
+    if !lanes_val.is_array() {
+        return .Some("invalid_manifest_lanes_not_array")
+    }
+    let n = lanes_val.len()
+    for i in 0u64..n {
+        match lanes_val.at_view(i) {
+            .Some(lv) => {
+                if !lv.is_object() {
+                    return .Some("invalid_manifest_lane_not_object")
+                }
+                if has_unrecognized_target_key_val(lv) is .Some(err) {
+                    return .Some(err)
+                }
+                let lidx = lane_count[0u64]
+                lane_count[0u64] = lidx + 1u64
+
+                if lv.get_view("lane_id") is .Some(lidv) {
+                    if lidv.as_str_view() is .None {
+                        return .Some("invalid_lane_id_type")
+                    }
+                }
+                if lv.get_view("id") is .Some(idv) {
+                    if idv.as_str_view() is .None {
+                        return .Some("invalid_lane_id_type")
+                    }
+                }
+                if lv.get_view("slot") is .Some(sv) {
+                    if sv.as_str_view() is .None {
+                        return .Some("invalid_lane_slot_type")
+                    }
+                }
+                if lv.get_view("name") is .Some(nv) {
+                    if nv.as_str_view() is .None {
+                        return .Some("invalid_lane_name_type")
+                    }
+                }
+                let lane_name = val_get_str(
+                    lv,
+                    "lane_id",
+                    val_get_str(lv, "id", val_get_str(lv, "slot", val_get_str(lv, "name", "lane-$lidx"))),
+                ).trim()
+                if lane_name.is_empty() {
+                    return .Some("empty_lane_id")
+                }
+                if vec_contains_str(seen_lanes, lane_name) {
+                    if !vec_contains_str(duplicate_lanes, lane_name) {
+                        duplicate_lanes.push(lane_name.clone())
+                    }
+                } else {
+                    seen_lanes.push(lane_name.clone())
+                }
+
+                let lane_pats: Vec<str> = Vec.new()
+                if lv.get_view("targets") is .Some(tv) {
+                    if collect_strict_str_array(tv, "lanes[].targets", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("globs") is .Some(gv) {
+                    if collect_strict_str_array(gv, "lanes[].globs", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("owned_globs") is .Some(ogv) {
+                    if collect_strict_str_array(ogv, "lanes[].owned_globs", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("files") is .Some(fv) {
+                    if collect_strict_str_array(fv, "lanes[].files", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lane_pats.is_empty() {
+                    return .Some("empty_lane_targets:${lane_name}")
+                }
+                for j in 0u64..lane_pats.len() {
+                    targets.push(WaveTarget { lane: lane_name.clone(), lane_index: lidx, pattern: lane_pats[j].clone() })
+                }
+            },
+            .None => return .Some("invalid_manifest_lane_not_object"),
+        }
+    }
+    .None
+}
+
+priv fn collect_wave_from_map_strict(
+    m: std.SecureMap<str, std.json.Value>,
+    mut targets: Vec<WaveTarget>,
+    mut lane_count: Vec<u64>,
+    mut seen_lanes: Vec<str>,
+    mut duplicate_lanes: Vec<str>,
+) -> Option<str> {
+    if has_unrecognized_target_key_map(m) is .Some(err) {
+        return .Some(err)
+    }
+    if m.get_view_str("lanes") is .Some(lv) {
+        if collect_lane_targets_strict(lv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    if m.get_view_str("conversations") is .Some(cv) {
+        if collect_lane_targets_strict(cv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    if m.get_view_str("targets") is .Some(tv) {
+        let mt: Vec<str> = Vec.new()
+        if collect_strict_str_array(tv, "targets", mut mt) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mt.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "target-$i", lane_index: lidx, pattern: mt[i].clone() })
+        }
+    }
+    if m.get_view_str("globs") is .Some(gv) {
+        let mg: Vec<str> = Vec.new()
+        if collect_strict_str_array(gv, "globs", mut mg) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mg.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "glob-$i", lane_index: lidx, pattern: mg[i].clone() })
+        }
+    }
+    if m.get_view_str("owned_globs") is .Some(ogv) {
+        let mog: Vec<str> = Vec.new()
+        if collect_strict_str_array(ogv, "owned_globs", mut mog) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mog.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "owned_glob-$i", lane_index: lidx, pattern: mog[i].clone() })
+        }
+    }
+    .None
+}
+
+pub fn tool_wave_compile(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let manifest_path = secure_get_str(args, "manifest_path", "").trim()
+    let targets: Vec<WaveTarget> = Vec.new()
+    let lane_count: Vec<u64> = Vec.new()
+    lane_count.push(0u64)
+    let seen_lanes: Vec<str> = Vec.new()
+    let duplicate_lanes: Vec<str> = Vec.new()
+    let source = "args"
+
+    if !manifest_path.is_empty() {
+        let safe_manifest = match validate_safe_repo_path(repo_root, manifest_path) {
+            .Some(p) => p,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        }
+        source = manifest_path.clone()
+        match read_config_classified(safe_manifest) {
+            .Missing => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"manifest_not_found\"}" },
+            .Unreadable(reason) => {
+                let eb = std.bytes.Bytes.with_capacity(128u64)
+                eb.push_str("{\"ok\":false,\"error\":\"manifest_unreadable\",\"disjoint\":false,\"detail\":")
+                push_json_str(mut eb, reason)
+                eb.push_byte(125u8)
+                return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"manifest_unreadable\",\"disjoint\":false}" }
+            },
+            .InvalidJson => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_manifest_json\",\"disjoint\":false}" },
+            .Valid(mm, _) => {
+                if collect_wave_from_map_strict(mm, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_manifest\",\"disjoint\":false,\"detail\":")
+                    push_json_str(mut eb, err)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_manifest\",\"disjoint\":false}" }
+                }
+                if targets.is_empty() {
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"empty_manifest\",\"disjoint\":false}" }
+                }
+            },
+        }
+    } else {
+        if collect_wave_from_map_strict(args, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"error\":\"invalid_wave_args\",\"disjoint\":false,\"detail\":")
+            push_json_str(mut eb, err)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_wave_args\",\"disjoint\":false}" }
+        }
+        if targets.is_empty() {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"missing_wave_targets\",\"disjoint\":false}" }
+        }
+    }
+
+    if !duplicate_lanes.is_empty() {
+        let dup_out = std.bytes.Bytes.with_capacity(256u64)
+        dup_out.push_str("{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false,\"duplicate_lanes\":")
+        push_str_vec_json(mut dup_out, duplicate_lanes)
+        dup_out.push_byte(125u8)
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: dup_out.to_str() ?? "{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false}",
+        }
+    }
+
+    let conflicts: Vec<WaveConflict> = Vec.new()
+    for i in 0u64..targets.len() {
+        for j in (i + 1u64)..targets.len() {
+            if targets[i].lane_index == targets[j].lane_index {
+                continue
+            }
+            if wave_patterns_overlap(targets[i].pattern, targets[j].pattern) {
+                conflicts.push(WaveConflict {
+                    lane_a: targets[i].lane.clone(),
+                    lane_b: targets[j].lane.clone(),
+                    target_a: targets[i].pattern.clone(),
+                    target_b: targets[j].pattern.clone(),
+                })
+            }
+        }
+    }
+
+    let disjoint = conflicts.len() == 0u64
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"source\":")
+    push_json_str(mut out, source)
+    out.push_str(",\"lane_count\":")
+    push_u64(mut out, lane_count[0u64])
+    out.push_str(",\"target_count\":")
+    push_u64(mut out, targets.len())
+    out.push_str(",\"disjoint\":")
+    push_bool(mut out, disjoint)
+    out.push_str(",\"conflict_count\":")
+    push_u64(mut out, conflicts.len())
+    out.push_str(",\"conflicts\":[")
+    for i in 0u64..conflicts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"lane_a\":")
+        push_json_str(mut out, conflicts[i].lane_a)
+        out.push_str(",\"lane_b\":")
+        push_json_str(mut out, conflicts[i].lane_b)
+        out.push_str(",\"target_a\":")
+        push_json_str(mut out, conflicts[i].target_a)
+        out.push_str(",\"target_b\":")
+        push_json_str(mut out, conflicts[i].target_b)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"disjoint\":true,\"conflict_count\":0}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 17: blood_bench
+// =========================================================================
+
+priv fn parse_quoted_field(text: str, key: str) -> str {
+    let lines = text.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if starts_with_str(line, key) {
+            let rest_view: view str = line[key.len()..line.len()]
+            let rest = rest_view.to_owned().trim()
+            if starts_with_str(rest, "\"") {
+                let b: [u8] = rest
+                let end: u64 = 1u64
+                while end < b.len && b[end] != 34u8 {
+                    end = end + 1u64
+                }
+                if end > 1u64 {
+                    let val_view: view str = rest[1u64..end]
+                    return val_view.to_owned()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn count_blood_files_and_lines(abs_dir: str, depth: u64, max_depth: u64, mut stats: Vec<u64>) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        if is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            let nested_manifest = canonicalize_path_lex(std.path.join(child_abs, "package.blood"))
+            if !path_exists_safe(nested_manifest) {
+                count_blood_files_and_lines(child_abs, depth + 1u64, max_depth, mut stats)
+            }
+        } else if ends_with_ci(name, ".blood") {
+            match read_file_text_opt(child_abs) {
+                .Some(content) => {
+                    stats[0u64] = stats[0u64] + 1u64
+                    stats[1u64] = stats[1u64] + count_lines(content)
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn walk_blood_crates(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    max_depth: u64,
+    mut crates: Vec<CrateStat>,
+) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let manifest_path = canonicalize_path_lex(std.path.join(abs_dir, "package.blood"))
+    match read_file_text_opt(manifest_path) {
+        .Some(manifest_txt) => {
+            let name = parse_quoted_field(manifest_txt, "name:")
+            let version = parse_quoted_field(manifest_txt, "version:")
+            let entry = parse_quoted_field(manifest_txt, "entry:")
+            let has_caps = manifest_txt.contains("caps:")
+            let stats: Vec<u64> = Vec.new()
+            stats.push(0u64)
+            stats.push(0u64)
+            count_blood_files_and_lines(abs_dir, 0u64, 3u64, mut stats)
+            crates.push(CrateStat {
+                dir: if rel_dir.is_empty() { "." } else { rel_dir.clone() },
+                name,
+                version,
+                entry,
+                has_caps,
+                blood_files: stats[0u64],
+                lines: stats[1u64],
+            })
+        },
+        .None => (),
+    }
+    if depth >= max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            walk_blood_crates(child_abs, child_rel, depth + 1u64, max_depth, mut crates)
+        }
+    }
+}
+
+pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
+    let subpath = secure_get_str(args, "subpath", "fractalpus-native")
+    let safe_root = match validate_safe_repo_path(repo_root, subpath) {
+        .Some(p) => p,
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+    }
+
+    let crates: Vec<CrateStat> = Vec.new()
+    if is_dir_safe(safe_root) {
+        walk_blood_crates(safe_root, subpath, 0u64, 3u64, mut crates)
+    }
+
+    let total_files: u64 = 0u64
+    let total_lines: u64 = 0u64
+    for i in 0u64..crates.len() {
+        total_files = total_files + crates[i].blood_files
+        total_lines = total_lines + crates[i].lines
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"root\":")
+    push_json_str(mut out, subpath)
+    out.push_str(",\"crate_count\":")
+    push_u64(mut out, crates.len())
+    out.push_str(",\"total_blood_files\":")
+    push_u64(mut out, total_files)
+    out.push_str(",\"total_lines\":")
+    push_u64(mut out, total_lines)
+    out.push_str(",\"crates\":[")
+    for i in 0u64..crates.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"dir\":")
+        push_json_str(mut out, crates[i].dir)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, crates[i].name)
+        out.push_str(",\"version\":")
+        push_json_str(mut out, crates[i].version)
+        out.push_str(",\"entry\":")
+        push_json_str(mut out, crates[i].entry)
+        out.push_str(",\"has_caps\":")
+        push_bool(mut out, crates[i].has_caps)
+        out.push_str(",\"blood_files\":")
+        push_u64(mut out, crates[i].blood_files)
+        out.push_str(",\"lines\":")
+        push_u64(mut out, crates[i].lines)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"crate_count\":0}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 18: octopus_brain
+// =========================================================================
+
+pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "profile")
+    let valid_action = action == "profile"
+        || action == "cycle"
+        || action == "rollback"
+        || action == "autophagy"
+        || action == "approve_tier_b"
+    if !valid_action {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_brain_action\"}" }
+    }
+    if action == "cycle" || action == "rollback" || action == "approve_tier_b" {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"read_only\",\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false}",
+        }
+    }
+
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let profile_path = canonicalize_path_lex(std.path.join(ops_dir, "cognitive_profile.json"))
+    let autophagy_path = canonicalize_path_lex(std.path.join(ops_dir, "autophagy_state.json"))
+    let tier_b_path = canonicalize_path_lex(std.path.join(ops_dir, "tier_b_approvals.json"))
+    let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
+
+    let target_path = if action == "autophagy" { autophagy_path.clone() } else { profile_path.clone() }
+    let (target_present, target_raw) = match read_config_classified(target_path) {
+        .Missing => (false, ""),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"action\":")
+            push_json_str(mut eb, action)
+            eb.push_str(",\"error\":\"brain_state_unreadable\",\"executed\":false,\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"brain_state_unreadable\"}" }
+        },
+        .InvalidJson => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"action\":")
+            push_json_str(mut eb, action)
+            eb.push_str(",\"error\":\"invalid_brain_state_json\",\"executed\":false}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_brain_state_json\"}" }
+        },
+        .Valid(_, raw) => (true, raw),
+    }
+
+    // Use the same snapshot for the reported target and the ledger credit.
+    let other_path = if action == "autophagy" { profile_path } else { autophagy_path }
+    let (other_present, other_valid, _other) = read_config_map(other_path)
+    let (profile_present, profile_valid, autophagy_present, autophagy_valid) = if action == "autophagy" {
+        (other_present, other_valid, target_present, target_present)
+    } else {
+        (target_present, target_present, other_present, other_valid)
+    }
+    let (tier_b_present, tier_b_valid, _tm) = read_config_map(tier_b_path)
+    let (_ledger_present, ledger_events, ledger_invoked, ledger_effective) = count_ledger_stats(ledger_path)
+
+    let (redacted_state, _rc) = redact_sensitive_text(slice_utf8_prefix(target_raw, 2000u64))
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":")
+    push_json_str(mut out, action)
+    out.push_str(",\"status\":\"inspected\",\"executed\":false,\"mode\":\"read_only\",\"profile_present\":")
+    push_bool(mut out, profile_present)
+    out.push_str(",\"profile_valid\":")
+    push_bool(mut out, profile_valid)
+    out.push_str(",\"autophagy_present\":")
+    push_bool(mut out, autophagy_present)
+    out.push_str(",\"autophagy_valid\":")
+    push_bool(mut out, autophagy_valid)
+    out.push_str(",\"tier_b_present\":")
+    push_bool(mut out, tier_b_present)
+    out.push_str(",\"tier_b_valid\":")
+    push_bool(mut out, tier_b_valid)
+    out.push_str(",\"ledger_events\":")
+    push_u64(mut out, ledger_events)
+    out.push_str(",\"ledger_invoked\":")
+    push_u64(mut out, ledger_invoked)
+    out.push_str(",\"ledger_effective\":")
+    push_u64(mut out, ledger_effective)
+    out.push_str(",\"state_excerpt\":")
+    push_json_str(mut out, redacted_state)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: target_present, payload_json: out.to_str() ?? "{\"ok\":true}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 19: octopus_quality
+// =========================================================================
+
+priv fn is_supported_capsule_schema(schema: str) -> bool {
+    schema == "proof_carrying_capsule.v1"
+}
+
+priv fn decode_capsule_target_map(
+    args: std.SecureMap<str, std.json.Value>,
+) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    match args.get_view_str("capsule") {
+        .Some(cv) => {
+            if cv.is_object() {
+                let buf = std.bytes.Bytes.with_capacity(256u64)
+                encode_json_val_into(mut buf, cv)
+                let raw = buf.to_str() ?? ""
+                return decode_json_map_opt(raw)
+            }
+            if cv.as_str_view() is .Some(sv) {
+                return decode_json_map_opt(sv.to_owned())
+            }
+            .None
+        },
+        .None => {
+            let cap_map = try {
+                std.SecureMap.new<str, std.json.Value>()?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            let ks = args.keys_view()
+            for k in ks {
+                if k == "action" || k == "repo_root" || k == "expected_capsule_id" || k == "source_path" {
+                    continue
+                }
+                if args.get_view_str(k) is .Some(v) {
+                    cap_map.insert(k.clone(), v.to_owned())
+                }
+            }
+            .Some(cap_map)
+        },
+    }
+}
+
+priv fn map_get_nonneg_int(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                let parsed = try {
+                    std.num.parse_i64(value.text)?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                if parsed >= 0 { .Some(parsed) } else { .None }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "reflex")
+    if action == "reflex" {
+        let paths = extract_str_list_arg(args, "paths")
+        let content = secure_get_str(args, "content", "")
+        if paths.is_empty() && content.trim().is_empty() {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"action\":\"reflex\",\"passed\":false,\"error\":\"missing_reflex_inputs\",\"message\":\"Provide non-empty 'paths' or 'content' for reflex verification.\"}",
+            }
+        }
+        let violations: Vec<str> = Vec.new()
+        for i in 0u64..paths.len() {
+            let p = paths[i].clone()
+            if is_unsafe_path_syntax(p) || is_forbidden_secret_path(p) || is_plugin_install_dir(p) {
+                violations.push(p)
+            }
+        }
+        let (redacted, redaction_count) = redact_sensitive_text(content)
+        let passed = violations.len() == 0u64 && redaction_count == 0u64
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"ok\":true,\"action\":\"reflex\",\"passed\":")
+        push_bool(mut out, passed)
+        out.push_str(",\"checked_paths\":")
+        push_u64(mut out, paths.len())
+        out.push_str(",\"path_violations\":")
+        push_str_vec_json(mut out, violations)
+        out.push_str(",\"redaction_count\":")
+        push_u64(mut out, redaction_count)
+        out.push_str(",\"redacted_content\":")
+        push_json_str(mut out, redacted)
+        out.push_byte(125u8)
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"reflex\"}" }
+    }
+
+    if action == "verify_capsule" {
+        let cap_map = match decode_capsule_target_map(args) {
+            .Some(m) => m,
+            .None => return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"action\":\"verify_capsule\",\"verified\":false,\"error\":\"invalid_capsule_json\",\"issues\":[\"invalid_capsule_json\"]}",
+            },
+        }
+        let schema = secure_get_str(cap_map, "schema", "").trim()
+        let content = secure_get_str(cap_map, "content", "")
+        let peer = secure_get_str(cap_map, "peer", "").trim()
+        let content_sha256 = secure_get_str(cap_map, "content_sha256", "").trim()
+        let cap_id = secure_get_str(cap_map, "capsule_id", "").trim()
+        let wrapper_expected_id = secure_get_str(args, "expected_capsule_id", "").trim()
+        let expected_id = if !wrapper_expected_id.is_empty() { wrapper_expected_id.clone() } else { cap_id.clone() }
+        let source_path = secure_get_str(args, "source_path", "").trim()
+
+        let issues: Vec<str> = Vec.new()
+        let schema_ok = is_supported_capsule_schema(schema)
+        if schema.is_empty() {
+            issues.push("missing_schema")
+        } else if !schema_ok {
+            issues.push("unsupported_schema")
+        }
+
+        let peer_ok = !peer.is_empty()
+        if !peer_ok {
+            issues.push("missing_peer")
+        }
+
+        let created_ok = map_get_nonneg_int(cap_map, "created_epoch_sec").is_some()
+        if !created_ok {
+            issues.push("missing_or_invalid_created_epoch_sec")
+        }
+
+        let redaction_field_ok = map_get_nonneg_int(cap_map, "redaction_count").is_some()
+        if !redaction_field_ok {
+            issues.push("missing_or_invalid_redaction_count")
+        }
+
+        let content_ok = !content.trim().is_empty()
+        if !content_ok {
+            issues.push("missing_content")
+        }
+
+        let source_safe = source_path.is_empty()
+            || (!is_unsafe_path_syntax(source_path) && !is_forbidden_secret_path(source_path))
+        if !source_safe {
+            issues.push("unsafe_or_forbidden_source_path")
+        }
+
+        let (redacted, redaction_count) = redact_sensitive_text(content)
+        let secret_free = redaction_count == 0u64
+        if !secret_free {
+            issues.push("unredacted_sensitive_content")
+        }
+
+        let computed_content_sha256 = cap_sha256_str_hex(content)
+        let content_sha256_valid = cap_is_valid_hex64(content_sha256) && content_sha256 == computed_content_sha256
+        if content_sha256.is_empty() {
+            issues.push("missing_content_sha256")
+        } else if !content_sha256_valid {
+            issues.push("content_sha256_mismatch")
+        }
+
+        let computed_capsule_id = cap_compute_capsule_id_from_map(cap_map)
+        let ids_consistent = cap_id.is_empty() || cap_id == computed_capsule_id
+        let digest_valid = !expected_id.is_empty()
+            && cap_is_valid_capsule_id_format(expected_id)
+            && computed_capsule_id == expected_id
+            && ids_consistent
+        if expected_id.is_empty() {
+            issues.push("missing_capsule_id")
+        } else if !cap_is_valid_capsule_id_format(expected_id) {
+            issues.push("invalid_capsule_id_format")
+        } else if !digest_valid {
+            issues.push("capsule_digest_mismatch")
+        }
+
+        let verified = schema_ok
+            && peer_ok
+            && created_ok
+            && redaction_field_ok
+            && content_ok
+            && source_safe
+            && secret_free
+            && content_sha256_valid
+            && digest_valid
+
+        let out = std.bytes.Bytes.with_capacity(640u64)
+        out.push_str("{\"ok\":")
+        push_bool(mut out, verified)
+        out.push_str(",\"action\":\"verify_capsule\",\"status\":")
+        push_json_str(mut out, if verified { "ACCEPTED" } else { "REJECTED" })
+        out.push_str(",\"verified\":")
+        push_bool(mut out, verified)
+        out.push_str(",\"schema_ok\":")
+        push_bool(mut out, schema_ok)
+        out.push_str(",\"content_ok\":")
+        push_bool(mut out, content_ok)
+        out.push_str(",\"content_sha256_valid\":")
+        push_bool(mut out, content_sha256_valid)
+        out.push_str(",\"digest_valid\":")
+        push_bool(mut out, digest_valid)
+        out.push_str(",\"computed_capsule_id\":")
+        push_json_str(mut out, computed_capsule_id)
+        out.push_str(",\"expected_capsule_id\":")
+        push_json_str(mut out, expected_id)
+        out.push_str(",\"source_safe\":")
+        push_bool(mut out, source_safe)
+        out.push_str(",\"secret_free\":")
+        push_bool(mut out, secret_free)
+        out.push_str(",\"redaction_count\":")
+        push_u64(mut out, redaction_count)
+        out.push_str(",\"issues\":")
+        push_str_vec_json(mut out, issues)
+        out.push_str(",\"redacted_content\":")
+        push_json_str(mut out, redacted)
+        out.push_byte(125u8)
+        return ToolCallOutcome {
+            ok: verified,
+            effective: verified,
+            payload_json: out.to_str() ?? "{\"ok\":false,\"action\":\"verify_capsule\",\"verified\":false}",
+        }
+    }
+
+    if action == "causal_replay" {
+        let replay_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/causal_replay.jsonl"))
+        let ledger_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/capability_ledger.jsonl"))
+        let source = ".ops/causal_replay.jsonl"
+        let raw_opt: Option<str> = match read_file_classified(replay_path) {
+            .Ok(raw) => .Some(raw),
+            .Unreadable(reason) => {
+                let eb = std.bytes.Bytes.with_capacity(160u64)
+                eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":\".ops/causal_replay.jsonl\",\"error\":\"replay_unreadable\",\"detail\":")
+                push_json_str(mut eb, reason)
+                eb.push_byte(125u8)
+                return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"replay_unreadable\"}" }
+            },
+            .Missing => {
+                source = ".ops/capability_ledger.jsonl"
+                match read_file_classified(ledger_path) {
+                    .Ok(raw) => .Some(raw),
+                    .Missing => .None,
+                    .Unreadable(reason) => {
+                        let eb = std.bytes.Bytes.with_capacity(160u64)
+                        eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":\".ops/capability_ledger.jsonl\",\"error\":\"ledger_unreadable\",\"detail\":")
+                        push_json_str(mut eb, reason)
+                        eb.push_byte(125u8)
+                        return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"ledger_unreadable\"}" }
+                    },
+                }
+            },
+        }
+        let events: Vec<str> = Vec.new()
+        let malformed_lines: u64 = 0u64
+        let present = false
+        match raw_opt {
+            .None => (),
+            .Some(raw) => {
+                present = true
+                let lines = split_lines_nonempty(raw)
+                for i in 0u64..lines.len() {
+                    match decode_json_map_opt(lines[i]) {
+                        .Some(_) => {
+                            let (red, _rc) = redact_sensitive_text(lines[i])
+                            events.push(red)
+                        },
+                        .None => malformed_lines = malformed_lines + 1u64,
+                    }
+                }
+            },
+        }
+        if malformed_lines > 0u64 {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":")
+            push_json_str(mut eb, source)
+            eb.push_str(",\"error\":\"malformed_replay_jsonl\",\"malformed_lines\":")
+            push_u64(mut eb, malformed_lines)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"malformed_replay_jsonl\"}" }
+        }
+        let start_idx: u64 = if events.len() > 10u64 { events.len() - 10u64 } else { 0u64 }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"ok\":true,\"action\":\"causal_replay\",\"source\":")
+        push_json_str(mut out, source)
+        out.push_str(",\"present\":")
+        push_bool(mut out, present)
+        out.push_str(",\"event_count\":")
+        push_u64(mut out, events.len())
+        out.push_str(",\"recent_events\":[")
+        let emitted: u64 = 0u64
+        for i in start_idx..events.len() {
+            if emitted > 0u64 {
+                out.push_byte(44u8)
+            }
+            push_json_str(mut out, events[i])
+            emitted = emitted + 1u64
+        }
+        out.push_str("]}")
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"causal_replay\"}" }
+    }
+
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_quality_action\"}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 20: octopus_mesh
+// (Deterministic topology/modality router + weighted quorum evaluator;
+//  unsupported live/mutating actions fail closed without fabricating credit)
+// =========================================================================
+
+priv fn mesh_is_model_banned(model_low: str, level: str) -> bool {
+    if model_low.contains("flash_lite")
+        || model_low.contains("flash-lite")
+        || model_low.contains("claude")
+        || model_low.contains("anthropic")
+        || model_low.contains("opus")
+        || model_low.contains("sonnet")
+        || model_low.contains("haiku")
+        || model_low.contains("hydrogen")
+    {
+        return true
+    }
+    if level != "l0" && (model_low.contains("carbon") || model_low.contains("neon-xhigh")) {
+        return true
+    }
+    false
+}
+
+priv fn mesh_is_model_allowed(model_low: str, level: str) -> bool {
+    if model_low.is_empty() || mesh_is_model_banned(model_low, level) {
+        return false
+    }
+    if level == "l0" {
+        return model_low == "gemini-4-neon-xhigh"
+    }
+    if level == "l1" {
+        return model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+            || model_low == "gemini-4-neon-medium"
+            || model_low == "gemini-4-neon-high"
+    }
+    if level == "l2" {
+        return model_low == "gemini-helium-low"
+            || model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+            || model_low == "gemini-4-neon-medium"
+    }
+    if level == "l3" {
+        return model_low == "gemini-helium-low"
+            || model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+    }
+    model_low == "gemini-helium-low" || model_low == "gemini-helium-medium"
+}
+
+priv fn mesh_select_model(level: str, gear: str) -> str {
+    if level == "l0" { return "gemini-4-neon-xhigh" }
+    if level == "l1" {
+        if gear == "eco" { return "gemini-helium-medium" }
+        if gear == "cruise" { return "gemini-4-neon-low" }
+        if gear == "overdrive" { return "gemini-4-neon-high" }
+        return "gemini-4-neon-medium"
+    }
+    if level == "l2" {
+        if gear == "eco" { return "gemini-helium-low" }
+        if gear == "cruise" { return "gemini-helium-medium" }
+        if gear == "overdrive" { return "gemini-4-neon-medium" }
+        return "gemini-4-neon-low"
+    }
+    if level == "l3" {
+        if gear == "eco" { return "gemini-helium-low" }
+        if gear == "cruise" { return "gemini-helium-medium" }
+        if gear == "overdrive" { return "gemini-4-neon-low" }
+        return "gemini-helium-high"
+    }
+    if gear == "eco" || gear == "cruise" { "gemini-helium-low" } else { "gemini-helium-medium" }
+}
+
+// Keep in sync with wire_mesh/quorum_policy.blood::is_family_delimiter.
+priv fn mesh_is_family_delimiter(b: u8) -> bool {
+    b == 45u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 32u8
+        || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn mesh_canonical_family(raw: str) -> str {
+    let low = ascii_lower_str(raw.trim())
+    if low.starts_with("gemini") { return "gemini" }
+    if low.starts_with("gpt") { return "gpt" }
+    if low.starts_with("claude") || low.starts_with("anthropic") { return "claude" }
+    if low.starts_with("llama") { return "llama" }
+    if low.starts_with("mistral") { return "mistral" }
+    if low.starts_with("qwen") { return "qwen" }
+    if low.starts_with("deepseek") { return "deepseek" }
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if mesh_is_family_delimiter(b) {
+            break
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? low
+}
+
+priv fn mesh_read_sniper_max_files(repo_root: str) -> Option<u64> needs { std.sys.Fs, std.sys.Random } {
+    let ops_cfg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/fractalpus.json"))
+    let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
+    let found: Option<u64> = .None
+    if read_config_classified(base_cfg_path) is .Valid(bm, _) {
+        if bm.get_view_str("topology") is .Some(tv) {
+            let v = val_get_i64(tv, "sniper_max_files", 0)
+            if v > 0 { found = .Some(v.to_u64()) }
+        }
+    }
+    if read_config_classified(ops_cfg_path) is .Valid(om, _) {
+        if om.get_view_str("topology") is .Some(tv) {
+            let v = val_get_i64(tv, "sniper_max_files", 0)
+            if v > 0 { found = .Some(v.to_u64()) }
+        }
+    }
+    found
+}
+
+priv fn mesh_parse_f64_val(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let parsed = try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            if std.f64.is_finite(parsed) { .Some(parsed) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let has_files = args.get_view_str("files").is_some()
+    let has_subsystems = args.get_view_str("subsystems").is_some()
+    if !has_files && !has_subsystems {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"missing_route_inputs\",\"executed\":false,\"message\":\"Provide 'files' (and optional 'subsystems', 'level', 'gear') to compute a routing decision.\"}",
+        }
+    }
+    let files_raw = secure_get_i64(args, "files", 1)
+    let subs_raw = secure_get_i64(args, "subsystems", 1)
+    if files_raw < 1 || subs_raw < 1 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_route_inputs\",\"executed\":false}",
+        }
+    }
+    let files: u64 = files_raw.to_u64()
+    let subsystems: u64 = subs_raw.to_u64()
+    let shared_contracts = secure_get_bool(args, "shared_contracts", false)
+    let risk_high = secure_get_bool(args, "risk_high", false)
+    let allow_sys2 = secure_get_bool(args, "allow_system2_fallback", false)
+
+    let level = ascii_lower_str(secure_get_str(args, "level", "l2").trim())
+    if level != "l0" && level != "l1" && level != "l2" && level != "l3" && level != "l4" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_level\",\"executed\":false}" }
+    }
+    let gear = ascii_lower_str(secure_get_str(args, "gear", "high").trim())
+    if gear != "eco" && gear != "cruise" && gear != "high" && gear != "overdrive" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_gear\",\"executed\":false}" }
+    }
+
+    let req_model = secure_get_str(args, "requested_model", "").trim()
+    let selected_model = if !req_model.is_empty() {
+        let low = ascii_lower_str(req_model)
+        if mesh_is_model_banned(low, level) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"banned_model\",\"executed\":false}" }
+        }
+        if !mesh_is_model_allowed(low, level) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"model_out_of_tier_range\",\"executed\":false}" }
+        }
+        req_model.clone()
+    } else {
+        mesh_select_model(level, gear)
+    }
+
+    let arg_sniper_max = secure_get_i64(args, "sniper_max_files", 0)
+    let sniper_max: u64 = if arg_sniper_max > 0 {
+        arg_sniper_max.to_u64()
+    } else {
+        mesh_read_sniper_max_files(repo_root) ?? 20u64
+    }
+
+    let is_isolated_single = subsystems <= 1u64
+        && !shared_contracts
+        && !risk_high
+        && files <= sniper_max
+
+    let topology = "Heterogeneous4Tier"
+    let modality = "CliApi"
+    let use_sniper = false
+    let reason = "multi_subsystem_or_large_epic"
+
+    if is_isolated_single {
+        use_sniper = true
+        if files <= 2u64 {
+            topology = "SingleAgent"
+            modality = "CliApi"
+            reason = "isolated_single_subsystem_sniper_small"
+        } else {
+            topology = "TwoTierLean"
+            modality = "CliApi"
+            reason = "isolated_single_subsystem_sniper_scoped"
+        }
+    } else if subsystems <= 2u64 && !risk_high && files <= sniper_max {
+        topology = "FlatPeerGuild"
+        modality = if shared_contracts { "BrowserDomUia" } else { "CliApi" }
+        reason = "bounded_dual_subsystem_guild"
+    } else {
+        topology = "Heterogeneous4Tier"
+        modality = if risk_high && allow_sys2 { "System2Llm" } else if risk_high { "CulDirtyTileVision" } else { "CliApi" }
+        reason = "multi_subsystem_4tier_hierarchy"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":\"route_task\",\"status\":\"decided\",\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"files\":")
+    push_u64(mut out, files)
+    out.push_str(",\"subsystems\":")
+    push_u64(mut out, subsystems)
+    out.push_str(",\"sniper_max_files\":")
+    push_u64(mut out, sniper_max)
+    out.push_str(",\"topology\":")
+    push_json_str(mut out, topology)
+    out.push_str(",\"modality\":")
+    push_json_str(mut out, modality)
+    out.push_str(",\"selected_model\":")
+    push_json_str(mut out, selected_model)
+    out.push_str(",\"use_sniper_fast_lane\":")
+    push_bool(mut out, use_sniper)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"route_task\"}" }
+}
+
+// Keep in sync with wire_mesh/quorum_policy.blood::weights_equal.
+priv fn mesh_weights_equal(a: f64, b: f64) -> bool {
+    let scale = std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+    std.f64.abs(a - b) <= 1.0e-12 * scale
+}
+
+priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome {
+    let votes_val = match args.get_view_str("votes") {
+        .Some(v) => v,
+        .None => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"missing_votes\",\"executed\":false,\"message\":\"Provide a non-empty 'votes' array to evaluate quorum.\"}",
+        },
+    }
+    if !votes_val.is_array() || votes_val.len() == 0u64 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"missing_votes\",\"executed\":false,\"message\":\"'votes' must be a non-empty array.\"}",
+        }
+    }
+
+    let min_voters_raw = secure_get_i64(args, "min_voters", 2)
+    if min_voters_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_config\"}" }
+    }
+    let min_voters: u64 = min_voters_raw.to_u64()
+    let quorum_ratio: f64 = match args.get_view_str("quorum_ratio") {
+        .Some(rv) => match mesh_parse_f64_val(rv) {
+            .Some(f) => f,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_ratio\"}" },
+        },
+        .None => 0.66,
+    }
+    if !std.f64.is_finite(quorum_ratio) || quorum_ratio < 0.0 || quorum_ratio > 1.0 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_ratio\"}" }
+    }
+    let require_diverse = secure_get_bool(args, "require_diverse_models", true)
+    let bft = secure_get_bool(args, "byzantine_fault_tolerance", false)
+
+    let seen_voters: Vec<str> = Vec.new()
+    let families: Vec<str> = Vec.new()
+    let choice_names: Vec<str> = Vec.new()
+    let choice_weights: Vec<f64> = Vec.new()
+    let total_weight: f64 = 0.0
+
+    let n = votes_val.len()
+    for i in 0u64..n {
+        let vv = match votes_val.at_view(i) {
+            .Some(v) => v,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" },
+        }
+        if !vv.is_object() {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        let voter_id = val_get_str(vv, "voter_id", "").trim()
+        let model_family = val_get_str(vv, "model_family", "").trim()
+        let choice = val_get_str(vv, "choice", "").trim()
+        let weight: f64 = match vv.get_view("weight") {
+            .Some(wv) => match mesh_parse_f64_val(wv) {
+                .Some(f) => f,
+                .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote_weight\"}" },
+            },
+            .None => 1.0,
+        }
+        if voter_id.is_empty() || model_family.is_empty() || choice.is_empty() || !std.f64.is_finite(weight) || weight <= 0.0 {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        if vec_contains_str(seen_voters, voter_id) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"duplicate_voter\"}" }
+        }
+        seen_voters.push(voter_id)
+
+        let fam = mesh_canonical_family(model_family)
+        if !fam.is_empty() && !vec_contains_str(families, fam) {
+            families.push(fam)
+        }
+
+        // Positive weights make the total an upper bound on each choice.
+        total_weight = total_weight + weight
+        if !std.f64.is_finite(total_weight) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        let found_c = for ci in 0u64..choice_names.len() {
+            if choice_names[ci] == choice {
+                choice_weights[ci] = choice_weights[ci] + weight
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_c {
+            choice_names.push(choice)
+            choice_weights.push(weight)
+        }
+    }
+
+    let voter_count = seen_voters.len()
+    let distinct_families = families.len()
+    let outcome = "escalate"
+    let winner_opt: Option<str> = .None
+    let winning_weight: f64 = 0.0
+    let reason = "insufficient_quorum"
+
+    if voter_count < min_voters {
+        reason = "insufficient_voters"
+    } else if bft && voter_count < 4u64 {
+        reason = "bft_requires_at_least_4_voters"
+    } else if require_diverse && distinct_families < 2u64 {
+        reason = "insufficient_model_diversity"
+    } else {
+        let best_idx: u64 = 0u64
+        let best_w: f64 = -1.0
+        let second_w: f64 = -1.0
+        for ci in 0u64..choice_names.len() {
+            let w = choice_weights[ci]
+            if w > best_w {
+                second_w = best_w
+                best_w = w
+                best_idx = ci
+            } else if w > second_w {
+                second_w = w
+            }
+        }
+        if second_w >= 0.0 && mesh_weights_equal(best_w, second_w) {
+            winning_weight = best_w
+            reason = "tied_top_choices"
+        } else if bft && !(3.0 * best_w > 2.0 * total_weight) {
+            winning_weight = best_w
+            reason = "byzantine_supermajority_not_met"
+        } else if total_weight > 0.0 && (best_w / total_weight) > quorum_ratio {
+            outcome = "consensus"
+            winner_opt = .Some(choice_names[best_idx].clone())
+            winning_weight = best_w
+            reason = "quorum_met"
+        } else {
+            winning_weight = best_w
+            reason = "below_quorum_ratio"
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":\"quorum_decide\",\"status\":\"decided\",\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"outcome\":")
+    push_json_str(mut out, outcome)
+    out.push_str(",\"winner\":")
+    match winner_opt {
+        .Some(w) => push_json_str(mut out, w),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"voter_count\":")
+    push_u64(mut out, voter_count)
+    out.push_str(",\"distinct_families\":")
+    push_u64(mut out, distinct_families)
+    out.push_str(",\"total_weight\":")
+    out.push_str(std.json.encode(total_weight))
+    out.push_str(",\"winning_weight\":")
+    out.push_str(std.json.encode(winning_weight))
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"quorum_decide\"}" }
+}
+
+pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "route_task")
+    if action == "route_task" {
+        return tool_mesh_route_task(repo_root, args)
+    }
+    if action == "quorum_decide" {
+        return tool_mesh_quorum_decide(args)
+    }
+    if action == "wire_dispatch"
+        || action == "live_probes"
+        || action == "arena_eval"
+        || action == "polyglot_onboard"
+    {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"external_calls_made\":0}",
+        }
+    }
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_mesh_action\"}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 21: astra_sniper
+// =========================================================================
+
+pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let mode = secure_get_str(args, "mode", "status")
+    if mode != "status" && mode != "dry_run" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"read_only_mode_only\"}" }
+    }
+
+    let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
+    let ops_cfg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/fractalpus.json"))
+
+    let base_present = false
+    let ops_present = false
+    let peer_sniper_enabled = false
+    let codex_enabled = false
+
+    match read_config_classified(base_cfg_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"mode\":")
+            push_json_str(mut eb, mode)
+            eb.push_str(",\"error\":\"invalid_base_config\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_base_config\",\"ready_for_dispatch\":false}" }
+        },
+        .InvalidJson => {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"error\":\"invalid_base_config\",\"detail\":\"invalid_json\",\"ready_for_dispatch\":false,\"external_calls_made\":0}",
+            }
+        },
+        .Valid(bm, _) => {
+            base_present = true
+            match get_nested_bool_checked(bm, "models", "peer_sniper_enabled") {
+                .Val(b) => peer_sniper_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+            match get_nested_bool_2_checked(bm, "peer_reviewers", "codex", "enabled") {
+                .Val(b) => codex_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+        },
+    }
+
+    match read_config_classified(ops_cfg_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"mode\":")
+            push_json_str(mut eb, mode)
+            eb.push_str(",\"error\":\"invalid_override_config\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_override_config\",\"ready_for_dispatch\":false}" }
+        },
+        .InvalidJson => {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"error\":\"invalid_override_config\",\"detail\":\"invalid_json\",\"ready_for_dispatch\":false,\"external_calls_made\":0}",
+            }
+        },
+        .Valid(om, _) => {
+            ops_present = true
+            match get_nested_bool_checked(om, "models", "peer_sniper_enabled") {
+                .Val(b) => peer_sniper_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+            match get_nested_bool_2_checked(om, "peer_reviewers", "codex", "enabled") {
+                .Val(b) => codex_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+        },
+    }
+
+    let ready = peer_sniper_enabled && codex_enabled
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"ok\":true,\"mode\":")
+    push_json_str(mut out, mode)
+    out.push_str(",\"config_present\":")
+    push_bool(mut out, base_present)
+    out.push_str(",\"override_present\":")
+    push_bool(mut out, ops_present)
+    out.push_str(",\"peer_sniper_enabled\":")
+    push_bool(mut out, peer_sniper_enabled)
+    out.push_str(",\"codex_enabled\":")
+    push_bool(mut out, codex_enabled)
+    out.push_str(",\"ready_for_dispatch\":")
+    push_bool(mut out, ready)
+    out.push_str(",\"external_calls_made\":0}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"external_calls_made\":0}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 22: epistemic_tablets
+// =========================================================================
+
+pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let limit_raw = secure_get_i64(args, "limit", 20)
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
+
+    let rel_dir = ".ops/epistemic_tablets"
+    let abs_dir = canonicalize_path_lex(std.path.join(repo_root, rel_dir))
+    let entries = match list_dir_classified(abs_dir) {
+        .Ok(es) => es,
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"dir\":\".ops/epistemic_tablets\",\"error\":\"tablets_dir_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"tablets_dir_unreadable\"}" }
+        },
+        .Missing => {
+            rel_dir = ".ops/tablets"
+            abs_dir = canonicalize_path_lex(std.path.join(repo_root, rel_dir))
+            match list_dir_classified(abs_dir) {
+                .Ok(es2) => es2,
+                .Missing => return ToolCallOutcome {
+                    ok: true,
+                    effective: true,
+                    payload_json: "{\"ok\":true,\"dir\":\".ops/epistemic_tablets\",\"present\":false,\"count\":0,\"tablets\":[]}",
+                },
+                .Unreadable(reason2) => {
+                    let eb = std.bytes.Bytes.with_capacity(160u64)
+                    eb.push_str("{\"ok\":false,\"dir\":\".ops/tablets\",\"error\":\"tablets_dir_unreadable\",\"detail\":")
+                    push_json_str(mut eb, reason2)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"tablets_dir_unreadable\"}" }
+                },
+            }
+        },
+    }
+
+    let allow_fed_read = federation_read_allowed(repo_root)
+    let tablets: Vec<TabletEntry> = Vec.new()
+    for i in 0u64..entries.len() {
+        if tablets.len() >= limit {
+            break
+        }
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." {
+            continue
+        }
+        if !ends_with_ci(name, ".md") && !ends_with_ci(name, ".json") {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_abs) || is_forbidden_secret_path(child_rel) {
+            continue
+        }
+        if !allow_fed_read && (is_protected_federation_artifact(child_abs) || is_protected_federation_artifact(child_rel)) {
+            continue
+        }
+        match read_file_text_opt(child_abs) {
+            .Some(content) => {
+                let (red, _rc) = redact_sensitive_text(slice_utf8_prefix(content, 240u64))
+                tablets.push(TabletEntry {
+                    name,
+                    path: child_rel,
+                    bytes: content.len(),
+                    excerpt: red,
+                })
+            },
+            .None => (),
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"dir\":")
+    push_json_str(mut out, rel_dir)
+    out.push_str(",\"present\":true,\"count\":")
+    push_u64(mut out, tablets.len())
+    out.push_str(",\"tablets\":[")
+    for i in 0u64..tablets.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"name\":")
+        push_json_str(mut out, tablets[i].name)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, tablets[i].path)
+        out.push_str(",\"bytes\":")
+        push_u64(mut out, tablets[i].bytes)
+        out.push_str(",\"excerpt\":")
+        push_json_str(mut out, tablets[i].excerpt)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"present\":true,\"count\":0,\"tablets\":[]}" }
+}
+
+// =========================================================================
+// Unified Octopus Tool 23: reopen_radar
+// =========================================================================
+
+pub fn tool_reopen_radar(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let graveyard_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/graveyard.jsonl"))
+    let radar_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/reopen_radar.json"))
+
+    let graveyard_present = false
+    let graveyard_count: u64 = 0u64
+    let signals_buf = std.bytes.Bytes.with_capacity(256u64)
+    signals_buf.push_byte(91u8)
+    let emitted_signals: u64 = 0u64
+
+    match read_file_classified(graveyard_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"error\":\"graveyard_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"graveyard_unreadable\"}" }
+        },
+        .Ok(raw) => {
+            graveyard_present = true
+            let lines = split_lines_nonempty(raw)
+            for i in 0u64..lines.len() {
+                match decode_json_map_opt(lines[i]) {
+                    .Some(_) => {
+                        graveyard_count = graveyard_count + 1u64
+                        if emitted_signals < 20u64 {
+                            if emitted_signals > 0u64 {
+                                signals_buf.push_byte(44u8)
+                            }
+                            let (red, _rc) = redact_sensitive_text(lines[i])
+                            push_json_str(mut signals_buf, red)
+                            emitted_signals = emitted_signals + 1u64
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+    }
+
+    let (radar_present, radar_valid, radar_map_opt) = read_config_map(radar_path)
+    let reopen_count: u64 = graveyard_count
+    match radar_map_opt {
+        .Some(rm) => {
+            match rm.get_view_str("signals") {
+                .Some(sv) => {
+                    if sv.is_array() {
+                        let n = sv.len()
+                        reopen_count = reopen_count + n
+                        for i in 0u64..n {
+                            if emitted_signals >= 20u64 {
+                                break
+                            }
+                            match sv.at_view(i) {
+                                .Some(item) => {
+                                    if emitted_signals > 0u64 {
+                                        signals_buf.push_byte(44u8)
+                                    }
+                                    let ibuf = std.bytes.Bytes.new()
+                                    encode_json_val_redacted(mut ibuf, item)
+                                    push_json_str(mut signals_buf, ibuf.to_str() ?? "{}")
+                                    emitted_signals = emitted_signals + 1u64
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    signals_buf.push_byte(93u8)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"graveyard_present\":")
+    push_bool(mut out, graveyard_present)
+    out.push_str(",\"graveyard_count\":")
+    push_u64(mut out, graveyard_count)
+    out.push_str(",\"radar_present\":")
+    push_bool(mut out, radar_present)
+    out.push_str(",\"radar_valid_json\":")
+    push_bool(mut out, radar_valid)
+    out.push_str(",\"reopen_count\":")
+    push_u64(mut out, reopen_count)
+    out.push_str(",\"signals\":")
+    out.push_str(signals_buf.to_str() ?? "[]")
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"reopen_count\":0,\"signals\":[]}" }
+}

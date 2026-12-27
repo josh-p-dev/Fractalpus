@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from fractalpus.octopus_mesh.eval_release_pipeline import (
+    arm_eval_release_pipeline_session_start,
+)
 from fractalpus.octopus_mesh.ledger import (
     emit_organ_receipt,
     summarize_mesh_ledger,
@@ -32,6 +35,7 @@ __all__ = [
     "release_intelligence",
     "live_probes",
     "mesh_status",
+    "arm_eval_release_pipeline_session_start",
     "emit_organ_receipt",
     "summarize_mesh_ledger",
 ]

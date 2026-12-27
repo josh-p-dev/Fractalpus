@@ -40,6 +40,12 @@ VALID_ORGAN_STATES: tuple[str, ...] = (
     "effective",
 )
 
+_CANONICAL_PROVENANCES: tuple[str, ...] = (
+    "live_execution",
+    "dry_run",
+    "synthetic_test",
+)
+
 _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
 _LOCK_RETRY_ATTEMPTS = 200
 _LOCK_RETRY_SLEEP_S = 0.01
@@ -51,6 +57,197 @@ def _ledger_path(repo_root: Path | str) -> Path:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _canonicalize_provenance(provenance: Any) -> str:
+    """Normalize provenance strings to canonical values."""
+    if isinstance(provenance, str):
+        cand = provenance.strip()
+        if cand == "live":
+            return "live_execution"
+        if cand in _CANONICAL_PROVENANCES:
+            return cand
+    try:
+        from fractalpus.octopus_ledger.emitter import normalize_provenance
+
+        return str(normalize_provenance(provenance, strict=False))
+    except Exception:
+        return "synthetic_test"
+
+
+def _emit_decision_effect_safe(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "session_start",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1/DecisionEffectV1 telemetry emitter."""
+    canon_prov = _canonicalize_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=effective,
+                crashed=crashed,
+                provenance=canon_prov,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=detail,
+            )
+
+        is_eff = bool(effective and not crashed)
+        eff_ops = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        decision_contract: dict[str, Any] = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        decision_effect: dict[str, Any] = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if is_eff else "INVOKED",
+            "provenance": canon_prov,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": is_eff,
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return _ledger_emitter.record_organ_activation(
+            organ_id,
+            invoked=True,
+            effective=is_eff,
+            phase=phase,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canon_prov,
+            detail=detail,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
+def _build_verified_decision_metadata(
+    *,
+    organ_id: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    provenance: str,
+    effective: bool,
+    crashed: bool = False,
+) -> dict[str, Any]:
+    """Construct DecisionContractV1/DecisionEffectV1 and evaluate via the 4-gate checker."""
+    from fractalpus.effective_work import evaluate_decision_effect_gates
+
+    changed = bool(effective and not crashed)
+    decision_contract: dict[str, Any] = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if changed else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": changed,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    probe_record: dict[str, Any] = {
+        "organ_id": organ_id,
+        "capability_id": organ_id,
+        "event_type": "effective" if changed else "invoked",
+        "state": "effective" if changed else "invoked",
+        "provenance": provenance,
+        "invoked": True,
+        "enabled": False,
+        "detail": {},
+    }
+    gate_res = evaluate_decision_effect_gates(
+        probe_record,
+        contract=decision_contract,
+        effect=decision_effect,
+    )
+    meta: dict[str, Any] = {
+        "decision_contract": decision_contract,
+        "decision_effect": decision_effect,
+        "decision_effect_state": gate_res["effective_state"],
+        "operational_credit": gate_res["operational_credit"],
+    }
+    if gate_res["gate_failures"]:
+        meta["gate_failures"] = gate_res["gate_failures"]
+    return meta
+
+
+def emit_brain_ledger_decision_effect(
+    repo_root: Path | str,
+    *,
+    capability_id: str,
+    execution_id: str,
+    effective: bool,
+    ops_dir: str | Path | None = None,
+    provenance: str = "live_execution",
+) -> dict[str, Any] | None:
+    """Emit the 2-event ``fractalpus.octopus_brain.ledger`` record on demand."""
+    cap_id = str(capability_id).strip()
+    exec_id = str(execution_id).strip()
+    canon_prov = _canonicalize_provenance(provenance)
+    suffix = "effective" if effective else "invoked"
+    return _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.ledger",
+        consumer_id="octopus_brain.cycle_ledger_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        before=f"recording:{cap_id}",
+        after=f"recorded:{cap_id}:{suffix}",
+        receipt_id=exec_id,
+        phase="session_start",
+        effective=bool(effective),
+        provenance=canon_prov,
+        ops_dir=ops_dir,
+        repo_root=repo_root,
+        execution_id=exec_id,
+    )
 
 
 @contextmanager
@@ -154,7 +351,7 @@ def emit_organ_event(
         "kind": str(kind),
         "stage": str(state),
         "state": str(state),
-        "provenance": str(provenance),
+        "provenance": provenance,
         "detail": merged_detail,
     }
     if resolved_wave:
@@ -242,12 +439,30 @@ def record_organ_result(
         provenance=provenance,
         wave_id=resolved_wave or None,
     )
-    if effective is not True:
+    is_eff = effective is True
+    if not is_eff:
         return 1
     if not detail or "measured_benefit" not in detail:
         benefit = _persisted_organ_benefit(repo_root, capability_id, receipt_id)
         if benefit:
             detail = {**(detail or {}), **benefit}
+    eff_detail: dict[str, Any] = {**(detail or {})}
+    if provenance in _CANONICAL_PROVENANCES:
+        try:
+            decision_meta = _build_verified_decision_metadata(
+                organ_id=capability_id,
+                consumer_id="octopus_brain.cycle_ledger_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                before=f"recording:{capability_id}",
+                after=f"recorded:{capability_id}:effective",
+                receipt_id=exec_id,
+                provenance=provenance,
+                effective=True,
+                crashed=False,
+            )
+            eff_detail.update(decision_meta)
+        except Exception:
+            pass
     emit_organ_event(
         repo_root,
         capability_id=capability_id,
@@ -256,7 +471,7 @@ def record_organ_result(
         parent_event_id=invoked["event_id"],
         tokens_saved_est=tokens_saved_est,
         ms_saved=ms_saved,
-        detail=detail,
+        detail=eff_detail,
         provenance=provenance,
         wave_id=resolved_wave or None,
     )
@@ -267,10 +482,13 @@ def read_ledger_events(
     repo_root: Path | str,
     *,
     capability_id: str | None = None,
+    include_decision_effects: bool = False,
 ) -> list[dict[str, Any]]:
     """Safely read ledger events from ``<repo_root>/.ops/capability_ledger.jsonl``.
 
     Returns an empty list if the file does not exist and skips blank or malformed lines.
+    By default, skips ``fractalpus.octopus_brain.*`` ``DecisionEffectV1`` telemetry rows
+    unless ``capability_id`` is explicitly provided or ``include_decision_effects=True``.
     """
     path = _ledger_path(repo_root)
     if not path.is_file():
@@ -294,8 +512,16 @@ def read_ledger_events(
             continue
         if not isinstance(obj, dict):
             continue
-        if filter_id is not None and obj.get("capability_id") != filter_id:
-            continue
+        if filter_id is not None:
+            if obj.get("capability_id") != filter_id:
+                continue
+        elif not include_decision_effects:
+            cap_val = str(obj.get("capability_id") or "")
+            org_val = str(obj.get("organ_id") or "")
+            if cap_val.startswith("fractalpus.octopus_brain.") or org_val.startswith(
+                "fractalpus.octopus_brain."
+            ):
+                continue
         events.append(obj)
 
     return events
@@ -372,6 +598,7 @@ def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
 __all__ = [
     "ORGAN_CAPABILITY_IDS",
     "VALID_ORGAN_STATES",
+    "emit_brain_ledger_decision_effect",
     "emit_organ_event",
     "read_ledger_events",
     "summarize_organ_ledger",

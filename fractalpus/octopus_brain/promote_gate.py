@@ -30,6 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from .ledger import _emit_decision_effect_safe
+
 TIER_A_SAFE = "TIER_A_SAFE"
 TIER_B_CONFIRM = "TIER_B_CONFIRM"
 
@@ -773,6 +775,7 @@ def shadow_verify_and_promote(
     repo_root: Path | str,
     *,
     execution_id: str = "",
+    emit_telemetry: bool = True,
 ) -> dict[str, Any]:
     """Classify, shadow-verify (2x deterministic), and promote or queue a candidate."""
     # Freeze one JSON representation for classification, shadowing and activation.
@@ -795,7 +798,7 @@ def shadow_verify_and_promote(
         }
         with _locked_files(root, candidate_id) as files:
             _write_json_atomic(files.pending, pending_record)
-        return {
+        result = {
             "status": "pending_approval",
             "tier": TIER_B_CONFIRM,
             "candidate_id": candidate_id,
@@ -804,6 +807,20 @@ def shadow_verify_and_promote(
             "approval_nonce": nonce,
             "reasons": classification["reasons"],
         }
+        if emit_telemetry:
+            _emit_decision_effect_safe(
+                "fractalpus.octopus_brain.promote_gate",
+                consumer_id="octopus_brain.cycle_promotion_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                phase="session_start",
+                before=f"candidate:{candidate_id}",
+                after=f"status:{result['status']}",
+                receipt_id=execution_id or candidate_id,
+                effective=(result["status"] == "promoted"),
+                repo_root=root,
+                execution_id=execution_id or None,
+            )
+        return result
 
     # TIER_A_SAFE: isolated shadow execution x2
     with tempfile.TemporaryDirectory(prefix=f"fractalpus_shadow_{candidate_id}_") as td1:
@@ -847,13 +864,27 @@ def shadow_verify_and_promote(
         )
 
     if reject_reasons:
-        return {
+        result = {
             "status": "rejected",
             "tier": TIER_A_SAFE,
             "candidate_id": candidate_id,
             "reasons": reject_reasons,
             "shadow_receipt": shadow_receipt,
         }
+        if emit_telemetry:
+            _emit_decision_effect_safe(
+                "fractalpus.octopus_brain.promote_gate",
+                consumer_id="octopus_brain.cycle_promotion_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                phase="session_start",
+                before=f"candidate:{candidate_id}",
+                after=f"status:{result['status']}",
+                receipt_id=execution_id or candidate_id,
+                effective=(result["status"] == "promoted"),
+                repo_root=root,
+                execution_id=execution_id or None,
+            )
+        return result
 
     record = {
         "candidate_id": candidate_id,
@@ -867,6 +898,19 @@ def shadow_verify_and_promote(
         result = _activate(files, record)
     result["toast"] = f"[Octopus Auto-Promoted TIER_A] {candidate_id} (deterministic x2, {avg_ms:.1f}ms)"
     result["shadow_receipt"] = shadow_receipt
+    if emit_telemetry:
+        _emit_decision_effect_safe(
+            "fractalpus.octopus_brain.promote_gate",
+            consumer_id="octopus_brain.cycle_promotion_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            phase="session_start",
+            before=f"candidate:{candidate_id}",
+            after=f"status:{result['status']}",
+            receipt_id=execution_id or candidate_id,
+            effective=(result["status"] == "promoted"),
+            repo_root=root,
+            execution_id=execution_id or None,
+        )
     return result
 
 
@@ -891,6 +935,17 @@ def execute_promoted_tool(
     ):
         raise PermissionError(_CONFIRMATION_REQUIRED)
     result = _execute_candidate_spec(spec, cwd=root, inputs=inputs)
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.promote_gate",
+        consumer_id="octopus_brain.cycle_promotion_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        phase="session_start",
+        before=f"tool:{safe_id}",
+        after=f"exit:{result['exit_code']}",
+        receipt_id=result["output_sha256"][:16],
+        effective=(result["status"] == "ok"),
+        repo_root=root,
+    )
     return {
         "status": result["status"],
         "candidate_id": safe_id,
@@ -909,7 +964,8 @@ def rollback_promotion(
 ) -> dict[str, Any]:
     """Restore a candidate's exact prior active and smartscript bytes."""
     safe_id = sanitize_candidate_id(candidate_id)
-    with _locked_files(Path(repo_root).resolve(), safe_id) as files:
+    root = Path(repo_root).resolve()
+    with _locked_files(root, safe_id) as files:
         manifest = json.loads(files.rollback.read_bytes())
         if manifest.get("candidate_id") != safe_id or manifest.get("rolled_back") is not False:
             raise ValueError("Invalid or already consumed rollback manifest")
@@ -921,6 +977,17 @@ def rollback_promotion(
             _restore_files(snapshot)
             manifest.update(rolled_back=True, rolled_back_at_utc=_utc_now_iso())
             _write_json_atomic(files.rollback, manifest)
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.promote_gate",
+        consumer_id="octopus_brain.cycle_promotion_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        phase="session_start",
+        before=f"active:{safe_id}",
+        after="rolled_back",
+        receipt_id=safe_id,
+        effective=True,
+        repo_root=root,
+    )
     return {
         "status": "rolled_back",
         "candidate_id": safe_id,
@@ -1003,6 +1070,17 @@ def approve_tier_b_candidate(
         record.update(approved_at_utc=now, promoted_at_utc=now, approval_receipt=receipt)
         result = _activate(files, record)
     result.update(approved_by=record["approved_by"], reason=reason)
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.promote_gate",
+        consumer_id="octopus_brain.cycle_promotion_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        phase="session_start",
+        before=f"pending:{safe_id}",
+        after="promoted_tier_b",
+        receipt_id=safe_id,
+        effective=True,
+        repo_root=root,
+    )
     return result
 
 

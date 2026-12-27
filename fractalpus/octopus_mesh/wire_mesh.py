@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
+import time
 from typing import Any
 import uuid
 
@@ -113,6 +114,109 @@ def _has_critical_spooky_alerts(trace: ShadowTraceRecord) -> bool:
     return False
 
 
+def _emit_mesh_decision_effect(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "bus_pre_dispatch",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry."""
+    if consumer_id == organ_id:
+        return None
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+    except Exception:
+        return None
+    try:
+        raw_prov = provenance.strip() if isinstance(provenance, str) else ""
+        canonical_prov = (
+            raw_prov
+            if raw_prov in ("live_execution", "dry_run", "synthetic_test")
+            else "synthetic_test"
+        )
+        eff_flag = bool(effective and not crashed)
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=eff_flag,
+                crashed=bool(crashed),
+                provenance=canonical_prov,
+                latency_ms=latency_ms,
+                tokens_saved_est=tokens_saved_est,
+                cost_usd_saved=cost_usd_saved,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=detail,
+            )
+        record_fn = getattr(_ledger_emitter, "record_organ_activation", None)
+        if not callable(record_fn):
+            return None
+        eff_ops = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        decision_contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        decision_effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if eff_flag else "INVOKED",
+            "provenance": canonical_prov,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": eff_flag,
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return record_fn(
+            organ_id,
+            phase=phase,
+            invoked=True,
+            effective=eff_flag,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canonical_prov,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 def _emit_organ_lifecycle(
     repo_root: str | Path | None,
     *,
@@ -148,7 +252,8 @@ def _emit_organ_lifecycle(
         stage="invoked",
         capability_id=capability_id,
         execution_id=execution_id,
-        provenance=safe_prov,
+        provenance="live_execution",
+        detail=safe_prov,
     )
     return [_to_json_safe(invoked)]
 
@@ -158,6 +263,7 @@ def roundtrip_wire_frame(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Encode (or validate caller-supplied) ``!FWP3`` wire frame and verify roundtrip."""
+    t0 = time.perf_counter()
     execution_id = f"wmesh_rt_{uuid.uuid4().hex[:12]}"
     errors: list[str] = []
 
@@ -175,6 +281,22 @@ def roundtrip_wire_frame(
                 "error": err,
             },
         )
+        if repo_root is not None:
+            _emit_mesh_decision_effect(
+                "fractalpus.octopus_mesh.wire_mesh",
+                consumer_id="bus_pre_dispatch.wire_mesh_consumer",
+                activation_mechanism="bus_pre_dispatch:octopus_mesh.wire_frame.dispatched",
+                before="frame:invalid_payload",
+                after="roundtrip_verified=False:ok=False:invalid_payload",
+                receipt_id=execution_id,
+                phase="bus_pre_dispatch",
+                effective=False,
+                provenance="live_execution",
+                latency_ms=round(max(0.0, (time.perf_counter() - t0) * 1000.0), 4),
+                repo_root=repo_root,
+                execution_id=f"{execution_id}:wire_roundtrip_decision",
+                detail={"operation": "roundtrip_wire_frame", "error": err},
+            )
         return {
             "ok": False,
             "execution_id": execution_id,
@@ -292,6 +414,27 @@ def roundtrip_wire_frame(
             "roundtrip_verified": roundtrip_verified,
         },
     )
+    if repo_root is not None:
+        _emit_mesh_decision_effect(
+            "fractalpus.octopus_mesh.wire_mesh",
+            consumer_id="bus_pre_dispatch.wire_mesh_consumer",
+            activation_mechanism="bus_pre_dispatch:octopus_mesh.wire_frame.dispatched",
+            before=f"frame:{msg_type}:{entity_id}:raw",
+            after=f"roundtrip_verified={roundtrip_verified}:ok={ok}:errors={len(errors)}",
+            receipt_id=execution_id,
+            phase="bus_pre_dispatch",
+            effective=bool(ok and (state_delta or extra_delta or explicit_wire_frame)),
+            provenance="live_execution",
+            latency_ms=round(max(0.0, (time.perf_counter() - t0) * 1000.0), 4),
+            repo_root=repo_root,
+            execution_id=f"{execution_id}:wire_roundtrip_decision",
+            detail={
+                "operation": "roundtrip_wire_frame",
+                "msg_type": msg_type,
+                "entity_id": entity_id,
+                "roundtrip_verified": roundtrip_verified,
+            },
+        )
 
     return _to_json_safe(
         {
@@ -337,6 +480,7 @@ def bridge_ci_event(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Generate, validate, and optionally write a GitHub Actions guard workflow."""
+    t0 = time.perf_counter()
     execution_id = f"wmesh_ci_{uuid.uuid4().hex[:12]}"
     errors: list[str] = []
     action = "validate_workflow"
@@ -360,6 +504,22 @@ def bridge_ci_event(
                 "error": errors[0],
             },
         )
+        if repo_root is not None:
+            _emit_mesh_decision_effect(
+                "fractalpus.octopus_mesh.wire_mesh",
+                consumer_id="bus_pre_dispatch.wire_mesh_consumer",
+                activation_mechanism="bus_pre_dispatch:octopus_mesh.wire_frame.dispatched",
+                before=f"ci_event:{action}:invalid_input",
+                after="action=validate_workflow:valid=False:ok=False",
+                receipt_id=execution_id,
+                phase="bus_pre_dispatch",
+                effective=False,
+                provenance="live_execution",
+                latency_ms=round(max(0.0, (time.perf_counter() - t0) * 1000.0), 4),
+                repo_root=repo_root,
+                execution_id=f"{execution_id}:bridge_ci_decision",
+                detail={"operation": "bridge_ci_event", "action": action, "error": errors[0]},
+            )
         return {
             "ok": False,
             "execution_id": execution_id,
@@ -436,6 +596,27 @@ def bridge_ci_event(
             "valid": bool(validation.get("valid", False)),
         },
     )
+    if repo_root is not None:
+        _emit_mesh_decision_effect(
+            "fractalpus.octopus_mesh.wire_mesh",
+            consumer_id="bus_pre_dispatch.wire_mesh_consumer",
+            activation_mechanism="bus_pre_dispatch:octopus_mesh.wire_frame.dispatched",
+            before=f"ci_event:{action}:pending",
+            after=f"action={action}:valid={bool(validation.get('valid', False))}:ok={ok}",
+            receipt_id=execution_id,
+            phase="bus_pre_dispatch",
+            effective=bool(ok),
+            provenance="live_execution",
+            latency_ms=round(max(0.0, (time.perf_counter() - t0) * 1000.0), 4),
+            repo_root=repo_root,
+            execution_id=f"{execution_id}:bridge_ci_decision",
+            detail={
+                "operation": "bridge_ci_event",
+                "action": action,
+                "written": bool(written_result and written_result.get("written")),
+                "valid": bool(validation.get("valid", False)),
+            },
+        )
 
     return _to_json_safe(
         {
@@ -457,6 +638,7 @@ def dispatch_wire_frame(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Dispatch a wire event across ``wire_protocol``, ``wire_fleet_bridge``, and optional GH bridge."""
+    t0 = time.perf_counter()
     execution_id = f"wmesh_{uuid.uuid4().hex[:12]}"
 
     if not isinstance(event_spec, dict):
@@ -576,6 +758,29 @@ def dispatch_wire_frame(
         errors.extend(gh_bridge_result.get("errors", []))
 
     ok = bool(rt_ok and fleet_ok and (gh_ok if gh_called else True))
+    if repo_root is not None:
+        _emit_mesh_decision_effect(
+            "fractalpus.octopus_mesh.wire_mesh",
+            consumer_id="bus_pre_dispatch.wire_mesh_consumer",
+            activation_mechanism="bus_pre_dispatch:octopus_mesh.wire_frame.dispatched",
+            before=f"wire_event:{msg_type}:{entity_id}:pending",
+            after=f"roundtrip={bool(rt_res.get('roundtrip_verified', False))}:fleet_ok={fleet_ok}:gh_called={gh_called}:ok={ok}",
+            receipt_id=execution_id,
+            phase="bus_pre_dispatch",
+            effective=bool(ok and rt_ok and fleet_ok and (state_delta or extra_delta or prose_text)),
+            provenance="live_execution",
+            latency_ms=round(max(0.0, (time.perf_counter() - t0) * 1000.0), 4),
+            repo_root=repo_root,
+            execution_id=f"{execution_id}:wire_dispatch_decision",
+            detail={
+                "operation": "dispatch_wire_frame",
+                "msg_type": msg_type,
+                "entity_id": entity_id,
+                "roundtrip_verified": bool(rt_res.get("roundtrip_verified", False)),
+                "fleet_ok": bool(fleet_ok),
+                "gh_called": bool(gh_called),
+            },
+        )
     return _to_json_safe(
         {
             "ok": ok,

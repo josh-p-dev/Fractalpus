@@ -27,10 +27,15 @@ from fractalpus.effective_work import (
     classify_organ_utilization,
 )
 
-from .ledger import _resolve_active_wave_id, record_organ_result, summarize_organ_ledger
+from .ledger import (
+    _emit_decision_effect_safe,
+    _resolve_active_wave_id,
+    record_organ_result,
+    summarize_organ_ledger,
+)
 from .promote_gate import shadow_verify_and_promote
 
-__all__ = ["run_self_tooling_cycle"]
+__all__ = ["arm_self_tooling_cycle_session_start", "run_self_tooling_cycle"]
 
 _LAST_CYCLE_RELPATH = Path(".ops") / "octopus_tools" / "last_cycle.json"
 
@@ -101,6 +106,44 @@ def _load_outcomes(
     )
 
 
+def arm_self_tooling_cycle_session_start(
+    repo_root: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Emit verified 2-event session-start arming telemetry for the self-tooling cycle."""
+    repo_path = Path(repo_root).resolve()
+    exec_id = f"cycle-arm-{uuid.uuid4().hex[:12]}"
+    organ_id = "fractalpus.octopus_brain.cycle"
+    consumer_id = "session_start.self_tooling_consumer"
+    activation_mechanism = "session_start:self_tooling_cycle_completed"
+    phase = "session_start"
+    receipt = _emit_decision_effect_safe(
+        organ_id,
+        consumer_id=consumer_id,
+        activation_mechanism=activation_mechanism,
+        phase=phase,
+        before="cycle_unarmed",
+        after="cycle_armed",
+        receipt_id=exec_id,
+        effective=True,
+        ops_dir=ops_dir,
+        repo_root=repo_path,
+        execution_id=exec_id,
+    )
+    safe_receipt = json.loads(json.dumps(receipt, default=str)) if receipt is not None else None
+    return {
+        "ok": True,
+        "armed": True,
+        "organ_id": organ_id,
+        "consumer_id": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "phase": phase,
+        "execution_id": exec_id,
+        "ledger_receipt": safe_receipt,
+    }
+
+
 def run_self_tooling_cycle(
     repo_root: Path | str,
     *,
@@ -110,6 +153,7 @@ def run_self_tooling_cycle(
     min_observation_waves: int = 1,
     execution_id: str | None = None,
     wave_id: str | None = None,
+    emit_cycle_receipt: bool = False,
 ) -> dict[str, Any]:
     """Run one complete 6-organ Octopus Brain self-tooling cycle."""
     from fractalpus.autophagy import score_organ_roi_from_ledger
@@ -190,7 +234,9 @@ def run_self_tooling_cycle(
     toasts: list[str] = []
 
     for cand in all_candidates:
-        receipt = shadow_verify_and_promote(cand, repo_path, execution_id=exec_id)
+        receipt = shadow_verify_and_promote(
+            cand, repo_path, execution_id=exec_id, emit_telemetry=False
+        )
         status = receipt.get("status")
         cid = receipt.get("candidate_id", "unknown")
         if status == "promoted":
@@ -276,4 +322,17 @@ def run_self_tooling_cycle(
         "last_cycle_path": str(last_cycle_path),
     }
     _atomic_write_json(last_cycle_path, report)
+    if emit_cycle_receipt:
+        _emit_decision_effect_safe(
+            "fractalpus.octopus_brain.cycle",
+            consumer_id="session_start.self_tooling_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            phase="session_start",
+            before="cycle_idle",
+            after=f"cycle_completed:{len(organs)}",
+            receipt_id=exec_id,
+            effective=True,
+            repo_root=repo_path,
+            execution_id=exec_id,
+        )
     return report

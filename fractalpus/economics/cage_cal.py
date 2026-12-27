@@ -30,6 +30,7 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.economics.pareto_bandit import (
+    _is_readonly_telemetry_context,
     economics_provenance_scope,
     resolve_economics_provenance,
 )
@@ -87,6 +88,8 @@ def _emit_cage_cal_decision_effect(
             return None
     except Exception:
         pass
+    if _is_readonly_telemetry_context():
+        return None
     resolved_provenance = resolve_economics_provenance(provenance)
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation

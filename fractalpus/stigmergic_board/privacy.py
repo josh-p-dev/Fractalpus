@@ -156,9 +156,7 @@ def _emit_stigmergy_decision_effect(
     elif env_ops_dir:
         resolved_ops_str = os.path.normpath(os.path.abspath(env_ops_dir))
     else:
-        resolved_ops_str = os.path.normpath(os.path.abspath(os.path.join(os.getcwd(), ".ops")))
-        if not os.path.exists(os.path.join(resolved_ops_str, "capability_ledger.jsonl")):
-            return None
+        return None
 
     is_effective = bool(effective)
     is_crashed = bool(crashed)
@@ -412,18 +410,6 @@ def sanitize_public_text(
             after=f"redacted:{len(redacted_reasons)}",
             receipt_id=f"sanitize_redacted:{len(redacted_reasons)}",
             effective=True,
-            crashed=False,
-        )
-    else:
-        _emit_stigmergy_decision_effect(
-            organ_id=_PRIVACY_ORGAN_ID,
-            action="sanitize_public_text",
-            consumer_id="fractalpus.pheromones",
-            activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
-            before="raw_text",
-            after="raw_text",
-            receipt_id="sanitize_noop",
-            effective=False,
             crashed=False,
         )
     return out

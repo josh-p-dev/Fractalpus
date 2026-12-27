@@ -176,6 +176,74 @@ def test_compile_scars_from_astra_report_promotes_p0_and_routes_judgment(tmp_pat
     assert compiler_events[0]["detail"]["graveyard_count"] == 1
 
 
+@pytest.mark.parametrize(("scope", "inside", "mission"), [
+    ("scripts/*.py", "scripts/foo.py", {"wave_index": 57}),
+    ("hooks/**/*.py", "hooks/nested/foo.py", {"active_wave": {"revision": "rev57"}}),
+])
+def test_named_wave_scar_enforces_only_markdown_scope(
+    tmp_path: Path, scope: str, inside: str, mission: dict,
+) -> None:
+    outside = "tests/example.py"
+    code = "subprocess.run(args)\n"
+    head = _init_git_repo_with_origin_main(tmp_path, {inside: code, outside: code})
+    _write_json(tmp_path / ".ops" / "MISSION.json", mission)
+    result = compile_scars_from_astra_report(
+        f"Verdict: FAIL\n1. [P0] Missing creationflags in `{scope}`\n"
+        "Counterexample: `subprocess.run(args)`\n",
+        repo_root=tmp_path, wave_id="release-alpha",
+    )
+    rule, = result["promoted_rules"]
+    assert rule["affected_globs"] == [scope]
+    assert rule["created_wave_index"] == 57
+    checked = evaluate_compiled_scar_rules([outside, inside], repo_root=tmp_path)
+    assert [v["path"] for v in checked["violations"]] == [inside]
+    check = guard_universal_safety._evaluate_compiled_scar_rules_stdlib
+    assert check(tmp_path, [outside], head) is None
+    violation = check(tmp_path, [inside], head)
+    assert violation and f"{inside}:1" in violation
+    _write_json(tmp_path / ".ops" / "MISSION.json", {"revision": 62})
+    assert check(tmp_path, [inside], head) is None
+
+
+@pytest.mark.parametrize("scope", [
+    "../scripts/*.py", "scripts/../*.py", "/abs/*.py", "C:/outside/*.py",
+    "D:/other/**/*.py", "../", "unresolved",
+])
+def test_unresolved_markdown_scope_never_becomes_global(tmp_path: Path, scope: str) -> None:
+    result = compile_scars_from_astra_report(
+        f"Verdict: FAIL\n1. [P0] Missing creationflags\nScope: `{scope}`\n"
+        "Counterexample: `subprocess.run(args)`\n",
+        repo_root=tmp_path,
+    )
+    assert result["promoted_count"] == 0
+    entry, = _read_jsonl(tmp_path / GRAVEYARD_RELPATH)
+    assert entry["rejection_reason"] == "unresolved scope"
+
+
+def test_type_only_imports_are_exempt_in_compiler_and_hook(tmp_path: Path) -> None:
+    files = {
+        "hooks/typed.py": "if TYPE_CHECKING:\n    import fractalpus\n",
+        "hooks/qualified.py": "if typing.TYPE_CHECKING:\n    import fractalpus\n",
+        "hooks/runtime.py": "import fractalpus\n",
+        "hooks/otherwise.py": "if TYPE_CHECKING:\n    pass\nelse:\n    import fractalpus\n",
+    }
+    head = _init_git_repo_with_origin_main(tmp_path, files)
+    compile_scars_from_astra_report(
+        "Verdict: FAIL\n1. [P0] Eager hook import in `hooks/**/*.py`\n"
+        "Counterexample: `import fractalpus`\n",
+        repo_root=tmp_path,
+    )
+    checked = evaluate_compiled_scar_rules(list(files), repo_root=tmp_path)
+    expected = {"hooks/runtime.py": 1, "hooks/otherwise.py": 4}
+    assert {v["path"]: v["line"] for v in checked["violations"]} == expected
+    for path in files:
+        violation = guard_universal_safety._evaluate_compiled_scar_rules_stdlib(tmp_path, [path], head)
+        if path in expected:
+            assert violation and f"{path}:{expected[path]}" in violation
+        else:
+            assert violation is None
+
+
 def test_self_test_gate_rejects_noisy_and_false_positive_rules(tmp_path: Path) -> None:
     noisy_candidates = [
         {
@@ -467,14 +535,30 @@ def test_astra_audit_pr_fail_compiles_scar_and_exits_one(
     assert final_events[0]["detail"]["verdict"] == "FAIL"
 
 
+@pytest.mark.parametrize(("report", "expected"), [
+    ("I skimmed the branch without issuing any decision.\n", "UNKNOWN"),
+    ("Test results\nPASS: unit tests.\n", "UNKNOWN"),
+    ("PASS: unit tests.\n", "UNKNOWN"),
+    ("Test results\nVerdict: PASS\n", "UNKNOWN"),
+    ("Verdict: PASS\n[P0] Lost an update", "FAIL"),
+    ("Verdict: PASS\nP1: 1", "FAIL"),
+    ("Verdict: PASS\nP0: 0, P1: 0, P2: 1", "PASS"),
+])
+def test_astra_audit_gate_requires_explicit_opening_pass(report: str, expected: str) -> None:
+    assert astra_dispatcher.parse_astra_audit_report(report)["verdict"] == expected
+
+
+def test_astra_audit_preserves_recursive_globs() -> None:
+    parsed = astra_dispatcher.parse_astra_audit_report("Verdict: FAIL\n[P1] Broken in pkg/**/*.py")
+    assert parsed["findings"][0]["affected_paths"] == ["pkg/**/*.py"]
+
+
 def test_astra_audit_pr_unknown_verdict_emits_terminal_run_not_effective(
     fake_codex: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo: Path = fake_codex["repo"]
     head_sha: str = fake_codex["head_sha"]
-    fake_codex["set_response"](
-        "I skimmed the branch and noticed some stylistic ideas, without issuing any decision.\n"
-    )
+    fake_codex["set_response"]("Verdict: UNKNOWN\nPASS: unit tests.\n")
 
     rc = astra_cli.main(
         ["audit-pr", "--cwd", str(repo), "--base", "origin/main", "--json"]
@@ -642,6 +726,38 @@ def test_shift_left_astra_gate_decisions_and_config_override(
     _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": False}})
     override_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
     assert override_res["decision"] == "allow", override_res
+
+
+def test_pr_gate_binds_diff_and_receipt_to_explicit_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_SKIP_PRE_PR_GATE", raising=False)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
+    release = _init_git_repo_with_origin_main(tmp_path)
+    _git(tmp_path, "update-ref", "refs/remotes/origin/release", release)
+    head = _commit_and_write_ci_receipt(tmp_path, {"feature.py": "VALUE = 1\n" * 100}, "feature")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", head)
+
+    def gate(args: str) -> dict:
+        return guard_universal_safety.evaluate_command(f"gh pr create {args}", cwd=str(tmp_path))
+
+    assert gate("--title test")["decision"] == "allow"
+    assert gate("--base missing")["decision"] == "deny"
+    for args in ("--base release", "--base=release", "-B release", "-B=release"):
+        result = gate(args)
+        assert result["decision"] == "deny" and "origin/release" in result["reason"]
+    receipt = tmp_path / ".ops" / "pre_pr_receipts" / f"{head}.astra.json"
+    passed = {
+        "head_sha": head, "base_ref": "origin/release", "base_sha": release,
+        "merge_base_sha": release, "verdict": "PASS", "p0_count": 0, "p1_count": 0,
+        "timestamp_utc": "2026-12-26T12:00:00Z",
+    }
+    for field, wrong in (("base_ref", "origin/main"), ("base_sha", head), ("merge_base_sha", head)):
+        _write_json(receipt, {**passed, field: wrong})
+        rejected = gate("--base release")
+        assert rejected["decision"] == "deny" and field in rejected["reason"]
+    _write_json(receipt, passed)
+    assert gate('--base "release"')["decision"] == "allow"
 
 
 def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
@@ -1076,6 +1192,76 @@ def test_bus_shatter_compiles_disjoint_manifest_and_ledger_receipts(
     assert wc_events[0]["state"] == "effective"
 
 
+@pytest.mark.parametrize("scope", ["pkg/a.py", "pkg/a*.py"])
+def test_bus_shatter_publishes_only_scoped_files(
+    tmp_path: Path, scope: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (pkg / "b.py").write_text("b = 2\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    board = tmp_path / "board.json"
+    rc = bus_cmd._dispatch_bus([
+        "shatter", "--repo-root", str(tmp_path), "--scope", scope, "--json",
+        "--out", str(manifest), "--board-plan-out", str(board),
+    ])
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0, report.get("error")
+    lane, = json.loads(manifest.read_bytes())["conversations"]
+    issue, = json.loads(board.read_bytes())["epics"][0]["sub_issues"]
+    assert lane["owned_globs"] == issue["owned_globs"] == ["pkg/a.py"]
+    assert report["micro_lanes"][0]["owned_globs"] == ["pkg/a.py"]
+    brief = Path(lane["brief_file"]).read_text(encoding="utf-8")
+    assert brief == lane["brief_markdown"] == issue["body"]
+    assert "pkg/**" not in brief and "pkg/b.py" not in brief
+
+
+def test_bus_shatter_rejects_unserialized_fallback_import(tmp_path: Path) -> None:
+    from fractalpus.bus.shatter import shatter_wave
+
+    # The compiler resolves this import by unique stem, outside the AST cone graph.
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/lib.py").write_text("def lib(): return 4\n", encoding="utf-8")
+    (tmp_path / "__init__.py").write_text(
+        "import sys\nsys.path.insert(0, 'pkg')\nfrom lib import lib\n", encoding="utf-8"
+    )
+    report = shatter_wave(tmp_path, dry_run=True)
+    assert report["stage2_cone_audit"]["safe_for_parallel_dispatch"] is True
+    assert report["ok"] is False
+    assert "inter-lane import" in report["error"] and "pkg/lib.py" in report["error"]
+
+
+@pytest.mark.parametrize("scope", [None, ["missing.py"]])
+def test_bus_shatter_withholds_both_outputs_on_failure(
+    tmp_path: Path, scope: list[str] | None
+) -> None:
+    from fractalpus.bus.shatter import shatter_wave
+
+    # The barrel and its leaf stay in separate lanes despite the import edge.
+    (tmp_path / "__init__.py").write_text("from .lib import lib\n", encoding="utf-8")
+    (tmp_path / "lib.py").write_text("def lib(): return 4\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    board = tmp_path / "board.json"
+    manifest.write_bytes(b'{"old": "manifest"}\r\n')
+    board.write_bytes(b'{"old": "board"}\r\n')
+    for preview in (True, False):
+        report = shatter_wave(
+            tmp_path, scope=scope, out_manifest=manifest, board_plan_out=board, dry_run=preview,
+        )
+        assert report["ok"] is False
+        if scope is None:
+            assert report["disjoint_verified"] is True
+            assert report["stage2_cone_audit"]["safe_for_parallel_dispatch"] is False
+            assert "safe_for_parallel_dispatch" in report["error"]
+        else:
+            assert "no valid lanes" in report["error"]
+        assert manifest.read_bytes() == b'{"old": "manifest"}\r\n'
+        assert board.read_bytes() == b'{"old": "board"}\r\n'
+        assert not any(report["written_artifacts"].values())
+    assert report["shatter_ledger_receipts"]["wave_compiler"]["final_state"] == "terminal_run"
+
+
 def test_bus_shatter_rejects_path_traversal_fail_closed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1217,6 +1403,68 @@ def test_astra_manifest_mode_preservation_and_rejection(fake_codex: dict) -> Non
     )
     with pytest.raises(ValueError, match="incompatible"):
         astra_cli.dispatch_bus_manifest_to_astra(conflict_manifest, repo_root=repo)
+    assert fake_codex["spawn_count"]() == 1
+
+
+def test_astra_pool_blocks_tracked_reports_before_dispatch(
+    fake_codex: dict, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    repo = fake_codex["repo"]
+    rel = "fractalpus/astra_pool/cli.py"
+    target = repo / rel
+    target.parent.mkdir(parents=True)
+    target.write_text("original", encoding="utf-8")
+    _git(repo, "add", "--", rel)
+    fake_codex["set_response"]("Verdict: PASS\n")
+    mission = dict(slot="audit", mode="audit", cwd=".", prompt="Audit changes", output_path=rel)
+    manifest = tmp_path / "manifest.json"
+    _write_json(manifest, {"missions": [mission]})
+    args = ["run", "--manifest", str(manifest), "--repo-root", str(repo), "--json"]
+    for flags in (["--dry-run"], []):
+        assert astra_cli.main([*args, *flags]) == 1
+        assert "tracked" in json.loads(capsys.readouterr().out)["error"]
+
+    mission["output_path"] = str(target)
+    with pytest.raises(ValueError, match="tracked"):
+        astra_dispatcher.run_astra_pool([astra_dispatcher.AstraMissionSpec(**mission)], repo_root=repo)
+    assert fake_codex["spawn_count"]() == 0
+    assert target.read_text(encoding="utf-8") == "original"
+
+    external = tmp_path / "report.md"
+    mission["output_path"] = str(external)
+    _write_json(manifest, {"missions": [mission]})
+    assert astra_cli.main(args) == 0
+    assert external.read_text(encoding="utf-8") == "Verdict: PASS\n"
+
+
+@pytest.mark.parametrize("mode", ["challenger", "audit", "review", "builder"])
+def test_astra_pool_prerequisite_requires_success_and_applicable_verdict(mode: str) -> None:
+    satisfied = astra_dispatcher._is_dependency_satisfied
+    success = dict(mode=mode, ok=True, exit_code=0)
+    assert satisfied({**success, "verdict": "PASS"})
+    for verdict in ("FAIL", "ERROR", "UNKNOWN"):
+        assert not satisfied({**success, "verdict": verdict})
+    for verdict in ("", None):
+        assert satisfied({**success, "verdict": verdict}) is (mode == "builder")
+    assert not satisfied(dict(mode=mode, ok=True, verdict="PASS"))
+    assert not satisfied(dict(mode=mode, ok=False, exit_code=0, verdict="PASS"))
+    assert not satisfied(dict(mode=mode, ok=True, exit_code=1, verdict="PASS"))
+
+
+def test_astra_pool_failed_challenger_verdict_blocks_dependent(fake_codex: dict) -> None:
+    fake_codex["set_response"]("Verdict: FAIL\n")
+    result = astra_dispatcher.run_astra_pool([
+        astra_dispatcher.AstraMissionSpec(
+            "first", "challenger", ".", "Check the change", owned_globs=["pkg/a.py"],
+        ),
+        astra_dispatcher.AstraMissionSpec(
+            "second", "audit", ".", "Review the change", depends_on=["first"],
+        ),
+    ], repo_root=fake_codex["repo"])
+    first, second = result["missions"]
+    assert first["ok"] is True and first["exit_code"] == 0 and first["verdict"] == "FAIL"
+    assert result["ok"] is False and second["skipped"] is True
+    assert second["error"] == "prerequisite failed: first"
     assert fake_codex["spawn_count"]() == 1
 
 
@@ -1590,35 +1838,21 @@ subprocess.run(["git", "status"])
     out_jsonl = tmp_path / "scars.jsonl"
     rules_out = tmp_path / "compiled_rules.json"
 
-    # Initial harvest creates canonical record ID.
-    init_proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(REPO_ROOT / "scripts" / "scar_harvester.py"),
-            "--input-dir",
-            str(reports_dir),
-            "--out",
-            str(out_jsonl),
-            "--format",
-            "jsonl",
-            "--repo-root",
-            str(tmp_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=_NO_WINDOW,
-    )
-    assert init_proc.returncode == 0, init_proc.stderr or init_proc.stdout
-    initial_rows = _read_jsonl(out_jsonl)
-    assert len(initial_rows) == 1
-    verified_id = initial_rows[0]["id"]
-    assert initial_rows[0]["source_pr"] == "#7"
-
-    # Mark existing record verified.
-    initial_rows[0]["status"] = "verified"
-    out_jsonl.write_text(json.dumps(initial_rows[0]) + "\n", encoding="utf-8")
+    # Prior to title-path extraction, the body supplied no affected paths.
+    verified_id = "cd03f8aeb8ce14d2"
+    prior = {
+        "id": verified_id,
+        "source_pr": "#7",
+        "verdict": "FAIL",
+        "severity": "P0",
+        "title": "Missing creationflags on subprocess.run in `fractalpus/example.py`",
+        "counterexample": 'Counterexample: ```python subprocess.run(["git", "status"]) ```',
+        "expected_behavior": "Use creationflags.",
+        "category": "general",
+        "affected_paths": [],
+        "status": "verified",
+    }
+    out_jsonl.write_text(json.dumps(prior) + "\n", encoding="utf-8")
 
     # Reharvest with --merge-existing --compile-rules: must keep the single verified ID and not re-promote.
     reharvest_proc = subprocess.run(
@@ -1650,3 +1884,82 @@ subprocess.run(["git", "status"])
     assert merged_rows[0]["id"] == verified_id
     assert merged_rows[0]["status"] == "verified"
     assert not rules_out.exists() or not json.loads(rules_out.read_text(encoding="utf-8")).get("rules")
+
+
+def _compile_harvested_receipt(tmp_path: Path, verdict: str, scope: str) -> list[dict]:
+    from scripts.scar_harvester import harvester_main
+
+    receipt = tmp_path / "astra_pr7.md"
+    receipt.write_text(
+        f"Verdict: {verdict}\n\n"
+        f"1. [P1] Missing creationflags on subprocess.run in `{scope}`\n"
+        "This would fail on Windows.\n"
+        'Counterexample:\n```python\nsubprocess.run(["git", "status"])\n```\n',
+        encoding="utf-8",
+    )
+    scars = tmp_path / "scars.jsonl"
+    assert harvester_main([
+        "--input-dir", str(receipt), "--out", str(scars), "--format", "jsonl",
+        "--repo-root", str(tmp_path), "--compile-rules", "--strict",
+    ]) == 0
+    return _read_jsonl(scars)
+
+
+def test_scar_harvester_explicit_pass_beats_would_fail(tmp_path: Path) -> None:
+    rows = _compile_harvested_receipt(tmp_path, "PASS", "fractalpus/example.py")
+    assert [row["verdict"] for row in rows] == ["PASS"]
+    assert not (tmp_path / COMPILED_RULES_RELPATH).exists()
+    assert not (tmp_path / GRAVEYARD_RELPATH).exists()
+
+
+@pytest.mark.parametrize("scope", [
+    "D:/other/fractalpus/example.py", "/other/fractalpus/example.py",
+    "../fractalpus/example.py", "D:/other tree/fractalpus/example.py", "sibling",
+])
+def test_scar_harvester_rejects_external_scope_before_sanitizing(tmp_path: Path, scope: str) -> None:
+    from scripts.scar_harvester import compile_rules_from_records
+
+    if scope == "sibling":
+        scope = (tmp_path.parent / "other/fractalpus/example.py").as_posix()
+    rows = _compile_harvested_receipt(tmp_path, "FAIL", scope)
+    assert [row["affected_paths"] for row in rows] == [[]]
+    assert not (tmp_path / COMPILED_RULES_RELPATH).exists()
+    [event] = _read_jsonl(tmp_path / GRAVEYARD_RELPATH)
+    assert event["rejection_reason"] == "unresolved scope"
+    assert not event["owned_globs"]
+    assert scope not in json.dumps([rows, event])
+    # A later compilation without the original report must also fail closed.
+    replay = compile_rules_from_records(rows, repo_root=tmp_path)
+    assert replay["promoted_count"] == 0
+    assert replay["graveyard_count"] == 1
+
+
+def test_scar_harvester_merge_rechecks_previously_stripped_scope(tmp_path: Path) -> None:
+    from scripts.scar_harvester import harvester_main
+
+    scars = tmp_path / "scars.jsonl"
+    scars.write_text(json.dumps({
+        "id": "af14456aca28bdca", "source_pr": "#8", "verdict": "FAIL",
+        "severity": "P1", "status": "open", "category": "general",
+        "title": "Missing creationflags on subprocess.run in `D:/other/fractalpus/example.py`",
+        "counterexample": 'subprocess.run(["git", "status"])',
+        "expected_behavior": "Use creationflags.",
+        "affected_paths": ["fractalpus/example.py"],
+    }) + "\n", encoding="utf-8")
+    assert harvester_main([
+        "--out", str(scars), "--format", "jsonl", "--repo-root", str(tmp_path),
+        "--compile-rules", "--merge-existing", "--strict",
+    ]) == 0
+    assert not (tmp_path / COMPILED_RULES_RELPATH).exists()
+    [event] = _read_jsonl(tmp_path / GRAVEYARD_RELPATH)
+    assert event["rejection_reason"] == "unresolved scope"
+    assert "D:/other" not in scars.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("scope", ["fractalpus/*.py", "fractalpus/example.py", "hooks/**/*.py"])
+def test_scar_harvester_preserves_local_scope(tmp_path: Path, scope: str) -> None:
+    raw = (tmp_path / scope).as_posix() if "*" not in scope else scope
+    rows = _compile_harvested_receipt(tmp_path, "FAIL", raw)
+    assert [row["affected_paths"] for row in rows] == [[scope]]
+    [rule] = json.loads((tmp_path / COMPILED_RULES_RELPATH).read_text(encoding="utf-8"))["rules"]
+    assert rule["affected_globs"] == [scope]

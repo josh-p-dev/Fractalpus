@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import glob
+from graphlib import CycleError, TopologicalSorter
 import json
 import os
 from pathlib import Path
@@ -18,9 +20,8 @@ from fractalpus.bus import BusCommandSpec
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
-def _atomic_write_json(path: Path, payload: Any) -> str:
-    """Atomically write JSON to ``path`` using a sibling tempfile + ``os.replace``."""
-    target = path.resolve()
+def _stage_json(target: Path, payload: Any) -> Path:
+    """Prepare a complete, durable sibling file before publishing either JSON output."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
@@ -34,14 +35,13 @@ def _atomic_write_json(path: Path, payload: Any) -> str:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    return target.as_posix()
+    return tmp_path
 
 
 def _resolve_wave_id(repo_root: Path, explicit: str = "") -> str:
@@ -133,7 +133,7 @@ def expand_scope_globs(
                 raw_tokens.append(cleaned)
 
     if not raw_tokens:
-        return None
+        return []
 
     root = Path(repo_root).resolve()
     matched: set[str] = set()
@@ -173,7 +173,95 @@ def _has_valid_publishable_lanes(report: Mapping[str, Any]) -> bool:
     if not all(isinstance(lane, Mapping) for lane in lanes):
         return False
     lane_count = int(report.get("lane_count") or 0)
-    return lane_count > 0
+    return lane_count == len(lanes)
+
+
+def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
+    """File disjointness alone doesn't prove independently dispatchable lanes."""
+    from fractalpus.architect.wave_compiler import _extract_regex_import_edges
+
+    audit = report.get("stage2_cone_audit") or {}
+    if audit.get("safe_for_parallel_dispatch") is not True:
+        detail = audit.get("error") or "unresolved cross-lane symbol edges or ownership overlap"
+        return f"safe_for_parallel_dispatch is not True: {detail}"
+    if audit.get("high_risk_pairs") or audit.get("conflict_pairs"):
+        return "Conflict cone audit reported conflicting lanes despite a safe verdict"
+
+    # The compiler also finds imports via a polyglot fallback outside the cone graph.
+    lanes = report["bus_launch_manifest"]["conversations"]
+    deps = {lane["slot"]: lane["depends_on"] for lane in lanes}
+    if len(deps) != len(lanes) or any(dep not in deps for ds in deps.values() for dep in ds):
+        return "Duplicate lane slot or unknown dependency"
+    try:
+        order = TopologicalSorter(deps).static_order()
+        predecessors: dict[str, set[str]] = {}
+        for slot in order:
+            predecessors[slot] = set(deps[slot])
+            for dep in deps[slot]:
+                predecessors[slot].update(predecessors[dep])
+    except CycleError:
+        return "Cyclic lane dependencies cannot serialize imports"
+    if len(lanes) > 1 and report["stage2_contention"]["ast_edge_count"]:
+        owner = {file: lane["slot"] for lane in lanes for file in lane["files"]}
+        for src, dst in sorted(_extract_regex_import_edges(root, sorted(owner))):
+            if owner[src] != owner[dst] and owner[dst] not in predecessors[owner[src]]:
+                return f"Unserialized inter-lane import: {src} ({owner[src]}) imports {dst} ({owner[dst]})"
+    return ""
+
+
+def _constrain_scope(report: dict[str, Any], target_files: Sequence[str]) -> None:
+    """Replace directory compression with the concrete scoped files on every surface."""
+    from fractalpus.architect.wave_compiler import _render_lane_brief
+
+    allowed = set(target_files)
+    lanes = {
+        lane["slot"]: lane
+        for lane in report["stage0_strangler_lanes"] + report["micro_lanes"]
+    }
+    for lane in lanes.values():
+        files = lane["files"]
+        if not files or not allowed.issuperset(files) or any(map(glob.has_magic, files)):
+            raise ValueError(f"Cannot express exact scoped ownership for {lane['slot']}")
+        lane["owned_globs"] = list(files)
+        lane["brief_markdown"] = _render_lane_brief(
+            lane, epic_description=report["epic_description"], epic_issue=report["epic_issue"],
+        )
+    for conversation in report["bus_launch_manifest"]["conversations"]:
+        lane = lanes[conversation["slot"]]
+        conversation.update(owned_globs=lane["owned_globs"], brief_markdown=lane["brief_markdown"])
+    for epic in report["board_apply_plan"]["epics"]:
+        for issue in epic["sub_issues"]:
+            lane = lanes[issue["key"]]
+            issue.update(owned_globs=lane["owned_globs"], body=lane["brief_markdown"])
+
+
+def _publish_wave(
+    report: dict[str, Any], briefs_dir: Path, board_plan_out: str | Path | None,
+    out_manifest: str | Path | None,
+) -> None:
+    from fractalpus.architect.wave_compiler import _atomic_write_text
+
+    written = report["written_artifacts"]
+    staged: dict[Path, tuple[str, Path]] = {}
+    with ExitStack() as cleanup:
+        for key, path in (("board_apply_plan", board_plan_out), ("bus_launch_manifest", out_manifest)):
+            if path is None:
+                continue
+            target = Path(path).resolve()
+            if target in staged or target.is_dir():
+                raise ValueError(f"Expected distinct output files, got {target}")
+            tmp = _stage_json(target, report[key])
+            cleanup.callback(tmp.unlink, missing_ok=True)
+            staged[target] = (key, tmp)
+
+        briefs_dir.mkdir(mode=0o700)
+        for lane in report["bus_launch_manifest"]["conversations"]:
+            Path(lane["output_dir"]).mkdir(parents=True)
+            brief = _atomic_write_text(Path(lane["brief_file"]), lane["brief_markdown"])
+            written["briefs"].append(brief)
+        for target, (key, tmp) in staged.items():
+            os.replace(tmp, target)
+            written[f"{key}_out"] = target.as_posix()
 
 
 def _emit_shatter_ledger_receipts(
@@ -347,6 +435,8 @@ def shatter_wave(
     root = Path(repo_root).resolve()
     resolved_wave_id = _resolve_wave_id(root, wave_id)
     target_files = expand_scope_globs(root, scope)
+    # Plan paths without letting the compiler write briefs or JSON before validation.
+    briefs_dir = None if dry_run else Path(tempfile.gettempdir()) / f"shatter-{uuid.uuid4().hex}"
 
     report = compile_parallel_wave(
         root,
@@ -356,9 +446,8 @@ def shatter_wave(
         parent_cid=parent_cid,
         granularity=granularity,
         budget_tokens=budget_tokens,
-        board_plan_out=board_plan_out,
-        bus_manifest_out=None,
-        dry_run=dry_run,
+        briefs_dir=briefs_dir,
+        dry_run=True,
         include_tests=include_tests,
         emit_ledger=False,
     )
@@ -369,6 +458,7 @@ def shatter_wave(
     metadata = manifest.setdefault("metadata", {})
     metadata["wave_id"] = resolved_wave_id
     report["wave_id"] = resolved_wave_id
+    report["dry_run"] = dry_run
 
     compile_succeeded = (
         report.get("ok") is True
@@ -379,6 +469,9 @@ def shatter_wave(
         report["ok"] = False
         if not report.get("error"):
             reasons: list[str] = []
+            audit = report.get("stage2_cone_audit") or {}
+            if audit.get("safe_for_parallel_dispatch") is False:
+                reasons.append(_dispatch_error(root, report))
             if report.get("disjoint_verified") is not True:
                 reasons.append("disjoint_verified is not True")
             if not _has_valid_publishable_lanes(report):
@@ -386,13 +479,15 @@ def shatter_wave(
             if not reasons:
                 reasons.append("wave compilation failed (ok=False)")
             report["error"] = "; ".join(reasons)
-
-    if out_manifest is not None and not dry_run and compile_succeeded:
-        written = report.setdefault("written_artifacts", {})
-        written["bus_launch_manifest_out"] = _atomic_write_json(
-            Path(out_manifest),
-            manifest,
-        )
+    else:
+        if target_files is not None:
+            _constrain_scope(report, target_files)
+        error = _dispatch_error(root, report)
+        if error:
+            report.update(ok=False, error=error)
+            compile_succeeded = False
+        elif briefs_dir is not None:
+            _publish_wave(report, briefs_dir, board_plan_out, out_manifest)
 
     if emit_ledger and not dry_run:
         report["shatter_ledger_receipts"] = _emit_shatter_ledger_receipts(
@@ -523,6 +618,8 @@ def cmd_shatter(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=False))
     else:
         print(format_wave_compile_summary(report))
+        if report.get("error"):
+            print(f"error: {report['error']}", file=sys.stderr)
         written = report.get("written_artifacts") if isinstance(report.get("written_artifacts"), Mapping) else {}
         manifest_out = written.get("bus_launch_manifest_out")
         if manifest_out:

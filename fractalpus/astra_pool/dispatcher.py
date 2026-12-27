@@ -29,6 +29,7 @@ from fractalpus.smartscripts import recorder
 from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
 
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+_VERDICT_MODES = {"challenger", "audit", "review"}
 
 
 def _default_model() -> str:
@@ -65,13 +66,15 @@ def resolve_active_wave_id(repo_root: Path | None = None, explicit: str = "") ->
     return "rev57"
 
 
+_OPENING_PASS = re.compile(r"^(?:#+\s*)?verdict\s*:\s*pass\.?$", re.I)
+_VERDICT_HEADER = re.compile(r"^[ \t#*_-]*verdict\s*[:\-–—]", re.I | re.M)
 _VERDICT = re.compile(
-    r"^(?:verdict\s*[:\-–—]\s*)?(pass|fail|block\s+merge|approve)\b"
+    r"^(?:verdict\s*[:\-–—]\s*)?(pass|fail|block\s+merge|unknown|error)\b"
     r"(?=\s*(?:$|[.:,!\-–—(]))", re.I,
 )
 _SUMMARY = re.compile(r"\b(P[012])\s*[:=]\s*(\d+)\b|\b(\d+)\s+(P[012])\b", re.I)
 _SEVERITY = re.compile(r"^\[?(P[012])\b\]?\s*[:\-–—]?\s*(.*)", re.I)
-_PATH = re.compile(r"(?<![\w./])(?:[\w.-]+/)*[\w.-]+\.[a-zA-Z]\w*(?=[:#\s,;|)\]]|$)")
+_PATH = re.compile(r"(?<![\w./])(?:[\w.*?-]+/)*[\w.*?-]+\.[a-zA-Z]\w*(?=[:#\s,;|)\]]|$)")
 
 
 def _finding(severity: str, lines: list[str]) -> dict[str, Any]:
@@ -89,6 +92,9 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
     """Count each structured finding once, using explicit totals as lower bounds."""
     totals = dict.fromkeys(("P0", "P1", "P2"), 0)
     findings = []
+    # A test result in the body must never authorize a PR or dependent job.
+    opening = report_text.lstrip().partition("\n")[0].strip()
+    opening_pass = _OPENING_PASS.fullmatch(opening.replace("**", "").replace("__", ""))
     verdicts = set()
     severity = ""
     body: list[str] = []
@@ -109,7 +115,8 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
             continue
         heading = line.startswith("#")
         line = re.sub(r"^(?:#+\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
-        line = line.replace("**", "").replace("__", "").replace("`", "").strip()
+        line = re.sub(r"(?<![/\\])\*\*(?![/\\])", "", line)
+        line = line.replace("__", "").replace("`", "").strip()
         verdict = _VERDICT.match(line)
         if verdict:
             verdicts.add(verdict[1].upper())
@@ -139,9 +146,9 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
 
     for key in totals:
         totals[key] = max(totals[key], sum(f["severity"] == key for f in findings))
-    if exit_code or totals["P0"] or totals["P1"] or verdicts - {"PASS", "APPROVE"}:
+    if exit_code or totals["P0"] or totals["P1"] or verdicts - {"PASS", "UNKNOWN", "ERROR"}:
         verdict = "FAIL"
-    elif verdicts:
+    elif opening_pass and verdicts == {"PASS"}:
         verdict = "PASS"
     else:
         verdict = "UNKNOWN"
@@ -281,10 +288,31 @@ def _physical(cwd: Path, pattern: str = "") -> str:
     return "/".join(["fs", escape(prefix.resolve().as_posix()), *parts]).casefold()
 
 
+def validate_output_path(m: AstraMissionSpec, root: Path) -> Path:
+    """Check the destination's Git index, even for missing files or another checkout."""
+    output = (root / (m.output_path or f".ops/astra_pool/{m.slot}.md")).resolve()
+    for checkout in output.parents:
+        if not (checkout / ".git").exists():
+            continue
+        relative = output.relative_to(checkout).as_posix()
+        literal = ":(literal,icase)" if os.name == "nt" else ":(literal)"
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files", "-z", "--", literal + relative], cwd=checkout,
+                capture_output=True, timeout=15, check=True, creationflags=_WIN32_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"{m.slot}: cannot verify output_path against Git index: {output}") from exc
+        if proc.stdout:
+            raise ValueError(f"{m.slot}: output_path targets a Git-tracked file: {output}")
+    return output
+
+
 def _plan(
     missions: Sequence[AstraMissionSpec], root: Path, portable: ModuleType,
 ) -> list[AstraMissionSpec]:
     validate_disjoint_missions(missions)
+    prerequisites = {dep.strip().casefold() for m in missions for dep in m.depends_on}
     outputs = {(root / ".ops/capability_ledger.jsonl").resolve()}
     claims = [("<ledger>", _physical(root / ".ops/capability_ledger.jsonl"))]
     planned = []
@@ -302,7 +330,7 @@ def _plan(
         cwd = (root / m.cwd).resolve()
         if not cwd.is_dir():
             raise ValueError(f"{m.slot}: missing working directory {cwd}")
-        output = (root / (m.output_path or f".ops/astra_pool/{m.slot}.md")).resolve()
+        output = validate_output_path(m, root)
         if output.is_dir() or any(output.is_relative_to(p) or p.is_relative_to(output) for p in outputs):
             raise ValueError(f"{m.slot}: conflicting output path {output}")
         outputs.add(output)
@@ -310,6 +338,8 @@ def _plan(
         for pattern in m.owned_globs:
             _claim(claims, m.slot, _physical(cwd, pattern.strip()))
         prompt = m.prompt
+        if m.mode in _VERDICT_MODES and m.slot.casefold() in prerequisites:
+            prompt += "\n\nStart the report with Verdict: PASS or Verdict: FAIL on its own line."
         if m.owned_globs:
             scope = ", ".join(m.owned_globs)
             prompt = f"Owned paths: {scope}. Never edit outside this scope.\n\n{prompt}"
@@ -468,7 +498,7 @@ def _run_one(
             result.setdefault("error", str(exc))
     elif text:
         verdict = parse_astra_audit_report(text)["verdict"]
-        if verdict != "UNKNOWN":
+        if verdict != "UNKNOWN" or _VERDICT_HEADER.search(text):
             result["verdict"] = verdict
     result["ok"] = "error" not in result
     effective = result["ok"] and (not audit or result.get("verdict") in ("PASS", "FAIL"))
@@ -477,11 +507,12 @@ def _run_one(
 
 
 def _is_dependency_satisfied(dep_result: Mapping[str, Any]) -> bool:
-    if not dep_result.get("ok") or dep_result.get("exit_code", 0) != 0:
+    if dep_result.get("ok") is not True or dep_result.get("exit_code") != 0:
         return False
-    if dep_result.get("mode") in ("audit", "review"):
-        return dep_result.get("verdict") not in ("FAIL", "BLOCK MERGE")
-    return True
+    verdict = dep_result.get("verdict")
+    if dep_result.get("mode") in _VERDICT_MODES:
+        return verdict == "PASS"
+    return verdict in (None, "", "PASS")
 
 
 def run_astra_pool(

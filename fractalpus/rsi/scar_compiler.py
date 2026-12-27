@@ -93,10 +93,12 @@ _LINE_COL = re.compile(r"[:#]L?\d+(?:[-:]\d+)?(?:,\d+(?:[-:]\d+)?)*$")
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _WAVE_INDEX_RE = re.compile(r"(?:rev|wave)[_-]?(\d+)", re.I)
 _PATH = re.compile(
-    r"(?<![\w.:/\\-])(?:[A-Za-z]:[/\\]|/|\./)?(?:[\w.-]+[/\\])*[\w.-]+\."
-    r"(?:" + "|".join(_LANGUAGES) + r"|md|jsonl?|ya?ml|toml|txt|sql|go|cpp|c|h)\b",
+    r"(?<![\w.:/\\*?\[\]-])(?:[A-Za-z]:)?[/\\]*(?:[\w.*?\[\]!-]+[/\\]+)*"
+    r"(?:[\w.*?\[\]!-]+\.(?:" + "|".join(_LANGUAGES) + r"|md|jsonl?|ya?ml|toml|txt|sql|go|cpp|c|h)\b"
+    r"|(?<=[/\\])[\w.*?\[\]!-]*[*?][\w.*?\[\]!-]*)",
     re.I,
 )
+_SCOPE_LABEL = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:scope|affected[ _](?:paths?|globs?|files?))\s*[:=]")
 _VERDICT = re.compile(
     r"^(?:#{1,6}\s*)?(?:[-*>]\s*)?(?:\[[^]\n]+\]\s*)?"
     r"(?:(?:overall\s+)?verdict\s*[:=-]?\s*)?\[?(FAIL|PASS)\b(?![- ]?1\b)",
@@ -189,7 +191,8 @@ def parse_astra_findings(
         findings.append(item)
 
     for line in _FENCE.sub(stash, text).splitlines():
-        clean = line.strip().replace("**", "")
+        # A recursive path component is not Markdown emphasis.
+        clean = re.sub(r"(?<![/\\])\*\*(?![/\\])", "", line.strip())
         group = _SECTION.match(clean)
         item = _ITEM.match(clean)
         sub = _SUBITEM.match(clean) if section else None
@@ -371,11 +374,44 @@ def _infer_pattern(code: str, context: str, language: str) -> str:
     return ""
 
 
-def _derive_wave_index(wave_id: str, explicit: int = 0) -> int:
+# Keep in sync with the standalone, stdlib-only pre-PR hook.
+def _parse_wave_index_value(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        if value.strip().isdecimal():
+            return int(value)
+        match = _WAVE_INDEX_RE.search(value.strip())
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _resolve_current_wave_index(repo_root: Path) -> int | None:
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    try:
+        data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    active_wave = data.get("active_wave")
+    active = active_wave if isinstance(active_wave, dict) else {}
+    for key in ("wave_index", "revision", "wave"):
+        for source in (active, data):
+            idx = _parse_wave_index_value(source.get(key))
+            if idx is not None:
+                return idx
+    return None
+
+
+def _derive_wave_index(wave_id: str, explicit: int, repo_root: Path | None) -> int:
     if explicit:
         return int(explicit)
-    match = _WAVE_INDEX_RE.search(wave_id or "")
-    return int(match.group(1)) if match else 0
+    idx = _parse_wave_index_value(wave_id)
+    if idx is None and repo_root is not None:
+        idx = _resolve_current_wave_index(repo_root)
+    return idx or 0
 
 
 def _collapse_posix_parts(rest: str) -> list[str] | None:
@@ -400,12 +436,12 @@ def _normalize_single_glob(raw: Any, repo_root: Path | None = None) -> str | Non
     )
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if not cleaned:
+    if not cleaned or ".." in cleaned.split("/"):
         return None
     is_win_abs = bool(_WIN_ABS_RE.match(cleaned))
     is_posix_abs = cleaned.startswith("/")
     if is_win_abs or is_posix_abs:
-        if repo_root is None:
+        if repo_root is None or any(char in cleaned for char in "*?["):
             return None
         root_resolved = Path(repo_root).resolve(strict=False)
         root_posix = root_resolved.as_posix().rstrip("/")
@@ -442,7 +478,7 @@ def _normalize_single_glob(raw: Any, repo_root: Path | None = None) -> str | Non
         if not rel_str or rel_str == "." or ".." in rel_str.split("/"):
             return None
         return rel_str
-    if ":" in cleaned or ".." in cleaned.split("/"):
+    if ":" in cleaned:
         return None
     return cleaned
 
@@ -450,7 +486,7 @@ def _normalize_single_glob(raw: Any, repo_root: Path | None = None) -> str | Non
 def _globs_with_status(
     finding: Mapping[str, Any], repo_root: Path | None = None
 ) -> tuple[list[str], bool]:
-    paths = finding.get("affected_globs", finding.get("affected_paths")) or []
+    paths = finding.get("affected_globs") or finding.get("affected_paths") or []
     if isinstance(paths, str):
         paths = [paths]
     result: list[str] = []
@@ -473,13 +509,22 @@ def _globs(finding: Mapping[str, Any], repo_root: Path | None = None) -> list[st
 def _resolve_finding_scope(
     finding: Mapping[str, Any], repo_root: Path | None = None
 ) -> tuple[list[str], bool]:
-    if finding.get("affected_globs", finding.get("affected_paths")):
-        return _globs_with_status(finding, repo_root=repo_root)
     title = str(finding.get("title") or "")
     reason = str(finding.get("reason") or finding.get("description") or "")
-    inferred = _paths(f"{title}\n{reason}")
+    # The harvester redacts out-of-repository paths before persisting findings.
+    if any("<REDACTED_PATH>" in value for value in (title, reason, str(finding.get("counterexample")))):
+        return [], False
+    if finding.get("affected_globs") or finding.get("affected_paths"):
+        return _globs_with_status(finding, repo_root=repo_root)
+    context = _FENCE.sub("", f"{title}\n{reason}")
+    inferred = _paths(context)
     if inferred:
         return _globs_with_status({"affected_paths": inferred}, repo_root=repo_root)
+    # Unrecognized scope must never become an unrestricted rule.
+    if _SCOPE_LABEL.search(context) or any(
+        "/" in token or "\\" in token for token in _INLINE.findall(context) if not _CALL.search(token)
+    ):
+        return [], False
     return [], True
 
 
@@ -552,7 +597,7 @@ def synthesize_candidate_rule(
         paths = ["hooks/**"]
     raw_wave_idx = finding.get("created_wave_index")
     effective_wave_index = (
-        int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index)
+        int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index, repo_root)
     )
     identity = _digest(language, kind, pattern, severity, paths, source_pr)
     return CompiledScarRule(

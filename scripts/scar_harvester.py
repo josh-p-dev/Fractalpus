@@ -250,7 +250,30 @@ def _clean_text(text: str) -> str:
     return text
 
 
+def _explicit_verdict(text: str) -> str | None:
+    """Read a labeled report verdict before considering incidental words in prose."""
+    fence = ""
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip()
+        if fence:
+            if line.startswith(fence):
+                fence = ""
+            continue
+        if line.startswith(("```", "~~~")):
+            fence = line[:3]
+            continue
+        match = re.match(
+            r"^[#>\s*-]*(?:\[[^]]+\]\s*)?(?:overall\s+)?verdict\s*[:=-]\s*\[?(PASS|FAIL|NOT ASSESSED)\b",
+            line.replace("**", "").replace("`", ""), re.IGNORECASE,
+        )
+        if match:
+            return match[1].upper()
+    return None
+
+
 def _detect_verdict(text: str) -> str:
+    if explicit := _explicit_verdict(text):
+        return explicit
     head = "\n".join(text.splitlines()[:10]).upper()
     if "NOT ASSESSED" in head:
         return "NOT ASSESSED"
@@ -310,10 +333,33 @@ def _default_expected(title: str) -> str:
     return f"Fail closed and satisfy contract for: {_clean_text(title).rstrip('.')}."
 
 
-def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
+def _resolve_receipt_paths(text: str, repo_root: Path | None) -> str:
+    """Resolve original scope before either parser can strip a drive or home prefix."""
+    compiler = _scar_compiler()
+
+    def resolve_path(match: re.Match[str]) -> str:
+        raw = match[1] if match.lastindex else match[0]
+        portable = raw.replace("\\", "/")
+        if not (_DRIVE_PREFIX_RE.match(portable) or portable.startswith("/") or ".." in portable.split("/")):
+            return match[0]
+        resolved = compiler._normalize_single_glob(raw, repo_root=repo_root) or "<REDACTED_PATH>"
+        return f"`{resolved}`" if match.lastindex else resolved
+
+    # Check whole quoted paths first, including paths with spaces or unfamiliar extensions.
+    return compiler._PATH.sub(resolve_path, compiler._INLINE.sub(resolve_path, text))
+
+
+def _read_receipt(path: Path, repo_root: Path | None) -> str:
+    return _resolve_receipt_paths(path.read_text(encoding="utf-8-sig", errors="replace"), repo_root)
+
+
+def parse_receipt_file(path: Path, *, repo_root: Path | None = None) -> list[dict[str, Any]]:
     """Parse a single Astra Pass-1 markdown receipt file into scar records."""
     path = Path(path)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    return _parse_receipt_text(path, _read_receipt(path, repo_root))
+
+
+def _parse_receipt_text(path: Path, text: str) -> list[dict[str, Any]]:
     verdict = _detect_verdict(text)
     if verdict == "NOT ASSESSED":
         return []
@@ -426,6 +472,8 @@ def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
                     if cleaned_loc:
                         paths = [cleaned_loc]
                 title = _split_first_sentence(finding_cell) or finding_cell
+                if "<REDACTED_PATH>" in loc_cell:
+                    finding_cell = f"<REDACTED_PATH> {finding_cell}"
                 records.append(
                     _make_record(source_pr, verdict, sev, title, finding_cell, _default_expected(title), paths)
                 )
@@ -433,7 +481,7 @@ def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
                 continue
 
         if current_sev in VALID_SEVERITIES and stripped and not stripped.startswith(("|", "-", "*", ">", "`")):
-            if _extract_paths(stripped) and not stripped.lower().startswith("note:"):
+            if ("<REDACTED_PATH>" in stripped or _extract_paths(stripped)) and not stripped.lower().startswith("note:"):
                 title = _split_first_sentence(stripped) or stripped
                 title = _clean_text(title)
                 paths = _extract_paths(stripped)
@@ -504,7 +552,7 @@ def dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def merge_records(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge incoming records into existing records, keeping existing status on id collisions."""
+    """Keep the identity and disposition of previously closed findings."""
     merged: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for rec in existing:
@@ -512,6 +560,10 @@ def merge_records(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
         if rid not in merged:
             order.append(rid)
         merged[rid] = dict(rec)
+    closed = {
+        (rec["source_pr"], rec["severity"], _norm_title(rec["title"])): rec
+        for rec in merged.values() if rec.get("status") in {"verified", "fixed"}
+    }
     for rec in incoming:
         rid = rec["id"]
         if rid in merged:
@@ -520,6 +572,16 @@ def merge_records(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
             updated["status"] = preserved_status
             merged[rid] = updated
         else:
+            # Older numbered findings hashed only paths from the body. A title
+            # path entering the hash must not reopen a previously verified scar.
+            if closed:
+                prior = closed.get((rec["source_pr"], rec["severity"], _norm_title(rec["title"])))
+                if prior:
+                    old = set(prior.get("affected_paths") or ())
+                    new = set(rec.get("affected_paths") or ())
+                    title_paths = set(_extract_paths(rec["title"]))
+                    if old < new and new == old | title_paths:
+                        continue
             order.append(rid)
             merged[rid] = dict(rec)
     return [merged[rid] for rid in order]
@@ -571,11 +633,15 @@ def _match_legacy_record(
 
 def _harvest_for_compilation_with_overrides(
     path: Path,
+    *, repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Preserve all legacy records & IDs, while keeping intact code snippets for compilation."""
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = _read_receipt(path, repo_root)
     pr = _detect_source_pr(path, text)
-    legacy = parse_receipt_file(path)
+    explicit = _explicit_verdict(text)
+    if explicit == "NOT ASSESSED":
+        return [], {}
+    legacy = _parse_receipt_text(path, text)
     findings = _scar_compiler().parse_astra_findings(text, source_pr=pr)
     if not findings:
         return legacy, {}
@@ -585,7 +651,8 @@ def _harvest_for_compilation_with_overrides(
     matched_indices: set[int] = set()
 
     for finding in findings:
-        if finding["verdict"] == "UNKNOWN":
+        verdict = explicit or finding["verdict"]
+        if verdict == "UNKNOWN":
             continue
         title = finding["title"]
         raw_example = _sanitize_text(finding["counterexample"] or title)
@@ -593,13 +660,15 @@ def _harvest_for_compilation_with_overrides(
         if matched is not None:
             compile_overrides[matched["id"]] = {
                 **matched,
+                "verdict": verdict,
+                "affected_paths": finding["affected_paths"] or matched["affected_paths"],
                 "counterexample": raw_example,
                 "reason": _sanitize_text(finding.get("reason") or matched["title"]),
                 **({"language": finding["language"]} if "language" in finding else {}),
             }
             continue
         rec = _make_record(
-            pr, finding["verdict"], finding["severity"], title, raw_example,
+            pr, verdict, finding["severity"], title, raw_example,
             _default_expected(title), finding["affected_paths"],
         )
         # Preserve raw Python indentation for AST compilation while keeping a stable canonical ID.
@@ -622,6 +691,7 @@ def _harvest_for_compilation(path: Path) -> list[dict[str, Any]]:
 
 def _harvest_dirs_with_overrides(
     input_dirs: list[Path], min_severity: str = "P2", *, for_compilation: bool = False,
+    repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     threshold = SEVERITY_RANK.get(min_severity.upper(), 2)
     collected: list[dict[str, Any]] = []
@@ -638,27 +708,28 @@ def _harvest_dirs_with_overrides(
             )
         for md_file in files:
             if for_compilation:
-                recs, file_overrides = _harvest_for_compilation_with_overrides(md_file)
+                recs, file_overrides = _harvest_for_compilation_with_overrides(md_file, repo_root=repo_root)
                 collected.extend(recs)
                 overrides.update(file_overrides)
             else:
-                collected.extend(parse_receipt_file(md_file))
+                collected.extend(parse_receipt_file(md_file, repo_root=repo_root))
     filtered = [r for r in collected if SEVERITY_RANK.get(r["severity"], 99) <= threshold]
     return dedupe_records(filtered), overrides
 
 
 def harvest_dirs(
     input_dirs: list[Path], min_severity: str = "P2", *, for_compilation: bool = False,
+    repo_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Parse all markdown receipt files in ``input_dirs`` and filter by ``min_severity``."""
     records, _ = _harvest_dirs_with_overrides(
-        input_dirs, min_severity=min_severity, for_compilation=for_compilation,
+        input_dirs, min_severity=min_severity, for_compilation=for_compilation, repo_root=repo_root,
     )
     return records
 
 
 def _scar_compiler():
-    """Load only for opt-in compilation, including direct scripts/ invocations."""
+    """Load the shared scope parser and compiler, including direct scripts/ invocations."""
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -1074,12 +1145,22 @@ def harvester_main(argv: list[str] | None = None) -> int:
 
     input_dirs = [Path(d) for d in args.input_dir]
     incoming, compile_overrides = _harvest_dirs_with_overrides(
-        input_dirs, min_severity=args.min_severity, for_compilation=args.compile_rules,
+        input_dirs, min_severity=args.min_severity, for_compilation=args.compile_rules, repo_root=args.repo_root,
     )
     out_path = Path(args.out)
 
     if args.merge_existing and out_path.exists():
         existing = _load_existing(out_path, args.fmt)
+        for rec in existing:
+            if not isinstance(rec, dict):
+                continue  # Let strict schema validation report malformed rows.
+            # Old harvests may have stripped an external prefix from affected_paths
+            # while retaining the original location in the finding text.
+            for key in ("title", "counterexample", "expected_behavior"):
+                if isinstance(rec.get(key), str):
+                    rec[key] = _resolve_receipt_paths(rec[key], args.repo_root)
+            if any("<REDACTED_PATH>" in str(rec.get(key)) for key in ("title", "counterexample")):
+                rec["affected_paths"] = []
         if args.strict:
             for idx, rec in enumerate(existing):
                 errs = validate_record(rec)

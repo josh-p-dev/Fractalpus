@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _HOOKS_DIR = Path(__file__).resolve().parent
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -758,6 +758,28 @@ def _is_gh_pr_create_args(args: list[str]) -> bool:
     return False
 
 
+def _gh_pr_base(args: list[str]) -> str | None:
+    """Read a literal PR target, ignoring flag-like text in titles and bodies."""
+    target = None
+    tokens = iter(args)
+    for token in tokens:
+        flag, equals, value = _strip_outer_quotes(token).partition("=")
+        if flag == "--":
+            break
+        if flag in ("-B", "--base"):
+            ref = _strip_outer_quotes(value if equals else next(tokens, ""))
+            if not ref or ref.startswith("-") or target is not None:
+                raise ValueError("Missing or ambiguous PR base")
+            target = ref
+        elif not equals and flag in (
+            *_GH_VALUE_FLAGS, "-t", "--title", "-b", "--body", "-F", "--body-file",
+            "-H", "--head", "-a", "--assignee", "-l", "--label", "-m", "--milestone",
+            "-p", "--project", "-r", "--reviewer", "-T", "--template", "--recover",
+        ):
+            next(tokens, None)
+    return target
+
+
 def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
     """Return True if any candidate path holds a valid passing receipt for `head_sha`."""
     for path in paths:
@@ -796,6 +818,8 @@ def _parse_wave_index_value(value: Any) -> int | None:
     if type(value) is int:
         return value
     if isinstance(value, str):
+        if value.strip().isdecimal():
+            return int(value)
         match = _WAVE_INDEX_RE.search(value.strip())
         if match:
             return int(match.group(1))
@@ -811,18 +835,12 @@ def _resolve_current_wave_index(repo_root: Path) -> int | None:
     if not isinstance(data, dict):
         return None
     active_wave = data.get("active_wave")
-    if isinstance(active_wave, dict) and type(active_wave.get("wave_index")) is int:
-        return active_wave["wave_index"]
-    if type(data.get("wave_index")) is int:
-        return data["wave_index"]
-    candidates = []
-    if isinstance(active_wave, dict):
-        candidates.append(active_wave.get("wave"))
-    candidates.append(data.get("wave"))
-    for cand in candidates:
-        idx = _parse_wave_index_value(cand)
-        if idx is not None:
-            return idx
+    active = active_wave if isinstance(active_wave, dict) else {}
+    for key in ("wave_index", "revision", "wave"):
+        for source in (active, data):
+            idx = _parse_wave_index_value(source.get(key))
+            if idx is not None:
+                return idx
     return None
 
 
@@ -884,7 +902,13 @@ def _scar_eager_import(node: ast.AST, module: str) -> int | None:
     elif isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").split(".")[0] == module:
         return node.lineno
     children = ast.iter_child_nodes(node)
-    if isinstance(node, ast.Try):
+    if isinstance(node, ast.If) and (
+        isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+        or isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
+        and isinstance(node.test.value, ast.Name) and node.test.value.id == "typing"
+    ):
+        children = iter(node.orelse)
+    elif isinstance(node, ast.Try):
         for handler in node.handlers:
             types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
             if any(
@@ -1035,7 +1059,15 @@ def _evaluate_compiled_scar_rules_stdlib(
 _DOC_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico")
 
 
-def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool, set[str]]:
+class _PrBase(NamedTuple):
+    ref: str
+    sha: str
+    merge_sha: str
+
+
+def _resolve_pre_pr_diff_stats(
+    resolved_cwd: str, target: str | None = None, head: str = "HEAD",
+) -> tuple[list[str], int, _PrBase | None]:
     """Distinguish a repository without a base from a failed diff."""
     def git(*args: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
@@ -1043,33 +1075,36 @@ def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool,
             check=False, creationflags=_WIN32_NO_WINDOW,
         )
 
-    base = ""
-    base_sha = ""
-    for candidate in ("origin/main", "main", "origin/master", "master", "HEAD~1"):
+    if target is not None:
+        git("check-ref-format", f"refs/heads/{target}").check_returncode()
+        candidates = (
+            (f"origin/{target}", f"refs/remotes/origin/{target}"),
+            (target, f"refs/heads/{target}"),
+        )
+    else:
+        candidates = tuple((ref, ref) for ref in ("origin/main", "main", "origin/master", "master", "HEAD~1"))
+    for base, candidate in candidates:
         probe = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
         if probe.returncode == 0:
-            base = candidate
             base_sha = probe.stdout.decode("utf-8", "replace").strip().lower()
             break
         if probe.returncode != 1:
             probe.check_returncode()
     else:
-        return [], 0, False, set()
+        if target is not None:
+            raise ValueError("Unresolved PR base")
+        return [], 0, None
 
-    mb_proc = git("merge-base", base, "HEAD")
+    mb_proc = git("merge-base", base_sha, head)
+    if target is not None:
+        mb_proc.check_returncode()
     merge_base_sha = (
         mb_proc.stdout.decode("utf-8", "replace").strip().lower()
         if mb_proc.returncode == 0
         else ""
     )
-    expected_base_shas = {
-        sha for sha in (merge_base_sha, base_sha) if _HEX_40_RE.fullmatch(sha)
-    }
-
-    diff = git("diff", "--numstat", "-z", f"{base}...HEAD")
-    if diff.returncode:
-        diff = git("diff", "--numstat", "-z", f"{base}..HEAD")
-        diff.check_returncode()
+    diff = git("diff", "--numstat", "-z", merge_base_sha or base_sha, head)
+    diff.check_returncode()
 
     files: list[str] = []
     code_loc = 0
@@ -1087,11 +1122,11 @@ def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool,
         files.append(path)
         if not path.startswith("docs/") and not path.lower().endswith(_DOC_SUFFIXES):
             code_loc += sum(int(n) for n in (added, deleted) if n != "-")
-    return files, code_loc, True, expected_base_shas
+    return files, code_loc, _PrBase(base, base_sha, merge_base_sha)
 
 
 def _has_valid_shift_left_astra_receipt(
-    paths: list[Path], head_sha: str, expected_base_shas: set[str] | None = None,
+    paths: list[Path], head_sha: str, base: _PrBase | None, *, explicit: bool,
 ) -> tuple[bool, str]:
     detail = "missing"
     for path in paths:
@@ -1111,9 +1146,19 @@ def _has_valid_shift_left_astra_receipt(
         elif not any(isinstance(ts, str) and ts.strip() for ts in (data.get("timestamp_utc"), data.get("timestamp"))):
             detail = "missing timestamp"
         else:
-            if expected_base_shas:
+            if base:
                 rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
                 rec_base = str(data.get("base_sha") or "").strip().lower()
+                if explicit:
+                    if data.get("base_ref") != base.ref:
+                        detail = "mismatched base_ref"
+                        continue
+                    if rec_base != base.sha:
+                        detail = "mismatched base_sha"
+                        continue
+                    if rec_merge_base != base.merge_sha:
+                        detail = "mismatched merge_base_sha"
+                        continue
                 if not rec_merge_base and not rec_base:
                     detail = "missing base_sha"
                     continue
@@ -1121,10 +1166,10 @@ def _has_valid_shift_left_astra_receipt(
                     detail = "empty diff base==HEAD"
                     continue
                 if rec_merge_base:
-                    if rec_merge_base not in expected_base_shas:
+                    if rec_merge_base not in (base.merge_sha, base.sha):
                         detail = "mismatched merge_base_sha"
                         continue
-                elif rec_base not in expected_base_shas:
+                elif rec_base not in (base.merge_sha, base.sha):
                     detail = "mismatched base_sha"
                     continue
             for key in ("p0_count", "p1_count"):
@@ -1275,7 +1320,8 @@ def _check_pre_pr_receipt_guard(
             min_code_loc = 30
 
         try:
-            changed_files, code_loc, _, expected_base_shas = _resolve_pre_pr_diff_stats(resolved_cwd)
+            target = _gh_pr_base(rem[1:])
+            changed_files, code_loc, base = _resolve_pre_pr_diff_stats(resolved_cwd, target, head_sha)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             _log_degraded("pre_pr_diff", exc)
             return f"Blocked: unable to verify pre-PR diff for HEAD {head_sha[:8]} ({type(exc).__name__})."
@@ -1286,13 +1332,13 @@ def _check_pre_pr_receipt_guard(
         if require_astra and code_loc > min_code_loc:
             astra_candidates = [path.with_suffix(".astra.json") for path in candidates]
             valid, detail = _has_valid_shift_left_astra_receipt(
-                astra_candidates, head_sha, expected_base_shas=expected_base_shas,
+                astra_candidates, head_sha, base, explicit=target is not None,
             )
             if not valid:
                 return (
                     f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
                     f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json. Run "
-                    "`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base origin/main --effort high`."
+                    f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
                 )
 
     return None

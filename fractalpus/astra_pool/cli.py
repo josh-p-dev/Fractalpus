@@ -13,6 +13,7 @@ from fractalpus.astra_pool.dispatcher import (
     audit_pr_worktree,
     run_astra_pool,
     validate_disjoint_missions,
+    validate_output_path,
 )
 from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
 
@@ -118,6 +119,8 @@ def dispatch_bus_manifest_to_astra(
     if slot and not specs:
         raise ValueError(f"No mission for slot {slot!r}")
     validate_disjoint_missions(specs)
+    for spec in specs:
+        validate_output_path(spec, root)
     return run_astra_pool(
         specs, repo_root=root, dry_run=dry_run, max_concurrency=max_concurrency,
         wave_id=effective_wave_id,

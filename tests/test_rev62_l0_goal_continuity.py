@@ -1,14 +1,18 @@
 """Behavioral tests for Rev-62 L0 `/goal` session-start continuity & Gemini Carbon High routing."""
 from __future__ import annotations
 
+import contextlib
+import importlib
 import json
 import sys
+import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from fractalpus.bus_cells import conversation_create_cell, role_routing_cell
+from fractalpus.bus_cells import _shared, conversation_create_cell, cs_transport_cell, role_routing_cell
 from fractalpus.capability_discovery import record_capability_event
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +22,22 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import org_bus  # noqa: E402
 import org_bus_supervisor  # noqa: E402
+
+
+@contextlib.contextmanager
+def _org_bus_facade_binding() -> Iterator[None]:
+    prev = _shared.get_org_bus()
+    _shared.set_org_bus_module(org_bus)
+    try:
+        yield
+    finally:
+        _shared.set_org_bus_module(prev)
+
+
+@pytest.fixture(autouse=True)
+def _bind_registered_org_bus_facade() -> Iterator[None]:
+    with _org_bus_facade_binding():
+        yield
 
 
 def _clear_org_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1047,3 +1067,57 @@ def test_manifest_auto_goal_does_not_stick_after_mission_deactivation_on_force_r
     assert len(prompts_sent) == 2
     assert not prompts_sent[1].startswith("/goal ")
     assert "# Plain L0 Shift" in prompts_sent[1]
+
+
+def test_org_bus_facade_fixture_overrides_scripts_org_bus_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    repo = tmp_path / "repo_alias"
+    _write_repo_ops(repo, mission=_sample_rev62_mission())
+
+    # Simulate another test module registering a distinct scripts.org_bus object
+    # in _shared._ORG_BUS_MOD during shard collection.
+    scripts_org_bus = importlib.import_module("scripts.org_bus")
+    distinct_scripts_org_bus = types.ModuleType("scripts.org_bus")
+    distinct_scripts_org_bus.validate_child_model = scripts_org_bus.validate_child_model  # type: ignore[attr-defined]
+    distinct_scripts_org_bus._verify_returned_model = scripts_org_bus._verify_returned_model  # type: ignore[attr-defined]
+    distinct_scripts_org_bus.call_cs = cs_transport_cell.call_cs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scripts.org_bus", distinct_scripts_org_bus)
+    _shared.set_org_bus_module(distinct_scripts_org_bus)
+    assert _shared.get_org_bus() is distinct_scripts_org_bus
+    assert _shared.get_org_bus() is not org_bus
+
+    calls: list[str] = []
+
+    def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(method)
+        if method == "UpdateConversation":
+            return {"ok": True}
+        return {"conversation": {"id": "cid-alias-ok", "model": payload["model"]}}
+
+    def fail_transport(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("cs_transport_cell.call_cs must not be reached")
+
+    monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+    monkeypatch.setattr(cs_transport_cell, "call_cs", fail_transport)
+
+    with _org_bus_facade_binding():
+        assert _shared.get_org_bus() is org_bus
+        conv, used_model = org_bus.create_full_conversation(
+            project_id="proj-rev62-test",
+            title="[L0] Alias Safe",
+            model="gemini-4-carbon-high",
+            tags=["l0"],
+            prompt_text="# L0\nCheck alias isolation.",
+            level="L0",
+            cwd=repo,
+        )
+
+    assert conv["id"] == "cid-alias-ok"
+    assert used_model == "gemini-4-carbon-high"
+    assert calls[0] == "CreateConversation"
+    assert _shared.get_org_bus() is distinct_scripts_org_bus

@@ -385,7 +385,7 @@ class RoleOutcomeEventV1:
     token_cost_usd: float = 0.0
     latency_sec: float = 0.0
     predicted_confidence: float = 0.5
-    utilized_behavior_verified: bool = True
+    utilized_behavior_verified: bool = False
     recorded_utc: str = ""
 
     def __post_init__(self) -> None:
@@ -436,7 +436,7 @@ class RoleOutcomeEventV1:
             token_cost_usd=_as_float(data.get("token_cost_usd"), 0.0),
             latency_sec=_as_float(data.get("latency_sec"), 0.0),
             predicted_confidence=_as_float(data.get("predicted_confidence"), 0.5),
-            utilized_behavior_verified=bool(data.get("utilized_behavior_verified", True)),
+            utilized_behavior_verified=data.get("utilized_behavior_verified") is True,
             recorded_utc=str(data.get("recorded_utc", "")),
         )
 
@@ -465,7 +465,7 @@ class RoleScorecardV1:
     ece_10bin: float = 0.0
     epistemic_uncertainty: float = 1.0
     dylan_importance: float = 0.0
-    utilized_behavior_verified: bool = True
+    utilized_behavior_verified: bool = False
     saturation_flagged: bool = False
     updated_utc: str = ""
 
@@ -521,7 +521,7 @@ class RoleScorecardV1:
             ece_10bin=_as_float(data.get("ece_10bin"), 0.0),
             epistemic_uncertainty=_as_float(data.get("epistemic_uncertainty"), 1.0),
             dylan_importance=_as_float(data.get("dylan_importance"), 0.0),
-            utilized_behavior_verified=bool(data.get("utilized_behavior_verified", True)),
+            utilized_behavior_verified=data.get("utilized_behavior_verified") is True,
             saturation_flagged=bool(data.get("saturation_flagged", False)),
             updated_utc=str(data.get("updated_utc", "")),
         )

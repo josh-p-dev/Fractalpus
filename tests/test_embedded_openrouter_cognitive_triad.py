@@ -118,7 +118,10 @@ def test_openrouter_request_shape_headers_and_models(tmp_path: Path) -> None:
     assert h0["x-title"] == OPENROUTER_TITLE
     assert h0["content-type"] == "application/json"
     assert srv.requests[0]["body"]["model"] == OPENROUTER_DEEPSEEK_V41_1214_MODEL
+    assert "provider" not in srv.requests[0]["body"]
     assert srv.requests[1]["body"]["model"] == OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+    assert srv.requests[1]["body"]["provider"] == {"sort": "throughput"}
+    assert srv.requests[1]["body"]["reasoning"] == {"effort": "none"}
 
 
 def test_mandatory_pre_egress_redaction_before_http(tmp_path: Path) -> None:
@@ -176,6 +179,9 @@ def test_budget_pricing_exact_calculation() -> None:
     assert estimate_openrouter_cost_usd(1_000_000, 0) == pytest.approx(0.02)
     assert estimate_openrouter_cost_usd(0, 1_000_000) == pytest.approx(0.10)
     assert estimate_openrouter_cost_usd(1_000_000, 1_000_000) == pytest.approx(0.12)
+    assert estimate_openrouter_cost_usd(
+        1_000_000, 1_000_000, model="deepseek/deepseek-v4.1-flash-1214:batch"
+    ) == pytest.approx(0.15)
     assert estimate_openrouter_cost_usd(1_000_000, 1_000_000, cache_hit=True) == 0.0
 
 
@@ -235,8 +241,11 @@ def test_micro_agent_tool_call_loop_invokes_s0_callable(tmp_path: Path) -> None:
 
 def test_fail_open_missing_key_and_cognitive_triad_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_FILE", raising=False)
     missing_client = OpenRouterClient(
         secrets_path=tmp_path / "nonexistent_secrets.json",
+        local_config_path=tmp_path / "nonexistent_local.json",
+        allow_registry_fallback=False,
         cache_enabled=False,
         fail_open=True,
     )

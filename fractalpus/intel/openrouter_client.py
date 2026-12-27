@@ -18,12 +18,15 @@ from urllib import request as urllib_request
 from fractalpus.budget.ledger import (
     DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
     OPENROUTER_DEEPSEEK_V41_1214_ALIAS,
+    OPENROUTER_DEEPSEEK_V41_1214_BATCH_INPUT_USD_PER_1M,
     OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
+    OPENROUTER_DEEPSEEK_V41_1214_BATCH_OUTPUT_USD_PER_1M,
     OPENROUTER_DEEPSEEK_V41_1214_CONTEXT_WINDOW,
     OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
     OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M,
+    OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
     OPENROUTER_ENDPOINT,
     BudgetLedger,
     InsufficientBudgetError,
@@ -33,6 +36,7 @@ from fractalpus.budget.ledger import (
 OPENROUTER_REFERER = "https://github.com/josh-p-dev/Fractalpus"
 OPENROUTER_TITLE = "Fractalpus"
 DEFAULT_SECRETS_PATH = Path.home() / ".fractalpus" / "secrets.json"
+DEFAULT_LOCAL_CONFIG_REL_PATH = Path(".ops") / "fractalpus.local.json"
 DEFAULT_CACHE_REL_PATH = Path(".ops") / "cache" / "intel_cache.sqlite"
 DEFAULT_BUDGET_REL_PATH = Path(".ops") / "budget.sqlite"
 
@@ -84,23 +88,98 @@ def _redact_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, An
     return redacted
 
 
-def resolve_openrouter_key(secrets_path: Path | str | None = None) -> str | None:
-    """Resolve OpenRouter API key from env or ~/.fractalpus/secrets.json without logging it."""
+def _read_key_file(path_value: str | Path | None) -> str | None:
+    if not path_value:
+        return None
+    try:
+        p = Path(str(path_value)).expanduser()
+        if not p.is_file():
+            return None
+        raw = p.read_text(encoding="utf-8").strip()
+        return raw or None
+    except OSError:
+        return None
+
+
+def _read_hkcu_env_var(name: str) -> str | None:
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+            value, _reg_type = winreg.QueryValueEx(reg_key, name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except OSError:
+        return None
+    return None
+
+
+def resolve_openrouter_key(
+    secrets_path: Path | str | None = None,
+    *,
+    local_config_path: Path | str | None = DEFAULT_LOCAL_CONFIG_REL_PATH,
+    allow_registry_fallback: bool = True,
+) -> str | None:
+    """Resolve OpenRouter API key (jev_adapter parity) without logging or printing it.
+
+    Order:
+      1. ``OPENROUTER_API_KEY`` env
+      2. ``OPENROUTER_API_KEY_FILE`` env
+      3. ``.ops/fractalpus.local.json`` (``openrouter_key_file`` / ``openrouter_api_key``)
+      4. ``~/.fractalpus/secrets.json`` (``openrouter_api_key`` / ``openrouter_key_file``)
+      5. Windows ``HKCU\\Environment`` registry fallback (``OPENROUTER_API_KEY`` / ``OPENROUTER_API_KEY_FILE``)
+    """
     env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if env_key:
         return env_key
+
+    env_key_file = os.environ.get("OPENROUTER_API_KEY_FILE", "").strip()
+    if env_key_file:
+        from_env_file = _read_key_file(env_key_file)
+        if from_env_file:
+            return from_env_file
+
+    if local_config_path is not None:
+        local_cfg = Path(local_config_path)
+        if local_cfg.is_file():
+            try:
+                cfg_data = json.loads(local_cfg.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cfg_data = None
+            if isinstance(cfg_data, dict):
+                from_local_file = _read_key_file(cfg_data.get("openrouter_key_file"))
+                if from_local_file:
+                    return from_local_file
+                raw_local = cfg_data.get("openrouter_api_key")
+                if isinstance(raw_local, str) and raw_local.strip():
+                    return raw_local.strip()
+
     target = Path(secrets_path) if secrets_path is not None else DEFAULT_SECRETS_PATH
-    if not target.is_file():
-        return None
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw = data.get("openrouter_api_key")
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
+    if target.is_file():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            raw = data.get("openrouter_api_key")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+            from_secret_file = _read_key_file(data.get("openrouter_key_file"))
+            if from_secret_file:
+                return from_secret_file
+
+    if allow_registry_fallback:
+        reg_key = _read_hkcu_env_var("OPENROUTER_API_KEY")
+        if reg_key:
+            return reg_key
+        reg_file = _read_hkcu_env_var("OPENROUTER_API_KEY_FILE")
+        if reg_file:
+            from_reg_file = _read_key_file(reg_file)
+            if from_reg_file:
+                return from_reg_file
+
     return None
 
 
@@ -280,10 +359,13 @@ class OpenRouterClient:
         *,
         api_key: str | None = None,
         secrets_path: Path | str | None = None,
+        local_config_path: Path | str | None = DEFAULT_LOCAL_CONFIG_REL_PATH,
+        allow_registry_fallback: bool = True,
         endpoint: str = OPENROUTER_ENDPOINT,
         default_model: str = OPENROUTER_DEEPSEEK_V41_1214_MODEL,
         fast_model: str = OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
         batch_model: str = OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
+        tee_model: str = OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
         fallback_alias: str = OPENROUTER_DEEPSEEK_V41_1214_ALIAS,
         cache_path: Path | str | None = DEFAULT_CACHE_REL_PATH,
         cache_enabled: bool = True,
@@ -296,10 +378,13 @@ class OpenRouterClient:
     ) -> None:
         self._explicit_api_key = api_key
         self._secrets_path = secrets_path
+        self._local_config_path = local_config_path
+        self._allow_registry_fallback = bool(allow_registry_fallback)
         self.endpoint = endpoint
         self.default_model = default_model
         self.fast_model = fast_model
         self.batch_model = batch_model
+        self.tee_model = tee_model
         self.fallback_alias = fallback_alias
         self.cache_enabled = bool(cache_enabled)
         self.redact_egress = bool(redact_egress)
@@ -316,7 +401,11 @@ class OpenRouterClient:
         if self._explicit_api_key is not None:
             cleaned = self._explicit_api_key.strip()
             return cleaned or None
-        return resolve_openrouter_key(self._secrets_path)
+        return resolve_openrouter_key(
+            self._secrets_path,
+            local_config_path=self._local_config_path,
+            allow_registry_fallback=self._allow_registry_fallback,
+        )
 
     def has_api_key(self) -> bool:
         return self._get_api_key() is not None
@@ -376,6 +465,8 @@ class OpenRouterClient:
         max_tokens: int | None = None,
         response_format: Mapping[str, Any] | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
+        provider: Mapping[str, Any] | None = None,
+        reasoning: Mapping[str, Any] | None = None,
         use_cache: bool | None = None,
     ) -> tuple[IntelResult, dict[str, Any] | None]:
         t0 = time.perf_counter()
@@ -391,6 +482,10 @@ class OpenRouterClient:
             payload["response_format"] = dict(response_format)
         if tools is not None:
             payload["tools"] = [dict(t) for t in tools]
+        if provider is not None:
+            payload["provider"] = dict(provider)
+        if reasoning is not None:
+            payload["reasoning"] = dict(reasoning)
 
         cache_active = self.cache_enabled if use_cache is None else bool(use_cache)
         cache_key: str | None = None
@@ -479,8 +574,8 @@ class OpenRouterClient:
 
         choices = raw_resp.get("choices") or []
         first_msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
-        content = first_msg.get("content")
-        text = content if isinstance(content, str) else ""
+        raw_content = first_msg.get("content")
+        text = (raw_content if isinstance(raw_content, str) else "").strip()
         usage = raw_resp.get("usage") if isinstance(raw_resp.get("usage"), dict) else {}
         in_tok = int(usage.get("prompt_tokens") or 0)
         out_tok = int(usage.get("completion_tokens") or 0)
@@ -525,6 +620,7 @@ class OpenRouterClient:
         batch: bool = False,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        reasoning: Mapping[str, Any] | None = None,
         use_cache: bool | None = None,
     ) -> IntelResult:
         """Send a single-turn prompt and return plain text."""
@@ -533,11 +629,14 @@ class OpenRouterClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
+        eff_reasoning = reasoning if reasoning is not None else ({"effort": "none"} if fast else None)
         res, _ = self._execute_completion(
             messages,
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
+            provider={"sort": "throughput"} if fast else None,
+            reasoning=eff_reasoning,
             use_cache=use_cache,
         )
         return res
@@ -551,6 +650,7 @@ class OpenRouterClient:
         fast: bool = False,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        reasoning: Mapping[str, Any] | None = None,
         use_cache: bool | None = None,
     ) -> IntelResult:
         """Send a single-turn prompt requesting strict JSON output."""
@@ -559,12 +659,15 @@ class OpenRouterClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
+        eff_reasoning = reasoning if reasoning is not None else ({"effort": "none"} if fast else None)
         res, _ = self._execute_completion(
             messages,
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
+            provider={"sort": "throughput"} if fast else None,
+            reasoning=eff_reasoning,
             use_cache=use_cache,
         )
         if not res.ok:
@@ -643,6 +746,7 @@ class OpenRouterClient:
                 model=resolved_model,
                 temperature=0.0,
                 tools=schemas,
+                provider={"sort": "throughput"} if fast else None,
                 use_cache=False,
             )
             total_in += res.input_tokens
@@ -737,9 +841,13 @@ def openrouter_pricing_info() -> dict[str, Any]:
         "endpoint": OPENROUTER_ENDPOINT,
         "default_model": OPENROUTER_DEEPSEEK_V41_1214_MODEL,
         "fast_model": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+        "fast_provider_sort": "throughput",
         "batch_model": OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
+        "tee_model": OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
         "fallback_alias": OPENROUTER_DEEPSEEK_V41_1214_ALIAS,
         "context_window_tokens": OPENROUTER_DEEPSEEK_V41_1214_CONTEXT_WINDOW,
         "input_usd_per_1m": OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M,
         "output_usd_per_1m": OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M,
+        "batch_input_usd_per_1m": OPENROUTER_DEEPSEEK_V41_1214_BATCH_INPUT_USD_PER_1M,
+        "batch_output_usd_per_1m": OPENROUTER_DEEPSEEK_V41_1214_BATCH_OUTPUT_USD_PER_1M,
     }

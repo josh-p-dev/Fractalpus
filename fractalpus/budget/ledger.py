@@ -37,12 +37,15 @@ DEFAULT_JEV_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
 
 OPENROUTER_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_DEEPSEEK_V41_1214_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
-OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:nitro"
+OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
 OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:batch"
+OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:tee"
 OPENROUTER_DEEPSEEK_V41_1214_ALIAS: str = "~deepseek/deepseek-flash-latest"
 OPENROUTER_DEEPSEEK_V41_1214_CONTEXT_WINDOW: int = 1048576
 OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M: float = 0.02
 OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M: float = 0.10
+OPENROUTER_DEEPSEEK_V41_1214_BATCH_INPUT_USD_PER_1M: float = 0.022
+OPENROUTER_DEEPSEEK_V41_1214_BATCH_OUTPUT_USD_PER_1M: float = 0.128
 DEFAULT_DOGFOOD_EMBEDDED_LLM_SCOPE: str = "dogfood_embedded_llm"
 DEFAULT_DAILY_EMBEDDED_LLM_SCOPE: str = "daily_embedded_llm"
 DEFAULT_DOGFOOD_EMBEDDED_LLM_CAP_USD: float = 0.50
@@ -65,16 +68,26 @@ def estimate_openrouter_cost_usd(
     cache_hit: bool = False,
 ) -> float | None:
     """Estimate OpenRouter embedded LLM cost (default DeepSeek V4.1-1214 pricing)."""
-    _ = model
     if cache_hit:
         return 0.0
     if input_tokens is None and output_tokens is None:
         return None
     in_tok = 0 if input_tokens is None else _validate_int_non_negative("input_tokens", input_tokens)
     out_tok = 0 if output_tokens is None else _validate_int_non_negative("output_tokens", output_tokens)
+    is_batch = isinstance(model, str) and model.endswith(":batch")
+    in_rate = (
+        OPENROUTER_DEEPSEEK_V41_1214_BATCH_INPUT_USD_PER_1M
+        if is_batch
+        else OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M
+    )
+    out_rate = (
+        OPENROUTER_DEEPSEEK_V41_1214_BATCH_OUTPUT_USD_PER_1M
+        if is_batch
+        else OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M
+    )
     cost = (
-        Decimal(in_tok) * Decimal(str(OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M)) / Decimal("1000000")
-        + Decimal(out_tok) * Decimal(str(OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M)) / Decimal("1000000")
+        Decimal(in_tok) * Decimal(str(in_rate)) / Decimal("1000000")
+        + Decimal(out_tok) * Decimal(str(out_rate)) / Decimal("1000000")
     )
     return round(float(cost), 10)
 

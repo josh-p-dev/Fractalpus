@@ -1073,25 +1073,29 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
     safety_deny = _run_universal_safety_guard(payload, event)
     # Native hooks can acknowledge inbox messages themselves. Only sessionless
-    # calls can safely collect a native verdict after a Python denial.
-    if allow_native and (safety_deny is None or not _extract_inbox_conv_id(payload, event)):
-        native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
-        if native_resp is not None:
-            certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
-            _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
-            if _is_deny_response(native_resp):
+    # calls can safely collect a native verdict after a Python denial; however,
+    # Layer 1 integrity verification still runs so tampered binaries are logged.
+    if allow_native:
+        if safety_deny is None or not _extract_inbox_conv_id(payload, event):
+            native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
+            if native_resp is not None:
+                certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
+                _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
+                if _is_deny_response(native_resp):
+                    return native_resp
+                if safety_deny is not None:
+                    return safety_deny
+                if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
+                    stale_deny = _run_shift_staleness_pre_tool_use(payload)
+                    if stale_deny is not None:
+                        return stale_deny
+                if not _response_has_inbox_marker(native_resp):
+                    urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+                    if urgent_inbox_ctx:
+                        _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
                 return native_resp
-            if safety_deny is not None:
-                return safety_deny
-            if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
-                stale_deny = _run_shift_staleness_pre_tool_use(payload)
-                if stale_deny is not None:
-                    return stale_deny
-            if not _response_has_inbox_marker(native_resp):
-                urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
-                if urgent_inbox_ctx:
-                    _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
-            return native_resp
+        else:
+            resolve_verified_native_hook_binary(payload, event=event)
 
     tool_lower = str(event.tool_name or "").strip().lower()
 

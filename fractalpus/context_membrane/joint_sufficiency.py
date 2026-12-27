@@ -62,7 +62,9 @@ _INTERFACE_RE = re.compile(r"^\s*(?:async\s+def|def|class|interface|protocol)\s+
 _CALLER_RE = re.compile(r'(?:File "[^"]+", line \d+|called from|caller:|->\s*[A-Za-z_])')
 _PR_DIFF_RE = re.compile(r"^(?:diff --git|\+\+\+ b/|--- a/|@@ )")
 _CI_FAIL_RE = re.compile(
-    r"(?:ci\s+fail|check\s+failed|workflow\s+failed|exit_code=\d+|exit\s+code[:\s]+\d+|returncode=\d+)",
+    r"(?:ci\s+fail|check\s+failed|workflow\s+failed|"
+    r"(?:exit_code|returncode)=(?:-[1-9]\d*|[1-9]\d*)\b|"
+    r"exit\s+code[:\s]+(?:-[1-9]\d*|[1-9]\d*)\b)",
     re.IGNORECASE,
 )
 _EXCEPTION_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b:")
@@ -193,9 +195,13 @@ def extract_shards_from_raw_output(raw_text: str) -> list[EvidenceShard]:
         shard_id = kind_to_id[kind]
         partner = _PARTNER_KIND.get(kind)
         coupled = (kind_to_id[partner],) if partner and partner in kind_to_id else ()
-        start_line = entries[0][0]
-        end_line = entries[-1][0]
-        body = "\n".join(text for _, text in entries[:24])
+        if len(entries) > 24:
+            kept = entries[:12] + entries[-12:]
+        else:
+            kept = entries
+        start_line = kept[0][0]
+        end_line = kept[-1][0]
+        body = "\n".join(text for _, text in kept)
         shards.append(
             EvidenceShard(
                 shard_id=shard_id,
@@ -358,24 +364,46 @@ def _select_shards_for_role(
         if shard.kind in preferred_rank:
             selected_ids.append(shard.shard_id)
 
-    # Always pull in available coupled partners AND cross-cone disproving/conflict shards
-    # so role filtering never suppresses irreducible cross-cone evidence.
-    primary_cone = all_shards[0].cone_id if all_shards else "local"
+    # Always pull in available coupled partners AND BOTH endpoints of any cross-cone
+    # conflict so role filtering never suppresses irreducible cross-cone evidence.
+    avail_shards = [
+        s for s in all_shards if avail_set is None or s.shard_id in avail_set
+    ]
+    primary_cone = avail_shards[0].cone_id if avail_shards else "local"
     expanded = list(selected_ids)
     queue = list(selected_ids)
     seen = set(selected_ids)
-    for shard in all_shards:
-        if avail_set is not None and shard.shard_id not in avail_set:
-            continue
+
+    def _add_shard(sid: str) -> None:
+        if sid not in seen and sid in shard_by_id:
+            if avail_set is None or sid in avail_set:
+                seen.add(sid)
+                expanded.append(sid)
+                queue.append(sid)
+
+    # Pull both endpoints of cross-cone requirement <-> disproving_experiment pairs.
+    reqs = [s for s in avail_shards if s.kind == "requirement"]
+    disprovers = [s for s in avail_shards if s.kind == "disproving_experiment"]
+    for req in reqs:
+        for disp in disprovers:
+            if req.cone_id != disp.cone_id:
+                _add_shard(req.shard_id)
+                _add_shard(disp.shard_id)
+
+    for shard in avail_shards:
         is_cross_cone_signal = (
             shard.metadata.get("cross_cone") is True
             or (shard.kind == "disproving_experiment" and shard.cone_id != primary_cone)
             or (shard.kind == "requirement" and shard.cone_id != primary_cone)
         )
-        if is_cross_cone_signal and shard.shard_id not in seen:
-            seen.add(shard.shard_id)
-            expanded.append(shard.shard_id)
-            queue.append(shard.shard_id)
+        if is_cross_cone_signal:
+            _add_shard(shard.shard_id)
+        partner_kind = _PARTNER_KIND.get(shard.kind)
+        if partner_kind:
+            for other in avail_shards:
+                if other.kind == partner_kind and other.cone_id != shard.cone_id:
+                    _add_shard(shard.shard_id)
+                    _add_shard(other.shard_id)
     while queue:
         cur_id = queue.pop(0)
         cur = shard_by_id.get(cur_id)
@@ -515,9 +543,12 @@ def project_for_consumer(
 
     projected_text = "\n".join(lines)
 
-    # Preserve locked receipts from rendered shards whenever budget allows.
+    # Preserve locked receipts whenever budget allows.
+    # For raw string tool output, verify against the COMPLETE original_text so late
+    # failures (e.g. exit_code=1 after 1500 exit_code=0 lines) can never vanish silently.
     rendered_source_text = "\n".join(s.text for s in rendered_shards)
-    receipt_check = verify_locked_receipts(rendered_source_text, projected_text)
+    receipt_source_text = original_text if isinstance(raw_or_shards, str) else rendered_source_text
+    receipt_check = verify_locked_receipts(receipt_source_text, projected_text)
     if not receipt_check["preserved"] and receipt_check["missing"]:
         anchor_line = f"[Receipts: {', '.join(receipt_check['missing'][:10])}]"
         if len((projected_text + "\n" + anchor_line).encode("utf-8")) <= budget:
@@ -527,7 +558,16 @@ def project_for_consumer(
     if len(encoded) > budget:
         projected_text = encoded[: budget - 3].decode("utf-8", errors="ignore").rstrip() + "..."
 
-    final_receipt_check = verify_locked_receipts(rendered_source_text, projected_text)
+    final_receipt_check = verify_locked_receipts(receipt_source_text, projected_text)
+    receipts_preserved = bool(final_receipt_check["preserved"])
+    if not receipts_preserved and decision == "act":
+        decision = "hold"
+        missing_r = final_receipt_check.get("missing") or []
+        note = f"missing_receipts:{','.join(missing_r[:5])}" if missing_r else "missing_receipts"
+        missing_coupled = _dedup_tuple([*missing_coupled, note])
+        pull_hints = _dedup_tuple([*pull_hints, f"pull_full_output:{note}"])
+        projected_text = projected_text.replace(" | decision=act", " | decision=hold", 1)
+
     projected_bytes = len(projected_text.encode("utf-8"))
     bytes_saved = max(0, original_bytes - projected_bytes)
     compression_ratio = round(projected_bytes / max(1, original_bytes), 4)
@@ -544,7 +584,7 @@ def project_for_consumer(
         projected_bytes=projected_bytes,
         bytes_saved=bytes_saved,
         compression_ratio=compression_ratio,
-        receipts_preserved=bool(final_receipt_check["preserved"]),
+        receipts_preserved=receipts_preserved,
     )
 
 

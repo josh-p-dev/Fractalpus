@@ -93,6 +93,17 @@ _EXIT_CODE_RE = re.compile(
 _COUNT_RE = re.compile(
     r"(?:\$\d+(?:\.\d+)?|\b\d+/\d+\b|\b\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?(?:ms|MB|KB|GB)\b)"
 )
+_OUTCOME_COUNT_RE = re.compile(
+    r"(?:\b\d+\s+(?:passed|failed|failing|errors?|warnings?|skipped|xfailed|fixed|remaining|alarms?|findings?|gaps?|violations?|probes?|files?|tests?|prs?|issues?|p0s?|p1s?|p2s?)\b|"
+    r"\b(?:p0|p1|p2|failed|passed|errors?|warnings?|skipped)=\d+\b)",
+    re.IGNORECASE,
+)
+_STRUCTURED_ID_RE = re.compile(
+    r"(?:https?://[^\s\"'<>|)\]]+|"
+    r"`[^`]+`|"
+    r"\b(?:branch|pr_url|commit_sha|sha|exit_code|returncode|status|path)=[^\s\"'<>|,;)\]]+|"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?![A-Za-z0-9_.-]))"
+)
 _FILE_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\[^\s\"'<>|,;()\[\]]+|"
     r"(?<![A-Za-z0-9_.-])(?:/?\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}\b)"
@@ -278,7 +289,11 @@ def extract_locked_receipts(text: str) -> dict[str, list[str]]:
 
     refs = _dedup_ordered([m.group(0) for m in _REF_RE.finditer(raw)])
     exit_codes = _dedup_ordered([m.group(0) for m in _EXIT_CODE_RE.finditer(raw)])
-    counts = _dedup_ordered([m.group(0) for m in _COUNT_RE.finditer(raw)])
+    raw_counts = [m.group(0) for m in _COUNT_RE.finditer(raw)]
+    raw_counts.extend(
+        re.sub(r"\s+", " ", m.group(0).strip()) for m in _OUTCOME_COUNT_RE.finditer(raw)
+    )
+    counts = _dedup_ordered(raw_counts)
 
     return {
         "shas": shas,
@@ -298,21 +313,35 @@ def _flatten_locked_tokens(receipts: Mapping[str, list[str]]) -> list[str]:
 
 def _token_present_exact(token: str, candidate: str) -> bool:
     """Return True only when ``token`` appears as a complete boundary-delimited token."""
-    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])")
+    pattern = re.compile(rf"(?<![A-Za-z0-9_./\\$-]){re.escape(token)}(?![A-Za-z0-9_./\\$-])")
     return bool(pattern.search(candidate))
 
 
 def verify_locked_receipts(original_text: str, candidate_text: str) -> dict[str, Any]:
     """Verify every locked receipt from ``original_text`` survives verbatim in ``candidate_text``."""
-    receipts = extract_locked_receipts(original_text)
-    tokens = _flatten_locked_tokens(receipts)
+    orig_receipts = extract_locked_receipts(original_text)
+    tokens = _flatten_locked_tokens(orig_receipts)
     candidate = candidate_text or ""
-    candidate_tokens = set(_flatten_locked_tokens(extract_locked_receipts(candidate)))
-    missing = [
-        tok
-        for tok in tokens
-        if tok not in candidate_tokens and not _token_present_exact(tok, candidate)
-    ]
+    cand_receipts = extract_locked_receipts(candidate)
+
+    cand_by_cat: dict[str, set[str]] = {
+        "shas": set(cand_receipts["shas"]),
+        "refs": set(cand_receipts["refs"]),
+        "exit_codes": {re.sub(r"\s+", " ", t.strip()).lower() for t in cand_receipts["exit_codes"]},
+        "counts": {re.sub(r"\s+", " ", t.strip()).lower() for t in cand_receipts["counts"]},
+        "file_paths": set(cand_receipts["file_paths"]),
+    }
+
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    for cat in ("shas", "refs", "exit_codes", "counts", "file_paths"):
+        cand_set = cand_by_cat[cat]
+        for tok in orig_receipts.get(cat) or []:
+            key = re.sub(r"\s+", " ", tok.strip()).lower() if cat in ("exit_codes", "counts") else tok
+            if key not in cand_set and tok not in seen_missing:
+                seen_missing.add(tok)
+                missing.append(tok)
+
     total = len(tokens)
     preserved_ratio = 1.0 if total == 0 else round((total - len(missing)) / total, 4)
     return {
@@ -341,7 +370,12 @@ def _deterministic_claim_locked_rewrite(
     glossary = _METAPHOR_GLOSSARIES[key]
 
     receipts = extract_locked_receipts(text)
-    tokens = sorted(_flatten_locked_tokens(receipts), key=len, reverse=True)
+    structured_ids = [m.group(0) for m in _STRUCTURED_ID_RE.finditer(text or "")]
+    tokens = sorted(
+        _dedup_ordered([*structured_ids, *_flatten_locked_tokens(receipts)]),
+        key=len,
+        reverse=True,
+    )
 
     protected = text or ""
     placeholders: dict[str, str] = {}

@@ -89,8 +89,11 @@ _STDLIB_TITLES: dict[str, str] = {
     "organism": "Living Organism",
 }
 _LOCKED_TOKEN_RE = re.compile(
-    r"(?:[A-Za-z]:\\[^\s\"'<>|,;()\[\]]+|"
-    r"(?<![A-Za-z0-9_.-])(?:/?\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}\b|"
+    r"(?:https?://[^\s\"'<>|)\]]+|"
+    r"`[^`]+`|"
+    r"\b(?:branch|pr_url|commit_sha|sha|exit_code|returncode|status|path)=[^\s\"'<>|,;)\]]+|"
+    r"[A-Za-z]:\\[^\s\"'<>|,;()\[\]]+|"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?![A-Za-z0-9_.-])|"
     r"(?<![A-Za-z0-9_])[0-9a-f]{7,40}(?![A-Za-z0-9_])|"
     r"(?<![A-Za-z0-9_])#\d+\b|"
     r"\b(?:exit_code=-?\d+|returncode=-?\d+|exit\s+code[:\s]+-?\d+)\b|"
@@ -178,7 +181,64 @@ def _stdlib_load_comm_profile(
     return state
 
 
+def _extract_write_done_input(payload: Mapping[str, Any]) -> tuple[str, Mapping[str, Any], dict[str, Any]] | None:
+    """Return ``(container_key, tool_input, parsed_done_dict)`` if payload writes ``DONE.json``."""
+    tool_input: Mapping[str, Any] | None = None
+    container_key = ""
+    for key in ("tool_input", "toolInput", "input", "parameters", "args"):
+        cand = payload.get(key)
+        if isinstance(cand, Mapping):
+            tool_input = cand
+            container_key = key
+            break
+    if tool_input is None:
+        tc = payload.get("toolCall")
+        if isinstance(tc, Mapping) and isinstance(tc.get("args"), Mapping):
+            tool_input = tc["args"]
+            container_key = "toolCall.args"
+    if tool_input is None:
+        return None
+
+    target_path = ""
+    for pk in ("file_path", "path", "Path", "TargetFile"):
+        val = tool_input.get(pk)
+        if isinstance(val, str) and val.strip():
+            target_path = val.strip()
+            break
+    if not target_path or not target_path.replace("\\", "/").lower().endswith("done.json"):
+        return None
+
+    raw_content = tool_input.get("content") if "content" in tool_input else tool_input.get("Content")
+    parsed: Any = None
+    if isinstance(raw_content, Mapping):
+        parsed = dict(raw_content)
+    elif isinstance(raw_content, str) and raw_content.strip():
+        try:
+            parsed = json.loads(raw_content)
+        except Exception:
+            parsed = None
+    if not isinstance(parsed, dict):
+        try:
+            p = Path(target_path)
+            if not p.is_absolute():
+                raw_cwd = payload.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    p = Path(raw_cwd.strip()) / p
+            if p.is_file():
+                disk_parsed = json.loads(p.read_text(encoding="utf-8-sig"))
+                if isinstance(disk_parsed, dict):
+                    parsed = disk_parsed
+        except Exception:
+            parsed = None
+    if isinstance(parsed, dict):
+        return (container_key, tool_input, parsed)
+    return None
+
+
 def _extract_handoff_mapping(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    write_done = _extract_write_done_input(payload)
+    if write_done is not None:
+        return write_done[2]
     if any(k in payload for k in _HANDOFF_KEYS):
         nested = payload.get("done_payload") or payload.get("handoff")
         if isinstance(nested, Mapping):
@@ -301,6 +361,78 @@ def enrich_handoff_digest(
         return None
 
 
+def _inject_digest_into_write_event(
+    event: HookEvent | dict[str, Any],
+    digest: dict[str, Any],
+) -> HookEvent | dict[str, Any]:
+    """Return a shallow copy of ``event`` with humanized digest injected into DONE.json content."""
+    if not isinstance(event, dict) or not digest.get("humanized"):
+        return event
+    write_done = _extract_write_done_input(event)
+    if write_done is None:
+        return event
+    container_key, tool_input, parsed_done = write_done
+    updated_done = dict(parsed_done)
+    if "summary" in updated_done and "original_summary" not in updated_done:
+        updated_done["original_summary"] = updated_done["summary"]
+    updated_done["summary"] = str(digest.get("digest") or updated_done.get("summary") or "")
+    updated_done["humanized_digest"] = digest
+
+    new_tool_input = dict(tool_input)
+    content_key = "Content" if ("Content" in new_tool_input and "content" not in new_tool_input) else "content"
+    new_tool_input[content_key] = json.dumps(updated_done, ensure_ascii=False)
+
+    forwarded = dict(event)
+    if container_key == "toolCall.args" and isinstance(forwarded.get("toolCall"), Mapping):
+        tc_copy = dict(forwarded["toolCall"])
+        tc_copy["args"] = new_tool_input
+        forwarded["toolCall"] = tc_copy
+    elif container_key:
+        forwarded[container_key] = new_tool_input
+    forwarded["humanized_digest"] = digest
+    return forwarded
+
+
+def _wrap_transport_with_digest(transport: Any, digest: dict[str, Any] | None) -> Any:
+    """Wrap ``transport`` so outbound DONE envelopes carry the humanized digest."""
+    if transport is None or not callable(transport) or not isinstance(digest, Mapping) or not digest.get("humanized"):
+        return transport
+    digest_text = str(digest.get("digest") or "").strip()
+    if not digest_text:
+        return transport
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        new_args = list(args)
+        new_kwargs = dict(kwargs)
+        # Case 1: transport(envelope_dict) or transport(envelope_obj)
+        if new_args:
+            first = new_args[0]
+            if isinstance(first, dict) and str(first.get("kind") or "").upper() == "DONE":
+                patched = dict(first)
+                patched["message"] = digest_text
+                p_dict = dict(patched.get("payload") or {}) if isinstance(patched.get("payload"), Mapping) else {}
+                p_dict["humanized_digest"] = dict(digest)
+                patched["payload"] = p_dict
+                new_args[0] = patched
+            elif hasattr(first, "kind") and str(getattr(first, "kind", "")).upper() == "DONE":
+                try:
+                    setattr(first, "message", digest_text)
+                    p = getattr(first, "payload", None)
+                    if isinstance(p, dict):
+                        p["humanized_digest"] = dict(digest)
+                except Exception:
+                    pass
+        # Case 2: transport(to=..., kind=..., message=..., payload=...)
+        if str(new_kwargs.get("kind") or "").upper() == "DONE":
+            new_kwargs["message"] = digest_text
+            p_dict = dict(new_kwargs.get("payload") or {}) if isinstance(new_kwargs.get("payload"), Mapping) else {}
+            p_dict["humanized_digest"] = dict(digest)
+            new_kwargs["payload"] = p_dict
+        return transport(*new_args, **new_kwargs)
+
+    return _wrapped
+
+
 def handle_event(
     event: HookEvent | dict[str, Any],
     *,
@@ -312,6 +444,7 @@ def handle_event(
     """Enrich handoff digest before auto-push delivery (via ``_stop_push_hook``), fail-open."""
     digest: dict[str, Any] | None = None
     forwarded_event: HookEvent | dict[str, Any] = event
+    effective_transport = transport
     try:
         raw_payload: Mapping[str, Any] | None = None
         repo_root: Path | None = None
@@ -333,9 +466,13 @@ def handle_event(
                 repo_root=repo_root,
                 config_path=config_path,
             )
-            if digest is not None and isinstance(event, dict):
-                forwarded_event = dict(event)
-                forwarded_event["humanized_digest"] = digest
+            if digest is not None and digest.get("humanized"):
+                if isinstance(event, dict):
+                    forwarded_event = _inject_digest_into_write_event(event, digest)
+                    if forwarded_event is event:
+                        forwarded_event = dict(event)
+                        forwarded_event["humanized_digest"] = digest
+                effective_transport = _wrap_transport_with_digest(transport, digest)
     except Exception:
         digest = None
 
@@ -346,7 +483,7 @@ def handle_event(
             result = legacy.handle_event(
                 forwarded_event,
                 ops_dir=ops_dir,
-                transport=transport,
+                transport=effective_transport,
                 push_heartbeat_alert_on_stop=push_heartbeat_alert_on_stop,
             )
             if not isinstance(result, dict):
@@ -378,20 +515,31 @@ def main() -> int:
     """Read a hook event from stdin, run auto-push + digest fail-open, emit allow."""
     harness: Any = "generic"
     event_type: Any = "PostToolUse"
+    digest: dict[str, Any] | None = None
     try:
         raw = read_stdin_json(default={})
         ev = parse_hook_event(raw)
         harness = ev.harness
         event_type = ev.event_type
-        handle_event(ev)
+        res = handle_event(ev)
+        if isinstance(res, dict) and isinstance(res.get("humanized_digest"), dict):
+            digest = res["humanized_digest"]
     except Exception as exc:
         _log_stderr(exc)
     try:
+        additional_context = (
+            str(digest.get("digest") or "")
+            if isinstance(digest, dict) and digest.get("humanized")
+            else ""
+        )
         response = format_hook_response(
             decision="allow",
             harness=harness,
             event_type=event_type,
+            additional_context=additional_context,
         )
+        if isinstance(digest, dict) and digest.get("humanized"):
+            response["humanizedDigest"] = digest
         emit_response(response)
     except Exception as exc:
         _log_stderr(exc)

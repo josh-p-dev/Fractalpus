@@ -660,3 +660,235 @@ def test_astra_p1_regressions_boundary_matching_egress_and_truncation() -> None:
     assert tight_proj.decision == "hold"
     assert "fixture_big" in tight_proj.missing_coupled_shards
     assert "fixture_big" not in tight_proj.included_shard_ids
+
+
+def test_p1_1_cross_cone_contradiction_escalates_for_all_four_roles() -> None:
+    req_shard = EvidenceShard(
+        shard_id="req_50ms",
+        kind="requirement",
+        text="MUST keep p99 latency under 50ms",
+        cone_id="cone_api",
+    )
+    disp_shard = EvidenceShard(
+        shard_id="disp_180ms",
+        kind="disproving_experiment",
+        text="Disproving experiment: downstream lock adds 180ms",
+        cone_id="cone_storage",
+    )
+    for role in CONSUMER_ROLES:
+        proj = project_for_consumer([req_shard, disp_shard], consumer_role=role)
+        assert proj.decision == "escalate", f"role={role} failed to escalate: {proj}"
+        assert len(proj.cross_cone_conflicts) >= 1
+        assert "req_50ms" in proj.included_shard_ids
+        assert "disp_180ms" in proj.included_shard_ids
+
+
+def test_p1_2_late_ci_failure_not_silently_dropped_and_verified_against_full_input() -> None:
+    raw_log = ("exit_code=0\n" * 1500) + "exit_code=1\n"
+    shards = extract_shards_from_raw_output(raw_log)
+    kinds = {s.kind for s in shards}
+    assert "ci_failure" in kinds
+    assert "receipt" in kinds
+    ci_shard = next(s for s in shards if s.kind == "ci_failure")
+    assert "exit_code=1" in ci_shard.text
+    assert "exit_code=0" not in ci_shard.text
+
+    for role in CONSUMER_ROLES:
+        proj = project_for_consumer(raw_log, consumer_role=role, max_bytes=2048)
+        assert "exit_code=1" in proj.projected_text
+        assert proj.receipts_preserved is True
+
+    # Under an extreme byte budget that drops exit_code=1, it MUST NOT return act + receipts_preserved=True.
+    tiny = project_for_consumer(raw_log, consumer_role="l0_strategy", max_bytes=128)
+    if "exit_code=1" not in tiny.projected_text:
+        assert tiny.receipts_preserved is False
+        assert tiny.decision != "act"
+
+
+def test_p1_3_humanized_done_digest_reaches_transport_and_main_stdout(tmp_path: Path) -> None:
+    import hooks.stop_push_hook as stop_hook
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cfg = ops_dir / "fractalpus.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "communication_profile": {
+                    "humanize_reports": True,
+                    "metaphor": "kitchen",
+                    "style": "warm_banter",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    delivered: list[dict[str, Any]] = []
+
+    def spy_transport(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        delivered.append({"args": args, "kwargs": kwargs})
+        return {"ok": True}
+
+    done_path = tmp_path / "DONE.json"
+    write_event = {
+        "event": "PostToolUse",
+        "tool_name": "Write",
+        "cwd": str(tmp_path),
+        "tool_input": {
+            "file_path": str(done_path),
+            "content": json.dumps({"summary": "orchestrator finished #19", "status": "done"}),
+        },
+    }
+    res = stop_hook.handle_event(
+        write_event,
+        ops_dir=ops_dir,
+        transport=spy_transport,
+        config_path=cfg,
+    )
+    assert res.get("humanized_digest") is not None
+    assert res.get("triggered") is True
+    # Verify the actual outbound comms envelope written to the recipient inbox carries the humanized digest.
+    inbox_file = ops_dir / "bus_inbox" / "l0.jsonl"
+    assert inbox_file.is_file()
+    inbox_text = inbox_file.read_text(encoding="utf-8")
+    assert "head chef" in inbox_text.lower()
+    assert "#19" in inbox_text
+
+    # Also verify transport wrapper directly enriches live DONE envelopes.
+    wrapped = stop_hook._wrap_transport_with_digest(spy_transport, res["humanized_digest"])
+    wrapped({"kind": "DONE", "message": "orchestrator finished #19", "payload": {"done": {}}})
+    assert len(delivered) == 1
+    rendered = json.dumps(delivered[0], default=str)
+    assert "head chef" in rendered.lower()
+    assert "#19" in rendered
+
+    # Verify main() stdout emits the humanized digest in additionalContext and humanizedDigest.
+    env = dict(
+        os.environ,
+        PYTHONPATH="",
+        PYTHONNOUSERSITE="1",
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(REPO_ROOT / "hooks" / "stop_push_hook.py")],
+        cwd=str(tmp_path),
+        env=env,
+        input=json.dumps(write_event),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    stdout_payload = json.loads(proc.stdout)
+    assert stdout_payload.get("decision") == "allow"
+    assert "head chef" in str(stdout_payload.get("additionalContext", "")).lower()
+    assert "#19" in str(stdout_payload.get("additionalContext", ""))
+    assert isinstance(stdout_payload.get("humanizedDigest"), dict)
+    assert "head chef" in stdout_payload["humanizedDigest"]["digest"].lower()
+
+
+def test_p1_4_and_p1_5_exact_receipt_mutations_and_reversed_counts_trigger_fallback() -> None:
+    prof = CommunicationProfile(
+        humanize_reports=True,
+        metaphor="kitchen",
+        enable_llm_escalation=True,
+        preserve_exact_receipts=True,
+    )
+
+    # P1-4: Mutated price ($5 -> $5.99) and mutated path (src/app.py -> archive/src/app.py.bak).
+    orig_price_path = "Cost is $5 for changes in src/app.py."
+    res_mut = humanize_with_profile(
+        orig_price_path,
+        profile=prof,
+        deterministic=False,
+        llm_fn=lambda _p, _s: "Cost is $5.99 for changes in archive/src/app.py.bak.",
+    )
+    assert res_mut["fallback_used"] is True
+    assert "$5" in res_mut["text"] and "$5.99" not in res_mut["text"]
+    assert "src/app.py" in res_mut["text"] and "archive/src/app.py.bak" not in res_mut["text"]
+
+    # P1-5: Reversed test counts ("12 failed, 7 passed" -> "0 failed, 19 passed").
+    orig_counts = "Suite finished: 12 failed, 7 passed."
+    res_counts = humanize_with_profile(
+        orig_counts,
+        profile=prof,
+        deterministic=False,
+        llm_fn=lambda _p, _s: "Suite finished: 0 failed, 19 passed.",
+    )
+    assert res_counts["fallback_used"] is True
+    assert "12 failed" in res_counts["text"]
+    assert "7 passed" in res_counts["text"]
+
+
+def test_p1_6_structured_identifiers_preserved_while_prose_humanized(tmp_path: Path) -> None:
+    src = (
+        "The orchestrator updated worktree branch fix/worktree for "
+        "https://github.com/acme/orchestrator/pull/19."
+    )
+    prof = CommunicationProfile(humanize_reports=True, metaphor="kitchen", style="warm_banter")
+    res = humanize_with_profile(src, profile=prof, deterministic=True)
+    assert "https://github.com/acme/orchestrator/pull/19" in res["text"]
+    assert "fix/worktree" in res["text"]
+    assert "head chef" in res["text"].lower()
+    assert "separate prep station" in res["text"].lower()
+
+    # Also verify isolated -I -S -B stdlib fast-path in hooks/stop_push_hook.py.
+    cfg = tmp_path / "comm.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "communication_profile": {
+                    "humanize_reports": True,
+                    "metaphor": "kitchen",
+                    "style": "warm_banter",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    script = (
+        "import importlib.util, json, sys\n"
+        "hook_path, cfg_path = sys.argv[1], sys.argv[2]\n"
+        "spec = importlib.util.spec_from_file_location('stop_push_hook', hook_path)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "payload = {\n"
+        "  'summary': 'The orchestrator updated worktree branch fix/worktree',\n"
+        "  'pr_url': 'https://github.com/acme/orchestrator/pull/19',\n"
+        "}\n"
+        "print(json.dumps(mod.enrich_handoff_digest(payload, config_path=cfg_path)))\n"
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH="",
+        PYTHONNOUSERSITE="1",
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+            str(REPO_ROOT / "hooks" / "stop_push_hook.py"),
+            str(cfg),
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert "https://github.com/acme/orchestrator/pull/19" in out["digest"]
+    assert "fix/worktree" in out["digest"]
+    assert "head chef" in out["digest"].lower()
+    assert "separate prep station" in out["digest"].lower()

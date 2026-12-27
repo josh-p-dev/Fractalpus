@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 # Static quarantine and hazard scanner for fractalpus-native.
 # Enforces tightened exact-root exemptions, token/string-aware hazard scanning,
@@ -52,15 +53,12 @@ is_sys_ffi_rel() {
   esac
 }
 
-scan_blood_file() {
-  local file="$1"
-  local rel="$2"
-  local allow_unsafe=0
-  if is_sys_ffi_rel "${rel}"; then
-    allow_unsafe=1
-  fi
+scan_blood_files() {
+  local scan_root="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
 
-  awk -v rel="${rel}" -v allow_unsafe="${allow_unsafe}" '
+  awk -v scan_root="${scan_root}" '
   function strip_line(raw,    n, i, c, c2, in_str, esc, out) {
     n = length(raw)
     in_str = 0
@@ -132,8 +130,17 @@ scan_blood_file() {
   }
 
   BEGIN {
-    prev_comment = ""
     violations = 0
+    prefix = scan_root "/"
+    prefix_len = length(prefix)
+  }
+  FNR == 1 {
+    prev_comment = ""
+    rel = FILENAME
+    if (substr(rel, 1, prefix_len) == prefix) {
+      rel = substr(rel, prefix_len + 1)
+    }
+    allow_unsafe = (rel ~ /^sys_ffi\//) ? 1 : 0
   }
   {
     raw = $0
@@ -143,14 +150,14 @@ scan_blood_file() {
 
     # 1. std.Unsafe allowed ONLY under exact root sys_ffi/*
     if (allow_unsafe == 0 && code ~ /(^|[^A-Za-z0-9_])std\.Unsafe([^A-Za-z0-9_]|$)/) {
-      printf "VIOLATION [std.Unsafe outside sys_ffi/] %s:%d: %s\n", rel, NR, raw
+      printf "VIOLATION [std.Unsafe outside sys_ffi/] %s:%d: %s\n", rel, FNR, raw
       violations++
     }
 
     # 2. Unseeded std.(Map|Set|OrderedMap) unless same or previous line allows with reason
     if (code ~ /(^|[^A-Za-z0-9_])std\.(Map|Set|OrderedMap)([^A-Za-z0-9_]|$)/) {
       if (!has_hazard_allow(comment) && !has_hazard_allow(prev_comment)) {
-        printf "VIOLATION [unseeded-map] %s:%d: %s\n", rel, NR, raw
+        printf "VIOLATION [unseeded-map] %s:%d: %s\n", rel, FNR, raw
         violations++
       }
     }
@@ -159,15 +166,15 @@ scan_blood_file() {
     crypto_chk = code
     gsub(/(^|[^A-Za-z0-9_])std\.crypto\.SipKey([^A-Za-z0-9_]|$)/, " ", crypto_chk)
     if (crypto_chk ~ /(^|[^A-Za-z0-9_])std\.crypto([^A-Za-z0-9_]|$)/) {
-      printf "VIOLATION [unaudited-crypto std.crypto] %s:%d: %s\n", rel, NR, raw
+      printf "VIOLATION [unaudited-crypto std.crypto] %s:%d: %s\n", rel, FNR, raw
       violations++
     }
     if (code ~ /(^|[^A-Za-z0-9_])std\.hash\.blake3([^A-Za-z0-9_]|$)/) {
-      printf "VIOLATION [unaudited-crypto blake3] %s:%d: %s\n", rel, NR, raw
+      printf "VIOLATION [unaudited-crypto blake3] %s:%d: %s\n", rel, FNR, raw
       violations++
     }
     if (code ~ /(^|[^A-Za-z0-9_])pkg\/(http\/tls|tls|merkle|jwt|bls|kzg|secp256k1)([^A-Za-z0-9_]|$)/) {
-      printf "VIOLATION [unaudited-crypto pkg] %s:%d: %s\n", rel, NR, raw
+      printf "VIOLATION [unaudited-crypto pkg] %s:%d: %s\n", rel, FNR, raw
       violations++
     }
 
@@ -176,7 +183,7 @@ scan_blood_file() {
   END {
     exit (violations > 0 ? 1 : 0)
   }
-  ' "${file}"
+  ' "$@"
 }
 
 scan_manifest_file() {
@@ -389,10 +396,12 @@ scan_manifest_file() {
   ' "${file}"
 }
 
-scan_forbidden_doctor_file() {
-  local file="$1"
-  local rel="$2"
-  awk -v rel="${rel}" -v doc_sub="${DOC_SUB}" '
+scan_forbidden_doctor_files() {
+  local base_root="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
+
+  awk -v base_root="${base_root}" -v doc_sub="${DOC_SUB}" '
   function strip_hash_comment(raw,    n, i, c, in_s, in_d, esc, out) {
     n = length(raw)
     in_s = 0; in_d = 0; esc = 0; out = ""
@@ -418,9 +427,9 @@ scan_forbidden_doctor_file() {
     return out
   }
 
-  function check_balanced_lists(text, doc_sub,    i, n, c, esc, in_s, in_d, slice, pat_list, start_idx) {
+  function check_balanced_lists(text, doc_sub,    i, n, c, esc, in_s, in_d, slice, pat_list, start_idx, depth, stack_ch, stack_pos) {
     n = length(text)
-    in_s = 0; in_d = 0; esc = 0
+    in_s = 0; in_d = 0; esc = 0; depth = 0
     pat_list = "blood.*,.*[\"\047]" doc_sub "[\"\047]"
     for (i = 1; i <= n; i++) {
       c = substr(text, i, 1)
@@ -449,10 +458,12 @@ scan_forbidden_doctor_file() {
         slice = substr(text, start_idx, i - start_idx + 1)
         depth--
         if (slice ~ /blood/ && slice ~ /,/ && slice ~ pat_list) {
+          open_depth = 0
           return 1
         }
       }
     }
+    open_depth = depth
     return 0
   }
 
@@ -461,8 +472,17 @@ scan_forbidden_doctor_file() {
     pat_var = "[\"\047]?\\$(env:)?\\{?[a-z0-9_]*blood[a-z0-9_]*\\}?[\"\047]?[ \t]+[\"\047]?" doc_sub "[\"\047]?([^a-z0-9_]|$)"
     pat_gha = "[\"\047]?\\$\\{\\{[ \t]*env\\.(fp_)?blood_bin[ \t]*\\}\\}[\"\047]?[ \t]+[\"\047]?" doc_sub "[\"\047]?([^a-z0-9_]|$)"
     violations = 0
-    depth = 0
+    prefix = base_root "/"
+    prefix_len = length(prefix)
+  }
+  FNR == 1 {
+    rel = FILENAME
+    if (substr(rel, 1, prefix_len) == prefix) {
+      rel = substr(rel, prefix_len + 1)
+    }
+    open_depth = 0
     buf = ""
+    buf_lines = 0
   }
   {
     raw = $0
@@ -472,28 +492,33 @@ scan_forbidden_doctor_file() {
     if (raw ~ /^[ \t]*\/\//) next
     code = strip_hash_comment(raw)
     if (code ~ /^[ \t]*$/) next
-    # Retain open balanced argument lists across lines, including intervening comments.
+    # Retain open balanced argument lists across lines (bounded to avoid O(N^3) blowup).
     line_low = tolower(code)
-    if (depth > 0) {
+    if (open_depth > 0) {
       buf = buf " " line_low
+      buf_lines++
     } else {
       buf = line_low
+      buf_lines = 1
     }
-    depth = 0
+    open_depth = 0
     hit_list = check_balanced_lists(buf, doc_sub)
     if (line_low ~ pat_cmd || line_low ~ pat_var || line_low ~ pat_gha || hit_list) {
-      printf "VIOLATION [forbidden-blood-cmd] %s:%d: %s\n", rel, NR, raw
+      printf "VIOLATION [forbidden-blood-cmd] %s:%d: %s\n", rel, FNR, raw
       violations++
-      depth = 0
+      open_depth = 0
       buf = ""
-    } else if (depth == 0) {
+      buf_lines = 0
+    } else if (open_depth == 0 || buf_lines >= 24 || length(buf) >= 4096) {
+      open_depth = 0
       buf = ""
+      buf_lines = 0
     }
   }
   END {
     exit (violations > 0 ? 1 : 0)
   }
-  ' "${file}"
+  ' "$@"
 }
 
 run_scan() {
@@ -516,6 +541,7 @@ run_scan() {
     return 1
   fi
 
+  local blood_files=()
   while IFS= read -r abs_file; do
     [ -n "${abs_file}" ] || continue
     local rel="${abs_file#"${scan_root}"/}"
@@ -536,18 +562,23 @@ run_scan() {
       continue
     fi
 
-    if ! scan_blood_file "${abs_file}" "${rel}"; then
-      total_failures=$(( total_failures + 1 ))
-    fi
+    blood_files+=("${abs_file}")
   done < "${tmp_list}"
 
-  # 2. Scan scripts for forbidden blood command invocations.
+  if [ "${#blood_files[@]}" -gt 0 ]; then
+    if ! scan_blood_files "${scan_root}" "${blood_files[@]}"; then
+      total_failures=$(( total_failures + 1 ))
+    fi
+  fi
+
+  # 2. Scan scripts for forbidden blood command invocations (batched).
   if ! find "${scan_root}" -type f \( -name '*.py' -o -name '*.sh' -o -name '*.ps1' -o -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort > "${tmp_list}"; then
     rm -f "${tmp_list}"
     echo "ERROR: find failed while enumerating script files in ${scan_root}" >&2
     return 1
   fi
 
+  local script_files=()
   while IFS= read -r abs_file; do
     [ -n "${abs_file}" ] || continue
     local rel="${abs_file#"${scan_root}"/}"
@@ -556,25 +587,32 @@ run_scan() {
         continue
         ;;
     esac
-    if ! scan_forbidden_doctor_file "${abs_file}" "${rel}"; then
-      total_failures=$(( total_failures + 1 ))
-    fi
+    script_files+=("${abs_file}")
   done < "${tmp_list}"
 
-  # 3. Also scan .github/workflows/*.yml when scanning the real repo.
+  if [ "${#script_files[@]}" -gt 0 ]; then
+    if ! scan_forbidden_doctor_files "${scan_root}" "${script_files[@]}"; then
+      total_failures=$(( total_failures + 1 ))
+    fi
+  fi
+
+  # 3. Also scan .github/workflows/*.yml when scanning the real repo (batched).
   if [ "${is_selftest}" -eq 0 ] && [ -d "${REPO_ROOT}/.github/workflows" ]; then
     if ! find "${REPO_ROOT}/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort > "${tmp_list}"; then
       rm -f "${tmp_list}"
       echo "ERROR: find failed while enumerating workflow files" >&2
       return 1
     fi
+    local workflow_files=()
     while IFS= read -r abs_file; do
       [ -n "${abs_file}" ] || continue
-      local rel="${abs_file#"${REPO_ROOT}"/}"
-      if ! scan_forbidden_doctor_file "${abs_file}" "${rel}"; then
+      workflow_files+=("${abs_file}")
+    done < "${tmp_list}"
+    if [ "${#workflow_files[@]}" -gt 0 ]; then
+      if ! scan_forbidden_doctor_files "${REPO_ROOT}" "${workflow_files[@]}"; then
         total_failures=$(( total_failures + 1 ))
       fi
-    done < "${tmp_list}"
+    fi
   fi
 
   rm -f "${tmp_list}"
@@ -768,7 +806,7 @@ fi
 
 RAW_SCAN_ROOT="${FP_BLOOD_SCAN_ROOT:-fractalpus-native}"
 case "${RAW_SCAN_ROOT}" in
-  /*) SCAN_ROOT="${RAW_SCAN_ROOT}" ;;
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) SCAN_ROOT="${RAW_SCAN_ROOT}" ;;
   *) SCAN_ROOT="${REPO_ROOT}/${RAW_SCAN_ROOT}" ;;
 esac
 

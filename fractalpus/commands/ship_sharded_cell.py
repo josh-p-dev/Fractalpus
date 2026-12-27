@@ -263,6 +263,23 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     )
     payload = _to_plain(receipt)
     ok = bool(getattr(receipt, "ok", False))
+    if not dry_run:
+        try:
+            from fractalpus.ci_bottleneck_sensor import scan_pr_ci_bottlenecks
+
+            ops_dir = _resolve_path(getattr(args, "ops_dir", None)) or (
+                (_resolve_path(getattr(args, "repo", None)) or Path.cwd()) / ".ops"
+            )
+            ci_scan = scan_pr_ci_bottlenecks(
+                repo="josh-p-dev/Fractalpus",
+                pr_number=int(args.pr),
+                ops_dir=ops_dir,
+                auto_file_issue=True,
+            )
+            if isinstance(payload, dict):
+                payload["ci_bottleneck_scan"] = ci_scan
+        except Exception:
+            pass
     summary = [
         f"Verify PR #{args.pr} on {args.shard} (dry_run={dry_run}): "
         f"{'OK' if ok else 'FAILED'} (reason={getattr(receipt, 'reason', '')})"

@@ -4,31 +4,13 @@ on:
   pull_request:
     paths:
       - "fractalpus-native/**"
-      - "fractalpus/native_cutover/**"
-      - "fractalpus/native_blood_runner.py"
-      - "hooks/native_hook_shim.py"
-      - "skills/blood/**"
-      - "pcp/roles/blood_worker.md"
-      - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_r53_2_unified_native_blood_binary.py"
-      - "tests/test_r50_native_blood_runner.py"
-      - "tests/test_bb6_native_security_concurrency_interop.py"
   push:
     branches:
       - main
     paths:
       - "fractalpus-native/**"
-      - "fractalpus/native_cutover/**"
-      - "fractalpus/native_blood_runner.py"
-      - "hooks/native_hook_shim.py"
-      - "skills/blood/**"
-      - "pcp/roles/blood_worker.md"
-      - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_r53_2_unified_native_blood_binary.py"
-      - "tests/test_r50_native_blood_runner.py"
-      - "tests/test_bb6_native_security_concurrency_interop.py"
   workflow_dispatch:
 
 permissions:
@@ -39,6 +21,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quarantine-hazard-scan:
+    name: Quarantine & Static Hazard Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Quarantine and static hazard scan
+        shell: bash
+        env:
+          FP_BLOOD_SCAN_ROOT: fractalpus-native
+        run: bash fractalpus-native/ci/quarantine.sh
+
   blood-native:
     name: Blood Native (${{ matrix.blood_platform }})
     runs-on: ${{ matrix.os }}
@@ -217,20 +213,6 @@ jobs:
           FP_BLOOD_EXE_EXT: ${{ matrix.exe_ext }}
           FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/verify_toolchain.ps1
-
-      - name: Quarantine and static hazard scan (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          FP_BLOOD_SCAN_ROOT: fractalpus-native
-        run: bash fractalpus-native/ci/quarantine.sh
-
-      - name: Quarantine and static hazard scan (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          FP_BLOOD_SCAN_ROOT: fractalpus-native
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/quarantine.ps1
 
       - name: Check, lint, test, neg-compile, build, and self-verify (Unix)
         if: runner.os != 'Windows'

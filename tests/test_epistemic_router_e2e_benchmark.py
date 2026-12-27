@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import copy
+import json
 import math
 from pathlib import Path
 import random
@@ -97,10 +98,10 @@ def _build_large_multi_subsystem_repo(root: Path, *, subsystems: int = 4, files_
         hub_lines.extend(
             [
                 f"def dispatch_op_{fn_idx:02d}(ctx, payload=None):",
-                f"    if payload is None:",
+                "    if payload is None:",
                 f"        return {{'op': {fn_idx}, 'status': 'noop'}}",
                 f"    key = f'op_{fn_idx:02d}'",
-                f"    REGISTRY[key] = payload",
+                "    REGISTRY[key] = payload",
                 f"    return {{'op': {fn_idx}, 'ctx': ctx, 'value': payload}}",
                 "",
             ]
@@ -129,9 +130,9 @@ def _build_large_multi_subsystem_repo(root: Path, *, subsystems: int = 4, files_
                 [
                     "",
                     f"def run_step_{f_idx}(state, value):",
-                    f"    if state is None:",
+                    "    if state is None:",
                     f"        return dispatch_op_00({{'sub': '{sub_name}'}}, value)",
-                    f"    return dispatch_op_01(state, value)",
+                    "    return dispatch_op_01(state, value)",
                     "",
                 ]
             )
@@ -476,6 +477,45 @@ def test_pillar2_zero_leakage_calibration_and_speculative_races() -> None:
     assert high_race.receipt_kind == "deterministic_offline_parity"
 
 
+def _append_verified_routing_outcome(
+    ledger_path: Path,
+    *,
+    gear: str,
+    level: str,
+    role: str,
+    passed: bool,
+    selected_model: str = "",
+    actual_usd: float | None = None,
+    latency_ms: float | None = None,
+    complexity_bucket: str | None = None,
+    pr_number: int = 1,
+) -> dict[str, Any]:
+    """Append a verified ``routing_outcome_v1`` receipt satisfying ``require_verified=True``."""
+    rec = {
+        "schema": "routing_outcome_v1",
+        "gear": gear,
+        "selected_gear": gear,
+        "level": level,
+        "role": role,
+        "selected_model": selected_model,
+        "outcome_verified": True,
+        "pr_number": pr_number,
+        "candidate_sha": f"sha-{pr_number}",
+        "passed": passed,
+        "verified_pass": passed,
+        "merged": passed,
+        "first_pass_ci": passed,
+        "reward_scalar": 1.0 if passed else 0.0,
+        "actual_usd": actual_usd,
+        "latency_ms": latency_ms,
+        "complexity_bucket": complexity_bucket,
+    }
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return rec
+
+
 def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
     """Pillar 3: Closed-loop routing_ledger.jsonl shifts gears up/down with 0 banned models."""
     cfg = _load_cfg()
@@ -492,8 +532,8 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
     # Scenario A: Repeated failures on eco/cruise -> shift UP to high/overdrive
     ops_up = tmp_path / "ops_up"
     ledger_up = ops_up / "routing_ledger.jsonl"
-    for _ in range(18):
-        at.record_routing_outcome(
+    for idx in range(18):
+        _append_verified_routing_outcome(
             ledger_up,
             gear="eco",
             level="worker",
@@ -503,8 +543,9 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
             actual_usd=0.02,
             latency_ms=3000.0,
             complexity_bucket="medium",
+            pr_number=100 + idx,
         )
-        at.record_routing_outcome(
+        _append_verified_routing_outcome(
             ledger_up,
             gear="cruise",
             level="worker",
@@ -514,8 +555,9 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
             actual_usd=0.03,
             latency_ms=3500.0,
             complexity_bucket="medium",
+            pr_number=200 + idx,
         )
-        at.record_routing_outcome(
+        _append_verified_routing_outcome(
             ledger_up,
             gear="high",
             level="worker",
@@ -525,6 +567,7 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
             actual_usd=0.025,
             latency_ms=1500.0,
             complexity_bucket="medium",
+            pr_number=300 + idx,
         )
 
     router_up = EpistemicComputeRouter(repo_root=tmp_path, ops_dir=ops_up, cfg=cfg, use_jev=False)
@@ -556,8 +599,8 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
     # Scenario B: Repeated clean passes on eco -> shift DOWN/stay eco
     ops_down = tmp_path / "ops_down"
     ledger_down = ops_down / "routing_ledger.jsonl"
-    for _ in range(20):
-        at.record_routing_outcome(
+    for idx in range(20):
+        _append_verified_routing_outcome(
             ledger_down,
             gear="eco",
             level="worker",
@@ -567,8 +610,9 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
             actual_usd=0.002,
             latency_ms=400.0,
             complexity_bucket="medium",
+            pr_number=400 + idx,
         )
-        at.record_routing_outcome(
+        _append_verified_routing_outcome(
             ledger_down,
             gear="high",
             level="worker",
@@ -578,6 +622,7 @@ def test_pillar3_closed_loop_transmission_gear_shifting(tmp_path: Path) -> None:
             actual_usd=0.04,
             latency_ms=4000.0,
             complexity_bucket="medium",
+            pr_number=500 + idx,
         )
 
     router_down = EpistemicComputeRouter(repo_root=tmp_path, ops_dir=ops_down, cfg=cfg, use_jev=False)
@@ -698,8 +743,8 @@ def test_cross_track_full_pipeline_composition(tmp_path: Path) -> None:
     # Seed real routing_ledger.jsonl
     ledger_path = ops_dir / "routing_ledger.jsonl"
     sample_model = _sample_safe_model(cfg, "worker")
-    for _ in range(10):
-        at.record_routing_outcome(
+    for idx in range(10):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="eco",
             level="worker",
@@ -709,8 +754,9 @@ def test_cross_track_full_pipeline_composition(tmp_path: Path) -> None:
             actual_usd=0.01,
             latency_ms=2000.0,
             complexity_bucket="high",
+            pr_number=600 + idx,
         )
-        at.record_routing_outcome(
+        _append_verified_routing_outcome(
             ledger_path,
             gear="high",
             level="worker",
@@ -720,6 +766,7 @@ def test_cross_track_full_pipeline_composition(tmp_path: Path) -> None:
             actual_usd=0.02,
             latency_ms=1100.0,
             complexity_bucket="high",
+            pr_number=700 + idx,
         )
 
     py_files = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*.py"))

@@ -607,8 +607,8 @@ def _default_remediation(organ_id: str, verdict: str) -> str:
             )
     if organ_id == "holdout_arena_shift_budgets":
         return (
-            "Update shift_budgets in fractalpus.config.json and .ops/fractalpus.json to Rev 32 halved ceilings "
-            "(yellow_steps<=150, red_steps<=200, pcp_rotation_compactions<=1, red_compactions<=2, "
-            "L0 yellow_turns<=50/red_turns<=60, default yellow_turns<=30/red_turns<=40)."
+            "Update shift_budgets in fractalpus.config.json and .ops/fractalpus.json to Rev 64 ceilings "
+            "(yellow_steps<=450, red_steps<=600, pcp_rotation_compactions<=1, red_compactions<=2, "
+            "L0 yellow_turns<=120/red_turns<=150/yellow_steps<=700/red_steps<=900, default yellow_turns<=60/red_turns<=75)."
         )
     return f"Investigate and fix {organ_id} ({verdict}) so L1/L2/L3 activation levels pass with zero manual flags."

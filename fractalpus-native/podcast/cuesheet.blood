@@ -1,0 +1,562 @@
+namespace fractalpus_podcast
+
+@derive(Eq, Show, std.Json)
+pub struct CueSegment {
+    pub index: u64,
+    pub chapter: str,
+    pub speaker: str,
+    pub voice: str,
+    pub text: str,
+    pub word_count: u64,
+    pub pause_ms_after: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueSheetV1 {
+    pub ok: bool,
+    pub schema: str,
+    pub voices: Vec<str>,
+    pub chapter_count: u64,
+    pub segment_count: u64,
+    pub total_words: u64,
+    pub estimated_duration_seconds: u64,
+    pub min_required_seconds: u64,
+    pub meets_min_duration: bool,
+    pub segments: Vec<CueSegment>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReceipt {
+    pub ok: bool,
+    pub schema: str,
+    pub actual_duration_seconds: u64,
+    pub min_required_seconds: u64,
+    pub segment_count: u64,
+    pub missing_segments: u64,
+    pub reason: str,
+}
+
+priv struct RawTurn {
+    pub chapter: str,
+    pub speaker: str,
+    pub text: str,
+    pub is_chapter_end: bool,
+}
+
+priv fn parse_voices_csv(voices_csv: str) -> Vec<str> needs {} {
+    let parts = voices_csv.split(",")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    if out.len() >= 2u64 {
+        return [out[0u64].clone(), out[1u64].clone()]
+    }
+    if out.len() == 1u64 {
+        return [out[0u64].clone(), "am_michael"]
+    }
+    ["af_heart", "am_michael"]
+}
+
+priv fn is_hex_byte(b: u8) -> bool needs {} {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_digit_byte(b: u8) -> bool needs {} {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn strip_edge_punct(tok: str) -> str needs {} {
+    let n = tok.len()
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < end && !is_hex_byte(tok.byte(start)) {
+        let b = tok.byte(start)
+        if b == 40u8 || b == 91u8 || b == 34u8 || b == 39u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start && !is_hex_byte(tok.byte(end - 1u64)) {
+        let b = tok.byte(end - 1u64)
+        if b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 41u8 || b == 93u8 || b == 33u8 || b == 63u8 || b == 34u8 || b == 39u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let v: view str = tok[start..end]
+    v.to_owned()
+}
+
+priv fn is_git_sha_token(tok: str) -> bool needs {} {
+    let core = strip_edge_punct(tok)
+    let n = core.len()
+    if n < 7u64 || n > 40u64 {
+        return false
+    }
+    let has_digit = false
+    for i in 0u64..n {
+        let b = core.byte(i)
+        if !is_hex_byte(b) {
+            return false
+        }
+        if is_digit_byte(b) {
+            has_digit = true
+        }
+    }
+    has_digit
+}
+
+priv fn strip_markdown_links(s: str) -> str needs {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 91u8 {
+            // Look for ](...)
+            let close_br = i + 1u64
+            while close_br < n && s.byte(close_br) != 93u8 {
+                close_br = close_br + 1u64
+            }
+            if close_br + 1u64 < n && s.byte(close_br) == 93u8 && s.byte(close_br + 1u64) == 40u8 {
+                let close_par = close_br + 2u64
+                while close_par < n && s.byte(close_par) != 41u8 {
+                    close_par = close_par + 1u64
+                }
+                if close_par < n && s.byte(close_par) == 41u8 {
+                    let label: view str = s[(i + 1u64)..close_br]
+                    out.push_str(label.to_owned())
+                    i = close_par + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.to_str() ?? s
+}
+
+pub fn sanitize_spoken_text(input: str) -> str needs {} {
+    let no_links = strip_markdown_links(input)
+    let cleaned = std.bytes.Bytes.with_capacity(no_links.len())
+    for i in 0u64..no_links.len() {
+        let b = no_links.byte(i)
+        // Strip backtick (96), asterisk (42), pipe (124)
+        if b == 96u8 || b == 42u8 || b == 124u8 {
+            continue
+        }
+        cleaned.push_byte(b)
+    }
+    let stripped = cleaned.to_str() ?? no_links
+    let parts = stripped.split(" ")
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let first = true
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        if is_git_sha_token(tok) {
+            continue
+        }
+        if !first {
+            out.push_byte(32u8)
+        }
+        out.push_str(tok)
+        first = false
+    }
+    out.to_str() ?? ""
+}
+
+priv fn count_words(s: str) -> u64 needs {} {
+    let parts = s.split(" ")
+    let count: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if !parts[i].trim().is_empty() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn split_into_chunks(text: str, max_chars: u64) -> Vec<str> needs {} {
+    let limit = if max_chars < 60u64 { 60u64 } else { max_chars }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    if trimmed.len() <= limit {
+        return [trimmed]
+    }
+    let out: Vec<str> = []
+    let n = trimmed.len()
+    let start: u64 = 0u64
+    while start < n {
+        while start < n && trimmed.byte(start) == 32u8 {
+            start = start + 1u64
+        }
+        if start >= n {
+            break
+        }
+        if n - start <= limit {
+            let tail: view str = trimmed[start..n]
+            let t = tail.to_owned().trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+            break
+        }
+        let end_bound = start + limit
+        let cut: u64 = 0u64
+        // Prefer sentence boundary: '.', '?', '!', ';' followed by space
+        let scan = end_bound
+        while scan > start {
+            let prev = scan - 1u64
+            let b = trimmed.byte(prev)
+            if (b == 46u8 || b == 63u8 || b == 33u8 || b == 59u8) && (scan == n || trimmed.byte(scan) == 32u8) {
+                cut = scan
+                break
+            }
+            scan = prev
+        }
+        if cut == 0u64 {
+            // Fallback to last space
+            let sp = end_bound
+            while sp > start {
+                if trimmed.byte(sp) == 32u8 {
+                    cut = sp
+                    break
+                }
+                sp = sp - 1u64
+            }
+        }
+        if cut <= start {
+            cut = end_bound
+        }
+        let chunk_v: view str = trimmed[start..cut]
+        let chunk = chunk_v.to_owned().trim()
+        if !chunk.is_empty() {
+            out.push(chunk)
+        }
+        start = cut
+    }
+    out
+}
+
+priv fn parse_speaker_line(line: str) -> Option<(str, str)> needs {} {
+    let t = line.trim()
+    if t.is_empty() {
+        return .None
+    }
+    // Strip leading ** if present: **Maya:** text
+    let clean = t
+    if clean.len() >= 2u64 && clean.byte(0u64) == 42u8 && clean.byte(1u64) == 42u8 {
+        let v: view str = clean[2u64..clean.len()]
+        clean = v.to_owned()
+    }
+    let n = clean.len()
+    let colon_idx: u64 = n
+    let max_scan = if n < 40u64 { n } else { 40u64 }
+    for i in 0u64..max_scan {
+        if clean.byte(i) == 58u8 {
+            colon_idx = i
+            break
+        }
+    }
+    if colon_idx == 0u64 || colon_idx >= n {
+        return .None
+    }
+    let sp_raw: view str = clean[0u64..colon_idx]
+    let speaker = sp_raw.to_owned().replace("*", "").trim()
+    if speaker.is_empty() {
+        return .None
+    }
+    let rest_raw: view str = clean[(colon_idx + 1u64)..n]
+    let rest = rest_raw.to_owned().trim()
+    if rest.len() >= 2u64 && rest.byte(0u64) == 42u8 && rest.byte(1u64) == 42u8 {
+        let v2: view str = rest[2u64..rest.len()]
+        rest = v2.to_owned().trim()
+    }
+    .Some((speaker, rest))
+}
+
+priv fn parse_dialogue_json_turns(input: str) -> Option<Vec<RawTurn>> needs {} {
+    let val = std.json.Value.parse(input) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(turns_val) = val.get_view("turns") else { return .None }
+    if !turns_val.is_array() {
+        return .None
+    }
+    let out: Vec<RawTurn> = []
+    let chapter = "Episode"
+    for i in 0u64..turns_val.len() {
+        if turns_val.at_view(i) is .Some(item) {
+            let speaker = if item.get_view("speaker") is .Some(sv) {
+                if sv.as_str_view() is .Some(s) { s.to_owned() } else { "Maya" }
+            } else {
+                "Maya"
+            }
+            let text = if item.get_view("text") is .Some(tv) {
+                if tv.as_str_view() is .Some(s) { s.to_owned() } else { "" }
+            } else {
+                ""
+            }
+            let beat = if item.get_view("beat") is .Some(bv) {
+                if bv.as_str_view() is .Some(s) { s.to_owned() } else { "" }
+            } else {
+                ""
+            }
+            if beat == "chapter_transition" {
+                chapter = "Chapter $i"
+            }
+            if !text.trim().is_empty() {
+                out.push(RawTurn {
+                    chapter: chapter.clone(),
+                    speaker,
+                    text,
+                    is_chapter_end: beat == "chapter_transition",
+                })
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_markdown_turns(input: str) -> Vec<RawTurn> needs {} {
+    let lines = input.split("\n")
+    let out: Vec<RawTurn> = []
+    let in_fence = false
+    let current_chapter = "Chapter 1"
+    for i in 0u64..lines.len() {
+        let raw = lines[i].trim()
+        if raw.len() >= 3u64 && raw.byte(0u64) == 96u8 && raw.byte(1u64) == 96u8 && raw.byte(2u64) == 96u8 {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence || raw.is_empty() {
+            continue
+        }
+        if raw.byte(0u64) == 35u8 {
+            // Mark previous turn as chapter end if any
+            if !out.is_empty() {
+                let last_idx = out.len() - 1u64
+                let prev = out[last_idx].clone()
+                out[last_idx] = RawTurn {
+                    chapter: prev.chapter,
+                    speaker: prev.speaker,
+                    text: prev.text,
+                    is_chapter_end: true,
+                }
+            }
+            let h_i: u64 = 0u64
+            while h_i < raw.len() && (raw.byte(h_i) == 35u8 || raw.byte(h_i) == 32u8) {
+                h_i = h_i + 1u64
+            }
+            let hv: view str = raw[h_i..raw.len()]
+            let title = hv.to_owned().trim()
+            if !title.is_empty() {
+                current_chapter = title
+            }
+            continue
+        }
+        if parse_speaker_line(raw) is .Some((speaker, spoken)) {
+            if !spoken.is_empty() {
+                out.push(RawTurn {
+                    chapter: current_chapter.clone(),
+                    speaker,
+                    text: spoken,
+                    is_chapter_end: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn compile_cuesheet(
+    input: str,
+    min_minutes: u64,
+    wpm: u64,
+    voices_csv: str,
+    max_chunk_chars: u64,
+) -> CueSheetV1 needs {} {
+    let safe_min = if min_minutes == 0u64 { 45u64 } else { min_minutes }
+    let safe_wpm = if wpm == 0u64 { 148u64 } else { wpm }
+    let safe_max_chars = if max_chunk_chars == 0u64 { 420u64 } else { max_chunk_chars }
+    let voices = parse_voices_csv(voices_csv)
+
+    let raw_turns = if parse_dialogue_json_turns(input) is .Some(jt) {
+        jt
+    } else {
+        parse_markdown_turns(input)
+    }
+
+    let segments: Vec<CueSegment> = []
+    let seen_chapters: Vec<str> = []
+    let seen_speakers: Vec<str> = []
+    let total_words: u64 = 0u64
+    let seg_idx: u64 = 0u64
+
+    for i in 0u64..raw_turns.len() {
+        let turn = raw_turns[i].clone()
+        let spoken = sanitize_spoken_text(turn.text)
+        if spoken.is_empty() {
+            continue
+        }
+        let ch_found = for c in 0u64..seen_chapters.len() {
+            if seen_chapters[c] == turn.chapter {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ch_found {
+            seen_chapters.push(turn.chapter.clone())
+        }
+
+        let sp_slot: u64 = seen_speakers.len()
+        for s in 0u64..seen_speakers.len() {
+            if seen_speakers[s] == turn.speaker {
+                sp_slot = s
+                break
+            }
+        }
+        if sp_slot == seen_speakers.len() {
+            seen_speakers.push(turn.speaker.clone())
+        }
+        let voice = voices[sp_slot % voices.len()].clone()
+
+        let chunks = split_into_chunks(spoken, safe_max_chars)
+        let n_chunks = chunks.len()
+        for c_idx in 0u64..n_chunks {
+            let chunk = chunks[c_idx].clone()
+            let wc = count_words(chunk)
+            total_words = total_words + wc
+            let pause_ms: u64 = if c_idx + 1u64 < n_chunks {
+                260u64
+            } else if turn.is_chapter_end {
+                1200u64
+            } else {
+                520u64
+            }
+            segments.push(CueSegment {
+                index: seg_idx,
+                chapter: turn.chapter.clone(),
+                speaker: turn.speaker.clone(),
+                voice: voice.clone(),
+                text: chunk,
+                word_count: wc,
+                pause_ms_after: pause_ms,
+            })
+            seg_idx = seg_idx + 1u64
+        }
+    }
+
+    let estimated_duration_seconds = (total_words * 60u64) / safe_wpm
+    let min_required_seconds = safe_min * 60u64
+    let meets_min_duration = estimated_duration_seconds >= min_required_seconds
+
+    CueSheetV1 {
+        ok: true,
+        schema: "CueSheetV1",
+        voices,
+        chapter_count: seen_chapters.len(),
+        segment_count: segments.len(),
+        total_words,
+        estimated_duration_seconds,
+        min_required_seconds,
+        meets_min_duration,
+        segments,
+    }
+}
+
+pub fn verify_audio_manifest(input: str, fallback_min_minutes: u64) -> VerifyReceipt needs {} {
+    let fallback_min_secs = if fallback_min_minutes == 0u64 { 2700u64 } else { fallback_min_minutes * 60u64 }
+    let val = std.json.Value.parse(input) catch {
+        std.json.Bad { .. } => {
+            return VerifyReceipt {
+                ok: false,
+                schema: "VerifyReceiptV1",
+                actual_duration_seconds: 0u64,
+                min_required_seconds: fallback_min_secs,
+                segment_count: 0u64,
+                missing_segments: 0u64,
+                reason: "invalid_json",
+            }
+        }
+    }
+
+    let actual_duration_seconds = if val.get_view("actual_duration_seconds") is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+    let min_required_seconds = if val.get_view("min_required_seconds") is .Some(v) {
+        v.as_u64() ?? fallback_min_secs
+    } else {
+        fallback_min_secs
+    }
+    let segment_count = if val.get_view("segment_count") is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+    let missing_segments = if val.get_view("missing_segments") is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+
+    if segment_count == 0u64 {
+        return VerifyReceipt {
+            ok: false,
+            schema: "VerifyReceiptV1",
+            actual_duration_seconds,
+            min_required_seconds,
+            segment_count,
+            missing_segments,
+            reason: "zero_segments",
+        }
+    }
+    if missing_segments > 0u64 {
+        return VerifyReceipt {
+            ok: false,
+            schema: "VerifyReceiptV1",
+            actual_duration_seconds,
+            min_required_seconds,
+            segment_count,
+            missing_segments,
+            reason: "missing_segments",
+        }
+    }
+    if actual_duration_seconds < min_required_seconds {
+        return VerifyReceipt {
+            ok: false,
+            schema: "VerifyReceiptV1",
+            actual_duration_seconds,
+            min_required_seconds,
+            segment_count,
+            missing_segments,
+            reason: "duration_below_minimum",
+        }
+    }
+
+    VerifyReceipt {
+        ok: true,
+        schema: "VerifyReceiptV1",
+        actual_duration_seconds,
+        min_required_seconds,
+        segment_count,
+        missing_segments,
+        reason: "ok",
+    }
+}

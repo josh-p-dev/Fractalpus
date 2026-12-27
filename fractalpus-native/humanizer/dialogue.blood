@@ -1,0 +1,166 @@
+namespace fractalpus_humanizer
+
+@derive(Eq, Show, std.Json)
+pub struct DialogueTurn {
+    pub speaker: str,
+    pub text: str,
+    pub beat: str,
+    pub pause_ms_after: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DialogueChapter {
+    pub title: str,
+    pub turn_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DialogueScriptV1 {
+    pub ok: bool,
+    pub schema: str,
+    pub hosts: Vec<str>,
+    pub metaphor: str,
+    pub chapters: Vec<DialogueChapter>,
+    pub turns: Vec<DialogueTurn>,
+}
+
+priv fn parse_hosts_csv(hosts_csv: str) -> Vec<str> needs {} {
+    let parts = hosts_csv.split(",")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let trimmed = parts[i].trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    if out.len() >= 2u64 {
+        return [out[0u64].clone(), out[1u64].clone()]
+    }
+    if out.len() == 1u64 {
+        return [out[0u64].clone(), "Leo"]
+    }
+    ["Maya", "Leo"]
+}
+
+priv fn strip_heading_prefix(line: str) -> str needs {} {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && (line.byte(i) == 35u8 || line.byte(i) == 32u8) {
+        i = i + 1u64
+    }
+    let v: view str = line[i..n]
+    v.to_owned().trim()
+}
+
+priv fn strip_bullet_prefix(line: str) -> str needs {} {
+    let t = line.trim()
+    if t.len() >= 2u64 && (t.byte(0u64) == 45u8 || t.byte(0u64) == 42u8) && t.byte(1u64) == 32u8 {
+        let v: view str = t[2u64..t.len()]
+        return v.to_owned().trim()
+    }
+    t
+}
+
+pub fn build_dialogue(text: str, hosts_csv: str, metaphor: str) -> DialogueScriptV1 needs {} {
+    let hosts = parse_hosts_csv(hosts_csv)
+    let host_a = hosts[0u64].clone()
+    let host_b = hosts[1u64].clone()
+    let norm_meta = normalize_metaphor_name(metaphor)
+    let frame = build_metaphor_frame(norm_meta)
+
+    let chapters: Vec<DialogueChapter> = []
+    let turns: Vec<DialogueTurn> = []
+
+    let current_title = "Opening"
+    let current_turn_count: u64 = 0u64
+    let speaker_idx: u64 = 0u64
+
+    // Warm opener
+    let frame_title = frame.title.clone()
+    let frame_tag = frame.tagline.clone()
+    turns.push(DialogueTurn {
+        speaker: host_a.clone(),
+        text: "Welcome in! Today we're breaking this down using our $frame_title lens.",
+        beat: "intro",
+        pause_ms_after: 520u64,
+    })
+    turns.push(DialogueTurn {
+        speaker: host_b.clone(),
+        text: "Love that framing — $frame_tag Let's walk through what actually changed.",
+        beat: "banter",
+        pause_ms_after: 520u64,
+    })
+    current_turn_count = 2u64
+
+    let lines = text.split("\n")
+    for idx in 0u64..lines.len() {
+        let raw = lines[idx].trim()
+        if raw.is_empty() {
+            continue
+        }
+        if raw.byte(0u64) == 35u8 {
+            if current_turn_count > 0u64 {
+                chapters.push(DialogueChapter {
+                    title: current_title.clone(),
+                    turn_count: current_turn_count,
+                })
+            }
+            let heading = strip_heading_prefix(raw)
+            current_title = if heading.is_empty() { "Next Section" } else { heading }
+            current_turn_count = 0u64
+            let translated_heading = translate_text(current_title, norm_meta, "executive_plain").translated_text
+            turns.push(DialogueTurn {
+                speaker: host_a.clone(),
+                text: "Alright, let's shift gears into $translated_heading.",
+                beat: "chapter_transition",
+                pause_ms_after: 1200u64,
+            })
+            turns.push(DialogueTurn {
+                speaker: host_b.clone(),
+                text: "Right, why does this piece matter in plain English?",
+                beat: "question",
+                pause_ms_after: 520u64,
+            })
+            current_turn_count = 2u64
+            speaker_idx = 0u64
+        } else {
+            let cleaned = strip_bullet_prefix(raw)
+            if cleaned.is_empty() {
+                continue
+            }
+            let tr = translate_text(cleaned, norm_meta, "warm_banter")
+            let sp = if speaker_idx % 2u64 == 0u64 { host_a.clone() } else { host_b.clone() }
+            let beat = if speaker_idx % 2u64 == 0u64 { "explain" } else { "callback" }
+            let line_text = if speaker_idx % 2u64 == 0u64 {
+                tr.translated_text
+            } else {
+                let t = tr.translated_text
+                "Exactly — and the practical takeaway is: $t"
+            }
+            turns.push(DialogueTurn {
+                speaker: sp,
+                text: line_text,
+                beat,
+                pause_ms_after: 520u64,
+            })
+            current_turn_count = current_turn_count + 1u64
+            speaker_idx = speaker_idx + 1u64
+        }
+    }
+
+    if current_turn_count > 0u64 {
+        chapters.push(DialogueChapter {
+            title: current_title,
+            turn_count: current_turn_count,
+        })
+    }
+
+    DialogueScriptV1 {
+        ok: true,
+        schema: "DialogueScriptV1",
+        hosts,
+        metaphor: norm_meta,
+        chapters,
+        turns,
+    }
+}

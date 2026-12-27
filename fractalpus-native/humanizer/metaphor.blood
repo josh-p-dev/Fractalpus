@@ -1,0 +1,98 @@
+namespace fractalpus_humanizer
+
+@derive(Eq, Show, std.Json)
+pub struct SubsystemMetaphor {
+    pub subsystem: str,
+    pub role: str,
+    pub analogy: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MetaphorFrameV1 {
+    pub ok: bool,
+    pub schema: str,
+    pub metaphor: str,
+    pub title: str,
+    pub tagline: str,
+    pub mappings: Vec<SubsystemMetaphor>,
+}
+
+pub fn normalize_metaphor_name(name: str) -> str needs {} {
+    let lower = to_lower_ascii(name)
+    match lower {
+        "pit_crew" | "pit-crew" | "f1" => "pit_crew",
+        "organism" | "octopus" | "bio" => "organism",
+        _ => "kitchen",
+    }
+}
+
+pub fn build_metaphor_frame(metaphor: str) -> MetaphorFrameV1 needs {} {
+    let norm = normalize_metaphor_name(metaphor)
+    if norm == "pit_crew" {
+        return MetaphorFrameV1 {
+            ok: true,
+            schema: "MetaphorFrameV1",
+            metaphor: "pit_crew",
+            title: "Formula-1 Garage",
+            tagline: "Every specialist touches their own wheel nut in parallel, under strict pit-wall telemetry.",
+            mappings: [
+                SubsystemMetaphor { subsystem: "L0..L3", role: "Command hierarchy", analogy: "Team Principal, Race Engineer, Crew Chief, and Pit Mechanics" },
+                SubsystemMetaphor { subsystem: "Blood", role: "Native compiled runtime", analogy: "Carbon-fiber chassis built for zero-lag lap times" },
+                SubsystemMetaphor { subsystem: "MCP", role: "Tool & service protocol", analogy: "Standardized pit-lane radio and quick-release air hoses" },
+                SubsystemMetaphor { subsystem: "SmartScripts", role: "Deterministic local checks", analogy: "Pre-race torque wrench checklists that cost zero fuel" },
+                SubsystemMetaphor { subsystem: "ArrivalTablets", role: "Just-in-time briefing cards", analogy: "Pit-board lap cards flashed right before the turn" },
+                SubsystemMetaphor { subsystem: "MemoryCones", role: "Scoped context retrieval", analogy: "Track-sector telemetry filtered for just the upcoming corner" },
+                SubsystemMetaphor { subsystem: "MustBeWired", role: "Integration proof gate", analogy: "Scrutineering check proving every bolt is actually connected" },
+                SubsystemMetaphor { subsystem: "Federation", role: "Multi-node coordination", analogy: "Factory wind-tunnel and trackside garage synced live" },
+                SubsystemMetaphor { subsystem: "SleepEngine", role: "Offline consolidation", analogy: "Overnight parc-ferme data crunching and setup tuning" },
+                SubsystemMetaphor { subsystem: "Crucible", role: "Adversarial stress testing", analogy: "Full-speed dyno and crash-test rig before race day" },
+                SubsystemMetaphor { subsystem: "Humanizer", role: "Plain-English translator", analogy: "TV broadcast commentator turning engineer radio into clear stories" },
+                SubsystemMetaphor { subsystem: "AutonomicJIT", role: "Self-tuning reflexes", analogy: "Active suspension adapting to bumps in milliseconds" },
+            ],
+        }
+    }
+    if norm == "organism" {
+        return MetaphorFrameV1 {
+            ok: true,
+            schema: "MetaphorFrameV1",
+            metaphor: "organism",
+            title: "Living Deep-Sea Octopus",
+            tagline: "A central brain sets the goal while eight semi-autonomous arms solve local problems in parallel.",
+            mappings: [
+                SubsystemMetaphor { subsystem: "L0..L3", role: "Command hierarchy", analogy: "Central brain, brachial lobes, arm ganglia, and individual suckers" },
+                SubsystemMetaphor { subsystem: "Blood", role: "Native compiled runtime", analogy: "Fast copper-based nervous impulses with zero sluggishness" },
+                SubsystemMetaphor { subsystem: "MCP", role: "Tool & service protocol", analogy: "Sensory nerves connecting eyes, skin, and arms cleanly" },
+                SubsystemMetaphor { subsystem: "SmartScripts", role: "Deterministic local checks", analogy: "Muscle-memory reflexes that fire without waking the whole brain" },
+                SubsystemMetaphor { subsystem: "ArrivalTablets", role: "Just-in-time briefing cards", analogy: "Instant chemical scent cues telling an arm what it just touched" },
+                SubsystemMetaphor { subsystem: "MemoryCones", role: "Scoped context retrieval", analogy: "Focused spotlight vision illuminating only the immediate reef crevice" },
+                SubsystemMetaphor { subsystem: "MustBeWired", role: "Integration proof gate", analogy: "Verifying a new nerve pathway actually moves the fin" },
+                SubsystemMetaphor { subsystem: "Federation", role: "Multi-node coordination", analogy: "A coordinated reef network sharing signals across burrows" },
+                SubsystemMetaphor { subsystem: "SleepEngine", role: "Offline consolidation", analogy: "Active REM-like color-shifting sleep that locks in lessons" },
+                SubsystemMetaphor { subsystem: "Crucible", role: "Adversarial stress testing", analogy: "Real ocean currents testing grip strength before the hunt" },
+                SubsystemMetaphor { subsystem: "Humanizer", role: "Plain-English translator", analogy: "Nature documentary narrator making deep-sea biology feel effortless" },
+                SubsystemMetaphor { subsystem: "AutonomicJIT", role: "Self-tuning reflexes", analogy: "Instant camouflage adapting to rock texture on contact" },
+            ],
+        }
+    }
+    MetaphorFrameV1 {
+        ok: true,
+        schema: "MetaphorFrameV1",
+        metaphor: "kitchen",
+        title: "Michelin Octopus Kitchen",
+        tagline: "Eight stations prepping on separate cutting boards so every plate hits the pass hot and verified.",
+        mappings: [
+            SubsystemMetaphor { subsystem: "L0..L3", role: "Command hierarchy", analogy: "Executive Chef, Sous Chef, Station Lead, and Line Cooks" },
+            SubsystemMetaphor { subsystem: "Blood", role: "Native compiled runtime", analogy: "Razor-sharp forged knives that never slow down the line" },
+            SubsystemMetaphor { subsystem: "MCP", role: "Tool & service protocol", analogy: "Standardized ticket rail and shared pantry labels" },
+            SubsystemMetaphor { subsystem: "SmartScripts", role: "Deterministic local checks", analogy: "Instant thermometer checks before a dish leaves the pan" },
+            SubsystemMetaphor { subsystem: "ArrivalTablets", role: "Just-in-time briefing cards", analogy: "Fresh order tickets clipped right at eye level for each station" },
+            SubsystemMetaphor { subsystem: "MemoryCones", role: "Scoped context retrieval", analogy: "Mise en place tray holding only the ingredients for this course" },
+            SubsystemMetaphor { subsystem: "MustBeWired", role: "Integration proof gate", analogy: "Tasting every sauce before it reaches the dining room" },
+            SubsystemMetaphor { subsystem: "Federation", role: "Multi-node coordination", analogy: "Sister kitchens sharing tested recipes across the city" },
+            SubsystemMetaphor { subsystem: "SleepEngine", role: "Offline consolidation", analogy: "After-hours prep, stock reduction, and sharpening knives for tomorrow" },
+            SubsystemMetaphor { subsystem: "Crucible", role: "Adversarial stress testing", analogy: "Full Friday-night dinner rush dress rehearsal" },
+            SubsystemMetaphor { subsystem: "Humanizer", role: "Plain-English translator", analogy: "Warm sommelier explaining the dish without culinary snobbery" },
+            SubsystemMetaphor { subsystem: "AutonomicJIT", role: "Self-tuning reflexes", analogy: "Seasoned cooks adjusting heat the second a pan sizzles" },
+        ],
+    }
+}

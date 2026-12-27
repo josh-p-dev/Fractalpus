@@ -25,6 +25,8 @@ Workspace {
     "octopus_brain",
     "quality_gates",
     "wire_mesh",
+    "humanizer",
+    "podcast",
   ],
   toolchain: "0.0.23",
 }

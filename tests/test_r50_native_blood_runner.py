@@ -260,11 +260,13 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
         "octopus_brain",
         "quality_gates",
         "wire_mesh",
+        "humanizer",
+        "podcast",
         "sys_ffi",
         "cli",
     }
-    assert parsed["passed"] == parsed["total"] == 17
-    assert isinstance(parsed["crates"], list) and len(parsed["crates"]) == 17
+    assert parsed["passed"] == parsed["total"] == 19
+    assert isinstance(parsed["crates"], list) and len(parsed["crates"]) == 19
     assert set(parsed["crates"]) == expected_canonical_crates
     event = _ledger(tmp_path)[-1]
     assert event["state"] == "effective"

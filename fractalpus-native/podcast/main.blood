@@ -1,0 +1,155 @@
+namespace fractalpus_podcast
+
+priv fn has_flag(args: [str], flag: str) -> bool needs {} {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> needs {} {
+    let n = args.len()
+    for i in 0u64..n {
+        if args[i] == flag && (i + 1u64) < n {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_default(opt: Option<str>, default_val: u64) -> u64 needs {} {
+    let .Some(s) = opt else { return default_val }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return default_val
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return default_val
+        }
+        acc = (acc * 10u64) + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fractalpus_podcast: stdout write failed")
+            false
+        }
+    }
+}
+
+priv fn read_stdin_utf8() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(4194304u64)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_file_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn resolve_input_text(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    if flag_value(args, "--input") is .Some(path) {
+        if path == "-" {
+            return read_stdin_utf8()
+        }
+        return read_file_utf8(path)
+    }
+    read_stdin_utf8()
+}
+
+priv fn help_text() -> str needs {} {
+    "fractalpus_podcast 0.1.0 (blood 0.0.23)\n\nCommands:\n  --version, -V, version   Print version (supports --json)\n  health                   Print structured JSON health receipt\n  plan [--min-minutes <u64>] [--wpm <u64>] [--chapters <u64>] [--buffer-minutes <u64>] [--json]\n  compile-cues [--input <p|->] [--min-minutes <u64>] [--wpm <u64>] [--voices <v1,v2>] [--max-chunk-chars <u64>] [--json]\n  verify [--input <p|->] [--min-minutes <u64>] [--json]\n"
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.is_empty() {
+        let _ = write_stdout_line(help_text())
+        return 0u8
+    }
+    let cmd = args[0u64]
+    let json = has_flag(args, "--json")
+
+    match cmd {
+        "--version" | "-V" | "version" => {
+            if json {
+                let body = "{\"ok\":true,\"crate\":\"podcast\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\"}"
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line("fractalpus_podcast 0.1.0 (blood 0.0.23)") { 0u8 } else { 1u8 }
+            }
+        }
+        "health" => {
+            let body = "{\"ok\":true,\"crate\":\"podcast\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\",\"default_voices\":[\"af_heart\",\"am_michael\"],\"max_chunk_chars\":420}"
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "plan" => {
+            let min_minutes = parse_u64_default(flag_value(args, "--min-minutes"), 45u64)
+            let wpm = parse_u64_default(flag_value(args, "--wpm"), 148u64)
+            let chapters = parse_u64_default(flag_value(args, "--chapters"), 9u64)
+            let buffer_minutes = parse_u64_default(flag_value(args, "--buffer-minutes"), 5u64)
+            let plan = build_podcast_plan(min_minutes, wpm, chapters, buffer_minutes)
+            let body = std.json.encode(plan)
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "compile-cues" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_podcast: failed to read input script")
+                return 1u8
+            }
+            let min_minutes = parse_u64_default(flag_value(args, "--min-minutes"), 45u64)
+            let wpm = parse_u64_default(flag_value(args, "--wpm"), 148u64)
+            let voices = flag_value(args, "--voices") ?? "af_heart,am_michael"
+            let max_chunk_chars = parse_u64_default(flag_value(args, "--max-chunk-chars"), 420u64)
+            let cues = compile_cuesheet(text, min_minutes, wpm, voices, max_chunk_chars)
+            let body = std.json.encode(cues)
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "verify" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_podcast: failed to read manifest")
+                return 1u8
+            }
+            let min_minutes = parse_u64_default(flag_value(args, "--min-minutes"), 45u64)
+            let receipt = verify_audio_manifest(text, min_minutes)
+            let body = std.json.encode(receipt)
+            let _ = write_stdout_line(body)
+            if receipt.ok { 0u8 } else { 1u8 }
+        }
+        "--help" | "-h" | "help" => {
+            if write_stdout_line(help_text()) { 0u8 } else { 1u8 }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus_podcast: unknown command '$cmd'")
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

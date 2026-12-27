@@ -468,7 +468,7 @@ fi
 assert_json_int_fields_raw "smartscripts packs list" "${SS_PACKS_JSON}" "count"
 echo "Standalone SmartScripts smoke test passed."
 
-# 6. Independent canonical 17-crate inventory from cli/package.blood.
+# 6. Independent canonical 19-crate inventory from cli/package.blood.
 INV_FILE="${TMP_WORK}/inventory.txt"
 {
   awk '
@@ -492,8 +492,8 @@ INV_FILE="${TMP_WORK}/inventory.txt"
 CRATE_COUNT="$(wc -l < "${INV_FILE}" | tr -d '[:space:]')"
 echo "Independent canonical crate inventory (${CRATE_COUNT}):"
 cat "${INV_FILE}"
-if [ "${CRATE_COUNT}" -ne 17 ]; then
-  echo "ERROR: Expected exactly 17 crates in canonical inventory, got ${CRATE_COUNT}" >&2
+if [ "${CRATE_COUNT}" -ne 19 ]; then
+  echo "ERROR: Expected exactly 19 crates in canonical inventory, got ${CRATE_COUNT}" >&2
   exit 1
 fi
 
@@ -523,7 +523,7 @@ if ! printf '%s' "${VER_JSON}" | jq -se '
   .[0] | has("ok") and has("unified") and has("crates")
   and (.ok | type == "boolean" and . == true)
   and (.unified | type == "boolean" and . == true)
-  and (.crates | type == "number" and . == floor and . == 17)
+  and (.crates | type == "number" and . == floor and . == 19)
   and (if has("version") then (.version | type == "string" and length > 0) else true end)
 ' >/dev/null; then
   echo "ERROR: version --json contract check failed:" >&2
@@ -533,7 +533,7 @@ fi
 assert_json_int_fields_raw "version --json" "${VER_JSON}" "crates"
 echo "version --json passed: ${VER_JSON}"
 
-# 8. Verify unified CLI self-test --json against independent 17-crate inventory.
+# 8. Verify unified CLI self-test --json against independent 19-crate inventory.
 echo "=== Verifying unified CLI self-test --json ==="
 ST_JSON="$("${UNIFIED_OUT}" self-test --json)"
 assert_single_json_obj "self-test --json" "${ST_JSON}"
@@ -541,11 +541,11 @@ if ! printf '%s' "${ST_JSON}" | jq -se --argjson expected "${EXPECTED_CRATES_JSO
   .[0] |
   has("ok") and has("total") and has("passed") and has("crates")
   and (.ok | type == "boolean" and . == true)
-  and (.total | type == "number" and . == floor and . == 17)
-  and (.passed | type == "number" and . == floor and . == 17)
-  and (.crates | type == "array" and length == 17)
+  and (.total | type == "number" and . == floor and . == 19)
+  and (.passed | type == "number" and . == floor and . == 19)
+  and (.crates | type == "array" and length == 19)
   and (.crates | all(type == "string" and length > 0))
-  and ((.crates | unique | length) == 17)
+  and ((.crates | unique | length) == 19)
   and ((.crates | sort) == $expected)
 ' >/dev/null; then
   echo "ERROR: self-test --json contract check failed:" >&2

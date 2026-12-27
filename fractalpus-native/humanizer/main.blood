@@ -1,0 +1,170 @@
+namespace fractalpus_humanizer
+
+@derive(Eq, Show, std.Json)
+priv struct VersionReceipt {
+    pub ok: bool,
+    pub crate_name: str,
+    pub version: str,
+    pub blood_toolchain: str,
+    pub lexicon_terms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HealthReceipt {
+    pub ok: bool,
+    pub crate_name: str,
+    pub version: str,
+    pub blood_toolchain: str,
+    pub lexicon_terms: u64,
+    pub metaphors: Vec<str>,
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool needs {} {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> needs {} {
+    let n = args.len()
+    for i in 0u64..n {
+        if args[i] == flag && (i + 1u64) < n {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fractalpus_humanizer: stdout write failed")
+            false
+        }
+    }
+}
+
+priv fn read_stdin_utf8() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(2097152u64)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_file_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn resolve_input_text(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    if flag_value(args, "--text") is .Some(t) {
+        return .Some(t)
+    }
+    if flag_value(args, "--input") is .Some(path) {
+        if path == "-" {
+            return read_stdin_utf8()
+        }
+        return read_file_utf8(path)
+    }
+    read_stdin_utf8()
+}
+
+priv fn help_text() -> str needs {} {
+    "fractalpus_humanizer 0.1.0 (blood 0.0.23)\n\nCommands:\n  --version, -V, version   Print version (supports --json)\n  health                   Print structured JSON health receipt\n  score [--input <p|->] [--text <str>] [--json]\n  translate [--input <p|->] [--text <str>] [--metaphor <kitchen|pit_crew|organism>] [--style <warm_banter|executive_plain>] [--json]\n  metaphor [--metaphor <kitchen|pit_crew|organism>] [--json]\n  dialogue [--input <p|->] [--text <str>] [--hosts <A,B>] [--metaphor <kitchen|pit_crew|organism>] [--json]\n"
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.is_empty() {
+        let _ = write_stdout_line(help_text())
+        return 0u8
+    }
+    let cmd = args[0u64]
+    let json = has_flag(args, "--json")
+
+    match cmd {
+        "--version" | "-V" | "version" => {
+            if json {
+                let lex_n = jargon_lexicon().len()
+                let body = "{\"ok\":true,\"crate\":\"humanizer\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\",\"lexicon_terms\":$lex_n}"
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line("fractalpus_humanizer 0.1.0 (blood 0.0.23)") { 0u8 } else { 1u8 }
+            }
+        }
+        "health" => {
+            let lex_n = jargon_lexicon().len()
+            let body = "{\"ok\":true,\"crate\":\"humanizer\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\",\"lexicon_terms\":$lex_n,\"metaphors\":[\"kitchen\",\"pit_crew\",\"organism\"]}"
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "score" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_humanizer: failed to read input text")
+                return 1u8
+            }
+            let report = score_text(text)
+            let body = std.json.encode(report)
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "translate" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_humanizer: failed to read input text")
+                return 1u8
+            }
+            let metaphor = flag_value(args, "--metaphor") ?? "kitchen"
+            let style = flag_value(args, "--style") ?? "warm_banter"
+            let report = translate_text(text, metaphor, style)
+            if json {
+                let body = std.json.encode(report)
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line(report.translated_text) { 0u8 } else { 1u8 }
+            }
+        }
+        "metaphor" => {
+            let metaphor = flag_value(args, "--metaphor") ?? "kitchen"
+            let frame = build_metaphor_frame(metaphor)
+            let body = std.json.encode(frame)
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "dialogue" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_humanizer: failed to read input text")
+                return 1u8
+            }
+            let hosts = flag_value(args, "--hosts") ?? "Maya,Leo"
+            let metaphor = flag_value(args, "--metaphor") ?? "kitchen"
+            let script = build_dialogue(text, hosts, metaphor)
+            let body = std.json.encode(script)
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "--help" | "-h" | "help" => {
+            if write_stdout_line(help_text()) { 0u8 } else { 1u8 }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus_humanizer: unknown command '$cmd'")
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

@@ -1,0 +1,259 @@
+namespace fractalpus_humanizer
+
+@derive(Eq, Show, std.Json)
+pub struct JargonEntry {
+    pub term: str,
+    pub plain: str,
+    pub metaphor_hook: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreReport {
+    pub ok: bool,
+    pub jargon_count: u64,
+    pub word_count: u64,
+    pub jargon_density: f64,
+    pub human_clarity_score: f64,
+    pub flagged_terms: Vec<str>,
+    pub plain_replacements: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TranslateReport {
+    pub ok: bool,
+    pub original_jargon_count: u64,
+    pub translated_jargon_count: u64,
+    pub clarity_before: f64,
+    pub clarity_after: f64,
+    pub translated_text: str,
+    pub metaphor: str,
+    pub style: str,
+}
+
+pub fn jargon_lexicon() -> Vec<JargonEntry> needs {} {
+    [
+        JargonEntry { term: "telemetry", plain: "live health signals", metaphor_hook: "dashboard gauges" },
+        JargonEntry { term: "idempotent", plain: "safe to repeat", metaphor_hook: "pressing an elevator button twice" },
+        JargonEntry { term: "hermetic", plain: "self-contained", metaphor_hook: "sealed prep station" },
+        JargonEntry { term: "stigmergic", plain: "trail-guided", metaphor_hook: "ant pheromone trails" },
+        JargonEntry { term: "autophagy", plain: "self-cleanup", metaphor_hook: "recycling old kitchen scraps" },
+        JargonEntry { term: "conformal", plain: "confidence-bounded", metaphor_hook: "safety guardrails" },
+        JargonEntry { term: "prospective", plain: "forward-looking", metaphor_hook: "checking the weather ahead" },
+        JargonEntry { term: "epistemic", plain: "evidence-backed", metaphor_hook: "showing your receipts" },
+        JargonEntry { term: "heterogeneous", plain: "mixed-team", metaphor_hook: "specialists working together" },
+        JargonEntry { term: "daemon", plain: "background helper", metaphor_hook: "night-shift crew" },
+        JargonEntry { term: "mutex", plain: "one-at-a-time lock", metaphor_hook: "single restroom key" },
+        JargonEntry { term: "heuristic", plain: "rule of thumb", metaphor_hook: "chef's instinct" },
+        JargonEntry { term: "speculative", plain: "head-start", metaphor_hook: "prepping ingredients early" },
+        JargonEntry { term: "canonical", plain: "official", metaphor_hook: "house recipe" },
+        JargonEntry { term: "monotonic", plain: "one-way only", metaphor_hook: "ratchet wrench" },
+        JargonEntry { term: "orthogonal", plain: "independent", metaphor_hook: "separate lanes" },
+        JargonEntry { term: "serialization", plain: "packing data", metaphor_hook: "boxing up leftovers" },
+        JargonEntry { term: "deterministic", plain: "repeatable", metaphor_hook: "same inputs, same dish" },
+        JargonEntry { term: "cardinality", plain: "number of unique items", metaphor_hook: "headcount" },
+        JargonEntry { term: "provenance", plain: "origin trail", metaphor_hook: "farm-to-table receipt" },
+        JargonEntry { term: "strangler", plain: "gradual swap", metaphor_hook: "replacing tires one pit stop at a time" },
+        JargonEntry { term: "brier", plain: "forecast accuracy", metaphor_hook: "weather prediction score" },
+        JargonEntry { term: "parities", plain: "matching results", metaphor_hook: "taste-test matches" },
+        JargonEntry { term: "split-brain", plain: "two bosses disagreeing", metaphor_hook: "two chefs calling opposite orders" },
+        JargonEntry { term: "latency", plain: "wait time", metaphor_hook: "order-to-table time" },
+        JargonEntry { term: "subagent", plain: "helper worker", metaphor_hook: "line cook" },
+        JargonEntry { term: "worktree", plain: "separate workbench", metaphor_hook: "private cutting board" },
+        JargonEntry { term: "orchestration", plain: "team coordination", metaphor_hook: "head chef calling the pass" },
+        JargonEntry { term: "invariant", plain: "unbreakable rule", metaphor_hook: "kitchen safety law" },
+        JargonEntry { term: "attestation", plain: "signed proof", metaphor_hook: "inspector's stamp" },
+        JargonEntry { term: "fail-closed", plain: "stop safely on error", metaphor_hook: "emergency brake" },
+        JargonEntry { term: "hydration", plain: "loading fresh context", metaphor_hook: "stocking the station" },
+        JargonEntry { term: "distillation", plain: "boiling down to essentials", metaphor_hook: "reducing a sauce" },
+        JargonEntry { term: "compaction", plain: "tidying up notes", metaphor_hook: "clearing the counter" },
+        JargonEntry { term: "substrate", plain: "foundation layer", metaphor_hook: "kitchen floor" },
+        JargonEntry { term: "transducer", plain: "stream converter", metaphor_hook: "assembly-line funnel" },
+        JargonEntry { term: "reconciliation", plain: "syncing back up", metaphor_hook: "balancing the register" },
+        JargonEntry { term: "amortized", plain: "averaged over time", metaphor_hook: "spread across the shift" },
+        JargonEntry { term: "observability", plain: "clear visibility", metaphor_hook: "open-kitchen window" },
+        JargonEntry { term: "quorum", plain: "enough votes to decide", metaphor_hook: "majority at the table" },
+        JargonEntry { term: "sharding", plain: "splitting the workload", metaphor_hook: "dividing prep across tables" },
+        JargonEntry { term: "backpressure", plain: "slowing down when full", metaphor_hook: "pausing new orders when the rail is full" },
+    ]
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool needs {} {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool needs {} {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_word_char(b: u8) -> bool needs {} {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8
+}
+
+priv fn to_lower_ascii_byte(b: u8) -> u8 needs {} {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+pub fn to_lower_ascii(s: str) -> str needs {} {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        buf.push_byte(to_lower_ascii_byte(s.byte(i)))
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool needs {} {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_lexicon_entry(lexicon: Vec<JargonEntry>, lower_token: str) -> Option<JargonEntry> needs {} {
+    for i in 0u64..lexicon.len() {
+        if lexicon[i].term == lower_token {
+            return .Some(lexicon[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn clamp_clarity(density: f64) -> f64 needs {} {
+    let raw = 100.0 - (density * 250.0)
+    if raw < 0.0 {
+        return 0.0
+    }
+    if raw > 100.0 {
+        return 100.0
+    }
+    raw
+}
+
+pub fn score_text(text: str) -> ScoreReport needs {} {
+    let lexicon = jargon_lexicon()
+    let flagged: Vec<str> = []
+    let replacements: Vec<str> = []
+    let word_count: u64 = 0u64
+    let jargon_count: u64 = 0u64
+
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !is_word_char(text.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && is_word_char(text.byte(i)) {
+            i = i + 1u64
+        }
+        let tok_view: view str = text[start..i]
+        let tok = tok_view.to_owned()
+        if !tok.is_empty() {
+            word_count = word_count + 1u64
+            let lower = to_lower_ascii(tok)
+            if find_lexicon_entry(lexicon, lower) is .Some(entry) {
+                jargon_count = jargon_count + 1u64
+                if !vec_contains_str(flagged, entry.term) {
+                    flagged.push(entry.term.clone())
+                    replacements.push(entry.plain.clone())
+                }
+            }
+        }
+    }
+
+    let density: f64 = if word_count == 0u64 {
+        0.0
+    } else {
+        jargon_count.to_f64() / word_count.to_f64()
+    }
+    let clarity = clamp_clarity(density)
+
+    ScoreReport {
+        ok: true,
+        jargon_count,
+        word_count,
+        jargon_density: density,
+        human_clarity_score: clarity,
+        flagged_terms: flagged,
+        plain_replacements: replacements,
+    }
+}
+
+priv fn capitalize_first(s: str) -> str needs {} {
+    if s.is_empty() {
+        return s.clone()
+    }
+    let b0 = s.byte(0u64)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let buf = std.bytes.Bytes.with_capacity(s.len())
+        buf.push_byte(b0 - 32u8)
+        for i in 1u64..s.len() {
+            buf.push_byte(s.byte(i))
+        }
+        return buf.to_str() ?? s.clone()
+    }
+    s.clone()
+}
+
+pub fn translate_text(text: str, metaphor: str, style: str) -> TranslateReport needs {} {
+    let before = score_text(text)
+    let lexicon = jargon_lexicon()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    let add_hook = style == "warm_banter"
+
+    let n = text.len()
+    let i: u64 = 0u64
+    let hooks_added: u64 = 0u64
+    while i < n {
+        if !is_word_char(text.byte(i)) {
+            out.push_byte(text.byte(i))
+            i = i + 1u64
+        } else {
+            let start = i
+            while i < n && is_word_char(text.byte(i)) {
+                i = i + 1u64
+            }
+            let tok_view: view str = text[start..i]
+            let tok = tok_view.to_owned()
+            let lower = to_lower_ascii(tok)
+            if find_lexicon_entry(lexicon, lower) is .Some(entry) {
+                let first_upper = !tok.is_empty() && tok.byte(0u64) >= 65u8 && tok.byte(0u64) <= 90u8
+                let plain = if first_upper {
+                    capitalize_first(entry.plain)
+                } else {
+                    entry.plain.clone()
+                }
+                out.push_str(plain)
+                if add_hook && hooks_added < 3u64 {
+                    out.push_str(" (like ")
+                    out.push_str(entry.metaphor_hook)
+                    out.push_str(")")
+                    hooks_added = hooks_added + 1u64
+                }
+            } else {
+                out.push_str(tok)
+            }
+        }
+    }
+
+    let translated = out.to_str() ?? text.clone()
+    let after = score_text(translated)
+
+    TranslateReport {
+        ok: true,
+        original_jargon_count: before.jargon_count,
+        translated_jargon_count: after.jargon_count,
+        clarity_before: before.human_clarity_score,
+        clarity_after: after.human_clarity_score,
+        translated_text: translated,
+        metaphor: normalize_metaphor_name(metaphor),
+        style: if style == "executive_plain" { "executive_plain" } else { "warm_banter" },
+    }
+}

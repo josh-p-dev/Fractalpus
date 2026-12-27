@@ -108,6 +108,20 @@ priv fn smoke_wire_mesh() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Ran
     }
 }
 
+priv fn smoke_humanizer() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_humanizer.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_podcast() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_podcast.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -163,6 +177,8 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_octopus_brain() { passed_crates.push("octopus_brain") }
     if smoke_quality_gates() { passed_crates.push("quality_gates") }
     if smoke_wire_mesh() { passed_crates.push("wire_mesh") }
+    if smoke_humanizer() { passed_crates.push("humanizer") }
+    if smoke_podcast() { passed_crates.push("podcast") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -260,6 +276,8 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "octopus-brain" => fractalpus_octopus_brain.run_cli_args(tail.view_of()),
         "quality-gates" => fractalpus_quality_gates.run_cli_args_with_fs(tail.view_of()),
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
+        "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
+        "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "sys-ffi" => run_sys_ffi_cmd(tail.view_of())?,
         _ => write_route_result(route_args(args))?,
     }

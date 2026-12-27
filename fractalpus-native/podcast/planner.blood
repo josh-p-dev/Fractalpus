@@ -1,0 +1,91 @@
+namespace fractalpus_podcast
+
+@derive(Eq, Show, std.Json)
+pub struct ChapterPlan {
+    pub index: u64,
+    pub title: str,
+    pub target_words: u64,
+    pub target_turns: u64,
+    pub target_duration_seconds: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PodcastPlanV1 {
+    pub ok: bool,
+    pub schema: str,
+    pub min_minutes: u64,
+    pub buffer_minutes: u64,
+    pub wpm: u64,
+    pub chapter_count: u64,
+    pub min_duration_seconds: u64,
+    pub target_duration_seconds: u64,
+    pub target_total_words: u64,
+    pub chapters: Vec<ChapterPlan>,
+}
+
+priv fn recommended_chapter_title(index: u64, total: u64) -> str needs {} {
+    if index == 1u64 {
+        return "Cold Open & Why This Matters"
+    }
+    if index == total {
+        return "Wrap-Up, Takeaways & What Comes Next"
+    }
+    match index {
+        2u64 => "The Big Picture Metaphor",
+        3u64 => "How the Pieces Wire Together",
+        4u64 => "Under the Hood Without the Jargon",
+        5u64 => "Safety Rails & Fail-Closed Guarantees",
+        6u64 => "Real-World Speed & Parallelism",
+        7u64 => "What Broke & How We Fixed It",
+        8u64 => "Live Proof & Honest Receipts",
+        _ => "Deep Dive Chapter $index",
+    }
+}
+
+pub fn build_podcast_plan(
+    min_minutes: u64,
+    wpm: u64,
+    chapters_in: u64,
+    buffer_minutes: u64,
+) -> PodcastPlanV1 needs {} {
+    let safe_min = if min_minutes == 0u64 { 45u64 } else { min_minutes }
+    let safe_wpm = if wpm == 0u64 { 148u64 } else { wpm }
+    let safe_chapters = if chapters_in == 0u64 { 9u64 } else { chapters_in }
+    let total_minutes = safe_min + buffer_minutes
+    let min_duration_seconds = safe_min * 60u64
+    let target_duration_seconds = total_minutes * 60u64
+    let target_total_words = total_minutes * safe_wpm
+
+    let base_words = target_total_words / safe_chapters
+    let rem_words = target_total_words % safe_chapters
+    let base_secs = target_duration_seconds / safe_chapters
+    let rem_secs = target_duration_seconds % safe_chapters
+
+    let chapters: Vec<ChapterPlan> = []
+    for idx in 1u64..(safe_chapters + 1u64) {
+        let extra_w: u64 = if idx <= rem_words { 1u64 } else { 0u64 }
+        let extra_s: u64 = if idx <= rem_secs { 1u64 } else { 0u64 }
+        let ch_words = base_words + extra_w
+        let ch_turns = if ch_words / 55u64 < 4u64 { 4u64 } else { ch_words / 55u64 }
+        chapters.push(ChapterPlan {
+            index: idx,
+            title: recommended_chapter_title(idx, safe_chapters),
+            target_words: ch_words,
+            target_turns: ch_turns,
+            target_duration_seconds: base_secs + extra_s,
+        })
+    }
+
+    PodcastPlanV1 {
+        ok: true,
+        schema: "PodcastPlanV1",
+        min_minutes: safe_min,
+        buffer_minutes,
+        wpm: safe_wpm,
+        chapter_count: safe_chapters,
+        min_duration_seconds,
+        target_duration_seconds,
+        target_total_words,
+        chapters,
+    }
+}

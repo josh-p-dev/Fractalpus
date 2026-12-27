@@ -1,0 +1,395 @@
+"""Split-brain parity and native-blood integrity doctor cell.
+
+Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from ._common import (
+    SCHEMA_VERSION,
+    _make_check,
+    _read_json,
+    _resolve_attr,
+    _resolve_ops_dir,
+    _sha256_file,
+    windows_silent_subprocess_kwargs,
+)
+
+_DEFAULT_MIN_UNIFIED_MCP_TOOLS = 20
+_NATIVE_SUMS_FILENAMES: tuple[str, ...] = ("fractalpus-native-SHA256SUMS.txt", "SHA256SUMS.txt")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s+\*|\s+)(.+)$")
+
+
+def _lazy_detect_repo_version(root: Path) -> tuple[str | None, str | None]:
+    fn = _resolve_attr("_detect_repo_version", None)
+    if fn is None:
+        from .env_parity import _detect_repo_version as fn
+    return fn(root)
+
+
+def _lazy_resolve_hook_canary_path(root: Path, plugins_dir: Path | None) -> Path | None:
+    fn = _resolve_attr("_resolve_hook_canary_path", None)
+    if fn is None:
+        from .hooks_canary import _resolve_hook_canary_path as fn
+    return fn(root, plugins_dir)
+
+
+def _lazy_inspect_smartscripts_summary(root: Path) -> dict[str, Any]:
+    fn = _resolve_attr("_inspect_smartscripts_summary", None)
+    if fn is None:
+        from .mcp_smartscripts import _inspect_smartscripts_summary as fn
+    return fn(root)
+
+
+def _norm_semver(raw: str | None) -> str:
+    return str(raw or "").strip().lstrip("vV")
+
+
+def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None, str | None]:
+    """Resolve expected SHA-256 for ``binary_path`` (preferring prefixed sums, falling back to ``SHA256SUMS.txt``).
+
+    Returns ``(expected_sha256, source_filename, error)``.
+    """
+    parent = binary_path.parent
+    target_names = {binary_path.name.lower()}
+    found: dict[str, tuple[str, str]] = {}
+    for fname in _NATIVE_SUMS_FILENAMES:
+        sums_path = parent / fname
+        if not sums_path.is_file():
+            continue
+        try:
+            lines = sums_path.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeDecodeError, UnicodeError) as exc:
+            return None, fname, f"read_error:{type(exc).__name__}"
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = _SHA256_LINE_RE.match(stripped)
+            if not m:
+                return None, fname, f"malformed_checksum_line:{fname}"
+            digest = m.group(1).lower()
+            entry_name = m.group(2).strip().removeprefix("./")
+            if entry_name.lower() in target_names:
+                if fname in found and found[fname][0] != digest:
+                    return None, fname, f"duplicate_checksum_conflict:{fname}"
+                found[fname] = (digest, fname)
+    if len(found) == 2:
+        d0 = found[_NATIVE_SUMS_FILENAMES[0]][0]
+        d1 = found[_NATIVE_SUMS_FILENAMES[1]][0]
+        if d0 != d1:
+            return None, None, "checksum_manifest_conflict"
+    for fname in _NATIVE_SUMS_FILENAMES:
+        if fname in found:
+            return found[fname][0], fname, None
+    return None, None, None
+
+
+def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
+    """Discover local Python interpreters on PATH (deduplicated, no WindowsApps stubs) and read fractalpus version."""
+    candidates: list[str] = [sys.executable]
+    cmd = ["where.exe", "python"] if os.name == "nt" else ["which", "-a", "python3", "python"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode == 0 and proc.stdout:
+            candidates.extend(line.strip() for line in proc.stdout.splitlines() if line.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    clean_env = dict(os.environ)
+    clean_env["PYTHONPATH"] = ""
+    for cand in candidates:
+        if "windowsapps" in [p.lower() for p in Path(cand).parts]:
+            continue
+        try:
+            canon = os.path.normcase(os.path.abspath(cand))
+        except OSError:
+            continue
+        if canon in seen or not Path(cand).is_file():
+            continue
+        seen.add(canon)
+        entry: dict[str, Any] = {"interpreter": os.path.abspath(cand), "version": None, "ok": False}
+        try:
+            probe = subprocess.run(
+                [cand, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+                cwd=tempfile.gettempdir(),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                shell=False,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                entry["version"] = probe.stdout.strip()
+                entry["ok"] = True
+            else:
+                entry["error"] = (probe.stderr or probe.stdout or "import_failed").strip()[:160]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            entry["error"] = f"{type(exc).__name__}"
+        results.append(entry)
+    return results
+
+
+def _find_native_binary(repo_root: Path) -> Path | None:
+    bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    which_hit = shutil.which(bin_name) or shutil.which("fractalpus-native")
+    if which_hit and Path(which_hit).is_file():
+        return Path(which_hit)
+    candidates = [repo_root / ".ops" / "native" / bin_name]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "Fractalpus" / "bin" / bin_name)
+            candidates.append(Path(local_app) / "fractalpus" / "bin" / bin_name)
+    else:
+        candidates.append(Path.home() / ".local" / "bin" / bin_name)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def audit_split_brain_parity(
+    repo_root: Path | str,
+    *,
+    plugins_dir: Path | str | None = None,
+    python_versions: list[dict[str, Any]] | None = None,
+    plugin_version: str | None = None,
+    native_binary: Path | str | None = None,
+    mcp_status: dict[str, Any] | None = None,
+    min_mcp_tools: int = _DEFAULT_MIN_UNIFIED_MCP_TOOLS,
+) -> dict[str, Any]:
+    """Read-only Full Parity Receipt checking Pythons, plugin, native binary, MCP, SmartScripts, and legacy config."""
+    root = Path(repo_root).resolve()
+    plug_dir = Path(plugins_dir).resolve() if plugins_dir is not None else None
+    repo_ver, _repo_src = _lazy_detect_repo_version(root)
+    expected_ver = _norm_semver(repo_ver)
+
+    probe_fn = _resolve_attr("_probe_python_fractalpus_versions", _probe_python_fractalpus_versions)
+    py_rows = python_versions if python_versions is not None else probe_fn()
+    py_vers = sorted({_norm_semver(r.get("version")) for r in py_rows if r.get("version")})
+
+    resolved_plugin_ver = _norm_semver(plugin_version) if plugin_version is not None else ""
+    plugin_json_path: Path | None = None
+    if not resolved_plugin_ver and plug_dir is not None:
+        for cand in (plug_dir / "fractalpus" / "plugin.json", plug_dir / "plugin.json"):
+            if cand.is_file():
+                data, err = _read_json(cand)
+                if not err and isinstance(data, dict) and data.get("version"):
+                    resolved_plugin_ver = _norm_semver(str(data["version"]))
+                    plugin_json_path = cand
+                    break
+
+    find_native_fn = _resolve_attr("_find_native_binary", _find_native_binary)
+    native_path = Path(native_binary) if native_binary is not None else find_native_fn(root)
+    native_info: dict[str, Any] = {
+        "present": bool(native_path is not None and native_path.is_file()),
+        "path": str(native_path) if native_path is not None else None,
+        "sha256_actual": None,
+        "sha256_expected": None,
+        "sums_file": None,
+        "verified": False,
+        "error": None,
+    }
+    if native_path is not None and native_path.is_file():
+        sha256_fn = _resolve_attr("_sha256_file", _sha256_file)
+        lookup_fn = _resolve_attr("_lookup_native_sums_entry", _lookup_native_sums_entry)
+        try:
+            actual_sha = sha256_fn(native_path).lower()
+        except OSError as exc:
+            native_info["error"] = f"read_error:{type(exc).__name__}"
+        else:
+            native_info["sha256_actual"] = actual_sha
+            exp_sha, sums_file, sums_err = lookup_fn(native_path)
+            native_info["sha256_expected"] = exp_sha
+            native_info["sums_file"] = sums_file
+            native_info["error"] = sums_err
+            if sums_err is None and exp_sha is not None and actual_sha == exp_sha:
+                native_info["verified"] = True
+            elif sums_err is None and exp_sha is not None and actual_sha != exp_sha:
+                native_info["error"] = "sha256_mismatch"
+            elif sums_err is None and exp_sha is None:
+                native_info["error"] = "checksum_missing"
+
+    if mcp_status is not None:
+        mcp_info = dict(mcp_status)
+        mcp_info.setdefault("live_verified", True)
+    else:
+        mcp_info = {"tool_count": None, "repo_root": None, "source": "local_registry_unverified", "live_verified": False}
+        try:
+            from fractalpus.mcp_server import tools as _mcp_tools  # type: ignore[import-not-found]
+
+            tool_list = _mcp_tools.list_tools() if hasattr(_mcp_tools, "list_tools") else None
+            if isinstance(tool_list, list):
+                mcp_info["local_registry_tool_count"] = len(tool_list)
+        except Exception:
+            pass
+
+    ss_info = _lazy_inspect_smartscripts_summary(root)
+    ops_dir_fn = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
+    legacy_org_cfg = ops_dir_fn(root) / "ORG_CONFIG.json"
+    canary_path = _lazy_resolve_hook_canary_path(root, plug_dir)
+    canary_cmd = (
+        f"python -I -S -B {canary_path} --strict"
+        if canary_path is not None
+        else "python -I -S -B <path-to-hook_isolation_canary.py> --strict"
+    )
+
+    mismatches: list[str] = []
+    warnings: list[str] = []
+    remediations: list[str] = []
+
+    failed_py = [str(r.get("interpreter") or "unknown") for r in py_rows if not r.get("ok")]
+    if failed_py:
+        if python_versions is not None:
+            mismatches.append(f"python_import_failed:{len(failed_py)}")
+            remediations.append(f"Install/repair fractalpus on failing interpreter(s): {', '.join(failed_py)}.")
+        else:
+            # In ambient PATH scans (e.g., isolated wheel-smoke venvs), record uninstalled
+            # secondary interpreters as warnings instead of hard-failing doctor.
+            warnings.append(f"python_import_uninstalled:{len(failed_py)}")
+            remediations.append(
+                f"Optional: install/align fractalpus on secondary interpreter(s) if used by hooks/MCP: {', '.join(failed_py)}."
+            )
+    if len(py_vers) > 1:
+        mismatches.append(f"python_version_split_brain:{','.join(py_vers)}")
+        remediations.append(
+            "Upgrade every Python on PATH (or run `install.ps1 -Rescue` / `install.sh --rescue`) so all interpreters report the same fractalpus version."
+        )
+    if expected_ver and py_vers and any(v != expected_ver for v in py_vers):
+        mismatches.append(f"python_vs_repo_mismatch:py={','.join(py_vers)},repo={expected_ver}")
+        remediations.append(
+            f"Run `<python> -m pip install --force-reinstall --no-deps ...` or `fractalpus upgrade --from-github --latest --auto-upgrade` to align all Pythons to {expected_ver}."
+        )
+    if resolved_plugin_ver and py_vers and any(v != resolved_plugin_ver for v in py_vers):
+        mismatches.append(f"plugin_vs_python_mismatch:plugin={resolved_plugin_ver},py={','.join(py_vers)}")
+        remediations.append(
+            "Re-sync plugin bundle and wheels together (`fractalpus upgrade --local-main` or `install.ps1 -Rescue` / `install.sh --rescue`)."
+        )
+    elif resolved_plugin_ver and expected_ver and resolved_plugin_ver != expected_ver:
+        mismatches.append(f"plugin_vs_repo_mismatch:plugin={resolved_plugin_ver},repo={expected_ver}")
+        remediations.append(f"Re-sync plugin manifest ({resolved_plugin_ver}) with repo version ({expected_ver}).")
+
+    if native_info["error"] is not None:
+        if native_info["error"] == "checksum_missing" and native_binary is None:
+            warnings.append("native_binary_unverified:checksum_missing")
+            remediations.append(
+                "Add sidecar SHA256SUMS.txt or reinstall unified fractalpus-native via `install.ps1 -Targets native` / `install.sh --targets native`."
+            )
+        else:
+            mismatches.append(f"native_binary_integrity:{native_info['error']}")
+            remediations.append(
+                "Reinstall unified fractalpus-native via `install.ps1 -Targets native` / `install.sh --targets native` (verifies fractalpus-native-SHA256SUMS.txt or SHA256SUMS.txt)."
+            )
+
+    tool_count = mcp_info.get("tool_count")
+    if isinstance(tool_count, int) and not isinstance(tool_count, bool) and tool_count < min_mcp_tools:
+        mismatches.append(f"mcp_stale_tool_count:{tool_count}<{min_mcp_tools}")
+        remediations.append(
+            "Recycle stale `fractalpus mcp serve` PIDs (never kill unrelated processes) and restart MCP on the upgraded wheel."
+        )
+    mcp_repo = mcp_info.get("repo_root")
+    if isinstance(mcp_repo, str) and mcp_repo.strip():
+        try:
+            mcp_same = Path(mcp_repo).resolve() == root
+        except OSError:
+            mcp_same = os.path.normcase(mcp_repo.strip()) == os.path.normcase(str(root))
+        if not mcp_same:
+            mismatches.append(f"mcp_repo_root_mismatch:{mcp_repo}")
+            remediations.append(f"Point MCP workspace root (FRACTALPUS_WORKSPACE_ROOT / roots/list) to {root}.")
+
+    if ss_info["degraded"]:
+        mismatches.append(f"smartscripts_degraded:{','.join(ss_info['degraded'])}")
+        remediations.append(
+            "Run `python -B -c \"import pathlib; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; print(run_smartscript_canary(pathlib.Path('.'), heal=True))\"` to repair degraded SmartScripts."
+        )
+    if legacy_org_cfg.is_file():
+        mismatches.append("legacy_org_config_present")
+        remediations.append("Run `fractalpus upgrade --migrate-legacy` to migrate .ops/ORG_CONFIG.json.")
+    remediations.append(f"Verify hooks outside site-packages: `{canary_cmd}` (never use `-m` with `-S`).")
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": len(mismatches) == 0,
+        "repo_root": str(root),
+        "expected_version": expected_ver or None,
+        "pythons": py_rows,
+        "python_versions_seen": py_vers,
+        "plugin": {"version": resolved_plugin_ver or None, "plugin_json": str(plugin_json_path) if plugin_json_path else None},
+        "native_binary": native_info,
+        "mcp": mcp_info,
+        "smartscripts": ss_info,
+        "legacy_org_config": legacy_org_cfg.is_file(),
+        "hook_canary_command": canary_cmd,
+        "mismatches": mismatches,
+        "warnings": warnings,
+        "remediations": remediations,
+    }
+
+
+def _check_parity_split_brain(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.split_brain"
+    audit_fn = _resolve_attr("audit_split_brain_parity", audit_split_brain_parity)
+    receipt = audit_fn(
+        repo_root,
+        plugins_dir=ctx.get("plugins_dir"),
+        native_binary=ctx.get("native_bin"),
+        mcp_status=ctx.get("mcp_status"),
+    )
+    if receipt["ok"] and not receipt.get("warnings"):
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom=(
+                f"Parity OK (pythons={receipt['python_versions_seen'] or ['none']}, "
+                f"plugin={receipt['plugin']['version'] or 'none'}, "
+                f"native={'verified' if receipt['native_binary']['verified'] else ('present' if receipt['native_binary']['present'] else 'absent')}, "
+                f"mcp_tools={receipt['mcp'].get('tool_count')})."
+            ),
+            evidence=receipt,
+        )
+    if receipt["ok"] and receipt.get("warnings"):
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Parity OK with warning(s): {', '.join(receipt['warnings'])}",
+            root_cause="Ambient interpreter or unverified native binary without sidecar SHA256SUMS.txt detected.",
+            evidence=receipt,
+            remediation=" ".join(receipt["remediations"]),
+        )
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"Split-brain detected ({len(receipt['mismatches'])} issue(s)): {', '.join(receipt['mismatches'])}",
+        root_cause="One or more runtime components (Python interpreters, plugin, native binary, MCP server, SmartScripts, or legacy config) disagree.",
+        evidence=receipt,
+        remediation=" ".join(receipt["remediations"]),
+    )
+
+
+CELL_CHECKS = {"parity.split_brain": _check_parity_split_brain}

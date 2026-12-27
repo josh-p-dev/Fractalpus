@@ -29,6 +29,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
 
     p_serve = mcp_sub.add_parser("serve", help="Start stdio JSON-RPC 2.0 MCP server")
     p_serve.add_argument("--repo-root", default=None, help="Repository root path (default: cwd)")
+    p_serve.add_argument("--native", action="store_true", help="Route through the native Blood MCP server when available")
 
     p_list = mcp_sub.add_parser("list-tools", help="List registered MCP tools")
     p_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -58,6 +59,18 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
 
     if action == "serve":
+        from fractalpus.cli_native_portal import is_native_first_enabled, try_native_cli_hotpath
+
+        want_native = bool(getattr(args, "native", False))
+        if want_native or is_native_first_enabled():
+            forwarded = ["mcp", "serve"]
+            if want_native:
+                forwarded.append("--native")
+            if getattr(args, "repo_root", None):
+                forwarded.extend(["--repo-root", str(args.repo_root)])
+            native_rc = try_native_cli_hotpath(forwarded)
+            if native_rc is not None:
+                return int(native_rc)
         return serve_stdio(repo_root=args.repo_root)
 
     if action == "list-tools":

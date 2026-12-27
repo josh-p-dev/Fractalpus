@@ -2028,6 +2028,61 @@ class JevVisualPyramid:
             **kwargs,
         )
 
+    def judge_candidates_gta1(
+        self,
+        query: str,
+        candidates: Sequence[Any],
+        *,
+        image: bytes | str | Path | None = None,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
+        monitor: Any | None = None,
+        config: Any | None = None,
+        transport: Callable[..., Any] | None = None,
+        current_zoom_level: int = 0,
+        prev_crop_size: tuple[int, int] | None = None,
+        force_stdlib: bool = False,
+        capture_provenance: str | None = None,
+    ) -> Any:
+        """Disambiguate candidate regions using the GTA1 K-candidate judge.
+
+        Applies mandatory ``#000000`` redaction over ``sensitive_regions`` before
+        forwarding image bytes to :func:`judge_candidates_gta1`.
+        """
+        from fractalpus.cul.gta1_grounding_judge import (
+            judge_candidates_gta1 as _judge_candidates_gta1,
+        )
+
+        redacted_bytes: bytes | None = None
+        if image is not None:
+            raw_png = _read_png_bytes(image)
+            if sensitive_regions:
+                redacted_bytes, _ = redact_png_regions(
+                    raw_png,
+                    sensitive_regions,
+                    fill_rgb=(0, 0, 0),
+                    force_stdlib=force_stdlib,
+                )
+            else:
+                redacted_bytes = raw_png
+
+        eff_provenance = (
+            capture_provenance
+            if capture_provenance is not None
+            else getattr(self, "capture_provenance", None)
+        )
+        return _judge_candidates_gta1(
+            query,
+            candidates,
+            image_bytes=redacted_bytes,
+            sensitive_regions=sensitive_regions,
+            monitor=monitor,
+            config=config,
+            transport=transport,
+            current_zoom_level=current_zoom_level,
+            prev_crop_size=prev_crop_size,
+            capture_provenance=eff_provenance,
+        )
+
     def inspect_visual_defects(
         self,
         image_path: bytes | str | Path,

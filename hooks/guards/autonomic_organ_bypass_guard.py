@@ -207,8 +207,46 @@ _REGEX_IMPORT_ITEM_RE = re.compile(
 )
 
 _HOOK_ENVELOPE_MOD: Any = None
+_GHOST_HANDS_BROWSER_GUARD_MOD: Any = None
+_SUBAGENT_TOOLS: frozenset[str] = frozenset({
+    "invoke_subagent",
+    "agent",
+    "task",
+})
 _CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+
+
+def _get_ghost_hands_browser_guard() -> Any:
+    """Lazily load ``ghost_hands_browser_guard.py`` under package or standalone execution."""
+    global _GHOST_HANDS_BROWSER_GUARD_MOD
+    if _GHOST_HANDS_BROWSER_GUARD_MOD is not None:
+        return _GHOST_HANDS_BROWSER_GUARD_MOD
+    if __package__:
+        try:
+            from . import ghost_hands_browser_guard as gh_mod
+
+            _GHOST_HANDS_BROWSER_GUARD_MOD = gh_mod
+            return gh_mod
+        except Exception:
+            pass
+    existing = sys.modules.get("ghost_hands_browser_guard")
+    if existing is not None:
+        _GHOST_HANDS_BROWSER_GUARD_MOD = existing
+        return existing
+    path = Path(__file__).resolve().parent / "ghost_hands_browser_guard.py"
+    spec = importlib.util.spec_from_file_location("ghost_hands_browser_guard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load ghost_hands_browser_guard from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["ghost_hands_browser_guard"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("ghost_hands_browser_guard", None)
+        raise
+    _GHOST_HANDS_BROWSER_GUARD_MOD = mod
+    return mod
 
 
 def _get_hook_envelope() -> Any:
@@ -1663,6 +1701,18 @@ def evaluate_pre_tool_use(
 
         tool_name, tool_args, harness_str, conversation_id = _extract_tool_and_harness(payload, event)
         tool_base = _normalize_tool_base(tool_name)
+        if tool_base in _SUBAGENT_TOOLS:
+            resolved_repo_root = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT.resolve()
+            ws_root = _resolve_explicit_ws_root(payload, tool_args, event)
+            effective_ops_dir = _resolve_effective_ops_dir(ws_root, ops_dir)
+            gh_mod = _get_ghost_hands_browser_guard()
+            return gh_mod.evaluate_pre_tool_use(
+                payload,
+                event=event,
+                repo_root=resolved_repo_root,
+                ops_dir=effective_ops_dir,
+            )
+
         is_write = tool_base in _WRITE_TOOLS
         is_cmd = tool_base in _COMMAND_TOOLS
         if not is_write and not is_cmd:

@@ -4,15 +4,74 @@ Use the returned fence on release and reject older generations at the resource
 itself if work can outlive the TTL. All participants must share a clock and DB.
 """
 
+from __future__ import annotations
+
 import json
+import os
+import pathlib
 import sys
 import time
 from contextlib import closing
+from typing import Any
 
 from fractalpus.bus import register_bus_command
 
 _NS = 1_000_000_000
 _MAX = 2**63 - 1
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+    organ_id: str = "fractalpus.bus.resource_leases",
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _identifier(value):
@@ -125,6 +184,25 @@ def resource_lease(
     except Exception as exc:
         # A failed secondary append must never hide a committed grant.
         result["telemetry_error"] = str(exc)
+    # #2592 contract: direct resource_lease calls without FRACTALPUS_OPS_DIR keep capability_ledger.jsonl to resource_lease events only.
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        _emit_bus_decision_effect(
+            action=action,
+            consumer_id="fractalpus.bus.resource_leases.caller",
+            activation_mechanism="fractalpus/bus/resource_leases.py:resource_lease",
+            before=f"resource={resource},action={action}",
+            after=f"outcome={result['outcome']},fence={result['fence']},ok={result['ok']}",
+            receipt_id=f"lease:{resource}:{action}:{result['fence']}:{result['outcome']}",
+            effective=bool(result["ok"]),
+            ops_dir=ops,
+            detail={
+                "resource": resource,
+                "outcome": result["outcome"],
+                "ok": bool(result["ok"]),
+                "fence": result["fence"],
+                "holder": holder,
+            },
+        )
     if outcome == "acquired":
         # Ledger I/O can block beyond the TTL. Never hold the writer during it.
         with (
@@ -148,6 +226,7 @@ def resource_lease(
 def _command(args):
     import sqlite3
 
+    ops_dir = None
     try:
         ops_dir = args.ops_dir
         if ops_dir is None:
@@ -163,6 +242,16 @@ def _command(args):
             fence=getattr(args, "fence", None),
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
+        _emit_bus_decision_effect(
+            action=f"cmd_{getattr(args, 'lease_action', 'unknown')}",
+            effective=False,
+            consumer_id="fractalpus.bus.resource_leases.cli",
+            activation_mechanism="fractalpus/bus/resource_leases.py:_command",
+            before="command_start",
+            after=f"error:{type(exc).__name__}",
+            receipt_id=f"lease_err:{getattr(args, 'resource', '')}",
+            ops_dir=ops_dir if ops_dir is not None else None,
+        )
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2
     print(json.dumps(result))

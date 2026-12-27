@@ -153,6 +153,60 @@ def _emit_capability_telemetry(
         return
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.worktree_pool"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def format_pool_brief_section(plan: Mapping[str, Any]) -> str:
     """Format a compact Markdown brief section describing a resolved worktree pool plan."""
     slot = str(plan.get("slot") or "default")
@@ -576,6 +630,23 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         headroom_gb=args.headroom_gb,
         record_telemetry=not bool(args.no_telemetry),
     )
+    if not bool(args.no_telemetry):
+        _emit_bus_decision_effect(
+            action="cmd_plan",
+            consumer_id="fractalpus.bus.worktree_pool.plan_caller",
+            activation_mechanism="fractalpus/bus/worktree_pool.py:_cmd_plan",
+            before=f"slot={plan['slot']}",
+            after=f"volume={plan.get('selected_volume')},spilled_over={bool(plan.get('spilled_over'))}",
+            receipt_id=f"wtp_plan:{plan['execution_id']}",
+            effective=True,
+            ops_dir=repo_root / ".ops",
+            detail={
+                "slot": plan["slot"],
+                "worker_id": plan["worker_id"],
+                "selected_volume": plan.get("selected_volume"),
+                "spilled_over": bool(plan.get("spilled_over")),
+            },
+        )
     if args.json:
         print(json.dumps(plan, indent=2), flush=True)
     else:
@@ -594,6 +665,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "entry_count": len(registry["entries"]),
         "entries": registry["entries"],
     }
+    _emit_bus_decision_effect(
+        action="cmd_status",
+        consumer_id="fractalpus.bus.worktree_pool.status_caller",
+        activation_mechanism="fractalpus/bus/worktree_pool.py:_cmd_status",
+        before="status_query",
+        after=f"entry_count={payload['entry_count']}",
+        receipt_id=f"wtp_status:{payload['entry_count']}",
+        effective=bool(payload["entry_count"] > 0),
+        ops_dir=_resolve_ops_dir(repo_root, args.ops_dir or None),
+        detail={"entry_count": payload["entry_count"]},
+    )
     if args.json:
         print(json.dumps(payload, indent=2), flush=True)
     else:
@@ -619,6 +701,28 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         record_telemetry=not bool(args.no_telemetry),
     )
+    if not bool(args.no_telemetry):
+        _emit_bus_decision_effect(
+            action="cmd_cleanup",
+            consumer_id="fractalpus.bus.worktree_pool.cleanup_caller",
+            activation_mechanism="fractalpus/bus/worktree_pool.py:_cmd_cleanup",
+            before=f"dry_run={bool(args.dry_run)},cids={len(args.cid or ())}",
+            after=(
+                f"ok={result['ok']},removed={len(result['removed_worktrees'])},"
+                f"pruned={result['pruned']},blood_cache_pruned={result['blood_cache_pruned']}"
+            ),
+            receipt_id=f"wtp_cleanup:{len(result['removed_worktrees'])}:{int(bool(result['pruned']))}",
+            effective=bool(result["pruned"] or result["blood_cache_pruned"]),
+            ops_dir=_resolve_ops_dir(repo_root, args.ops_dir or None),
+            detail={
+                "dry_run": bool(args.dry_run),
+                "removed_count": len(result["removed_worktrees"]),
+                "skipped_count": len(result["skipped_worktrees"]),
+                "pruned": bool(result["pruned"]),
+                "blood_cache_pruned": bool(result["blood_cache_pruned"]),
+                "error_count": len(result["errors"]),
+            },
+        )
     if args.json:
         print(json.dumps(result, indent=2), flush=True)
     else:
@@ -632,9 +736,48 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
 
 
 def _dispatch_worktree_pool(args: argparse.Namespace) -> int:
+    emit = not bool(getattr(args, "no_telemetry", False))
+    eff_ops_dir: Path | None = None
+    if emit:
+        try:
+            repo_root_raw = getattr(args, "repo_root", "") or ""
+            eff_ops_dir = (
+                (Path(_checked_path(repo_root_raw)).expanduser().resolve() / ".ops")
+                if repo_root_raw
+                else (Path.cwd().resolve() / ".ops")
+            )
+        except Exception:
+            eff_ops_dir = None
+
     handler = getattr(args, "pool_func", None)
+    pool_action = getattr(args, "pool_action", "unknown")
     if callable(handler):
-        return int(handler(args))
+        rc = int(handler(args))
+        if emit:
+            _emit_bus_decision_effect(
+                action="dispatch",
+                consumer_id="fractalpus.bus.worktree_pool.dispatcher",
+                activation_mechanism="fractalpus/bus/worktree_pool.py:_dispatch_worktree_pool",
+                before=f"pool_action={pool_action}",
+                after=f"rc={rc}",
+                receipt_id=f"wtp_dispatch:{pool_action}:{rc}",
+                effective=(rc == 0),
+                ops_dir=eff_ops_dir,
+                detail={"pool_action": str(getattr(args, "pool_action", "")), "rc": rc},
+            )
+        return rc
+    if emit:
+        _emit_bus_decision_effect(
+            action="dispatch",
+            consumer_id="fractalpus.bus.worktree_pool.dispatcher",
+            activation_mechanism="fractalpus/bus/worktree_pool.py:_dispatch_worktree_pool",
+            before=f"pool_action={pool_action}",
+            after="rc=2,missing_handler",
+            receipt_id=f"wtp_dispatch:{pool_action}:2",
+            effective=False,
+            ops_dir=eff_ops_dir,
+            detail={"pool_action": str(getattr(args, "pool_action", "")), "rc": 2},
+        )
     return 2
 
 

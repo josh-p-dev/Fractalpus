@@ -3,11 +3,66 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.watch"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _watch_parent_cid(args: argparse.Namespace) -> int:
@@ -149,6 +204,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
     ob = resolve_org_bus()
     repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip()
+    ops_hint = (
+        pathlib.Path(ops_dir_arg)
+        if ops_dir_arg
+        else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else None)
+    )
     if bool(getattr(args, "restore", False)):
         restore_fn = getattr(ob.org_bus_supervisor, "restore_persisted_watches", None)
         if restore_fn is None:
@@ -156,6 +216,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 json.dumps({"error": "org_bus_supervisor.restore_persisted_watches is not available"}),
                 file=sys.stderr,
                 flush=True,
+            )
+            _emit_bus_decision_effect(
+                action="cmd_watch",
+                effective=False,
+                consumer_id="org_bus.watch_cli_consumer",
+                activation_mechanism="fractalpus.bus.watch:cmd_watch",
+                before="watch_restore_requested",
+                after="restore_unavailable",
+                receipt_id="watch:restore:unavailable",
+                ops_dir=ops_hint,
+                detail={"mode": "restore", "rc": 2},
             )
             return 2
         result = restore_fn(
@@ -165,6 +236,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
         print(
             json.dumps(result, indent=2) if isinstance(result, dict) else json.dumps({"restored": result}, indent=2),
             flush=True,
+        )
+        _emit_bus_decision_effect(
+            action="cmd_watch",
+            effective=True,
+            consumer_id="org_bus.watch_cli_consumer",
+            activation_mechanism="fractalpus.bus.watch:cmd_watch",
+            before="watch_restore_requested",
+            after="watches_restored",
+            receipt_id="watch:restore:ok",
+            ops_dir=ops_hint,
+            detail={"mode": "restore", "rc": 0},
         )
         return 0
     if ops_dir_arg or repo_root_arg:
@@ -195,7 +277,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     raise
                 print(f"[stigmergic-bridge] warn: on_watch_tick failed ({exc})", file=sys.stderr, flush=True)
     if str(getattr(args, "parent_cid", "") or "").strip() and not str(getattr(args, "manifest", "") or "").strip():
-        return _watch_parent_cid(args)
+        rc = _watch_parent_cid(args)
+        _emit_bus_decision_effect(
+            action="cmd_watch",
+            effective=(rc == 0),
+            consumer_id="org_bus.watch_cli_consumer",
+            activation_mechanism="fractalpus.bus.watch:cmd_watch",
+            before="watch_parent_requested",
+            after=f"watch_parent_rc:{rc}",
+            receipt_id=f"watch:parent:{getattr(args, 'parent_cid', '') or 'unknown'}:{rc}",
+            ops_dir=ops_hint,
+            detail={"mode": "parent_cid", "rc": rc},
+        )
+        return rc
 
     # Resolve paths.shifts_dir from .ops/fractalpus.json when --shifts-dir isn't explicitly passed
     # (or when explicit --slots has 0 matching cards in the current shifts_dir).
@@ -262,9 +356,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 ),
                 flush=True,
             )
+            _emit_bus_decision_effect(
+                action="cmd_watch",
+                effective=False,
+                consumer_id="org_bus.watch_cli_consumer",
+                activation_mechanism="fractalpus.bus.watch:cmd_watch",
+                before="watch_slots_requested",
+                after="no_matching_slots",
+                receipt_id="watch:slots:none",
+                ops_dir=ops_hint,
+                detail={"mode": "manifest", "rc": 1, "reason": "no_matching_slots_in_shifts_dir"},
+            )
             return 1
 
-    return ob.org_bus_supervisor.cmd_watch(
+    rc = ob.org_bus_supervisor.cmd_watch(
         args,
         get_conv_state_fn=ob.get_conv_state,
         has_recent_activity_fn=ob._has_recent_brain_or_swarm_activity,
@@ -277,6 +382,18 @@ def cmd_watch(args: argparse.Namespace) -> int:
         globs_overlap_fn=ob.globs_may_overlap,
         resolve_shifts_dir_fn=ob.pcp_engine.resolve_shifts_dir,
     )
+    _emit_bus_decision_effect(
+        action="cmd_watch",
+        effective=(rc == 0),
+        consumer_id="org_bus.watch_cli_consumer",
+        activation_mechanism="fractalpus.bus.watch:cmd_watch",
+        before="watch_manifest_requested",
+        after=f"watch_completed_rc:{rc}",
+        receipt_id=f"watch:manifest:{pathlib.Path(str(getattr(args, 'manifest', '') or 'default')).name}:{rc}",
+        ops_dir=ops_hint,
+        detail={"mode": "manifest", "rc": rc},
+    )
+    return rc
 
 
 @register_bus_command(

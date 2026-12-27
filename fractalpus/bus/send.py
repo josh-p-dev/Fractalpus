@@ -9,11 +9,67 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _COLLISION_GUARDED_COMMANDS = frozenset(("send", "inbox"))
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash: bool = False,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.send"
+    eff_ops = ops_dir or None
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crash else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -44,9 +100,21 @@ def _install_subparser_collision_guard(subparsers: Any) -> None:
 def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
     to = str(getattr(args, "to", "") or "").strip()
     kind = str(getattr(args, "kind", "") or "").strip()
+    ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
 
     if not to and not kind:
-        return int(resolve_org_bus(org_bus_mod).cmd_send(args))
+        rc = int(resolve_org_bus(org_bus_mod).cmd_send(args))
+        _emit_bus_decision_effect(
+            action="handle_send_legacy",
+            consumer_id="org_bus.legacy_send_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_send",
+            before="send:pending",
+            after=f"send:rc={rc}",
+            receipt_id=f"send:legacy:{rc}",
+            effective=(rc == 0),
+            ops_dir=ops_dir,
+        )
+        return rc
 
     payload: dict[str, Any] = {}
     raw_payload = str(getattr(args, "payload_json", "") or "").strip()
@@ -54,16 +122,37 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         try:
             parsed = json.loads(raw_payload)
         except json.JSONDecodeError as exc:
+            _emit_bus_decision_effect(
+                action="handle_send",
+                consumer_id="fractalpus.comms.router_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_send",
+                before=f"send:{to}",
+                after="send:error",
+                receipt_id=f"send:err:{to}",
+                effective=False,
+                crash=True,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": False, "error": f"Invalid --payload-json: {exc}"})
             return 2
         if not isinstance(parsed, dict):
+            _emit_bus_decision_effect(
+                action="handle_send",
+                consumer_id="fractalpus.comms.router_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_send",
+                before=f"send:{to}",
+                after="send:error",
+                receipt_id=f"send:err:{to}",
+                effective=False,
+                crash=True,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": False, "error": "--payload-json must decode to a JSON object"})
             return 2
         payload = parsed
 
     from fractalpus.comms.router import send_comms_message
 
-    ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
     message = str(getattr(args, "message", "") or getattr(args, "msg", "") or "")
     try:
         receipt = send_comms_message(
@@ -82,9 +171,54 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             ops_dir=ops_dir,
         )
     except ValueError as exc:
+        _emit_bus_decision_effect(
+            action="handle_send",
+            consumer_id="fractalpus.comms.router_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_send",
+            before=f"send:{to}",
+            after="send:error",
+            receipt_id=f"send:err:{to}",
+            effective=False,
+            crash=True,
+            ops_dir=ops_dir,
+        )
         _emit_json({"ok": False, "error": str(exc)})
         return 2
 
+    delivery_state = str(receipt.get("delivery_state") or "") if isinstance(receipt, dict) else ""
+    is_effective = (
+        isinstance(receipt, dict)
+        and receipt.get("ok") is True
+        and delivery_state != "duplicate_suppressed"
+    )
+    is_crash = not isinstance(receipt, dict) or receipt.get("ok") is not True
+    receipt_id = str(
+        (
+            receipt.get("envelope_id")
+            or receipt.get("message_id")
+            or receipt.get("receipt_id")
+            or receipt.get("id")
+            or f"send:{to}"
+        )
+        if isinstance(receipt, dict)
+        else f"send:{to}"
+    )
+    _emit_bus_decision_effect(
+        action="handle_send",
+        consumer_id="fractalpus.comms.router_consumer",
+        activation_mechanism="fractalpus.bus.send:_handle_send",
+        before=f"send:{to}:pending",
+        after=(
+            f"sent:{to}:{kind}"
+            if is_effective
+            else f"{delivery_state or 'failed'}:{to}:{kind}"
+        ),
+        receipt_id=receipt_id,
+        effective=is_effective,
+        crash=is_crash,
+        ops_dir=ops_dir,
+        detail={"to": to, "kind": kind, "delivery_state": delivery_state},
+    )
     if isinstance(receipt, dict):
         _emit_json(receipt)
     else:
@@ -108,6 +242,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
     try:
         if action == "list":
             directory = load_directory(ops_dir=ops_dir)
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=True,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": True, "action": "list", "directory": directory})
             return 0
 
@@ -122,6 +266,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
                 owned_globs=list(getattr(args, "owned_glob", None) or []),
                 ops_dir=ops_dir,
             )
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=True,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": True, "action": "register", "entry": entry})
             return 0
 
@@ -132,6 +286,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
             if not key_or_cid:
                 raise ValueError("unregister requires --role-key or --cid")
             removed = unregister_entry(key_or_cid, ops_dir=ops_dir)
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=bool(removed),
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": True, "action": "unregister", "removed": removed})
             return 0
 
@@ -142,6 +306,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
             resolved = resolve_address(
                 address,
                 sender_cid=str(getattr(args, "sender_cid", "") or "").strip(),
+                ops_dir=ops_dir,
+            )
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=True,
                 ops_dir=ops_dir,
             )
             _emit_json({"ok": True, "action": "resolve", "address": address, "resolved": resolved})
@@ -155,6 +329,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
             subscription = subscribe_topic(
                 topic=topic,
                 subscriber=subscriber,
+                ops_dir=ops_dir,
+            )
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=True,
                 ops_dir=ops_dir,
             )
             _emit_json({"ok": True, "action": "subscribe", "subscription": subscription})
@@ -172,11 +356,31 @@ def _handle_directory(args: argparse.Namespace) -> int:
                 old_cid=(old_cid or None),
                 ops_dir=ops_dir,
             )
+            _emit_bus_decision_effect(
+                action=f"directory_{action}",
+                consumer_id="fractalpus.comms.directory_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_directory",
+                before=f"directory:{action}:pending",
+                after=f"directory:{action}:ok",
+                receipt_id=f"dir:{action}",
+                effective=True,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": True, "action": "rebind", "result": result})
             return 0
 
         raise ValueError(f"Unsupported directory action: {action!r}")
     except ValueError as exc:
+        _emit_bus_decision_effect(
+            action=f"directory_{action or 'unknown'}",
+            consumer_id="fractalpus.comms.directory_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_directory",
+            before=f"directory:{action}:pending",
+            after="directory:error",
+            receipt_id=f"dir:{action}:error",
+            effective=False,
+            ops_dir=ops_dir,
+        )
         _emit_json({"ok": False, "action": action, "error": str(exc)})
         return 2
 
@@ -185,6 +389,7 @@ def _handle_inbox(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
     inbox_action = str(getattr(args, "inbox_action", "") or "").strip()
     recipients = [str(r).strip() for r in (getattr(args, "recipient", None) or []) if str(r).strip()]
     cid = str(getattr(args, "conversation_id", "") or "").strip()
+    ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
 
     if inbox_action in ("list", "drain", "ack") or recipients:
         from fractalpus.comms.directory import drain_inbox, list_inbox
@@ -193,20 +398,50 @@ def _handle_inbox(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         if not recipient_keys and cid:
             recipient_keys.append(cid)
         if not recipient_keys:
+            _emit_bus_decision_effect(
+                action=f"inbox_{inbox_action or 'list'}",
+                consumer_id="fractalpus.comms.inbox_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_inbox",
+                before="inbox:pending",
+                after="inbox:error",
+                receipt_id="inbox:error",
+                effective=False,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": False, "error": "Specify --recipient or --cid/--conversation-id"})
             return 2
 
         effective_action = inbox_action or "list"
-        ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
         try:
             if effective_action == "list":
                 envelopes = list_inbox(recipient_keys, ops_dir=ops_dir)
             else:
                 envelopes = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=True)
         except ValueError as exc:
+            _emit_bus_decision_effect(
+                action=f"inbox_{inbox_action or 'list'}",
+                consumer_id="fractalpus.comms.inbox_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_inbox",
+                before="inbox:pending",
+                after="inbox:error",
+                receipt_id="inbox:error",
+                effective=False,
+                ops_dir=ops_dir,
+            )
             _emit_json({"ok": False, "error": str(exc)})
             return 2
 
+        _emit_bus_decision_effect(
+            action=f"inbox_{effective_action}",
+            consumer_id="fractalpus.comms.inbox_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_inbox",
+            before=f"inbox:{effective_action}:pending",
+            after=f"inbox:{effective_action}:count={len(envelopes)}",
+            receipt_id=f"inbox:{effective_action}:{len(envelopes)}",
+            effective=True,
+            ops_dir=ops_dir,
+            detail={"count": len(envelopes)},
+        )
         _emit_json(
             {
                 "ok": True,
@@ -219,8 +454,29 @@ def _handle_inbox(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         return 0
 
     if cid:
-        return int(resolve_org_bus(org_bus_mod).cmd_inbox(args))
+        rc = int(resolve_org_bus(org_bus_mod).cmd_inbox(args))
+        _emit_bus_decision_effect(
+            action="handle_inbox_legacy",
+            consumer_id="org_bus.legacy_inbox_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_inbox",
+            before=f"inbox:{cid}:pending",
+            after=f"inbox:rc={rc}",
+            receipt_id=f"inbox:legacy:{rc}",
+            effective=(rc == 0),
+            ops_dir=ops_dir,
+        )
+        return rc
 
+    _emit_bus_decision_effect(
+        action="handle_inbox",
+        consumer_id="fractalpus.comms.inbox_consumer",
+        activation_mechanism="fractalpus.bus.send:_handle_inbox",
+        before="inbox:pending",
+        after="inbox:missing_target",
+        receipt_id="inbox:missing",
+        effective=False,
+        ops_dir=ops_dir,
+    )
     _emit_json({"ok": False, "error": "Specify --recipient or --cid/--conversation-id"})
     return 2
 

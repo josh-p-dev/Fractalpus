@@ -77,6 +77,60 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.reap_orphans"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _done_sentinel_exists(card: dict[str, Any]) -> bool:
     """Reject incomplete writes and receipts for a previous occupant of the slot."""
     raw = str(card.get("done_sentinel") or "").strip()
@@ -1204,6 +1258,7 @@ def sweep_orphans(
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin and archive orphaned, superseded, zombie, and workspace-orphan conversations."""
+    t0 = time.perf_counter()
     org_bus = resolve_org_bus(org_bus_mod)
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
     cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
@@ -1557,6 +1612,12 @@ def sweep_orphans(
     pruned_cards: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
+    eff_ops_hint = (
+        (pathlib.Path(repo_root) / ".ops")
+        if repo_root
+        else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
+    )
+
     if dry_run:
         if prune_retired_cards:
             prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=True)
@@ -1564,6 +1625,22 @@ def sweep_orphans(
             would_prune_cards = prune_res["would_prune_cards"]
             pruned_cards = prune_res["pruned_cards"]
             errors.extend(prune_res["errors"])
+        _emit_bus_decision_effect(
+            action="sweep_orphans",
+            effective=False,
+            consumer_id="org_bus.reap_orphans_consumer",
+            activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans",
+            before=f"scanned:{len(cards)}",
+            after=f"dry_run_found:{len(candidates)}",
+            receipt_id=f"reap_orphans:dry_run:{len(candidates)}",
+            ops_dir=eff_ops_hint,
+            detail={
+                "dry_run": True,
+                "scanned": len(cards),
+                "orphans_found": len(candidates),
+                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+            },
+        )
         return {
             "ok": True,
             "dry_run": True,
@@ -1755,6 +1832,27 @@ def sweep_orphans(
         pruned_cards = prune_res["pruned_cards"]
         errors.extend(prune_res["errors"])
 
+    changed = bool(reaped) or bool(pruned_cards) or bool(cards_stamped)
+    _emit_bus_decision_effect(
+        action="sweep_orphans",
+        effective=changed,
+        consumer_id="org_bus.reap_orphans_consumer",
+        activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans",
+        before=f"scanned:{len(cards)}",
+        after=f"reaped:{len(reaped)}:pruned:{len(pruned_cards)}:stamped:{len(cards_stamped)}",
+        receipt_id=f"reap_orphans:{len(reaped)}:{len(pruned_cards)}",
+        ops_dir=eff_ops_hint,
+        detail={
+            "dry_run": False,
+            "scanned": len(cards),
+            "orphans_found": len(candidates),
+            "reaped": len(reaped),
+            "pruned_cards": len(pruned_cards),
+            "cards_stamped": len(cards_stamped),
+            "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+        },
+    )
+
     return {
         "ok": True,
         "dry_run": False,
@@ -1866,6 +1964,14 @@ def _revalidate_superseded_shift(
 
 
 def _cmd_reap_orphans(args: Any) -> int:
+    t0 = time.perf_counter()
+    repo_root_arg = str(getattr(args, "repo_root", "") or "")
+    shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
+    ops_hint = (
+        (pathlib.Path(repo_root_arg) / ".ops")
+        if repo_root_arg
+        else (pathlib.Path(shifts_dir_arg).parent if shifts_dir_arg else None)
+    )
     result = sweep_orphans(
         shifts_dir=getattr(args, "shifts_dir", ""),
         repo_root=getattr(args, "repo_root", ""),
@@ -1879,6 +1985,22 @@ def _cmd_reap_orphans(args: Any) -> int:
         ),
         prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
         include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)),
+    )
+    _emit_bus_decision_effect(
+        action="cmd_reap_orphans",
+        effective=not bool(result.get("dry_run"))
+        and bool(result.get("reaped") or result.get("pruned_cards") or result.get("cards_stamped")),
+        consumer_id="org_bus.reap_orphans_cli_consumer",
+        activation_mechanism="fractalpus.bus.reap_orphans:_cmd_reap_orphans",
+        before=f"scanned:{result.get('scanned', 0)}",
+        after=f"reaped:{len(result.get('reaped') or [])}:pruned:{len(result.get('pruned_cards') or [])}",
+        receipt_id=f"cmd_reap_orphans:{'dry_run' if result.get('dry_run') else 'live'}:{result.get('orphans_found', 0)}",
+        ops_dir=ops_hint,
+        detail={
+            "dry_run": bool(result.get("dry_run")),
+            "orphans_found": int(result.get("orphans_found") or 0),
+            "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+        },
     )
     print(json.dumps(result, indent=2))
     return 0

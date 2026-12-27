@@ -186,20 +186,12 @@ priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<Inpu
             }
             let param_type = obj_get_str(item, "param_type") ?? "str"
             let required = obj_get_bool(item, "required", false)
-            let raw_default: Option<str> = match item.get_view("default") {
+            let default_val: Option<str> = match item.get_view("default") {
                 .Some(dv) => val_to_opt_str(dv),
                 .None => match item.get_view("default_value") {
                     .Some(dv2) => val_to_opt_str(dv2),
                     .None => .None,
                 },
-            }
-            let default_val: Option<str> = if required {
-                match raw_default {
-                    .Some(s) if s.is_empty() => .None,
-                    other => other,
-                }
-            } else {
-                raw_default
             }
             let allowed: Vec<str> = []
             if item.get_view("allowed_values") is .Some(av) {
@@ -236,9 +228,6 @@ priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<Inpu
 
 priv fn parse_condition_array(arr: std.json.Value, label: str) -> Vec<ConditionSpec> fails { ManifestError } {
     let out: Vec<ConditionSpec> = []
-    if arr.is_null() {
-        return out
-    }
     if !arr.is_array() {
         fail .ParseFailed("${label} must be an array of condition objects")
     }

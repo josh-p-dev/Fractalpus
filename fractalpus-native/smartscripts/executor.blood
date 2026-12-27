@@ -814,12 +814,486 @@ priv fn parse_gh_repo_slug_from_url(raw_url: str) -> (str, str, str) fails { Exe
 
     let owner_repo = "${owner}/${repo}"
     let host_low = exec_ascii_lower(clean_host)
-    let slug = if host_low == "github.com" {
-        owner_repo.clone()
-    } else {
-        "${clean_host}/${owner_repo}"
-    }
+    let slug = "${host_low}/${owner_repo}"
     (slug, owner_repo, host_low)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_repo_char(b: u8) -> bool {
+    is_word_byte(b) || b == 45u8 || b == 46u8
+}
+
+priv fn is_rfc3339_utc_timestamp(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 20u64 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(0)) || !is_ascii_digit(s.byte(1)) || !is_ascii_digit(s.byte(2)) || !is_ascii_digit(s.byte(3)) {
+        return false
+    }
+    if s.byte(4) != 45u8 || !is_ascii_digit(s.byte(5)) || !is_ascii_digit(s.byte(6)) || s.byte(7) != 45u8 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(8)) || !is_ascii_digit(s.byte(9)) {
+        return false
+    }
+    let sep = s.byte(10)
+    if sep != 84u8 && sep != 116u8 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(11)) || !is_ascii_digit(s.byte(12)) || s.byte(13) != 58u8 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(14)) || !is_ascii_digit(s.byte(15)) || s.byte(16) != 58u8 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(17)) || !is_ascii_digit(s.byte(18)) {
+        return false
+    }
+    let tail: view str = s[19..]
+    let tail_str = tail.to_owned()
+    let idx: u64 = 0u64
+    let tlen = tail_str.len()
+    if idx < tlen && tail_str.byte(idx) == 46u8 {
+        idx += 1u64
+        let frac_start = idx
+        while idx < tlen && is_ascii_digit(tail_str.byte(idx)) {
+            idx += 1u64
+        }
+        if idx == frac_start {
+            return false
+        }
+    }
+    if idx >= tlen {
+        return false
+    }
+    let tz = tail_str.byte(idx)
+    if (tz == 90u8 || tz == 122u8) && idx + 1u64 == tlen {
+        return true
+    }
+    if (tz == 43u8 || tz == 45u8) && idx + 6u64 == tlen {
+        return is_ascii_digit(tail_str.byte(idx + 1u64))
+            && is_ascii_digit(tail_str.byte(idx + 2u64))
+            && tail_str.byte(idx + 3u64) == 58u8
+            && is_ascii_digit(tail_str.byte(idx + 4u64))
+            && is_ascii_digit(tail_str.byte(idx + 5u64))
+    }
+    false
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn is_cycle_relation_kind(kind_low: str) -> bool {
+    kind_low == "depends_on" || kind_low == "blocks" || kind_low == "portfolio_child"
+}
+
+priv fn parse_cycle_relation_markers(text: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if text.is_empty() {
+        return out
+    }
+    let low = exec_ascii_lower(text)
+    let n = low.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let open_opt: Option<u64> = (try { low.find_from("<!--", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            break
+        }
+        let close_opt: Option<u64> = (try { low.find_from("-->", open_idx + 4u64)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            break
+        }
+        let inner_v: view str = low[open_idx + 4u64..close_idx]
+        let toks = split_ascii_ws(inner_v.to_owned())
+        if toks.len() == 3u64 && toks[0] == "fractalpus:relation" {
+            let kind_tok = toks[1]
+            let target_tok = toks[2]
+            if kind_tok.starts_with("kind=") && target_tok.starts_with("target=#") {
+                let kind_v: view str = kind_tok[5..]
+                let kind = kind_v.to_owned()
+                let num_v: view str = target_tok[8..]
+                let num_str = num_v.to_owned()
+                if is_cycle_relation_kind(kind) {
+                    let parsed_opt: Option<u64> = (try { std.num.parse_u64(num_str)? }).ok()
+                    if parsed_opt is .Some(target_num) && target_num > 0u64 {
+                        out.push((move kind, target_num))
+                    }
+                }
+            }
+        }
+        pos = close_idx + 3u64
+    }
+    out
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_opt_pos_u64_json(v: std.json.Value) -> Option<u64> {
+    if v.as_bool() is .Some(_) {
+        return .None
+    }
+    if v.as_u64() is .Some(u) {
+        return if u > 0u64 { .Some(u) } else { .None }
+    }
+    if v.as_i64() is .Some(n) {
+        return if n > 0 { .Some(n.to_u64()) } else { .None }
+    }
+    if v.as_str_view() is .Some(sv) {
+        let s = sv.to_owned().trim()
+        let stripped = if s.starts_with("#") {
+            let tail: view str = s[1..]
+            tail.to_owned()
+        } else {
+            s
+        }
+        let parsed: Option<u64> = (try { std.num.parse_u64(stripped)? }).ok()
+        if parsed is .Some(u) && u > 0u64 {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+priv fn add_relation_edge(mut edges: std.SecureMap<str, Vec<u64>>, src: u64, dst: u64) {
+    let key = "${src}"
+    let targets: Vec<u64> = edges.get_cloned_str(key) ?? []
+    if !vec_contains_u64(targets, dst) {
+        targets.push(dst)
+        edges.insert(move key, move targets)
+    }
+}
+
+priv fn record_issue_relation_edge(mut edges: std.SecureMap<str, Vec<u64>>, issue_num: u64, kind_low: str, target_num: u64) {
+    if !is_cycle_relation_kind(kind_low) || target_num == 0u64 {
+        return
+    }
+    if kind_low == "blocks" {
+        add_relation_edge(mut edges, target_num, issue_num)
+    } else {
+        add_relation_edge(mut edges, issue_num, target_num)
+    }
+}
+
+priv fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut edges: std.SecureMap<str, Vec<u64>>) {
+    let body = obj_str_field(issue, "body")
+    if !body.is_empty() {
+        for rel in parse_cycle_relation_markers(body) {
+            record_issue_relation_edge(mut edges, issue_num, rel.0, rel.1)
+        }
+    }
+    if issue.get_view("comments") is .Some(raw_comments) {
+        let comment_arr_opt: Option<std.json.Value> = if raw_comments.is_array() {
+            .Some(raw_comments.to_owned())
+        } else if raw_comments.is_object() {
+            match raw_comments.get_view("nodes") {
+                .Some(nodes) if nodes.is_array() => .Some(nodes.to_owned()),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        if comment_arr_opt is .Some(c_arr) {
+            for j in 0..c_arr.len() {
+                if c_arr.at_view(j) is .Some(c_item) {
+                    let c_text: str = if c_item.as_str_view() is .Some(sv) {
+                        sv.to_owned()
+                    } else if c_item.is_object() {
+                        obj_str_field(c_item, "body")
+                    } else {
+                        ""
+                    }
+                    if !c_text.is_empty() {
+                        for rel in parse_cycle_relation_markers(c_text) {
+                            record_issue_relation_edge(mut edges, issue_num, rel.0, rel.1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if issue.get_view("relations") is .Some(raw_rels) {
+        if raw_rels.is_array() {
+            for j in 0..raw_rels.len() {
+                if raw_rels.at_view(j) is .Some(r_item) {
+                    if r_item.is_object() {
+                        let kind_low = exec_ascii_lower(obj_str_field(r_item, "kind").trim())
+                        let tgt_opt: Option<u64> = match r_item.get_view("target") {
+                            .Some(tv) => parse_opt_pos_u64_json(tv),
+                            .None => match r_item.get_view("to") {
+                                .Some(tv2) => parse_opt_pos_u64_json(tv2),
+                                .None => .None,
+                            },
+                        }
+                        if tgt_opt is .Some(tgt_num) {
+                            record_issue_relation_edge(mut edges, issue_num, kind_low, tgt_num)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn format_cycle_canon(path: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_u64(path[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn count_relation_cycles(
+    edges: std.SecureMap<str, Vec<u64>>,
+    open_issue_set: std.SecureMap<str, bool>,
+) -> u64 needs { std.sys.Random } fails { ExecError } {
+    let all_nodes: Vec<u64> = []
+    let seen_nodes = new_secure_bool_map()?
+    let src_keys = edges.keys()
+    for sk in src_keys {
+        let parsed_src: Option<u64> = (try { std.num.parse_u64(sk)? }).ok()
+        if parsed_src is .Some(s_num) {
+            if !seen_nodes.contains_str(sk) {
+                seen_nodes.insert(sk.clone(), true)
+                all_nodes.push(s_num)
+            }
+            if edges.get_cloned_str(sk) is .Some(targets) {
+                for t in targets {
+                    let tk = "${t}"
+                    if !seen_nodes.contains_str(tk) {
+                        seen_nodes.insert(move tk, true)
+                        all_nodes.push(t)
+                    }
+                }
+            }
+        }
+    }
+    all_nodes.sort()
+
+    let canonical_cycles = new_secure_bool_map()?
+    for start in all_nodes {
+        let stack_nodes: Vec<u64> = [start]
+        let stack_paths: Vec<Vec<u64>> = [[start]]
+        while !stack_nodes.is_empty() {
+            let cur = stack_nodes.pop() catch {
+                NotFound { .. } => break,
+            }
+            let path = stack_paths.pop() catch {
+                NotFound { .. } => break,
+            }
+            let cur_key = "${cur}"
+            let nexts: Vec<u64> = edges.get_cloned_str(cur_key) ?? []
+            nexts.sort()
+            for nxt in nexts {
+                if nxt < start {
+                    continue
+                }
+                if nxt == start {
+                    let touches_open = for pn in path {
+                        if open_issue_set.contains_str("${pn}") {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if touches_open {
+                        canonical_cycles.insert(format_cycle_canon(path), true)
+                    }
+                } else if !vec_contains_u64(path, nxt) {
+                    let next_path = path.clone()
+                    next_path.push(nxt)
+                    stack_nodes.push(nxt)
+                    stack_paths.push(move next_path)
+                }
+            }
+        }
+    }
+    canonical_cycles.len()
+}
+
+priv fn is_closing_keyword(word_low: str) -> bool {
+    word_low == "close"
+        || word_low == "closes"
+        || word_low == "closed"
+        || word_low == "fix"
+        || word_low == "fixes"
+        || word_low == "fixed"
+        || word_low == "resolve"
+        || word_low == "resolves"
+        || word_low == "resolved"
+}
+
+priv fn parse_issue_ref_at(low: str, pos: u64) -> Option<(u64, u64)> {
+    let n = low.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if low.byte(i) != 35u8 {
+        let owner_start = i
+        while i < n && is_repo_char(low.byte(i)) {
+            i += 1u64
+        }
+        if i == owner_start || i >= n || low.byte(i) != 47u8 {
+            return .None
+        }
+        i += 1u64
+        let repo_start = i
+        while i < n && is_repo_char(low.byte(i)) {
+            i += 1u64
+        }
+        if i == repo_start || i >= n || low.byte(i) != 35u8 {
+            return .None
+        }
+    }
+    i += 1u64
+    let d_start = i
+    while i < n && is_ascii_digit(low.byte(i)) {
+        i += 1u64
+    }
+    if i == d_start {
+        return .None
+    }
+    if i < n && is_word_byte(low.byte(i)) {
+        return .None
+    }
+    let digits_v: view str = low[d_start..i]
+    let num_opt: Option<u64> = (try { std.num.parse_u64(digits_v.to_owned())? }).ok()
+    match num_opt {
+        .Some(num) if num > 0u64 => .Some((num, i)),
+        _ => .None,
+    }
+}
+
+priv fn extract_closing_issue_refs(text: str) -> Vec<u64> {
+    let refs: Vec<u64> = []
+    if text.is_empty() {
+        return refs
+    }
+    let low = exec_ascii_lower(text)
+    let n = low.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !is_word_byte(low.byte(i)) {
+            i += 1u64
+            continue
+        }
+        let w_start = i
+        while i < n && is_word_byte(low.byte(i)) {
+            i += 1u64
+        }
+        let word_v: view str = low[w_start..i]
+        if !is_closing_keyword(word_v.to_owned()) {
+            continue
+        }
+        let p = i
+        while p < n && is_ascii_ws(low.byte(p)) {
+            p += 1u64
+        }
+        if p < n && low.byte(p) == 58u8 {
+            p += 1u64
+            let ws_start = p
+            while p < n && is_ascii_ws(low.byte(p)) {
+                p += 1u64
+            }
+            if p == ws_start {
+                continue
+            }
+        } else if p == i {
+            continue
+        }
+        let .Some((first_num, next_p)) = parse_issue_ref_at(low, p) else {
+            continue
+        }
+        if !vec_contains_u64(refs, first_num) {
+            refs.push(first_num)
+        }
+        let cur = next_p
+        loop {
+            let sep_p = cur
+            while sep_p < n && is_ascii_ws(low.byte(sep_p)) {
+                sep_p += 1u64
+            }
+            if sep_p >= n {
+                break
+            }
+            let b = low.byte(sep_p)
+            let after_sep: u64 = 0u64
+            let found_sep = false
+            if b == 44u8 || b == 59u8 || b == 47u8 || b == 38u8 {
+                after_sep = sep_p + 1u64
+                found_sep = true
+            } else if sep_p + 3u64 <= n {
+                let maybe_and: view str = low[sep_p..sep_p + 3u64]
+                if maybe_and == "and" {
+                    let before_ok = sep_p == 0u64 || !is_word_byte(low.byte(sep_p - 1u64))
+                    let after_ok = sep_p + 3u64 == n || !is_word_byte(low.byte(sep_p + 3u64))
+                    if before_ok && after_ok {
+                        after_sep = sep_p + 3u64
+                        found_sep = true
+                    }
+                }
+            }
+            if !found_sep {
+                break
+            }
+            while after_sep < n && is_ascii_ws(low.byte(after_sep)) {
+                after_sep += 1u64
+            }
+            let .Some((more_num, after_ref)) = parse_issue_ref_at(low, after_sep) else {
+                break
+            }
+            if !vec_contains_u64(refs, more_num) {
+                refs.push(more_num)
+            }
+            cur = after_ref
+        }
+        i = cur
+    }
+    refs
 }
 
 priv fn is_active_shift_status(status_low: str) -> bool {
@@ -831,6 +1305,45 @@ priv fn is_active_shift_status(status_low: str) -> bool {
         || status_low == "waiting_on_children"
         || status_low == "idle"
         || status_low == "ready"
+        || status_low == "in_progress"
+        || status_low == "pending"
+        || status_low == "open"
+}
+
+priv fn is_retired_or_terminal_card_map(card: std.SecureMap<str, std.json.Value>) -> bool {
+    if card.get_view_str("retired") is .Some(rv) {
+        if rv.as_bool() is .Some(true) {
+            return true
+        }
+    }
+    if card.get_view_str("archived") is .Some(av) {
+        if av.as_bool() is .Some(true) {
+            return true
+        }
+    }
+    if card.get_view_str("active") is .Some(act_v) {
+        if act_v.as_bool() is .Some(false) {
+            return true
+        }
+    }
+    if !map_str_field(card, "archived_utc").trim().is_empty() {
+        return true
+    }
+    if !map_str_field(card, "retired_utc").trim().is_empty() {
+        return true
+    }
+    if !map_str_field(card, "successor_cid").trim().is_empty() {
+        return true
+    }
+    let st_low = exec_ascii_lower(map_str_field(card, "status").trim())
+    if !st_low.is_empty() && !is_active_shift_status(st_low) {
+        return true
+    }
+    let state_low = exec_ascii_lower(map_str_field(card, "state").trim())
+    if !state_low.is_empty() && !is_active_shift_status(state_low) {
+        return true
+    }
+    false
 }
 
 priv fn is_manifest_filename_exec(name: str) -> bool {
@@ -895,16 +1408,89 @@ priv fn parse_json_str_val(s: str) -> std.json.Value {
     std.json.Value.Str { value: s.clone() }
 }
 
-priv fn archive_card_map(mut card: std.SecureMap<str, std.json.Value>, successor_cid: str) {
+priv fn read_directory_updated_utc(target_path: str, inputs: std.SecureMap<str, TypedValue>) -> str needs { std.sys.Fs, std.sys.Random } {
+    let candidates: Vec<str> = []
+    if inputs.get_view_str("repo_root") is .Some(tv) {
+        let root = typed_value_to_str(tv).trim()
+        if !root.is_empty() {
+            candidates.push(std.path.join(std.path.join(root, ".ops"), "bus_directory.json"))
+        }
+    }
+    let shifts_dir_opt: Option<str> = (try { std.path.parent(target_path)? }).ok()
+    if shifts_dir_opt is .Some(shifts_dir) {
+        let ops_dir_opt: Option<str> = (try { std.path.parent(shifts_dir)? }).ok()
+        if ops_dir_opt is .Some(ops_dir) {
+            candidates.push(std.path.join(ops_dir, "bus_directory.json"))
+        }
+    }
+    for cand in candidates {
+        let exists = std.sys.Fs.exists(cand) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            continue
+        }
+        let raw_opt: Option<str> = (try { std.sys.Fs.read_text(cand)? }).ok()
+        if raw_opt is .Some(raw) {
+            let cleaned = strip_utf8_bom_exec(raw).trim()
+            let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = (try {
+                std.json.decode_secure_map<std.json.Value>(cleaned)?
+            }).ok()
+            if parsed_opt is .Some(dir_map) {
+                let ts = map_str_field(dir_map, "updated_at_utc").trim()
+                if is_rfc3339_utc_timestamp(ts) {
+                    return ts
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn resolve_live_archive_timestamp(
+    target_path: str,
+    inputs: std.SecureMap<str, TypedValue>,
+    cond_values: std.SecureMap<str, str>,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let dir_ts = read_directory_updated_utc(target_path, inputs)
+    if is_rfc3339_utc_timestamp(dir_ts) {
+        return dir_ts
+    }
+    if lookup_condition_value(cond_values, "outputs.lifecycle_timestamp_utc") is .Some(ctx_ts) {
+        let clean = ctx_ts.trim()
+        if is_rfc3339_utc_timestamp(clean) {
+            return clean
+        }
+    }
+    ""
+}
+
+priv fn pick_card_archive_timestamp(card: std.SecureMap<str, std.json.Value>, live_ts: str) -> str {
+    if is_rfc3339_utc_timestamp(live_ts) {
+        return live_ts.trim()
+    }
+    let upd = map_str_field(card, "updated_utc").trim()
+    if is_rfc3339_utc_timestamp(upd) {
+        return upd
+    }
+    let created = map_str_field(card, "created_utc").trim()
+    if is_rfc3339_utc_timestamp(created) {
+        return created
+    }
+    "1970-01-01T00:00:00Z"
+}
+
+priv fn archive_card_map(mut card: std.SecureMap<str, std.json.Value>, successor_cid: str, live_ts: str) {
+    let archive_ts = pick_card_archive_timestamp(card, live_ts)
     card.insert("retired", std.json.Value.Bool { value: true })
     card.insert("archived", std.json.Value.Bool { value: true })
     card.insert("active", std.json.Value.Bool { value: false })
     card.insert("status", parse_json_str_val("retired"))
-    if map_str_field(card, "archived_utc").trim().is_empty() {
-        card.insert("archived_utc", parse_json_str_val("archived-native"))
+    if !is_rfc3339_utc_timestamp(map_str_field(card, "archived_utc")) {
+        card.insert("archived_utc", parse_json_str_val(archive_ts))
     }
-    if map_str_field(card, "retired_utc").trim().is_empty() {
-        card.insert("retired_utc", parse_json_str_val("archived-native"))
+    if !is_rfc3339_utc_timestamp(map_str_field(card, "retired_utc")) {
+        card.insert("retired_utc", parse_json_str_val(archive_ts))
     }
     if !successor_cid.is_empty() {
         card.insert("successor_cid", parse_json_str_val(successor_cid))
@@ -916,6 +1502,7 @@ priv fn update_manifest_conversations(
     target_cid: str,
     new_parent_cid: str,
     archive_mode: bool,
+    live_ts: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Random } fails { ExecError } {
     let raw = std.sys.Fs.read_text(manifest_path) catch {
         std.sys.IoError { .. } => fail .StepFailed("failed to read shift manifest '${manifest_path}'"),
@@ -932,7 +1519,8 @@ priv fn update_manifest_conversations(
 
     if !archive_mode && !new_parent_cid.is_empty() {
         let top_parent = map_str_field(root, "parent_conversation_id").trim()
-        if top_parent == target_cid {
+        let top_cid = map_str_field(root, "conversation_id").trim()
+        if top_parent == target_cid && top_cid != target_cid && top_cid != new_parent_cid && !is_retired_or_terminal_card_map(root) {
             root.insert("previous_parent_conversation_id", parse_json_str_val(target_cid))
             root.insert("parent_conversation_id", parse_json_str_val(new_parent_cid))
             dirty = true
@@ -951,16 +1539,16 @@ priv fn update_manifest_conversations(
                 if conv_arr.at_view(i) is .Some(entry) {
                     if entry.is_object() {
                         let emap = json_val_to_secure_map(entry)?
+                        let ecid = map_str_field(emap, "conversation_id").trim()
                         if archive_mode {
-                            let ecid = map_str_field(emap, "conversation_id").trim()
                             if ecid == target_cid {
-                                archive_card_map(mut emap, new_parent_cid)
+                                archive_card_map(mut emap, new_parent_cid, live_ts)
                                 updated_count += 1u64
                                 dirty = true
                             }
                         } else {
                             let eparent = map_str_field(emap, "parent_conversation_id").trim()
-                            if eparent == target_cid {
+                            if eparent == target_cid && ecid != target_cid && ecid != new_parent_cid && !is_retired_or_terminal_card_map(emap) {
                                 emap.insert("previous_parent_conversation_id", parse_json_str_val(target_cid))
                                 emap.insert("parent_conversation_id", parse_json_str_val(new_parent_cid))
                                 updated_count += 1u64
@@ -1025,6 +1613,7 @@ priv fn execute_fs_lifecycle_step(
             ""
         }
 
+        let live_ts = resolve_live_archive_timestamp(target_path, inputs, cond_values)
         let archived_count: u64 = 0u64
         let card_exists = std.sys.Fs.exists(target_path) catch {
             std.sys.IoError { .. } => fail .StepFailed("failed to stat shift card '${target_path}'"),
@@ -1039,7 +1628,7 @@ priv fn execute_fs_lifecycle_step(
                 std.json.Bad { .. } => fail .StepFailed("invalid JSON in shift card '${target_path}'"),
                 std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
             }
-            archive_card_map(mut card_map, successor_cid)
+            archive_card_map(mut card_map, successor_cid, live_ts)
             let updated_json = encode_secure_json_obj(card_map)
             std.sys.write_text(target_path, updated_json) catch {
                 std.sys.IoError { .. } => fail .StepFailed("failed to archive shift card '${target_path}'"),
@@ -1066,7 +1655,7 @@ priv fn execute_fs_lifecycle_step(
                     names.sort()
                     for fname in names {
                         let mpath = std.path.join(shifts_dir, fname)
-                        let _ = update_manifest_conversations(mpath, target_cid, successor_cid, true)?
+                        let _ = update_manifest_conversations(mpath, target_cid, successor_cid, true, live_ts)?
                     }
                 }
             }
@@ -1110,7 +1699,7 @@ priv fn execute_fs_lifecycle_step(
                 }
                 let fpath = std.path.join(target_path, fname)
                 if is_manifest_filename_exec(fname) {
-                    let _ = update_manifest_conversations(fpath, old_cid, new_cid, false)?
+                    let _ = update_manifest_conversations(fpath, old_cid, new_cid, false, "")?
                     continue
                 }
                 let raw = std.sys.Fs.read_text(fpath) catch {
@@ -1124,7 +1713,7 @@ priv fn execute_fs_lifecycle_step(
                 }
                 let cid = map_str_field(card_map, "conversation_id").trim()
                 let parent_cid = map_str_field(card_map, "parent_conversation_id").trim()
-                if parent_cid == old_cid && cid != old_cid && cid != new_cid {
+                if parent_cid == old_cid && cid != old_cid && cid != new_cid && !is_retired_or_terminal_card_map(card_map) {
                     card_map.insert("previous_parent_conversation_id", parse_json_str_val(old_cid))
                     card_map.insert("parent_conversation_id", parse_json_str_val(new_cid))
                     let out_json = encode_secure_json_obj(card_map)
@@ -1370,31 +1959,42 @@ priv fn apply_step_output_kind(
         if !arr.is_array() {
             fail .StepFailed("expected JSON array from gh issue list during board audit")
         }
+        if arr.len() >= 1000u64 {
+            fail .StepFailed("live board audit truncated: gh issue list returned ${arr.len()} items (limit=1000); provide paginated audit_json_path")
+        }
         let status_conflict_p0: u64 = 0u64
         let open_checked: u64 = 0u64
         let open_nums = std.bytes.Bytes.new()
         let first_num = true
+        let open_issue_set = new_secure_bool_map()?
+        let relation_edges: std.SecureMap<str, Vec<u64>> = std.SecureMap.new<str, Vec<u64>>() catch {
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
 
         for i in 0..arr.len() {
             if arr.at_view(i) is .Some(issue) {
                 if !issue.is_object() {
                     fail .StepFailed("invalid issue object at index ${i} in gh issue list")
                 }
+                let .Some(num_v) = issue.get_view("number") else {
+                    fail .StepFailed("issue at index ${i} missing 'number' field")
+                }
+                let num = parse_pos_u64_json(num_v, "issues[${i}].number")?
+                collect_issue_relation_edges(issue, num, mut relation_edges)
+
                 let state_raw = obj_str_field(issue, "state").trim()
                 let state_low = if state_raw.is_empty() { "open" } else { exec_ascii_lower(state_raw) }
                 if state_low != "open" {
                     continue
                 }
-                let .Some(num_v) = issue.get_view("number") else {
-                    fail .StepFailed("issue at index ${i} missing 'number' field")
-                }
-                let num = parse_pos_u64_json(num_v, "issues[${i}].number")?
                 open_checked += 1u64
+                let num_key = "${num}"
+                open_issue_set.insert(num_key.clone(), true)
                 if !first_num {
                     open_nums.push_byte(',')
                 }
                 first_num = false
-                open_nums.push_str("${num}")
+                open_nums.push_str(num_key)
 
                 let seen_statuses = new_secure_bool_map()?
                 if issue.get_view("labels") is .Some(lbls) {
@@ -1422,9 +2022,13 @@ priv fn apply_step_output_kind(
             }
         }
 
+        let cycle_p0 = count_relation_cycles(relation_edges, open_issue_set)?
+        let open_p0_total = status_conflict_p0 + cycle_p0
         let open_csv = open_nums.to_str() ?? ""
         record_output(mut outputs, mut cond_values, "open_issues_checked", "${open_checked}")
-        record_output(mut outputs, mut cond_values, "open_issues_p0_count", "${status_conflict_p0}")
+        record_output(mut outputs, mut cond_values, "status_conflict_p0_count", "${status_conflict_p0}")
+        record_output(mut outputs, mut cond_values, "relation_cycle_p0_count", "${cycle_p0}")
+        record_output(mut outputs, mut cond_values, "open_issues_p0_count", "${open_p0_total}")
         record_output(mut outputs, mut cond_values, "open_issue_numbers", open_csv)
         return
     }
@@ -1439,6 +2043,9 @@ priv fn apply_step_output_kind(
         }
         if !arr.is_array() {
             fail .StepFailed("expected JSON array from gh pr list during board audit")
+        }
+        if arr.len() >= 1000u64 {
+            fail .StepFailed("live board audit truncated: gh pr list returned ${arr.len()} items (limit=1000); provide paginated audit_json_path")
         }
 
         let open_set = new_secure_bool_map()?
@@ -1466,6 +2073,17 @@ priv fn apply_step_output_kind(
                 if !pr.is_object() {
                     fail .StepFailed("invalid PR object at index ${i} in gh pr list")
                 }
+                let pr_title = obj_str_field(pr, "title")
+                let pr_body = obj_str_field(pr, "body")
+                if !pr_title.is_empty() || !pr_body.is_empty() {
+                    let combined = "${pr_title}\n${pr_body}"
+                    for ref_num in extract_closing_issue_refs(combined) {
+                        let key = "${ref_num}"
+                        if open_set.contains_str(key) {
+                            flagged_unclosed.insert(move key, true)
+                        }
+                    }
+                }
                 if pr.get_view("closingIssuesReferences") is .Some(refs_v) {
                     let ref_list_opt: Option<std.json.Value> = if refs_v.is_array() {
                         .Some(refs_v.to_owned())
@@ -1482,12 +2100,17 @@ priv fn apply_step_output_kind(
                             if ref_arr.at_view(j) is .Some(r_item) {
                                 if r_item.is_object() {
                                     if r_item.get_view("number") is .Some(n_v) {
-                                        if n_v.as_u64() is .Some(n_u) {
+                                        if parse_opt_pos_u64_json(n_v) is .Some(n_u) {
                                             let key = "${n_u}"
                                             if open_set.contains_str(key) {
                                                 flagged_unclosed.insert(move key, true)
                                             }
                                         }
+                                    }
+                                } else if parse_opt_pos_u64_json(r_item) is .Some(n_u2) {
+                                    let key = "${n_u2}"
+                                    if open_set.contains_str(key) {
+                                        flagged_unclosed.insert(move key, true)
                                     }
                                 }
                             }
@@ -1502,7 +2125,7 @@ priv fn apply_step_output_kind(
         record_output(mut outputs, mut cond_values, "merged_pr_unclosed_p0_count", "${unclosed_p0}")
         record_output(mut outputs, mut cond_values, "p0_count", "${total_p0}")
         if total_p0 != 0u64 {
-            fail .StepFailed("live board audit reported ${total_p0} P0 findings (status_conflict=${open_p0}, merged_pr_unclosed=${unclosed_p0})")
+            fail .StepFailed("live board audit reported ${total_p0} P0 findings (open_issues_p0=${open_p0}, merged_pr_unclosed=${unclosed_p0})")
         }
         return
     }
@@ -1640,11 +2263,18 @@ priv fn apply_step_output_kind(
         if bound_cid != expected_cid {
             fail .StepFailed("directory rebind returned conversation_id '${bound_cid}', expected '${expected_cid}'")
         }
+        let rebound_ts = map_str_field(root, "rebound_at_utc").trim()
+        let updated_ts = map_str_field(root, "updated_at_utc").trim()
+        if is_rfc3339_utc_timestamp(rebound_ts) {
+            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", rebound_ts)
+        } else if is_rfc3339_utc_timestamp(updated_ts) {
+            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", updated_ts)
+        }
         record_output(mut outputs, mut cond_values, "rebind_verified", "true")
         return
     }
 
-    if kind == "validate_rebound_role_owner" {
+    if kind == "validate_directory_role_owner" {
         let expected_cid = match inputs.get_view_str("new_shift_id") {
             .Some(tv) => typed_value_to_str(tv).trim(),
             .None => "",
@@ -1659,31 +2289,55 @@ priv fn apply_step_output_kind(
         }
         let cleaned = strip_utf8_bom_exec(payload).trim()
         if cleaned.is_empty() {
-            fail .StepFailed("empty response confirming rebound role '${role_key}'")
+            fail .StepFailed("empty JSON response from directory load confirming role '${role_key}'")
         }
-        let arr = std.json.Value.parse(cleaned) catch {
-            std.json.Bad { .. } => fail .StepFailed("invalid JSON confirming rebound role '${role_key}'"),
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from directory load confirming role '${role_key}'"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
         }
-        if !arr.is_array() || arr.len() == 0u64 {
-            fail .StepFailed("rebound role '${role_key}' resolved to empty array")
+        let root_ts = map_str_field(root, "updated_at_utc").trim()
+        if is_rfc3339_utc_timestamp(root_ts) {
+            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", root_ts)
         }
-        let matched_new = false
-        for i in 0..arr.len() {
-            if arr.at_view(i) is .Some(entry) {
-                if entry.is_object() {
-                    let cid = obj_str_field(entry, "conversation_id").trim()
-                    let src = exec_ascii_lower(obj_str_field(entry, "source").trim())
-                    if cid == old_cid {
-                        fail .StepFailed("stale role ownership: '${role_key}' still resolves to predecessor '${old_cid}'")
-                    }
-                    if cid == expected_cid && (src == "directory" || src == "shift_card") {
-                        matched_new = true
+        let .Some(entries_v) = root.get_view_str("entries") else {
+            fail .StepFailed("directory load response missing 'entries' object for role '${role_key}'")
+        }
+        if !entries_v.is_object() {
+            fail .StepFailed("directory load 'entries' is not an object for role '${role_key}'")
+        }
+        let entries_map = json_val_to_secure_map(entries_v)?
+        let role_low = exec_ascii_lower(role_key.trim())
+        let matched_entry_opt: Option<std.SecureMap<str, std.json.Value>> = .None
+        let ekeys = entries_map.keys()
+        for k in ekeys {
+            if exec_ascii_lower(k.trim()) == role_low {
+                if entries_map.get_view_str(k) is .Some(ev) {
+                    if ev.is_object() {
+                        matched_entry_opt = .Some(json_val_to_secure_map(ev)?)
+                        break
                     }
                 }
             }
         }
-        if !matched_new {
-            fail .StepFailed("role '${role_key}' did not resolve to active successor '${expected_cid}'")
+        let .Some(role_entry) = matched_entry_opt else {
+            fail .StepFailed("directory missing role binding entry for '${role_key}'")
+        }
+        let bound_cid = map_str_field(role_entry, "conversation_id").trim()
+        if bound_cid.is_empty() {
+            fail .StepFailed("directory entry for '${role_key}' has empty conversation_id")
+        }
+        if bound_cid == old_cid {
+            fail .StepFailed("stale role ownership: directory '${role_key}' still points to predecessor '${old_cid}'")
+        }
+        if bound_cid != expected_cid {
+            fail .StepFailed("directory '${role_key}' points to '${bound_cid}', expected successor '${expected_cid}'")
+        }
+        let entry_ts = map_str_field(role_entry, "updated_at_utc").trim()
+        let entry_rebound_ts = map_str_field(role_entry, "rebound_at_utc").trim()
+        if is_rfc3339_utc_timestamp(entry_ts) {
+            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", entry_ts)
+        } else if is_rfc3339_utc_timestamp(entry_rebound_ts) {
+            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", entry_rebound_ts)
         }
         record_output(mut outputs, mut cond_values, "role_owner_verified", "true")
         return
@@ -1702,7 +2356,7 @@ priv fn apply_dry_run_output_kind(
     if kind == "set_checks_passed" {
         record_output(mut outputs, mut cond_values, "checks_passed", "true")
     } else if kind == "capture_gh_repo_slug" {
-        record_output(mut outputs, mut cond_values, "repo_slug", "dry-run-owner/dry-run-repo")
+        record_output(mut outputs, mut cond_values, "repo_slug", "github.com/dry-run-owner/dry-run-repo")
         record_output(mut outputs, mut cond_values, "repo_owner_name", "dry-run-owner/dry-run-repo")
         record_output(mut outputs, mut cond_values, "repo_host", "github.com")
     } else if kind == "extract_p0_count" || kind == "audit_merged_prs_p0" {
@@ -1734,7 +2388,7 @@ priv fn apply_dry_run_output_kind(
         record_output(mut outputs, mut cond_values, "successor_resolved", "true")
     } else if kind == "validate_rebind_response" {
         record_output(mut outputs, mut cond_values, "rebind_verified", "true")
-    } else if kind == "validate_rebound_role_owner" {
+    } else if kind == "validate_directory_role_owner" {
         record_output(mut outputs, mut cond_values, "role_owner_verified", "true")
     } else if kind == "archive_lane_card" || kind == "archive_predecessor_card" {
         record_output(mut outputs, mut cond_values, "archived_cards_count", "0")
@@ -1753,10 +2407,22 @@ priv fn resolve_fs_step_path(
     } else {
         step.params.get_cloned_str("path") ?? step.action.clone()
     }
+    let raw_trimmed = raw_path.trim()
+    let already_rooted = raw_trimmed == "{{repo_root}}"
+        || raw_trimmed.starts_with("{{repo_root}}/")
+        || raw_trimmed.starts_with("{{repo_root}}\\")
+        || raw_trimmed == "{{inputs.repo_root}}"
+        || raw_trimmed.starts_with("{{inputs.repo_root}}/")
+        || raw_trimmed.starts_with("{{inputs.repo_root}}\\")
     let interpolated = interpolate_with_context(raw_path, inputs, cond_values, .None, true)?
     let trimmed = interpolated.trim()
     if trimmed.is_empty() {
         fail .StepFailed("step ${step.step_index} ('${step.action}') resolved to empty file path")
+    }
+    if already_rooted {
+        check_bucket_a_safe(trimmed)?
+        check_no_path_traversal(trimmed)?
+        return trimmed
     }
     resolve_repo_scoped_path(trimmed, inputs)?
 }
@@ -1784,7 +2450,7 @@ priv fn link_created_sub_issue(
 
     // Step A: Fetch sub-issue numeric database ID for GitHub Sub-Issues REST API.
     let id_args: Vec<str> = ["api"]
-    if !repo_host.is_empty() && repo_host != "github.com" {
+    if !repo_host.is_empty() {
         id_args.push("--hostname")
         id_args.push(repo_host.clone())
     }
@@ -1819,7 +2485,7 @@ priv fn link_created_sub_issue(
 
     // Step B: Link sub-issue to parent epic via native GitHub Sub-Issues API.
     let link_args: Vec<str> = ["api"]
-    if !repo_host.is_empty() && repo_host != "github.com" {
+    if !repo_host.is_empty() {
         link_args.push("--hostname")
         link_args.push(repo_host.clone())
     }

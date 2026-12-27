@@ -406,6 +406,55 @@ test "manifest: malformed when/preconditions/postconditions guards fail closed d
         }
         """
         assert (try parse_manifest_json(bad_post)) is .Err(.ParseFailed(_))
+
+        // Explicit JSON null guards MUST fail closed (Astra P1 #7).
+        let null_when = """
+        {
+          "skill_id": "null-when",
+          "workflow_name": "Null When",
+          "steps": [
+            { "step_index": 0, "action": "noop", "step_kind": "native_command", "command_argv": ["git", "status"], "when": null }
+          ]
+        }
+        """
+        assert (try parse_manifest_json(null_when)) is .Err(.ParseFailed(_))
+
+        let null_pre = """
+        {
+          "skill_id": "null-pre",
+          "workflow_name": "Null Pre",
+          "preconditions": null,
+          "steps": []
+        }
+        """
+        assert (try parse_manifest_json(null_pre)) is .Err(.ParseFailed(_))
+
+        let null_post = """
+        {
+          "skill_id": "null-post",
+          "workflow_name": "Null Post",
+          "postconditions": null,
+          "steps": []
+        }
+        """
+        assert (try parse_manifest_json(null_post)) is .Err(.ParseFailed(_))
+
+        // Explicit "" default on a required string is preserved (Astra P2 #10),
+        // while omitting default on a required string (e.g. fleet pack repo_root) still requires input.
+        let req_empty_default = parse_manifest_json("""
+        {
+          "skill_id": "req-empty-default",
+          "workflow_name": "Required Empty Default",
+          "input_schema": [
+            { "name": "tag", "param_type": "str", "required": true, "default": "" },
+            { "name": "repo_root", "param_type": "str", "required": true }
+          ],
+          "steps": []
+        }
+        """)?
+        let parsed_ok = parse_input_pairs(["repo_root=/repo"], req_empty_default.input_schema)?
+        assert parsed_ok.get_view_str("tag") is .Some(.Str(""))
+        assert (try parse_input_pairs([], req_empty_default.input_schema)).is_err()
     }
 }
 
@@ -832,14 +881,14 @@ test "fleet pack e2e [2/6]: pre-pr-verify executes requested pytest_targets scop
         assert calls[1] == "fractalpus-native kernel --json"
         assert calls[2] == "fractalpus-native quality-gates bench"
         assert calls[3] == "fractalpus-native architect scan /repo-b --json"
-        assert calls[4] == "pytest --rootdir /repo-b -p no:cacheprovider -q /repo-b/tests/a.py /repo-b/tests/b.py"
+        assert calls[4] == "pytest --rootdir /repo-b --confcutdir /repo-b -p no:cacheprovider -q /repo-b/tests/a.py /repo-b/tests/b.py"
         assert calls[5] == "git -C /repo-b diff --check"
         assert calls[6] == "git -C /repo-b diff --stat origin/main"
 
         // (B) Failing requested pytest target MUST fail closed before checks_passed!
         let fail_ps = MemProcessState.new()
         fail_ps.with_response(
-            "pytest --rootdir /repo-b -p no:cacheprovider -q /repo-b/tests/a.py /repo-b/tests/b.py",
+            "pytest --rootdir /repo-b --confcutdir /repo-b -p no:cacheprovider -q /repo-b/tests/a.py /repo-b/tests/b.py",
             ExecOutput { exit_code: 1, stdout: "1 failed", stderr: "" },
         )
         let fail_proc = fail_ps.into_shared()
@@ -933,7 +982,7 @@ test "fleet pack e2e [3/6]: ci-unblock scopes gh commands via repo_root origin a
             ExecOutput { exit_code: 0, stdout: "git@github.com:org-b/target-repo.git\n", stderr: "" },
         )
         flaky_pstate.with_response(
-            "gh run view 51884702668 -R org-b/target-repo --log-failed",
+            "gh run view 51884702668 -R github.com/org-b/target-repo --log-failed",
             ExecOutput { exit_code: 0, stdout: "Error: HTTP 503 connection reset by peer (timed out)", stderr: "" },
         )
         let flaky_proc = flaky_pstate.into_shared()
@@ -953,8 +1002,8 @@ test "fleet pack e2e [3/6]: ci-unblock scopes gh commands via repo_root origin a
         })
         assert flaky_calls.len() == 3
         assert flaky_calls[0] == "git -C /repo-b remote get-url origin"
-        assert flaky_calls[1] == "gh run view 51884702668 -R org-b/target-repo --log-failed"
-        assert flaky_calls[2] == "gh run rerun 51884702668 -R org-b/target-repo --failed"
+        assert flaky_calls[1] == "gh run view 51884702668 -R github.com/org-b/target-repo --log-failed"
+        assert flaky_calls[2] == "gh run rerun 51884702668 -R github.com/org-b/target-repo --failed"
     }
 }
 
@@ -1006,7 +1055,7 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
             ExecOutput { exit_code: 0, stdout: "https://github.com/org-b/repo-b.git\n", stderr: "" },
         )
         bad_head_ps.with_response(
-            "gh pr view 2584 -R org-b/repo-b --json headRefOid,statusCheckRollup",
+            "gh pr view 2584 -R github.com/org-b/repo-b --json headRefOid,statusCheckRollup",
             ExecOutput {
                 exit_code: 0,
                 stdout: "{\"headRefOid\":\"deadbeef1234\",\"statusCheckRollup\":[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}",
@@ -1029,8 +1078,9 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
         })
         assert bad_head_calls == 2
 
-        // (D) Full happy path scopes all gh calls to org-b/repo-b, pins merge commit, and archives lane card!
+        // (D) Full happy path scopes all gh calls to github.com/org-b/repo-b, pins merge commit, and archives lane card with real UTC timestamp!
         std.sys.Fs.make_dir_all("/repo-b/.ops/shifts")?
+        std.sys.write_text("/repo-b/.ops/bus_directory.json", "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-26T18:00:00Z\",\"entries\":{},\"topics\":{}}")?
         std.sys.write_text("/repo-b/.ops/shifts/lane-s3.json", "{\"conversation_id\":\"lane-s3\",\"active\":true,\"status\":\"active\"}")?
         let ok_inputs = parse_input_pairs(
             [
@@ -1050,7 +1100,7 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
             ExecOutput { exit_code: 0, stdout: "https://github.com/org-b/repo-b.git\n", stderr: "" },
         )
         ok_ps.with_response(
-            "gh pr view 2584 -R org-b/repo-b --json headRefOid,statusCheckRollup",
+            "gh pr view 2584 -R github.com/org-b/repo-b --json headRefOid,statusCheckRollup",
             ExecOutput {
                 exit_code: 0,
                 stdout: "{\"headRefOid\":\"e7797d3a\",\"statusCheckRollup\":[{\"name\":\"blood\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}",
@@ -1072,7 +1122,7 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
             execute_manifest(manifest, ok_inputs, false)?
         }
         assert ok_res.exit_code == 0
-        assert ok_res.outputs.get_view_str("repo_slug") is .Some("org-b/repo-b")
+        assert ok_res.outputs.get_view_str("repo_slug") is .Some("github.com/org-b/repo-b")
         assert ok_res.outputs.get_view_str("head_ref_oid") is .Some("e7797d3a")
         assert ok_res.outputs.get_view_str("merged_sha") is .Some("99aabbcc")
         assert ok_res.outputs.get_view_str("archived_cards_count") is .Some("1")
@@ -1080,19 +1130,21 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
         let archived = std.sys.Fs.read_text("/repo-b/.ops/shifts/lane-s3.json")?
         assert archived.contains("\"retired\":true")
         assert archived.contains("\"status\":\"retired\"")
+        assert archived.contains("\"retired_utc\":\"2026-12-26T18:00:00Z\"")
+        assert !archived.contains("archived-native")
 
         let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_check, { mut st: MemProcessState =>
             st.calls.clone()
         })
         assert calls.len() == 10
         assert calls[0] == "git -C /repo-b remote get-url origin"
-        assert calls[1] == "gh pr view 2584 -R org-b/repo-b --json headRefOid,statusCheckRollup"
-        assert calls[2] == "gh pr merge 2584 -R org-b/repo-b --squash --delete-branch --match-head-commit e7797d3a"
+        assert calls[1] == "gh pr view 2584 -R github.com/org-b/repo-b --json headRefOid,statusCheckRollup"
+        assert calls[2] == "gh pr merge 2584 -R github.com/org-b/repo-b --squash --delete-branch --match-head-commit e7797d3a"
         assert calls[3] == "git -C /repo-b checkout main"
         assert calls[4] == "git -C /repo-b pull --ff-only origin main"
         assert calls[5] == "git -C /repo-b rev-parse HEAD"
-        assert calls[6] == "gh issue comment 2522 -R org-b/repo-b --body Merged in 99aabbcc"
-        assert calls[7] == "gh issue comment 2580 -R org-b/repo-b --body Merged in 99aabbcc"
+        assert calls[6] == "gh issue comment 2522 -R github.com/org-b/repo-b --body Merged in 99aabbcc"
+        assert calls[7] == "gh issue comment 2580 -R github.com/org-b/repo-b --body Merged in 99aabbcc"
         assert calls[8] == "git -C /repo-b worktree remove /wt/stage3"
         assert calls[9] == "fractalpus-native bus-comms directory unregister --ops-dir /repo-b/.ops --target lane-s3"
     }
@@ -1118,38 +1170,38 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
         )
         ps.with_response(
-            "gh issue create -R org/proj --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood",
+            "gh issue create -R github.com/org/proj --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2600\n", stderr: "" },
         )
         ps.with_response(
-            "gh issue create -R org/proj --title Wire argv --body Sub-issue of https://github.com/org/proj/issues/2600",
+            "gh issue create -R github.com/org/proj --title Wire argv --body Sub-issue of https://github.com/org/proj/issues/2600",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2601\n", stderr: "" },
         )
         ps.with_response(
-            "gh api repos/org/proj/issues/2601",
+            "gh api --hostname github.com repos/org/proj/issues/2601",
             ExecOutput { exit_code: 0, stdout: "{\"id\":9001,\"number\":2601}", stderr: "" },
         )
         ps.with_response(
-            "gh issue create -R org/proj --title Add e2e tests --body Sub-issue of https://github.com/org/proj/issues/2600",
+            "gh issue create -R github.com/org/proj --title Add e2e tests --body Sub-issue of https://github.com/org/proj/issues/2600",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2602\n", stderr: "" },
         )
         ps.with_response(
-            "gh api repos/org/proj/issues/2602",
+            "gh api --hostname github.com repos/org/proj/issues/2602",
             ExecOutput { exit_code: 0, stdout: "{\"id\":9002,\"number\":2602}", stderr: "" },
         )
         ps.with_response(
-            "gh issue list -R org/proj --state open --limit 200 --json number,title,labels,state",
+            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":2600,\"title\":\"Stage 3 Native\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]",
+                stdout: "[{\"number\":2600,\"title\":\"Stage 3 Native\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]",
                 stderr: "",
             },
         )
         ps.with_response(
-            "gh pr list -R org/proj --state merged --limit 100 --json number,closingIssuesReferences",
+            "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":2500,\"closingIssuesReferences\":[{\"number\":2400}]}]",
+                stdout: "[{\"number\":2500,\"title\":\"Done\",\"body\":\"Closes #2400\",\"closingIssuesReferences\":[{\"number\":2400}]}]",
                 stderr: "",
             },
         )
@@ -1173,15 +1225,15 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         })
         assert calls.len() == 10
         assert calls[0] == "git -C /repo remote get-url origin"
-        assert calls[1] == "gh issue create -R org/proj --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood"
-        assert calls[2] == "gh issue create -R org/proj --title Wire argv --body Sub-issue of https://github.com/org/proj/issues/2600"
-        assert calls[3] == "gh api repos/org/proj/issues/2601"
-        assert calls[4] == "gh api repos/org/proj/issues/2600/sub_issues --method POST -F sub_issue_id=9001"
-        assert calls[5] == "gh issue create -R org/proj --title Add e2e tests --body Sub-issue of https://github.com/org/proj/issues/2600"
-        assert calls[6] == "gh api repos/org/proj/issues/2602"
-        assert calls[7] == "gh api repos/org/proj/issues/2600/sub_issues --method POST -F sub_issue_id=9002"
-        assert calls[8] == "gh issue list -R org/proj --state open --limit 200 --json number,title,labels,state"
-        assert calls[9] == "gh pr list -R org/proj --state merged --limit 100 --json number,closingIssuesReferences"
+        assert calls[1] == "gh issue create -R github.com/org/proj --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood"
+        assert calls[2] == "gh issue create -R github.com/org/proj --title Wire argv --body Sub-issue of https://github.com/org/proj/issues/2600"
+        assert calls[3] == "gh api --hostname github.com repos/org/proj/issues/2601"
+        assert calls[4] == "gh api --hostname github.com repos/org/proj/issues/2600/sub_issues --method POST -F sub_issue_id=9001"
+        assert calls[5] == "gh issue create -R github.com/org/proj --title Add e2e tests --body Sub-issue of https://github.com/org/proj/issues/2600"
+        assert calls[6] == "gh api --hostname github.com repos/org/proj/issues/2602"
+        assert calls[7] == "gh api --hostname github.com repos/org/proj/issues/2600/sub_issues --method POST -F sub_issue_id=9002"
+        assert calls[8] == "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state"
+        assert calls[9] == "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences"
 
         // (B) Partial epic creation regression (Astra P2 #8):
         // Sub-issue 1 links cleanly, sub-issue 2 fails link -> aborts before sub-issue 3 and before audit!
@@ -1199,27 +1251,27 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
         )
         p_ps.with_response(
-            "gh issue create -R org/proj --title Stage 3 Native --body Epic: Stage 3 Native",
+            "gh issue create -R github.com/org/proj --title Stage 3 Native --body Epic: Stage 3 Native",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2610\n", stderr: "" },
         )
         p_ps.with_response(
-            "gh issue create -R org/proj --title Child 1 --body Sub-issue of https://github.com/org/proj/issues/2610",
+            "gh issue create -R github.com/org/proj --title Child 1 --body Sub-issue of https://github.com/org/proj/issues/2610",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2611\n", stderr: "" },
         )
         p_ps.with_response(
-            "gh api repos/org/proj/issues/2611",
+            "gh api --hostname github.com repos/org/proj/issues/2611",
             ExecOutput { exit_code: 0, stdout: "{\"id\":9101,\"number\":2611}", stderr: "" },
         )
         p_ps.with_response(
-            "gh issue create -R org/proj --title Child 2 --body Sub-issue of https://github.com/org/proj/issues/2610",
+            "gh issue create -R github.com/org/proj --title Child 2 --body Sub-issue of https://github.com/org/proj/issues/2610",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2612\n", stderr: "" },
         )
         p_ps.with_response(
-            "gh api repos/org/proj/issues/2612",
+            "gh api --hostname github.com repos/org/proj/issues/2612",
             ExecOutput { exit_code: 0, stdout: "{\"id\":9102,\"number\":2612}", stderr: "" },
         )
         p_ps.with_response(
-            "gh api repos/org/proj/issues/2610/sub_issues --method POST -F sub_issue_id=9102",
+            "gh api --hostname github.com repos/org/proj/issues/2610/sub_issues --method POST -F sub_issue_id=9102",
             ExecOutput { exit_code: 1, stdout: "", stderr: "HTTP 422: link failed" },
         )
         let p_proc = p_ps.into_shared()
@@ -1239,7 +1291,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         // Stopped immediately on Child 2 link failure: never created Child 3 or ran board audit!
         assert p_calls.len() == 8
 
-        // (C) Genuine live board audit fails closed on status_conflict P0 AND merged_pr_unclosed P0 (Astra P1 #3)!
+        // (C) Genuine live board audit fails closed on status_conflict P0, relation_cycle P0, PR body closing ref P0, and truncation (Astra P1 #3)!
         let conflict_inputs = parse_input_pairs(
             ["repo_root=/repo", "epic_title=Audit Check"],
             manifest.input_schema,
@@ -1250,19 +1302,19 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
         )
         conflict_ps.with_response(
-            "gh issue create -R org/proj --title Audit Check --body Epic: Audit Check",
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2620\n", stderr: "" },
         )
         conflict_ps.with_response(
-            "gh issue list -R org/proj --state open --limit 200 --json number,title,labels,state",
+            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":2620,\"title\":\"Conflict\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"},{\"name\":\"status:in-progress\"}]}]",
+                stdout: "[{\"number\":2620,\"title\":\"Conflict\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"},{\"name\":\"status:in-progress\"}]}]",
                 stderr: "",
             },
         )
         conflict_ps.with_response(
-            "gh pr list -R org/proj --state merged --limit 100 --json number,closingIssuesReferences",
+            "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences",
             ExecOutput { exit_code: 0, stdout: "[]", stderr: "" },
         )
         let conflict_res = provide {
@@ -1274,29 +1326,60 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         }
         assert conflict_res is .Err(.StepFailed(_))
 
-        // Merged PR closing an issue that is still OPEN also fails closed as P0!
+        // Reciprocal depends_on markers in issue body/comments MUST produce relation_cycle P0 and fail closed!
+        let cycle_ps = MemProcessState.new()
+        cycle_ps.with_response(
+            "git -C /repo remote get-url origin",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
+        )
+        cycle_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2622\n", stderr: "" },
+        )
+        cycle_ps.with_response(
+            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            ExecOutput {
+                exit_code: 0,
+                stdout: "[{\"number\":10,\"title\":\"A\",\"body\":\"<!-- fractalpus:relation kind=depends_on target=#11 -->\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]},{\"number\":11,\"title\":\"B\",\"body\":\"\",\"comments\":[{\"body\":\"<!-- fractalpus:relation kind=depends_on target=#10 -->\"}],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]",
+                stderr: "",
+            },
+        )
+        cycle_ps.with_response(
+            "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences",
+            ExecOutput { exit_code: 0, stdout: "[]", stderr: "" },
+        )
+        let cycle_res = provide {
+            SmartProcess.MemWith(cycle_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, conflict_inputs, false)
+        }
+        assert cycle_res is .Err(.StepFailed(_))
+
+        // Merged PR referencing an open issue via PR body `Closes #2621` (even when closingIssuesReferences is empty) MUST fail closed as P0!
         let unclosed_ps = MemProcessState.new()
         unclosed_ps.with_response(
             "git -C /repo remote get-url origin",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
         )
         unclosed_ps.with_response(
-            "gh issue create -R org/proj --title Audit Check --body Epic: Audit Check",
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2621\n", stderr: "" },
         )
         unclosed_ps.with_response(
-            "gh issue list -R org/proj --state open --limit 200 --json number,title,labels,state",
+            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":2621,\"title\":\"Still Open\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:in-review\"}]}]",
+                stdout: "[{\"number\":2621,\"title\":\"Still Open\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:in-review\"}]}]",
                 stderr: "",
             },
         )
         unclosed_ps.with_response(
-            "gh pr list -R org/proj --state merged --limit 100 --json number,closingIssuesReferences",
+            "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":2700,\"closingIssuesReferences\":[{\"number\":2621}]}]",
+                stdout: "[{\"number\":2700,\"title\":\"Land fix\",\"body\":\"Closes #2621\",\"closingIssuesReferences\":[]}]",
                 stderr: "",
             },
         )
@@ -1308,6 +1391,39 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             try execute_manifest(manifest, conflict_inputs, false)
         }
         assert unclosed_res is .Err(.StepFailed(_))
+
+        // Truncated gh issue list (>= 1000 items) MUST fail closed instead of silently claiming 0 P0!
+        let trunc_buf = std.bytes.Bytes.new()
+        trunc_buf.push_byte('[')
+        for idx in 1u64..=1000u64 {
+            if idx > 1u64 {
+                trunc_buf.push_byte(',')
+            }
+            trunc_buf.push_str("{\"number\":${idx},\"title\":\"I\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[]}")
+        }
+        trunc_buf.push_byte(']')
+        let trunc_json = trunc_buf.to_str() ?? "[]"
+        let trunc_ps = MemProcessState.new()
+        trunc_ps.with_response(
+            "git -C /repo remote get-url origin",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
+        )
+        trunc_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2623\n", stderr: "" },
+        )
+        trunc_ps.with_response(
+            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            ExecOutput { exit_code: 0, stdout: trunc_json, stderr: "" },
+        )
+        let trunc_res = provide {
+            SmartProcess.MemWith(trunc_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, conflict_inputs, false)
+        }
+        assert trunc_res is .Err(.StepFailed(_))
     }
 }
 
@@ -1354,22 +1470,27 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         }
         assert retired_res is .Err(.StepFailed(_))
 
-        // Install active successor card, active predecessor card, child card, and shift manifest.
+        // Install active successor card, active predecessor card, active child card, retired child card, and shift manifest
+        // (manifest includes successor with parent_conversation_id=shift-35 + retired child + active child + predecessor!).
         std.sys.write_text(
             "/repo/.ops/shifts/shift-36.json",
-            "{\"conversation_id\":\"shift-36\",\"active\":true,\"status\":\"active\",\"level\":\"L0\"}",
+            "{\"conversation_id\":\"shift-36\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\"}",
         )?
         std.sys.write_text(
             "/repo/.ops/shifts/shift-35.json",
-            "{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\"}",
+            "{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\",\"updated_utc\":\"2026-12-26T17:00:00Z\"}",
         )?
         std.sys.write_text(
             "/repo/.ops/shifts/child-l1.json",
             "{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}",
         )?
         std.sys.write_text(
+            "/repo/.ops/shifts/retired-child.json",
+            "{\"conversation_id\":\"retired-child\",\"parent_conversation_id\":\"shift-35\",\"active\":false,\"retired\":true,\"status\":\"retired\"}",
+        )?
+        std.sys.write_text(
             "/repo/.ops/shifts/manifest.json",
-            "{\"parent_conversation_id\":\"shift-35\",\"conversations\":[{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\"},{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}]}",
+            "{\"parent_conversation_id\":\"shift-35\",\"conversations\":[{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"retired-child\",\"parent_conversation_id\":\"shift-35\",\"retired\":true,\"status\":\"retired\"},{\"conversation_id\":\"shift-36\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}]}",
         )?
 
         // (C) Empty resolve [] OR raw_uuid passthrough MUST fail BEFORE rebind (Astra P1 #4)!
@@ -1412,7 +1533,7 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         })
         assert raw_uuid_calls == 1
 
-        // (D) Stale role ownership (resolve @l0 still returns shift-35) fails BEFORE retiring shift-35!
+        // (D) Stale directory role ownership (directory load shows @l0 still bound to shift-35) fails BEFORE mutating ANY child cards or retiring shift-35 (Astra P1 #4b)!
         let stale_role_ps = MemProcessState.new()
         stale_role_ps.with_response(
             "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address shift-36",
@@ -1426,15 +1547,15 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
             "fractalpus-native bus-comms directory rebind --ops-dir /repo/.ops --role-key @l0 --new-cid shift-36 --old-cid shift-35",
             ExecOutput {
                 exit_code: 0,
-                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\"}",
+                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"rebound_at_utc\":\"2026-12-26T18:30:00Z\"}",
                 stderr: "",
             },
         )
         stale_role_ps.with_response(
-            "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address @l0",
+            "fractalpus-native bus-comms directory load --ops-dir /repo/.ops",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"conversation_id\":\"shift-35\",\"source\":\"directory\"}]",
+                stdout: "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-26T18:30:00Z\",\"entries\":{\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-35\"}},\"topics\":{}}",
                 stderr: "",
             },
         )
@@ -1452,20 +1573,17 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         let stale_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(stale_check, { mut st: MemProcessState =>
             st.calls.len()
         })
-        // Stopped before unregister(shift-35)!
         assert stale_calls == 3
+        // CRITICAL (Astra P1 #4b): Child card and manifest MUST remain completely unmutated on stale-owner failure!
+        let untouched_child = std.sys.Fs.read_text("/repo/.ops/shifts/child-l1.json")?
+        assert untouched_child.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !untouched_child.contains("shift-36")
+        let untouched_manifest = std.sys.Fs.read_text("/repo/.ops/shifts/manifest.json")?
+        assert untouched_manifest.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !untouched_manifest.contains("previous_parent_conversation_id")
 
-        // Reset child card & manifest for clean happy-path verification.
-        std.sys.write_text(
-            "/repo/.ops/shifts/child-l1.json",
-            "{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}",
-        )?
-        std.sys.write_text(
-            "/repo/.ops/shifts/manifest.json",
-            "{\"parent_conversation_id\":\"shift-35\",\"conversations\":[{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\"},{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}]}",
-        )?
-
-        // (E) Happy path: verifies successor, rebinds directory + child cards + manifest, confirms @l0 -> shift-36, unregisters & archives shift-35!
+        // (E) Happy path with BOTH active L0 cards on disk: confirms exact directory role owner BEFORE child rebind,
+        // skips retired child + prevents successor self-parenting in manifest, unregisters & archives shift-35 with real RFC-3339 UTC!
         let ok_ps = MemProcessState.new()
         ok_ps.with_response(
             "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address shift-36",
@@ -1479,15 +1597,15 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
             "fractalpus-native bus-comms directory rebind --ops-dir /repo/.ops --role-key @l0 --new-cid shift-36 --old-cid shift-35",
             ExecOutput {
                 exit_code: 0,
-                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\"}",
+                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"rebound_at_utc\":\"2026-12-26T18:45:00Z\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\"}",
                 stderr: "",
             },
         )
         ok_ps.with_response(
-            "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address @l0",
+            "fractalpus-native bus-comms directory load --ops-dir /repo/.ops",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"conversation_id\":\"shift-36\",\"source\":\"directory\"}]",
+                stdout: "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\",\"entries\":{\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\"}},\"topics\":{}}",
                 stderr: "",
             },
         )
@@ -1506,13 +1624,23 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert res.outputs.get_view_str("successor_card_active") is .Some("true")
         assert res.outputs.get_view_str("successor_resolved") is .Some("true")
         assert res.outputs.get_view_str("role_owner_verified") is .Some("true")
+        // Only the 1 active child (child-l1) is rebound; retired-child and shift-36 are untouched!
         assert res.outputs.get_view_str("rebound_children_count") is .Some("1")
         assert res.outputs.get_view_str("archived_cards_count") is .Some("1")
 
-        // Verify real filesystem mutations on MemFs (Astra P1 #5)!
         let updated_child = std.sys.Fs.read_text("/repo/.ops/shifts/child-l1.json")?
         assert updated_child.contains("\"parent_conversation_id\":\"shift-36\"")
         assert updated_child.contains("\"previous_parent_conversation_id\":\"shift-35\"")
+
+        // Retired child card MUST NOT be rebound (Astra P1 #5a)!
+        let kept_retired_child = std.sys.Fs.read_text("/repo/.ops/shifts/retired-child.json")?
+        assert kept_retired_child.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !kept_retired_child.contains("\"parent_conversation_id\":\"shift-36\"")
+
+        // Successor card MUST NOT become its own parent!
+        let kept_successor = std.sys.Fs.read_text("/repo/.ops/shifts/shift-36.json")?
+        assert kept_successor.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !kept_successor.contains("\"parent_conversation_id\":\"shift-36\"")
 
         let archived_pred = std.sys.Fs.read_text("/repo/.ops/shifts/shift-35.json")?
         assert archived_pred.contains("\"retired\":true")
@@ -1520,10 +1648,39 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert archived_pred.contains("\"active\":false")
         assert archived_pred.contains("\"status\":\"retired\"")
         assert archived_pred.contains("\"successor_cid\":\"shift-36\"")
+        assert archived_pred.contains("\"retired_utc\":\"2026-12-26T18:45:00Z\"")
+        assert archived_pred.contains("\"archived_utc\":\"2026-12-26T18:45:00Z\"")
+        assert !archived_pred.contains("archived-native")
 
+        // Verify manifest: active child rebound, predecessor retired with RFC-3339 UTC,
+        // successor NOT self-parented, retired child NOT rebound!
         let updated_manifest = std.sys.Fs.read_text("/repo/.ops/shifts/manifest.json")?
         assert updated_manifest.contains("\"parent_conversation_id\":\"shift-36\"")
         assert updated_manifest.contains("\"retired\":true")
+        assert !updated_manifest.contains("archived-native")
+        let manifest_val = std.json.Value.parse(updated_manifest) catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let .Some(convs) = manifest_val.get_view("conversations") else { assert false; return }
+        for ci in 0..convs.len() {
+            if convs.at_view(ci) is .Some(entry) {
+                let ecid = match entry.get_view("conversation_id") {
+                    .Some(v) => match v.as_str_view() { .Some(sv) => sv.to_owned(), .None => "" },
+                    .None => "",
+                }
+                let epar = match entry.get_view("parent_conversation_id") {
+                    .Some(v) => match v.as_str_view() { .Some(sv) => sv.to_owned(), .None => "" },
+                    .None => "",
+                }
+                if ecid == "child-l1" {
+                    assert epar == "shift-36"
+                } else if ecid == "retired-child" {
+                    assert epar == "shift-35"
+                } else if ecid == "shift-36" {
+                    assert epar == "shift-35"
+                }
+            }
+        }
 
         let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_check, { mut st: MemProcessState =>
             st.calls.clone()
@@ -1531,8 +1688,33 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert calls.len() == 4
         assert calls[0] == "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address shift-36"
         assert calls[1] == "fractalpus-native bus-comms directory rebind --ops-dir /repo/.ops --role-key @l0 --new-cid shift-36 --old-cid shift-35"
-        assert calls[2] == "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address @l0"
+        assert calls[2] == "fractalpus-native bus-comms directory load --ops-dir /repo/.ops"
         assert calls[3] == "fractalpus-native bus-comms directory unregister --ops-dir /repo/.ops --target shift-35"
+
+        // (F) Relative repo_root regression (Astra P1 #6): repo_root="work" MUST NOT double-join to work/work/.ops!
+        std.sys.Fs.make_dir_all("work/.ops/shifts")?
+        std.sys.Fs.make_dir_all("work/.ops/runs")?
+        std.sys.write_text("work/.ops/runs/DONE.json", "{\"status\":\"completed\",\"conversation_id\":\"lane-rel\"}")?
+        std.sys.write_text("work/.ops/shifts/lane-rel.json", "{\"conversation_id\":\"lane-rel\",\"active\":true,\"status\":\"active\",\"updated_utc\":\"2026-12-26T19:00:00Z\"}")?
+        let rp_manifest = load_real_fleet_pack_manifest("retire-and-prune")?
+        let rel_inputs = parse_input_pairs(
+            ["repo_root=work", "lane_id=lane-rel", "done_json_path=.ops/runs/DONE.json"],
+            rp_manifest.input_schema,
+        )?
+        let rel_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Host,
+            SmartLedger.Mem,
+        } {
+            execute_manifest(rp_manifest, rel_inputs, false)?
+        }
+        assert rel_res.exit_code == 0
+        assert rel_res.outputs.get_view_str("archived_cards_count") is .Some("1")
+        assert rel_res.outputs.get_view_str("archived_card_path") is .Some("work/.ops/shifts/lane-rel.json")
+        let rel_card = std.sys.Fs.read_text("work/.ops/shifts/lane-rel.json")?
+        assert rel_card.contains("\"retired\":true")
+        assert rel_card.contains("\"retired_utc\":\"2026-12-26T19:00:00Z\"")
+        assert !rel_card.contains("archived-native")
     }
 }
 

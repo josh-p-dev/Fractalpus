@@ -85,7 +85,7 @@ test "retire-and-prune uses native bus-comms directory unregister, shift-card ar
             }
             if st.step_kind == "fs_lifecycle" && st.output_kind == "archive_lane_card" {
                 found_archive_step = true
-                assert st.fs_path == "{{repo_root}}/.ops/shifts/{{lane_id}}.json"
+                assert st.fs_path == ".ops/shifts/{{lane_id}}.json"
             }
         }
         assert found_done_step

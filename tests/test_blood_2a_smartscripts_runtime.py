@@ -975,3 +975,306 @@ def test_cli_mine_detects_recurring_motifs(built_cli: BuiltCli, tmp_path: Path) 
     assert any(int(m.get("count", 0)) >= 2 for m in motifs), (
         f"Expected motif with count >= 2, got: {motifs}"
     )
+
+
+def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_root(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    """Real end-to-end shift-rotate using compiled smartscripts + compiled bus_comms binaries.
+
+    Exercises:
+    - Two active L0 shift cards simultaneously on disk (shift-35 + shift-36)
+    - Relative repo_root ('work') without double-joining to work/work/.ops
+    - Exact directory ownership check via `bus-comms directory load` before child mutations
+    - Active child rebound, retired child & successor NOT rebound/self-parented
+    - Real RFC-3339 UTC archival timestamp parseable by shift_compactor._parse_utc_timestamp
+    """
+    from fractalpus.consolidation.shift_compactor import _parse_utc_timestamp
+
+    bus_comms_dir = REPO_ROOT / "fractalpus-native" / "bus_comms"
+    if not (bus_comms_dir / "package.blood").is_file():
+        pytest.skip("bus_comms Blood package not present")
+
+    bus_db = tmp_path / "bus_comms_e2e.db"
+    bus_exe_name = "fractalpus-bus-comms.exe" if os.name == "nt" else "fractalpus-bus-comms"
+    bus_exe = tmp_path / bus_exe_name
+    try:
+        build_bus = subprocess.run(
+            [
+                str(built_cli.blood_bin),
+                "build",
+                "--dev",
+                "--db",
+                str(bus_db),
+                "-o",
+                str(bus_exe),
+            ],
+            cwd=str(bus_comms_dir),
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        assert build_bus.returncode == 0, (
+            f"bus_comms build failed (rc={build_bus.returncode}):\n"
+            f"STDOUT:\n{build_bus.stdout}\nSTDERR:\n{build_bus.stderr}"
+        )
+
+        # Create a relative repo_root='work' checkout under tmp_path with TWO active L0 cards
+        # using realistic UUID conversation IDs matching production Fractalpus bus cards.
+        old_cid = "00000000-0000-4000-8000-000000000035"
+        new_cid = "00000000-0000-4000-8000-000000000036"
+        work = tmp_path / "work"
+        shifts_dir = work / ".ops" / "shifts"
+        shifts_dir.mkdir(parents=True, exist_ok=True)
+        (work / "SHIFT_HANDOFF.md").write_text("# Shift 35 -> 36 Handoff\n", encoding="utf-8")
+        (work / "SHIFT_HANDOFF.json").write_text(
+            json.dumps({"old_shift": old_cid, "new_shift": new_cid}),
+            encoding="utf-8",
+        )
+        (shifts_dir / f"{old_cid}.json").write_text(
+            json.dumps({
+                "conversation_id": old_cid,
+                "active": True,
+                "status": "active",
+                "level": "L0",
+                "role": "l0",
+            }),
+            encoding="utf-8",
+        )
+        (shifts_dir / f"{new_cid}.json").write_text(
+            json.dumps({
+                "conversation_id": new_cid,
+                "parent_conversation_id": old_cid,
+                "active": True,
+                "status": "active",
+                "level": "L0",
+                "role": "l0",
+            }),
+            encoding="utf-8",
+        )
+        (shifts_dir / "child-l1.json").write_text(
+            json.dumps({
+                "conversation_id": "child-l1",
+                "parent_conversation_id": old_cid,
+                "active": True,
+                "status": "active",
+                "level": "L1",
+            }),
+            encoding="utf-8",
+        )
+        (shifts_dir / "retired-child.json").write_text(
+            json.dumps({
+                "conversation_id": "retired-child",
+                "parent_conversation_id": old_cid,
+                "active": False,
+                "retired": True,
+                "status": "retired",
+                "level": "L1",
+            }),
+            encoding="utf-8",
+        )
+        (shifts_dir / "manifest.json").write_text(
+            json.dumps({
+                "parent_conversation_id": old_cid,
+                "conversations": [
+                    {"conversation_id": "child-l1", "parent_conversation_id": old_cid, "active": True, "status": "active"},
+                    {"conversation_id": "retired-child", "parent_conversation_id": old_cid, "retired": True, "status": "retired"},
+                    {"conversation_id": new_cid, "parent_conversation_id": old_cid, "active": True, "status": "active"},
+                    {"conversation_id": old_cid, "active": True, "status": "active"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        # Register @l0 -> old_cid via the real bus_comms binary.
+        reg_res = subprocess.run(
+            [str(bus_exe), "directory", "register", "--ops-dir", str(work / ".ops")],
+            input=json.dumps({
+                "role_key": "@l0",
+                "conversation_id": old_cid,
+                "level": "L0",
+                "role": "l0",
+            }),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert reg_res.returncode == 0, f"bus_comms register failed: {reg_res.stdout}\n{reg_res.stderr}"
+
+        # Confirm the real multi-L0 condition: `bus_comms directory resolve --address @l0` returns BOTH L0s.
+        probe_res = subprocess.run(
+            [
+                str(bus_exe),
+                "directory",
+                "resolve",
+                "--ops-dir",
+                str(work / ".ops"),
+                "--shifts-dir",
+                str(shifts_dir),
+                "--address",
+                "@l0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert probe_res.returncode == 0, f"bus_comms resolve @l0 failed: {probe_res.stderr}"
+        resolved_l0s = {item["conversation_id"] for item in _parse_json_stdout(probe_res, "resolve @l0")}
+        assert resolved_l0s == {old_cid, new_cid}, f"Expected both L0 cards resolved, got {resolved_l0s}"
+
+        # Expose a real native `fractalpus-native` executable on PATH forwarding `bus-comms ...` -> bus_exe.
+        shim_dir = tmp_path / "bin"
+        shim_dir.mkdir(exist_ok=True)
+        shim_exe_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+        shim_exe = shim_dir / shim_exe_name
+        shim_pkg = tmp_path / "shim_pkg"
+        shim_pkg.mkdir(exist_ok=True)
+        shim_db = tmp_path / "shim_e2e.db"
+        (shim_pkg / "package.blood").write_text(
+            'Package {\n    name: "fn_shim",\n    version: "0.1.0",\n    entry: "fn_shim.main",\n}\n',
+            encoding="utf-8",
+        )
+        (shim_pkg / "main.blood").write_text(
+            'namespace fn_shim\n\n'
+            'pub fn main() -> u8 {\n'
+            '    provide { std.sys.Host } {\n'
+            '        let a = std.os.args()\n'
+            '        let fwd: Vec<str> = []\n'
+            '        for i in 1u64..a.len() {\n'
+            '            fwd.push(a[i].clone())\n'
+            '        }\n'
+            '        let target = std.sys.Env.var("FRACTALPUS_TEST_BUS_EXE") ?? ""\n'
+            '        let base = std.sys.command(target)\n'
+            '        let cmd = std.sys.Command { args: fwd, ..base }\n'
+            '        let out = std.sys.Process.run_status(cmd) catch { _ => return 127u8 }\n'
+            '        let buf = std.bytes.Bytes.new()\n'
+            '        buf.push_str(out.stdout)\n'
+            '        let _ = try std.sys.Stdio.write_out(buf.view_of())\n'
+            '        match out.status {\n'
+            '            .Code { code } => code,\n'
+            '            _ => 1u8,\n'
+            '        }\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        build_shim = subprocess.run(
+            [
+                str(built_cli.blood_bin),
+                "build",
+                "--dev",
+                "--db",
+                str(shim_db),
+                "-o",
+                str(shim_exe),
+            ],
+            cwd=str(shim_pkg),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert build_shim.returncode == 0, (
+            f"shim build failed (rc={build_shim.returncode}):\n"
+            f"STDOUT:\n{build_shim.stdout}\nSTDERR:\n{build_shim.stderr}"
+        )
+
+        # Render the real built-in shift-rotate manifest directly from the compiled smartscripts CLI.
+        show_res = subprocess.run(
+            [str(built_cli.exe_path), "packs", "show", "shift-rotate"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert show_res.returncode == 0, f"packs show shift-rotate failed: {show_res.stderr}"
+        manifest_path = tmp_path / "shift_rotate.manifest.json"
+        manifest_path.write_text(show_res.stdout, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+        env["FRACTALPUS_TEST_BUS_EXE"] = str(bus_exe)
+        ledger_path = tmp_path / "shift_rotate.ledger.jsonl"
+
+        run_res = subprocess.run(
+            [
+                str(built_cli.exe_path),
+                "run",
+                "--manifest",
+                str(manifest_path),
+                "--input",
+                "repo_root=work",
+                "--input",
+                f"old_shift_id={old_cid}",
+                "--input",
+                f"new_shift_id={new_cid}",
+                "--ledger",
+                str(ledger_path),
+            ],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert run_res.returncode == 0, (
+            f"live shift-rotate with real bus_comms failed (rc={run_res.returncode}):\n"
+            f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+        )
+        data = _parse_json_stdout(run_res, "live shift-rotate")
+        assert data["ok"] is True
+        assert data["dry_run"] is False
+        assert data["steps_executed"] == 10
+
+        # No relative-root double join directory created!
+        assert not (work / "work").exists(), "Relative repo_root was double-joined into work/work!"
+
+        # Directory ownership points strictly to new_cid.
+        bus_dir = json.loads((work / ".ops" / "bus_directory.json").read_text(encoding="utf-8"))
+        assert bus_dir["entries"]["@l0"]["conversation_id"] == new_cid
+        assert old_cid in bus_dir["entries"]["@l0"].get("previous_cids", [])
+
+        # Active child rebound; retired child and successor untouched.
+        child_card = json.loads((shifts_dir / "child-l1.json").read_text(encoding="utf-8"))
+        assert child_card["parent_conversation_id"] == new_cid
+        assert child_card["previous_parent_conversation_id"] == old_cid
+
+        retired_child = json.loads((shifts_dir / "retired-child.json").read_text(encoding="utf-8"))
+        assert retired_child["parent_conversation_id"] == old_cid
+
+        succ_card = json.loads((shifts_dir / f"{new_cid}.json").read_text(encoding="utf-8"))
+        assert succ_card["parent_conversation_id"] == old_cid
+
+        # Predecessor card archived with real RFC-3339 UTC timestamp parseable by shift_compactor.
+        pred_card = json.loads((shifts_dir / f"{old_cid}.json").read_text(encoding="utf-8"))
+        assert pred_card["retired"] is True
+        assert pred_card["archived"] is True
+        assert pred_card["active"] is False
+        assert pred_card["status"] == "retired"
+        assert pred_card["successor_cid"] == new_cid
+        assert pred_card["retired_utc"] != "archived-native"
+        assert _parse_utc_timestamp(pred_card["retired_utc"]) is not None
+        assert _parse_utc_timestamp(pred_card["archived_utc"]) is not None
+
+        # Shift manifest updated cleanly without self-parenting successor or rebinding retired child.
+        manifest_data = json.loads((shifts_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_data["parent_conversation_id"] == new_cid
+        by_cid = {c["conversation_id"]: c for c in manifest_data["conversations"]}
+        assert by_cid["child-l1"]["parent_conversation_id"] == new_cid
+        assert by_cid["retired-child"]["parent_conversation_id"] == old_cid
+        assert by_cid[new_cid]["parent_conversation_id"] == old_cid
+        assert by_cid[old_cid]["retired"] is True
+        assert _parse_utc_timestamp(by_cid[old_cid]["retired_utc"]) is not None
+    finally:
+        for db_dir, db_file in ((bus_comms_dir, bus_db), (tmp_path / "shim_pkg", tmp_path / "shim_e2e.db")):
+            if db_dir.is_dir() and db_file.exists():
+                try:
+                    subprocess.run(
+                        [str(built_cli.blood_bin), "cache", "prune", "--db", str(db_file)],
+                        cwd=str(db_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
+                shutil.rmtree(db_file, ignore_errors=True)

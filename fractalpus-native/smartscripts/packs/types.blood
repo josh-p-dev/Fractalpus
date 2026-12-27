@@ -7,8 +7,8 @@ pub struct ParamSpec {
     pub name: str,
     pub param_type: str,
     pub required: bool,
-    @std.Json(rename: "default", alias: "default_value")
-    pub default_value: str,
+    @std.Json(rename: "default", alias: "default_value", omit_empty)
+    pub default_value: str = "",
 }
 
 @derive(Eq, Show, std.Json)

@@ -15,9 +15,12 @@ from fractalpus.stigmergic_board.privacy import (
     LeakageError,
     PrivacyViolationError,
     SECRET_PATTERNS,
+    _emit_stigmergy_decision_effect,
     sanitize_public_text,
     validate_no_secrets,
 )
+
+_ORGAN_ID = "fractalpus.stigmergic_board.pheromone"
 
 __all__ = [
     "DEFAULT_DECAY_LAMBDA",
@@ -44,12 +47,29 @@ DEFAULT_REINFORCE_ALPHA: float = 1.0
 
 def normalize_scope(scope: str) -> str:
     """Normalize a hierarchical slash-delimited scope key."""
-    cleaned = str(scope).strip().replace("\\", "/")
+    raw = str(scope)
+    cleaned = raw.strip().replace("\\", "/")
     parts = [part for part in cleaned.split("/") if part]
-    return "/".join(parts)
+    result = "/".join(parts)
+    _emit_stigmergy_decision_effect(
+        organ_id=_ORGAN_ID,
+        action="normalize_scope",
+        consumer_id="fractalpus.stigmergic_board.board",
+        activation_mechanism="fractalpus/stigmergic_board/pheromone.py:normalize_scope",
+        before=f"raw_len:{len(raw)}",
+        after=f"norm_len:{len(result)}",
+        receipt_id=f"normalize_scope:{len(result)}",
+        effective=bool(result),
+    )
+    return result
 
 
 def _clamp_strength(value: float) -> float:
+    """Enforce the mathematical unit-interval [0.0, 1.0] invariant on strength.
+
+    This is a normalized scalar domain bound (NOT a concurrency, queue, or count cap).
+    Non-finite values (NaN, Inf) are rejected with ValueError.
+    """
     numeric = float(value)
     if math.isnan(numeric) or math.isinf(numeric):
         raise ValueError(f"strength must be finite, got {value!r}")
@@ -113,7 +133,7 @@ class Pheromone:
         pheromone_id: str | None = None,
     ) -> Pheromone:
         """Create a new validated pheromone with an auto-generated ID."""
-        return cls(
+        ph = cls(
             pheromone_id=pheromone_id or f"ph-{uuid.uuid4().hex[:16]}",
             kind=kind,
             scope=scope,
@@ -128,6 +148,17 @@ class Pheromone:
             superseded_by=None,
             tags=tuple(tags),
         )
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="create",
+            consumer_id="fractalpus.stigmergic_board.board",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.create",
+            before="uncreated",
+            after=f"kind:{ph.kind}",
+            receipt_id=ph.pheromone_id,
+            effective=True,
+        )
+        return ph
 
     @property
     def expires_at(self) -> float:
@@ -149,16 +180,39 @@ class Pheromone:
         Returns 0.0 when superseded or expired.
         """
         if self.superseded_by is not None:
-            return 0.0
-        ts = time.time() if now is None else float(now)
-        if ts >= self.expires_at:
-            return 0.0
-        dt = max(0.0, ts - self.created_at)
-        if dt == 0.0:
-            return self.strength
-        denom = 1.0 + max(0.0, reinforce_alpha) * math.log(1.0 + self.access_count)
-        decayed = self.strength * math.exp(-(max(0.0, decay_lambda) * dt) / denom)
-        return _clamp_strength(decayed)
+            val = 0.0
+            changed = True
+            reason = "superseded"
+        else:
+            ts = time.time() if now is None else float(now)
+            if ts >= self.expires_at:
+                val = 0.0
+                changed = True
+                reason = "expired"
+            else:
+                dt = max(0.0, ts - self.created_at)
+                if dt == 0.0:
+                    val = self.strength
+                    changed = False
+                    reason = "zero_dt"
+                else:
+                    denom = 1.0 + max(0.0, reinforce_alpha) * math.log(1.0 + self.access_count)
+                    decayed = self.strength * math.exp(-(max(0.0, decay_lambda) * dt) / denom)
+                    val = _clamp_strength(decayed)
+                    changed = True
+                    reason = "decayed"
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="effective_strength",
+            consumer_id="fractalpus.stigmergic_board.board",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.effective_strength",
+            before=f"{self.strength:.6f}",
+            after=f"{val:.6f}",
+            receipt_id=f"decay:{self.pheromone_id}:{val:.6f}",
+            effective=changed,
+            detail={"reason": reason},
+        )
+        return val
 
     def reinforce(
         self,
@@ -173,19 +227,41 @@ class Pheromone:
         if refresh_window <= 0:
             raise ValueError(f"ttl_seconds must be positive, got {refresh_window!r}")
         new_ttl = max(self.ttl_seconds, max(0.0, ts - self.created_at) + refresh_window)
-        return replace(
+        updated = replace(
             self,
             access_count=self.access_count + 1,
             ttl_seconds=new_ttl,
             strength=_clamp_strength(self.strength + float(strength_boost)),
         )
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="reinforce",
+            consumer_id="fractalpus.stigmergic_board.board",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.reinforce",
+            before=f"access:{self.access_count}",
+            after=f"access:{updated.access_count}",
+            receipt_id=f"reinforce:{self.pheromone_id}:{updated.access_count}",
+            effective=True,
+        )
+        return updated
 
     def supersede(self, new_id: str) -> Pheromone:
         """Return a copy marked superseded by ``new_id``."""
         target = str(new_id).strip()
         if not target:
             raise ValueError("new_id must be non-empty")
-        return replace(self, superseded_by=target)
+        updated = replace(self, superseded_by=target)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="supersede",
+            consumer_id="fractalpus.stigmergic_board.board",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.supersede",
+            before="active",
+            after=f"superseded:{target}",
+            receipt_id=f"supersede:{self.pheromone_id}:{target}",
+            effective=True,
+        )
+        return updated
 
     def to_dict(self, *, now: float | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -209,7 +285,7 @@ class Pheromone:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Pheromone:
-        return cls(
+        ph = cls(
             pheromone_id=str(data["pheromone_id"]),
             kind=data["kind"],
             scope=str(data["scope"]),
@@ -224,3 +300,14 @@ class Pheromone:
             superseded_by=data.get("superseded_by"),
             tags=tuple(data.get("tags", ())),
         )
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="from_dict",
+            consumer_id="fractalpus.memory_cone_injector",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.from_dict",
+            before="raw_dict",
+            after=f"kind:{ph.kind}",
+            receipt_id=ph.pheromone_id,
+            effective=True,
+        )
+        return ph

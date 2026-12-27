@@ -46,14 +46,14 @@ priv fn sg_default_thresholds() -> SgThresholds {
     SgThresholds {
         yellow_steps: 300,
         red_steps: 400,
-        yellow_transcript_mb: 4.0,
-        red_transcript_mb: 10.0,
+        yellow_transcript_mb: 0.55,
+        red_transcript_mb: 0.72,
         yellow_compactions: 2,
         red_compactions: 4,
-        yellow_turns: 150,
-        red_turns: 240,
-        yellow_context_pct: 0.65,
-        red_context_pct: 0.85,
+        yellow_turns: 45,
+        red_turns: 60,
+        yellow_context_pct: 0.28,
+        red_context_pct: 0.36,
         context_window_tokens: 1000000.0,
     }
 }
@@ -293,6 +293,7 @@ priv fn sg_find_transcript_path(
 }
 
 priv const SG_READ_LIMIT: u64 = 524288
+priv const SG_MAX_SCAN_BYTES: u64 = 67108864
 
 priv fn sg_read_window(path: str, start: u64, count: u64) -> std.bytes.Bytes
     needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -312,9 +313,9 @@ priv fn sg_read_window(path: str, start: u64, count: u64) -> std.bytes.Bytes
 priv fn sg_mem_window(path: str, start: u64, count: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
     let end = sg_sat_add_u64(start, count)
-    if end > SG_READ_LIMIT { return buf }
+    if end > SG_MAX_SCAN_BYTES { return buf }
     let raw = try {
-        std.sys.Fs.read_regular_bounded(path, SG_READ_LIMIT)?
+        std.sys.Fs.read_regular_bounded(path, SG_MAX_SCAN_BYTES)?
     } catch {
         std.sys.IoError { .. } => { return buf }
     }
@@ -465,76 +466,6 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
         st.transcript_checkpoint_steps = []
     }
     st.transcript_path = path.clone()
-    let start = st.transcript_offset
-    if start >= size_bytes { return }
-    let count = std.num.min(size_bytes - start, SG_READ_LIMIT)
-    let buf = try {
-        sg_read_window(path, start, count)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .Invalid) { return }
-            sg_mem_window(path, start, count)
-        }
-    }
-    // Find the byte boundary before decoding. Chunks can bisect both CRLF
-    // and UTF-8 sequences. A partial final record < SG_READ_LIMIT is retried on
-    // the next call; a single record >= SG_READ_LIMIT must never stall the cursor.
-    let bytes = buf.view_of()
-    let end = buf.len()
-    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
-    if end == 0 {
-        if buf.len() < SG_READ_LIMIT {
-            return
-        }
-        // Oversized record (> 512 KiB without newline): scan forward in bounded
-        // chunks to skip past its newline, or fail closed if it exceeds cap.
-        let scan_pos = sg_sat_add_u64(start, buf.len())
-        let skipped_bytes = buf.len()
-        digest = sg_extend_digest(digest, buf, buf.len())
-        let found_nl = false
-        loop (chunks: u64 = 0) {
-            if chunks >= 16 || scan_pos >= size_bytes { break }
-            let step = std.num.min(size_bytes - scan_pos, SG_READ_LIMIT)
-            let sbuf = try {
-                sg_read_window(path, scan_pos, step)?
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .Invalid) { break }
-                    sg_mem_window(path, scan_pos, step)
-                }
-            }
-            if sbuf.len() == 0 { break }
-            let sbytes = sbuf.view_of()
-            let nl_idx: Option<u64> = loop (k: u64 = 0) {
-                if k >= sbytes.len() { break .None }
-                if sbytes[k] == '\n' { break .Some(k + 1) }
-                continue(sg_sat_add_u64(k, 1))
-            }
-            match nl_idx {
-                .Some(rel_end) => {
-                    digest = sg_extend_digest(digest, sbuf, rel_end)
-                    scan_pos = sg_sat_add_u64(scan_pos, rel_end)
-                    skipped_bytes = sg_sat_add_u64(skipped_bytes, rel_end)
-                    found_nl = true
-                    break
-                }
-                .None => {
-                    digest = sg_extend_digest(digest, sbuf, sbuf.len())
-                    scan_pos = sg_sat_add_u64(scan_pos, sbuf.len())
-                    skipped_bytes = sg_sat_add_u64(skipped_bytes, sbuf.len())
-                }
-            }
-            continue(sg_sat_add_u64(chunks, 1))
-        }
-        st.transcript_total_text_bytes = sg_sat_add_u64(st.transcript_total_text_bytes, skipped_bytes)
-        sg_commit_cursor(mut st, scan_pos, digest)
-        if !found_nl {
-            st.zone = "red"
-            st.reasons.push("oversized transcript record")
-        }
-        return
-    }
-    let raw = std.text.from_utf8_lossy(bytes[0..end])
     let seen = try {
         std.SecureMap.new<str, bool>()?
     } catch {
@@ -543,10 +474,92 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
     for key in st.transcript_checkpoint_steps {
         seen.insert(key.clone(), true)
     }
-    for line in raw.lines() {
-        sg_count_record(mut st, mut seen, strip_utf8_bom(line))
+
+    let total_scanned: u64 = 0
+    loop (start: u64 = st.transcript_offset) {
+        if start >= size_bytes || total_scanned >= SG_MAX_SCAN_BYTES { break }
+        let rem_scan = SG_MAX_SCAN_BYTES - total_scanned
+        let count = std.num.min(std.num.min(size_bytes - start, SG_READ_LIMIT), rem_scan)
+        if count == 0 { break }
+        let buf = try {
+            sg_read_window(path, start, count)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Invalid) { break }
+                sg_mem_window(path, start, count)
+            }
+        }
+        if buf.len() == 0 { break }
+        // Find the byte boundary before decoding. Chunks can bisect both CRLF
+        // and UTF-8 sequences. A partial final record < SG_READ_LIMIT is retried on
+        // the next call; a single record >= SG_READ_LIMIT must never stall the cursor.
+        let bytes = buf.view_of()
+        let end = buf.len()
+        while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+        if end == 0 {
+            if buf.len() < SG_READ_LIMIT {
+                break
+            }
+            // Oversized record (> 512 KiB without newline): scan forward in bounded
+            // chunks to skip past its newline, or fail closed if it exceeds cap.
+            let scan_pos = sg_sat_add_u64(start, buf.len())
+            let skipped_bytes = buf.len()
+            digest = sg_extend_digest(digest, buf, buf.len())
+            let found_nl = false
+            loop (chunks: u64 = 0) {
+                if chunks >= 16 || scan_pos >= size_bytes { break }
+                let step = std.num.min(size_bytes - scan_pos, SG_READ_LIMIT)
+                let sbuf = try {
+                    sg_read_window(path, scan_pos, step)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is .Invalid) { break }
+                        sg_mem_window(path, scan_pos, step)
+                    }
+                }
+                if sbuf.len() == 0 { break }
+                let sbytes = sbuf.view_of()
+                let nl_idx: Option<u64> = loop (k: u64 = 0) {
+                    if k >= sbytes.len() { break .None }
+                    if sbytes[k] == '\n' { break .Some(k + 1) }
+                    continue(sg_sat_add_u64(k, 1))
+                }
+                match nl_idx {
+                    .Some(rel_end) => {
+                        digest = sg_extend_digest(digest, sbuf, rel_end)
+                        scan_pos = sg_sat_add_u64(scan_pos, rel_end)
+                        skipped_bytes = sg_sat_add_u64(skipped_bytes, rel_end)
+                        found_nl = true
+                        break
+                    }
+                    .None => {
+                        digest = sg_extend_digest(digest, sbuf, sbuf.len())
+                        scan_pos = sg_sat_add_u64(scan_pos, sbuf.len())
+                        skipped_bytes = sg_sat_add_u64(skipped_bytes, sbuf.len())
+                    }
+                }
+                continue(sg_sat_add_u64(chunks, 1))
+            }
+            st.transcript_total_text_bytes = sg_sat_add_u64(st.transcript_total_text_bytes, skipped_bytes)
+            total_scanned = sg_sat_add_u64(total_scanned, skipped_bytes)
+            sg_commit_cursor(mut st, scan_pos, digest)
+            if !found_nl {
+                st.zone = "red"
+                st.reasons.push("oversized transcript record")
+                break
+            }
+            continue(scan_pos)
+        }
+        let raw = std.text.from_utf8_lossy(bytes[0..end])
+        for line in raw.lines() {
+            sg_count_record(mut st, mut seen, strip_utf8_bom(line))
+        }
+        digest = sg_extend_digest(digest, buf, end)
+        let next_start = sg_sat_add_u64(start, end)
+        total_scanned = sg_sat_add_u64(total_scanned, end)
+        sg_commit_cursor(mut st, next_start, digest)
+        continue(next_start)
     }
-    sg_commit_cursor(mut st, sg_sat_add_u64(start, end), sg_extend_digest(digest, buf, end))
 }
 
 priv fn sg_eval_zone_pure(
@@ -593,8 +606,8 @@ priv fn sg_eval_zone_pure(
         }
     }
 
-    let eff_red_steps: u64 = if has_real_turns { sg_max_u64(th.red_steps, 400) } else { th.red_steps }
-    let eff_yellow_steps: u64 = if has_real_turns { sg_max_u64(th.yellow_steps, 300) } else { th.yellow_steps }
+    let eff_red_steps: u64 = if has_real_turns { sg_max_u64(th.red_steps, 360) } else { th.red_steps }
+    let eff_yellow_steps: u64 = if has_real_turns { sg_max_u64(th.yellow_steps, 280) } else { th.yellow_steps }
     if steps >= eff_red_steps {
         red_reasons.push("steps=${topo_u64_to_str(steps)} >= ${topo_u64_to_str(eff_red_steps)}")
     } else if steps >= eff_yellow_steps {
@@ -1681,6 +1694,39 @@ priv fn sg_is_allowed_command(command: str) -> bool {
     false
 }
 
+priv fn sg_get_send_message_body(root: std.SecureMap<str, std.json.Value>) -> str {
+    if root.get_view_str("toolCall") is .Some(tc) {
+        if tc.get_view("args") is .Some(args_v) {
+            if args_v.is_object() {
+                let m1 = val_get_str(args_v, "Message")
+                if !m1.is_empty() { return m1 }
+                let m2 = val_get_str(args_v, "message")
+                if !m2.is_empty() { return m2 }
+            }
+        }
+    }
+    let input_keys = ["tool_input", "input", "parameters", "args"]
+    for ik in input_keys {
+        if root.get_view_str(ik) is .Some(iv) {
+            if iv.is_object() {
+                let m1 = val_get_str(iv, "Message")
+                if !m1.is_empty() { return m1 }
+                let m2 = val_get_str(iv, "message")
+                if !m2.is_empty() { return m2 }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sg_is_rotation_send_message(root: std.SecureMap<str, std.json.Value>) -> bool {
+    let body = ascii_upper(sg_get_send_message_body(root))
+    body.contains("[HANDOFF_ACK]")
+        || body.contains("[L0-REBIND]")
+        || body.contains("[HANDOFF_DISCREPANCY]")
+        || body.contains("SHIFT_HANDOFF")
+}
+
 priv fn sg_is_tool_allowed_in_red(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
@@ -1691,9 +1737,11 @@ priv fn sg_is_tool_allowed_in_red(
         || tool == "find_by_name"
         || tool == "list_dir"
         || tool == "view_file"
-        || tool == "send_message"
     {
         return true
+    }
+    if tool == "send_message" {
+        return sg_is_rotation_send_message(root)
     }
     if tool == "manage_task" {
         let action = sg_get_tool_action(root)

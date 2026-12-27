@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import importlib
 import os
 from pathlib import Path
 import re
@@ -629,6 +632,88 @@ def _is_test_path(rel_posix: str) -> bool:
 
 def _facade_attr(name: str, default: Any) -> Any:
     facade = sys.modules.get("fractalpus.exorcist")
+    if facade is None:
+        try:
+            facade = importlib.import_module("fractalpus.exorcist")
+        except Exception:
+            facade = None
     if facade is not None and hasattr(facade, name):
         return getattr(facade, name)
     return default
+
+
+_ACTIVE_EXORCIST_OPS_DIR: contextvars.ContextVar[Path | None] = (
+    contextvars.ContextVar("exorcist_ops_dir", default=None)
+)
+
+
+@contextmanager
+def exorcist_ops_dir_context(ops_dir: str | Path | None) -> Iterator[None]:
+    """Scope the default ledger ops_dir for nested exorcist cell emissions."""
+    target = Path(ops_dir) if ops_dir is not None else None
+    token = _ACTIVE_EXORCIST_OPS_DIR.set(target)
+    try:
+        yield
+    finally:
+        _ACTIVE_EXORCIST_OPS_DIR.reset(token)
+
+
+def emit_exorcist_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1/DecisionEffectV1 ledger emitter for exorcist cells."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = (
+        None
+        if os.environ.get("FRACTALPUS_OPS_DIR")
+        else (ops_dir if ops_dir is not None else _ACTIVE_EXORCIST_OPS_DIR.get())
+    )
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": max(0, int(crash_count)),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"exorcist_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None

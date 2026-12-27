@@ -19,7 +19,10 @@ from fractalpus.octopus_reflexes.immune_reflex import (
     ImmuneReflexResult,
     run_failure_immune_reflex,
 )
-from fractalpus.octopus_reflexes.ledger import summarize_organ_ledger
+from fractalpus.octopus_reflexes.ledger import (
+    emit_organ_receipt,
+    summarize_organ_ledger,
+)
 from fractalpus.octopus_reflexes.paths import repo_path
 from fractalpus.octopus_reflexes.proof_reflex import (
     ProofReflexResult,
@@ -207,9 +210,46 @@ class OctopusReflexRunner:
                 execution_id=exec_id,
             )
 
-        ledger_summary = summarize_organ_ledger(self.ledger_path)
         passed = bool(fast_res.passed and proof_res.passed)
         blocked = bool(fast_res.blocked or not proof_res.passed)
+        measured_chars = (
+            sum(len(t) for t in (file_contents or {}).values())
+            + len(diff_text or "")
+            + len(failure_stdout)
+            + len(failure_stderr)
+        )
+        runner_delta: dict[str, Any] = {
+            "changed": True,
+            "receipt_id": f"{exec_id}:runner",
+            "passed": passed,
+            "blocked": blocked,
+            "fast_passed": bool(fast_res.passed),
+            "proof_passed": bool(proof_res.passed),
+            "immune_captured": bool(immune_res is not None and immune_res.captured),
+            "provenance": "live_execution",
+        }
+        if blocked:
+            runner_delta["decision_changed"] = True
+        emit_organ_receipt(
+            self.ledger_path,
+            organ="fractalpus.octopus_reflexes.runner",
+            execution_id=exec_id,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            effective=True,
+            tokens_saved_est=max(0, measured_chars // 4),
+            consumer_id="octopus_reflexes.suite_consumer",
+            activation_mechanism="suite:fractalpus.octopus_reflexes.runner",
+            behavioral_delta=runner_delta,
+            detail={
+                "passed": passed,
+                "blocked": blocked,
+                "fast_passed": bool(fast_res.passed),
+                "proof_passed": bool(proof_res.passed),
+                "immune_captured": bool(immune_res is not None and immune_res.captured),
+            },
+        )
+
+        ledger_summary = summarize_organ_ledger(self.ledger_path)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         return {

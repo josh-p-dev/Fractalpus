@@ -107,6 +107,21 @@ _collect_epistemic_hint = _pcp_cell._collect_epistemic_hint
 build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 
 
+_VITALS_BANNER_CACHE: tuple[Path, float, str] | None = None
+
+
+def _session_vitals_banner(ws_root: Path) -> str:
+    """Reuse only the advisory banner across back-to-back starts in the same workspace."""
+    global _VITALS_BANNER_CACHE
+    cached = _VITALS_BANNER_CACHE
+    if cached is not None and cached[0] == ws_root and time.monotonic() < cached[1]:
+        return cached[2]
+    report = org_vitals.run_vitals(repo_root=ws_root, fast_local_only=True)
+    banner = org_vitals.format_vitals_banner(report)
+    _VITALS_BANNER_CACHE = (ws_root, time.monotonic() + 2.0, banner)
+    return banner
+
+
 def _build_session_injection_with_pending(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
@@ -169,8 +184,7 @@ def _build_session_injection_with_pending(
     compounding_heartbeat = build_compounding_heartbeat()
     if org_vitals is not None:
         try:
-            vitals_report = org_vitals.run_vitals(repo_root=ws_root, fast_local_only=True)
-            vitals_banner = org_vitals.format_vitals_banner(vitals_report)
+            vitals_banner = _session_vitals_banner(ws_root)
             if vitals_banner:
                 header_bits.append(vitals_banner)
         except Exception as exc:  # noqa: BLE001
@@ -693,7 +707,15 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_self_test() -> int:
-    """Minimal self-test entrypoint."""
+    """Check the SessionStart envelope without accessing a workspace."""
+    event = _hook_envelope.parse_hook_event({}, default_event="SessionStart")
+    response = _hook_envelope.format_hook_response(
+        harness="antigravity", event_type=_event_field(event, "event_type"), system_message="probe"
+    )
+    if response.get("injectSteps") != [{"systemMessage": {"systemMessage": "probe"}}]:
+        print("FAIL: invalid SessionStart envelope", file=sys.stderr)
+        return 1
+    print("PASS: SessionStart envelope")
     return 0
 
 

@@ -17,7 +17,7 @@ from typing import Any
 from fractalpus.stack_profiler.adapters import (
     RepoSnapshot,
     StackDetection,
-    discover_adapters,
+    detect_registered_stacks,
 )
 
 MCP_SERVER_HINT: str = "fractalpus mcp serve"
@@ -420,18 +420,18 @@ def profile_repo(
     repo_root: str | Path,
     *,
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
+    ops_dir: str | Path | None = None,
+    emit_ledger: bool = True,
 ) -> StackProfileReport:
-    """Profile a repository in a single pass and return an init-ready ``StackProfileReport``."""
+    """Profile once. Init creates .ops before dispatch, while fresh previews stay read-only."""
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
 
     snapshot, source_sizes = build_repo_snapshot(root, skip_dirs=skip_dirs)
 
-    detections: list[StackDetection] = []
-    for adapter in discover_adapters():
-        result = adapter.detect(snapshot)
-        if result is not None:
-            detections.append(result)
+    session_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
+    record_session = emit_ledger and (ops_dir is not None or session_ops.is_dir())
+    detections = detect_registered_stacks(snapshot, ops_dir=session_ops if record_session else None)
 
     hotspots = _compute_hotspots(root, source_sizes)
     brownfield_signals, discovered_rule_files = _detect_brownfield_signals(snapshot)
@@ -463,7 +463,7 @@ def profile_repo(
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    return StackProfileReport(
+    report = StackProfileReport(
         repo_root=str(root),
         elapsed_ms=elapsed_ms,
         total_files_scanned=len(snapshot.rel_files),
@@ -484,3 +484,16 @@ def profile_repo(
         recommended_specialists=_dedupe_preserve(specialists),
         onboarding_readiness=readiness,
     )
+    if record_session:
+        from fractalpus.autophagy.runtime import record_consumer_decision
+
+        record_consumer_decision(
+            session_ops,
+            producer=__name__,
+            consumer="fractalpus.stack_profiler.detector.StackProfileReport",
+            phase="session_start",
+            event="stack_profile_commands_selected",
+            before={},
+            after={kind: commands for kind, commands in report.recommended_commands.items() if commands},
+        )
+    return report

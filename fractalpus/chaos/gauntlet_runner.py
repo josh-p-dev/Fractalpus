@@ -9,14 +9,13 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
-import sys
 import time
 from typing import Any
 
+from . import _record_decision
 from .redteam_probes import ChaosProbe, ProbeResult, discover_redteam_probes
 
 GAUNTLET_SCHEMA_VERSION = "1.0"
-DEFAULT_MIN_PROBES = 8
 
 
 def compute_receipt_sha256(payload: Mapping[str, Any]) -> str:
@@ -69,7 +68,9 @@ def run_chaos_gauntlet(
     probe_names: Sequence[str] | None = None,
 ) -> ChaosGauntletReport:
     """Execute adversarial probes in isolated sandboxes and return a SHA-256 signed receipt."""
-    selected = list(probes) if probes is not None else discover_redteam_probes(list(probe_names) if probe_names else None)
+    selected = list(probes) if probes is not None else discover_redteam_probes(
+        list(probe_names) if probe_names is not None else None
+    )
     start = time.perf_counter()
     results: list[ProbeResult] = []
 
@@ -114,7 +115,7 @@ def run_chaos_gauntlet(
     }
     digest = compute_receipt_sha256(base_payload)
 
-    return ChaosGauntletReport(
+    report = ChaosGauntletReport(
         schema_version=GAUNTLET_SCHEMA_VERSION,
         utc_timestamp=utc_ts,
         duration_ms=duration_ms,
@@ -125,6 +126,31 @@ def run_chaos_gauntlet(
         probes=tuple(results),
         receipt_sha256=digest,
     )
+    verified = verify_receipt_sha256(report.to_dict())
+    crashed = any(r.status == "PROBE_ERROR" for r in results)
+    accepted = verified and bool(results) and all(
+        probe.verifies_block(result) for probe, result in zip(selected, results, strict=True)
+    )
+    if results:
+        _record_decision(
+            "fractalpus.chaos.redteam_probes",
+            "fractalpus.chaos.gauntlet_runner.run_chaos_gauntlet",
+            receipt_id=digest,
+            outcome=status,
+            accepted=accepted,
+            crashed=crashed,
+        )
+    _record_decision(
+        "fractalpus.chaos.gauntlet_runner",
+        "fractalpus.chaos.gauntlet_runner.verify_receipt_sha256",
+        receipt_id=digest,
+        outcome=status,
+        accepted=accepted,
+        crashed=crashed,
+    )
+    if not verified:
+        raise ValueError("Chaos gauntlet receipt failed verification")
+    return report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -179,8 +205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             for gap in p.gaps:
                 print(f"      gap: {gap}")
 
-    min_required = 1 if probe_names else DEFAULT_MIN_PROBES
-    if report.leaked_count == 0 and report.total_probes >= min_required:
+    expected = probe_names if probe_names is not None else [p.name for p in discover_redteam_probes()]
+    if report.status == "ALL_BLOCKED" and [p.probe_name for p in report.probes] == expected:
         return 0
     return 1
 

@@ -13,6 +13,7 @@ from ._shared import (
     VALID_VERIFICATION_TIERS,
     get_org_bus,
 )
+from .federated_tablet_and_qa_cell import validate_done_multimodal_qa_artifacts
 from org_bus_supervisor import _read_json_dict_quiet
 
 
@@ -735,6 +736,8 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         warnings.append(dual_blade_warn)
 
     pr_verification = _assess_pr_verification(data)
+    multimodal_qa_info = validate_done_multimodal_qa_artifacts(path, data)
+    warnings.extend(multimodal_qa_info.get("warnings") or ())
     decision_effect_info, _ = _evaluate_done_decision_effects(data)
     if decision_effect_info is not None and decision_effect_info.get("downgraded"):
         warnings.append(
@@ -756,6 +759,7 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         "epistemic_calibration": epistemic_cal,
         "dual_blade": dual_blade_info,
         "pr_verification": pr_verification,
+        "multimodal_qa": multimodal_qa_info,
         "decision_effect": decision_effect_info,
         "warning_count": len(warnings),
     }
@@ -867,6 +871,13 @@ def validate_done_sentinel(
         "signal_first": None,
         "honesty_score": None,
     }
+    mmqa_info = (
+        (honesty.get("honesty_score") or {}).get("multimodal_qa")
+        if isinstance(honesty.get("honesty_score"), dict)
+        else None
+    )
+    if isinstance(mmqa_info, dict):
+        errs.extend(str(e) for e in (mmqa_info.get("errors") or ()) if str(e).strip())
     astra_info = ob.assess_done_astra_pass1(data) if data is not None else {
         "status": "not_required",
         "max_astra_audits_per_pr": 1,

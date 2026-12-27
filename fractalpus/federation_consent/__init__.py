@@ -7,6 +7,7 @@ from .capsule_guard import (
     CapsuleScanReport,
     build_federation_capsule,
     scan_federation_capsule,
+    validate_proof_carrying_capsule,
     verify_federation_capsule,
 )
 from .consent_store import (
@@ -23,6 +24,7 @@ from .consent_store import (
 )
 from .federation_gate import (
     ConsentGatedFederation,
+    FederationBoundaryStatus,
     FederationImportResult,
     FederationTransferReceipt,
 )
@@ -43,6 +45,7 @@ __all__ = [
     "ConsentRecord",
     "DEFAULT_FEDERATION_DIR_REL",
     "DEFAULT_GLOBAL_CONSENT_REL",
+    "FederationBoundaryStatus",
     "FederationImportResult",
     "FederationTransferReceipt",
     "ONBOARDING_TAG",
@@ -55,5 +58,6 @@ __all__ = [
     "record_consent_decision",
     "scan_federation_capsule",
     "should_emit_onboarding_prompt",
+    "validate_proof_carrying_capsule",
     "verify_federation_capsule",
 ]

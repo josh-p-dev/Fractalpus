@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -156,6 +157,43 @@ def _check_hook_liveness(
                 ".ops state (>15m); run 'fractalpus doctor --fix' and restart session",
             )
     return ("PASS", "hook heartbeat active and no shadow plugin conflicts")
+
+
+def _emit_doctor_extra_receipt(repo_dir: Path, checks_count: int) -> dict[str, Any] | None:
+    """Emit a fail-open ledger receipt for ``_doctor_checks_extra`` when an ops dir exists."""
+    try:
+        env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+        target_ops = Path(env_ops) if env_ops else (repo_dir / ".ops")
+        if not target_ops.is_dir():
+            return None
+
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        return record_organ_activation(
+            "fractalpus.commands.cli_cells._doctor_checks_extra",
+            phase="cli",
+            invoked=True,
+            effective=True,
+            provenance="live_execution",
+            ops_dir=target_ops,
+            decision_contract={
+                "producer_id": "fractalpus.commands.cli_cells._doctor_checks_extra",
+                "consumer_id": "fractalpus.commands.cli_cells.doctor_checks_cell",
+                "activation_mechanism": "doctor_checks_cell._run_doctor_checks",
+                "default_on": True,
+            },
+            decision_effect={
+                "claimed_state": "EFFECTIVE",
+                "behavioral_delta": {
+                    "changed": True,
+                    "certified_by": "fractalpus.commands.cli_cells.doctor_checks_cell",
+                    "summary": "Executed extended doctor checks",
+                    "checks_count": int(checks_count),
+                },
+            },
+        )
+    except Exception:
+        return None
 
 
 def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
@@ -435,6 +473,8 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     repo_toolchains_summary, accelerators_summary = _run_doctor_extra_checks(
         repo_dir, plugin_root, plugins_dir, eff_cfg_for_checks, add_check
     )
+    extra_receipt = _emit_doctor_extra_receipt(repo_dir, len(checks))
+    del extra_receipt
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {
         "ok": not has_fail,

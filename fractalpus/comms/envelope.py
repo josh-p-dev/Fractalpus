@@ -10,6 +10,7 @@ from enum import Enum
 import hashlib
 import json
 import re
+import threading
 from typing import Any
 import uuid
 
@@ -83,8 +84,71 @@ def redact_secret_text(text: str, max_len: int = 240) -> str:
     return _fallback_redact_secret_text(text, max_len=max_len)
 
 
-def redact_payload(obj: Any, *, max_str_len: int = 2000) -> Any:
-    """Recursively redact secret keys and secret-bearing string values."""
+_TELEMETRY_GUARD = threading.local()
+
+
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if getattr(_TELEMETRY_GUARD, "active", False):
+        return None
+    _TELEMETRY_GUARD.active = True
+    try:
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+        except Exception:
+            return None
+        organ_id = "fractalpus.comms.envelope"
+        eff_ops = None
+        contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+            "provenance": "live_execution",
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": bool(effective),
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        try:
+            return record_organ_activation(
+                organ_id,
+                phase=f"comms:{action}",
+                invoked=True,
+                effective=bool(effective),
+                provenance="live_execution",
+                decision_contract=contract,
+                decision_effect=effect,
+                detail={"action": action, **(detail or {})},
+                ops_dir=eff_ops,
+            )
+        except Exception:
+            return None
+    finally:
+        _TELEMETRY_GUARD.active = False
+
+
+def _redact_payload_impl(obj: Any, *, max_str_len: int = 2000) -> Any:
+    """Internal recursive secret redaction helper without telemetry emission."""
     if isinstance(obj, dict):
         redacted: dict[Any, Any] = {}
         for key, value in obj.items():
@@ -100,15 +164,30 @@ def redact_payload(obj: Any, *, max_str_len: int = 2000) -> Any:
                 else:
                     redacted[key] = "[REDACTED]"
             else:
-                redacted[key] = redact_payload(value, max_str_len=max_str_len)
+                redacted[key] = _redact_payload_impl(value, max_str_len=max_str_len)
         return redacted
     if isinstance(obj, list):
-        return [redact_payload(item, max_str_len=max_str_len) for item in obj]
+        return [_redact_payload_impl(item, max_str_len=max_str_len) for item in obj]
     if isinstance(obj, tuple):
-        return tuple(redact_payload(item, max_str_len=max_str_len) for item in obj)
+        return tuple(_redact_payload_impl(item, max_str_len=max_str_len) for item in obj)
     if isinstance(obj, str):
         return redact_secret_text(obj, max_len=max_str_len)
     return obj
+
+
+def redact_payload(obj: Any, *, max_str_len: int = 2000) -> Any:
+    """Recursively redact secret keys and secret-bearing string values."""
+    redacted = _redact_payload_impl(obj, max_str_len=max_str_len)
+    _emit_comms_decision_effect(
+        action="redact_payload",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/envelope.py:redact_payload",
+        before="raw_payload",
+        after="redacted_payload",
+        receipt_id="redact_payload",
+        effective=True,
+    )
+    return redacted
 
 
 class EnvelopeKind(str, Enum):
@@ -226,7 +305,7 @@ class CommsEnvelopeV1:
 
         self.message = redact_secret_text(self.message, max_len=2000)
         if isinstance(self.payload, dict):
-            self.payload = redact_payload(self.payload)
+            self.payload = _redact_payload_impl(self.payload)
 
         self.sender_cid = redact_secret_text(self.sender_cid, max_len=240) if self.sender_cid else ""
         self.sender_role = redact_secret_text(self.sender_role, max_len=240) if self.sender_role else ""
@@ -345,7 +424,17 @@ class CommsEnvelopeV1:
             if len(compact_payload) > 400:
                 compact_payload = compact_payload[:397] + "..."
             lines.append(f"payload={compact_payload}")
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        _emit_comms_decision_effect(
+            action="render_push_text",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/envelope.py:CommsEnvelopeV1.render_push_text",
+            before="envelope_object",
+            after=f"rendered_len:{len(rendered)}",
+            receipt_id=self.envelope_id,
+            effective=bool(rendered),
+        )
+        return rendered
 
 
 def make_envelope(
@@ -366,7 +455,7 @@ def make_envelope(
     schema_version: str = "1.0",
 ) -> CommsEnvelopeV1:
     """Convenience factory for constructing a validated, redacted `CommsEnvelopeV1`."""
-    return CommsEnvelopeV1(
+    env = CommsEnvelopeV1(
         to=to,
         kind=kind,
         priority=priority,
@@ -382,3 +471,13 @@ def make_envelope(
         ttl_s=ttl_s,
         schema_version=schema_version,
     )
+    _emit_comms_decision_effect(
+        action="make_envelope",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/envelope.py:make_envelope",
+        before="envelope_spec",
+        after=f"envelope:{env.kind.value}:{env.priority.value}",
+        receipt_id=env.envelope_id,
+        effective=True,
+    )
+    return env

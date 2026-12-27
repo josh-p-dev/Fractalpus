@@ -1,8 +1,6 @@
 {
   "fractalpus-session-mission": {
     "enabled": true,
-    "nativeCutover": "auto",
-    "nativePhase": "session-start",
     "SessionStart": [
       {
         "type": "command",
@@ -13,8 +11,6 @@
   },
   "fractalpus-pre-invocation": {
     "enabled": true,
-    "nativeCutover": "auto",
-    "nativePhase": "pre-invocation",
     "PreInvocation": [
       {
         "type": "command",
@@ -25,8 +21,6 @@
   },
   "fractalpus-pre-tool-use": {
     "enabled": true,
-    "nativeCutover": "auto",
-    "nativePhase": "pre-tool-use",
     "PreToolUse": [
       {
         "matcher": "run_command",
@@ -137,13 +131,31 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "exit_plan_mode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "manage_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   },
   "fractalpus-post-tool-use": {
     "enabled": true,
-    "nativeCutover": "auto",
-    "nativePhase": "post-tool-use",
     "PostToolUse": [
       {
         "matcher": "write_file",
@@ -209,8 +221,6 @@
   },
   "fractalpus-session-end-octopus": {
     "enabled": true,
-    "nativeCutover": "auto",
-    "nativePhase": "stop",
     "Stop": [
       {
         "type": "command",

@@ -79,6 +79,74 @@ HOOKS_JSON_SECTION_PHASES: dict[str, str] = {
     "fractalpus-session-end-octopus": "stop",
 }
 
+ALLOWED_HOOKS_JSON_SECTION_KEYS: frozenset[str] = frozenset({
+    "enabled",
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+})
+
+_EVENT_KEY_TO_PHASE: dict[str, str] = {
+    "SessionStart": "session-start",
+    "PreInvocation": "pre-invocation",
+    "PreToolUse": "pre-tool-use",
+    "PostToolUse": "post-tool-use",
+    "Stop": "stop",
+}
+
+_LEGACY_HOOKS_JSON_NON_PROTO_KEYS: frozenset[str] = frozenset({
+    "nativeCutover",
+    "nativePhase",
+})
+
+
+def resolve_section_native_phase(
+    section_name: str,
+    section_cfg: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve the native phase for a `hooks.json` section without requiring non-standard keys.
+
+    Derives the phase from `HOOKS_JSON_SECTION_PHASES`, event keys, or env, while
+    preserving backward compatibility if a caller passes a dict carrying `nativePhase`.
+    """
+    if isinstance(section_cfg, dict):
+        legacy_phase = section_cfg.get("nativePhase")
+        if isinstance(legacy_phase, str):
+            norm_legacy = legacy_phase.strip().lower()
+            if norm_legacy in SUPPORTED_PHASES:
+                return norm_legacy
+    mapped = HOOKS_JSON_SECTION_PHASES.get(section_name)
+    if mapped is not None:
+        return mapped
+    if isinstance(section_cfg, dict):
+        for event_key, phase in _EVENT_KEY_TO_PHASE.items():
+            if event_key in section_cfg:
+                return phase
+    env_phase = os.environ.get("FRACTALPUS_NATIVE_HOOK_PHASE", "").strip().lower()
+    if env_phase in SUPPORTED_PHASES:
+        return env_phase
+    return None
+
+
+def resolve_section_native_cutover(
+    section_name: str,
+    section_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve native cutover mode from env/mapping without requiring `nativeCutover` in `hooks.json`."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_BLOOD"):
+        return "disabled"
+    env_mode = os.environ.get("FRACTALPUS_NATIVE_CUTOVER", "").strip().lower()
+    if env_mode:
+        return env_mode
+    if isinstance(section_cfg, dict):
+        legacy_mode = section_cfg.get("nativeCutover")
+        if isinstance(legacy_mode, str) and legacy_mode.strip():
+            return legacy_mode.strip().lower()
+    return "auto" if resolve_section_native_phase(section_name, section_cfg) is not None else "disabled"
+
 
 @dataclass(frozen=True)
 class NativeHookResult:
@@ -728,9 +796,13 @@ def build_direct_native_hooks_json(
     if not isinstance(data, dict):
         raise ValueError("hooks.json template must be a JSON object")
 
-    for section_name, phase in HOOKS_JSON_SECTION_PHASES.items():
-        section = data.get(section_name)
+    for section_name, section in data.items():
         if not isinstance(section, dict):
+            continue
+        phase = resolve_section_native_phase(section_name, section)
+        for legacy_key in _LEGACY_HOOKS_JSON_NON_PROTO_KEYS:
+            section.pop(legacy_key, None)
+        if phase is None:
             continue
         direct_cmd = _format_direct_command(bin_path, phase)
         for key, val in section.items():

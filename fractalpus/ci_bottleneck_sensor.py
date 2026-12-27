@@ -12,6 +12,7 @@ and can auto-file deduplicated ``priority:p1`` GitHub issues fail-open.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -281,7 +282,7 @@ def record_metafriction_events(
     }
 
 
-def _fetch_pr_workflow_jobs(repo: str, pr_number: int) -> list[dict[str, Any]]:
+def fetch_pr_workflow_jobs(repo: str, pr_number: int) -> list[dict[str, Any]]:
     """Query GitHub Actions jobs for the latest runs on a PR via ``gh`` CLI (fail-open)."""
     try:
         pr_proc = subprocess.run(
@@ -439,10 +440,12 @@ def scan_pr_ci_bottlenecks(
     ops_dir: Path | str | None = None,
     auto_file_issue: bool = True,
     jobs_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
+    jobs_fetcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Scan a PR's CI workflow jobs for bottlenecks & cross-OS skew (fail-open)."""
     try:
-        jobs = jobs_payload if jobs_payload is not None else _fetch_pr_workflow_jobs(repo, pr_number)
+        fetcher = jobs_fetcher if jobs_fetcher is not None else fetch_pr_workflow_jobs
+        jobs = jobs_payload if jobs_payload is not None else fetcher(repo, pr_number)
         analysis = analyze_workflow_run_jobs(jobs)
         findings = analysis.get("findings") or []
 

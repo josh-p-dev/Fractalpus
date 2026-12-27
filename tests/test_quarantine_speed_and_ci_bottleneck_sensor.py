@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 from unittest.mock import patch
@@ -23,10 +25,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 QUARANTINE_SH = REPO_ROOT / "fractalpus-native" / "ci" / "quarantine.sh"
 BLOOD_CI_YML = REPO_ROOT / ".github" / "workflows" / "blood-ci.yml"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-
-
-import os
-import sys
 
 
 def _find_bash() -> str | None:
@@ -117,7 +115,7 @@ def test_quarantine_sh_selftest_and_64kb_pathological_yaml(tmp_path: Path) -> No
     scan_dir.mkdir()
     lines = ["name: pathological-yaml", "run: |", "  echo (unclosed paren starts here"]
     chunk = "  key_padding: " + ("x" * 60)
-    while sum(len(l) + 1 for l in lines) < 65536:
+    while sum(len(line) + 1 for line in lines) < 65536:
         lines.append(chunk)
     (scan_dir / "big.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -239,11 +237,12 @@ def test_ship_sharded_verify_invokes_ci_bottleneck_sensor(tmp_path: Path, capsys
         json=True,
         json_global=False,
     )
-    with patch.object(ship_sharded_cell, "_make_pool", return_value=fake_pool), patch(
-        "fractalpus.ci_bottleneck_sensor._fetch_pr_workflow_jobs",
-        return_value=_pr2671_jobs_payload()["jobs"],
-    ):
-        rc = ship_sharded_cell._cmd_verify(args)
+    rc = ship_sharded_cell.run_verify(
+        args,
+        pool=fake_pool,
+        ci_jobs_payload=_pr2671_jobs_payload(),
+        auto_file_ci_issue=False,
+    )
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True

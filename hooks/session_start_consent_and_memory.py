@@ -43,16 +43,30 @@ _INACTIVE_SCAR_STATUSES: frozenset[str] = frozenset({
 })
 
 
+def _is_initialized_ops_dir(ops_dir: Path) -> bool:
+    """Return True if ``ops_dir`` has initialized Fractalpus state (not an MCP-only dir)."""
+    if not ops_dir.is_dir():
+        return False
+    return any(
+        (ops_dir / name).is_file()
+        for name in ("MISSION.json", "CURRENT.md", "fractalpus.json", "graveyard.jsonl", "capability_ledger.jsonl")
+    )
+
+
 def _log_degraded_organ(
     repo_root: str | Path,
     organ: str,
     exc: BaseException,
     context: str,
+    *,
+    force: bool = False,
 ) -> None:
     """Append a structured degraded-organ row to ``.ops/degraded_organs.jsonl`` (fail-open)."""
     try:
         ops_dir = Path(repo_root) / ".ops"
         if not ops_dir.is_dir():
+            return
+        if not force and not _is_initialized_ops_dir(ops_dir):
             return
         entry = {
             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -171,12 +185,114 @@ def _empty_cone_result() -> tuple[str, dict[str, Any]]:
         "effective": False,
         "elapsed_ms": 0.0,
         "chars": 0,
+        "glob_count": 0,
         "ppr_hits": 0,
         "pheromone_hits": 0,
         "scar_hits": 0,
         "ledger_recorded": False,
         "available": False,
     }
+
+
+def _empty_graveyard_result() -> tuple[str, dict[str, Any]]:
+    return "", {"available": False, "invoked": False, "effective": False, "scar_hits": 0, "chars": 0, "elapsed_ms": 0.0, "source": "none"}
+
+
+def _format_graveyard_recall_entries(
+    entries: Sequence[Mapping[str, Any]], *, max_chars: int, max_scars: int,
+) -> tuple[str, int]:
+    if max_chars <= 0 or max_scars <= 0:
+        return "", 0
+    lines_out: list[str] = []
+    seen: set[str] = set()
+    for rec in entries:
+        if not isinstance(rec, Mapping):
+            continue
+        if str(rec.get("status") or "").strip().lower() in _INACTIVE_SCAR_STATUSES:
+            continue
+        if rec.get("active") is False or rec.get("retired") is True or rec.get("quarantined") is True or rec.get("superseded_by"):
+            continue
+        scar_id = str(rec.get("id") or rec.get("scar_id") or "").strip()
+        summary = str(rec.get("antibody_advice") or rec.get("summary") or rec.get("lesson") or rec.get("rule") or rec.get("title") or rec.get("description") or "").strip()
+        if not summary:
+            continue
+        key = scar_id or summary[:64]
+        if key in seen:
+            continue
+        seen.add(key)
+        lines_out.append(((f"- [{scar_id}] " if scar_id else "- ") + " ".join(summary.split()))[:180])
+        if len(lines_out) >= max_scars:
+            break
+    if not lines_out:
+        return "", 0
+    block = "[ACTIVE SCARS]\n" + "\n".join(lines_out)
+    if len(block) > max_chars:
+        block = block[: max(0, max_chars - 3)].rstrip() + "..." if max_chars > 3 else block[:max_chars]
+    return block, len(lines_out)
+
+
+def _has_declared_scope(entry: Mapping[str, Any]) -> bool:
+    for key in ("owned_globs", "paths", "files", "touched_paths", "affected_paths", "path", "file", "source_file"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and any(str(x).strip() for x in val):
+            return True
+    tm = entry.get("trigger_matcher")
+    return isinstance(tm, Mapping) and bool(tm.get("file_globs"))
+
+
+def _run_graveyard_cells_recall(
+    repo_root: str | Path,
+    *,
+    owned_globs: Sequence[str] | str | None = None,
+    max_chars: int = DEFAULT_MAX_MEMORY_CHARS,
+    max_scars: int = 3,
+) -> tuple[str, dict[str, Any]]:
+    """Run bounded scope-preserving read-only scar recall via ``fractalpus.graveyard_cells``."""
+    scar_path = Path(repo_root) / SCAR_SSOT_REL_PATH
+    if not scar_path.is_file() or max_chars <= 0:
+        return _empty_graveyard_result()
+    t0 = time.perf_counter()
+    path_filters = (owned_globs.strip(),) if isinstance(owned_globs, str) and owned_globs.strip() else (
+        tuple(str(g).strip() for g in owned_globs if isinstance(g, str) and g.strip()) if isinstance(owned_globs, Sequence) else ()
+    )
+    try:
+        from fractalpus.graveyard_cells.recall import query_graveyard_recall
+
+        res = query_graveyard_recall(repo_root, paths=path_filters, graveyard_path=scar_path)
+        verified: list[Mapping[str, Any]] = list(res.get("verified_dead_ends") or ())
+        candidates = verified if verified else [
+            s for s in (res.get("stale_entries") or ())
+            if isinstance(s, Mapping)
+            and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
+            and str(s.get("status") or "").strip().lower() == "active"
+        ]
+        # Repo-wide global scars (no declared scope) may still apply when no scoped scar matched,
+        # but scoped scars from foreign cones (e.g. beta/**) NEVER cross ownership boundaries.
+        if not candidates and path_filters:
+            unscoped_res = query_graveyard_recall(repo_root, graveyard_path=scar_path)
+            u_ver = [e for e in (unscoped_res.get("verified_dead_ends") or ()) if isinstance(e, Mapping) and not _has_declared_scope(e)]
+            candidates = u_ver if u_ver else [
+                s for s in (unscoped_res.get("stale_entries") or ())
+                if isinstance(s, Mapping)
+                and not _has_declared_scope(s)
+                and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
+                and str(s.get("status") or "").strip().lower() == "active"
+            ]
+        block, count = _format_graveyard_recall_entries(candidates, max_chars=max_chars, max_scars=max_scars)
+        return block, {
+            "available": True, "invoked": True, "effective": count > 0 and bool(block),
+            "scar_hits": count, "chars": len(block),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3), "source": "graveyard_cells",
+        }
+    except Exception:
+        fb_block, fb_count = _read_active_graveyard_scars(repo_root, max_chars=max_chars, max_scars=max_scars)
+        return fb_block, {
+            "available": False, "invoked": False, "effective": fb_count > 0 and bool(fb_block),
+            "scar_hits": fb_count, "chars": len(fb_block),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3), "source": "stdlib_fallback",
+        }
 
 
 def _empty_onboarding_result() -> tuple[str, dict[str, Any]]:
@@ -217,8 +333,9 @@ def _run_cone_memory(
             record_ledger=record_ledger,
             **extra,
         )
+        raw_block = _extract_field(result, "block", "")
     except Exception as exc:
-        _log_degraded_organ(repo_root, "cone_memory", exc, "inject_cone_memory")
+        _log_degraded_organ(repo_root, "cone_memory", exc, "inject_cone_memory", force=shifts_dir is not None)
         fallback_block, fallback_scars = _read_active_graveyard_scars(
             repo_root,
             max_chars=max_memory_chars,
@@ -228,6 +345,7 @@ def _run_cone_memory(
                 "effective": True,
                 "elapsed_ms": 0.0,
                 "chars": len(fallback_block),
+                "glob_count": 0,
                 "ppr_hits": 0,
                 "pheromone_hits": 0,
                 "scar_hits": fallback_scars,
@@ -238,28 +356,22 @@ def _run_cone_memory(
         return _empty_cone_result()
 
     try:
-        raw_block = _extract_field(result, "block", "")
         block = raw_block if isinstance(raw_block, str) else ""
         stripped_block = block.strip()
+        raw_globs = _extract_field(result, "owned_globs", ())
+        resolved_globs = (
+            tuple(str(g).strip() for g in raw_globs if isinstance(g, str) and g.strip())
+            if isinstance(raw_globs, Sequence) and not isinstance(raw_globs, (str, bytes))
+            else ()
+        )
         scar_hits = _coerce_hit_count(_extract_field(result, "scar_hits", 0))
-        effective = bool(_extract_field(result, "effective", False))
-        if scar_hits == 0:
-            remaining = max(0, int(max_memory_chars) - len(stripped_block) - (2 if stripped_block else 0))
-            if remaining >= 40:
-                fb_block, fb_scars = _read_active_graveyard_scars(
-                    repo_root,
-                    max_chars=remaining,
-                )
-                if fb_scars > 0 and fb_block:
-                    stripped_block = (
-                        f"{stripped_block}\n\n{fb_block}" if stripped_block else fb_block
-                    )
-                    scar_hits = fb_scars
-                    effective = True
+        effective = bool(_extract_field(result, "effective", False)) and bool(stripped_block)
         metrics: dict[str, Any] = {
             "effective": effective,
             "elapsed_ms": round(_coerce_float(_extract_field(result, "elapsed_ms", 0.0)), 3),
             "chars": len(stripped_block),
+            "glob_count": len(resolved_globs),
+            "resolved_globs": list(resolved_globs),
             "ppr_hits": _coerce_hit_count(_extract_field(result, "ppr_hits", 0)),
             "pheromone_hits": _coerce_hit_count(_extract_field(result, "pheromone_hits", 0)),
             "scar_hits": scar_hits,
@@ -287,12 +399,12 @@ def _run_federation_onboarding(
             global_consent_path=global_consent_path,
             mark_prompted=mark_prompted,
         )
+        should_prompt = bool(_extract_field(result, "should_prompt", False))
     except Exception as exc:
         _log_degraded_organ(repo_root, "federation_onboarding", exc, "evaluate_onboarding_prompt")
         return _empty_onboarding_result()
 
     try:
-        should_prompt = bool(_extract_field(result, "should_prompt", False))
         raw_state = _extract_field(result, "consent_state", "unknown")
         consent_state = raw_state if isinstance(raw_state, str) and raw_state else "unknown"
         raw_directive = _extract_field(result, "directive_text", "")
@@ -301,6 +413,7 @@ def _run_federation_onboarding(
         return emitted, {
             "should_prompt": should_prompt,
             "consent_state": consent_state,
+            "chars": len(emitted),
             "available": True,
         }
     except Exception as exc:
@@ -326,6 +439,7 @@ def _detect_mcp_mount(repo_root: str | Path) -> bool:
 
 def _fail_closed_response(trigger: str, t0: float) -> dict[str, Any]:
     _, cone_metrics = _empty_cone_result()
+    _, gy_metrics = _empty_graveyard_result()
     _, onboarding_metrics = _empty_onboarding_result()
     return {
         "additionalContext": "",
@@ -334,6 +448,7 @@ def _fail_closed_response(trigger: str, t0: float) -> dict[str, Any]:
             "additionalContext": "",
         },
         "cone_memory": cone_metrics,
+        "graveyard_cells": gy_metrics,
         "federation_onboarding": onboarding_metrics,
         "mcp_mount_detected": False,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
@@ -373,6 +488,13 @@ def run_session_start_hook(
             record_ledger=record_ledger,
             ledger_path=ledger_path,
         )
+        effective_globs = cone_metrics.get("resolved_globs") or owned_globs
+        remaining_gy_chars = max(0, int(max_memory_chars) - len(cone_block) - (2 if cone_block else 0))
+        gy_block, gy_metrics = _run_graveyard_cells_recall(
+            repo_root,
+            owned_globs=effective_globs,
+            max_chars=remaining_gy_chars if remaining_gy_chars > 0 else 0,
+        )
         onboarding_text, onboarding_metrics = _run_federation_onboarding(
             repo_root,
             trigger=effective_trigger,
@@ -384,6 +506,12 @@ def run_session_start_hook(
         parts: list[str] = []
         if cone_block:
             parts.append(cone_block)
+        emit_gy = bool(gy_block) and ("[ACTIVE SCARS]" not in cone_block) and (cone_metrics.get("scar_hits", 0) == 0)
+        if emit_gy:
+            parts.append(gy_block)
+        else:
+            gy_metrics["effective"] = False
+            gy_metrics["chars"] = 0
         if onboarding_text:
             parts.append(onboarding_text)
         combined_context = "\n\n".join(parts)
@@ -395,6 +523,7 @@ def run_session_start_hook(
                 "additionalContext": combined_context,
             },
             "cone_memory": cone_metrics,
+            "graveyard_cells": gy_metrics,
             "federation_onboarding": onboarding_metrics,
             "mcp_mount_detected": mcp_mount_detected,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),

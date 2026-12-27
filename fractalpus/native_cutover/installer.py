@@ -89,7 +89,12 @@ def _emit_installer_telemetry(
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
-        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        if os.environ.get("FRACTALPUS_OPS_DIR"):
+            eff_ops: Path | str | None = None
+        elif ops_dir is not None and Path(ops_dir).is_dir():
+            eff_ops = ops_dir
+        else:
+            return None
         detail: dict[str, Any] = {
             "surface": _INSTALLER_SURFACE,
             "event": _INSTALLER_EVENT,

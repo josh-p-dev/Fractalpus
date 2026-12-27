@@ -163,6 +163,8 @@ def _emit_manifest_decision_effect(
     detail: Mapping[str, Any] | None = None,
     crashed: bool = False,
 ) -> dict[str, Any] | None:
+    if not os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
     try:
         from fractalpus.native_cutover.circuit_breaker import _is_ledger_suppressed
 

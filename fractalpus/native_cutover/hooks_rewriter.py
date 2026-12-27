@@ -80,7 +80,12 @@ def _emit_hooks_rewriter_telemetry(
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
-        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        if os.environ.get("FRACTALPUS_OPS_DIR"):
+            eff_ops: Path | str | None = None
+        elif ops_dir is not None and Path(ops_dir).is_dir():
+            eff_ops = ops_dir
+        else:
+            return None
         decision_contract: dict[str, Any] = {
             "schema_version": "DecisionContractV1",
             "producer_id": _HOOKS_REWRITER_ORGAN_ID,

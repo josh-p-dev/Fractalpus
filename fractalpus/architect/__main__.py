@@ -382,12 +382,20 @@ def _emit_architect_decision_effect(
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open DecisionContractV1 + DecisionEffectV1 2-event telemetry emitter."""
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.architect.cli"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,

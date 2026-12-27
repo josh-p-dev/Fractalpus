@@ -198,13 +198,9 @@ def _emit_ledger_decision_effect(
     crashed: bool = False,
 ) -> dict[str, Any] | None:
     """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry without 'target' in detail."""
-    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
-    if env_ops:
-        eff_ops: Path | None = None
-    elif resolved_ledger_path.parent.is_dir():
-        eff_ops = resolved_ledger_path.parent
-    else:
+    if not os.environ.get("FRACTALPUS_OPS_DIR"):
         return None
+    eff_ops: Path | None = None
 
     decision_contract = {
         "schema_version": "DecisionContractV1",

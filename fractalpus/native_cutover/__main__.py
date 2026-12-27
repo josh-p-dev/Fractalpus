@@ -29,6 +29,12 @@ def _emit_cli_decision_effect(
     error_type: str = "",
     ops_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        eff_ops: Path | str | None = None
+    elif ops_dir is not None:
+        eff_ops = ops_dir
+    else:
+        return None
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
@@ -52,7 +58,7 @@ def _emit_cli_decision_effect(
             invoked=True,
             effective=bool(effective and not crashed),
             detail=detail,
-            ops_dir=ops_dir,
+            ops_dir=eff_ops,
             provenance="live_execution",
             decision_contract={
                 "schema_version": "DecisionContractV1",

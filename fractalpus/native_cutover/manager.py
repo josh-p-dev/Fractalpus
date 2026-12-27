@@ -143,7 +143,12 @@ class NativeCutoverManager:
         extra_detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry without 'target' in detail."""
-        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else self.ledger_path.parent
+        if os.environ.get("FRACTALPUS_OPS_DIR"):
+            eff_ops: Path | None = None
+        elif self.ledger_path.parent.is_dir():
+            eff_ops = self.ledger_path.parent
+        else:
+            return None
         decision_contract = {
             "schema_version": "DecisionContractV1",
             "producer_id": _MANAGER_ORGAN_ID,

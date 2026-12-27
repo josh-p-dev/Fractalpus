@@ -1850,12 +1850,20 @@ def _emit_architect_decision_effect(
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return None
     organ_id = "fractalpus.architect.ast_conflict_cones"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,

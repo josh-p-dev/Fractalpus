@@ -1611,6 +1611,8 @@ def _emit_oracle_gate_decision_effect(
     crashed: bool = False,
     event: str = _ORACLE_GATE_EVENT_VERIFIED,
 ) -> dict[str, Any] | None:
+    if not os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 

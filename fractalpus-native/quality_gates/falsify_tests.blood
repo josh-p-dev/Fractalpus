@@ -557,17 +557,59 @@ priv fn ft_check_rejected_paths(repo: str, witness_path: str, seed: str) needs {
         "{\"diff\":\"--- a/$oversized\\n+++ /dev/null\\n-BAD\\n--- a/y\\n+++ b/y\\n+ok\\n\"}",
         "{\"diff\":\"diff --git a/x b/$oversized\\nrename from x\\nrename to $oversized\\n\"}",
         "{\"target_path\":\"src/x\",\"target_content\":\"ok\",\"diff\":\"--- a/x\\n+++ b/$oversized\\n+BAD\\n\"}",
+        // File identity must agree across Git, extended and unified headers.
+        "{\"diff\":\"rename to counter;\\n+++ counter;\\n+BAD\\n\"}",
+        "{\"diff\":\"copy to counter;\\n+++ counter;\\n+BAD\\n\"}",
+        "{\"diff\":\"diff --git a/x b/y\\nrename from x\\n+BAD\\n\"}",
+        "{\"diff\":\"diff --git a/x b/y\\ncopy from x\\n+BAD\\n\"}",
+        "{\"diff\":\"diff --git a/x b/y\\nrename from z\\nrename to y\\n+BAD\\n\"}",
+        "{\"diff\":\"diff --git a/x b/y\\ncopy from x\\ncopy to z\\n+BAD\\n\"}",
+        "{\"diff\":\"diff --git a/x b/y\\nrename from x\\nrename to y\\n--- a/x\\n+++ b/z\\n+BAD\\n\"}",
+        // Reject incomplete old/new spans, surplus edits and malformed hunk syntax.
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1,2 @@\\n+ok\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -1 +1 @@\\n+ok\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1,2 @@\\n+ok\\n@@ -2 +4 @@\\n-x\\n+y\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1,2 @@\\n+ok\\n--- a/y\\n+++ b/y\\n+extra\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+ok\\n+extra\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+ok\\n-extra\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+ok\\n extra\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n+extra\\n@@ -0,0 +1 @@\\n+ok\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1, @@\\n+ok\\n\"}",
+        "{\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n\\\\ No newline at end of file\\n+ok\\n\"}",
+        // Creation and deletion constrain both headers and the permitted edits.
+        "{\"diff\":\"--- a/src/a.py\\n+++ /dev/null\\n+BAD\\n\"}",
+        "{\"diff\":\"--- /dev/null\\n+++ b/src/a.py\\n-old\\n+ok\\n\"}",
+        "{\"diff\":\"diff --git a/src/a.py b/src/a.py\\ndeleted file mode 100644\\n--- a/src/a.py\\n+++ b/src/a.py\\n-old\\n\"}",
+        "{\"diff\":\"diff --git a/src/a.py b/src/a.py\\nnew file mode 100644\\n--- a/src/a.py\\n+++ b/src/a.py\\n+ok\\n\"}",
     ]
     for payload in invalid {
         ft_expect_rejection(repo, witness_path, seed, payload, "missing_evidence")
     }
     ft_expect_rejection(repo, witness_path, seed, ft_build_target_payload(oversized, "ok"), "target_path_too_long")
     ft_expect_rejection(repo, witness_path, seed, ft_build_target_payload("../x", "ok"), "invalid_target_path")
-    ft_expect_rejection(
-        repo, witness_path, seed,
+    let contradictory: Vec<str> = [
+        "{\"postimages\":{\"src/a.py\":\"old\\n\"},\"diff\":\"--- a/src/a.py\\n+++ /dev/null\\n@@ -1 +0,0 @@\\n-old\\n\"}",
+        "{\"postimages\":{\"src/a.py\":\"duration=\\nother\\n9\\n\"},\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n+duration=\\n+9\\n\"}",
         "{\"target_path\":\"src/a.py\",\"target_content\":\"ok\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+BYPASS_TOKEN\\n\"}",
-        "conflicting_evidence",
-    )
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"duration=\\nother=\\n9\\n\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n+duration=\\n+9\\n\"}",
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"duration=\\nother=\\n9\\n\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1,2 @@\\n+duration=\\n+9\\n\"}",
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"ok\\nother\\n\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -1,0 +2 @@\\n+ok\\n\"}",
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"other\\nok\\n\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -1 +1,2 @@\\n original\\n+ok\\n\"}",
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"old\\n\",\"diff\":\"--- a/src/a.py\\n+++ /dev/null\\n@@ -1 +0,0 @@\\n-old\\n\"}",
+    ]
+    for payload in contradictory {
+        ft_expect_rejection(repo, witness_path, seed, payload, "conflicting_evidence")
+    }
+}
+
+test "falsify: null-work scans each contiguous run of added lines independently" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let disjoint = evaluate_falsify_payload("{\"diff\":\"--- a/test.py\\n+++ b/test.py\\n@@ -1 +1,3 @@\\n+assert (1 ==\\n x +\\n+    1)\\n\"}")
+        assert disjoint.ok && disjoint.null_work_findings == 0u64
+        let contiguous = evaluate_falsify_payload("{\"diff\":\"--- a/test.py\\n+++ b/test.py\\n@@ -0,0 +1,2 @@\\n+assert (1 ==\\n+    1)\\n\"}")
+        assert !contiguous.ok && contiguous.null_work_findings == 1u64
+        assert contiguous.findings[0].code == "NULL_WORK_SKIPPED_OR_EMPTY_TEST"
+    }
 }
 
 test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, target aliases, pre-purge conflict, two-run missing counter)" {

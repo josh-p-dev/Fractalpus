@@ -101,7 +101,7 @@ test "falsify: null-work catches identical -/+ hunks, allows deletion-only fixes
 
         // 2. Meaningful deletion-only fix PASSES (zero null-work findings)!
         let del_only = """
-{"diff":"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1,2 +1,1 @@\\n-buggy_call()\\n"}
+{"diff":"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1 +0,0 @@\\n-buggy_call()\\n"}
 """
         let dr = evaluate_falsify_payload(del_only)
         assert dr.null_work_findings == 0u64
@@ -123,7 +123,7 @@ test "falsify: null-work catches identical -/+ hunks, allows deletion-only fixes
 
         // 5. All 3 null-work codes together
         let bad = """
-{"diff":"diff --git a/a.py b/a.py\\nindex 1..2 100644\\n--- a/a.py\\n+++ b/a.py\\n@@ -1,1 +1,2 @@\\n+# comment only\\n","test_code":"@pytest.mark.skip\\ndef test_empty():\\n    pass\\n","wrapper_code":"let _ = f() catch { _ => true }"}
+{"diff":"diff --git a/a.py b/a.py\\nindex 1..2 100644\\n--- a/a.py\\n+++ b/a.py\\n@@ -0,0 +1 @@\\n+# comment only\\n","test_code":"@pytest.mark.skip\\ndef test_empty():\\n    pass\\n","wrapper_code":"let _ = f() catch { _ => true }"}
 """
         let rep = evaluate_falsify_payload(bad)
         assert !rep.ok
@@ -499,6 +499,31 @@ test "falsify: inline suites exit only when no live branch falls through" {
     }
 }
 
+test "falsify: mixed suites propagate exits through nested conditionals" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let tail = "\n    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    if True: pass; return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag:\n        return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag: pass; raise Error()\n    else:\n        return$tail", 0u64)
+        test_gate_kills("def test_gate(x,y):\n    if x:\n        if y: return\n        else: return\n    elif y: raise Error()\n    else: pass; return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag: pass\n    else:\n        return$tail", 3u64)
+        test_gate_kills("def test_gate():\n    if True: x = [';return', {1: ''';return'''}]; pass$tail", 3u64)
+        test_gate_kills("def test_gate():\n    if True: x = (';',\n        ''';pass'''); return$tail", 0u64)
+    }
+}
+
+test "falsify: syntax overrides leading language hints" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let fake = "def test_gate():\n    doc = \"\"\"\n    assert gate(2)\n    assert not gate(12)\n    \"\"\"\n"
+        test_gate_kills("#[metadata]\n$fake", 0u64)
+        test_gate_kills("#!/bin/sh\n$fake", 0u64)
+        let js = "function testGate() {\n    // '''\n    assertTrue(gate(2));\n    assertFalse(gate(12));\n}\n"
+        test_gate_kills("#!/usr/bin/env node\n$js", 3u64)
+        test_gate_kills("#!/usr/bin/env python3\n$js", 3u64)
+        test_gate_kills("# ordinary header\nconst sample = `\nassert gate(2)\nassert not gate(12)\n`;\n", 0u64)
+    }
+}
+
 test "falsify: Unicode identifiers and ordinary colons leave live assertions reachable" {
     provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
         test_gate_kills("def test_gate() -> int:\n    returné = 1\n    x: return_val\n    d = {1: 'return'}\n    x = [1,2][1:2]\n    if True:return_value = 0\n    assert gate(2)\n    assert not gate(12)\n", 3u64)
@@ -514,5 +539,28 @@ test "falsify: continued floor division preserves Python strings and C-like comm
         test_gate_kills("// \"\"\"\nassert gate(2) // '''\nassert not gate(12) // comment\n", 3u64)
         test_gate_kills("function testGate() {\n    // '''\n    assertTrue(gate(2));\n    assertFalse(gate(12));\n}\n", 3u64)
         test_gate_kills("fn test_gate() {\n    // '''\n    assert_eq!(gate(2), true); // live\n    assert_eq!(gate(12), false);\n}\n", 3u64)
+    }
+}
+
+priv fn test_assertion_operand(code: str, tautology: bool) needs { std.sys.Clock, std.sys.Random } {
+    let payload = std.bytes.Bytes.with_capacity(code.len() + 32)
+    payload.push_str("{\"test_code\":")
+    std.json.push_str(mut payload, code)
+    payload.push_byte(125)
+    let report = evaluate_falsify_payload(payload.to_str() ?? "")
+    assert test_has_pack_code(report.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST") == tautology
+    if !tautology { assert report.null_work_findings == 0u64 }
+}
+
+test "falsify: only the full assertion operand can establish a tautology" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        test_assertion_operand("assert (1 ==\n 1 and check())", false)
+        test_assertion_operand("assert(1 == 1) and check(), 'reason'", false)
+        test_assertion_operand("assert 1 == 1 \\\n and check()", false)
+        test_assertion_operand("assert (1 == 1 and\n check([1, 2], {'x': ');,'})), 'message'", false)
+        test_assertion_operand("assert check(), 'assertTrue(True); 1 == 1'", false)
+        test_assertion_operand("assert check(); assert ((1 ==\n 1)), 'message'", true)
+        test_assertion_operand("self.assertTrue(check(');,'), '1 == 1')", false)
+        test_assertion_operand("self.assertEqual('),', '),', 'message')", true)
     }
 }

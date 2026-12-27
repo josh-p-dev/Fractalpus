@@ -553,7 +553,7 @@ test "witness: pass-3 regressions (superseded_by false, blank scope, delimiter i
         let src_only = replay_witnesses_split([wc_clone_witness(w_dp)], "x.c", "++counter;\n", "")
         assert src_only.ok && src_only.total_caught == 0
         let hunk_diff = "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n@@ -1,1 +1,2 @@\n int x = 0;\n+++ counter;\n"
-        let hunk_hit = replay_witnesses_split([w_dp], "x.c", extract_diff_postimage_additions(hunk_diff), hunk_diff)
+        let hunk_hit = replay_witnesses_split([w_dp], "x.c", "int x = 0;\n++ counter;\n", hunk_diff)
         assert !hunk_hit.ok && hunk_hit.total_caught == 1
 
         // 6. Standalone `1.2.3` MUST NOT be rescanned to satisfy `> 2`!
@@ -843,4 +843,70 @@ test "witness: only contiguous additions can complete multiline matches" {
     }
     let hit = replay_witnesses_split([metric, phrase], "src/x", " \t\n", "$headers+duration=\n+9\n")
     assert hit.total_caught == 2u64
+}
+
+test "witness: pure rename and copy destinations remain visible alongside ordinary additions" {
+    let key = wct_make_witness("ba11111111111111", "P0", "path_regex", "^secrets/k\\.pem$", "secrets/**", "Key", 0, 0, true)
+    let edit = "diff --git a/src/x b/src/x\n--- a/src/x\n+++ b/src/x\n@@ -0,0 +1 @@\n+ok\n"
+    let destinations: Vec<str> = [
+        "diff --git a/old b/secrets/k.pem\nsimilarity index 100%\nrename from old\nrename to secrets/k.pem\n",
+        "diff --git old name.py secrets/k.pem\nsimilarity index 100%\ncopy from old name.py\ncopy to secrets/k.pem\n",
+    ]
+    for destination in destinations {
+        let first = replay_witnesses_diff([wc_clone_witness(key)], "", "$destination$edit")
+        assert first.total_caught == 1u64 && first.catches[0].target_path == "secrets/k.pem"
+        let last = replay_witnesses_diff([wc_clone_witness(key)], "", "$edit$destination")
+        assert last.total_caught == 1u64 && last.catches[0].target_path == "secrets/k.pem"
+    }
+}
+
+test "witness: resolve spaced no-prefix Git paths using both subsequent headers" {
+    let w = wct_make_witness("ba22222222222222", "P0", "substring", "BAD", "new.py", "Exact", 0, 0, true)
+    let headers: Vec<str> = [
+        "diff --git old name.py new.py\nrename from old name.py\nrename to new.py\n",
+        "diff --git \"old name.py\" new.py\n",
+        "diff --git old name.py new.py\n",
+    ]
+    for header in headers {
+        let body = "--- old name.py\n+++ new.py\n@@ -1 +1 @@\n-old\n+BAD\n"
+        let hit = replay_witnesses_diff([wc_clone_witness(w)], "", "$header$body")
+        assert hit.total_caught == 1u64 && hit.catches[0].target_path == "new.py"
+    }
+}
+
+test "witness: compare numeric predicates against complete decoded JSON keys" {
+    let metric = wct_make_witness("ba33333333333333", "P0", "numeric_invariant", "duration > 1", "*", "Duration", 0, 0, true)
+    let escaped = replay_witnesses([wc_clone_witness(metric)], "m.json", "{\"dur\\u0061tion\":9}")
+    assert escaped.total_caught == 1u64
+    let other = replay_witnesses([wc_clone_witness(metric)], "m.json", "{\"\\uD83D\\uDE80duration\":9,\"other\\\"duration\":9,\"dur\\\\u0061tion\":9}")
+    assert other.ok && other.total_caught == 0u64
+    let later = replay_witnesses_diff([metric], "", "--- a/m.json\n+++ b/m.json\n+{\"\\uD83D\\uDE80\":0,\"\\u0064uration\":9}\n")
+    assert later.total_caught == 1u64
+}
+
+test "witness: no-newline markers belong to the preceding side and consume no hunk line" {
+    let w = wct_make_witness("ba44444444444444", "P1", "substring", "BAD\n", "*", "Newline", 0, 0, true)
+    let edit = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+BAD\n"
+    let terminated = replay_witnesses_diff([wc_clone_witness(w)], "", edit)
+    assert terminated.total_caught == 1u64
+    let unterminated = "$edit\\ No newline at end of file\n"
+    assert extract_diff_postimage_additions(unterminated) == "BAD"
+    let result = replay_witnesses_diff([w], "", unterminated)
+    assert result.ok && result.total_replayed == 1u64 && result.total_caught == 0u64
+}
+
+test "witness: validate a complete postimage with separated runs and context at EOF" {
+    let w = wct_make_witness("ba55555555555555", "P1", "numeric_invariant", "duration > 1", "src/**", "Duration", 0, 0, true)
+    let post = "head\nstart\nmiddle\nduration=\n9\ntail"
+    let counted = "--- a/src/x\n+++ b/src/x\n@@ -2,2 +2,5 @@\n+start\n middle\n+duration=\n+9\n tail\n\\ No newline at end of file\n"
+    let hit = replay_witnesses_split([wc_clone_witness(w)], "src/x", post, counted)
+    assert hit.total_caught == 1u64 && hit.catches[0].target_path == "src/x"
+    let hunkless = "--- a/src/x\n+++ b/src/x\n+start\n middle\n+duration=\n+9\n"
+    let eof = "$hunkless tail\n\\ No newline at end of file\n"
+    let at_end = replay_witnesses_split([wc_clone_witness(w)], "src/x", post, eof)
+    assert at_end.total_caught == 1u64
+    let wrong = replay_witnesses_split([wc_clone_witness(w)], "src/x", "$post\n", eof)
+    assert !wrong.ok && wrong.total_replayed == 0u64
+    let other = replay_witnesses_split([w], "src/x", post, hunkless)
+    assert other.total_caught == 1u64
 }

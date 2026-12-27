@@ -92,10 +92,13 @@ def test_blood_unified_check_lint_and_test(tmp_path: Path) -> None:
         _checked(db, "check")
         lint = _checked(db, "lint")
         assert "0 lint findings" in lint and "warning[" not in lint.lower(), lint
-        output = _checked(db, "test")
+        # The positional target also selects transitive callers in fractalpus_cli.
+        # Keep the complete direct namespace, as verified with blood test --list.
+        output = _checked(db, "test", "fractalpus_quality_gates", "-k", "fractalpus_quality_gates.")
         assert "failed=0" in output and "refused=0" in output, output
+        assert "skipped=0" in output, output
         passed = re.search(r"passed=(\d+)", output)
-        assert passed and int(passed.group(1)) >= 35, output
+        assert passed and int(passed.group(1)) >= 123, output
 
 
 def test_neg_exfil_still_rejected_at_compile_time(tmp_path: Path) -> None:

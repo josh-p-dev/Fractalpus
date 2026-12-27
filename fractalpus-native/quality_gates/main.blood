@@ -109,6 +109,7 @@ priv fn cli_is_invalid_json_output(subcmd: str, output: str) -> bool {
             || cli_str_field_eq(report, "error", "witness_write_failed")
             || cli_str_field_eq(report, "error", "repo_not_found")
             || cli_str_field_eq(report, "error", "counter_overflow")
+            || cli_str_field_eq(report, "error", "invalid_postimages")
             || cli_str_field_eq(report, "error", "target_path_too_long")
             || cli_str_field_eq(report, "error", "budget_exceeded")
     }
@@ -496,7 +497,8 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
         }
     }
 
-    let falsify_report = evaluate_falsify_root(root, start_ns)
+    let evidence = cli_evidence(root)
+    let falsify_report = fl_evaluate_files(root, start_ns, evidence.files.view_of())
     if cli_report_has_payload_error(falsify_report) {
         let falsify_json = encode_falsify_report_json(falsify_report)
         let empty_replay = WitnessReplayResult {
@@ -553,19 +555,7 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
     let witnesses_jsonl = cli_map_get_str(root, "witnesses_jsonl")
     let astra_receipts_jsonl = cli_map_get_str(root, "astra_receipts_jsonl")
 
-    let target_path = cli_map_get_str(root, "target_path")
-    if target_path.is_empty() {
-        target_path = cli_map_get_str(root, "file_path")
-    }
-    let diff_content = cli_map_get_str(root, "diff")
-    let raw_target_content = cli_map_get_str(root, "target_content")
-    let postimage_content = if !raw_target_content.trim().is_empty() {
-        raw_target_content
-    } else {
-        cli_map_get_str(root, "source_code")
-    }
-    let parsed = qg_parse_unified_diff_lines(diff_content)
-    let error = wc_replay_error(target_path, postimage_content, diff_content, parsed.view_of())
+    let error = evidence.error.clone()
     if !error.is_empty() {
         let end_ns = std.sys.Clock.now()
         return cli_falsify_io_error_json(
@@ -629,12 +619,7 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
         )
     }
 
-    let replay_result = replay_witnesses_split(
-        witnesses.view_of(),
-        target_path,
-        postimage_content,
-        diff_content,
-    )
+    let replay_result = wc_replay_files(witnesses.view_of(), evidence)
     let core_ok = falsify_report.ok && replay_result.ok
     let falsify_json = encode_falsify_report_json(falsify_report)
     let updated_jsonl = replay_result.updated_jsonl.clone()
@@ -666,13 +651,61 @@ priv fn cli_map_get_bool_false(root: std.SecureMap<str, std.json.Value>, key: st
     v.as_bool() ?? false
 }
 
+// Decode the optional path -> content map once. A second source for the
+// same normalized path must agree before any repository lock is opened.
+priv fn cli_evidence(root: std.SecureMap<str, std.json.Value>) -> WcEvidence needs { std.sys.Random } {
+    let target = cli_map_get_str(root, "target_path")
+    if target.is_empty() { target = cli_map_get_str(root, "file_path") }
+    let content = cli_map_get_str(root, "target_content")
+    if content.is_empty() { content = cli_map_get_str(root, "source_code") }
+    let diff = cli_map_get_str(root, "diff")
+    let evidence = wc_evidence(target, content, diff)
+    if !evidence.error.is_empty() { return evidence }
+    let .Some(raw) = root.get_view_str("postimages") else { return evidence }
+    let posts = std.json.decode_secure_map<std.json.Value>(raw.encode()) catch {
+        std.json.Bad { .. } => {
+            evidence.error = "invalid_postimages"
+            return evidence
+        }
+        std.sys.IoError { .. } => {
+            evidence.error = "randomness_error"
+            return evidence
+        }
+    }
+    for key in posts.keys_view() {
+        let path = wc_normalize_slashes(key)
+        if !wc_valid_path(path) {
+            evidence.error = "invalid_target_path"
+            return evidence
+        }
+        let .Some(value) = posts.get_view_str(key) else {
+            evidence.error = "invalid_postimages"
+            return evidence
+        }
+        let .Some(text) = value.as_str_view() else {
+            evidence.error = "invalid_postimages"
+            return evidence
+        }
+        let body = text.to_owned()
+        for prior in evidence.posts {
+            if wc_normalize_slashes(prior.path) == path && !prior.content.is_empty() && prior.content != body {
+                evidence.error = "conflicting_evidence"
+                return evidence
+            }
+        }
+        evidence.error = wc_replay_error(path, body, diff, evidence.files.view_of())
+        if !evidence.error.is_empty() { return evidence }
+        if !body.trim().is_empty() { evidence.has_evidence = true }
+        evidence.posts.push(WcPostimage { path: path, content: body })
+    }
+    evidence
+}
+
 priv fn cli_falsify_repo_locked(
     start_ns: u64,
     falsify_report: FalsifyReport,
     astra_receipts_jsonl: str,
-    target_path: str,
-    postimage_content: str,
-    diff_content: str,
+    evidence: WcEvidence,
     export_witnesses: bool,
     repo: str,
     witness_path: str,
@@ -782,12 +815,7 @@ priv fn cli_falsify_repo_locked(
     }
 
     // 4. Replay active witnesses against postimage & diff separately.
-    let replay_result = replay_witnesses_split(
-        witnesses.view_of(),
-        target_path,
-        postimage_content,
-        diff_content,
-    )
+    let replay_result = wc_replay_files(witnesses.view_of(), evidence)
 
     // 5. Check <5s budget BEFORE committing atomic replacement!
     let pre_write_ms = cli_falsify_elapsed_ms(start_ns, std.sys.Clock.now())
@@ -880,7 +908,8 @@ pub fn run_falsify_repo_payload_opts(
     }
 
     // Validate evidence schema BEFORE touching or mutating repository witness store (single decode)!
-    let falsify_report = evaluate_falsify_root(root, start_ns)
+    let evidence = cli_evidence(root)
+    let falsify_report = fl_evaluate_files(root, start_ns, evidence.files.view_of())
     if cli_report_has_payload_error(falsify_report) {
         let falsify_json = encode_falsify_report_json(falsify_report)
         let empty_replay = WitnessReplayResult {
@@ -906,26 +935,14 @@ pub fn run_falsify_repo_payload_opts(
     }
 
     let astra_receipts_jsonl = cli_map_get_str(root, "astra_receipts_jsonl")
-    let target_path = cli_map_get_str(root, "target_path")
-    if target_path.is_empty() {
-        target_path = cli_map_get_str(root, "file_path")
-    }
-    let diff_content = cli_map_get_str(root, "diff")
-    let raw_target_content = cli_map_get_str(root, "target_content")
-    let postimage_content = if !raw_target_content.trim().is_empty() {
-        raw_target_content
-    } else {
-        cli_map_get_str(root, "source_code")
-    }
     let export_witnesses = cli_export_witnesses || cli_map_get_bool_false(root, "export_witnesses")
 
     // Reject malformed evidence before opening the repository, even with a valid explicit target.
-    let parsed = qg_parse_unified_diff_lines(diff_content)
-    let error = wc_replay_error(target_path, postimage_content, diff_content, parsed.view_of())
-    if error.is_empty() && diff_content.trim().is_empty()
-        && (target_path.trim().is_empty() || postimage_content.trim().is_empty()) {
-        error = "missing_evidence"
-    }
+    let error = evidence.error.clone()
+    let bound_post = for post in evidence.posts {
+        if !post.path.is_empty() && !post.content.trim().is_empty() { break true }
+    } else { false }
+    if error.is_empty() && evidence.files.is_empty() && !bound_post { error = "missing_evidence" }
     if !error.is_empty() {
         let end_ns = std.sys.Clock.now()
         return cli_falsify_io_error_json(
@@ -1031,9 +1048,7 @@ pub fn run_falsify_repo_payload_opts(
         start_ns,
         falsify_report,
         astra_receipts_jsonl,
-        target_path,
-        postimage_content,
-        diff_content,
+        evidence,
         export_witnesses,
         repo,
         witness_path,

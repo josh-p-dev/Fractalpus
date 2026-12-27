@@ -500,6 +500,7 @@ def _try_optional_organ(
             "available": False,
             "skipped": True,
             "effective": 0,
+            "status": "INTEGRATION_GAP",
             "organ": organ_name,
             "reason": f"{organ_name}_module_unavailable",
             "repo_root": str(repo_root),
@@ -542,22 +543,173 @@ def _try_optional_organ(
     }
 
 
+def _has_explicit_override_module(candidates: tuple[str, ...]) -> bool:
+    import sys
+
+    return any(name in sys.modules for name in candidates)
+
+
 def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    return _try_optional_organ(
-        ("fractalpus.epistemic_tablets", "fractalpus.epistemic.tablets"),
-        "epistemic_tablets",
-        args,
-        repo_root,
-    )
+    overrides = ("fractalpus.epistemic_tablets", "fractalpus.epistemic.tablets")
+    if _has_explicit_override_module(overrides):
+        return _try_optional_organ(overrides, "epistemic_tablets", args, repo_root)
+    try:
+        from fractalpus.epistemic.arrival_tablets import (
+            default_arrival_tablets,
+            run_arrival_tablets,
+        )
+    except ImportError:
+        return {
+            "ok": False,
+            "available": False,
+            "skipped": True,
+            "effective": 0,
+            "status": "INTEGRATION_GAP",
+            "organ": "epistemic_tablets",
+            "reason": "epistemic_tablets_module_unavailable",
+            "repo_root": str(repo_root),
+        }
+
+    action = str(args.get("action") or "status").strip().lower()
+    params = args.get("params") or {}
+    if not isinstance(params, dict):
+        raise MCPToolError("Field 'params' must be a JSON object.")
+
+    if action in {"status", "list"}:
+        tablets = default_arrival_tablets()
+        return _safe_dict(
+            {
+                "ok": True,
+                "available": True,
+                "organ": "epistemic_tablets",
+                "action": action,
+                "effective": 0,
+                "tablet_count": len(tablets),
+                "tablets": [
+                    {
+                        "tablet_id": t.tablet_id,
+                        "title": t.title,
+                        "severity": t.severity,
+                        "expiry_utc": t.expiry_utc,
+                    }
+                    for t in tablets
+                ],
+                "repo_root": str(repo_root),
+            }
+        )
+
+    if action in {"run", "check", "verify"}:
+        raw_files = params.get("files")
+        target_paths: list[str] | None = None
+        if raw_files is not None:
+            if not isinstance(raw_files, list):
+                raise MCPToolError("Field 'params.files' must be a list of repo-relative paths.")
+            target_paths = [
+                str(validate_safe_repo_path(f, repo_root, allow_none=False).relative_to(repo_root.resolve()))
+                for f in raw_files
+            ]
+        raw_ids = params.get("tablet_ids")
+        if raw_ids is not None and not isinstance(raw_ids, list):
+            raise MCPToolError("Field 'params.tablet_ids' must be a list of tablet IDs.")
+        if params.get("stats_path") is not None:
+            raise MCPToolError("Argument 'params.stats_path' is rejected on read-only epistemic_tablets.")
+        report = run_arrival_tablets(
+            repo_root,
+            target_paths=target_paths,
+            tablet_ids=raw_ids,
+            stats_path=None,
+        )
+        out = _safe_dict(report.to_dict())
+        out.update(
+            {
+                "ok": report.verdict == "CONFIRMED",
+                "available": True,
+                "organ": "epistemic_tablets",
+                "action": action,
+                "repo_root": str(repo_root),
+            }
+        )
+        return out
+
+    raise MCPToolError(f"Invalid epistemic_tablets action: {action!r}. Use status, list, run, check, or verify.")
 
 
 def _handle_reopen_radar(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    return _try_optional_organ(
-        ("fractalpus.reopen_radar", "fractalpus.vitals.reopen_radar"),
-        "reopen_radar",
-        args,
-        repo_root,
-    )
+    overrides = ("fractalpus.reopen_radar", "fractalpus.vitals.reopen_radar")
+    if _has_explicit_override_module(overrides):
+        return _try_optional_organ(overrides, "reopen_radar", args, repo_root)
+    try:
+        from fractalpus.epistemic.reopen_triggers import ReopenTriggerRegistry
+    except ImportError:
+        return {
+            "ok": False,
+            "available": False,
+            "skipped": True,
+            "effective": 0,
+            "status": "INTEGRATION_GAP",
+            "organ": "reopen_radar",
+            "reason": "reopen_radar_module_unavailable",
+            "repo_root": str(repo_root),
+        }
+
+    action = str(args.get("action") or "status").strip().lower()
+    params = args.get("params") or {}
+    if not isinstance(params, dict):
+        raise MCPToolError("Field 'params' must be a JSON object.")
+    raw_store = params.get("store_path", ".ops/reopen_triggers.jsonl")
+    store_path = validate_safe_repo_path(raw_store, repo_root, allow_none=False)
+    registry = ReopenTriggerRegistry(store_path)
+    all_triggers = registry.list_all()
+    open_triggers = registry.list_open()
+    challenges = registry.list_challenges()
+    evaluations = registry.list_evaluations()
+
+    if action == "status":
+        return _safe_dict(
+            {
+                "ok": True,
+                "available": True,
+                "organ": "reopen_radar",
+                "action": "status",
+                "status": "ok" if store_path.is_file() else "empty_store",
+                "effective": 0,
+                "store_path": str(store_path),
+                "total_count": len(all_triggers),
+                "open_count": len(open_triggers),
+                "challenge_count": len(challenges),
+                "evaluation_count": len(evaluations),
+                "open_decision_ids": [t.decision_id for t in open_triggers[:20]],
+                "repo_root": str(repo_root),
+            }
+        )
+    if action == "list":
+        return _safe_dict(
+            {
+                "ok": True,
+                "available": True,
+                "organ": "reopen_radar",
+                "action": "list",
+                "effective": 0,
+                "triggers": [t.to_dict() for t in all_triggers],
+                "open_count": len(open_triggers),
+                "repo_root": str(repo_root),
+            }
+        )
+    if action == "challenges":
+        return _safe_dict(
+            {
+                "ok": True,
+                "available": True,
+                "organ": "reopen_radar",
+                "action": "challenges",
+                "effective": 0,
+                "challenges": [c.to_dict() for c in challenges],
+                "challenge_count": len(challenges),
+                "repo_root": str(repo_root),
+            }
+        )
+
+    raise MCPToolError(f"Invalid reopen_radar action: {action!r}. Use status, list, or challenges.")
 
 
 OCTOPUS_UNIFIED_TOOL_SPECS: tuple[MCPToolSpec, ...] = (

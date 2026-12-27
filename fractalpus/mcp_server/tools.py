@@ -95,11 +95,12 @@ def _ensure_comms_tools_registered() -> None:
     global _COMMS_TOOLS_BOOTSTRAPPED
     if _COMMS_TOOLS_BOOTSTRAPPED:
         return
-    _COMMS_TOOLS_BOOTSTRAPPED = True
     try:
         from fractalpus.mcp_server.comms_tools import register_comms_tools
 
-        register_comms_tools()
+        registered = register_comms_tools()
+        if registered:
+            _COMMS_TOOLS_BOOTSTRAPPED = True
     except Exception:
         pass
 
@@ -109,11 +110,12 @@ def _ensure_federation_tools_registered() -> None:
     global _FEDERATION_TOOLS_BOOTSTRAPPED
     if _FEDERATION_TOOLS_BOOTSTRAPPED:
         return
-    _FEDERATION_TOOLS_BOOTSTRAPPED = True
     try:
         from fractalpus.mcp_server.federation_tools import register_federation_tools
 
-        register_federation_tools()
+        registered = register_federation_tools()
+        if registered:
+            _FEDERATION_TOOLS_BOOTSTRAPPED = True
     except Exception:
         pass
 
@@ -123,13 +125,14 @@ def _ensure_octopus_unified_tools_registered() -> None:
     global _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED
     if _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED:
         return
-    _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED = True
     try:
         from fractalpus.mcp_server.octopus_unified_tools import (
             register_octopus_unified_tools,
         )
 
-        register_octopus_unified_tools()
+        registered = register_octopus_unified_tools()
+        if registered:
+            _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED = True
     except Exception:
         pass
 
@@ -398,33 +401,109 @@ def _resolve_active_wave_id(repo_root: Path, args: dict[str, Any] | None = None)
     return f"wave-{datetime.now(timezone.utc).strftime('%Y%m%d')}"
 
 
+def _has_verified_consumption(receipt: dict[str, Any] | None) -> bool:
+    """Return True only when a downstream consumer supplies verified non-empty behavioral delta."""
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("verified") is not True:
+        return False
+    consumer = str(receipt.get("consumer") or "").strip()
+    if not consumer:
+        return False
+    delta = receipt.get("behavioral_delta")
+    if isinstance(delta, dict):
+        return any(
+            (v.strip() if isinstance(v, str) else bool(v))
+            for v in delta.values()
+        )
+    if isinstance(delta, str):
+        return bool(delta.strip())
+    if isinstance(delta, (list, tuple, set)):
+        return len(delta) > 0
+    if isinstance(delta, bool):
+        return delta is True
+    if isinstance(delta, (int, float)):
+        return delta != 0
+    return False
+
+
+def _find_eligible_invocation(
+    ledger_path: Path,
+    *,
+    execution_id: str,
+    tool_name: str,
+    parent_event_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the matching eligible ``invoked`` row, or None if missing, ineligible, or already credited."""
+    if not execution_id or not ledger_path.is_file():
+        return None
+    matched_inv: dict[str, Any] | None = None
+    try:
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("execution_id") != execution_id or rec.get("tool_name") != tool_name:
+                continue
+            if rec.get("stage") == "effective":
+                return None  # Already credited; prevent double emission.
+            if rec.get("stage") == "invoked":
+                if parent_event_id is not None and rec.get("event_id") != parent_event_id:
+                    continue
+                detail = rec.get("detail") if isinstance(rec.get("detail"), dict) else {}
+                if detail.get("result_eligible") is True:
+                    matched_inv = rec
+    except OSError:
+        return None
+    return matched_inv
+
+
 def _record_mcp_ledger_event(
     repo_root: Path,
     tool_name: str,
     *,
     execution_id: str,
-    effective: bool,
+    effective: bool = False,
+    result_eligible: bool = False,
     latency_ms: float = 0.0,
     error: str | None = None,
     args: dict[str, Any] | None = None,
-) -> None:
-    """Fail-open honest ledger emission into ``<repo_root>/.ops/capability_ledger.jsonl``."""
+    consumption_receipt: dict[str, Any] | None = None,
+) -> str | None:
+    """Fail-open honest ledger emission into ``<repo_root>/.ops/capability_ledger.jsonl``.
+
+    Never emits ``effective`` prior to verified downstream behavioral consumption.
+    """
     if _is_plugin_install_dir(repo_root):
-        return
+        return None
     if not _should_record_mcp_ledger(tool_name, args or {}):
-        return
+        return None
     ops_dir = repo_root / ".ops"
     if not ops_dir.is_dir():
-        return
+        return None
+    verified_effective = bool(
+        effective and result_eligible and _has_verified_consumption(consumption_receipt)
+    )
     ledger_path = ops_dir / "capability_ledger.jsonl"
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     cap_id = f"mcp:{tool_name}"
     wave_id = _resolve_active_wave_id(repo_root, args)
     elapsed_rounded = round(float(latency_ms), 3)
     invoked_event_id = uuid.uuid4().hex
-    detail: dict[str, Any] = {"tool": tool_name, "effective": bool(effective)}
+    detail: dict[str, Any] = {
+        "tool": tool_name,
+        "effective": verified_effective,
+        "result_eligible": bool(result_eligible),
+    }
     if error:
         detail["error"] = str(error)[:240]
+    if verified_effective and consumption_receipt is not None:
+        detail["consumer"] = str(consumption_receipt.get("consumer", ""))[:120]
+        detail["behavioral_delta"] = _json_safe(consumption_receipt.get("behavioral_delta"))
     rows: list[dict[str, Any]] = [
         {
             "schema_version": "1.0",
@@ -450,7 +529,7 @@ def _record_mcp_ledger_event(
             "detail": detail,
         }
     ]
-    if effective:
+    if verified_effective:
         rows.append(
             {
                 "schema_version": "1.0",
@@ -480,8 +559,83 @@ def _record_mcp_ledger_event(
         payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
         with ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(payload)
+        return invoked_event_id
     except OSError:
-        pass
+        return None
+
+
+def record_mcp_consumption_effect(
+    repo_root: Path,
+    tool_name: str,
+    *,
+    execution_id: str,
+    consumer: str,
+    behavioral_delta: Any,
+    verified_consumption: bool = False,
+    parent_event_id: str | None = None,
+    args: dict[str, Any] | None = None,
+) -> bool:
+    """Emit ``stage='effective'`` ONLY on verified downstream behavioral consumption."""
+    if _is_plugin_install_dir(repo_root) or not verified_consumption:
+        return False
+    receipt = {
+        "verified": True,
+        "consumer": str(consumer or "").strip(),
+        "behavioral_delta": behavioral_delta,
+    }
+    if not _has_verified_consumption(receipt):
+        return False
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return False
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    matched_inv = _find_eligible_invocation(
+        ledger_path,
+        execution_id=execution_id,
+        tool_name=tool_name,
+        parent_event_id=parent_event_id,
+    )
+    if matched_inv is None:
+        return False
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cap_id = f"mcp:{tool_name}"
+    inv_wave_id = matched_inv.get("wave_id") or _resolve_active_wave_id(repo_root, args)
+    inv_event_id = matched_inv.get("event_id")
+    row = {
+        "schema_version": "1.0",
+        "event_id": uuid.uuid4().hex,
+        "parent_event_id": inv_event_id,
+        "execution_id": execution_id,
+        "wave_id": inv_wave_id,
+        "capability_id": cap_id,
+        "organ_id": cap_id,
+        "tool_name": tool_name,
+        "kind": "mcp_tool",
+        "event_type": "effective",
+        "stage": "effective",
+        "state": "effective",
+        "phase": "mcp",
+        "ts_utc": now_iso,
+        "timestamp_utc": now_iso,
+        "provenance": "live_execution",
+        "elapsed_ms": 0.0,
+        "latency_ms": 0.0,
+        "tokens_saved_est": 0,
+        "cost_usd_saved": 0.0,
+        "detail": {
+            "tool": tool_name,
+            "effective": True,
+            "source": "verified_downstream_consumption",
+            "consumer": receipt["consumer"][:120],
+            "behavioral_delta": _json_safe(behavioral_delta),
+        },
+    }
+    try:
+        with (ops_dir / "capability_ledger.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+        return True
+    except OSError:
+        return False
 
 
 def register_mcp_tool(
@@ -691,13 +845,15 @@ def call_tool(
         raise
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    effective = _is_effective_mcp_result(safe_result)
+    result_eligible = _is_effective_mcp_result(safe_result)
     result_err = safe_result.get("error") if isinstance(safe_result, dict) else None
+    # T9 guard: log `invoked` only; `effective` requires verified downstream consumption.
     _record_mcp_ledger_event(
         root,
         name,
         execution_id=exec_id,
-        effective=effective,
+        effective=False,
+        result_eligible=result_eligible,
         latency_ms=elapsed_ms,
         error=str(result_err) if result_err is not None else None,
         args=args,

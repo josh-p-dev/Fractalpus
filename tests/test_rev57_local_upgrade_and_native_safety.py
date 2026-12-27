@@ -795,14 +795,28 @@ def test_mcp_ledger_records_wave_id_parent_link_elapsed_and_blocks_plugin_dir(
 
     ledger = ops / "capability_ledger.jsonl"
     rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(rows) == 4  # ok(inv+eff) + dry(inv) + isError(inv)
+    assert len(rows) == 3  # ok(inv) + dry(inv) + isError(inv) — T9 kills pre-return effective
 
-    inv_ok, eff_ok, inv_dry, inv_err = rows
+    inv_ok, inv_dry, inv_err = rows
     assert inv_ok["stage"] == "invoked"
     assert inv_ok["wave_id"] == "rev57-wave-b1"
     assert inv_ok["tool_name"] == "wave_compile"
     assert isinstance(inv_ok["elapsed_ms"], (int, float))
 
+    assert mcp_tools.record_mcp_consumption_effect(
+        repo,
+        "wave_compile",
+        execution_id=inv_ok["execution_id"],
+        consumer="wave_planner",
+        behavioral_delta={"plan_verified": True},
+        verified_consumption=True,
+        parent_event_id=inv_ok["event_id"],
+    ) is True
+    eff_ok = [
+        json.loads(line)
+        for line in ledger.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ][-1]
     assert eff_ok["stage"] == "effective"
     assert eff_ok["parent_event_id"] == inv_ok["event_id"]
     assert eff_ok["wave_id"] == "rev57-wave-b1"

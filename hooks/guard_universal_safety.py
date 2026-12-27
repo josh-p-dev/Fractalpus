@@ -1193,18 +1193,47 @@ def _has_valid_shift_left_astra_receipt(
         if type(p0) is not int or p0 < 0:
             detail = "invalid p0_count"
             continue
-        if p0 and not allow_p0:
-            detail = f"p0_count>0 ({p0})"
-            continue
         p1 = data.get("p1_count")
         if type(p1) is not int or p1 < 0:
             detail = "invalid p1_count"
+            continue
+        # Reject errored/timed-out/unverified audit executions before relaxing verdict checks.
+        exit_code = data.get("exit_code")
+        if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
+            detail = f"audit execution failed (exit_code={exit_code})"
+            continue
+        if data.get("timed_out") is True or data.get("error"):
+            detail = "audit execution errored/timed out"
+            continue
+        if str(data.get("status") or "").strip().lower() in ("error", "timeout", "timed_out", "aborted", "crashed"):
+            detail = f"audit status={str(data.get('status'))[:32]}"
+            continue
+        if verdict != "PASS" and p0 == 0 and p1 == 0:
+            detail = f"unverified {verdict} with 0 findings"
+            continue
+        if p0 and not allow_p0:
+            detail = f"p0_count>0 ({p0})"
             continue
         if p1 and not allow_p1:
             detail = f"p1_count>0 ({p1})"
             continue
         return True, ""
     return False, detail
+
+
+def _is_git_ancestor(resolved_cwd: str, ancestor_sha: str, descendant_sha: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_cwd, "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def _list_branch_ancestor_shas(
@@ -1273,22 +1302,29 @@ def _has_rev60_one_pass_astra_receipt(
     if detail != "missing":
         return False, detail
 
-    # Rev 60 1-Pass-Per-PR Cure Flow: exact-HEAD .astra.json is absent; inspect branch ancestors
-    # newest-first. Allow if the latest audited ancestor has p0_count == 0 (even if p1_count > 0,
-    # since HEAD is the post-Pass-1 cure commit verified by exact-HEAD pre-pr-verify).
+    # Rev 60 1-Pass-Per-PR Cure Flow: exact-HEAD .astra.json is absent; inspect branch ancestors.
+    # Every P0-bearing ancestor MUST be confirmed by a p0_count == 0 receipt on a DESCENDANT commit
+    # (a clean sibling branch in a merge DAG cannot override an unresolved P0).
+    clean_shas: list[str] = []
+    p0_entries: list[tuple[str, str]] = []
     for anc_sha in _list_branch_ancestor_shas(resolved_cwd, base, head_sha):
         anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
         anc_valid, anc_detail = _has_valid_shift_left_astra_receipt(
             anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
         )
         if anc_valid:
-            return True, ""
-        if anc_detail.startswith("p0_count>0"):
+            clean_shas.append(anc_sha)
+        elif anc_detail.startswith("p0_count>0"):
+            p0_entries.append((anc_sha, anc_detail))
+    for p0_sha, p0_detail in p0_entries:
+        if not any(_is_git_ancestor(resolved_cwd, p0_sha, c_sha) for c_sha in clean_shas):
             return (
                 False,
-                f"unresolved Pass-1 P0 on ancestor {anc_sha[:8]} ({anc_detail}); "
-                "requires p0_count == 0 confirmation receipt",
+                f"unresolved Pass-1 P0 on ancestor {p0_sha[:8]} ({p0_detail}); "
+                "requires descendant p0_count == 0 confirmation receipt",
             )
+    if clean_shas:
+        return True, ""
     return False, detail
 
 

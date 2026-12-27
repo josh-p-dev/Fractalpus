@@ -188,3 +188,64 @@ def test_case_f_pass2_exact_head_p0_zero_p1_nonzero_with_prior_ancestor_allowed(
 
     res = _check_pr_create(guard, repo)
     assert res is None
+
+
+def test_timeout_or_errored_fail_receipt_never_confirms_p0(tmp_path: Path) -> None:
+    guard = _load_guard()
+    repo, base_sha, sha1 = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, sha1, base_sha, verdict="FAIL", p0_count=1, p1_count=0)
+
+    (repo / "module.py").write_text(
+        (repo / "module.py").read_text(encoding="utf-8") + "\n# attempted fix\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "module.py")
+    _git(repo, "commit", "-m", "fix: attempted P0 fix")
+    sha2 = _git(repo, "rev-parse", "HEAD")
+    _write_pre_pr_receipt(repo, sha2)
+
+    # Timed-out audit on SHA_2 writes verdict=FAIL, p0_count=0, p1_count=0, exit_code=124.
+    receipt_path = repo / ".ops" / "pre_pr_receipts" / f"{sha2}.astra.json"
+    receipt_path.write_text(
+        json.dumps(
+            {
+                "head_sha": sha2,
+                "base_sha": base_sha,
+                "merge_base_sha": base_sha,
+                "base_ref": "origin/main",
+                "verdict": "FAIL",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 124,
+                "timestamp_utc": "2026-12-27T12:02:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = _check_pr_create(guard, repo)
+    assert res is not None
+    assert "Blocked" in res
+
+
+def test_clean_sibling_branch_cannot_override_unresolved_p0(tmp_path: Path) -> None:
+    guard = _load_guard()
+    repo, base_sha, sha_p0 = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, sha_p0, base_sha, verdict="FAIL", p0_count=1, p1_count=0)
+
+    # Create a sibling branch from base_sha with a clean PASS receipt.
+    _git(repo, "checkout", "-b", "feat/sibling", base_sha)
+    (repo / "sibling.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", "sibling.py")
+    _git(repo, "commit", "-m", "feat: clean sibling")
+    sha_sibling = _git(repo, "rev-parse", "HEAD")
+    _write_astra_receipt(repo, sha_sibling, base_sha, verdict="PASS", p0_count=0, p1_count=0)
+
+    # Merge the P0-bearing branch into the clean sibling branch.
+    _git(repo, "merge", "--no-ff", "feat/rev60-test", "-m", "merge p0 branch")
+    merge_sha = _git(repo, "rev-parse", "HEAD")
+    _write_pre_pr_receipt(repo, merge_sha)
+
+    res = _check_pr_create(guard, repo)
+    assert res is not None
+    assert "Blocked" in res
+    assert "p0_count>0" in res

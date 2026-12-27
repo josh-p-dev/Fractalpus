@@ -286,6 +286,21 @@ def _sanitize_json_payload(payload: Any, sanitize_fn: Any) -> Any:
 class ShadowRSIDaemon:
     """Runs offline shadow RSI cycles over sanitized telemetry bundles."""
 
+    def __init__(self, repo_root: Path | str | None = None) -> None:
+        self.repo_root: Path | None = (
+            Path(repo_root).resolve() if repo_root is not None else None
+        )
+
+    def readiness(self) -> dict[str, Any]:
+        """Return live readiness metadata for the Shadow RSI Daemon."""
+        resolved = self.repo_root
+        return {
+            "ready": True,
+            "repo_root": str(resolved) if resolved is not None else None,
+            "repo_root_exists": resolved.is_dir() if resolved is not None else False,
+            "daemon_class": type(self).__name__,
+        }
+
     def run_cycle(
         self,
         bundle: TraceBundle,
@@ -580,6 +595,11 @@ class ShadowRSIDaemon:
                 except Exception as exc:
                     verdict = "INCONCLUSIVE"
                     extra_notes.append(f"holdout_gate_error={exc}")
+
+            # Fail-closed Borax AST gate before promoting
+            if verdict == "PROMOTE" and not borax_ok:
+                verdict = "REJECT"
+                extra_notes.append(f"borax_gate_failed={borax_reason}")
 
             # Immutable safety rails gate before promoting
             if verdict == "PROMOTE":

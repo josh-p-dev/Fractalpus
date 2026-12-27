@@ -16,6 +16,11 @@ from fractalpus.autopilot.phase4_cells._shared import (
     _norm_rel,
     _run_cmd,
 )
+from fractalpus.autopilot.phase4_cells.container_merge import (
+    _find_import_binding_conflict,
+    _merge_imports_3way,
+    _try_recursive_container_merge,
+)
 
 
 def _builtin_ast_3way_merge(
@@ -32,10 +37,6 @@ def _builtin_ast_3way_merge(
     if theirs_text == base_text:
         return True, ours_text, None
 
-    from fractalpus.autopilot.phase4_cells.container_merge import (
-        _merge_imports_3way,
-        _try_recursive_container_merge,
-    )
     from fractalpus.autopilot.phase4_cells.segmentation import _segment_source
 
     segment_source = _facade_attr("_segment_source", _segment_source)
@@ -86,6 +87,9 @@ def _builtin_ast_3way_merge(
     lang = _detect_lang(rel_path)
     merge_imports_3way = _facade_attr("_merge_imports_3way", _merge_imports_3way)
     merged_imports = merge_imports_3way(lang, b_imp, o_imp, t_imp)
+    conflict_binding = _facade_attr("_find_import_binding_conflict", _find_import_binding_conflict)(lang, merged_imports)
+    if conflict_binding is not None:
+        return False, None, f"Conflicting import binding for '{conflict_binding}' in '{rel_path}'"
 
     # 3. Merge declarations & other top-level units (with recursive container member merge)
     ordered_keys: list[str] = []
@@ -274,6 +278,8 @@ def run_semistructured_ast_merge(
                 error=err,
             )
         driver_used = "weave"
+    elif driver_requested == "builtin_ast":
+        driver_used = "builtin_ast"
     else:
         # auto: prefer mergiraf -> weave -> builtin_ast
         if driver_runner is not None:

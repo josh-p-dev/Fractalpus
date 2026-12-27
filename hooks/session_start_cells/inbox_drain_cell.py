@@ -611,7 +611,7 @@ def _dispatch_optional_consent_and_memory(
             except ImportError:
                 mod = None
             if mod is None:
-                mod_path = Path(__file__).resolve().parent / "session_start_consent_and_memory.py"
+                mod_path = _HOOKS_DIR / "session_start_consent_and_memory.py"
                 if not mod_path.is_file():
                     return ""
                 try:

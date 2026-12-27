@@ -5,9 +5,13 @@ dictionary without requiring network access or external dependencies.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 import zlib
 from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -158,6 +162,8 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
         file_count_val = float(raw_fc)
     elif isinstance(task.get("files"), (list, tuple, set)):
         file_count_val = float(len(task["files"]))
+    elif isinstance(task.get("owned_globs"), (list, tuple, set)) and task["owned_globs"]:
+        file_count_val = float(len(task["owned_globs"]))
     elif v_count > 0:
         file_count_val = float(v_count)
     else:
@@ -295,6 +301,85 @@ class RoutingFeatureVectorV1:
             self.budget_headroom_ratio,
             1.0,
         ]
+
+    def to_topology_vec(self) -> list[float]:
+        """Return 5-dim normalized feature vector + bias shared with topology LinUCB."""
+        return [
+            self.complexity_score,
+            self.risk_score,
+            self.fan_in_norm,
+            self.fan_out_norm,
+            1.0,
+        ]
+
+    def feature_hash(self) -> str:
+        """Return deterministic SHA-256 hex digest of this canonical feature vector."""
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_action_propensity(
+    scores: Mapping[str, float] | Sequence[float],
+    chosen: Any,
+    *,
+    temperature: float = 1.0,
+    min_propensity: float = 1e-6,
+) -> float:
+    """Compute bounded action selection propensity ``pi(a|x)`` in ``(0.0, 1.0]``.
+
+    Uses numerically stable softmax over finite candidate scores so downstream
+    inverse-propensity weighting (IPW) stays unbiased and strictly positive.
+    """
+    floor = max(1e-12, min(1.0, float(min_propensity)))
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        temp = 1.0
+
+    if isinstance(scores, Mapping):
+        if not scores:
+            return 1.0
+        finite_items: list[tuple[Any, float]] = [
+            (k, float(v))
+            for k, v in scores.items()
+            if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+        ]
+        if not finite_items:
+            return max(floor, min(1.0, 1.0 / len(scores)))
+        keys = [k for k, _ in finite_items]
+        vals = [v for _, v in finite_items]
+        if len(vals) == 1:
+            return 1.0
+        if chosen not in keys:
+            return max(floor, min(1.0, 1.0 / len(vals)))
+        idx = keys.index(chosen)
+    else:
+        raw_vals = list(scores)
+        if not raw_vals:
+            return 1.0
+        vals = [
+            float(v)
+            if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            else 0.0
+            for v in raw_vals
+        ]
+        if len(vals) == 1:
+            return 1.0
+        try:
+            idx = int(chosen)
+        except (TypeError, ValueError):
+            return max(floor, min(1.0, 1.0 / len(vals)))
+        if idx < 0 or idx >= len(vals):
+            return max(floor, min(1.0, 1.0 / len(vals)))
+
+    max_v = max(vals)
+    exps = [math.exp(max(-60.0, min(60.0, (v - max_v) / temp))) for v in vals]
+    total = sum(exps)
+    if total <= 0.0 or not math.isfinite(total):
+        return max(floor, min(1.0, 1.0 / len(vals)))
+    prob = exps[idx] / total
+    if not math.isfinite(prob):
+        return max(floor, min(1.0, 1.0 / len(vals)))
+    return max(floor, min(1.0, round(prob, 6)))
 
 
 def _resolve_risk_score(task: dict[str, Any], topo: dict[str, float]) -> float:

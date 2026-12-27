@@ -201,15 +201,19 @@ def _compute_outcome_composite_reward(
     overhead_steps: float,
     token_cost_usd: float,
 ) -> float:
-    """Compute an honest composite outcome reward in [0.0, 1.0]."""
+    """Compute an honest composite outcome reward in [0.0, 1.0].
+
+    Unconsumed overlays (``utilized_behavior_verified=False``) receive ``0.0``
+    so unverified behavior is never credited as effective.
+    """
+    if not utilized_behavior_verified:
+        return 0.0
     quality = (
         (0.45 if verified_pass else 0.0)
         + (0.20 if ci_passed else 0.0)
         + (0.20 if first_pass_merge else 0.0)
         + (0.15 if independent_verifier_passed else 0.0)
     )
-    if not utilized_behavior_verified:
-        quality *= 0.65
     rework_pen = min(0.25, 0.08 * max(0.0, _as_float(rework_cycles, 0.0)))
     step_pen = min(0.15, 0.01 * max(0.0, _as_float(overhead_steps, 0.0) - 2.0))
     cost_pen = min(0.15, 0.50 * max(0.0, _as_float(token_cost_usd, 0.0)))
@@ -218,10 +222,19 @@ def _compute_outcome_composite_reward(
 
 def _extract_ledger_reward(record: Mapping[str, Any]) -> float | None:
     """Extract an outcome reward in [0, 1] from a routing_ledger record, or None if pre-dispatch."""
-    for key in ("reward", "reward_scalar"):
-        val = record.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-            return _clamp(float(val), 0.0, 1.0)
+    has_numeric_reward = any(
+        isinstance(record.get(k), (int, float))
+        and not isinstance(record.get(k), bool)
+        and math.isfinite(float(record[k]))
+        for k in ("reward", "reward_scalar")
+    )
+    if has_numeric_reward:
+        if record.get("utilized_behavior_verified") is not True:
+            return 0.0
+        for key in ("reward", "reward_scalar"):
+            val = record.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                return _clamp(float(val), 0.0, 1.0)
 
     status_val = record.get("status")
     status_ok: bool | None = None
@@ -292,7 +305,7 @@ def _extract_ledger_reward(record: Mapping[str, Any]) -> float | None:
         _bool_or("pass_first_try", _bool_or("merged", base_ok)),
     )
     indep = _bool_or("independent_verifier_passed", base_ok)
-    utilized = _bool_or("utilized_behavior_verified", True)
+    utilized = record.get("utilized_behavior_verified") is True
     rework = _as_float(record.get("rework_cycles", record.get("rework_rounds")), 0.0)
     steps = _as_float(record.get("coordination_overhead_steps", record.get("steps")), 0.0)
     cost = max(
@@ -545,7 +558,7 @@ class ContextualSpecializationBandit:
             ci_passed = bool(event.ci_passed)
             first_pass_merge = bool(event.first_pass_merge)
             independent_verifier_passed = bool(event.independent_verifier_passed)
-            utilized_behavior_verified = bool(event.utilized_behavior_verified)
+            utilized_behavior_verified = event.utilized_behavior_verified is True
             rework_cycles = event.rework_cycles
             overhead_steps = event.coordination_overhead_steps
             token_cost_usd = max(0.0, float(event.token_cost_usd))
@@ -559,7 +572,7 @@ class ContextualSpecializationBandit:
             ci_passed = bool(event.get("ci_passed", False))
             first_pass_merge = bool(event.get("first_pass_merge", False))
             independent_verifier_passed = bool(event.get("independent_verifier_passed", False))
-            utilized_behavior_verified = bool(event.get("utilized_behavior_verified", True))
+            utilized_behavior_verified = event.get("utilized_behavior_verified") is True
             rework_cycles = _as_float(event.get("rework_cycles"), 0.0)
             overhead_steps = _as_float(
                 event.get("coordination_overhead_steps", event.get("steps")), 0.0

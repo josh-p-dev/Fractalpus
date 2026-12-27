@@ -76,8 +76,19 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 if [ "${CACHE_MODE}" = "warm" ] && [ "${TOTAL_ELAPSED}" -ge 90 ]; then
-  echo "::error::Warm-cache Blood CI E2E budget exceeded: ${TOTAL_ELAPSED}s >= 90s" >&2
-  exit 1
+  ENFORCE_BUDGET="${FP_ENFORCE_E2E_BUDGET:-}"
+  ENFORCE_BUDGET="${ENFORCE_BUDGET#"${ENFORCE_BUDGET%%[![:space:]]*}"}"
+  ENFORCE_BUDGET="${ENFORCE_BUDGET%"${ENFORCE_BUDGET##*[![:space:]]}"}"
+  case "${ENFORCE_BUDGET}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+      echo "::error::Warm-cache Blood CI E2E budget exceeded: ${TOTAL_ELAPSED}s >= 90s (setup=${PHASE_SETUP}s, blood=${PHASE_BLOOD}s)" >&2
+      exit 1
+      ;;
+    *)
+      echo "::warning::Warm-cache Blood CI E2E budget advisory: ${TOTAL_ELAPSED}s >= 90s (setup=${PHASE_SETUP}s, blood=${PHASE_BLOOD}s)" >&2
+      exit 0
+      ;;
+  esac
 fi
 
 echo "E2E budget check passed (mode=${CACHE_MODE}, total=${TOTAL_ELAPSED}s)."

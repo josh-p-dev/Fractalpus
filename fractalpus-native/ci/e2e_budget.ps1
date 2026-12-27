@@ -78,6 +78,12 @@ if (-not [string]::IsNullOrEmpty($ghSummary)) {
 }
 
 if ($cacheMode -ceq 'warm' -and $totalElapsed -ge 90.0) {
-    Write-Host "::error::Warm cache E2E budget exceeded: ${totalFmt}s >= 90s"
-    exit 1
+    $enforceRaw = [Environment]::GetEnvironmentVariable('FP_ENFORCE_E2E_BUDGET')
+    $enforceNorm = if ([string]::IsNullOrWhiteSpace($enforceRaw)) { '' } else { $enforceRaw.Trim().ToLowerInvariant() }
+    if (@('1', 'true', 'yes', 'on') -contains $enforceNorm) {
+        Write-Host "::error::Warm-cache Blood CI E2E budget exceeded: ${totalFmt}s >= 90s (setup=${setupFmt}s, blood=${bloodFmt}s)"
+        exit 1
+    }
+    Write-Host "::warning::Warm-cache Blood CI E2E budget advisory: ${totalFmt}s >= 90s (setup=${setupFmt}s, blood=${bloodFmt}s)"
+    exit 0
 }

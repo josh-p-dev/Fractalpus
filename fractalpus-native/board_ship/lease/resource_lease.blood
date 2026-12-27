@@ -1,0 +1,51 @@
+namespace board_ship_lease
+
+// One resource per state. Holder zero denotes a released row.
+// Timestamps are Unix nanoseconds. The fence survives release.
+@derive(Copy, Eq, Show)
+pub struct ResourceLease {
+    pub holder: u64,
+    pub fence: u64,
+    pub expires_ns: u64,
+}
+
+pub fn resource_active(s: ResourceLease, now: u64) -> bool {
+    s.holder != 0u64 && now < s.expires_ns
+}
+
+pub fn resource_acquire(s: ResourceLease, now: u64, holder: u64, ttl_seconds: u64) -> Option<ResourceLease> {
+    if holder == 0u64 || ttl_seconds == 0u64 || resource_active(s, now) {
+        return Option.None
+    }
+    let limit = 9223372036854775807u64
+    if now > limit || s.fence >= limit { return Option.None }
+    if ttl_seconds > (limit - now) / 1000000000u64 { return Option.None }
+    Option.Some(ResourceLease {
+        holder,
+        fence: s.fence + 1u64,
+        expires_ns: now + ttl_seconds * 1000000000u64,
+    })
+}
+
+pub fn resource_release(s: ResourceLease, now: u64, holder: u64, fence: u64) -> Option<ResourceLease> {
+    if !resource_active(s, now) || holder != s.holder || fence != s.fence {
+        return Option.None
+    }
+    Option.Some(ResourceLease { holder: 0u64, fence, expires_ns: 0u64 })
+}
+
+test "resource lease excludes contenders and rejects stale releases at TTL and after CID reuse" {
+    let free = ResourceLease { holder: 0u64, fence: 0u64, expires_ns: 0u64 }
+    assert resource_acquire(free, 0u64, 1u64, 0u64) is Option.None
+    let Option.Some(a) = resource_acquire(free, 0u64, 1u64, 1u64) else { assert false; return }
+    assert a.expires_ns == 1000000000u64 && a.fence == 1u64
+    assert resource_acquire(a, 999999999u64, 2u64, 1u64) is Option.None
+    assert resource_acquire(a, 1u64, 1u64, 1u64) is Option.None
+    assert resource_release(a, 1u64, 2u64, a.fence) is Option.None
+    assert resource_release(a, a.expires_ns, 1u64, a.fence) is Option.None
+    let Option.Some(b) = resource_acquire(a, a.expires_ns, 1u64, 2u64) else { assert false; return }
+    assert resource_release(b, a.expires_ns, 1u64, a.fence) is Option.None
+    let Option.Some(c) = resource_release(b, a.expires_ns, 1u64, b.fence) else { assert false; return }
+    let Option.Some(d) = resource_acquire(c, a.expires_ns, 2u64, 1u64) else { assert false; return }
+    assert d.fence == 3u64
+}

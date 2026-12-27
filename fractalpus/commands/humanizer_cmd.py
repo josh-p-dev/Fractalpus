@@ -19,7 +19,7 @@ from fractalpus.smartscripts.humanizer_portal_pack import (
 from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
 
 
-def _read_input_text(args: argparse.Namespace) -> str:
+def _read_input_text(args: argparse.Namespace, *, allow_implicit_stdin: bool = True) -> str:
     inline = getattr(args, "text", None)
     if inline is not None:
         return str(inline)
@@ -28,7 +28,7 @@ def _read_input_text(args: argparse.Namespace) -> str:
         return sys.stdin.read()
     if input_path:
         return Path(input_path).read_text(encoding="utf-8")
-    if not sys.stdin.isatty():
+    if allow_implicit_stdin and not sys.stdin.isatty():
         return sys.stdin.read()
     return ""
 
@@ -87,7 +87,7 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "investigate":
-        text = _read_input_text(args)
+        text = _read_input_text(args, allow_implicit_stdin=False)
         result = run_investigative_humanizer_portal(
             topic=str(getattr(args, "topic", "") or "engineering update"),
             source_text=text,

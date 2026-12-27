@@ -204,6 +204,10 @@ def score_text(text: str, *, prefer_native: bool = True) -> dict[str, Any]:
     if prefer_native:
         native = _try_native_humanizer("score", ["--input", "-"], stdin_text=text)
         if native is not None:
+            if "jargon_score" not in native and "human_clarity_score" in native:
+                native["jargon_score"] = round(
+                    max(0.0, 100.0 - float(native["human_clarity_score"])), 2
+                )
             return native
     return _score_fallback(text)
 
@@ -409,6 +413,12 @@ def build_dialogue(
         }
 
     base["engine"] = _ENGINE_DETERMINISTIC
+    if "markdown" not in base:
+        fallback_md = str(base.get("script") or base.get("dialogue") or "").strip()
+        if fallback_md:
+            base["markdown"] = fallback_md + "\n"
+        else:
+            base["markdown"] = f"## Chapter 1: Plain-English Walkthrough\n\n**{host_a}:** {text}\n"
     if not deterministic and (text or "").strip():
         llm_md = _call_openrouter_yin_yang(
             f"Turn this into lively two-host podcast banter between **{host_a}:** and **{host_b}:** "
@@ -443,3 +453,55 @@ def investigate_and_humanize(
         audience=audience,
         deterministic=deterministic,
     )
+
+
+from fractalpus.humanizer.communication_profile import (  # noqa: E402
+    CommunicationProfile,
+    extract_locked_receipts,
+    humanize_done_or_handoff,
+    humanize_with_profile,
+    load_communication_profile,
+    verify_locked_receipts,
+)
+
+
+def project_context_for_consumer(
+    raw_or_shards: Any,
+    *,
+    consumer_role: str = "builder_debug",
+    max_bytes: int = 2048,
+    available_shard_ids: Sequence[str] | None = None,
+    required_couplings: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open bridge to ``fractalpus.context_membrane.joint_sufficiency.project_for_consumer``."""
+    try:
+        from fractalpus.context_membrane.joint_sufficiency import project_for_consumer
+
+        projection = project_for_consumer(
+            raw_or_shards,
+            consumer_role=consumer_role,
+            max_bytes=max_bytes,
+            available_shard_ids=available_shard_ids,
+            required_couplings=required_couplings,
+        )
+        return projection.to_dict()
+    except Exception:
+        return None
+
+
+__all__ = [
+    "CommunicationProfile",
+    "METAPHOR_PACKS",
+    "build_dialogue",
+    "discover_native_binary",
+    "extract_locked_receipts",
+    "get_metaphor_pack",
+    "humanize_done_or_handoff",
+    "humanize_with_profile",
+    "investigate_and_humanize",
+    "load_communication_profile",
+    "project_context_for_consumer",
+    "score_text",
+    "translate_text",
+    "verify_locked_receipts",
+]

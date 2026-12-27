@@ -24,6 +24,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"wire_mesh\""))
     assert(std.text.contains(out, "\"humanizer\""))
     assert(std.text.contains(out, "\"podcast\""))
+    assert(std.text.contains(out, "\"intel\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -72,6 +73,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"wire_mesh\""))
     assert(std.text.contains(out, "\"humanizer\""))
     assert(std.text.contains(out, "\"podcast\""))
+    assert(std.text.contains(out, "\"intel\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -100,7 +102,7 @@ test "route version flags and json" {
     assert(std.text.contains(r4.stdout, "\"binary\":\"fractalpus-native\""))
     assert(std.text.contains(r4.stdout, "\"version\":\"0.1.0\""))
     assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"0.0.23\""))
-    assert(std.text.contains(r4.stdout, "\"crates\":19"))
+    assert(std.text.contains(r4.stdout, "\"crates\":20"))
     assert(std.text.contains(r4.stdout, "\"unified\":true"))
 }
 
@@ -274,8 +276,8 @@ test "stdio capture run_cli self-test json" {
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 let err = std.sys.Stdio.Capture.stderr_text()?
                 assert(std.text.contains(out, "\"ok\":true"))
-                assert(std.text.contains(out, "\"passed\":19"))
-                assert(std.text.contains(out, "\"total\":19"))
+                assert(std.text.contains(out, "\"passed\":20"))
+                assert(std.text.contains(out, "\"total\":20"))
                 assert(std.text.contains(out, "\"kernel\""))
                 assert(std.text.contains(out, "\"hooks\""))
                 assert(std.text.contains(out, "\"bus_comms\""))
@@ -354,11 +356,17 @@ test "stdio capture run_cli humanizer and podcast dispatch" {
                 assert(c3 == 0)
                 let c4 = run_cli(["podcast", "plan", "--json"])?
                 assert(c4 == 0)
+                let c5 = run_cli(["intel", "status", "--json"])?
+                assert(c5 == 0)
+                let c6 = run_cli(["intel", "route", "--deterministic", "--json"])?
+                assert(c6 == 0)
                 assert(fractalpus_humanizer.run_cli_args(["--version"]) == 0u8)
                 assert(fractalpus_podcast.run_cli_args(["--version"]) == 0u8)
+                assert(fractalpus_intel.run_cli_args(["--version"]) == 0u8)
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 assert(std.text.contains(out, "\"crate\":\"humanizer\""))
                 assert(std.text.contains(out, "\"crate\":\"podcast\""))
+                assert(std.text.contains(out, "\"crate_name\":\"intel\""))
                 assert(std.text.contains(out, "\"PodcastPlanV1\""))
             } catch {
                 std.sys.IoError { .. } => assert(false)

@@ -1,0 +1,339 @@
+namespace fractalpus_intel
+
+@derive(Eq, Show, std.Json)
+pub struct RedactReport {
+    pub ok: bool,
+    pub redacted_text: str,
+    pub redactions_count: u64,
+    pub secrets_scrubbed: u64,
+    pub paths_scrubbed: u64,
+    pub timestamps_scrubbed: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreboardReceipt {
+    pub ok: bool,
+    pub layer: str,
+    pub outcome: str,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub micro_usd: u64,
+    pub summary_line: str,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool needs {} {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool needs {} {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_token_char(b: u8) -> bool needs {} {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+priv fn is_path_segment_char(b: u8) -> bool needs {} {
+    b != 47u8 && b != 92u8 && b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 34u8 && b != 39u8
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 needs {} {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(bytes: [u8], pos: u64, pat: str) -> bool needs {} {
+    let pb = std.bytes.of_str(pat)
+    let plen = pb.len()
+    if pos + plen > bytes.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if to_lower_ascii(bytes[pos + i]) != to_lower_ascii(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_exact(bytes: [u8], pos: u64, pat: str) -> bool needs {} {
+    let pb = std.bytes.of_str(pat)
+    let plen = pb.len()
+    if pos + plen > bytes.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if bytes[pos + i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_iso_timestamp_at(bytes: [u8], pos: u64) -> u64 needs {} {
+    // Matches YYYY-MM-DDTHH:MM:SS(.digits)?(Z|+HH:MM|-HH:MM)
+    let n = bytes.len()
+    if pos + 20u64 > n {
+        return 0u64
+    }
+    if !is_ascii_digit(bytes[pos]) || !is_ascii_digit(bytes[pos + 1u64]) || !is_ascii_digit(bytes[pos + 2u64]) || !is_ascii_digit(bytes[pos + 3u64]) {
+        return 0u64
+    }
+    if bytes[pos + 4u64] != 45u8 || !is_ascii_digit(bytes[pos + 5u64]) || !is_ascii_digit(bytes[pos + 6u64]) || bytes[pos + 7u64] != 45u8 {
+        return 0u64
+    }
+    if !is_ascii_digit(bytes[pos + 8u64]) || !is_ascii_digit(bytes[pos + 9u64]) {
+        return 0u64
+    }
+    let sep = bytes[pos + 10u64]
+    if sep != 84u8 && sep != 116u8 {
+        return 0u64
+    }
+    if !is_ascii_digit(bytes[pos + 11u64]) || !is_ascii_digit(bytes[pos + 12u64]) || bytes[pos + 13u64] != 58u8 {
+        return 0u64
+    }
+    if !is_ascii_digit(bytes[pos + 14u64]) || !is_ascii_digit(bytes[pos + 15u64]) || bytes[pos + 16u64] != 58u8 {
+        return 0u64
+    }
+    if !is_ascii_digit(bytes[pos + 17u64]) || !is_ascii_digit(bytes[pos + 18u64]) {
+        return 0u64
+    }
+    let cur: u64 = pos + 19u64
+    if cur < n && bytes[cur] == 46u8 {
+        cur = cur + 1u64
+        while cur < n && is_ascii_digit(bytes[cur]) {
+            cur = cur + 1u64
+        }
+    }
+    if cur < n && (bytes[cur] == 90u8 || bytes[cur] == 122u8) {
+        return (cur + 1u64) - pos
+    }
+    if cur + 6u64 <= n && (bytes[cur] == 43u8 || bytes[cur] == 45u8) && is_ascii_digit(bytes[cur + 1u64]) && is_ascii_digit(bytes[cur + 2u64]) && bytes[cur + 3u64] == 58u8 && is_ascii_digit(bytes[cur + 4u64]) && is_ascii_digit(bytes[cur + 5u64]) {
+        return (cur + 6u64) - pos
+    }
+    0u64
+}
+
+priv fn is_env_secret_line_key(line_prefix: str) -> bool needs {} {
+    let up = line_prefix.upper()
+    std.text.contains(up, "API_KEY")
+        || std.text.contains(up, "SECRET")
+        || std.text.contains(up, "TOKEN")
+        || std.text.contains(up, "PASSWORD")
+        || std.text.contains(up, "PRIVATE_KEY")
+}
+
+pub fn redact_egress(input: str) -> RedactReport needs {} {
+    let bytes = std.bytes.of_str(input)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let secrets: u64 = 0u64
+    let paths: u64 = 0u64
+    let timestamps: u64 = 0u64
+
+    let i: u64 = 0u64
+    let line_start: bool = true
+
+    while i < n {
+        // 1. .env secret assignment at start of line
+        if line_start {
+            let eq_pos: u64 = i
+            let valid_key = true
+            while eq_pos < n && bytes[eq_pos] != 61u8 && bytes[eq_pos] != 10u8 && bytes[eq_pos] != 13u8 {
+                let b = bytes[eq_pos]
+                if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95u8 && b != 32u8 {
+                    valid_key = false
+                }
+                eq_pos = eq_pos + 1u64
+            }
+            if valid_key && eq_pos < n && bytes[eq_pos] == 61u8 && eq_pos > i {
+                let key_slice = std.bytes.Bytes.with_capacity(eq_pos - i)
+                for k in i..eq_pos {
+                    key_slice.push_byte(bytes[k])
+                }
+                let key_str = match (try key_slice.to_str()) {
+                    .Ok(s) => s,
+                    .Err(_) => "",
+                }
+                if is_env_secret_line_key(key_str) {
+                    out.push_str(key_str)
+                    out.push_str("=[REDACTED_ENV]")
+                    secrets = secrets + 1u64
+                    i = eq_pos + 1u64
+                    while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 {
+                        i = i + 1u64
+                    }
+                    line_start = false
+                    continue
+                }
+            }
+        }
+
+        // 2. Bearer token
+        if starts_with_ci(bytes, i, "bearer ") {
+            let j = i + 7u64
+            while j < n && is_token_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j >= i + 15u64 {
+                out.push_str("Bearer [REDACTED]")
+                secrets = secrets + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        // 3. sk-or-* / sk-* / jev_* / AIza* / ghp_* / github_pat_* / xoxb-*
+        if starts_with_exact(bytes, i, "sk-") || starts_with_exact(bytes, i, "jev_") {
+            let j = i + 3u64
+            while j < n && is_token_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j >= i + 11u64 {
+                out.push_str("[REDACTED_API_KEY]")
+                secrets = secrets + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        if starts_with_exact(bytes, i, "AIza") {
+            let j = i + 4u64
+            while j < n && is_token_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j >= i + 16u64 {
+                out.push_str("[REDACTED_API_KEY]")
+                secrets = secrets + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        if starts_with_exact(bytes, i, "ghp_") || starts_with_exact(bytes, i, "github_pat_") || starts_with_exact(bytes, i, "xoxb-") {
+            let j = i + 4u64
+            while j < n && is_token_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j >= i + 14u64 {
+                out.push_str("[REDACTED_TOKEN]")
+                secrets = secrets + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        // 4. Windows user-home path: <Drive>:\Users\<name> or <Drive>:/Users/<name>
+        if i + 9u64 < n && is_ascii_alpha(bytes[i]) && bytes[i + 1u64] == 58u8 && (bytes[i + 2u64] == 92u8 || bytes[i + 2u64] == 47u8) && starts_with_ci(bytes, i + 3u64, "users") && (bytes[i + 8u64] == 92u8 || bytes[i + 8u64] == 47u8) {
+            let j = i + 9u64
+            while j < n && is_path_segment_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j > i + 9u64 {
+                out.push_str("<USER_HOME>")
+                paths = paths + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        // 5. POSIX user-home path: /Users/<name> or /home/<name>
+        if starts_with_exact(bytes, i, "/Users/") {
+            let j = i + 7u64
+            while j < n && is_path_segment_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j > i + 7u64 {
+                out.push_str("<USER_HOME>")
+                paths = paths + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+        if starts_with_exact(bytes, i, "/home/") {
+            let j = i + 6u64
+            while j < n && is_path_segment_char(bytes[j]) {
+                j = j + 1u64
+            }
+            if j > i + 6u64 {
+                out.push_str("<USER_HOME>")
+                paths = paths + 1u64
+                i = j
+                line_start = false
+                continue
+            }
+        }
+
+        // 6. Clock-Entropy Firewall (Law 6): ISO-8601 timestamps
+        let ts_len = is_iso_timestamp_at(bytes, i)
+        if ts_len > 0u64 {
+            out.push_str("<TIMESTAMP>")
+            timestamps = timestamps + 1u64
+            i = i + ts_len
+            line_start = false
+            continue
+        }
+
+        let b = bytes[i]
+        out.push_byte(b)
+        line_start = (b == 10u8 || b == 13u8)
+        i = i + 1u64
+    }
+
+    let redacted_text = match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => input.clone(),
+    }
+    RedactReport {
+        ok: true,
+        redacted_text,
+        redactions_count: secrets + paths + timestamps,
+        secrets_scrubbed: secrets,
+        paths_scrubbed: paths,
+        timestamps_scrubbed: timestamps,
+    }
+}
+
+pub fn estimate_micro_usd(layer: str, tokens_in: u64, tokens_out: u64) -> u64 needs {} {
+    // Exact integer micro-USD accounting (1 USD = 1_000_000 micro-USD):
+    // - blood_s0: $0
+    // - jev_s1: $0.021/1M = 21_000 micro-USD per 1M tokens
+    // - deepseek_s2: $0.02/1M in (20_000) + $0.10/1M out (100_000)
+    // - agentic_l0_l4: $3.00/1M in (3_000_000) + $15.00/1M out (15_000_000)
+    match layer {
+        "blood_s0" | "human_or_parent_clarify" => 0u64,
+        "jev_s1" => {
+            let total_tok = tokens_in + tokens_out
+            if total_tok == 0u64 { 0u64 } else { (total_tok * 21_000u64 + 999_999u64) / 1_000_000u64 }
+        }
+        "deepseek_s2" => {
+            let in_u = if tokens_in == 0u64 { 0u64 } else { (tokens_in * 20_000u64 + 999_999u64) / 1_000_000u64 }
+            let out_u = if tokens_out == 0u64 { 0u64 } else { (tokens_out * 100_000u64 + 999_999u64) / 1_000_000u64 }
+            in_u + out_u
+        }
+        _ => {
+            let in_u = if tokens_in == 0u64 { 0u64 } else { (tokens_in * 3_000_000u64 + 999_999u64) / 1_000_000u64 }
+            let out_u = if tokens_out == 0u64 { 0u64 } else { (tokens_out * 15_000_000u64 + 999_999u64) / 1_000_000u64 }
+            in_u + out_u
+        }
+    }
+}
+
+pub fn format_scoreboard(layer: str, outcome: str, tokens_in: u64, tokens_out: u64) -> ScoreboardReceipt needs {} {
+    let micro_usd = estimate_micro_usd(layer, tokens_in, tokens_out)
+    let summary_line = "intel[$outcome] -> $layer | in=$tokens_in out=$tokens_out | cost=${micro_usd}uUSD"
+    ScoreboardReceipt {
+        ok: true,
+        layer: layer.clone(),
+        outcome: outcome.clone(),
+        tokens_in,
+        tokens_out,
+        micro_usd,
+        summary_line,
+    }
+}

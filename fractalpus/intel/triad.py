@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any
 
+from fractalpus.intel.native_bridge import native_redact_egress
 from fractalpus.intel.openrouter_client import (
     IntelResult,
     OpenRouterClient,
@@ -93,7 +94,8 @@ class CognitiveTriad:
         # S0: Deterministic Blood preprocessing & mandatory secret scrubbing
         layers.append("s0_blood")
         processed = self.blood_fn(raw_input) if self.blood_fn is not None else raw_input
-        processed = redact_egress_text(processed)
+        native_redacted = native_redact_egress(processed)
+        processed = native_redacted if native_redacted is not None else redact_egress_text(processed)
 
         # S1: Optional conformal gate (act / escalate / hold)
         s1_gate_decision: str | None = None

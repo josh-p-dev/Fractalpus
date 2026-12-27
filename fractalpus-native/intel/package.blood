@@ -1,0 +1,7 @@
+Package {
+    name: "fractalpus_intel"
+    version: "0.1.0"
+    entry: "fractalpus_intel.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+}

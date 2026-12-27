@@ -1,0 +1,111 @@
+namespace fractalpus_intel
+
+test "redact_egress strips secrets, local paths, and ISO timestamps" {
+    let sk_pfx = "sk"
+    let sk_val = "$sk_pfx-or-v1-fixture987654"
+    let jev_val = "jev_fixture_9876543210"
+    let raw = "OPENROUTER_API_KEY=$sk_val\nBearer eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=C:\\Users\\alice\\repo\\a.txt /Users/bob/x /home/carol/y\nts=2026-12-27T05:58:01Z\n"
+    let r = redact_egress(raw)
+    assert(r.ok)
+    assert(!std.text.contains(r.redacted_text, sk_val))
+    assert(!std.text.contains(r.redacted_text, "eyJhbGciOiJIUzI1NiJ9"))
+    assert(!std.text.contains(r.redacted_text, jev_val))
+    assert(!std.text.contains(r.redacted_text, "alice"))
+    assert(!std.text.contains(r.redacted_text, "bob"))
+    assert(!std.text.contains(r.redacted_text, "carol"))
+    assert(!std.text.contains(r.redacted_text, "2026-12-27T05:58:01Z"))
+    assert(std.text.contains(r.redacted_text, "[REDACTED_ENV]"))
+    assert(std.text.contains(r.redacted_text, "Bearer [REDACTED]"))
+    assert(std.text.contains(r.redacted_text, "[REDACTED_API_KEY]"))
+    assert(std.text.contains(r.redacted_text, "<USER_HOME>"))
+    assert(std.text.contains(r.redacted_text, "<TIMESTAMP>"))
+    assert(r.secrets_scrubbed >= 3u64)
+    assert(r.paths_scrubbed == 3u64)
+    assert(r.timestamps_scrubbed == 1u64)
+}
+
+test "route_cascade routes act, escalate, and hold deterministically" {
+    let act_s0 = route_cascade(RouteRequest {
+        files_touched: 1u64,
+        tokens_in: 500u64,
+        tokens_out: 100u64,
+        deterministic: true,
+        shortlist_check: false,
+        semantic_synthesis: false,
+        confidence_bps: 9500u64,
+        nouls: empty_nouls(),
+    })
+    assert(act_s0.outcome == "act")
+    assert(act_s0.target_layer == "blood_s0")
+    assert(act_s0.estimated_micro_usd == 0u64)
+
+    let act_s1 = route_cascade(RouteRequest {
+        files_touched: 2u64,
+        tokens_in: 1000000u64,
+        tokens_out: 0u64,
+        deterministic: false,
+        shortlist_check: true,
+        semantic_synthesis: false,
+        confidence_bps: 9000u64,
+        nouls: empty_nouls(),
+    })
+    assert(act_s1.outcome == "act")
+    assert(act_s1.target_layer == "jev_s1")
+    assert(act_s1.estimated_micro_usd == 21000u64)
+
+    let act_s2 = route_cascade(RouteRequest {
+        files_touched: 3u64,
+        tokens_in: 1000000u64,
+        tokens_out: 1000000u64,
+        deterministic: false,
+        shortlist_check: false,
+        semantic_synthesis: true,
+        confidence_bps: 8800u64,
+        nouls: empty_nouls(),
+    })
+    assert(act_s2.outcome == "act")
+    assert(act_s2.target_layer == "deepseek_s2")
+    assert(act_s2.estimated_micro_usd == 120000u64)
+
+    let esc = route_cascade(RouteRequest {
+        files_touched: 25u64,
+        tokens_in: 5000u64,
+        tokens_out: 1000u64,
+        deterministic: false,
+        shortlist_check: false,
+        semantic_synthesis: true,
+        confidence_bps: 8000u64,
+        nouls: parse_nouls_csv("novel_architecture"),
+    })
+    assert(esc.outcome == "escalate")
+    assert(esc.target_layer == "agentic_l0_l4")
+
+    let hold = route_cascade(RouteRequest {
+        files_touched: 1u64,
+        tokens_in: 1000u64,
+        tokens_out: 200u64,
+        deterministic: false,
+        shortlist_check: true,
+        semantic_synthesis: false,
+        confidence_bps: 5000u64,
+        nouls: parse_nouls_csv("low_confidence"),
+    })
+    assert(hold.outcome == "hold")
+    assert(hold.target_layer == "human_or_parent_clarify")
+}
+
+test "cli run_cli_args status, redact, route, health, version" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
+        let sk_pfx = "sk"
+        let sample = "key=$sk_pfx-or-fixture123456"
+        assert(run_cli_args(["--version", "--json"]) == 0u8)
+        assert(run_cli_args(["health"]) == 0u8)
+        assert(run_cli_args(["status", "--json"]) == 0u8)
+        assert(run_cli_args(["redact", "--text", sample, "--json"]) == 0u8)
+        assert(run_cli_args(["route", "--deterministic", "--json"]) == 0u8)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert(std.text.contains(out, "\"crate\":\"intel\""))
+        assert(std.text.contains(out, "\"blood_s0\""))
+        assert(std.text.contains(out, "[REDACTED_API_KEY]"))
+    }
+}

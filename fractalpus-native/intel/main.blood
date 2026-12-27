@@ -1,0 +1,195 @@
+namespace fractalpus_intel
+
+@derive(Eq, Show, std.Json)
+priv struct StatusReceipt {
+    pub ok: bool,
+    pub crate_name: str,
+    pub version: str,
+    pub blood_toolchain: str,
+    pub unsafe_free: bool,
+    pub outcomes: Vec<str>,
+    pub layers: Vec<str>,
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool needs {} {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> needs {} {
+    let n = args.len()
+    for i in 0u64..n {
+        if args[i] == flag && (i + 1u64) < n {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_default(raw: Option<str>, fallback: u64) -> u64 needs {} {
+    if raw is .Some(s) {
+        let bytes = std.bytes.of_str(s)
+        if bytes.is_empty() {
+            return fallback
+        }
+        let acc: u64 = 0u64
+        for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            if b < 48u8 || b > 57u8 {
+                return fallback
+            }
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        }
+        return acc
+    }
+    fallback
+}
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fractalpus_intel: stdout write failed")
+            false
+        }
+    }
+}
+
+priv fn read_stdin_utf8() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(2097152u64)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_file_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn resolve_input_text(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    if flag_value(args, "--text") is .Some(t) {
+        return .Some(t)
+    }
+    if flag_value(args, "--input") is .Some(path) {
+        if path == "-" {
+            return read_stdin_utf8()
+        }
+        return read_file_utf8(path)
+    }
+    read_stdin_utf8()
+}
+
+priv fn help_text() -> str needs {} {
+    "fractalpus_intel 0.1.0 (blood 0.0.23)\n\nCommands:\n  --version, -V, version   Print version (supports --json)\n  health                   Print structured JSON health receipt\n  status [--json]          Print intel cognitive stack status receipt\n  redact [--text <str>] [--input <p|->] [--json]\n  route [--files <n>] [--tokens-in <n>] [--tokens-out <n>] [--deterministic] [--shortlist] [--semantic] [--nouls <csv>] [--confidence-bps <0..10000>] [--json]\n"
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.is_empty() {
+        let _ = write_stdout_line(help_text())
+        return 0u8
+    }
+    let cmd = args[0u64]
+    let json = has_flag(args, "--json")
+
+    match cmd {
+        "--version" | "-V" | "version" => {
+            if json {
+                let body = "{\"ok\":true,\"crate\":\"intel\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\"}"
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line("fractalpus_intel 0.1.0 (blood 0.0.23)") { 0u8 } else { 1u8 }
+            }
+        }
+        "health" => {
+            let body = "{\"ok\":true,\"crate\":\"intel\",\"version\":\"0.1.0\",\"blood_toolchain\":\"0.0.23\",\"unsafe_free\":true}"
+            if write_stdout_line(body) { 0u8 } else { 1u8 }
+        }
+        "status" => {
+            let receipt = StatusReceipt {
+                ok: true,
+                crate_name: "intel",
+                version: "0.1.0",
+                blood_toolchain: "0.0.23",
+                unsafe_free: true,
+                outcomes: ["act", "escalate", "hold"],
+                layers: ["blood_s0", "jev_s1", "deepseek_s2", "agentic_l0_l4"],
+            }
+            if json {
+                let body = std.json.encode(receipt)
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line("fractalpus_intel 0.1.0: ready (act|escalate|hold, blood_s0|jev_s1|deepseek_s2|agentic_l0_l4)") { 0u8 } else { 1u8 }
+            }
+        }
+        "redact" => {
+            let .Some(text) = resolve_input_text(args) else {
+                std.sys.Stdio.eprintln("fractalpus_intel: failed to read input text")
+                return 1u8
+            }
+            let report = redact_egress(text)
+            if json {
+                let body = std.json.encode(report)
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line(report.redacted_text) { 0u8 } else { 1u8 }
+            }
+        }
+        "route" => {
+            let files_touched = parse_u64_default(flag_value(args, "--files"), 1u64)
+            let tokens_in = parse_u64_default(flag_value(args, "--tokens-in"), 1000u64)
+            let tokens_out = parse_u64_default(flag_value(args, "--tokens-out"), 250u64)
+            let confidence_bps = parse_u64_default(flag_value(args, "--confidence-bps"), 9000u64)
+            let deterministic = has_flag(args, "--deterministic")
+            let shortlist_check = has_flag(args, "--shortlist")
+            let semantic_synthesis = has_flag(args, "--semantic")
+            let nouls_csv = flag_value(args, "--nouls") ?? ""
+            let req = RouteRequest {
+                files_touched,
+                tokens_in,
+                tokens_out,
+                deterministic,
+                shortlist_check,
+                semantic_synthesis,
+                confidence_bps,
+                nouls: parse_nouls_csv(nouls_csv),
+            }
+            let decision = route_cascade(req)
+            if json {
+                let body = std.json.encode(decision)
+                if write_stdout_line(body) { 0u8 } else { 1u8 }
+            } else {
+                if write_stdout_line(decision.scoreboard_line) { 0u8 } else { 1u8 }
+            }
+        }
+        "--help" | "-h" | "help" => {
+            if write_stdout_line(help_text()) { 0u8 } else { 1u8 }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus_intel: unknown command '$cmd'")
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

@@ -537,6 +537,30 @@ jobs:
                           tokens.append(val.strip().lower())
               return tokens
 
+          import re as _re
+          from pathlib import Path as _Path
+
+          _ws_text = _Path("fractalpus-native/workspace.blood").read_text(encoding="utf-8")
+          _m_block = _re.search(r"members\s*:\s*\[([^\]]+)\]", _ws_text, _re.S)
+          if not _m_block:
+              raise SystemExit("Unable to parse members from fractalpus-native/workspace.blood")
+          _EXCLUDED_SUBCRATES = {
+              ".",
+              "smartscripts/packs",
+              "smartscripts/miner",
+              "smartscripts/verify_proofs",
+              "memory/verify",
+              "mcp/federation",
+          }
+          EXPECTED_CRATES = frozenset(
+              m.replace("/", "_").lower()
+              for m in _re.findall(r'"([^"]+)"', _m_block.group(1))
+              if m not in _EXCLUDED_SUBCRATES
+          )
+          EXPECTED_COUNT = len(EXPECTED_CRATES)
+          if EXPECTED_COUNT < 19:
+              raise SystemExit(f"Expected >= 19 canonical crates in workspace.blood, got {EXPECTED_COUNT}")
+
           version_json = run_checked([str(out_path), "version", "--json"])
           version_crates = version_json.get("crates")
           if (
@@ -544,10 +568,10 @@ jobs:
               or version_json.get("unified") is not True
               or not isinstance(version_crates, int)
               or isinstance(version_crates, bool)
-              or version_crates != 19
+              or version_crates != EXPECTED_COUNT
           ):
               raise SystemExit(
-                  f"version --json must report ok=true, unified=true, and crates=19: {version_json}"
+                  f"version --json must report ok=true, unified=true, and crates={EXPECTED_COUNT}: {version_json}"
               )
           print(f"version --json OK: {version_json}")
 
@@ -558,14 +582,14 @@ jobs:
           if (
               self_test_json.get("ok") is not True
               or type(passed) is not int
-              or passed != 19
+              or passed != EXPECTED_COUNT
               or type(total) is not int
-              or total != 19
+              or total != EXPECTED_COUNT
               or not isinstance(crates, list)
-              or len(crates) != 19
+              or len(crates) != EXPECTED_COUNT
           ):
               raise SystemExit(
-                  f"self-test --json must report ok=true, passed=19, total=19, and 19 crates: {self_test_json}"
+                  f"self-test --json must report ok=true, passed={EXPECTED_COUNT}, total={EXPECTED_COUNT}, and {EXPECTED_COUNT} crates: {self_test_json}"
               )
           seen_crates: set[str] = set()
           for entry in crates:
@@ -592,33 +616,10 @@ jobs:
               if crate_id in seen_crates:
                   raise SystemExit(f"Duplicate self-test crate identity: {crate_id!r}")
               seen_crates.add(crate_id)
-          if len(seen_crates) != 19:
+          if len(seen_crates) != EXPECTED_COUNT:
               raise SystemExit(
-                  f"self-test --json expected 19 unique passing crates, got {len(seen_crates)}: {self_test_json}"
+                  f"self-test --json expected {EXPECTED_COUNT} unique passing crates, got {len(seen_crates)}: {self_test_json}"
               )
-          EXPECTED_CRATES = frozenset(
-              {
-                  "kernel",
-                  "hooks",
-                  "bus_comms",
-                  "autopilot",
-                  "smartscripts",
-                  "architect",
-                  "memory",
-                  "mcp",
-                  "oracle_rsi",
-                  "board_ship_lease",
-                  "board_ship_disjoint",
-                  "board_ship_browser_mcp",
-                  "octopus_brain",
-                  "quality_gates",
-                  "wire_mesh",
-                  "humanizer",
-                  "podcast",
-                  "sys_ffi",
-                  "cli",
-              }
-          )
           if seen_crates != EXPECTED_CRATES:
               missing = sorted(EXPECTED_CRATES - seen_crates)
               unexpected = sorted(seen_crates - EXPECTED_CRATES)

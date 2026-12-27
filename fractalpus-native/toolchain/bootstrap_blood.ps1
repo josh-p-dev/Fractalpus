@@ -858,7 +858,7 @@ function Invoke-AtomicReplaceDir {
     $safeLeaf = [regex]::Replace($leafBytes, '[^A-Za-z0-9._-]', '_')
     $lockFile = Join-Path $parentDir ".blood-install-$safeLeaf.lock.ps"
     $lockDir = Join-Path $parentDir ".blood-install-$safeLeaf.lock"
-    $ownsDir = $false
+    $dirGuard = $null
     $lockStream = $null
 
     $deadline = [System.DateTime]::UtcNow.AddSeconds(30)
@@ -876,15 +876,53 @@ function Invoke-AtomicReplaceDir {
     $backupDir = $null
     $swapped = $false
     try {
-        # Unix sh installers also use this atomic mkdir. CreateDirectory alone
-        # would succeed even if another installer already owned the directory.
+        # Unix sh installers also use this atomic mkdir. Record ownership in
+        # the same .NET call as mkdir() so PipelineStoppedException cannot
+        # strand the lock between directory creation and ownership assignment.
         if (-not (Test-IsWindowsHost)) {
-            while (-not $ownsDir) {
-                $result = Invoke-NativeCommand -FilePath "/bin/mkdir" -Arguments @($lockDir)
-                if ($result.returncode -eq 0) {
-                    $ownsDir = $true
+            if (-not ("FractalpusBloodLockDirGuard" -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public sealed class FractalpusBloodLockDirGuard : IDisposable {
+    [DllImport("libc", SetLastError = true, EntryPoint = "mkdir")]
+    private static extern int PosixMkdir(string pathname, uint mode);
+
+    public string LockPath { get; private set; }
+    public bool Owned { get; private set; }
+
+    public FractalpusBloodLockDirGuard(string path) {
+        LockPath = path;
+        Owned = false;
+    }
+
+    public int TryAcquire() {
+        if (Owned) return 0;
+        int rc = PosixMkdir(LockPath, 0x1ED); /* 0755 octal */
+        if (rc == 0) {
+            Owned = true;
+            return 0;
+        }
+        return Marshal.GetLastWin32Error();
+    }
+
+    public void Dispose() {
+        if (!Owned) return;
+        Directory.Delete(LockPath, false);
+        Owned = false;
+    }
+}
+"@
+            }
+            $dirGuard = [FractalpusBloodLockDirGuard]::new($lockDir)
+            while (-not $dirGuard.Owned) {
+                $errno = $dirGuard.TryAcquire()
+                if ($errno -eq 0) {
+                    break
                 } elseif ([DateTime]::UtcNow -ge $deadline) {
-                    throw "Timed out waiting for install lock on $destResolved ($($result.stderr))"
+                    throw "Timed out waiting for install lock on $destResolved (errno=$errno)"
                 } else {
                     Start-Sleep -Milliseconds 100
                 }
@@ -910,7 +948,7 @@ function Invoke-AtomicReplaceDir {
             }
         } finally {
             try {
-                if ($ownsDir) { [System.IO.Directory]::Delete($lockDir) }
+                if ($null -ne $dirGuard) { $dirGuard.Dispose() }
             } finally {
                 # Keep the inode stable for waiters that open it as we release it.
                 $lockStream.Dispose()

@@ -885,7 +885,7 @@ command() {
     fi
     env "$@"
 }
-run_with_timeout 1 sh -c 'trap "" TERM; (trap "" TERM; sleep 8; echo SURVIVED > "'"$_marker"'") & wait'
+run_with_timeout 1 sh -c 'trap "exit 0" TERM; (trap "" TERM; sleep 8; echo SURVIVED > "'"$_marker"'") & wait'
 '@).Replace("__SH_SCRIPT__", (ConvertTo-PosixPath $ShScript)).Replace("__RWT_MARKER__", (ConvertTo-PosixPath $rwtMarker))
     Write-Utf8NoBom -Path $rwtTestScript -Content $rwtShBody
     $rwtSw = [System.Diagnostics.Stopwatch]::StartNew()

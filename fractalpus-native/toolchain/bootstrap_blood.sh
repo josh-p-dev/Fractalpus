@@ -94,18 +94,26 @@ proc_tree_pids() {
 run_with_timeout() {
     _rwt_secs="$1"
     shift
-    for _rwt_tool in timeout gtimeout; do
-        if command -v "$_rwt_tool" >/dev/null 2>&1 &&
-            "$_rwt_tool" -k 1 1 true >/dev/null 2>&1; then
-            # GNU timeout cancels -k when its direct child exits on TERM.
-            # Keep that child alive through the grace period so the whole
-            # group receives KILL (including timeout itself, status 137).
-            _rwt_rc=0
-            "$_rwt_tool" -k 1 "$_rwt_secs" sh -c 'trap "sleep 2" TERM; "$@"' sh "$@" || _rwt_rc=$?
-            if [ "$_rwt_rc" -eq 137 ]; then return 124; fi
-            return "$_rwt_rc"
-        fi
-    done
+    # MSYS/Git Bash process-group signaling in GNU timeout can race child
+    # startup and leave descendants holding pipes; use explicit tree tracking.
+    _rwt_uname=$(uname -s 2>/dev/null || true)
+    case "$_rwt_uname" in
+        MINGW*|MSYS*|CYGWIN*) ;;
+        *)
+            for _rwt_tool in timeout gtimeout; do
+                if command -v "$_rwt_tool" >/dev/null 2>&1 &&
+                    "$_rwt_tool" -k 1 1 true >/dev/null 2>&1; then
+                    # GNU timeout cancels -k when its direct child exits on TERM.
+                    # Keep that child alive through the grace period so the whole
+                    # group receives KILL (including timeout itself, status 137).
+                    _rwt_rc=0
+                    "$_rwt_tool" -k 1 "$_rwt_secs" sh -c 'trap "sleep 2" TERM; "$@"' sh "$@" || _rwt_rc=$?
+                    if [ "$_rwt_rc" -eq 137 ]; then return 124; fi
+                    return "$_rwt_rc"
+                fi
+            done
+            ;;
+    esac
     _rwt_flag=$(mktemp "${TMPDIR:-/tmp}/blood-rwt-XXXXXX") || return 1
     rm -f "$_rwt_flag"
     _rwt_has_setsid="0"
@@ -123,9 +131,14 @@ run_with_timeout() {
         wait "$_rwt_sp" 2>/dev/null || true
         if kill -0 "$_rwt_cmd_pid" 2>/dev/null; then
             : > "$_rwt_flag"
-            # Snapshot before TERM reparents the descendants.
+            # Snapshot before TERM reparents descendants, then refresh before
+            # KILL in case a child spawned during the TERM grace window.
             _rwt_pids=$(proc_tree_pids "$_rwt_cmd_pid") || _rwt_pids=$_rwt_cmd_pid
             for _rwt_sig in TERM KILL; do
+                if [ "$_rwt_sig" = KILL ]; then
+                    _rwt_pids2=$(proc_tree_pids "$_rwt_cmd_pid" 2>/dev/null || true)
+                    _rwt_pids=$(printf '%s\n%s\n' "$_rwt_pids" "$_rwt_pids2" | awk 'NF && !seen[$1]++')
+                fi
                 if [ "$_rwt_has_setsid" = "1" ]; then
                     kill "-$_rwt_sig" -"$_rwt_cmd_pid" 2>/dev/null || true
                 fi

@@ -1,0 +1,399 @@
+// Blood S0 Sovereign Yin-Yang Portal (`sys_ffi/sovereign_portal.blood`).
+//
+// Deterministic, zero-Unsafe, OS-audited S0 boundary for THE_LEGIBLE_NET:
+//   - 3-outcome perturbation gate (`Act`, `Escalate`, `Hold`)
+//   - Pre-egress secret & local-path redactor
+//   - Clock-entropy firewall (blocks wall-clock / nondeterministic entropy keys)
+//   - Framed JSON-RPC 2.0 sovereign envelope & SHA-256 receipt chaining via `AuditedCrypto`
+
+@derive(Copy, Eq, Show)
+pub enum PortalOutcome {
+    Act,
+    Escalate,
+    Hold,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PortalOrgan {
+    BloodS0,
+    JevS1,
+    DeepSeekS2,
+    EphemeralMind,
+    AutoComposer,
+    KokoroAudio,
+    MojoKernel,
+}
+
+@derive(Eq, Show)
+pub enum PortalError {
+    InvalidFrame(str),
+    SecretLeakBlocked(str),
+    ClockEntropyBlocked(str),
+    ChainMismatch(str),
+    CryptoError(SysFfiError),
+}
+
+@derive(Eq, Show)
+pub struct RedactionResult {
+    pub sanitized: str,
+    pub secret_count: u64,
+    pub path_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct PortalEnvelope {
+    pub frame_seq: u64,
+    pub epoch_tick: u64,
+    pub source: PortalOrgan,
+    pub target: PortalOrgan,
+    pub confidence_bps: u64,
+    pub disagreement_bps: u64,
+    pub perturbation_delta_bps: u64,
+    pub prev_receipt_sha256: str,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+pub struct PortalReceipt {
+    pub schema_version: str,
+    pub frame_seq: u64,
+    pub epoch_tick: u64,
+    pub source: PortalOrgan,
+    pub target: PortalOrgan,
+    pub outcome: PortalOutcome,
+    pub secret_redacted_count: u64,
+    pub path_redacted_count: u64,
+    pub sanitized_payload: str,
+    pub prev_receipt_sha256: str,
+    pub receipt_sha256: str,
+}
+
+pub fn outcome_to_str(o: PortalOutcome) -> str {
+    match o {
+        PortalOutcome.Act => "Act",
+        PortalOutcome.Escalate => "Escalate",
+        PortalOutcome.Hold => "Hold",
+    }
+}
+
+pub fn organ_to_str(o: PortalOrgan) -> str {
+    match o {
+        PortalOrgan.BloodS0 => "BloodS0",
+        PortalOrgan.JevS1 => "JevS1",
+        PortalOrgan.DeepSeekS2 => "DeepSeekS2",
+        PortalOrgan.EphemeralMind => "EphemeralMind",
+        PortalOrgan.AutoComposer => "AutoComposer",
+        PortalOrgan.KokoroAudio => "KokoroAudio",
+        PortalOrgan.MojoKernel => "MojoKernel",
+    }
+}
+
+/// 3-outcome perturbation gate for THE_LEGIBLE_NET.
+pub fn evaluate_perturbation_gate(
+    confidence_bps: u64,
+    disagreement_bps: u64,
+    perturbation_delta_bps: u64,
+    secret_redacted_count: u64,
+) -> PortalOutcome {
+    if confidence_bps < 5000 || perturbation_delta_bps > 2500 || disagreement_bps > 3500 {
+        return PortalOutcome.Hold
+    }
+    if confidence_bps < 8000 || perturbation_delta_bps > 1000 || disagreement_bps > 1500 || secret_redacted_count > 0 {
+        return PortalOutcome.Escalate
+    }
+    PortalOutcome.Act
+}
+
+priv fn starts_with_at(s: str, pos: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0..plen {
+        if s.byte(pos + i) != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    b == 45 || b == 95 || b == 46 || b == 47 || b == 43 || b == 61
+}
+
+priv fn is_path_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 125 || b == 93 || b == 41 || b == 59
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_hex_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_secret_prefix(s: str, pos: u64) -> u64 {
+    if starts_with_at(s, pos, "sk-or-v1-") {
+        return 9
+    }
+    if starts_with_at(s, pos, "github_pat_") {
+        return 11
+    }
+    if starts_with_at(s, pos, "-----BEGIN") {
+        return 10
+    }
+    if starts_with_at(s, pos, "Bearer ") {
+        return 7
+    }
+    if starts_with_at(s, pos, "xoxb-") {
+        return 5
+    }
+    if starts_with_at(s, pos, "ghp_") {
+        return 4
+    }
+    if starts_with_at(s, pos, "AIza") {
+        return 4
+    }
+    if starts_with_at(s, pos, "AKIA") {
+        return 4
+    }
+    if starts_with_at(s, pos, "sk-") {
+        return 3
+    }
+    0
+}
+
+priv fn match_local_path_prefix(s: str, pos: u64) -> u64 {
+    if starts_with_at(s, pos, "C:\\Users\\") || starts_with_at(s, pos, "c:\\Users\\") {
+        return 9
+    }
+    if starts_with_at(s, pos, "D:\\Users\\") || starts_with_at(s, pos, "d:\\Users\\") {
+        return 9
+    }
+    if starts_with_at(s, pos, "C:/Users/") || starts_with_at(s, pos, "c:/Users/") {
+        return 9
+    }
+    if starts_with_at(s, pos, "D:/Users/") || starts_with_at(s, pos, "d:/Users/") {
+        return 9
+    }
+    if starts_with_at(s, pos, "/Users/") {
+        return 7
+    }
+    if starts_with_at(s, pos, "/home/") {
+        return 6
+    }
+    0
+}
+
+priv fn consume_pem_span(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if starts_with_at(s, i, "-----END") {
+            let j = i + 8
+            while j < n && s.byte(j) != 10 && s.byte(j) != 13 {
+                j += 1
+            }
+            return j
+        }
+        i += 1
+    }
+    let k = start
+    while k < n && s.byte(k) != 10 && s.byte(k) != 13 && s.byte(k) != 34 {
+        k += 1
+    }
+    k
+}
+
+/// Pre-egress secret and local-path redactor.
+pub fn redact_egress_payload(payload: str) -> RedactionResult {
+    let out = std.bytes.Bytes.new()
+    let n = payload.len()
+    let i: u64 = 0
+    let secret_count: u64 = 0
+    let path_count: u64 = 0
+
+    while i < n {
+        let sec_len = match_secret_prefix(payload, i)
+        if sec_len > 0 {
+            out.push_str("<REDACTED_SECRET>")
+            secret_count += 1
+            if starts_with_at(payload, i, "-----BEGIN") {
+                i = consume_pem_span(payload, i + sec_len)
+            } else {
+                let j = i + sec_len
+                while j < n && is_token_char(payload.byte(j)) {
+                    j += 1
+                }
+                i = j
+            }
+        } else {
+            let path_len = match_local_path_prefix(payload, i)
+            if path_len > 0 {
+                out.push_str("<REDACTED_LOCAL_PATH>")
+                path_count += 1
+                let j = i + path_len
+                while j < n && !is_path_delim(payload.byte(j)) {
+                    j += 1
+                }
+                i = j
+            } else {
+                out.push_byte(payload.byte(i))
+                i += 1
+            }
+        }
+    }
+
+    let sanitized = out.to_str() ?? ""
+    RedactionResult {
+        sanitized: sanitized,
+        secret_count: secret_count,
+        path_count: path_count,
+    }
+}
+
+/// Blocks raw wall-clock and nondeterministic entropy keys in canonical S0 payloads.
+pub fn check_clock_entropy_firewall(payload: str) -> () fails { PortalError } {
+    if payload.contains("\"timestamp_ns\"") {
+        fail PortalError.ClockEntropyBlocked("forbidden key: timestamp_ns")
+    }
+    if payload.contains("\"wall_clock_ms\"") {
+        fail PortalError.ClockEntropyBlocked("forbidden key: wall_clock_ms")
+    }
+    if payload.contains("\"nonce\"") {
+        fail PortalError.ClockEntropyBlocked("forbidden key: nonce")
+    }
+    if payload.contains("\"random_seed\"") {
+        fail PortalError.ClockEntropyBlocked("forbidden key: random_seed")
+    }
+}
+
+/// Mints a deterministic, OS-audited SHA-256 portal receipt.
+pub fn mint_portal_receipt(env: PortalEnvelope) -> PortalReceipt needs { AuditedCrypto } fails { PortalError } {
+    if env.frame_seq == 0 {
+        fail PortalError.InvalidFrame("frame_seq must be >= 1")
+    }
+    if !is_valid_sha256_hex(env.prev_receipt_sha256) {
+        fail PortalError.InvalidFrame("prev_receipt_sha256 must be 64 hex chars")
+    }
+    check_clock_entropy_firewall(env.payload)?
+    let red = redact_egress_payload(env.payload)
+    let outcome = evaluate_perturbation_gate(
+        env.confidence_bps,
+        env.disagreement_bps,
+        env.perturbation_delta_bps,
+        red.secret_count,
+    )
+    let src_s = organ_to_str(env.source)
+    let tgt_s = organ_to_str(env.target)
+    let out_s = outcome_to_str(outcome)
+    let canonical = "v5.0.0|${env.frame_seq}|${env.epoch_tick}|$src_s|$tgt_s|$out_s|${env.prev_receipt_sha256}|${red.sanitized}"
+    let digest = AuditedCrypto.sha256_bytes(std.bytes.of_str(canonical)) catch {
+        e => fail PortalError.CryptoError(e)
+    }
+    if !is_valid_sha256_hex(digest) {
+        fail PortalError.InvalidFrame("AuditedCrypto returned non-64-hex digest")
+    }
+    PortalReceipt {
+        schema_version: "v5.0.0",
+        frame_seq: env.frame_seq,
+        epoch_tick: env.epoch_tick,
+        source: env.source,
+        target: env.target,
+        outcome: outcome,
+        secret_redacted_count: red.secret_count,
+        path_redacted_count: red.path_count,
+        sanitized_payload: red.sanitized,
+        prev_receipt_sha256: env.prev_receipt_sha256.clone(),
+        receipt_sha256: digest,
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Emits a JSON-RPC 2.0 sovereign portal dispatch frame.
+pub fn encode_jsonrpc_frame(env: PortalEnvelope, receipt: PortalReceipt) -> str {
+    let src_s = organ_to_str(env.source)
+    let tgt_s = organ_to_str(env.target)
+    let out_s = outcome_to_str(receipt.outcome)
+    let esc_payload = json_escape(receipt.sanitized_payload)
+    "{\"jsonrpc\":\"2.0\",\"id\":${env.frame_seq},\"method\":\"sovereign.portal.dispatch\",\"params\":{\"schema_version\":\"${receipt.schema_version}\",\"frame_seq\":${receipt.frame_seq},\"epoch_tick\":${receipt.epoch_tick},\"source\":\"$src_s\",\"target\":\"$tgt_s\",\"outcome\":\"$out_s\",\"secret_redacted_count\":${receipt.secret_redacted_count},\"path_redacted_count\":${receipt.path_redacted_count},\"prev_receipt_sha256\":\"${receipt.prev_receipt_sha256}\",\"receipt_sha256\":\"${receipt.receipt_sha256}\",\"payload\":\"$esc_payload\"}}"
+}
+
+/// Emits a Content-Length framed JSON-RPC 2.0 sovereign portal dispatch message.
+pub fn encode_framed_jsonrpc(env: PortalEnvelope, receipt: PortalReceipt) -> str {
+    let body = encode_jsonrpc_frame(env, receipt)
+    "Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+/// Verifies monotonic frame_seq, prev_receipt_sha256 linkage from genesis_sha,
+/// 64-char hex hashes, and SHA-256 payload integrity for every receipt.
+pub fn verify_receipt_chain(receipts: [PortalReceipt], genesis_sha: str) -> bool needs { AuditedCrypto } fails { PortalError } {
+    if !is_valid_sha256_hex(genesis_sha) {
+        return false
+    }
+    let expected_prev = genesis_sha.clone()
+    let last_seq: u64 = 0
+    for i in 0..receipts.len() {
+        let r = receipts[i]
+        if r.frame_seq <= last_seq {
+            return false
+        }
+        if !is_valid_sha256_hex(r.receipt_sha256) {
+            return false
+        }
+        if r.prev_receipt_sha256 != expected_prev {
+            return false
+        }
+        let src_s = organ_to_str(r.source)
+        let tgt_s = organ_to_str(r.target)
+        let out_s = outcome_to_str(r.outcome)
+        let canonical = "v5.0.0|${r.frame_seq}|${r.epoch_tick}|$src_s|$tgt_s|$out_s|${r.prev_receipt_sha256}|${r.sanitized_payload}"
+        let computed = AuditedCrypto.sha256_bytes(std.bytes.of_str(canonical)) catch {
+            e => fail PortalError.CryptoError(e)
+        }
+        if computed != r.receipt_sha256 {
+            return false
+        }
+        last_seq = r.frame_seq
+        expected_prev = r.receipt_sha256.clone()
+    }
+    true
+}

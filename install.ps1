@@ -6,6 +6,7 @@ param(
     [string]$BaseUrl = '',
     [string]$Targets = 'native',
     [switch]$Rescue,
+    [switch]$NativeOnly,
     [switch]$DryRun,
     [switch]$SkipPathUpdate
 )
@@ -323,14 +324,14 @@ function Assert-NonOverlappingDestinations {
 }
 
 function Get-DefaultInstallDir {
-    $localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
-    if ([string]::IsNullOrWhiteSpace($localAppData)) {
-        $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    $userProfile = [Environment]::GetEnvironmentVariable('USERPROFILE')
+    if ([string]::IsNullOrWhiteSpace($userProfile)) {
+        $userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
     }
-    if ([string]::IsNullOrWhiteSpace($localAppData)) {
-        throw 'Unable to resolve LOCALAPPDATA. Pass -InstallDir explicitly.'
+    if ([string]::IsNullOrWhiteSpace($userProfile)) {
+        throw 'Unable to resolve user profile directory. Pass -InstallDir explicitly.'
     }
-    return (Join-Path $localAppData 'Programs\Fractalpus\bin')
+    return (Join-Path $userProfile '.local\bin')
 }
 
 function Get-DefaultPluginDir {
@@ -362,7 +363,7 @@ function Get-FractalpusArch {
         'X64' { return 'windows-x86_64' }
         'X86_64' { return 'windows-x86_64' }
         default {
-            throw ("Unsupported Windows architecture: '{0}'. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $raw)
+            throw ("Unsupported Windows architecture: '{0}'. Published release assets: fractalpus-native-windows-x86_64.exe (or fractalpus-native-win-x64.exe), fractalpus-native-linux-x86_64 (or fractalpus-native-linux-x64), fractalpus-native-macos-arm64." -f $raw)
         }
     }
 }
@@ -1726,24 +1727,27 @@ function Merge-PathEntry {
     if ($normalizedEntry.Length -gt 3) {
         $normalizedEntry = $normalizedEntry.TrimEnd('\', '/')
     }
-    $parts = @()
+    $kept = New-Object 'System.Collections.Generic.List[string]'
     if (-not [string]::IsNullOrEmpty($PathValue)) {
-        $parts = $PathValue -split ';'
-    }
-    foreach ($part in $parts) {
-        $candidate = $part.Trim()
-        if ($candidate.Length -gt 3) {
-            $candidate = $candidate.TrimEnd('\', '/')
+        foreach ($part in ($PathValue -split ';')) {
+            $trimmed = $part.Trim()
+            if ([string]::IsNullOrEmpty($trimmed)) {
+                continue
+            }
+            $candidate = $trimmed
+            if ($candidate.Length -gt 3) {
+                $candidate = $candidate.TrimEnd('\', '/')
+            }
+            if ([string]::Equals($candidate, $normalizedEntry, [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            $kept.Add($trimmed)
         }
-        if ([string]::Equals($candidate, $normalizedEntry, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $PathValue
-        }
     }
-    $cleanExisting = $PathValue.TrimEnd(';')
-    if ([string]::IsNullOrWhiteSpace($cleanExisting)) {
+    if ($kept.Count -eq 0) {
         return $normalizedEntry
     }
-    return ($cleanExisting + ';' + $normalizedEntry)
+    return ($normalizedEntry + ';' + ($kept -join ';'))
 }
 
 function Update-UserPath {
@@ -1940,82 +1944,85 @@ function Invoke-DownstreamRescue {
         [Parameter(Mandatory = $true)][string]$PluginDir,
         [Parameter(Mandatory = $true)][string]$ExpectedSha,
         [AllowEmptyCollection()][int[]]$RecycledMcpPids,
-        [Parameter(Mandatory = $true)][bool]$SkipPipNetwork
+        [Parameter(Mandatory = $true)][bool]$SkipPipNetwork,
+        [switch]$NativeOnly
     )
     $verNoV = $ResolvedTag.TrimStart('v', 'V')
-    $pythons = @(Get-LocalPythonInterpreters)
     $pyResults = New-Object 'System.Collections.Generic.List[object]'
     $wheelUrl = "https://github.com/josh-p-dev/Fractalpus/releases/download/$ResolvedTag/fractalpus-$verNoV-py3-none-any.whl"
-    $canaryStatus = 'skipped_missing'
+    $canaryStatus = if ($NativeOnly) { 'skipped_native_only' } else { 'skipped_missing' }
     $canaryOk = $false
     $canaryCmd = ''
     $legacyMigrated = $false
-    $ssStatus = 'skipped'
+    $ssStatus = if ($NativeOnly) { 'skipped_native_only' } else { 'skipped' }
     $parityJson = $null
 
-    foreach ($py in $pythons) {
-        $ok = $false
-        $ver = ''
-        $err = $null
-        if (-not $SkipPipNetwork) {
-            $pipArgs = @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', '--no-deps', $wheelUrl)
-            $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments $pipArgs -TimeoutMs 120000
-            if ($pipRes.ExitCode -ne 0) {
-                $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', "fractalpus==$verNoV") -TimeoutMs 120000
+    if (-not $NativeOnly) {
+        $pythons = @(Get-LocalPythonInterpreters)
+        foreach ($py in $pythons) {
+            $ok = $false
+            $ver = ''
+            $err = $null
+            if (-not $SkipPipNetwork) {
+                $pipArgs = @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', '--no-deps', $wheelUrl)
+                $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments $pipArgs -TimeoutMs 120000
+                if ($pipRes.ExitCode -ne 0) {
+                    $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', "fractalpus==$verNoV") -TimeoutMs 120000
+                }
+                if ($pipRes.ExitCode -ne 0) {
+                    $err = $pipRes.StdErr.Trim()
+                }
             }
-            if ($pipRes.ExitCode -ne 0) {
-                $err = $pipRes.StdErr.Trim()
+            $prevPyPath = $env:PYTHONPATH
+            $env:PYTHONPATH = ''
+            try {
+                $vRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-B', '-c', "import os, fractalpus; os.chdir(os.environ.get('TEMP','.')); print(getattr(fractalpus, '__version__', ''))") -TimeoutMs 15000
+            } finally {
+                $env:PYTHONPATH = $prevPyPath
             }
-        }
-        $prevPyPath = $env:PYTHONPATH
-        $env:PYTHONPATH = ''
-        try {
-            $vRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-B', '-c', "import os, fractalpus; os.chdir(os.environ.get('TEMP','.')); print(getattr(fractalpus, '__version__', ''))") -TimeoutMs 15000
-        } finally {
-            $env:PYTHONPATH = $prevPyPath
-        }
-        if ($vRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($vRes.StdOut)) {
-            $ver = $vRes.StdOut.Trim()
-            $normVer = $ver.TrimStart('v', 'V')
-            if ($null -eq $err -and ($SkipPipNetwork -or $normVer -eq $verNoV)) {
-                $ok = $true
+            if ($vRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($vRes.StdOut)) {
+                $ver = $vRes.StdOut.Trim()
+                $normVer = $ver.TrimStart('v', 'V')
+                if ($null -eq $err -and ($SkipPipNetwork -or $normVer -eq $verNoV)) {
+                    $ok = $true
+                } elseif ($null -eq $err) {
+                    $err = "version_mismatch:$normVer!=$verNoV"
+                }
             } elseif ($null -eq $err) {
-                $err = "version_mismatch:$normVer!=$verNoV"
+                $err = 'import_failed'
             }
-        } elseif ($null -eq $err) {
-            $err = 'import_failed'
+            $pyResults.Add([ordered]@{ interpreter = $py; ok = $ok; version = $ver; error = $err })
         }
-        $pyResults.Add([ordered]@{ interpreter = $py; ok = $ok; version = $ver; error = $err })
-    }
 
-    # Resolve hook_isolation_canary.py file path (NEVER use -m with -S because -S disables site-packages).
-    $canaryCandidates = @(
-        (Join-Path $PluginDir 'fractalpus\hook_isolation_canary.py'),
-        (Join-Path $PluginDir 'hook_isolation_canary.py'),
-        (Join-Path (Get-Location).Path 'fractalpus\hook_isolation_canary.py')
-    )
-    $canaryPath = $null
-    foreach ($c in $canaryCandidates) {
-        if (Test-Path -LiteralPath $c -PathType Leaf) { $canaryPath = $c; break }
-    }
-    if (@($pythons).Count -gt 0 -and $null -ne $canaryPath) {
-        $canaryCmd = ('"{0}" -I -S -B "{1}" --plugin-root "{2}" --strict' -f $pythons[0], $canaryPath, $PluginDir)
-        $cRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-I', '-S', '-B', $canaryPath, '--plugin-root', $PluginDir, '--strict') -TimeoutMs 30000
-        $canaryOk = ($cRes.ExitCode -eq 0)
-        $canaryStatus = if ($canaryOk) { 'passed' } else { 'failed' }
-    }
-
-    if (@($pythons).Count -gt 0) {
-        if (Test-Path -LiteralPath (Join-Path (Get-Location).Path '.ops\ORG_CONFIG.json') -PathType Leaf) {
-            $mRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.cli', 'upgrade', '--migrate-legacy') -TimeoutMs 30000
-            $legacyMigrated = ($mRes.ExitCode -eq 0)
+        # Resolve hook_isolation_canary.py file path (NEVER use -m with -S because -S disables site-packages).
+        $canaryCandidates = @(
+            (Join-Path $PluginDir 'fractalpus\hook_isolation_canary.py'),
+            (Join-Path $PluginDir 'hook_isolation_canary.py'),
+            (Join-Path (Get-Location).Path 'fractalpus\hook_isolation_canary.py')
+        )
+        $canaryPath = $null
+        foreach ($c in $canaryCandidates) {
+            if (Test-Path -LiteralPath $c -PathType Leaf) { $canaryPath = $c; break }
         }
-        $ssPy = "import json, pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); print(json.dumps(r)); sys.exit(0 if not r.get('still_degraded') else 1)"
-        $ssRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-B', '-c', $ssPy) -TimeoutMs 30000
-        $ssStatus = if ($ssRes.ExitCode -eq 0) { 'healthy' } else { 'needs_review' }
-        $docRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.doctor', '--check', 'parity.split_brain', '--json') -TimeoutMs 30000
-        if (-not [string]::IsNullOrWhiteSpace($docRes.StdOut)) {
-            try { $parityJson = $docRes.StdOut | ConvertFrom-Json } catch { $parityJson = $null }
+        if (@($pythons).Count -gt 0 -and $null -ne $canaryPath) {
+            $canaryCmd = ('"{0}" -I -S -B "{1}" --plugin-root "{2}" --strict' -f $pythons[0], $canaryPath, $PluginDir)
+            $cRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-I', '-S', '-B', $canaryPath, '--plugin-root', $PluginDir, '--strict') -TimeoutMs 30000
+            $canaryOk = ($cRes.ExitCode -eq 0)
+            $canaryStatus = if ($canaryOk) { 'passed' } else { 'failed' }
+        }
+
+        if (@($pythons).Count -gt 0) {
+            if (Test-Path -LiteralPath (Join-Path (Get-Location).Path '.ops\ORG_CONFIG.json') -PathType Leaf) {
+                $mRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.cli', 'upgrade', '--migrate-legacy') -TimeoutMs 30000
+                $legacyMigrated = ($mRes.ExitCode -eq 0)
+            }
+            $ssPy = "import json, pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); print(json.dumps(r)); sys.exit(0 if not r.get('still_degraded') else 1)"
+            $ssRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-B', '-c', $ssPy) -TimeoutMs 30000
+            $ssStatus = if ($ssRes.ExitCode -eq 0) { 'healthy' } else { 'needs_review' }
+            $docRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.doctor', '--check', 'parity.split_brain', '--json') -TimeoutMs 30000
+            if (-not [string]::IsNullOrWhiteSpace($docRes.StdOut)) {
+                try { $parityJson = $docRes.StdOut | ConvertFrom-Json } catch { $parityJson = $null }
+            }
         }
     }
 
@@ -2027,6 +2034,7 @@ function Invoke-DownstreamRescue {
     $receipt = [ordered]@{
         schema_version    = '1.0'
         rescue_mode       = $true
+        native_only       = [bool]$NativeOnly
         target_tag        = $ResolvedTag
         pythons           = $pyResults.ToArray()
         plugin_version    = $pluginVer
@@ -2041,6 +2049,61 @@ function Invoke-DownstreamRescue {
         legacy_migrated   = $legacyMigrated
     }
     Write-Output ('PARITY_RECEIPT=' + ($receipt | ConvertTo-Json -Depth 6 -Compress))
+}
+
+function Sync-LocalPythonEnvironments {
+    param(
+        [Parameter(Mandatory = $true)][string]$ResolvedTag,
+        [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$AliasBinary,
+        [Parameter(Mandatory = $true)][bool]$SkipPipNetwork
+    )
+    $pythons = @(Get-LocalPythonInterpreters)
+    if ($pythons.Count -eq 0) {
+        Write-Output 'Python environment sync: 0 Python interpreters detected; skipping cleanly.'
+        return
+    }
+    $verNoV = $ResolvedTag.TrimStart('v', 'V')
+    $wheelUrl = "https://github.com/josh-p-dev/Fractalpus/releases/download/$ResolvedTag/fractalpus-$verNoV-py3-none-any.whl"
+    $eligibleCount = 0
+    $syncedCount = 0
+    for ($idx = 0; $idx -lt $pythons.Count; $idx++) {
+        $py = $pythons[$idx]
+        $isPrimary = ($idx -eq 0)
+        if (-not $isPrimary) {
+            $prevPyPath = $env:PYTHONPATH
+            $env:PYTHONPATH = ''
+            try {
+                $impRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-B', '-c', 'import fractalpus') -TimeoutMs 15000
+            } finally {
+                $env:PYTHONPATH = $prevPyPath
+            }
+            if ($impRes.ExitCode -ne 0) {
+                continue
+            }
+        }
+        $eligibleCount++
+        if (-not $SkipPipNetwork) {
+            $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', '--no-deps', $wheelUrl) -TimeoutMs 120000
+            if ($pipRes.ExitCode -ne 0) {
+                $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', '--no-deps', "fractalpus==$verNoV") -TimeoutMs 120000
+            }
+            if ($pipRes.ExitCode -eq 0) {
+                $syncedCount++
+            }
+        } else {
+            $syncedCount++
+        }
+    }
+    # Always restore the native fractalpus alias if pip overwrote a shim.
+    if (Test-Path -LiteralPath $LiveBinary -PathType Leaf) {
+        $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
+    }
+    if ($SkipPipNetwork) {
+        Write-Output ("Python environment sync: {0} interpreter(s) detected (local file:// BaseUrl; skipped network pip calls)." -f $eligibleCount)
+    } else {
+        Write-Output ("Python environment sync: synced {0}/{1} interpreter(s)." -f $syncedCount, $eligibleCount)
+    }
 }
 
 # --- Main ---
@@ -2081,22 +2144,30 @@ if ($useBaseUrl) {
 
 $verNoV = $resolvedTag.TrimStart('v', 'V')
 $verWithV = 'v' + $verNoV
-$sumsInfo = Resolve-Sha256Manifest -BaseUrl $assetBaseUrl -AllowLocalOverride $useBaseUrl -RequiredAsset "fractalpus-native-$arch.exe"
+$binCandidates = New-Object 'System.Collections.Generic.List[string]'
+$binCandidates.Add("fractalpus-native-$arch.exe")
+if ([string]::Equals($arch, 'windows-x86_64', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $binCandidates.Add('fractalpus-native-win-x64.exe')
+}
+$sumsInfo = Resolve-Sha256Manifest -BaseUrl $assetBaseUrl -AllowLocalOverride $useBaseUrl -RequiredAsset $binCandidates[0]
 $sums = $sumsInfo.Map
 
-$binAsset = "fractalpus-native-$arch.exe"
-if (-not $sums.ContainsKey($binAsset)) {
-    throw ("Canonical Windows binary asset '{0}' is absent from SHA256SUMS.txt. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $binAsset)
+$binAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($binCandidates.ToArray())
+if ($null -eq $binAsset) {
+    throw ("Canonical Windows binary asset ('{0}') is absent from SHA256SUMS.txt. Published release assets: fractalpus-native-windows-x86_64.exe (or fractalpus-native-win-x64.exe), fractalpus-native-linux-x86_64 (or fractalpus-native-linux-x64), fractalpus-native-macos-arm64." -f ($binCandidates -join "', '"))
 }
 
-$pluginCandidates = New-Object 'System.Collections.Generic.List[string]'
-if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $pluginCandidates.Add("fractalpus-plugin-$verNoV.zip")
-    $pluginCandidates.Add("fractalpus-plugin-$verWithV.zip")
+$pluginAsset = $null
+if (-not $NativeOnly) {
+    $pluginCandidates = New-Object 'System.Collections.Generic.List[string]'
+    if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $pluginCandidates.Add("fractalpus-plugin-$verNoV.zip")
+        $pluginCandidates.Add("fractalpus-plugin-$verWithV.zip")
+    }
+    $pluginCandidates.Add('fractalpus-plugin.zip')
+    $pluginCandidates.Add('plugin-bundle.zip')
+    $pluginAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($pluginCandidates.ToArray())
 }
-$pluginCandidates.Add('fractalpus-plugin.zip')
-$pluginCandidates.Add('plugin-bundle.zip')
-$pluginAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($pluginCandidates.ToArray())
 
 $binUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath $binAsset
 $pluginUrl = if ($null -ne $pluginAsset) { Join-BaseUrl -Base $assetBaseUrl -RelativePath $pluginAsset } else { '' }
@@ -2121,6 +2192,7 @@ if ($DryRun) {
     Write-Output ("  RollbackDir:  {0}" -f $prevDir)
     Write-Output ("  Targets:      {0}" -f $Targets)
     Write-Output ("  SumsManifest: {0}" -f $sumsInfo.Name)
+    Write-Output ("  NativeOnly:   {0}" -f $(if ($NativeOnly) { 'enabled' } else { 'disabled' }))
     Write-Output ("  RescueMode:   {0}" -f $(if ($Rescue) { 'enabled' } else { 'disabled' }))
     Write-Output ("  PathUpdate:   {0}" -f $(if ($SkipPathUpdate) { 'skipped' } else { 'enabled' }))
     return
@@ -2256,11 +2328,20 @@ try {
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
         }
 
-        # Post-swap verification: --version and strict self-test --json on fractalpus-native.exe, plus --version on alias fractalpus.exe.
+        # Post-swap 5/5 Anti-Brick canary verification:
+        $canaryPassed = 0
+        $canaryTotal = 5
+        $canaryCheck5Skipped = $false
+        # 1. Binary file integrity & SHA-256 verified
+        Assert-FileSha256 -FilePath $liveBin -ExpectedHash $sums[$binAsset] -AssetName $binAsset
+        $canaryPassed++
+        # 2. fractalpus-native --version exits 0
         $verRes = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('--version')
         if ($verRes.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} --version' exited with code {1}. StdErr: {2}" -f $liveBin, $verRes.ExitCode, $verRes.StdErr.Trim())
         }
+        $canaryPassed++
+        # 3. fractalpus-native self-test --json returns strict UTF-8 top-level boolean ok=true
         $postSelfTest = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('self-test', '--json')
         if ($postSelfTest.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} self-test --json' exited with code {1}. StdErr: {2}" -f $liveBin, $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
@@ -2268,9 +2349,35 @@ try {
         if (-not $postSelfTest.StdOutValidUtf8 -or -not (Test-SelfTestOkJson -Text $postSelfTest.StdOut)) {
             throw ("Post-swap verification failed: '{0} self-test --json' did not report strict UTF-8 top-level boolean ok=true. StdOut: {1}" -f $liveBin, $postSelfTest.StdOut.Trim())
         }
+        $canaryPassed++
+        # 4. Alias fractalpus --version exits 0
         $aliasVerRes = Invoke-ProcessCaptured -FilePath $aliasBin -Arguments @('--version')
         if ($aliasVerRes.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} --version' exited with code {1}. StdErr: {2}" -f $aliasBin, $aliasVerRes.ExitCode, $aliasVerRes.StdErr.Trim())
+        }
+        $canaryPassed++
+        # 5. Hook isolation / S0 canary probe (or --help in -NativeOnly mode)
+        if ($NativeOnly) {
+            $helpRes = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('--help')
+            if ($helpRes.ExitCode -ne 0) {
+                throw ("Post-swap verification failed: '{0} --help' exited with code {1}. StdErr: {2}" -f $liveBin, $helpRes.ExitCode, $helpRes.StdErr.Trim())
+            }
+            $canaryPassed++
+        } else {
+            $canaryPythons = @(Get-LocalPythonInterpreters)
+            $canaryPath = $null
+            foreach ($cand in @((Join-Path $resolvedPluginDir 'fractalpus\hook_isolation_canary.py'), (Join-Path $resolvedPluginDir 'hook_isolation_canary.py'))) {
+                if (Test-Path -LiteralPath $cand -PathType Leaf) { $canaryPath = $cand; break }
+            }
+            if ($canaryPythons.Count -gt 0 -and $null -ne $canaryPath) {
+                $hookCanaryRes = Invoke-ProcessCaptured -FilePath $canaryPythons[0] -Arguments @('-I', '-S', '-B', $canaryPath, '--plugin-root', $resolvedPluginDir, '--strict') -TimeoutMs 30000
+                if ($hookCanaryRes.ExitCode -ne 0) {
+                    throw ("Post-swap verification failed: hook_isolation_canary.py --strict exited with code {0}. StdErr: {1}" -f $hookCanaryRes.ExitCode, $hookCanaryRes.StdErr.Trim())
+                }
+                $canaryPassed++
+            } else {
+                $canaryCheck5Skipped = $true
+            }
         }
     } catch {
         $installError = $_
@@ -2289,12 +2396,20 @@ try {
         Update-UserPath -DirToAdd $resolvedInstallDir
     }
 
+    if ($canaryCheck5Skipped) {
+        Write-Output ("Anti-Brick canary: {0}/{1} passed (check 5 skipped: hook_isolation_canary.py or python unavailable)" -f $canaryPassed, $canaryTotal)
+    } else {
+        Write-Output ("Anti-Brick canary: {0}/{1} passed" -f $canaryPassed, $canaryTotal)
+    }
     Write-Output ("Installed fractalpus-native ({0}, {1}) to {2} (alias: {3} via {4})" -f $resolvedTag, $arch, $liveBin, $aliasBin, $aliasMode)
     if ($null -ne $pluginSourceRoot) {
         Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
     }
+    $isFileBaseUrl = $useBaseUrl -and $assetBaseUrl.StartsWith('file://', [System.StringComparison]::OrdinalIgnoreCase)
     if ($Rescue) {
-        Invoke-DownstreamRescue -ResolvedTag $resolvedTag -LiveBinary $liveBin -PluginDir $resolvedPluginDir -ExpectedSha $sums[$binAsset] -RecycledMcpPids $recycledMcpPids -SkipPipNetwork $useBaseUrl
+        Invoke-DownstreamRescue -ResolvedTag $resolvedTag -LiveBinary $liveBin -PluginDir $resolvedPluginDir -ExpectedSha $sums[$binAsset] -RecycledMcpPids $recycledMcpPids -SkipPipNetwork $useBaseUrl -NativeOnly:$NativeOnly
+    } elseif (-not $NativeOnly) {
+        Sync-LocalPythonEnvironments -ResolvedTag $resolvedTag -LiveBinary $liveBin -AliasBinary $aliasBin -SkipPipNetwork $isFileBaseUrl
     }
 } finally {
     if ($null -ne $pluginLock) {

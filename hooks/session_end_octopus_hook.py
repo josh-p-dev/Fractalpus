@@ -547,23 +547,76 @@ def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadlin
     return commands
 
 
-def _try_octopus_brain(ops_dir: Path, commands: list[str], deadline: float) -> int:
-    """Opportunistically invoke `fractalpus.octopus_brain` if already loaded and within budget."""
-    remaining_s = deadline - time.monotonic()
-    if remaining_s <= 0.030 or not commands:
-        return 0
-    brain = sys.modules.get("fractalpus.octopus_brain")
-    if brain is None:
-        return 0
+def _load_octopus_brain() -> Any | None:
+    """Explicit fail-open load of ``fractalpus.octopus_brain`` (pure-stdlib safe under ``-I -S -B``).
+
+    Supports both normal package import and Codex ``python -B -S`` (empty ``PYTHONPATH``,
+    arbitrary ``cwd``) via sibling ``promote_gate.py`` loading when not in ``-I`` isolated mode.
+    """
+    if "fractalpus.octopus_brain" in sys.modules:
+        return sys.modules["fractalpus.octopus_brain"]
     try:
-        fn = getattr(brain, "compress_trajectory", None)
-        if callable(fn):
-            res = fn(ops_dir=ops_dir, commands=commands)
-            if isinstance(res, int):
-                return max(0, res)
+        import fractalpus.octopus_brain as brain
+
+        return brain
+    except ImportError:
+        pass
     except Exception:  # noqa: BLE001
-        return 0
-    return 0
+        return None
+    if getattr(sys.flags, "isolated", 0):
+        return None
+    mod_name = "_fractalpus_octopus_brain_promote_gate"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    pg_path = Path(__file__).resolve().parent.parent / "fractalpus" / "octopus_brain" / "promote_gate.py"
+    if not pg_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, str(pg_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            raise
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_PURE_ONLY_REASON = "Only a single built-in transform or validated pure AST can auto-promote."
+
+
+def _brain_classify_pattern(
+    brain: Any,
+    pattern: str,
+    tier: str,
+    idx: int,
+    repo_root: Path,
+) -> tuple[bool, bool]:
+    """Run ``octopus_brain.classify_invention`` before promotion; returns ``(classified, has_hazard)``."""
+    classify_fn = getattr(brain, "classify_invention", None)
+    if not callable(classify_fn):
+        return (False, False)
+    cand = {
+        "candidate_id": f"stop-cand-{idx}",
+        "kind": "local_tool" if tier == "A" else "command",
+        "side_effects": "read_only" if tier == "A" else "unknown",
+        "command": [pattern],
+    }
+    try:
+        verdict = classify_fn(cand, repo_root)
+    except Exception:  # noqa: BLE001
+        return (False, False)
+    if not isinstance(verdict, dict):
+        return (False, False)
+    reasons = verdict.get("reasons") if isinstance(verdict.get("reasons"), list) else []
+    hazards = [r for r in reasons if str(r).strip() and str(r).strip() != _PURE_ONLY_REASON]
+    return (True, bool(hazards))
 
 
 def _phase_trajectory_compression(
@@ -571,23 +624,57 @@ def _phase_trajectory_compression(
     payload: dict[str, Any],
     now_iso: str,
     deadline: float,
-) -> tuple[int, int, int]:
-    """Scan trajectory for >=2x repeated patterns; promote Tier-A, queue Tier-B."""
+) -> tuple[int, int, int, dict[str, Any]]:
+    """Scan trajectory for >=2x repeated patterns; gate via octopus_brain BEFORE promotion."""
+    brain_res: dict[str, Any] = {
+        "invoked": False, "compressed": 0, "classified": 0,
+        "tier_a_verified": 0, "tier_b_blocked": 0, "effective": 0, "latency_ms": 0.0,
+    }
     commands = _collect_trajectory_commands(ops_dir, payload, deadline)
-    if not commands or _budget_exceeded(deadline):
-        return (0, 0, 0)
+    if _budget_exceeded(deadline):
+        return (0, 0, 0, brain_res)
+
+    t_b0 = time.monotonic()
+    brain = _load_octopus_brain() if (deadline - t_b0) > 0.015 else None
+    brain_deadline = min(deadline - 0.010, time.monotonic() + 0.025)
+    repo_root = ops_dir.parent
+    if brain is not None:
+        brain_res["invoked"] = True
+        with suppress(Exception):
+            compress_fn = getattr(brain, "compress_trajectory", None)
+            if callable(compress_fn) and commands and time.monotonic() < brain_deadline:
+                res = compress_fn(ops_dir=ops_dir, commands=commands)
+                if isinstance(res, int) and res > 0:
+                    brain_res["compressed"] = res
+
+    if not commands:
+        brain_res["latency_ms"] = round((time.monotonic() - t_b0) * 1000.0, 2)
+        return (0, 0, 0, brain_res)
 
     counts: Counter[str] = Counter()
     for cmd in commands:
         if _budget_exceeded(deadline):
-            return (0, 0, 0)
+            brain_res["effective"] = int(brain_res["compressed"] + brain_res["classified"])
+            brain_res["latency_ms"] = round((time.monotonic() - t_b0) * 1000.0, 2)
+            return (0, 0, 0, brain_res)
         norm = _normalize_command(cmd)
         if norm:
             counts[norm] += 1
 
     repeated = [(pat, cnt) for pat, cnt in counts.most_common() if cnt >= 2]
     if not repeated:
-        return (0, 0, 0)
+        if brain is not None:
+            for idx, pat in enumerate(list(dict.fromkeys(counts.keys()))[:4]):
+                if time.monotonic() >= brain_deadline:
+                    break
+                tier, _ = classify_command_tier(pat)
+                ok_cls, has_hazard = _brain_classify_pattern(brain, pat, tier, idx, repo_root)
+                if ok_cls:
+                    brain_res["classified"] += 1
+                    brain_res["tier_b_blocked" if (tier != "A" or has_hazard) else "tier_a_verified"] += 1
+        brain_res["effective"] = int(brain_res["compressed"] + brain_res["classified"])
+        brain_res["latency_ms"] = round((time.monotonic() - t_b0) * 1000.0, 2)
+        return (brain_res["compressed"], 0, 0, brain_res)
 
     promotions_path = ops_dir / "octopus_promotions.jsonl"
     pending_path = ops_dir / "octopus_pending_tier_b.jsonl"
@@ -613,10 +700,17 @@ def _phase_trajectory_compression(
     promotion_receipts: list[dict[str, Any]] = []
     pending_records: list[dict[str, Any]] = []
 
-    for pattern, count in repeated[:_MAX_PROMOTIONS_PER_RUN]:
+    for idx, (pattern, count) in enumerate(repeated[:_MAX_PROMOTIONS_PER_RUN]):
         if _budget_exceeded(deadline):
             break
         tier, reason = classify_command_tier(pattern)
+        if brain is not None and idx < 8 and time.monotonic() < brain_deadline:
+            ok_cls, has_hazard = _brain_classify_pattern(brain, pattern, tier, idx, repo_root)
+            if ok_cls:
+                brain_res["classified"] += 1
+                if has_hazard:
+                    tier, reason = ("B", "octopus_brain_hazard")
+                brain_res["tier_a_verified" if tier == "A" else "tier_b_blocked"] += 1
         redacted = _redact_secret_text(pattern, max_len=240)
         fp = hashlib.sha256(pattern.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -686,8 +780,9 @@ def _phase_trajectory_compression(
             _append_jsonl(pending_path, pending_records, deadline)
             tier_b_queued = len(pending_records)
 
-    brain_count = _try_octopus_brain(ops_dir, commands, deadline)
-    return (brain_count + tier_a_promoted, tier_b_queued, len(repeated))
+    brain_res["effective"] = int(brain_res["compressed"] + brain_res["classified"])
+    brain_res["latency_ms"] = round((time.monotonic() - t_b0) * 1000.0, 2)
+    return (brain_res["compressed"] + tier_a_promoted, tier_b_queued, len(repeated), brain_res)
 
 
 def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: float) -> list[tuple[str, str]]:
@@ -930,6 +1025,15 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     local_only = True
     federation_emitted = False
     federation_consent_granted = False
+    brain_res: dict[str, Any] = {
+        "invoked": False,
+        "compressed": 0,
+        "classified": 0,
+        "tier_a_verified": 0,
+        "tier_b_blocked": 0,
+        "effective": 0,
+        "latency_ms": 0.0,
+    }
 
     try:
         federation_consent_granted = _check_federation_consent(ops_dir)
@@ -939,7 +1043,7 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     # Each phase fails open independently. Lock before reading shared state so
     # a busy journal cannot leave unreceipted SmartScripts or a stale rollup.
     with suppress(Exception), _journal_lock(ops_dir / "octopus_promotions.jsonl", deadline):
-        tier_a_promoted, tier_b_queued, repeated_count = _phase_trajectory_compression(
+        tier_a_promoted, tier_b_queued, repeated_count, brain_res = _phase_trajectory_compression(
             ops_dir, data, now_iso, deadline
         )
 
@@ -965,17 +1069,20 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     is_productive = effective >= 1
     execution_id = f"stop_{hashlib.sha256(f'{now_iso}:{event_type}:{effective}'.encode('utf-8')).hexdigest()[:12]}"
 
-    # Capability ledger receipt (best-effort, locked append).
+    # Capability ledger receipt (best-effort, single locked append).
     # Null-Work Falsification Probe: empty/no-op sessions emit ONLY `invoked` with effective=0.
     ledger_path = ops_dir / "capability_ledger.jsonl"
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    hook_invoked_id = f"{execution_id}_hook_inv"
     base_rec: dict[str, Any] = {
         "schema_version": "1.0",
+        "timestamp_utc": now_iso,
         "execution_id": execution_id,
         "organ": ORGAN_NAME,
         "capability_id": ORGAN_NAME,
         "organ_id": ORGAN_NAME,
         "kind": "hook",
+        "provenance": "live_execution",
         "invoked": 1,
         "effective": effective,
         "latency_ms": elapsed_ms,
@@ -992,9 +1099,36 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
         "federation_emitted": federation_emitted,
         "budget_exceeded": _budget_exceeded(deadline),
     }
-    ledger_recs = [{**base_rec, "stage": "invoked", "state": "invoked"}]
+    ledger_recs = [
+        {**base_rec, "event_id": hook_invoked_id, "parent_event_id": None, "stage": "invoked", "state": "invoked"}
+    ]
     if is_productive:
-        ledger_recs.append({**base_rec, "stage": "effective", "state": "effective"})
+        ledger_recs.append(
+            {
+                **base_rec,
+                "event_id": f"{execution_id}_hook_eff",
+                "parent_event_id": hook_invoked_id,
+                "stage": "effective",
+                "state": "effective",
+            }
+        )
+    if brain_res.get("invoked"):
+        brain_eff = int(brain_res.get("effective", 0))
+        brain_inv_id = f"{execution_id}_brain_inv"
+        brain_base: dict[str, Any] = {
+            "schema_version": "1.0", "timestamp_utc": now_iso, "timestamp": now_iso,
+            "execution_id": execution_id, "organ": ORGAN_NAME,
+            "capability_id": "octopus_brain", "organ_id": "octopus_brain",
+            "kind": "organ", "provenance": "live_execution",
+            "invoked": 1, "effective": brain_eff,
+            "latency_ms": float(brain_res.get("latency_ms", 0.0)),
+            "event_type": event_type, "hook_event_name": event_type,
+            "outcome": "productive" if brain_eff > 0 else "noop",
+            "detail": {k: int(brain_res.get(k, 0)) for k in ("classified", "compressed", "tier_a_verified", "tier_b_blocked")},
+        }
+        ledger_recs.append({**brain_base, "event_id": brain_inv_id, "parent_event_id": None, "stage": "invoked", "state": "invoked"})
+        if brain_eff > 0:
+            ledger_recs.append({**brain_base, "event_id": f"{execution_id}_brain_eff", "parent_event_id": brain_inv_id, "stage": "effective", "state": "effective"})
     with suppress(Exception), _journal_lock(ledger_path, deadline):
         _append_jsonl(ledger_path, ledger_recs, deadline)
 
@@ -1007,6 +1141,9 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
         "tier_a_promoted": tier_a_promoted,
         "tier_b_queued": tier_b_queued,
         "scars_harvested": scars_harvested,
+        "octopus_brain_invoked": bool(brain_res.get("invoked")),
+        "octopus_brain_classified": int(brain_res.get("classified", 0)),
+        "octopus_brain_effective": int(brain_res.get("effective", 0)),
         "rollup_updated": rollup_updated,
         "local_only": local_only,
         "federation_emitted": federation_emitted,
@@ -1017,6 +1154,9 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
 def main() -> int:
     try:
         payload = _read_stdin_json()
+        if isinstance(payload, dict) and payload and _resolve_existing_ops_dir(payload) is not None:
+            with suppress(Exception):
+                _load_octopus_brain()
         resp = run_stop_hook(payload)
         _emit_response(resp if isinstance(resp, dict) else {})
     except Exception:  # noqa: BLE001

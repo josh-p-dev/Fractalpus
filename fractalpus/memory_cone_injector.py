@@ -7,7 +7,7 @@ dependencies, zero network or subprocess calls).
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fnmatch
@@ -28,7 +28,7 @@ from fractalpus.research.bitemporal_pyramid import (
     _parse_timestamp,
     normalize_bitemporal_record,
 )
-from fractalpus.stigmergic_board.pheromone import Pheromone, normalize_scope
+from fractalpus.stigmergic_board.pheromone import Pheromone
 from fractalpus.stigmergic_board.privacy import sanitize_public_text
 
 __all__ = [
@@ -37,6 +37,7 @@ __all__ = [
     "MAX_CONE_INJECTION_CHARS",
     "TARGET_LATENCY_MS",
     "ConeInjectionResult",
+    "build_cone_ledger_records",
     "extract_owned_globs",
     "inject_cone_memory",
     "main",
@@ -377,20 +378,22 @@ def _build_cone_profile(owned_globs: Sequence[str], task_context: str) -> _ConeP
                     specific_seen.add(tok)
                     specific_tokens.append(tok)
 
-    # Include non-generic task_context tokens only for query/recall boost
+    # Include bounded non-generic task_context tokens only for query/recall boost
     task_specific: list[str] = []
     if task_context:
-        for tok in _TOKEN_SPLIT_RE.split(task_context.lower()):
+        for tok in _TOKEN_SPLIT_RE.split(task_context[:2048].lower()):
             if len(tok) >= 3 and tok not in _GENERIC_TOKENS and tok not in specific_seen:
                 specific_seen.add(tok)
                 task_specific.append(tok)
+                if len(task_specific) >= 24:
+                    break
 
     chosen_tokens = tuple(specific_tokens) if specific_tokens else tuple(
         dict.fromkeys(t for t in all_raw_tokens if len(t) >= 3)
     )
     query_parts = list(owned_globs) + list(chosen_tokens) + task_specific
-    if task_context and not owned_globs:
-        query_parts.append(task_context)
+    if task_context and not owned_globs and not query_parts:
+        query_parts.append(task_context[:256])
 
     return _ConeProfile(
         globs=tuple(owned_globs),
@@ -835,34 +838,24 @@ def _load_sqlite_rows_cached(db_path: Path) -> tuple[dict[str, Any], ...]:
 
     parsed_rows: list[dict[str, Any]] = []
     for row in raw_rows:
-        safe_scope = sanitize_public_text(str(row["scope"] or ""))
-        safe_summary = sanitize_public_text(str(row["summary"] or "")).strip()
-        if not safe_summary:
+        raw_summary = str(row["summary"] or "").strip()
+        if not raw_summary:
             continue
-        raw_evidence = row["evidence"]
-        safe_evidence = sanitize_public_text(str(raw_evidence)) if raw_evidence is not None else None
-        try:
-            raw_tags = json.loads(row["tags_json"] or "[]")
-        except (TypeError, json.JSONDecodeError):
-            raw_tags = []
-        safe_tags = tuple(
-            sanitize_public_text(str(t)) for t in raw_tags if t is not None and str(t).strip()
-        )
         parsed_rows.append(
             {
                 "pheromone_id": str(row["pheromone_id"]),
                 "kind": str(row["kind"]),
-                "scope": safe_scope,
-                "summary": safe_summary,
-                "evidence": safe_evidence,
-                "author_cid": sanitize_public_text(str(row["author_cid"] or "")),
-                "worktree_id": sanitize_public_text(str(row["worktree_id"] or "")),
+                "scope": str(row["scope"] or ""),
+                "summary": raw_summary,
+                "evidence": row["evidence"],
+                "author_cid": str(row["author_cid"] or ""),
+                "worktree_id": str(row["worktree_id"] or ""),
                 "created_at": float(row["created_at"]),
                 "ttl_seconds": float(row["ttl_seconds"]),
                 "strength": float(row["strength"]),
                 "access_count": int(row["access_count"]),
                 "superseded_by": row["superseded_by"],
-                "tags": safe_tags,
+                "tags_json": str(row["tags_json"] or "[]"),
             }
         )
 
@@ -888,24 +881,39 @@ def _query_sqlite_pheromones(
             continue
         if as_of_given and created_at > eval_ts:
             continue
-        safe_scope = row["scope"]
-        if not _pheromone_scope_matches_cone(safe_scope, profile):
+        raw_scope = row["scope"]
+        if profile.globs and not _pheromone_scope_matches_cone(raw_scope, profile):
             continue
+        safe_scope = sanitize_public_text(raw_scope)
+        if profile.globs and safe_scope != raw_scope and not _pheromone_scope_matches_cone(safe_scope, profile):
+            continue
+        safe_summary = sanitize_public_text(row["summary"]).strip()
+        if not safe_summary:
+            continue
+        raw_evidence = row["evidence"]
+        safe_evidence = sanitize_public_text(str(raw_evidence)) if raw_evidence is not None else None
+        try:
+            raw_tags = json.loads(row["tags_json"])
+        except (TypeError, json.JSONDecodeError):
+            raw_tags = []
+        safe_tags = tuple(
+            sanitize_public_text(str(t)) for t in raw_tags if t is not None and str(t).strip()
+        )
         try:
             ph = Pheromone(
                 pheromone_id=row["pheromone_id"],
                 kind=row["kind"],  # type: ignore[arg-type]
                 scope=safe_scope,
-                summary=row["summary"],
-                evidence=row["evidence"],
-                author_cid=row["author_cid"],
-                worktree_id=row["worktree_id"],
+                summary=safe_summary,
+                evidence=safe_evidence,
+                author_cid=sanitize_public_text(row["author_cid"]),
+                worktree_id=sanitize_public_text(row["worktree_id"]),
                 created_at=created_at,
                 ttl_seconds=ttl_seconds,
                 strength=row["strength"],
                 access_count=row["access_count"],
                 superseded_by=row["superseded_by"],
-                tags=row["tags"],
+                tags=safe_tags,
             )
         except (TypeError, ValueError):
             continue
@@ -918,7 +926,7 @@ def _query_sqlite_pheromones(
                 "pheromone_id": ph.pheromone_id,
                 "kind": ph.kind,
                 "scope": ph.scope,
-                "summary": row["summary"],
+                "summary": safe_summary,
                 "effective_strength": round(eff, 6),
                 "source": "sqlite_board",
                 "created_at": ph.created_at,
@@ -1073,8 +1081,7 @@ except Exception:
 _KNOWN_LEDGER_PARENTS: set[str] = set()
 
 
-def _emit_ledger_receipt(
-    ledger_path: Path,
+def build_cone_ledger_records(
     *,
     glob_count: int,
     ppr_count: int,
@@ -1083,8 +1090,10 @@ def _emit_ledger_receipt(
     block_chars: int,
     elapsed_ms: float,
     effective: bool,
-    provenance: str,
-) -> bool:
+    provenance: str = "live_execution",
+    execution_id: str = "",
+) -> list[dict[str, Any]]:
+    """Build canonical capability ledger records (strict string provenance)."""
     if "invoked" not in _LEDGER_STATES or (effective and "effective" not in _LEDGER_STATES):
         raise ValueError("Required capability ledger states missing from recorder contract")
     if provenance not in _VALID_PROVENANCES:
@@ -1106,10 +1115,13 @@ def _emit_ledger_receipt(
             "schema_version": "1.0",
             "timestamp_utc": now_iso,
             "event_id": invoked_id,
-            "execution_id": "",
+            "execution_id": str(execution_id),
             "parent_event_id": None,
             "capability_id": CAPABILITY_ID,
+            "organ": CAPABILITY_ID,
+            "organ_id": CAPABILITY_ID,
             "kind": "memory_organ",
+            "stage": "invoked",
             "state": "invoked",
             "provenance": provenance,
             "detail": invoked_detail,
@@ -1121,10 +1133,13 @@ def _emit_ledger_receipt(
                 "schema_version": "1.0",
                 "timestamp_utc": now_iso,
                 "event_id": uuid.uuid4().hex,
-                "execution_id": "",
+                "execution_id": str(execution_id),
                 "parent_event_id": invoked_id,
                 "capability_id": CAPABILITY_ID,
+                "organ": CAPABILITY_ID,
+                "organ_id": CAPABILITY_ID,
                 "kind": "memory_organ",
+                "stage": "effective",
                 "state": "effective",
                 "provenance": provenance,
                 "detail": {
@@ -1136,6 +1151,31 @@ def _emit_ledger_receipt(
                 },
             }
         )
+    return records
+
+
+def _emit_ledger_receipt(
+    ledger_path: Path,
+    *,
+    glob_count: int,
+    ppr_count: int,
+    pheromone_count: int,
+    scar_count: int,
+    block_chars: int,
+    elapsed_ms: float,
+    effective: bool,
+    provenance: str,
+) -> bool:
+    records = build_cone_ledger_records(
+        glob_count=glob_count,
+        ppr_count=ppr_count,
+        pheromone_count=pheromone_count,
+        scar_count=scar_count,
+        block_chars=block_chars,
+        elapsed_ms=elapsed_ms,
+        effective=effective,
+        provenance=provenance,
+    )
 
     joined_bytes = (
         "\n".join(json.dumps(rec, sort_keys=True, ensure_ascii=False, default=str) for rec in records)

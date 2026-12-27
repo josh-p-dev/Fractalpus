@@ -1,4 +1,8 @@
-"""External ecosystem bridges for Fractalpus (GitHub Actions, CI/CD, etc.)."""
+"""External ecosystem bridges for Fractalpus.
+
+Generation and validation are pure. The workflow writer verifies installed
+bytes before recording a changed workflow in the repository ledger.
+"""
 
 from __future__ import annotations
 

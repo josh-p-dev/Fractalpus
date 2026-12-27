@@ -6,6 +6,7 @@ with deterministic output, YAML sanity validation, and zero embedded secrets.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -417,11 +418,31 @@ def write_gh_actions_workflow(
     if not validation["valid"]:
         raise ValueError(f"Generated workflow failed validation: {validation['errors']}")
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8", newline="\n")
+    from fractalpus.autophagy.runtime import record_consumer_decision
+
+    payload = content.encode("utf-8")
+    previous = target.read_bytes() if target.is_file() else None
+    changed = previous != payload
+    if changed:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+    installed = target.read_bytes()
+    if installed != payload:
+        raise OSError(f"Workflow readback failed: {target}")
+
+    record_consumer_decision(
+        root / ".ops",
+        producer=__name__,
+        consumer="fractalpus.bridges.gh_actions_bridge.write_gh_actions_workflow",
+        phase="runtime",
+        event="gh_actions_workflow_installed",
+        before=hashlib.sha256(previous).hexdigest() if previous is not None else None,
+        after=hashlib.sha256(installed).hexdigest(),
+    )
     return {
         "written": True,
+        "changed": changed,
         "path": str(target),
-        "bytes": len(content.encode("utf-8")),
+        "bytes": len(installed),
         "validation": validation,
     }

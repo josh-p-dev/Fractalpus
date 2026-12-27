@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 import json
 import math
@@ -9,6 +10,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -36,7 +38,7 @@ def _log_degraded_hook(
         recorder = getattr(_bus_deps, "record_degraded_organ", None)
         if callable(recorder):
             try:
-                recorder(organ=organ, error=detail, ops_dir=ops_dir)
+                recorder(organ, exc, ops_dir=ops_dir)
                 return
             except TypeError:
                 try:
@@ -68,13 +70,28 @@ def _atomic_write_json_local(path: pathlib.Path, payload: Any) -> None:
 
 
 def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         parsed = json.loads(path.read_text(encoding="utf-8-sig"))
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _extract_latency_s(card: dict[str, Any], ctx: dict[str, Any]) -> float | None:
@@ -89,23 +106,359 @@ def _extract_latency_s(card: dict[str, Any], ctx: dict[str, Any]) -> float | Non
                     return val
             except (TypeError, ValueError):
                 continue
-    for key in ("launch_utc", "created_utc"):
-        raw = card.get(key)
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        text = raw.strip()
-        if text.endswith(("Z", "z")):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+    end_dt: datetime | None = None
+    for src in (card, ctx):
+        for end_key in ("retired_utc", "completed_utc", "ended_utc"):
+            end_dt = _parse_iso_utc(src.get(end_key))
+            if end_dt is not None:
+                break
+        if end_dt is not None:
+            break
+    if end_dt is None:
+        end_dt = datetime.now(timezone.utc)
+    for src in (card, ctx):
+        for key in ("launch_utc", "created_utc"):
+            start_dt = _parse_iso_utc(src.get(key))
+            if start_dt is None:
+                continue
+            elapsed = (end_dt - start_dt).total_seconds()
             if math.isfinite(elapsed) and elapsed >= 0.0:
                 return round(elapsed, 3)
-        except ValueError:
-            continue
     return None
+
+
+def _resolve_retire_wave_id(
+    wave_id: str | None,
+    ctx: dict[str, Any],
+    card: dict[str, Any],
+    repo_root: pathlib.Path,
+) -> str:
+    """Resolve wave_id from explicit arg, ctx, card, env, active MISSION.json, or release fallback."""
+    for candidate in (
+        wave_id,
+        ctx.get("wave_id"),
+        card.get("wave_id"),
+        os.environ.get("FRACTALPUS_WAVE_ID"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    mission = _read_json_dict_safe(repo_root / ".ops" / "MISSION.json")
+    if (
+        str(mission.get("status") or "").strip().lower() == "active"
+        and mission.get("superseded_by") is None
+    ):
+        active_wave = mission.get("active_wave")
+        if isinstance(active_wave, dict):
+            for key in ("wave", "wave_id", "id"):
+                val = str(active_wave.get(key) or "").strip()
+                if val:
+                    return val
+        for key in ("wave_id", "active_wave_id"):
+            val = str(mission.get(key) or "").strip()
+            if val:
+                return val
+        rev = mission.get("revision")
+        if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+            return f"rev{rev}"
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+        if ver:
+            return f"release-v{ver.lstrip('v')}"
+    except Exception:
+        pass
+    return "release-untagged"
+
+
+def _resolve_active_gear(
+    cid: str,
+    card: dict[str, Any],
+    ctx: dict[str, Any],
+    target_ops: pathlib.Path,
+) -> str:
+    """Resolve actual launched gear from card, routing_ledger.jsonl, or ctx (never default to 'cruise')."""
+    for key in ("active_gear", "gear"):
+        val = str(card.get(key) or "").strip().lower()
+        if val and val != "unknown":
+            return val
+
+    receipt_id = str(card.get("routing_receipt_id") or ctx.get("routing_receipt_id") or "").strip()
+    ledger_path = target_ops / "routing_ledger.jsonl"
+    if ledger_path.is_file() and (receipt_id or cid):
+        try:
+            lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for raw_line in reversed(lines):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            row_rid = str(row.get("receipt_id") or "").strip()
+            row_cid = str(row.get("conversation_id") or "").strip()
+            if receipt_id:
+                matched = row_rid == receipt_id
+            else:
+                matched = bool(cid and row_cid == cid)
+            if not matched:
+                continue
+            row_gear = str(row.get("active_gear") or row.get("selected_gear") or row.get("gear") or "").strip().lower()
+            if not row_gear or row_gear == "unknown":
+                jev = row.get("jev_signals")
+                if isinstance(jev, dict):
+                    tb = jev.get("thompson_bandit")
+                    if isinstance(tb, dict):
+                        row_gear = str(tb.get("selected_gear") or "").strip().lower()
+            if row_gear and row_gear != "unknown":
+                return row_gear
+            if receipt_id:
+                # Exact receipt matched with missing/unknown gear: do not fall back to an earlier dispatch.
+                break
+
+    for key in ("active_gear", "gear"):
+        val = str(ctx.get(key) or "").strip().lower()
+        if val and val != "unknown":
+            return val
+
+    return "unknown"
+
+
+def _extract_verified_outcome_evidence(
+    card: dict[str, Any],
+    ctx: dict[str, Any],
+    rollback_flag: bool,
+    *,
+    conversation_id: str = "",
+    slot: str = "",
+) -> dict[str, Any]:
+    """Strictly separate verified engineering outcomes from bare administrative retirement."""
+    done_sentinel_data: dict[str, Any] | None = None
+    expected_cid = str(
+        conversation_id or ctx.get("conversation_id") or card.get("conversation_id") or ""
+    ).strip()
+    expected_slot = str(slot or ctx.get("slot") or card.get("slot") or "").strip()
+    raw_done_path = ctx.get("done_sentinel") or card.get("done_sentinel")
+    if isinstance(raw_done_path, (str, pathlib.Path)) and str(raw_done_path).strip():
+        from fractalpus.bus_cells.packet_validate_cell import validate_json_packet
+
+        done_path = pathlib.Path(raw_done_path)
+        try:
+            # Validation reads by path. Discard packets replaced during the two reads.
+            before = done_path.stat()
+            parsed_done = _read_json_dict_safe(done_path)
+            if parsed_done and not validate_json_packet(
+                done_path, "done", expected_cid=expected_cid, expected_slot=expected_slot
+            ):
+                after = done_path.stat()
+                if (
+                    os.path.samestat(before, after)
+                    and before.st_size == after.st_size
+                    and before.st_mtime_ns == after.st_mtime_ns
+                ):
+                    done_sentinel_data = parsed_done
+        except (OSError, ValueError):
+            # The validator also stats sibling cards and referenced deliverables.
+            pass
+
+    def _src_pr(src: dict[str, Any]) -> int | None:
+        raw_pr = src.get("pr_number")
+        if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+            return raw_pr
+        return None
+
+    def _src_sha(src: dict[str, Any]) -> str:
+        for sha_key in ("candidate_sha", "commit_sha"):
+            raw_sha = src.get(sha_key)
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                return raw_sha.strip()
+        return ""
+
+    source_entries: list[tuple[dict[str, Any], int | None, str]] = []
+    for container in (ctx, done_sentinel_data, card):
+        if not isinstance(container, dict):
+            continue
+        c_pr = _src_pr(container)
+        c_sha = _src_sha(container)
+        for nested_key in ("outcome_evidence", "verified_outcome"):
+            nested = container.get(nested_key)
+            if isinstance(nested, dict):
+                n_pr = _src_pr(nested)
+                n_sha = _src_sha(nested)
+                # A conflicting child must never establish the primary artifact.
+                if c_pr is not None and nested.get("pr_number") is not None and n_pr != c_pr:
+                    continue
+                if c_sha and (n_sha or nested.get("candidate_sha") is not None) and n_sha != c_sha:
+                    continue
+                eff_pr = n_pr if n_pr is not None else c_pr
+                eff_sha = n_sha or c_sha
+                source_entries.append((nested, eff_pr, eff_sha))
+        source_entries.append((container, c_pr, c_sha))
+
+    # Establish primary artifact identity from the highest-priority source that declares one.
+    pr_number: int | None = None
+    candidate_sha = ""
+    for _src, s_pr, s_sha in source_entries:
+        if s_pr is not None or s_sha:
+            pr_number = s_pr
+            candidate_sha = s_sha
+            break
+
+    # Filter sources to those compatible with the primary artifact identity.
+    # When both primary and source declare an artifact identity, require at least ONE
+    # shared matching identity field (pr_number or candidate_sha) and zero conflicts so
+    # unrelated artifacts (e.g. candidate_sha="other" vs pr_number=123) cannot be combined.
+    compatible_sources: list[dict[str, Any]] = []
+    for src, s_pr, s_sha in source_entries:
+        src_has_identity = s_pr is not None or bool(s_sha)
+        primary_has_identity = pr_number is not None or bool(candidate_sha)
+        if src_has_identity and primary_has_identity:
+            if pr_number is not None and s_pr is not None and s_pr != pr_number:
+                continue
+            if candidate_sha and s_sha and s_sha != candidate_sha:
+                continue
+            shares_pr = pr_number is not None and s_pr is not None and s_pr == pr_number
+            shares_sha = bool(candidate_sha) and bool(s_sha) and s_sha == candidate_sha
+            if not (shares_pr or shares_sha):
+                continue
+            if pr_number is None and s_pr is not None:
+                pr_number = s_pr
+            if not candidate_sha and s_sha:
+                candidate_sha = s_sha
+        compatible_sources.append(src)
+
+    # A positive child must never mask an explicit veto for the same artifact.
+    def _verified_flag(key: str) -> bool | None:
+        flags = [src[key] for src in compatible_sources if isinstance(src.get(key), bool)]
+        return all(flags) if flags else None
+
+    engineering_rolled_back = any(src.get("rolled_back") is True for src in compatible_sources)
+    effective_rolled_back = bool(rollback_flag) or engineering_rolled_back
+
+    if _verified_flag("outcome_verified") is False or any(
+        src.get("retirement_only") is True for src in compatible_sources
+    ):
+        return {
+            "outcome_verified": False,
+            "retirement_only": True,
+            "pr_number": pr_number,
+            "candidate_sha": candidate_sha,
+            "ci_passed": False,
+            "first_pass_ci": False,
+            "merged": False,
+            "first_pass_merge": False,
+            "rolled_back": effective_rolled_back,
+            "verifier_verdict": "",
+            "independent_verifier_passed": False,
+            "verified_pass": False,
+            "reward_scalar": 0.0,
+            "verified_non_pr_outcome": False,
+        }
+
+    ci_passed = _verified_flag("ci_passed")
+    explicit_first_pass_ci = _verified_flag("first_pass_ci")
+    if ci_passed is None and explicit_first_pass_ci is not None:
+        ci_passed = explicit_first_pass_ci
+
+    merged = _verified_flag("merged")
+    explicit_first_pass_merge = _verified_flag("first_pass_merge")
+    if merged is None and explicit_first_pass_merge is not None:
+        merged = explicit_first_pass_merge
+
+    verdicts: set[str] = set()
+    non_pr_receipt = False
+    for src in compatible_sources:
+        verdicts.add(str(src.get("verifier_verdict") or "").strip().upper())
+        raw_non_pr = src.get("verified_non_pr_outcome")
+        if raw_non_pr is True:
+            non_pr_receipt = True
+        elif isinstance(raw_non_pr, dict):
+            for key in ("verdict", "verifier_verdict"):
+                nv = str(raw_non_pr.get(key) or "").strip().upper()
+                if nv in {"PASS", "FAIL"}:
+                    non_pr_receipt = True
+                    verdicts.add(nv)
+
+    verifier_verdict = "FAIL" if "FAIL" in verdicts else "PASS" if "PASS" in verdicts else ""
+    verified_non_pr_outcome = non_pr_receipt and bool(verifier_verdict)
+    independent_verifier_passed = _verified_flag("independent_verifier_passed")
+    if verifier_verdict == "FAIL":
+        independent_verifier_passed = False
+    elif verifier_verdict == "PASS" and independent_verifier_passed is None:
+        independent_verifier_passed = True
+
+    has_explicit_verification = (
+        ci_passed is not None
+        or merged is not None
+        or independent_verifier_passed is not None
+        or verifier_verdict in {"PASS", "FAIL"}
+        or (engineering_rolled_back and (pr_number is not None or bool(candidate_sha)))
+    )
+    has_artifact_binding = (
+        pr_number is not None
+        or bool(candidate_sha)
+        or verified_non_pr_outcome
+    )
+    outcome_verified = bool(has_explicit_verification and has_artifact_binding)
+
+    if not outcome_verified:
+        return {
+            "outcome_verified": False,
+            "retirement_only": True,
+            "pr_number": pr_number,
+            "candidate_sha": candidate_sha,
+            "ci_passed": False,
+            "first_pass_ci": False,
+            "merged": False,
+            "first_pass_merge": False,
+            "rolled_back": effective_rolled_back,
+            "verifier_verdict": verifier_verdict,
+            "independent_verifier_passed": False,
+            "verified_pass": False,
+            "reward_scalar": 0.0,
+            "verified_non_pr_outcome": False,
+        }
+
+    merged_out = bool(merged is True)
+    first_pass_merge_out = (
+        explicit_first_pass_merge if explicit_first_pass_merge is not None else merged_out
+    )
+    ci_out = bool(ci_passed is True)
+    first_pass_ci_out = (
+        explicit_first_pass_ci if explicit_first_pass_ci is not None else ci_out
+    )
+    iv_out = bool(independent_verifier_passed is True)
+    # A retry may merge after first-pass CI failure. An explicit verifier
+    # rejection still defeats both merge and non-PR credit.
+    non_pr_success = verified_non_pr_outcome and iv_out and ci_passed is not False
+    verified_success = (
+        not effective_rolled_back
+        and independent_verifier_passed is not False
+        and _verified_flag("verified_pass") is not False
+        and (merged_out or non_pr_success)
+    )
+    return {
+        "outcome_verified": True,
+        "retirement_only": False,
+        "pr_number": pr_number,
+        "candidate_sha": candidate_sha,
+        "ci_passed": ci_out,
+        "first_pass_ci": first_pass_ci_out,
+        "merged": merged_out,
+        "first_pass_merge": first_pass_merge_out,
+        "rolled_back": effective_rolled_back,
+        "verifier_verdict": verifier_verdict,
+        "independent_verifier_passed": iv_out,
+        "verified_pass": verified_success,
+        "reward_scalar": 1.0 if verified_success else 0.0,
+        "verified_non_pr_outcome": verified_non_pr_outcome,
+    }
 
 
 def _should_skip_auto_reap(args: argparse.Namespace) -> bool:
@@ -129,6 +482,7 @@ def _update_thompson_bandit_on_retire(
         BanditObservation,
         ContextualThompsonBandit,
         infer_repo_stack,
+        measured_cost,
         normalize_complexity_bucket,
     )
 
@@ -136,32 +490,48 @@ def _update_thompson_bandit_on_retire(
     prev_state = _read_json_dict_safe(state_path)
     prev_obs_count = int(prev_state.get("observation_count") or 0)
 
-    bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
+    # Feed failed appends through the same keyed replay as durable tier rows.
+    # This also recovers the previous gear for a correction with unknown gear.
+    bandit = ContextualThompsonBandit()
+    bandit.ingest_ops_dir(
+        target_ops, unwritten=[rec for rec in shift_records if rec.get("tier_written") is False]
+    )
+    if bandit.read_errors:
+        _log_degraded_hook("thompson_replay", bandit.read_errors[0], ops_dir=target_ops)
+        return 0
     updates = 0
     for rec in shift_records:
-        raw_gear = str(rec.get("active_gear") or "cruise").strip().lower()
-        gear = raw_gear if raw_gear in BANDIT_GEARS else "cruise"
+        if not bool(rec.get("outcome_verified", False)):
+            continue
+        raw_gear = str(rec.get("active_gear") or "").strip().lower()
+        if raw_gear not in BANDIT_GEARS:
+            continue
+        gear = raw_gear
+        cid_str = str(rec.get("conversation_id") or "").strip()
+        if cid_str and cid_str in bandit._ingested_conv_source:
+            # Replay already applied an observation or an authoritative retraction.
+            continue
         owned_globs = rec.get("owned_globs")
-        repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
+        repo_stack = rec.get("repo_stack") or infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
         complexity_bucket = normalize_complexity_bucket(
             rec.get("complexity_bucket") or rec.get("risk_tier") or gear
         )
-        usd_val = rec.get("actual_usd")
-        cost_usd = float(usd_val) if isinstance(usd_val, (int, float)) and not isinstance(usd_val, bool) and usd_val >= 0 else None
         obs = BanditObservation(
             gear=gear,
             level=str(rec.get("level") or "L2"),
             role=str(rec.get("role") or "coordinator"),
             complexity_bucket=complexity_bucket,
             repo_stack=repo_stack,
-            pass_at_1=bool(rec.get("passed", True)),
-            cost_usd=cost_usd,
+            pass_at_1=bool(rec.get("passed", False)) and not rec.get("rolled_back"),
+            cost_usd=measured_cost(rec),
             latency_s=rec.get("latency_s"),
             source="retire_hook",
-            conversation_id=str(rec.get("conversation_id") or "") or None,
+            conversation_id=cid_str or None,
             budget_reservation_id=str(rec.get("budget_reservation_id") or "") or None,
         )
         bandit.observe(obs)
+        if cid_str:
+            bandit.ingested_conversation_ids.add(cid_str)
         updates += 1
 
     serialized_posteriors: dict[str, dict[str, Any]] = {}
@@ -170,17 +540,27 @@ def _update_thompson_bandit_on_retire(
             g: post.to_dict() for g, post in bucket.items()
         }
 
-    new_obs_count = prev_obs_count + updates
+    total_obs = int(bandit._total_observations)
+    # Replay can reverse a win without adding a pull, or retract the last pull.
+    if (
+        updates == 0
+        and total_obs == prev_obs_count
+        and serialized_posteriors == prev_state.get("posteriors", {})
+        and bandit.pending_tier_outcomes == prev_state.get("pending_tier_outcomes", {})
+    ):
+        return 0
+    effective_updates = updates if updates > 0 else max(0, total_obs - prev_obs_count)
     payload = {
         "schema_version": "1.0",
         "updated_utc": _utc_now_iso(),
-        "observation_count": new_obs_count,
-        "total_bandit_observations": int(bandit._total_observations),
-        "last_updates": updates,
+        "observation_count": total_obs,
+        "total_bandit_observations": total_obs,
+        "last_updates": effective_updates,
         "posteriors": serialized_posteriors,
+        "pending_tier_outcomes": bandit.pending_tier_outcomes,
     }
     _atomic_write_json_local(state_path, payload)
-    return updates
+    return effective_updates
 
 
 def _update_pareto_bandit_on_retire(
@@ -192,54 +572,92 @@ def _update_pareto_bandit_on_retire(
     if not shift_records or not target_ops.exists():
         return 0
     from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit
+    from fractalpus.routing.thompson_bandit import measured_cost, tier_outcome_rows
 
     state_path = target_ops / "routing" / "pareto_bandit_state.json"
-    prev_state = _read_json_dict_safe(state_path)
     pb = ParetoBandit()
 
-    # Hydrate persisted arms and pacing state if present.
-    prev_arms = prev_state.get("arms")
-    if isinstance(prev_arms, dict):
-        for arm_id, a_data in prev_arms.items():
-            if not isinstance(arm_id, str) or not arm_id.strip() or not isinstance(a_data, dict):
-                continue
-            metrics = pb.register_arm(
-                ArmSpec(
-                    arm_id=arm_id,
-                    initial_cost_usd=float(a_data.get("cost_mean_usd", 0.01) or 0.01),
-                    initial_latency_ms=float(a_data.get("latency_mean_ms", 500.0) or 500.0),
-                )
-            )
-            metrics.direct_mean = float(a_data.get("direct_mean", 0.5) or 0.5)
-            metrics.direct_weight = float(a_data.get("direct_weight", 0.0) or 0.0)
-            metrics.cost_weight = float(a_data.get("cost_weight", 1.0) or 1.0)
-            metrics.latency_weight = float(a_data.get("latency_weight", 1.0) or 1.0)
-            metrics.n_pulls = int(a_data.get("n_pulls", 0) or 0)
-            metrics.n_direct = int(a_data.get("n_direct", 0) or 0)
-    pb.total_steps = int(prev_state.get("total_steps", 0) or 0)
-    pb.total_spend_usd = float(prev_state.get("total_spend_usd", 0.0) or 0.0)
-    pb.lambda_t = float(prev_state.get("lambda_t", 0.0) or 0.0)
+    # Rebuild ParetoBandit from deduplicated latest-per-conversation verified outcomes
+    # so rollback corrections supersede earlier successes instead of double-counting pulls/spend.
+    canonical_by_cid: dict[str, dict[str, Any]] = {}
+    unkeyed_verified: list[dict[str, Any]] = []
+    try:
+        history, _ = tier_outcome_rows(target_ops)
+    except (OSError, UnicodeError):
+        return 0
 
-    updates = 0
-    for rec in shift_records:
+    fresh = [
+        rec for rec in shift_records
+        if rec.get("outcome_verified") is True and rec.get("retirement_only") is not True
+    ]
+    if not fresh:
+        return 0
+    history.extend(fresh)
+    for rec in history:
+        if rec.get("outcome_verified") is not True or rec.get("retirement_only") is True:
+            continue
+        rec_cid = str(rec.get("conversation_id") or "").strip()
+        cost = measured_cost(rec)
+        if cost is None and rec_cid in canonical_by_cid:
+            cost = measured_cost(canonical_by_cid[rec_cid])
+        if cost is not None:
+            rec = {**rec, "actual_usd": cost}
+        if rec_cid:
+            canonical_by_cid[rec_cid] = rec
+        else:
+            unkeyed_verified.append(rec)
+
+    dedup_records = list(canonical_by_cid.values()) + unkeyed_verified
+    applied_records = 0
+    for rec in dedup_records:
+        try:
+            if rec.get("rolled_back") is True:
+                direct_reward = 0.0
+            elif rec.get("reward_scalar") is not None and not isinstance(rec.get("reward_scalar"), bool):
+                direct_reward = float(rec.get("reward_scalar"))
+            else:
+                direct_reward = 1.0 if bool(rec.get("passed", False) or rec.get("merged", False)) else 0.0
+            if not math.isfinite(direct_reward):
+                continue
+            raw_usd = rec.get("actual_usd")
+            if raw_usd is None or isinstance(raw_usd, bool):
+                cost_usd = 0.0
+            else:
+                cost_usd = float(raw_usd)
+                if not math.isfinite(cost_usd) or cost_usd < 0.0:
+                    continue
+            raw_lat = rec.get("latency_s") if rec.get("latency_s") is not None else rec.get("wall_seconds")
+            if raw_lat is None or isinstance(raw_lat, bool):
+                latency_ms = None
+            else:
+                lat_val = float(raw_lat)
+                if not math.isfinite(lat_val) or lat_val < 0.0:
+                    continue
+                latency_ms = lat_val * 1000.0
+                if not math.isfinite(latency_ms):
+                    continue
+        except (TypeError, ValueError, OverflowError):
+            # Quarantine malformed/overflowing historical measurements individually.
+            continue
+
         model_val = str(rec.get("model") or "").strip()
         level_val = str(rec.get("level") or "L2").strip()
-        gear_val = str(rec.get("active_gear") or "cruise").strip()
+        gear_val = str(rec.get("active_gear") or "unknown").strip()
         arm_id = model_val or f"{level_val}:{gear_val}"
         if arm_id not in pb.arm_ids:
             pb.register_arm(ArmSpec(arm_id=arm_id))
-        direct_reward = 1.0 if bool(rec.get("passed", True)) else 0.0
-        raw_usd = rec.get("actual_usd")
-        cost_usd = float(raw_usd) if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0 else 0.0
-        raw_lat = rec.get("latency_s")
-        latency_ms = float(raw_lat) * 1000.0 if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0 else None
         pb.update(
             arm_id,
             direct_reward=direct_reward,
             cost_usd=cost_usd,
             latency_ms=latency_ms,
         )
-        updates += 1
+        applied_records += 1
+
+    if applied_records == 0:
+        return 0
+
+    updates = len(fresh)
 
     arms_out: dict[str, dict[str, Any]] = {}
     for arm_id in pb.arm_ids:
@@ -581,7 +999,9 @@ def _run_post_retire_hooks(
     ctx = dict(context or {})
     cids = [str(c).strip() for c in (retired_cids or ()) if str(c).strip()]
     rollback_flag = bool(ctx.get("rollback_budget", False))
-    actual_usd_arg = ctx.get("actual_usd", None)
+    actual_usd_arg = ctx.get("actual_usd")
+    if actual_usd_arg is None:
+        actual_usd_arg = ctx.get("cost_usd")
     passed_flag = not rollback_flag
     explicit_res_id = str(ctx.get("reservation_id") or "").strip()
     shifts_dir_hint: pathlib.Path | None = None
@@ -627,6 +1047,19 @@ def _run_post_retire_hooks(
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
     shift_records: list[dict[str, Any]] = []
+    prior_costs: dict[str, float] = {}
+    if cids and (actual_usd_arg is None or len(cids) > 1):
+        try:
+            from fractalpus.routing.thompson_bandit import measured_cost, tier_outcome_rows
+
+            history, _ = tier_outcome_rows(target_ops)
+            for row in history:
+                if row.get("outcome_verified") is True and row.get("retirement_only") is not True:
+                    cost = measured_cost(row)
+                    if cost is not None:
+                        prior_costs[str(row.get("conversation_id") or "").strip()] = cost
+        except (OSError, UnicodeError) as exc:
+            _log_degraded_hook("retire_cost_history", exc, ops_dir=target_ops)
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
@@ -648,9 +1081,42 @@ def _run_post_retire_hooks(
             role_val = str(card.get("composable_role") or card.get("role") or ctx.get("role") or "coordinator").strip()
             level_val = str(card.get("level") or ctx.get("level") or "L2").strip()
             model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
-            gear_val = str(card.get("active_gear") or ctx.get("active_gear") or "cruise").strip()
-            usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
+            gear_val = _resolve_active_gear(cid, card, ctx, target_ops)
+            resolved_wave_id = _resolve_retire_wave_id(wave_id, ctx, card, repo_root)
+            evidence = _extract_verified_outcome_evidence(
+                card,
+                ctx,
+                rollback_flag,
+                conversation_id=cid,
+                slot=str(slot or card.get("slot") or ""),
+            )
+            usd_val = (
+                float(actual_usd_arg) if actual_usd_arg is not None and len(cids) == 1
+                else prior_costs.get(cid, 0.0)
+            )
             latency_s = _extract_latency_s(card, ctx)
+            wall_s = float(latency_s) if latency_s is not None else 0.0
+            owned_globs_val = card.get("owned_globs") or ctx.get("owned_globs")
+            try:
+                from fractalpus.routing.thompson_bandit import infer_repo_stack, normalize_complexity_bucket
+
+                repo_stack_val = str(
+                    card.get("repo_stack")
+                    or ctx.get("repo_stack")
+                    or infer_repo_stack(owned_globs=owned_globs_val, cwd=repo_root)
+                )
+                complexity_bucket_val = normalize_complexity_bucket(
+                    card.get("complexity_bucket")
+                    or ctx.get("complexity_bucket")
+                    or card.get("risk_tier")
+                    or ctx.get("risk_tier")
+                    or gear_val
+                )
+            except Exception:
+                repo_stack_val = str(card.get("repo_stack") or ctx.get("repo_stack") or "unknown")
+                complexity_bucket_val = str(
+                    card.get("complexity_bucket") or ctx.get("complexity_bucket") or gear_val or "unknown"
+                )
             toe = ob._emit_retire_tier_outcome(
                 ops_dir=target_ops,
                 conversation_id=cid,
@@ -660,24 +1126,50 @@ def _run_post_retire_hooks(
                 level=level_val,
                 role=role_val,
                 active_gear=gear_val,
-                passed=passed_flag,
+                passed=evidence["verified_pass"],
                 actual_usd=usd_val,
+                wall_seconds=wall_s,
+                first_pass_ci=evidence["first_pass_ci"],
+                merged=evidence["merged"],
+                rolled_back=evidence["rolled_back"],
+                pr_number=evidence["pr_number"],
+                commit_sha=evidence["candidate_sha"],
+                candidate_sha=evidence["candidate_sha"],
+                verifier_verdict=evidence["verifier_verdict"],
+                independent_verifier_passed=evidence["independent_verifier_passed"],
+                outcome_verified=evidence["outcome_verified"],
+                retirement_only=evidence["retirement_only"],
+                wave_id=resolved_wave_id,
+                reward_scalar=evidence["reward_scalar"],
+                verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
+                complexity_bucket=complexity_bucket_val,
+                repo_stack=repo_stack_val,
             )
-            if toe is not None:
+            tier_written = isinstance(toe, dict)
+            if tier_written:
                 result["tier_outcomes_emitted"] += 1
-            if ob._record_role_outcome_event(
+            if evidence["outcome_verified"] and ob._record_role_outcome_event(
                 ops_dir=target_ops,
                 conversation_id=cid,
                 role_id=role_val,
-                task_family=str(card.get("task_family") or wave_id or "general"),
+                task_family=str(card.get("task_family") or resolved_wave_id or "general"),
                 outcome_link_id=str(card.get("outcome_link_id") or ""),
                 receipt_id=str(card.get("selection_receipt_id") or ""),
                 prompt_sha256=str(card.get("prompt_sha256") or ""),
-                verified_pass=passed_flag,
-                first_pass_merge=passed_flag,
-                ci_passed=passed_flag,
-                independent_verifier_passed=passed_flag,
+                verified_pass=evidence["verified_pass"],
+                first_pass_merge=evidence["first_pass_merge"],
+                ci_passed=evidence["ci_passed"],
+                independent_verifier_passed=evidence["independent_verifier_passed"],
                 token_cost_usd=usd_val,
+                latency_sec=wall_s,
+                outcome_verified=True,
+                wave_id=resolved_wave_id,
+                pr_number=evidence["pr_number"],
+                candidate_sha=evidence["candidate_sha"],
+                verifier_verdict=evidence["verifier_verdict"],
+                rolled_back=evidence["rolled_back"],
+                verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
+                active_gear=gear_val,
             ):
                 result["role_outcomes_emitted"] += 1
             shift_records.append(
@@ -688,11 +1180,21 @@ def _run_post_retire_hooks(
                     "role": role_val,
                     "model": model_val,
                     "active_gear": gear_val,
-                    "passed": passed_flag,
+                    "passed": evidence["verified_pass"],
+                    "tier_written": tier_written,
+                    "pr_number": evidence["pr_number"],
+                    "candidate_sha": evidence["candidate_sha"],
+                    "verified_non_pr_outcome": evidence["verified_non_pr_outcome"],
+                    "verifier_verdict": evidence["verifier_verdict"],
+                    "rolled_back": evidence["rolled_back"],
+                    "outcome_verified": evidence["outcome_verified"],
+                    "reward_scalar": evidence["reward_scalar"],
+                    "wave_id": resolved_wave_id,
                     "actual_usd": usd_val,
                     "latency_s": latency_s,
                     "owned_globs": card.get("owned_globs") or ctx.get("owned_globs"),
-                    "complexity_bucket": card.get("complexity_bucket") or ctx.get("complexity_bucket"),
+                    "complexity_bucket": complexity_bucket_val,
+                    "repo_stack": repo_stack_val,
                     "risk_tier": card.get("risk_tier") or ctx.get("risk_tier"),
                 }
             )
@@ -703,7 +1205,7 @@ def _run_post_retire_hooks(
                         cid=cid,
                         card=card,
                         ctx=ctx,
-                        passed_flag=passed_flag,
+                        passed_flag=evidence["verified_pass"] if evidence["outcome_verified"] else passed_flag,
                     ):
                         result["cage_cal_entries"] += 1
                 except Exception as exc:
@@ -824,40 +1326,422 @@ def cmd_rotate(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", False) else 1
 
 
-def cmd_retire(args: argparse.Namespace) -> int:
-    ob = resolve_org_bus()
+def parse_batch_cids(raw_values: Sequence[str] | None) -> list[str]:
+    """Normalize space/comma-separated CID tokens into a deduplicated ordered list."""
+    if not raw_values:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if raw is None:
+            continue
+        for piece in str(raw).split(","):
+            cid = piece.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+    return out
+
+
+def resolve_retire_targets(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate and resolve target selectors for ``cmd_retire``.
+
+    Returns either an error dict ``{"ok": False, "error": ..., "conflicting_flags": [...]}``
+    or a resolved mode dict with ``"ok": True`` and ``"mode"`` in
+    ``{"single", "batch", "slot", "all_completed", "manifest"}``.
+    """
     cid_arg = str(getattr(args, "conversation_id", "") or "").strip()
+    raw_cids_flag = getattr(args, "cids", None)
+    raw_positional = getattr(args, "positional_cids", None)
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
     slot_arg = str(getattr(args, "slot", "") or "").strip()
     all_completed_flag = bool(getattr(args, "all_completed", False))
-    if cid_arg:
-        ob._warn_non_uuid_cid(cid_arg, context="cmd_retire")
+
+    cids_flag_provided = raw_cids_flag is not None and len(raw_cids_flag) > 0
+    positional_provided = raw_positional is not None and len(raw_positional) > 0
+
     active_selectors = [
         name
         for name, present in (
             ("--conversation-id/--cid", bool(cid_arg)),
+            ("--cids", cids_flag_provided),
+            ("positional conversation_id", positional_provided),
             ("--slot", bool(slot_arg)),
             ("--all-completed", all_completed_flag),
         )
         if present
     ]
     if len(active_selectors) > 1:
-        print(
-            json.dumps({
-                "error": f"Conflicting target selectors: {', '.join(active_selectors)} cannot be combined.",
-                "conflicting_flags": active_selectors,
-            }),
-            file=sys.stderr,
-            flush=True,
+        return {
+            "ok": False,
+            "error": (
+                f"Conflicting target selectors: {', '.join(active_selectors)} "
+                "cannot be combined."
+            ),
+            "conflicting_flags": active_selectors,
+        }
+
+    if cids_flag_provided:
+        parsed_cids = parse_batch_cids(raw_cids_flag)
+        if not parsed_cids:
+            return {
+                "ok": False,
+                "error": "--cids provided no valid conversation IDs.",
+            }
+        return {
+            "ok": True,
+            "mode": "batch",
+            "source": "cids_flag",
+            "cids": parsed_cids,
+        }
+
+    if positional_provided:
+        parsed_pos = parse_batch_cids(raw_positional)
+        if not parsed_pos:
+            return {
+                "ok": False,
+                "error": "Positional conversation_id provided no valid conversation IDs.",
+            }
+        is_multi = (
+            len(parsed_pos) > 1
+            or len(raw_positional) > 1
+            or any("," in str(tok) for tok in raw_positional)
         )
-        return 2
-    if not cid_arg and not manifest_arg and not slot_arg and not all_completed_flag:
-        print(
-            json.dumps({"error": "Provide --conversation-id/--cid, --slot, --manifest, or --all-completed."}),
-            file=sys.stderr,
-            flush=True,
+        if is_multi:
+            return {
+                "ok": True,
+                "mode": "batch",
+                "source": "positional",
+                "cids": parsed_pos,
+            }
+        return {
+            "ok": True,
+            "mode": "single",
+            "source": "positional",
+            "conversation_id": parsed_pos[0],
+        }
+
+    if cid_arg:
+        return {
+            "ok": True,
+            "mode": "single",
+            "source": "conversation_id_flag",
+            "conversation_id": cid_arg,
+        }
+
+    if all_completed_flag:
+        return {"ok": True, "mode": "all_completed"}
+
+    if slot_arg:
+        return {"ok": True, "mode": "slot", "slot": slot_arg}
+
+    if manifest_arg:
+        return {"ok": True, "mode": "manifest", "manifest": manifest_arg}
+
+    return {
+        "ok": False,
+        "error": (
+            "Provide --conversation-id/--cid, --cids, positional conversation_id(s), "
+            "--slot, --manifest, or --all-completed."
+        ),
+    }
+
+
+def _is_root_retired(target_cid: str, res: Any) -> tuple[bool, str]:
+    """Verify that ``retire_conversation_tree`` confirmed retiring ``target_cid``."""
+    del target_cid
+    if not isinstance(res, dict):
+        return False, "invalid_retire_response"
+    if res.get("ok") is False:
+        return False, str(res.get("error") or "retire_failed")
+    if str(res.get("status") or "").strip().lower() == "draining":
+        return False, "root_draining"
+    if "retired" in res and not str(res.get("retired") or "").strip():
+        if res.get("skipped_shift_successors"):
+            return False, "root_excluded_or_skipped"
+        return False, "root_not_retired"
+    return True, ""
+
+
+def _order_batch_cids_bottom_up(
+    batch_cids: Sequence[str],
+    cards_map: dict[str, Any] | None,
+) -> list[str]:
+    """Order ``batch_cids`` so descendants precede ancestors (safe on cycles/missing links)."""
+    ordered_input = list(batch_cids)
+    if len(ordered_input) <= 1 or not isinstance(cards_map, dict) or not cards_map:
+        return ordered_input
+    index_by_cid = {cid: idx for idx, cid in enumerate(ordered_input)}
+    batch_set = set(index_by_cid)
+    parent_by_cid: dict[str, str] = {}
+    for cid, card in cards_map.items():
+        if not isinstance(card, dict):
+            continue
+        c_key = str(cid or "").strip()
+        if not c_key:
+            continue
+        p_val = str(
+            card.get("parent_conversation_id")
+            or card.get("parent_cid")
+            or card.get("parent")
+            or ""
+        ).strip()
+        if p_val and p_val != c_key:
+            parent_by_cid[c_key] = p_val
+
+    children_in_batch: dict[str, list[str]] = {cid: [] for cid in ordered_input}
+    for cid in ordered_input:
+        cur = parent_by_cid.get(cid)
+        seen: set[str] = {cid}
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in batch_set:
+                children_in_batch[cur].append(cid)
+                break
+            cur = parent_by_cid.get(cur)
+
+    result: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(cid: str) -> None:
+        if cid in visited or cid in visiting:
+            return
+        visiting.add(cid)
+        for child in sorted(children_in_batch.get(cid, ()), key=lambda c: index_by_cid[c]):
+            _visit(child)
+        visiting.discard(cid)
+        visited.add(cid)
+        result.append(cid)
+
+    for cid in ordered_input:
+        _visit(cid)
+    return result
+
+
+def execute_batch_retire(
+    batch_cids: Sequence[str],
+    *,
+    retire_one_fn: Callable[[str], dict[str, Any]],
+    parallel_retire_fn: Callable[..., list[Any]] | None = None,
+    post_retire_fn: Callable[[list[str]], dict[str, Any]] | None = None,
+    reap_orphans_fn: Callable[[], None] | None = None,
+    archive: bool = True,
+    recursive: bool = True,
+    dry_run: bool = False,
+    skip_auto_reap: bool = False,
+    skip_worktree_cleanup: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Execute batch retirement over ``batch_cids`` with honest partial-failure reporting."""
+    requested = list(batch_cids)
+
+    if dry_run:
+        planned = [
+            {
+                "conversation_id": cid,
+                "dry_run": True,
+                "planned_archive": archive,
+                "planned_recursive": recursive,
+            }
+            for cid in requested
+        ]
+        post_retire = (
+            post_retire_fn([])
+            if callable(post_retire_fn)
+            else {"ok": True, "skipped": "dry_run"}
         )
+        payload: dict[str, Any] = {
+            "batch": True,
+            "dry_run": True,
+            "requested_cids": requested,
+            "planned": planned,
+            "retired": [],
+            "errors": [],
+            "retired_count": 0,
+            "error_count": 0,
+            "summary": {
+                "requested": len(requested),
+                "planned": len(planned),
+                "retired": 0,
+                "failed": 0,
+                "all_succeeded": True,
+                "dry_run": True,
+                "archive": archive,
+                "recursive": recursive,
+                "reap_orphans": bool(archive and not skip_auto_reap),
+                "worktree_cleanup": not skip_worktree_cleanup,
+            },
+            "post_retire": post_retire,
+        }
+        return payload, 0
+
+    retired_entries: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    retired_cids: list[str] = []
+
+    def _record_result(l_cid: str, res: Any) -> None:
+        confirmed, reason = _is_root_retired(l_cid, res)
+        if not confirmed:
+            err_entry: dict[str, Any] = {
+                "conversation_id": l_cid,
+                "error": reason,
+            }
+            if isinstance(res, dict):
+                if res.get("skipped_shift_successors"):
+                    err_entry["skipped_shift_successors"] = res["skipped_shift_successors"]
+                if res.get("status"):
+                    err_entry["status"] = res["status"]
+            errors.append(err_entry)
+            return
+        retired_entries.append(
+            {"conversation_id": l_cid, "ok": True, "result": res}
+        )
+        retired_cids.append(l_cid)
+        if isinstance(res, dict) and res.get("descendant_errors"):
+            errors.append(
+                {
+                    "conversation_id": l_cid,
+                    "error": "descendant_retire_errors",
+                    "descendant_errors": res["descendant_errors"],
+                }
+            )
+
+    if parallel_retire_fn is not None and len(requested) > 1 and not recursive:
+        lock = threading.Lock()
+        in_flight: dict[str, threading.Event] = {}
+        worker_outcomes: dict[str, tuple[bool, Any]] = {}
+
+        def _guarded_retire_one(l_cid: str) -> dict[str, Any]:
+            with lock:
+                if l_cid in in_flight:
+                    raise RuntimeError(f"retire_already_in_flight: {l_cid}")
+                ev = threading.Event()
+                in_flight[l_cid] = ev
+            try:
+                val = retire_one_fn(l_cid)
+            except Exception as exc:
+                with lock:
+                    worker_outcomes[l_cid] = (False, f"{type(exc).__name__}: {exc}")
+                raise
+            else:
+                with lock:
+                    worker_outcomes[l_cid] = (True, val)
+                return val
+            finally:
+                ev.set()
+
+        rpc_results = parallel_retire_fn(
+            requested,
+            _guarded_retire_one,
+            max_workers=8,
+            timeout_s=30.0,
+            retries=0,
+            retry_backoff_s=0.0,
+        )
+        # Drain every in-flight mutation thread before running hooks or cleanup.
+        with lock:
+            pending_events = list(in_flight.values())
+        for ev in pending_events:
+            ev.wait()
+        with lock:
+            settled_outcomes = dict(worker_outcomes)
+
+        seen_items: set[str] = set()
+        for r in rpc_results:
+            l_cid = str(getattr(r, "item", "") or "")
+            seen_items.add(l_cid)
+            if l_cid in settled_outcomes:
+                ok_val, payload_val = settled_outcomes[l_cid]
+                if ok_val:
+                    _record_result(l_cid, payload_val)
+                else:
+                    errors.append({"conversation_id": l_cid, "error": str(payload_val)})
+            elif getattr(r, "ok", False):
+                _record_result(l_cid, getattr(r, "value", None))
+            else:
+                errors.append(
+                    {
+                        "conversation_id": l_cid,
+                        "error": str(getattr(r, "error", None) or "retire_failed"),
+                    }
+                )
+        for l_cid in requested:
+            if l_cid not in seen_items:
+                if l_cid in settled_outcomes:
+                    ok_val, payload_val = settled_outcomes[l_cid]
+                    if ok_val:
+                        _record_result(l_cid, payload_val)
+                    else:
+                        errors.append({"conversation_id": l_cid, "error": str(payload_val)})
+                else:
+                    errors.append({"conversation_id": l_cid, "error": "retire_missing_result"})
+    else:
+        for l_cid in requested:
+            try:
+                res = retire_one_fn(l_cid)
+                _record_result(l_cid, res)
+            except Exception as exc:
+                errors.append(
+                    {
+                        "conversation_id": l_cid,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+
+    if retired_cids:
+        post_retire = (
+            post_retire_fn(retired_cids)
+            if callable(post_retire_fn)
+            else {"ok": True, "retired_count": len(retired_cids)}
+        )
+        if archive and not skip_auto_reap and callable(reap_orphans_fn):
+            reap_orphans_fn()
+    else:
+        post_retire = {"ok": True, "skipped": "no_retirements", "retired_count": 0}
+
+    payload = {
+        "batch": True,
+        "dry_run": False,
+        "requested_cids": requested,
+        "retired": retired_entries,
+        "errors": errors,
+        "retired_count": len(retired_cids),
+        "error_count": len(errors),
+        "summary": {
+            "requested": len(requested),
+            "retired": len(retired_cids),
+            "failed": len(errors),
+            "all_succeeded": len(errors) == 0,
+            "archive": archive,
+            "recursive": recursive,
+            "reap_orphans": bool(archive and not skip_auto_reap and retired_cids),
+            "worktree_cleanup": bool(not skip_worktree_cleanup and retired_cids),
+        },
+        "post_retire": post_retire,
+    }
+    return payload, (1 if errors else 0)
+
+
+def cmd_retire(args: argparse.Namespace) -> int:
+    ob = resolve_org_bus()
+    target = resolve_retire_targets(args)
+    if not target.get("ok"):
+        err_payload: dict[str, Any] = {"error": target["error"]}
+        if target.get("conflicting_flags"):
+            err_payload["conflicting_flags"] = target["conflicting_flags"]
+        print(json.dumps(err_payload), file=sys.stderr, flush=True)
         return 2
+
+    mode = target["mode"]
+    cid_arg = str(target.get("conversation_id") or "").strip() if mode == "single" else ""
+    batch_cids: list[str] = list(target.get("cids") or []) if mode == "batch" else []
+    manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    slot_arg = str(getattr(args, "slot", "") or "").strip()
+    all_completed_flag = mode == "all_completed"
+    if cid_arg:
+        ob._warn_non_uuid_cid(cid_arg, context="cmd_retire")
+    for b_cid in batch_cids:
+        ob._warn_non_uuid_cid(b_cid, context="cmd_retire")
 
     shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
     repo_root_arg = str(getattr(args, "repo_root", "") or "")
@@ -886,7 +1770,13 @@ def cmd_retire(args: argparse.Namespace) -> int:
         explicit_shifts_dir=shifts_dir_arg or None,
     )
 
-    def _call_retire_tree(target_cid: str, *, manifest_path_val: str = "") -> dict[str, Any]:
+    def _call_retire_tree(
+        target_cid: str,
+        *,
+        manifest_path_val: str = "",
+        exclude_cids_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_excludes = exclude_cids_arg if exclude_cids_override is None else exclude_cids_override
         try:
             return ob.retire_conversation_tree(
                 target_cid,
@@ -897,7 +1787,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 repo_root=repo_root_arg,
                 manifest_path=manifest_path_val,
                 cascade_active=cascade_active_flag,
-                exclude_cids=exclude_cids_arg,
+                exclude_cids=eff_excludes,
             )
         except TypeError:
             return ob.retire_conversation_tree(
@@ -912,6 +1802,98 @@ def cmd_retire(args: argparse.Namespace) -> int:
 
     def _retire_one_cid(target_cid: str) -> dict[str, Any]:
         return _call_retire_tree(target_cid, manifest_path_val=manifest_arg)
+
+    if mode == "batch":
+        res_id_arg = str(getattr(args, "budget_reservation_id", "") or "").strip()
+        if res_id_arg and len(batch_cids) > 1:
+            print(
+                json.dumps(
+                    {
+                        "error": (
+                            "--budget-reservation-id cannot be combined with multiple "
+                            "batch conversation IDs; retire individually or omit it."
+                        ),
+                        "conflicting_flags": ["--budget-reservation-id", "--cids"],
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
+        ordered_batch_cids = list(batch_cids)
+        if recursive_flag and len(ordered_batch_cids) > 1:
+            try:
+                cards_for_order = ob._load_shift_cards_map(
+                    resolved_shifts_dir,
+                    repo_root=resolved_repo,
+                )
+            except Exception:
+                cards_for_order = {}
+            ordered_batch_cids = _order_batch_cids_bottom_up(
+                ordered_batch_cids,
+                cards_for_order,
+            )
+
+        def _retire_batch_cid(target_cid: str) -> dict[str, Any]:
+            if recursive_flag and len(ordered_batch_cids) > 1:
+                sibling_excludes = list(
+                    dict.fromkeys(
+                        [*exclude_cids_arg, *(c for c in ordered_batch_cids if c != target_cid)]
+                    )
+                )
+                return _call_retire_tree(
+                    target_cid,
+                    manifest_path_val=manifest_arg,
+                    exclude_cids_override=sibling_excludes,
+                )
+            return _retire_one_cid(target_cid)
+
+        skip_reap = _should_skip_auto_reap(args)
+        skip_wt_cleanup = bool(getattr(args, "no_worktree_cleanup", False))
+
+        def _batch_post_retire(succeeded_cids: list[str]) -> dict[str, Any]:
+            return _run_post_retire_hooks(
+                repo_root=resolved_repo,
+                ops_dir=retire_ops_dir,
+                wave_id=wave_id_arg,
+                retired_cids=succeeded_cids,
+                dry_run=dry_run_flag,
+                context={
+                    "mode": "batch_cids",
+                    "manifest": manifest_arg or None,
+                    "shifts_dir": shifts_dir_arg,
+                    "reservation_id": res_id_arg if len(ordered_batch_cids) == 1 else "",
+                    "rollback_budget": bool(getattr(args, "rollback_budget", False)),
+                    "actual_usd": getattr(args, "actual_usd", None),
+                    "skip_worktree_cleanup": skip_wt_cleanup,
+                },
+            )
+
+        def _batch_reap_orphans() -> None:
+            try:
+                ob._best_effort_reap_orphans(
+                    shifts_dir=shifts_dir_arg,
+                    repo_root=str(resolved_repo or ""),
+                    dry_run=False,
+                )
+            except Exception as exc:
+                _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
+
+        payload, rc = execute_batch_retire(
+            ordered_batch_cids,
+            retire_one_fn=_retire_batch_cid,
+            parallel_retire_fn=getattr(ob, "parallel_retire_tree", None),
+            post_retire_fn=_batch_post_retire,
+            reap_orphans_fn=_batch_reap_orphans,
+            archive=archive_flag,
+            recursive=recursive_flag,
+            dry_run=dry_run_flag,
+            skip_auto_reap=skip_reap,
+            skip_worktree_cleanup=skip_wt_cleanup,
+        )
+        print(json.dumps(payload), flush=True)
+        return rc
 
     if all_completed_flag and not cid_arg:
         cards_map = ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
@@ -1431,6 +2413,20 @@ def register_retire_commands(subparsers, org_bus_mod=None):
 
     p_retire = subparsers.add_parser("retire", allow_abbrev=False)
     p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", default="")
+    p_retire.add_argument(
+        "--cids",
+        dest="cids",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="Batch conversation IDs to retire (space- or comma-separated)",
+    )
+    p_retire.add_argument(
+        "positional_cids",
+        nargs="*",
+        metavar="conversation_id",
+        help="Optional positional conversation ID(s) to retire (space- or comma-separated)",
+    )
     p_retire.add_argument("--slot", default="", help="Resolve conversation_id from shift cards or manifest by slot name")
     p_retire.add_argument("--all-completed", action="store_true", help="Retire/archive all non-retired cards with valid DONE sentinel or [SHIFT-ENDED] title")
     p_retire.add_argument("--archive", dest="archive", action="store_true")

@@ -17,6 +17,7 @@ import json
 import subprocess
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -398,12 +399,20 @@ def test_non_cos_l1_denies_rerun_and_issue_close(tmp_path: Path, cmd: str) -> No
 def test_reap_orphans_dry_run_protects_l0_l1_and_active_parents(tmp_path: Path) -> None:
     shifts_dir = tmp_path / "shifts"
     shifts_dir.mkdir()
+    aged_utc = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cards = [
         {"conversation_id": "l0-active", "level": "L0", "status": "active"},
         {"conversation_id": "l1-active", "level": "L1", "parent_conversation_id": "l0-active", "status": "active"},
         {"conversation_id": "l1-retired", "level": "L1", "parent_conversation_id": "l0-active", "status": "retired", "retired": True},
         {"conversation_id": "l2-active-child", "level": "L2", "parent_conversation_id": "l1-active", "status": "active"},
-        {"conversation_id": "l2-orphan", "level": "L2", "parent_conversation_id": "l1-retired", "status": "active"},
+        {
+            "conversation_id": "l2-orphan",
+            "level": "L2",
+            "parent_conversation_id": "l1-retired",
+            "status": "active",
+            "created_utc": aged_utc,
+            "updated_utc": aged_utc,
+        },
         {"conversation_id": "l3-orphan", "level": "L3", "parent_conversation_id": "l1-retired", "status": "active"},
     ]
     for card in cards:

@@ -1,0 +1,1069 @@
+namespace fractalpus_hooks
+
+// Stop-time trajectory consolidation, Tier-A/Tier-B SmartScript compression,
+// redacted scar harvesting, consent-gated local rollup, and honest capability ledger.
+// Effect row strictly bounded to Fs, Clock, and Random (zero Net, Process, or Unsafe).
+
+priv const SC_DEADLINE_NS: u64 = 140_000_000
+priv const SC_MAX_WAL_BYTES: u64 = 262_144
+priv const SC_MAX_WAL_LINES: u64 = 256
+priv const SC_MAX_CMD_LEN: u64 = 512
+priv const SC_MAX_SCAR_LEN: u64 = 512
+
+@derive(Copy)
+priv struct ScCounts {
+    promoted_count: u64,
+    tier_b_queued_count: u64,
+    scars_written_count: u64,
+    scanned_lines: u64,
+    budget_exceeded: bool,
+    rollup_written: bool,
+}
+
+priv struct ScConsentInfo {
+    consent_state: str,
+    federation_allowed: bool,
+}
+
+priv fn sc_deadline_exceeded(start_ns: u64) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let elapsed: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+    elapsed >= SC_DEADLINE_NS
+}
+
+priv fn sc_new_secure_str_bool() -> Option<std.SecureMap<str, bool>> needs { std.sys.Random } {
+    try {
+        let m = std.SecureMap.new<str, bool>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn sc_new_secure_str_u64() -> Option<std.SecureMap<str, u64>> needs { std.sys.Random } {
+    try {
+        let m = std.SecureMap.new<str, u64>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+@overflow(wrap)
+priv fn sc_fnv1a_32_step(h: u32, b: u8) -> u32 {
+    let x: u32 = h ^ b.to_u32()
+    x * 16777619u32
+}
+
+priv fn sc_fnv1a_32(s: str) -> u32 {
+    let n = s.len()
+    loop (i: u64 = 0, h: u32 = 2166136261u32) {
+        if i >= n {
+            break h
+        }
+        let next_h = sc_fnv1a_32_step(h, s.byte(i))
+        continue(i + 1, next_h)
+    }
+}
+
+priv fn sc_hex_nibble(n: u32) -> u8 {
+    let v = n & 15u32
+    if v < 10u32 {
+        (48u32 + v).to_u8()
+    } else {
+        (87u32 + v).to_u8()
+    }
+}
+
+priv fn sc_fnv1a_32_hex(s: str) -> str {
+    let h = sc_fnv1a_32(s)
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte(sc_hex_nibble(h >> 28))
+    out.push_byte(sc_hex_nibble(h >> 24))
+    out.push_byte(sc_hex_nibble(h >> 20))
+    out.push_byte(sc_hex_nibble(h >> 16))
+    out.push_byte(sc_hex_nibble(h >> 12))
+    out.push_byte(sc_hex_nibble(h >> 8))
+    out.push_byte(sc_hex_nibble(h >> 4))
+    out.push_byte(sc_hex_nibble(h))
+    out.to_str() ?? "00000000"
+}
+
+priv fn sc_slugify(s: str) -> str {
+    jw_slug_from_motif(jw_normalize_motif_key(s))
+}
+
+priv fn sc_read_bounded_tail(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fallback_memfs = false
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => {
+                    fallback_memfs = true
+                    .None
+                }
+                _ => .None
+            }
+        }
+    }
+    match move fd_opt {
+        .None => {
+            if fallback_memfs {
+                return fs_read_text(path)
+            }
+            .None
+        }
+        .Some(fd) => {
+            let offset_used: u64 = 0
+            let read_ok = false
+            let buf = std.bytes.Bytes.new()
+            let read_invalid = false
+            try {
+                let fsize = std.sys.Fs.size(fd)?
+                let offset: u64 = if fsize > SC_MAX_WAL_BYTES {
+                    fsize - SC_MAX_WAL_BYTES
+                } else {
+                    0
+                }
+                offset_used = offset
+                let to_read = fsize - offset
+                let got: u64 = 0
+                loop {
+                    if got >= to_read { break }
+                    let n = std.sys.Fs.read_at(fd, offset + got, to_read - got, mut buf)?
+                    if n == 0 { break }
+                    got += n
+                }
+                read_ok = true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    match kind {
+                        .Invalid => { read_invalid = true }
+                        _ => {}
+                    }
+                }
+            }
+            let _closed_ok: bool = try {
+                std.sys.Fs.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !read_ok {
+                if read_invalid {
+                    return fs_read_text(path)
+                }
+                return .None
+            }
+            // Trim partial leading UTF-8 continuation bytes BEFORE decoding so
+            // splitting a multi-byte character at offset_used never discards the tail.
+            let raw_bytes: [u8] = buf.view_of()
+            let total_b = raw_bytes.len()
+            let start_b: u64 = if offset_used > 0 {
+                let nl_pos: Option<u64> = loop (k: u64 = 0) {
+                    if k >= total_b { break .None }
+                    if raw_bytes[k] == 10 { break .Some(k + 1) }
+                    continue(k + 1)
+                }
+                match nl_pos {
+                    .Some(p) => p,
+                    .None => loop (c: u64 = 0) {
+                        if c >= total_b { break total_b }
+                        if (raw_bytes[c] & 192u8) != 128u8 { break c }
+                        continue(c + 1)
+                    }
+                }
+            } else {
+                0
+            }
+            if start_b >= total_b {
+                .Some("")
+            } else {
+                .Some(std.text.from_utf8_lossy(raw_bytes[start_b..total_b]))
+            }
+        }
+    }
+}
+
+priv fn sc_push_json_bool(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn sc_push_json_u64(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_str("$val")
+}
+
+priv fn sc_bounded_tail_lines(raw: str) -> Vec<str> {
+    let no_bom = strip_utf8_bom(raw)
+    let total = no_bom.len()
+    let slice_start: u64 = if total > SC_MAX_WAL_BYTES {
+        let cut = total - SC_MAX_WAL_BYTES
+        let nl_pos: Option<u64> = loop (k: u64 = cut) {
+            if k >= total {
+                break .None
+            }
+            if no_bom.byte(k) == 10 {
+                break .Some(k + 1)
+            }
+            continue(k + 1)
+        }
+        match nl_pos {
+            .Some(pos) => pos,
+            .None => {
+                // Advance past any leading UTF-8 continuation bytes (0b10xxxxxx).
+                loop (c: u64 = cut) {
+                    if c >= total {
+                        break total
+                    }
+                    let b = no_bom.byte(c)
+                    if (b & 192u8) != 128u8 {
+                        break c
+                    }
+                    continue(c + 1)
+                }
+            }
+        }
+    } else {
+        0
+    }
+    let tail_view: view str = if slice_start < total {
+        no_bom[slice_start..total]
+    } else {
+        ""
+    }
+    let all_lines: Vec<str> = []
+    for line in tail_view.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            all_lines.push(move t)
+        }
+    }
+    let n = all_lines.len()
+    if n <= SC_MAX_WAL_LINES {
+        return all_lines
+    }
+    let start_idx = n - SC_MAX_WAL_LINES
+    let out: Vec<str> = []
+    loop (i: u64 = start_idx) {
+        if i >= n {
+            break
+        }
+        out.push(all_lines[i].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn sc_normalize_command(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if is_ascii_space(b) {
+            if !in_ws && out.len() > 0 {
+                out.push_byte(32)
+            }
+            in_ws = true
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        continue(i + 1)
+    }
+    let collapsed = out.to_str() ?? ""
+    let end: u64 = loop (j: u64 = collapsed.len()) {
+        if j == 0 {
+            break 0
+        }
+        let b = collapsed.byte(j - 1)
+        if b == 59 || is_ascii_space(b) {
+            continue(j - 1)
+        }
+        break j
+    }
+    if end == 0 {
+        return ""
+    }
+    let sub: view str = collapsed[0..end]
+    sub.to_owned()
+}
+
+// A missing item selects the secure top-level map (root or WAL row).
+// An array event or a tool result uses only its own fields, never its parent's.
+priv fn sc_direct_failure(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Option<str> {
+    let failed = false
+    let denied = false
+    let exit_code: i64 = 0
+    let keys = [
+        "error", "stderr", "is_error", "success", "ok", "status", "decision",
+        "exit_code", "returncode", "exitCode",
+    ]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        let .Some(v) = field else { continue }
+        if key == "error" || key == "stderr" {
+            if v.as_str_view() is .Some(msg) {
+                if !msg.trim().is_empty() { return .Some(msg.trim()) }
+            }
+            if key == "error" && (v.is_object() || (v.as_bool() ?? false)) {
+                failed = true
+            }
+        } else if key == "is_error" {
+            if v.as_bool() ?? false { failed = true }
+        } else if key == "success" || key == "ok" {
+            if !(v.as_bool() ?? true) { failed = true }
+        } else if key == "status" {
+            if v.as_str_view() is .Some(status) {
+                let st = ascii_lower(status.trim())
+                if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+                    failed = true
+                }
+            }
+        } else if key == "decision" {
+            if v.as_str_view() is .Some(decision) {
+                denied = ascii_lower(decision.trim()) == "deny"
+            }
+        } else if v.as_i64() is .Some(code) {
+            if code != 0 { exit_code = code }
+        }
+    }
+    if !failed && !denied && exit_code == 0 { return .None }
+    let reason = match item {
+        .Some(obj) => val_get_str(obj, "reason").trim(),
+        .None => map_get_str(root, "reason").trim(),
+    }
+    if !reason.is_empty() { return .Some(reason) }
+    if exit_code != 0 { return .Some("exit_code=$exit_code") }
+    if denied { return .Some("decision=deny") }
+    .Some("status=error")
+}
+
+// Both scar harvesting and promotion consult the same verdict, including
+// the single level of result envelopes accepted by PostToolUse.
+priv fn sc_failure_detail(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Option<str> {
+    if sc_direct_failure(root, item) is .Some(msg) { return .Some(msg) }
+    let keys = ["toolResult", "tool_result", "tool_response", "tool_output", "response", "result", "output"]
+    for key in keys {
+        let result: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        if result is .Some(v) {
+            if v.is_object() {
+                if sc_direct_failure(root, .Some(v)) is .Some(msg) { return .Some(msg) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_entry_ineligible(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+    cmd: str,
+) -> bool {
+    if cmd.len() > SC_MAX_CMD_LEN || jit_is_truncated_command(cmd)
+        || jit_is_redacted_or_secret_marker(cmd)
+        || redact_secrets_report(cmd, 0).had_secret
+        || sc_failure_detail(root, item) is .Some(_) {
+        return true
+    }
+    // WAL command summaries can be file paths. Legacy command-only rows
+    // remain eligible, but every explicit tool identity must be a shell.
+    let keys = ["tool", "tool_name", "toolCall", "truncated", "had_secret", "original_len"]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        let .Some(v) = field else { continue }
+        if key == "tool" || key == "tool_name" {
+            let .Some(tool) = v.as_str_view() else { return true }
+            if !jw_is_shell_tool(tool) { return true }
+        } else if key == "toolCall" {
+            if v.get_view("name") is .Some(name) {
+                let .Some(tool) = name.as_str_view() else { return true }
+                if !jw_is_shell_tool(tool) { return true }
+            }
+        } else if key == "original_len" {
+            if (v.as_u64() ?? 0) > cmd.len() { return true }
+        } else if v.as_bool() ?? false {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_extract_cmd_from_map(m: std.SecureMap<str, std.json.Value>) -> str {
+    let direct_keys = ["command", "command_line", "CommandLine", "cmd"]
+    for dk in direct_keys {
+        let s = map_get_str(m, dk)
+        if !s.is_empty() {
+            return s
+        }
+    }
+    let nested_keys = ["tool_input", "input", "args", "parameters"]
+    for nk in nested_keys {
+        if m.get_view_str(nk) is .Some(nv) {
+            if nv.is_object() {
+                let s = extract_cmd_from_object(nv)
+                if !s.is_empty() {
+                    return s
+                }
+                let cl = val_get_str(nv, "command_line")
+                if !cl.is_empty() {
+                    return cl
+                }
+            }
+        }
+    }
+    if m.get_view_str("toolCall") is .Some(tc) {
+        if tc.is_object() {
+            if tc.get_view("args") is .Some(av) {
+                if av.is_object() {
+                    let s = extract_cmd_from_object(av)
+                    if !s.is_empty() {
+                        return s
+                    }
+                    let cl = val_get_str(av, "command_line")
+                    if !cl.is_empty() {
+                        return cl
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sc_extract_cmd_from_val(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(sv) {
+        return sv.to_owned()
+    }
+    if v.is_object() {
+        let s = extract_cmd_from_object(v)
+        if !s.is_empty() {
+            return s
+        }
+        let cl = val_get_str(v, "command_line")
+        if !cl.is_empty() {
+            return cl
+        }
+        let nested_keys = ["tool_input", "input", "args", "parameters"]
+        for nk in nested_keys {
+            if v.get_view(nk) is .Some(nv) {
+                if nv.is_object() {
+                    let ns = extract_cmd_from_object(nv)
+                    if !ns.is_empty() {
+                        return ns
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Match the same canonical call ID as JIT, retaining time for legacy WAL echoes.
+priv fn sc_observation_ids(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Vec<str> {
+    // A root event can add a call ID to a WAL row identified only by time.
+    // Keep both identities so the extra field cannot turn an echo into a hit.
+    let ids: Vec<str> = []
+    let id = match item {
+        .Some(obj) => jw_item_call_id(obj),
+        .None => jw_call_id(root),
+    }
+    if !id.is_empty() { ids.push("id:$id") }
+    let keys = ["ts_ns", "ts", "timestamp"]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        let .Some(v) = field else { continue }
+        let identity = if v.as_str_view() is .Some(s) {
+            s.to_owned()
+        } else if v.as_u64() is .Some(n) {
+            "$n"
+        } else {
+            ""
+        }
+        if identity.is_empty() { continue }
+        let tool = match item {
+            .Some(obj) => val_get_str(obj, "tool"),
+            .None => map_get_str(root, "tool"),
+        }
+        if tool.is_empty() {
+            tool = match item {
+                .Some(obj) => val_get_str(obj, "tool_name"),
+                .None => map_get_str(root, "tool_name"),
+            }
+        }
+        let name = ascii_lower(tool.trim())
+        ids.push("time:$name:$identity")
+    }
+    ids
+}
+
+priv fn sc_record_command(
+    raw_cmd: str,
+    identities: Vec<str>,
+    from_wal: bool,
+    mut observations: std.SecureMap<str, u64>,
+    mut counts: std.SecureMap<str, u64>,
+    mut order: Vec<str>,
+    mut tier_a_blocked: std.SecureMap<str, bool>,
+) {
+    // Reject oversized/clipped commands before normalization so clipped prefixes
+    // never promote; mark raw compound/newline syntax as Tier-A-blocked BEFORE
+    // normalizing whitespace/newlines while still allowing Tier-B queueing.
+    if raw_cmd.len() > SC_MAX_CMD_LEN || jit_is_truncated_command(raw_cmd) {
+        return
+    }
+    let norm = sc_normalize_command(raw_cmd)
+    if norm.is_empty() {
+        return
+    }
+    if jit_has_compound_shell_syntax(raw_cmd) {
+        tier_a_blocked.insert(norm.clone(), true)
+    }
+    if !identities.is_empty() {
+        // A coarse or fixed clock can give two distinct calls the same timestamp.
+        // Only use time to match an echo when at least one side has no call ID.
+        let identified = identities[0].starts_with("id:")
+        let duplicate = for identity in identities {
+            let size = identity.len()
+            if observations.get_view_str("$size:$identity:$norm") is .Some(prior) {
+                if !identified || prior == 1 || identity.starts_with("id:") { break true }
+            }
+        } else { false }
+        for identity in identities {
+            let size = identity.len()
+            observations.insert("$size:$identity:$norm", if identified { 2 } else { 1 })
+        }
+        if duplicate { return }
+    } else {
+        // Pair anonymous WAL and root occurrences one for one, retaining
+        // legitimate repeated commands within either legacy source.
+        let key = "legacy:$norm"
+        let available: u64 = match observations.get_view_str(key) {
+            .Some(n) => n + 0,
+            .None => 0,
+        }
+        if from_wal {
+            observations.insert(key, available + 1)
+        } else if available > 0 {
+            observations.insert(key, available - 1)
+            return
+        }
+    }
+    if counts.get_view_str(norm) is .Some(cur) {
+        counts.insert(norm, cur + 1)
+    } else {
+        order.push(norm.clone())
+        counts.insert(norm, 1)
+    }
+}
+
+
+priv fn sc_collect_root_commands(
+    root: std.SecureMap<str, std.json.Value>,
+    mut observations: std.SecureMap<str, u64>,
+    mut counts: std.SecureMap<str, u64>,
+    mut order: Vec<str>,
+    mut tier_a_blocked: std.SecureMap<str, bool>,
+    start_ns: u64,
+) -> bool needs { std.sys.Clock } {
+    let arr_keys = ["commands", "trajectory", "tool_calls", "steps", "events"]
+    for ak in arr_keys {
+        if sc_deadline_exceeded(start_ns) {
+            return true
+        }
+        if root.get_view_str(ak) is .Some(av) {
+            if av.is_array() {
+                let n = av.len()
+                loop (i: u64 = 0) {
+                    if i >= n {
+                        break
+                    }
+                    if sc_deadline_exceeded(start_ns) {
+                        return true
+                    }
+                    if av.at_view(i) is .Some(item) {
+                        let cmd = sc_extract_cmd_from_val(item)
+                        if !cmd.is_empty() && !sc_entry_ineligible(root, .Some(item), cmd) {
+                            let identity = sc_observation_ids(root, .Some(item))
+                            sc_record_command(cmd, identity, false, mut observations, mut counts, mut order, mut tier_a_blocked)
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+    let single = sc_extract_cmd_from_map(root)
+    if !single.is_empty() && !sc_entry_ineligible(root, .None, single) {
+        let identity = sc_observation_ids(root, .None)
+        sc_record_command(single, identity, false, mut observations, mut counts, mut order, mut tier_a_blocked)
+    }
+    false
+}
+
+priv fn sc_load_existing_keys_jsonl(
+    path: str,
+    key_field: str,
+    mut seen: std.SecureMap<str, bool>,
+) needs { std.sys.Fs, std.sys.Random } {
+    if !fs_exists(path) {
+        return
+    }
+    let .Some(raw) = sc_read_bounded_tail(path) else { return }
+    for line in strip_utf8_bom(raw).lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if parse_json_opt(t) is .Some(obj) {
+            let k = map_get_str(obj, key_field)
+            if !k.is_empty() {
+                seen.insert(k, true)
+            }
+        }
+    }
+}
+
+priv fn sc_build_smartscript_json(slug: str, safe_cmd: str, count: u64) -> str {
+    let motif = jw_normalize_motif_key(safe_cmd)
+    jw_build_smartscript_json(slug, motif, safe_cmd, count, 0)
+}
+
+priv fn sc_build_tier_b_json(slug: str, safe_cmd: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "tier", "tier_b")
+    push_json_str_field(mut out, false, "slug", slug)
+    push_json_str_field(mut out, false, "command", safe_cmd)
+    sc_push_json_u64(mut out, false, "count", count)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn sc_scar_summary(cmd: str, detail: str) -> str {
+    let summary = if !cmd.is_empty() { "$cmd | $detail" } else { detail }
+    redact_secrets(summary, SC_MAX_SCAR_LEN)
+}
+
+priv fn sc_extract_scar_from_value(
+    root: std.SecureMap<str, std.json.Value>,
+    obj: view std.json.Value,
+    failure_list: bool,
+) -> Option<str> {
+    if obj.as_str_view() is .Some(sv) {
+        // Strings in trajectory/event lists describe commands, not failures.
+        if !failure_list { return .None }
+        let s = sv.trim()
+        if !s.is_empty() {
+            return .Some(redact_secrets(s, SC_MAX_SCAR_LEN))
+        }
+        return .None
+    }
+    if !obj.is_object() { return .None }
+    let .Some(detail) = sc_failure_detail(root, .Some(obj)) else { return .None }
+    .Some(sc_scar_summary(sc_extract_cmd_from_val(obj), detail))
+}
+
+priv fn sc_extract_scar_from_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    let .Some(detail) = sc_failure_detail(m, .None) else { return .None }
+    .Some(sc_scar_summary(sc_extract_cmd_from_map(m), detail))
+}
+
+priv fn sc_record_scar(
+    redacted_summary: str,
+    graveyard_path: str,
+    mut seen_sigs: std.SecureMap<str, bool>,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if redacted_summary.is_empty() {
+        return false
+    }
+    let sig = sc_fnv1a_32_hex(redacted_summary)
+    if seen_sigs.contains_str(sig) {
+        return false
+    }
+    let out = std.bytes.Bytes.with_capacity(96 + redacted_summary.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "stop_consolidate")
+    push_json_str_field(mut out, false, "event", "scar")
+    push_json_str_field(mut out, false, "scar_id", "scar-$sig")
+    push_json_str_field(mut out, false, "id", "scar-$sig")
+    push_json_str_field(mut out, false, "signature", sig)
+    push_json_str_field(mut out, false, "summary", redacted_summary)
+    out.push_byte(125)
+    match dedup_append_jsonl_locked(graveyard_path, "signature", sig, out.to_str() ?? "{}") {
+        .Some(true) => {
+            seen_sigs.insert(sig.clone(), true)
+            true
+        }
+        .Some(false) => {
+            seen_sigs.insert(sig.clone(), true)
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn sc_load_consent(cwd: str) -> ScConsentInfo needs { std.sys.Fs, std.sys.Random } {
+    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    let .Some(raw) = fs_read_text(cfg_path) else {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    let .Some(root) = parse_json_opt(raw) else {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    if root.get_view_str("federation") is .Some(fed) {
+        if fed.is_object() {
+            let cs = val_get_str(fed, "consent_state")
+            if !cs.is_empty() {
+                let enabled = if fed.get_view("enabled") is .Some(flag) {
+                    flag.as_bool() ?? false
+                } else {
+                    false
+                }
+                return ScConsentInfo {
+                    consent_state: cs.clone(),
+                    federation_allowed: enabled && cs == "granted",
+                }
+            }
+        }
+    }
+    ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+}
+
+priv fn sc_build_summary_json(
+    counts: ScCounts,
+    consent: ScConsentInfo,
+    effective: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "stop_consolidate")
+    sc_push_json_bool(mut out, false, "effective", effective)
+    sc_push_json_bool(mut out, false, "budget_exceeded", counts.budget_exceeded)
+    sc_push_json_u64(mut out, false, "scanned_lines", counts.scanned_lines)
+    sc_push_json_u64(mut out, false, "promoted_count", counts.promoted_count)
+    sc_push_json_u64(mut out, false, "tier_b_queued_count", counts.tier_b_queued_count)
+    sc_push_json_u64(mut out, false, "scars_written_count", counts.scars_written_count)
+    push_json_str_field(mut out, false, "federation_consent_state", consent.consent_state)
+    sc_push_json_bool(mut out, false, "federation_allowed", consent.federation_allowed)
+    sc_push_json_bool(mut out, false, "local_only", true)
+    sc_push_json_bool(mut out, false, "federation_emitted", false)
+    sc_push_json_bool(mut out, false, "rollup_written", counts.rollup_written)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn evaluate_stop_consolidate(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if event.cwd.is_empty() {
+        return "{}"
+    }
+    let ops_dir = join_path(event.cwd, ".ops")
+    if !fs_exists(ops_dir) {
+        return "{}"
+    }
+
+    let start_ns: u64 = std.sys.Clock.now()
+
+    let counts = ScCounts {
+        promoted_count: 0,
+        tier_b_queued_count: 0,
+        scars_written_count: 0,
+        scanned_lines: 0,
+        budget_exceeded: false,
+        rollup_written: false,
+    }
+    let consent = ScConsentInfo {
+        consent_state: "unasked",
+        federation_allowed: false,
+    }
+
+    let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
+    let wal_lines: Vec<str> = if fs_exists(wal_path) {
+        match sc_read_bounded_tail(wal_path) {
+            .Some(raw) => sc_bounded_tail_lines(raw),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let shard_lines = jw_read_wal_shards(ops_dir)
+    for sl in shard_lines {
+        wal_lines.push(sl.clone())
+    }
+
+    let cmd_counts_opt = sc_new_secure_str_u64()
+    let cmd_order: Vec<str> = []
+    let tier_a_blocked_opt = sc_new_secure_str_bool()
+    let promos_seen_opt = sc_new_secure_str_bool()
+    let tier_b_seen_opt = sc_new_secure_str_bool()
+    let scars_seen_opt = sc_new_secure_str_bool()
+
+    let .Some(observations) = sc_new_secure_str_u64() else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(cmd_counts) = cmd_counts_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(tier_a_blocked) = tier_a_blocked_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(promos_seen) = promos_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(tier_b_seen) = tier_b_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(scars_seen) = scars_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
+
+    // Phase A: Bounded trajectory scan & >= 2x SmartScript compression.
+    if sc_deadline_exceeded(start_ns) {
+        counts.budget_exceeded = true
+    } else {
+        let n_wal = wal_lines.len()
+        loop (i: u64 = 0) {
+            if i >= n_wal {
+                break
+            }
+            if sc_deadline_exceeded(start_ns) {
+                counts.budget_exceeded = true
+                break
+            }
+            counts.scanned_lines += 1
+            if parse_json_opt(wal_lines[i]) is .Some(obj) {
+                let cmd = sc_extract_cmd_from_map(obj)
+                if !cmd.is_empty() && !sc_entry_ineligible(obj, .None, cmd) {
+                    let identity = sc_observation_ids(obj, .None)
+                    sc_record_command(cmd, identity, true, mut observations, mut cmd_counts, mut cmd_order, mut tier_a_blocked)
+                }
+            }
+            continue(i + 1)
+        }
+        if !counts.budget_exceeded {
+            if sc_collect_root_commands(root, mut observations, mut cmd_counts, mut cmd_order, mut tier_a_blocked, start_ns) {
+                counts.budget_exceeded = true
+            }
+        }
+        if !counts.budget_exceeded && !cmd_order.is_empty() {
+            let smart_dir = join_path(ops_dir, "smartscripts")
+            let promo_path = join_path(ops_dir, "octopus_promotions.jsonl")
+            let tier_b_path = join_path(ops_dir, "octopus_pending_tier_b.jsonl")
+            sc_load_existing_keys_jsonl(promo_path, "slug", mut promos_seen)
+            sc_load_existing_keys_jsonl(tier_b_path, "slug", mut tier_b_seen)
+
+            let n_cmds = cmd_order.len()
+            loop (k: u64 = 0) {
+                if k >= n_cmds {
+                    break
+                }
+                if sc_deadline_exceeded(start_ns) {
+                    counts.budget_exceeded = true
+                    break
+                }
+                let norm_cmd = cmd_order[k].clone()
+                let freq: u64 = match cmd_counts.get_view_str(norm_cmd) {
+                    .Some(c) => c + 0,
+                    .None => 0,
+                }
+                if freq >= 2 {
+                    let safe_cmd = redact_secrets(norm_cmd, SC_MAX_CMD_LEN)
+                    let slug = sc_slugify(safe_cmd)
+                    // sc_entry_ineligible has already filtered non-shell, failed and secret rows.
+                    if !tier_a_blocked.contains_str(norm_cmd)
+                        && jit_is_eligible_for_tier_a(true, norm_cmd, false, redact_secrets_report(norm_cmd, 0).had_secret) {
+                        let script_path = join_path(smart_dir, "$slug.json")
+                        let script_valid = jw_is_valid_smartscript_artifact(script_path, slug)
+                        if !promos_seen.contains_str(slug) || !script_valid {
+                            let rec_json = sc_build_smartscript_json(slug, safe_cmd, freq)
+                            let artifact_ready = if script_valid {
+                                true
+                            } else if fs_make_dir_all(smart_dir) {
+                                jw_write_atomic_text(script_path, rec_json)
+                            } else {
+                                false
+                            }
+                            if artifact_ready {
+                                if !promos_seen.contains_str(slug) {
+                                    if dedup_append_jsonl_locked(promo_path, "slug", slug, rec_json) is .Some(true) {
+                                        promos_seen.insert(slug, true)
+                                        counts.promoted_count += 1
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if !tier_b_seen.contains_str(slug) {
+                            let rec_json = sc_build_tier_b_json(slug, safe_cmd, freq)
+                            if dedup_append_jsonl_locked(tier_b_path, "slug", slug, rec_json) is .Some(true) {
+                                tier_b_seen.insert(slug, true)
+                                counts.tier_b_queued_count += 1
+                            }
+                        }
+                    }
+                }
+                continue(k + 1)
+            }
+        }
+    }
+
+    // Phase B: Redacted scar harvesting into .ops/graveyard.jsonl.
+    if !counts.budget_exceeded {
+        if sc_deadline_exceeded(start_ns) {
+            counts.budget_exceeded = true
+        } else {
+            let graveyard_path = join_path(ops_dir, "graveyard.jsonl")
+            sc_load_existing_keys_jsonl(graveyard_path, "signature", mut scars_seen)
+            let n_wal = wal_lines.len()
+            loop (i: u64 = 0) {
+                if i >= n_wal {
+                    break
+                }
+                if sc_deadline_exceeded(start_ns) {
+                    counts.budget_exceeded = true
+                    break
+                }
+                if parse_json_opt(wal_lines[i]) is .Some(obj) {
+                    if sc_extract_scar_from_map(obj) is .Some(scar) {
+                        if sc_record_scar(scar, graveyard_path, mut scars_seen) {
+                            counts.scars_written_count += 1
+                        }
+                    }
+                }
+                continue(i + 1)
+            }
+            if !counts.budget_exceeded {
+                if sc_extract_scar_from_map(root) is .Some(root_scar) {
+                    if sc_record_scar(root_scar, graveyard_path, mut scars_seen) {
+                        counts.scars_written_count += 1
+                    }
+                }
+                let arr_err_keys = ["errors", "failures", "events", "trajectory", "tool_calls", "steps"]
+                for ek in arr_err_keys {
+                    if counts.budget_exceeded {
+                        break
+                    }
+                    if root.get_view_str(ek) is .Some(ev) {
+                        if ev.is_array() {
+                            let en = ev.len()
+                            loop (j: u64 = 0) {
+                                if j >= en {
+                                    break
+                                }
+                                if sc_deadline_exceeded(start_ns) {
+                                    counts.budget_exceeded = true
+                                    break
+                                }
+                                if ev.at_view(j) is .Some(item) {
+                                    if sc_extract_scar_from_value(root, item, ek == "errors" || ek == "failures") is .Some(s) {
+                                        if sc_record_scar(s, graveyard_path, mut scars_seen) {
+                                            counts.scars_written_count += 1
+                                        }
+                                    }
+                                }
+                                continue(j + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase C: Bounded repo-local memory/pheromone rollup (consent-gated, local-only).
+    if !counts.budget_exceeded {
+        if sc_deadline_exceeded(start_ns) {
+            counts.budget_exceeded = true
+        } else {
+            let loaded_consent = sc_load_consent(event.cwd)
+            consent.consent_state = loaded_consent.consent_state
+            consent.federation_allowed = loaded_consent.federation_allowed
+            let effective_so_far = counts.promoted_count > 0
+                || counts.tier_b_queued_count > 0
+                || counts.scars_written_count > 0
+            let prev_rollup_written = counts.rollup_written
+            counts.rollup_written = true
+            let rollup_json = sc_build_summary_json(counts, consent, effective_so_far)
+            let rollup_path = join_path(ops_dir, "octopus_stop_rollup.json")
+            if !jw_write_atomic_text(rollup_path, rollup_json) {
+                counts.rollup_written = prev_rollup_written
+            }
+        }
+    }
+
+    let raw_effective = counts.promoted_count > 0
+        || counts.tier_b_queued_count > 0
+        || counts.scars_written_count > 0
+    let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+    let candidate_summary = sc_build_summary_json(counts, consent, raw_effective)
+    let ledger_ok = append_line_to_file(ledger_path, candidate_summary)
+    if !ledger_ok {
+        return sc_build_summary_json(counts, consent, false)
+    }
+    candidate_summary
+}

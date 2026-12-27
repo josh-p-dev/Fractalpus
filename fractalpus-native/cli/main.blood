@@ -10,7 +10,7 @@ priv fn write_route_result(res: RouteResult) -> u8 needs { std.sys.Stdio } fails
     res.exit_code
 }
 
-priv fn smoke_hooks() -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn smoke_hooks() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = fractalpus_hooks.run_cli_args(["--version"])
         code == 0u8
@@ -211,7 +211,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.E
         "oracle" | "oracle-rsi" => oracle_rsi.run_cli_args(tail.view_of()),
         "board" => run_board_cmd(tail.view_of())?,
         "octopus-brain" => fractalpus_octopus_brain.run_cli_args(tail.view_of()),
-        "quality-gates" => fractalpus_quality_gates.run_cli_args(tail.view_of()),
+        "quality-gates" => fractalpus_quality_gates.run_cli_args_with_fs(tail.view_of()),
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
         _ => write_route_result(route_args(args))?,
     }

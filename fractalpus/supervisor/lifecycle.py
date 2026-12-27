@@ -52,6 +52,7 @@ from fractalpus.supervisor.cards import (
     _discover_card_paths_for_cid,
     _norm_dedup_path_key,
     _resolve_all_shifts_dirs_for_manifest,
+    _resolve_retirement_paths,
     _resolve_shifts_dir_for_manifest,
     _stamp_retired_shift_cards,
 )
@@ -712,6 +713,15 @@ def retire_conversation_tree(
 ) -> dict[str, Any]:
     """Retire `root_cid` (unpin + archive by default) and optionally its descendant subtree."""
     ts = now_utc or _utc_now_iso()
+    effective_repo_root, resolved_explicit_sdir = _resolve_retirement_paths(
+        manifest_path, repo_root=repo_root, shifts_dir=shifts_dir, manifest=manifest
+    )
+    repo_root_hint: pathlib.Path | None = (
+        pathlib.Path(effective_repo_root) if effective_repo_root else None
+    )
+    effective_shifts_dir = (
+        str(resolved_explicit_sdir) if resolved_explicit_sdir is not None else ""
+    )
     excluded_set = {str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()}
     if str(root_cid or "").strip() in excluded_set:
         excluded_res: dict[str, Any] = {
@@ -730,14 +740,14 @@ def retire_conversation_tree(
 
     if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
         liveness_fn = check_child_liveness_fn or check_child_liveness
-        sdir_arg: pathlib.Path | None = pathlib.Path(shifts_dir) if shifts_dir else None
+        sdir_arg: pathlib.Path | None = resolved_explicit_sdir
         liveness = liveness_fn(root_cid, sdir_arg)
         if isinstance(liveness, dict) and liveness.get("busy"):
             cards_updated = _stamp_retired_shift_cards(
                 root_cid,
                 archived=False,
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
+                shifts_dir=effective_shifts_dir,
+                repo_root=effective_repo_root,
                 manifest_path=manifest_path,
                 now_utc=ts,
                 retired_by=retired_by,
@@ -769,8 +779,8 @@ def retire_conversation_tree(
         skipped_shift_successors: list[str] = []
         desc_cids = discover_descendant_cids(
             root_cid,
-            shifts_dir=shifts_dir,
-            repo_root=repo_root,
+            shifts_dir=effective_shifts_dir,
+            repo_root=effective_repo_root,
             manifest_path=manifest_path,
             manifest=manifest,
             resolve_shifts_dir_fn=resolve_shifts_dir_fn,
@@ -781,17 +791,22 @@ def retire_conversation_tree(
         target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
 
         resolved_sdir: pathlib.Path | None = None
-        if shifts_dir:
-            sdir_path = pathlib.Path(shifts_dir)
-            if sdir_path.is_dir():
-                resolved_sdir = sdir_path
+        if resolved_explicit_sdir is not None:
+            if resolved_explicit_sdir.is_dir():
+                resolved_sdir = resolved_explicit_sdir
         elif resolve_shifts_dir_fn is not None:
             try:
-                resolved_sdir = resolve_shifts_dir_fn(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+                resolved_sdir = resolve_shifts_dir_fn(
+                    manifest,
+                    shifts_dir=effective_shifts_dir,
+                    repo_root=effective_repo_root,
+                )
             except TypeError:
                 try:
-                    ws = pathlib.Path(repo_root) if repo_root else None
-                    resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+                    resolved_sdir = resolve_shifts_dir_fn(
+                        ws_root=repo_root_hint,
+                        explicit_shifts_dir=effective_shifts_dir or None,
+                    )
                 except Exception:
                     resolved_sdir = None
             except Exception:
@@ -891,8 +906,8 @@ def retire_conversation_tree(
                 _stamp_retired_shift_cards(
                     desc_cid,
                     archived=bool(archive),
-                    shifts_dir=shifts_dir,
-                    repo_root=repo_root,
+                    shifts_dir=effective_shifts_dir or (str(resolved_sdir) if resolved_sdir else ""),
+                    repo_root=effective_repo_root,
                     manifest_path=manifest_path,
                     now_utc=ts,
                     retired_by=retired_by,
@@ -908,8 +923,8 @@ def retire_conversation_tree(
             d_cards = _stamp_retired_shift_cards(
                 desc_cid,
                 archived=bool(d_rec["archived"]),
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
+                shifts_dir=effective_shifts_dir or (str(resolved_sdir) if resolved_sdir else ""),
+                repo_root=effective_repo_root,
                 manifest_path=manifest_path,
                 now_utc=ts,
                 retired_by=retired_by,
@@ -945,8 +960,8 @@ def retire_conversation_tree(
     cards_updated = _stamp_retired_shift_cards(
         root_cid,
         archived=bool(root_rec["archived"]),
-        shifts_dir=shifts_dir,
-        repo_root=repo_root,
+        shifts_dir=effective_shifts_dir,
+        repo_root=effective_repo_root,
         manifest_path=manifest_path,
         now_utc=ts,
         retired_by=retired_by,
@@ -1704,10 +1719,8 @@ def _run_closeout_worktree_gc_dry_run(repo_root: str | pathlib.Path | None) -> d
     if os.environ.get("FRACTALPUS_DISABLE_AUTO_WT_GC", "").strip() == "1":
         return {"skipped": True, "reason": "FRACTALPUS_DISABLE_AUTO_WT_GC=1", "dry_run": True}
     try:
-        try:
-            from fractalpus.worktree_ops import gc_worktrees
-        except ImportError:
-            gc_worktrees = _load_fractalpus_module("worktree_ops").gc_worktrees
+        from fractalpus.worktree_ops import gc_worktrees
+
         raw = gc_worktrees(repo_root=repo_root, dry_run=True, apply=False)
         if not isinstance(raw, Mapping):
             return {

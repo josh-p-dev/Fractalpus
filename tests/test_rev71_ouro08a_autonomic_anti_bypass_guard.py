@@ -257,7 +257,7 @@ def test_scenario2_certified_native_allow_denies_on_disk_and_inline_python(
     ("organ_import", "expected_fragment"),
     [
         ("from fractalpus.humanizer import run\n", "fractalpus "),
-        ("import fractalpus.metabolic\n", "fractalpus "),
+        ("import fractalpus.podcast\n", "fractalpus "),
         ("from fractalpus.crystallizer import crystallize\n", "fractalpus compose"),
         ("from fractalpus.jev_craft import score_item\n", "fractalpus jev-craft"),
     ],

@@ -535,3 +535,237 @@ def test_class_adding_init_with_posonly_self_hazards_callers() -> None:
     assert res.merged_source is None
     assert any("call_graph_hazard" in c and "F" in c for c in res.conflicts)
 
+
+# ---------------------------------------------------------------------------
+# Astra Peer-Review Rework Regression Tests (all 6 findings, both orientations)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_1_module_execution_order_preserved(swap: bool) -> None:
+    base = (
+        "def f() -> int:\n"
+        "    return 1\n"
+        "\n"
+        "def g() -> int:\n"
+        "    return 2\n"
+        "\n"
+        "RESULT = f()\n"
+    )
+    ours = base.replace("return 1", "return 10")
+    theirs = base.replace("return 2", "return 20")
+    left, right = (theirs, ours) if swap else (ours, theirs)
+
+    res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+    assert res.merged is True
+    assert res.merged_source is not None
+    assert res.merged_source.index("def f") < res.merged_source.index("RESULT = f()")
+    ns = _exec_module(res.merged_source)
+    assert ns["RESULT"] == 10
+    assert ns["g"]() == 20
+
+    # Also test interleaved var -> def -> var order: A = 1; def f(): return A; B = f()
+    base2 = (
+        "A = 1\n"
+        "\n"
+        "def f() -> int:\n"
+        "    return A\n"
+        "\n"
+        "B = f()\n"
+    )
+    ours2 = base2.replace("A = 1", "A = 5")
+    theirs2 = base2.replace("return A", "return A * 2")
+    l2, r2 = (theirs2, ours2) if swap else (ours2, theirs2)
+    res2 = semantic_ast_merge_python(base2, l2, r2, emit_telemetry=False)
+    assert res2.merged is True
+    assert res2.merged_source is not None
+    assert res2.merged_source.index("A = 5") < res2.merged_source.index("def f") < res2.merged_source.index("B = f()")
+    ns2 = _exec_module(res2.merged_source)
+    assert ns2["A"] == 5
+    assert ns2["B"] == 10
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_2_same_name_additions_across_categories_fail_closed(swap: bool) -> None:
+    # import vs var
+    base = ""
+    ours = "from math import sqrt\n\ndef root() -> float:\n    return sqrt(4)\n"
+    theirs = "sqrt = 0\n"
+    left, right = (theirs, ours) if swap else (ours, theirs)
+    res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+    assert res.merged is False
+    assert res.merged_source is None
+    assert any("cross_category_collision" in c and "sqrt" in c for c in res.conflicts)
+
+    # def vs var
+    ours_def = "def foo() -> int:\n    return 1\n"
+    theirs_var = "foo = 1\n"
+    l2, r2 = (theirs_var, ours_def) if swap else (ours_def, theirs_var)
+    res2 = semantic_ast_merge_python("", l2, r2, emit_telemetry=False)
+    assert res2.merged is False
+    assert any("cross_category_collision" in c and "foo" in c for c in res2.conflicts)
+
+    # class vs import
+    ours_cls = "class Bar:\n    pass\n"
+    theirs_imp = "import os as Bar\n"
+    l3, r3 = (theirs_imp, ours_cls) if swap else (ours_cls, theirs_imp)
+    res3 = semantic_ast_merge_python("", l3, r3, emit_telemetry=False)
+    assert res3.merged is False
+    assert any("cross_category_collision" in c and "Bar" in c for c in res3.conflicts)
+
+    # Compatible bare dotted imports still merge cleanly.
+    ours_dot = "import urllib.parse\n"
+    theirs_dot = "import urllib.request\n"
+    l4, r4 = (theirs_dot, ours_dot) if swap else (ours_dot, theirs_dot)
+    res4 = semantic_ast_merge_python("", l4, r4, emit_telemetry=False)
+    assert res4.merged is True
+    assert res4.merged_source is not None
+    assert "import urllib.parse" in res4.merged_source
+    assert "import urllib.request" in res4.merged_source
+    _exec_module(res4.merged_source)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_3_deleted_globals_hazard_detection(swap: bool) -> None:
+    # Deleted global variable referenced by added function.
+    base = "RATE = 1\n\ndef other() -> int:\n    return 1\n"
+    ours_del = "def other() -> int:\n    return 1\n"
+    theirs_use = base + "\ndef cost() -> int:\n    return RATE\n"
+    left, right = (theirs_use, ours_del) if swap else (ours_del, theirs_use)
+    res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+    assert res.merged is False
+    assert res.merged_source is None
+    assert any("call_graph_hazard" in c and "RATE" in c for c in res.conflicts)
+
+    # Deleted import referenced by added function.
+    base_imp = "from math import sqrt\n\ndef other() -> int:\n    return 1\n"
+    ours_del_imp = "def other() -> int:\n    return 1\n"
+    theirs_use_imp = base_imp + "\ndef root() -> float:\n    return sqrt(4)\n"
+    l2, r2 = (theirs_use_imp, ours_del_imp) if swap else (ours_del_imp, theirs_use_imp)
+    res2 = semantic_ast_merge_python(base_imp, l2, r2, emit_telemetry=False)
+    assert res2.merged is False
+    assert any("call_graph_hazard" in c and "sqrt" in c for c in res2.conflicts)
+
+    # Deleted global while other side edits unrelated function still merges.
+    theirs_unrelated = base.replace("return 1", "return 2")
+    l3, r3 = (theirs_unrelated, ours_del) if swap else (ours_del, theirs_unrelated)
+    res3 = semantic_ast_merge_python(base, l3, r3, emit_telemetry=False)
+    assert res3.merged is True
+    assert res3.merged_source is not None
+    ns3 = _exec_module(res3.merged_source)
+    assert "RATE" not in ns3
+    assert ns3["other"]() == 2
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_4_breaking_class_method_signatures(swap: bool) -> None:
+    base = (
+        "class C:\n"
+        "    def run(self) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "def other() -> int:\n"
+        "    return 0\n"
+    )
+    theirs_use = base + "\ndef use() -> int:\n    return C().run()\n"
+    theirs_other = base.replace("return 0", "return 1")
+
+    breaking_variants = [
+        # Required param added
+        base.replace("def run(self) -> int:\n        return 1", "def run(self, x: int) -> int:\n        return x"),
+        # Method deleted
+        "class C:\n    pass\n\ndef other() -> int:\n    return 0\n",
+        # Async change
+        base.replace("def run(self)", "async def run(self)"),
+        # Posonly self + required param
+        base.replace("def run(self) -> int:\n        return 1", "def run(self, /, x: int) -> int:\n        return x"),
+    ]
+    for ours_break in breaking_variants:
+        left, right = (theirs_use, ours_break) if swap else (ours_break, theirs_use)
+        res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+        assert res.merged is False
+        assert res.merged_source is None
+        assert any("call_graph_hazard" in c and "C" in c for c in res.conflicts)
+
+    # @staticmethod signature change
+    base_sm = (
+        "class C:\n"
+        "    @staticmethod\n"
+        "    def run(a: int) -> int:\n"
+        "        return a\n"
+    )
+    ours_sm = base_sm.replace("def run(a: int)", "def run(a: int, b: int)")
+    theirs_sm = base_sm + "\ndef use() -> int:\n    return C.run(1)\n"
+    l_sm, r_sm = (theirs_sm, ours_sm) if swap else (ours_sm, theirs_sm)
+    res_sm = semantic_ast_merge_python(base_sm, l_sm, r_sm, emit_telemetry=False)
+    assert res_sm.merged is False
+    assert any("call_graph_hazard" in c and "C" in c for c in res_sm.conflicts)
+
+    # Unrelated edit merges cleanly.
+    l_ok, r_ok = (theirs_other, breaking_variants[0]) if swap else (breaking_variants[0], theirs_other)
+    res_ok = semantic_ast_merge_python(base, l_ok, r_ok, emit_telemetry=False)
+    assert res_ok.merged is True
+    assert res_ok.merged_source is not None
+    ns_ok = _exec_module(res_ok.merged_source)
+    assert ns_ok["other"]() == 1
+    assert ns_ok["C"]().run(7) == 7
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_5_shared_line_statements_fail_closed(swap: bool) -> None:
+    base = (
+        "events = []\n"
+        "events.append(1); events.append(2)\n"
+        "\n"
+        "def f() -> int:\n"
+        "    return 1\n"
+        "\n"
+        "def g() -> int:\n"
+        "    return 2\n"
+    )
+    ours = base.replace("return 1", "return 10")
+    theirs = base.replace("return 2", "return 20")
+    left, right = (theirs, ours) if swap else (ours, theirs)
+
+    res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+    assert res.merged is False
+    assert res.merged_source is None
+    assert any("shared_line_statements" in c for c in res.conflicts)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_regression_6_dunder_all_container_3way_merge(swap: bool) -> None:
+    # tuple -> list + .append('b') on one side, unrelated constant edit on other.
+    base = (
+        "__all__ = ('a',)\n"
+        "VALUE = 1\n"
+    )
+    ours = (
+        "__all__ = ['a']\n"
+        "__all__.append('b')\n"
+        "VALUE = 1\n"
+    )
+    theirs = (
+        "__all__ = ('a',)\n"
+        "VALUE = 2\n"
+    )
+    left, right = (theirs, ours) if swap else (ours, theirs)
+    res = semantic_ast_merge_python(base, left, right, emit_telemetry=False)
+    assert res.merged is True
+    assert res.merged_source is not None
+    ns = _exec_module(res.merged_source)
+    assert isinstance(ns["__all__"], list)
+    assert ns["__all__"] == ["a", "b"]
+    assert ns["VALUE"] == 2
+
+    # tuple -> list on one side, adding entry 'c' on the other -> ['a', 'c'] (list!).
+    ours_list = "__all__ = ['a']\n"
+    theirs_add = "__all__ = ('a', 'c')\n"
+    l2, r2 = (theirs_add, ours_list) if swap else (ours_list, theirs_add)
+    res2 = semantic_ast_merge_python("__all__ = ('a',)\n", l2, r2, emit_telemetry=False)
+    assert res2.merged is True
+    assert res2.merged_source is not None
+    ns2 = _exec_module(res2.merged_source)
+    assert isinstance(ns2["__all__"], list)
+    assert ns2["__all__"] == ["a", "c"]
+

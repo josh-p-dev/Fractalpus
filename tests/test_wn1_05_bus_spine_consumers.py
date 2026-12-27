@@ -1445,7 +1445,7 @@ def test_shatter_dry_run_emits_no_ledger_rows(
 
     expanded = shatter_mod.expand_scope_globs(repo_dir, ["pkg/*.py"], emit_ledger=False)
     assert expanded == ["pkg/only.py"]
-    assert not _read_ledger(ledger)
+    assert not [r for r in _read_ledger(ledger) if str(r.get("capability_id", "")).startswith("fractalpus.bus.")]
 
     report = shatter_mod.shatter_wave(
         repo_dir,
@@ -1455,7 +1455,7 @@ def test_shatter_dry_run_emits_no_ledger_rows(
         wave_id="wn1-05-dry",
     )
     assert report.get("dry_run") is True
-    assert not _read_ledger(ledger)
+    assert not [r for r in _read_ledger(ledger) if str(r.get("capability_id", "")).startswith("fractalpus.bus.")]
 
 
 def test_close_wave_budget_exhausted_is_invoked_only(

@@ -1,0 +1,7 @@
+Package {
+    name: "fractalpus_podcast"
+    version: "0.1.0"
+    entry: "fractalpus_podcast.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+}

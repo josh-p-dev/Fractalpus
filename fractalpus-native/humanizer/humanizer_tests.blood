@@ -1,0 +1,83 @@
+namespace fractalpus_humanizer
+
+test "lexicon has at least 35 engineering jargon terms" {
+    let lex = jargon_lexicon()
+    assert(lex.len() >= 35u64)
+}
+
+test "score_text detects jargon and computes density and clarity" {
+    let sample = "Our hermetic telemetry daemon enforces fail-closed attestation and idempotent reconciliation."
+    let report = score_text(sample)
+    assert(report.ok)
+    assert(report.jargon_count == 7u64)
+    assert(report.word_count >= 10u64)
+    assert(report.jargon_density > 0.0)
+    assert(report.human_clarity_score < 100.0)
+    assert(report.flagged_terms.len() == 7u64)
+    assert(report.plain_replacements.len() == 7u64)
+}
+
+test "translate_text reduces jargon count and raises clarity" {
+    let sample = "The stigmergic orchestration substrate uses deterministic serialization and conformal provenance."
+    let report = translate_text(sample, "kitchen", "executive_plain")
+    assert(report.ok)
+    assert(report.original_jargon_count >= 6u64)
+    assert(report.translated_jargon_count == 0u64)
+    assert(report.clarity_after > report.clarity_before)
+    assert(std.text.contains(report.translated_text, "trail-guided"))
+    assert(std.text.contains(report.translated_text, "team coordination"))
+}
+
+test "metaphor frames cover all 12 core subsystems across all 3 metaphors" {
+    let k = build_metaphor_frame("kitchen")
+    assert(k.ok)
+    assert(k.metaphor == "kitchen")
+    assert(k.mappings.len() == 12u64)
+
+    let p = build_metaphor_frame("pit_crew")
+    assert(p.ok)
+    assert(p.metaphor == "pit_crew")
+    assert(p.mappings.len() == 12u64)
+
+    let o = build_metaphor_frame("organism")
+    assert(o.ok)
+    assert(o.metaphor == "organism")
+    assert(o.mappings.len() == 12u64)
+}
+
+test "dialogue builder converts markdown into two-host DialogueScriptV1" {
+    let md = "## Architecture\n- Hermetic telemetry keeps latency low.\n- Fail-closed attestation prevents split-brain.\n"
+    let script = build_dialogue(md, "Maya,Leo", "kitchen")
+    assert(script.ok)
+    assert(script.schema == "DialogueScriptV1")
+    assert(script.hosts.len() == 2u64)
+    assert(script.hosts[0u64] == "Maya")
+    assert(script.hosts[1u64] == "Leo")
+    assert(script.chapters.len() >= 2u64)
+    assert(script.turns.len() >= 6u64)
+}
+
+test "cli run_cli_args handles version, health, score, translate, metaphor, dialogue, and stdin" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
+        let c_ver = run_cli_args(["--version", "--json"])
+        assert(c_ver == 0u8)
+        let c_health = run_cli_args(["health"])
+        assert(c_health == 0u8)
+        let c_score = run_cli_args(["score", "--text", "Hermetic telemetry daemon.", "--json"])
+        assert(c_score == 0u8)
+        let c_tr = run_cli_args(["translate", "--text", "Hermetic telemetry daemon.", "--style", "executive_plain"])
+        assert(c_tr == 0u8)
+        let c_meta = run_cli_args(["metaphor", "--metaphor", "pit_crew", "--json"])
+        assert(c_meta == 0u8)
+        let c_dlg = run_cli_args(["dialogue", "--text", "## Intro\n- Idempotent worktree.\n", "--json"])
+        assert(c_dlg == 0u8)
+        let c_bad = run_cli_args(["nonexistent_cmd"])
+        assert(c_bad == 2u8)
+
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert(std.text.contains(out, "\"crate\":\"humanizer\""))
+        assert(std.text.contains(out, "\"MetaphorFrameV1\""))
+        assert(std.text.contains(out, "\"DialogueScriptV1\""))
+        assert(std.text.contains(out, "Self-contained live health signals background helper."))
+    }
+}

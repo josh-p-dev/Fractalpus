@@ -1,0 +1,90 @@
+namespace fractalpus_podcast
+
+test "build_podcast_plan defaults produce 2700s min, 3000s target, 7400 words, 9 chapters" {
+    let plan = build_podcast_plan(45u64, 148u64, 9u64, 5u64)
+    assert(plan.ok)
+    assert(plan.min_duration_seconds == 2700u64)
+    assert(plan.target_duration_seconds == 3000u64)
+    assert(plan.target_total_words == 7400u64)
+    assert(plan.chapter_count == 9u64)
+    assert(plan.chapters.len() == 9u64)
+    let sum_words: u64 = 0u64
+    for i in 0u64..plan.chapters.len() {
+        sum_words = sum_words + plan.chapters[i].target_words
+    }
+    assert(sum_words == 7400u64)
+}
+
+test "sanitize_spoken_text strips code artifacts, git SHAs, links, backticks, stars, and pipes" {
+    let raw = "Check [the docs](https://example.com) for `b43d05ac` and **bold** | col | text!"
+    let clean = sanitize_spoken_text(raw)
+    assert(std.text.contains(clean, "the docs"))
+    assert(!std.text.contains(clean, "https://example.com"))
+    assert(!std.text.contains(clean, "b43d05ac"))
+    assert(!std.text.contains(clean, "`"))
+    assert(!std.text.contains(clean, "*"))
+    assert(!std.text.contains(clean, "|"))
+}
+
+test "compile_cuesheet parses markdown, splits long turns, and assigns voices and pauses" {
+    let md = "## Chapter 1: Intro\n**Maya:** Welcome to the show! We are testing `compile-cues` with commit b43d05ac.\n```rust\nfn ignored() {}\n```\n**Leo:** First sentence is here. Second sentence is also here. Third sentence pushes past the short chunk limit so it splits cleanly.\n## Chapter 2: Deep Dive\nMaya: Back to Maya with a fresh chapter!\n"
+    let cues = compile_cuesheet(md, 1u64, 148u64, "af_heart,am_michael", 70u64)
+    assert(cues.ok)
+    assert(cues.chapter_count == 2u64)
+    assert(cues.segment_count >= 4u64)
+    assert(cues.segments[0u64].voice == "af_heart")
+    assert(cues.segments[1u64].voice == "am_michael")
+    for i in 0u64..cues.segments.len() {
+        assert(!std.text.contains(cues.segments[i].text, "fn ignored"))
+        assert(!std.text.contains(cues.segments[i].text, "b43d05ac"))
+        assert(cues.segments[i].text.len() <= 75u64)
+    }
+}
+
+test "compile_cuesheet parses DialogueScriptV1 JSON" {
+    let dlg = "{\"ok\":true,\"schema\":\"DialogueScriptV1\",\"hosts\":[\"Maya\",\"Leo\"],\"turns\":[{\"speaker\":\"Maya\",\"text\":\"Hello listeners!\",\"beat\":\"intro\",\"pause_ms_after\":520},{\"speaker\":\"Leo\",\"text\":\"Great to be here.\",\"beat\":\"banter\",\"pause_ms_after\":520}]}"
+    let cues = compile_cuesheet(dlg, 1u64, 148u64, "af_heart,am_michael", 420u64)
+    assert(cues.ok)
+    assert(cues.segment_count == 2u64)
+    assert(cues.segments[0u64].voice == "af_heart")
+    assert(cues.segments[1u64].voice == "am_michael")
+}
+
+test "verify_audio_manifest is fail-closed on short duration, missing segments, zero segments, and bad JSON" {
+    let ok_m = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0}", 45u64)
+    assert(ok_m.ok)
+
+    let short_m = verify_audio_manifest("{\"actual_duration_seconds\":1200,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0}", 45u64)
+    assert(!short_m.ok)
+    assert(short_m.reason == "duration_below_minimum")
+
+    let miss_m = verify_audio_manifest("{\"actual_duration_seconds\":3000,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":2}", 45u64)
+    assert(!miss_m.ok)
+    assert(miss_m.reason == "missing_segments")
+
+    let zero_m = verify_audio_manifest("{\"actual_duration_seconds\":3000,\"min_required_seconds\":2700,\"segment_count\":0,\"missing_segments\":0}", 45u64)
+    assert(!zero_m.ok)
+    assert(zero_m.reason == "zero_segments")
+
+    let bad_m = verify_audio_manifest("{not valid json", 45u64)
+    assert(!bad_m.ok)
+    assert(bad_m.reason == "invalid_json")
+}
+
+test "cli run_cli_args handles version, health, plan, compile-cues, and fail-closed verify" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
+        assert(run_cli_args(["--version", "--json"]) == 0u8)
+        assert(run_cli_args(["health"]) == 0u8)
+        assert(run_cli_args(["plan", "--json"]) == 0u8)
+
+        std.sys.Stdio.Capture.feed_text("{\"actual_duration_seconds\":100,\"min_required_seconds\":2700,\"segment_count\":10,\"missing_segments\":0}")
+        assert(run_cli_args(["verify", "--json"]) == 1u8)
+
+        assert(run_cli_args(["unknown_cmd"]) == 2u8)
+
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert(std.text.contains(out, "\"crate\":\"podcast\""))
+        assert(std.text.contains(out, "\"PodcastPlanV1\""))
+        assert(std.text.contains(out, "\"duration_below_minimum\""))
+    }
+}

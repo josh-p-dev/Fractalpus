@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,9 @@ _MAX_CONSECUTIVE_FAILURES = 3
 _PYTHON_BASELINE_MS = 120.0
 _CAPABILITY_ID = "native_blood.hooks"
 _TARGET_NAME = "hooks"
+_PROVENANCE_LIVE = "live_execution"
 _MANIFEST_FILENAME = "fractalpus-native-SHA256SUMS.txt"
+_ALT_MANIFEST_FILENAME = "SHA256SUMS.txt"
 
 _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
@@ -822,9 +825,10 @@ def _append_ledger_events(
     *,
     phase: str,
     outcome_stage: str,
-    provenance: dict[str, Any],
+    details: dict[str, Any] | None = None,
+    provenance: str | dict[str, Any] = _PROVENANCE_LIVE,
 ) -> None:
-    """Append `invoked` + outcome records matching capability_discovery ledger schema."""
+    """Append `invoked` + outcome records with canonical string provenance."""
     try:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         exec_id = f"exec_{uuid.uuid4().hex[:16]}"
@@ -832,48 +836,42 @@ def _append_ledger_events(
         outcome_id = f"evt_{uuid.uuid4().hex[:16]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         used_native = outcome_stage == "effective"
+        prov_str = (
+            provenance.strip()
+            if isinstance(provenance, str) and provenance.strip()
+            else _PROVENANCE_LIVE
+        )
+        invoked_detail = {"target": _TARGET_NAME, "phase": phase, "used_native": used_native}
+        outcome_detail: dict[str, Any] = dict(invoked_detail)
+        if isinstance(provenance, dict):
+            outcome_detail.update(provenance)
+        if details:
+            outcome_detail.update(details)
+        outcome_detail["used_native"] = used_native
 
-        invoked_detail = {
-            "target": _TARGET_NAME,
-            "phase": phase,
-            "used_native": used_native,
-        }
-        invoked_rec = {
-            "schema_version": "1.0",
-            "event_id": invoked_id,
-            "execution_id": exec_id,
-            "parent_event_id": None,
-            "capability_id": _CAPABILITY_ID,
-            "stage": "invoked",
-            "state": "invoked",
-            "detail": dict(invoked_detail),
-            "provenance": dict(invoked_detail),
-            "timestamp": now_iso,
-        }
-        outcome_prov = {
-            "target": _TARGET_NAME,
-            "phase": phase,
-            "used_native": used_native,
-        }
-        outcome_prov.update(provenance)
-        outcome_prov["used_native"] = used_native
-        outcome_rec = {
-            "schema_version": "1.0",
-            "event_id": outcome_id,
-            "execution_id": exec_id,
-            "parent_event_id": invoked_id,
-            "capability_id": _CAPABILITY_ID,
-            "stage": outcome_stage,
-            "state": outcome_stage,
-            "detail": dict(outcome_prov),
-            "provenance": dict(outcome_prov),
-            "timestamp": now_iso,
-        }
+        def _rec(event_id: str, parent_id: str | None, stage: str, det: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "schema_version": "1.0",
+                "event_id": event_id,
+                "execution_id": exec_id,
+                "parent_event_id": parent_id,
+                "capability_id": _CAPABILITY_ID,
+                "kind": "native_blood",
+                "stage": stage,
+                "state": stage,
+                "used_native": used_native,
+                "provenance": prov_str,
+                "detail": dict(det),
+                "details": dict(det),
+                "metadata": dict(det),
+                "timestamp": now_iso,
+                "timestamp_utc": now_iso,
+            }
+
+        invoked_rec = _rec(invoked_id, None, "invoked", invoked_detail)
+        outcome_rec = _rec(outcome_id, invoked_id, outcome_stage, outcome_detail)
         blob = (
-            json.dumps(invoked_rec, sort_keys=True)
-            + "\n"
-            + json.dumps(outcome_rec, sort_keys=True)
-            + "\n"
+            json.dumps(invoked_rec, sort_keys=True) + "\n" + json.dumps(outcome_rec, sort_keys=True) + "\n"
         ).encode("utf-8")
         with open(ledger_path, "ab") as fh:
             fh.write(blob)
@@ -906,33 +904,13 @@ def _binary_candidates() -> tuple[str, ...]:
     )
 
 
-def _resolve_native_binary(cli_native_bin: str | None) -> Path | None:
-    if cli_native_bin is not None:
-        cleaned = cli_native_bin.strip()
-        if not cleaned:
-            return None
-        candidate = Path(cleaned).expanduser()
-        return candidate if candidate.is_file() else None
-
-    env_bin = os.environ.get("FRACTALPUS_NATIVE_HOOKS_BIN", "").strip()
-    if env_bin:
-        candidate = Path(env_bin).expanduser()
-        return candidate if candidate.is_file() else None
-
-    env_dir = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
-    if env_dir:
-        base_dir = Path(env_dir).expanduser()
-    else:
-        base_dir = Path.home() / ".config" / "fractalpus" / "bin"
-
+def _find_binary_in_dir(base_dir: Path, names: tuple[str, ...]) -> Path | None:
     if not base_dir.is_dir():
         return None
-
-    names = _binary_candidates()
     version_dirs: list[tuple[tuple[int, tuple[int, ...], str], Path]] = []
     try:
         for entry in base_dir.iterdir():
-            if not entry.is_dir():
+            if not entry.is_dir() or entry.name.startswith("."):
                 continue
             for bin_name in names:
                 cand = entry / bin_name
@@ -941,15 +919,38 @@ def _resolve_native_binary(cli_native_bin: str | None) -> Path | None:
                     break
     except OSError:
         return None
-
     if version_dirs:
         version_dirs.sort(key=lambda item: item[0], reverse=True)
         return version_dirs[0][1]
+    return next((base_dir / n for n in names if (base_dir / n).is_file()), None)
 
+
+def _resolve_native_binary(cli_native_bin: str | None, *, repo_root: Path | None = None) -> Path | None:
+    if cli_native_bin is not None:
+        cleaned = cli_native_bin.strip()
+        cand = Path(cleaned).expanduser() if cleaned else None
+        return cand if cand is not None and cand.is_file() else None
+    env_bin = os.environ.get("FRACTALPUS_NATIVE_HOOKS_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin).expanduser()
+        return cand if cand.is_file() else None
+    names = _binary_candidates()
+    env_dir = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+    if env_dir:
+        return _find_binary_in_dir(Path(env_dir).expanduser(), names)
+    plugin_root = _HOOKS_DIR.parent
+    search_dirs = [Path.home() / ".config" / "fractalpus" / "bin"]
+    if repo_root is not None:
+        search_dirs.extend((repo_root / ".ops" / "native_bin", repo_root / ".ops" / "native"))
+    search_dirs.extend((plugin_root / ".ops" / "native_bin", plugin_root / ".ops" / "native", plugin_root / "bin"))
+    for base_dir in dict.fromkeys(search_dirs):
+        hit = _find_binary_in_dir(base_dir, names)
+        if hit is not None:
+            return hit
     for bin_name in names:
-        direct = base_dir / bin_name
-        if direct.is_file():
-            return direct
+        which_hit = shutil.which(bin_name)
+        if which_hit and Path(which_hit).is_file():
+            return Path(which_hit).resolve()
     return None
 
 
@@ -1003,11 +1004,16 @@ def _verify_native_binary_sha256(
     cli_sha256sums: str | None,
 ) -> tuple[bool, str | None, str | None]:
     """Return (ok, actual_sha256, failure_detail)."""
-    manifest_path = (
-        Path(cli_sha256sums.strip()).expanduser()
-        if cli_sha256sums and cli_sha256sums.strip()
-        else native_bin.parent / _MANIFEST_FILENAME
-    )
+    if cli_sha256sums and cli_sha256sums.strip():
+        manifest_path = Path(cli_sha256sums.strip()).expanduser()
+    else:
+        primary_manifest = native_bin.parent / _MANIFEST_FILENAME
+        alt_manifest = native_bin.parent / _ALT_MANIFEST_FILENAME
+        manifest_path = (
+            primary_manifest
+            if primary_manifest.is_file() or not alt_manifest.is_file()
+            else alt_manifest
+        )
     entries, parse_err = _parse_sha256sums(manifest_path)
     if entries is None:
         return False, None, parse_err or "manifest_invalid"
@@ -1254,6 +1260,46 @@ def _run_python_fallback(phase: str, raw_stdin_bytes: bytes) -> dict[str, Any]:
     raise ValueError(f"Unsupported hook phase: {phase!r}")
 
 
+def _run_bucket_a_safety_check(
+    phase: str,
+    parsed_in: dict[str, Any],
+    *,
+    is_codex_or_claude: bool,
+) -> dict[str, Any] | None:
+    """Verify Bucket-A Python safety parity before forwarding any native ALLOW.
+
+    Returns a fail-closed deny response dict if Python Bucket-A safety denies or
+    errors, or ``None`` when Bucket-A safety permits the call.
+    """
+    if phase not in ("pre-tool-use", "safety"):
+        return None
+    try:
+        env = _load_sibling_module("_hook_envelope")
+        safety_mod = _load_sibling_module("guard_universal_safety")
+        event = env.parse_hook_event(parsed_in, default_event=env.EventType.PRE_TOOL_USE)
+        res = safety_mod._evaluate_hook_event(event)
+        if not isinstance(res, dict):
+            return env.format_hook_response(
+                decision="deny",
+                reason="[NATIVE-HOOK-SHIM] FAIL-CLOSED: invalid Bucket-A safety result.",
+                harness=event.harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        if str(res.get("decision") or "").strip().lower() == "deny":
+            return env.format_hook_response(
+                decision="deny",
+                reason=str(res.get("reason") or "Blocked by universal safety guard."),
+                harness=event.harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        return None
+    except Exception as exc:
+        return _catastrophic_deny(
+            f"Bucket-A safety check error ({type(exc).__name__}: {exc})",
+            is_codex_or_claude=is_codex_or_claude,
+        )
+
+
 def _fallback_and_emit(
     phase: str,
     raw_stdin_bytes: bytes,
@@ -1261,16 +1307,19 @@ def _fallback_and_emit(
     ledger_path: Path,
     fallback_reason: str,
     is_codex_or_claude: bool,
+    extra_details: dict[str, Any] | None = None,
     extra_provenance: dict[str, Any] | None = None,
 ) -> int:
-    prov: dict[str, Any] = {"fallback_reason": fallback_reason}
+    det: dict[str, Any] = {"fallback_reason": fallback_reason}
     if extra_provenance:
-        prov.update(extra_provenance)
+        det.update(extra_provenance)
+    if extra_details:
+        det.update(extra_details)
     _append_ledger_events(
         ledger_path,
         phase=phase,
         outcome_stage="degraded",
-        provenance=prov,
+        details=det,
     )
     try:
         resp = _run_python_fallback(phase, raw_stdin_bytes)
@@ -1430,7 +1479,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
             # 6. Resolve native binary.
-            native_bin = _resolve_native_binary(args.native_bin)
+            native_bin = _resolve_native_binary(args.native_bin, repo_root=repo_root)
             if native_bin is None or not native_bin.is_file():
                 if expected_sha256 is not None:
                     _trip_breaker_open(
@@ -1494,7 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
                         ledger_path=ledger_path,
                         fallback_reason="sha256_mismatch",
                         is_codex_or_claude=is_codex_or_claude,
-                        extra_provenance={
+                        extra_details={
                             "verify_detail": "sha256_mismatch",
                             "hooks_json_reverted": reverted,
                             "binary_sha256": actual_sha256,
@@ -1519,7 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
                             ledger_path=ledger_path,
                             fallback_reason="sha256_mismatch",
                             is_codex_or_claude=is_codex_or_claude,
-                            extra_provenance={
+                            extra_details={
                                 "verify_detail": verify_err or "sha256_mismatch",
                                 "hooks_json_reverted": reverted,
                                 "binary_sha256": manifest_sha256 or actual_sha256,
@@ -1546,12 +1595,41 @@ def main(argv: list[str] | None = None) -> int:
                         ledger_path=ledger_path,
                         fallback_reason="sha256_tamper",
                         is_codex_or_claude=is_codex_or_claude,
-                        extra_provenance={
+                        extra_details={
                             "verify_detail": verify_err or "sha256_tamper",
                             "hooks_json_reverted": reverted,
                             "binary_sha256": actual_sha256,
                         },
                     )
+
+            # Bucket-A fail-closed pre-check BEFORE spawning native binary so Python denies
+            # NEVER bypass Bucket-A safety AND NEVER let native consume/discard urgent inbox files.
+            if phase in ("pre-tool-use", "safety"):
+                parsed_in = json.loads(stdin_text, parse_constant=_reject_json_constant)
+                if isinstance(parsed_in, dict):
+                    bucket_a_deny = _run_bucket_a_safety_check(
+                        phase,
+                        parsed_in,
+                        is_codex_or_claude=is_codex_or_claude,
+                    )
+                    if isinstance(bucket_a_deny, dict) and _is_deny_response(bucket_a_deny):
+                        probe_completed = True
+                        if acquired_probe:
+                            _record_breaker_success(breaker_path)
+                        _emit_json_obj(bucket_a_deny)
+                        _append_ledger_events(
+                            ledger_path,
+                            phase=phase,
+                            outcome_stage="degraded",
+                            details={
+                                "fallback_reason": "bucket_a_precheck_deny",
+                                "bucket_a_safety_override": True,
+                                "python_baseline_ms": _PYTHON_BASELINE_MS,
+                                "saved_ms": 0.0,
+                                "binary_sha256": actual_sha256,
+                            },
+                        )
+                        return 0
 
             # 8. Binary verified — spawn native binary.
             t0 = time.perf_counter()
@@ -1574,7 +1652,7 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=ledger_path,
                     fallback_reason="native_timeout",
                     is_codex_or_claude=is_codex_or_claude,
-                    extra_provenance={"binary_sha256": actual_sha256},
+                    extra_details={"binary_sha256": actual_sha256},
                 )
             except OSError as exc:
                 _record_breaker_failure(breaker_path, reason="native_spawn_error")
@@ -1585,7 +1663,7 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=ledger_path,
                     fallback_reason="native_spawn_error",
                     is_codex_or_claude=is_codex_or_claude,
-                    extra_provenance={
+                    extra_details={
                         "binary_sha256": actual_sha256,
                         "error": f"{type(exc).__name__}",
                     },
@@ -1602,7 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=ledger_path,
                     fallback_reason="native_exit_error",
                     is_codex_or_claude=is_codex_or_claude,
-                    extra_provenance={
+                    extra_details={
                         "binary_sha256": actual_sha256,
                         "returncode": proc.returncode,
                         "native_ms": native_ms,
@@ -1621,7 +1699,7 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=ledger_path,
                     fallback_reason="native_invalid_json",
                     is_codex_or_claude=is_codex_or_claude,
-                    extra_provenance={
+                    extra_details={
                         "binary_sha256": actual_sha256,
                         "native_ms": native_ms,
                     },
@@ -1636,16 +1714,17 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=ledger_path,
                     fallback_reason="native_invalid_json",
                     is_codex_or_claude=is_codex_or_claude,
-                    extra_provenance={
+                    extra_details={
                         "binary_sha256": actual_sha256,
                         "native_ms": native_ms,
                     },
                 )
 
-            # Native binary succeeded (exit 0 + valid JSON dict).
+            saved_ms = round(_PYTHON_BASELINE_MS - native_ms, 3)
+
+            # Native binary succeeded (exit 0 + valid JSON dict + Bucket-A deny parity preserved).
             _record_breaker_success(breaker_path)
             probe_completed = True
-            saved_ms = round(max(0.0, _PYTHON_BASELINE_MS - native_ms), 3)
 
             # P0-7: Enforce RED-zone shift staleness gate before forwarding any native allow.
             if phase == "pre-tool-use" and not _is_deny_response(parsed_out):
@@ -1659,7 +1738,7 @@ def main(argv: list[str] | None = None) -> int:
                             ledger_path,
                             phase=phase,
                             outcome_stage="effective",
-                            provenance={
+                            details={
                                 "native_ms": native_ms,
                                 "python_baseline_ms": _PYTHON_BASELINE_MS,
                                 "saved_ms": saved_ms,
@@ -1674,7 +1753,7 @@ def main(argv: list[str] | None = None) -> int:
                 ledger_path,
                 phase=phase,
                 outcome_stage="effective",
-                provenance={
+                details={
                     "native_ms": native_ms,
                     "python_baseline_ms": _PYTHON_BASELINE_MS,
                     "saved_ms": saved_ms,

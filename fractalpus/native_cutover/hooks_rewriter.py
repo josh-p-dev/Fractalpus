@@ -45,6 +45,7 @@ _PYTHON_FALLBACK_MARKERS_LOWER: frozenset[str] = frozenset(
 )
 
 _OWNED_NATIVE_BASENAMES: frozenset[str] = frozenset({"fractalpus-hooks", "fractalpus-native"})
+_NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".sig")
 _OWNED_SHIM_SCRIPT_RE = re.compile(r"(?:^|[/\\])native_hook_shim\.py$", re.IGNORECASE)
 _CMD_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
 _PYTHON_SAFE_FLAGS_RE = re.compile(r"^-[ISBuEsO3qv]+$")
@@ -115,11 +116,37 @@ def _quote_if_whitespace(token: str) -> str:
     return token
 
 
+def _is_unified_native_exe_name(token: str) -> bool:
+    name = _path_basename_lower(token)
+    if name in ("fractalpus-native", "fractalpus-native.exe"):
+        return True
+    if name.startswith("fractalpus-native-"):
+        if name.endswith(_NON_BINARY_SUFFIXES):
+            return False
+        if "manifest" in name or "sha256sums" in name:
+            return False
+        return True
+    return False
+
+
+def _is_legacy_hooks_exe_name(token: str) -> bool:
+    name = _path_basename_lower(token)
+    if name in ("fractalpus-hooks", "fractalpus-hooks.exe"):
+        return True
+    if name.startswith("fractalpus-hooks-"):
+        if name.endswith(_NON_BINARY_SUFFIXES):
+            return False
+        return True
+    return False
+
+
 def format_native_hook_command(native_hooks_exe: Path | str, subcommand: str) -> str:
     """Format a direct native hook executable command string."""
     raw_exe = str(native_hooks_exe) if isinstance(native_hooks_exe, Path) else native_hooks_exe
     exe = _validate_shell_safe(raw_exe, label="native_hooks_exe")
     cmd = _validate_subcommand(subcommand)
+    if _is_unified_native_exe_name(exe):
+        return f"{_quote_if_whitespace(exe)} hooks {cmd}"
     return f"{_quote_if_whitespace(exe)} {cmd}"
 
 
@@ -131,12 +158,17 @@ def format_shim_hook_command(
     native_bin: Path | str | None = None,
     expected_sha256: str | None = None,
     breaker_path: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    isolated_python: bool = False,
 ) -> str:
     """Format a Python shim hook command string."""
     cmd = _validate_subcommand(subcommand)
     py = _validate_shell_safe(python_exe, label="python_exe")
     shim = _validate_shell_safe(shim_relpath, label="shim_relpath")
-    parts = [_quote_if_whitespace(py), _quote_if_whitespace(shim), cmd]
+    parts = [_quote_if_whitespace(py)]
+    if isolated_python:
+        parts.extend(["-I", "-S", "-B"])
+    parts.extend([_quote_if_whitespace(shim), cmd])
     if native_bin is not None:
         raw_native = str(native_bin) if isinstance(native_bin, Path) else native_bin
         parts.extend(["--native-bin", _quote_if_whitespace(_validate_shell_safe(raw_native, label="native_bin"))])
@@ -145,6 +177,9 @@ def format_shim_hook_command(
     if breaker_path is not None:
         raw_breaker = str(breaker_path) if isinstance(breaker_path, Path) else breaker_path
         parts.extend(["--breaker-path", _quote_if_whitespace(_validate_shell_safe(raw_breaker, label="breaker_path"))])
+    if ledger_path is not None:
+        raw_ledger = str(ledger_path) if isinstance(ledger_path, Path) else ledger_path
+        parts.extend(["--ledger-path", _quote_if_whitespace(_validate_shell_safe(raw_ledger, label="ledger_path"))])
     return " ".join(parts)
 
 
@@ -449,7 +484,12 @@ def _is_owned_native_command(command: str) -> bool:
         return False
     if "fractalpus-session-mission" in command:
         return False
-    return _executable_basename(command) in _OWNED_NATIVE_BASENAMES
+    exe = _extract_executable(command)
+    return (
+        _executable_basename(command) in _OWNED_NATIVE_BASENAMES
+        or _is_unified_native_exe_name(exe)
+        or _is_legacy_hooks_exe_name(exe)
+    )
 
 
 def _is_owned_shim_command(command: str) -> bool:
@@ -478,6 +518,14 @@ def _is_owned_python_dispatcher_command(command: str) -> bool:
     return _path_basename_lower(script) in _PYTHON_FALLBACK_MARKERS_LOWER
 
 
+def _extract_flag_value(command: str, flag: str) -> str | None:
+    tokens = _split_command_tokens(command)
+    for idx, tok in enumerate(tokens[:-1]):
+        if tok == flag:
+            return tokens[idx + 1]
+    return None
+
+
 def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
     """Inspect ``hooks_json_path`` and classify the active hook execution mode."""
     path = Path(hooks_json_path)
@@ -486,6 +534,11 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
             "mode": "missing",
             "commands_by_section": {},
             "native_binary_paths": [],
+            "shim_binary_paths": [],
+            "native_command_count": 0,
+            "shim_command_count": 0,
+            "legacy_direct_count": 0,
+            "python_command_count": 0,
         }
 
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -494,13 +547,24 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
             "mode": "mixed",
             "commands_by_section": {},
             "native_binary_paths": [],
+            "shim_binary_paths": [],
+            "native_command_count": 0,
+            "shim_command_count": 0,
+            "legacy_direct_count": 0,
+            "python_command_count": 0,
         }
 
     commands_by_section: dict[str, list[str]] = {}
     modes_seen: set[str] = set()
     preserved_python_seen = False
     native_binary_paths: list[str] = []
+    shim_binary_paths: list[str] = []
     seen_binaries: set[str] = set()
+    seen_shim_binaries: set[str] = set()
+    native_command_count = 0
+    shim_command_count = 0
+    legacy_direct_count = 0
+    python_command_count = 0
 
     for section_name in (*NATIVE_HOOK_SECTIONS, *PRESERVED_PYTHON_HOOK_SECTIONS):
         section_obj = data.get(section_name)
@@ -515,8 +579,15 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
             if _is_owned_shim_command(cmd):
                 section_cmds.append(cmd)
                 modes_seen.add("native_shim")
+                shim_command_count += 1
+                native_command_count += 1
+                shim_bin = _extract_flag_value(cmd, "--native-bin")
+                if shim_bin and shim_bin not in seen_shim_binaries:
+                    seen_shim_binaries.add(shim_bin)
+                    shim_binary_paths.append(shim_bin)
             elif _is_owned_python_dispatcher_command(cmd):
                 section_cmds.append(cmd)
+                python_command_count += 1
                 if is_preserved:
                     preserved_python_seen = True
                 else:
@@ -524,6 +595,8 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
             elif _is_owned_native_command(cmd):
                 section_cmds.append(cmd)
                 modes_seen.add("native_direct")
+                legacy_direct_count += 1
+                native_command_count += 1
                 binary = _extract_executable(cmd)
                 if binary and binary not in seen_binaries:
                     seen_binaries.add(binary)
@@ -545,4 +618,9 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
         "mode": mode,
         "commands_by_section": commands_by_section,
         "native_binary_paths": native_binary_paths,
+        "shim_binary_paths": shim_binary_paths,
+        "native_command_count": native_command_count,
+        "shim_command_count": shim_command_count,
+        "legacy_direct_count": legacy_direct_count,
+        "python_command_count": python_command_count,
     }

@@ -8,28 +8,38 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
+import uuid
 
 from fractalpus.native_cutover.circuit_breaker import (
     CircuitState,
     NativeCircuitBreaker,
 )
 from fractalpus.native_cutover.installer import NativeBinaryInstaller
-from fractalpus.native_cutover.ledger import record_native_invocation
+from fractalpus.native_cutover.ledger import DEFAULT_PYTHON_BASELINE_MS
 from fractalpus.native_cutover.manifest import (
+    MAIN_RELEASE_SHA256SUMS_FILENAME,
     NATIVE_TARGETS,
+    SHA256SUMS_FILENAME,
     UNIFIED_BINARY_TARGET,
     UNIFIED_CRATE_DOMAINS,
+    UNIFIED_MANIFEST_FILENAME,
+    BinaryVerificationResult,
     build_domain_argv,
+    is_unified_native_binary,
     validate_oracle_target_report,
+    verify_binary_sha256,
 )
 from fractalpus.native_cutover.oracle_gate import (
     DEFAULT_E_VALUE_THRESHOLD,
@@ -38,16 +48,101 @@ from fractalpus.native_cutover.oracle_gate import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _OPT_OUT_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_PROVENANCE_LIVE = "live_execution"
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+EXTENDED_NATIVE_DOMAINS: tuple[str, ...] = ("lifecycle", "sys-ffi")
+SUPPORTED_DISPATCH_DOMAINS: tuple[str, ...] = (*UNIFIED_CRATE_DOMAINS, *EXTENDED_NATIVE_DOMAINS)
+_DOMAIN_ALIASES: dict[str, str] = {
+    "bus_comms": "bus-comms", "oracle_rsi": "oracle", "oracle-rsi": "oracle",
+    "board_ship": "board", "board-ship": "board", "octopus_brain": "octopus-brain",
+    "quality_gates": "quality-gates", "wire_mesh": "wire-mesh", "sys_ffi": "sys-ffi",
+}
+_PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 _BENIGN_HOOK_CANARY_PAYLOAD = b'{"tool_name":"Read","tool_input":{"file_path":"README.md"}}\n'
 _CANARY_FALLBACK_MARKERS = (
-    "fallback",
-    "degraded",
-    "circuit",
-    "hash_mismatch",
-    "sha256_mismatch",
-    "tamper",
-    "missing",
+    "fallback", "degraded", "circuit", "hash_mismatch", "sha256_mismatch", "tamper", "missing",
 )
+
+
+def _normalize_dispatch_domain(domain: str) -> str:
+    key = domain.strip().lower() if isinstance(domain, str) else ""
+    canonical = _DOMAIN_ALIASES.get(key, key)
+    if canonical not in SUPPORTED_DISPATCH_DOMAINS:
+        raise ValueError(f"Unsupported native domain {domain!r}; expected one of {SUPPORTED_DISPATCH_DOMAINS}")
+    return canonical
+
+
+def _is_deny_envelope(payload: Any) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    hso = payload.get("hookSpecificOutput")
+    vals = [payload.get("decision")]
+    if isinstance(hso, Mapping):
+        vals.extend((hso.get("permissionDecision"), hso.get("decision")))
+    return any(str(v or "").strip().lower() in ("deny", "block") for v in vals)
+
+
+def _unified_binary_names() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("fractalpus-native.exe", "fractalpus-native", "fractalpus-native.cmd")
+    return ("fractalpus-native", "fractalpus-native.exe")
+
+
+def emit_native_dispatch_ledger(
+    ledger_path: Path,
+    *,
+    domain: str,
+    phase: str = "runtime",
+    used_native: bool,
+    elapsed_ms: float,
+    python_baseline_ms: float | None = None,
+    binary_sha256: str = "",
+    fallback_reason: str = "",
+    execution_id: str | None = None,
+    extra_details: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append canonical `native_blood.<crate>` events with string provenance `live_execution`."""
+    resolved = Path(ledger_path).expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    is_native = bool(used_native)
+    elapsed_val = float(elapsed_ms)
+    norm_key = _NON_ALNUM_RE.sub("_", str(domain).strip().lower()).strip("_") or "native"
+    baseline_ms = float(python_baseline_ms if python_baseline_ms is not None else DEFAULT_PYTHON_BASELINE_MS.get(norm_key, 60.0))
+    saved_ms = round(baseline_ms - elapsed_val, 3) if is_native else 0.0
+    exec_id = execution_id or uuid.uuid4().hex
+    cap_id = f"native_blood.{norm_key}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    base = {"target": domain, "crate": norm_key, "phase": phase, "used_native": is_native, "binary_sha256": str(binary_sha256 or "")}
+    outcome = {**base, "python_baseline_ms": round(baseline_ms, 3), "saved_ms": saved_ms}
+    if is_native:
+        outcome["native_ms"] = round(elapsed_val, 3)
+    else:
+        outcome["elapsed_ms"] = round(elapsed_val, 3)
+        outcome["fallback_reason"] = str(fallback_reason or "fallback_to_python")
+    if extra_details:
+        outcome.update(dict(extra_details))
+    outcome["used_native"] = is_native
+
+    def _rec(eid: str, pid: str | None, stg: str, det: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0", "event_id": eid, "execution_id": exec_id, "parent_event_id": pid,
+            "capability_id": cap_id, "kind": "native_blood", "stage": stg, "state": stg,
+            "used_native": is_native, "provenance": _PROVENANCE_LIVE, "timestamp": now_iso,
+            "timestamp_utc": now_iso, "detail": dict(det), "details": dict(det), "metadata": dict(det),
+        }
+
+    e1_id = f"evt_{uuid.uuid4().hex[:16]}"
+    evt1 = _rec(e1_id, None, "invoked", base)
+    evt2 = _rec(f"evt_{uuid.uuid4().hex[:16]}", e1_id, "effective" if is_native else "degraded", outcome)
+    fd = os.open(str(resolved), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, (json.dumps(evt1, sort_keys=True) + "\n" + json.dumps(evt2, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    cache = getattr(sys.modules.get("fractalpus.capability_discovery"), "_LEDGER_CACHE", None)
+    if isinstance(cache, dict):
+        cache.pop(str(resolved), None)
+    return {"execution_id": exec_id, "capability_id": cap_id, "used_native": is_native, "ledger_path": str(resolved), "events": [evt1, evt2]}
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -107,9 +202,12 @@ class NativeHotPathDispatcher:
         e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
         timeout_s: float = 5.0,
         require_hook_canary: bool = False,
+        search_path: bool | None = None,
+        require_verdict: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.ops_dir = self.repo_root / ".ops"
+        self._explicit_install_root = install_root is not None
         self.install_root = NativeBinaryInstaller.default_bin_root(install_root)
         self.breaker_path = (
             Path(breaker_path)
@@ -129,6 +227,10 @@ class NativeHotPathDispatcher:
         self.e_value_threshold = float(e_value_threshold)
         self.timeout_s = float(timeout_s)
         self.require_hook_canary = bool(require_hook_canary)
+        self.search_path = (
+            (not self._explicit_install_root) if search_path is None else bool(search_path)
+        )
+        self.require_verdict = bool(require_verdict)
         self.installer = NativeBinaryInstaller(install_root=self.install_root)
         self.breaker = NativeCircuitBreaker(self.breaker_path)
         self.gate = OracleCutoverGate(
@@ -136,39 +238,146 @@ class NativeHotPathDispatcher:
             e_value_threshold=self.e_value_threshold,
         )
 
+    def is_env_opted_out(self) -> bool:
+        return os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _OPT_OUT_TRUTHY
+
+    def _has_unsupported_default_on_status_opts(self, subcommand_argv: Sequence[str]) -> bool:
+        for idx, raw in enumerate(subcommand_argv):
+            tok = str(raw).strip()
+            if tok == "--shifts-dir" or tok.startswith("--shifts-dir="):
+                return True
+            if tok == "--repo" and idx + 1 < len(subcommand_argv):
+                if Path(str(subcommand_argv[idx + 1])).resolve() != self.repo_root:
+                    return True
+            elif tok.startswith("--repo="):
+                if Path(tok.split("=", 1)[1]).resolve() != self.repo_root:
+                    return True
+        return False
+
+    def _verify_candidate_binary(self, candidate: Path) -> BinaryVerificationResult:
+        parent = candidate.parent
+        primary = parent / SHA256SUMS_FILENAME
+        fallback = parent / MAIN_RELEASE_SHA256SUMS_FILENAME
+        manifest_path = parent / UNIFIED_MANIFEST_FILENAME
+        if not primary.is_file() and not fallback.is_file() and not manifest_path.is_file():
+            return BinaryVerificationResult(
+                verified=False, tampered=False, target=UNIFIED_BINARY_TARGET,
+                platform=None, asset_name=candidate.name, binary_path=str(candidate),
+                expected_sha256=None, actual_sha256=None, reason="sha256sums_missing",
+            )
+        return verify_binary_sha256(
+            candidate,
+            sha256sums_path=primary,
+            fallback_sha256sums_path=fallback,
+            manifest_path=manifest_path if manifest_path.is_file() else None,
+            asset_name=candidate.name,
+            target=UNIFIED_BINARY_TARGET,
+        )
+
+    def resolve_verified_unified_binary(
+        self, *, version: str | None = None
+    ) -> tuple[Path | None, BinaryVerificationResult, str]:
+        """Resolve a SHA-256-verified unified binary from install_root, staged dirs, or PATH."""
+        exe, vr = self.installer.resolve_verified_binary(UNIFIED_BINARY_TARGET, version=version)
+        if (exe is not None and vr.verified) or vr.tampered or version is not None:
+            return exe, vr, "install_root"
+
+        names = _unified_binary_names()
+        candidates: list[tuple[Path, str]] = []
+        staged_dirs = [
+            (self.install_root, "install_root_direct"),
+            (self.repo_root / ".ops" / "native_bin", "repo_staged"),
+            (self.repo_root / ".ops" / "native", "repo_staged"),
+        ]
+        if self.search_path:
+            staged_dirs.extend([
+                (_PLUGIN_ROOT / ".ops" / "native_bin", "plugin_staged"),
+                (_PLUGIN_ROOT / ".ops" / "native", "plugin_staged"),
+                (_PLUGIN_ROOT / "bin", "plugin_staged"),
+            ])
+        for directory, source in staged_dirs:
+            if directory.is_dir():
+                candidates.extend((directory / name, source) for name in names)
+        if self.search_path:
+            for name in names:
+                hit = shutil.which(name)
+                if hit:
+                    candidates.append((Path(hit).resolve(), "path"))
+
+        seen: set[str] = set()
+        last_vr = vr
+        for cand, source in candidates:
+            if not cand.is_file():
+                continue
+            key = str(cand.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            cand_vr = self._verify_candidate_binary(cand)
+            if cand_vr.verified or cand_vr.tampered:
+                return cand, cand_vr, source
+            last_vr = cand_vr
+        return None, last_vr, "none"
+
+    def _build_argv_for_domain(
+        self,
+        exe: Path,
+        domain: str,
+        subcommand_argv: Sequence[str],
+    ) -> list[str]:
+        is_unified = is_unified_native_binary(exe) or exe.name.lower().startswith("fractalpus-native")
+        if domain in UNIFIED_CRATE_DOMAINS:
+            if is_unified and not is_unified_native_binary(exe):
+                argv = build_domain_argv(exe.with_name("fractalpus-native"), domain, subcommand_argv)
+                return [str(exe), *argv[1:]]
+            return build_domain_argv(exe, domain, subcommand_argv)
+        args_list = [str(a) for a in subcommand_argv]
+        if is_unified:
+            if args_list and args_list[0].strip().lower() in (domain, domain.replace("-", "_")):
+                return [str(exe), domain, *args_list[1:]]
+            return [str(exe), domain, *args_list]
+        return [str(exe), *args_list]
+
     def _validate_verdict_report(
         self,
         *,
         domain: str,
         resolved_target: str,
         actual_sha256: str,
-    ) -> tuple[bool, str, bool]:
+        require_verdict: bool = False,
+    ) -> tuple[bool, str, bool, bool]:
         """Verify receipt integrity and per-domain oracle report.
 
-        Returns ``(ok, reason, trip_breaker)``.
+        Returns ``(ok, reason, trip_breaker, verdict_verified_parity)``.
         """
+        if not self.verdict_path.is_file():
+            if require_verdict or self.require_verdict:
+                return False, "verdict_receipt_invalid:verdict_missing", False, False
+            return True, "default_on_verified_binary", False, False
+
         receipt_check = self.gate.load_and_verify_verdict_receipt(self.verdict_path)
         if not receipt_check.get("ok"):
             reason = str(receipt_check.get("reason") or "receipt_invalid")
             trip = "hash_mismatch" in reason
-            return False, f"verdict_receipt_invalid:{reason}", trip
+            return False, f"verdict_receipt_invalid:{reason}", trip, False
         if receipt_check.get("promoted") is not True:
-            return False, "oracle_verdict_not_promoted", False
+            return False, "oracle_verdict_not_promoted", False, False
 
         summary = receipt_check.get("summary")
         if not isinstance(summary, Mapping):
-            return False, "verdict_summary_missing", False
+            return False, "verdict_summary_missing", False, False
         targets_map = summary.get("targets")
         if not isinstance(targets_map, Mapping) or not targets_map:
-            return False, "oracle_targets_empty", False
+            return False, "oracle_targets_empty", False, False
 
-        return validate_oracle_target_report(
+        ok, reason, trip = validate_oracle_target_report(
             targets_map,
             domain=domain,
             actual_sha256=actual_sha256,
             e_value_threshold=self.e_value_threshold,
             resolved_target=resolved_target,
         )
+        return ok, reason, trip, ok
 
     def _run_hook_canary(
         self,
@@ -275,15 +484,20 @@ class NativeHotPathDispatcher:
                     return False, "canary_fallback_to_python"
                 if not isinstance(record, Mapping):
                     return False, "canary_fallback_to_python"
-                stage = record.get("stage")
+                stage = record.get("stage") or record.get("state")
                 if stage == "degraded":
                     has_degraded = True
                 provenance = record.get("provenance")
-                if (
-                    stage == "effective"
-                    and isinstance(provenance, Mapping)
-                    and provenance.get("used_native") is True
-                ):
+                used_native = record.get("used_native") is True or any(
+                    isinstance(m, Mapping) and m.get("used_native") is True
+                    for m in (
+                        record.get("detail"),
+                        record.get("details"),
+                        record.get("metadata"),
+                        provenance,
+                    )
+                )
+                if stage == "effective" and used_native:
                     has_effective_native = True
 
             if has_degraded or not has_effective_native:
@@ -312,16 +526,15 @@ class NativeHotPathDispatcher:
 
         value = fallback_fn()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        record_native_invocation(
-            self.repo_root,
-            target=domain,
+        emit_native_dispatch_ledger(
+            self.ledger_path,
+            domain=domain,
             phase="runtime",
             used_native=False,
             elapsed_ms=elapsed_ms,
             python_baseline_ms=python_baseline_ms,
             binary_sha256=binary_sha256,
             fallback_reason=reason,
-            ledger_path=self.ledger_path,
         )
         return DispatchResult(
             value=value,
@@ -347,12 +560,11 @@ class NativeHotPathDispatcher:
         canary_fn: Callable[[Path], Any] | None = None,
         python_baseline_ms: float | None = None,
         parse_json: bool = True,
+        require_verdict: bool | None = None,
+        bucket_a_check_fn: Callable[[], Any] | None = None,
     ) -> DispatchResult:
         """Execute a hot-path call against verified native Blood with fail-closed fallback."""
-        if not isinstance(domain, str) or domain not in UNIFIED_CRATE_DOMAINS:
-            raise ValueError(
-                f"Unsupported native domain {domain!r}; expected one of {UNIFIED_CRATE_DOMAINS}"
-            )
+        domain = _normalize_dispatch_domain(domain)
 
         t0 = time.perf_counter()
         effective_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
@@ -361,10 +573,12 @@ class NativeHotPathDispatcher:
             if require_hook_canary is None
             else bool(require_hook_canary)
         )
+        effective_require_verdict = (
+            self.require_verdict if require_verdict is None else bool(require_verdict)
+        )
 
         # Gate 1: explicit environment opt-out
-        env_opt_out = os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
-        if env_opt_out in _OPT_OUT_TRUTHY:
+        if self.is_env_opted_out():
             return self._run_fallback(
                 domain=domain,
                 reason="env_opt_out",
@@ -393,11 +607,9 @@ class NativeHotPathDispatcher:
                 return res
             probe_acquired = self.breaker.get_state(domain).state == CircuitState.HALF_OPEN
 
-            # Gate 3: SHA-256-verified unified "native" binary, falling back to legacy M3 target
-            exe, vr = self.installer.resolve_verified_binary(
-                UNIFIED_BINARY_TARGET,
-                version=version,
-            )
+            # Gate 3: SHA-256-verified unified "native" binary (install_root -> staged -> PATH),
+            # falling back to legacy M3 target if unified is absent.
+            exe, vr, _source = self.resolve_verified_unified_binary(version=version)
             resolved_target = UNIFIED_BINARY_TARGET
             if exe is None or not vr.verified:
                 if vr.tampered:
@@ -454,11 +666,18 @@ class NativeHotPathDispatcher:
 
             actual_sha256 = (vr.actual_sha256 or "").strip().lower()
 
-            # Gate 4: NativeParetoOracle verdict receipt verification
-            verdict_ok, verdict_reason, verdict_trip = self._validate_verdict_report(
+            # Gate 4: Oracle verdict check (strict when receipt exists; default-ON for verified
+            # binaries when absent, with mandatory Bucket-A deny-parity guard on hooks).
+            (
+                verdict_ok,
+                verdict_reason,
+                verdict_trip,
+                verdict_verified_parity,
+            ) = self._validate_verdict_report(
                 domain=domain,
                 resolved_target=resolved_target,
                 actual_sha256=actual_sha256,
+                require_verdict=effective_require_verdict,
             )
             if not verdict_ok:
                 res = self._run_fallback(
@@ -470,6 +689,26 @@ class NativeHotPathDispatcher:
                     binary_sha256=actual_sha256,
                     python_baseline_ms=python_baseline_ms,
                     trip_breaker=verdict_trip,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
+
+            # Preserve Python status semantics when alternate --shifts-dir/--repo options are
+            # supplied without an oracle-verified parity verdict.
+            if (
+                domain == "status"
+                and not verdict_verified_parity
+                and self._has_unsupported_default_on_status_opts(subcommand_argv)
+            ):
+                res = self._run_fallback(
+                    domain=domain,
+                    reason="unsupported_native_status_options",
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
                     probe_acquired=probe_acquired,
                 )
                 probe_completed = True
@@ -500,7 +739,7 @@ class NativeHotPathDispatcher:
 
             # Execute verified native binary
             try:
-                argv = build_domain_argv(exe, domain, subcommand_argv)
+                argv = self._build_argv_for_domain(exe, domain, subcommand_argv)
             except ValueError as exc:
                 res = self._run_fallback(
                     domain=domain,
@@ -687,18 +926,60 @@ class NativeHotPathDispatcher:
             else:
                 parsed_value = stdout_text
 
+            # Bucket-A safety deny-parity guard: native ALLOW on hooks must NEVER bypass
+            # Python Bucket-A safety checks unless full deny-parity is oracle-verified.
+            if domain == "hooks" and not verdict_verified_parity:
+                if not parse_json:
+                    res = self._run_fallback(
+                        domain=domain, reason="hooks_unparsed_bucket_a_guard",
+                        fallback_fn=fallback_fn, t0=t0, binary_path=str(exe),
+                        binary_sha256=actual_sha256, python_baseline_ms=python_baseline_ms,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+                if not _is_deny_envelope(parsed_value):
+                    verifier = bucket_a_check_fn if bucket_a_check_fn is not None else fallback_fn
+                    override_reason: str | None = None
+                    try:
+                        py_checked = verifier()
+                    except Exception as exc:
+                        override_reason = "bucket_a_safety_check_error"
+                        py_checked = {
+                            "decision": "deny",
+                            "reason": f"[NATIVE-DISPATCHER] FAIL-CLOSED: Bucket-A check error ({type(exc).__name__})",
+                        }
+                    else:
+                        if _is_deny_envelope(py_checked):
+                            override_reason = "bucket_a_deny_parity_violation"
+                    if override_reason is not None:
+                        self.breaker.record_failure(domain, override_reason)
+                        probe_completed = True
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        emit_native_dispatch_ledger(
+                            self.ledger_path, domain=domain, phase="runtime", used_native=False,
+                            elapsed_ms=elapsed_ms, python_baseline_ms=python_baseline_ms,
+                            binary_sha256=actual_sha256, fallback_reason=override_reason,
+                            extra_details={"bucket_a_safety_override": True},
+                        )
+                        return DispatchResult(
+                            value=py_checked, used_native=False, domain=domain,
+                            reason=override_reason, elapsed_ms=elapsed_ms,
+                            binary_path=str(exe), binary_sha256=actual_sha256, fallback_used=True,
+                        )
+
             self.breaker.record_success(domain)
             probe_completed = True
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            record_native_invocation(
-                self.repo_root,
-                target=domain,
+            emit_native_dispatch_ledger(
+                self.ledger_path,
+                domain=domain,
                 phase="runtime",
                 used_native=True,
                 elapsed_ms=elapsed_ms,
                 python_baseline_ms=python_baseline_ms,
                 binary_sha256=actual_sha256,
-                ledger_path=self.ledger_path,
+                extra_details={"verdict_verified_parity": verdict_verified_parity},
             )
             return DispatchResult(
                 value=parsed_value,

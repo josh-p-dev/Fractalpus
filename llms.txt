@@ -91,7 +91,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus autocurriculum` | `fractalpus exorcise` | `fractalpus jit` | `fractalpus profile` | `fractalpus quorum` | `fractalpus contribute` | `fractalpus wire` (`protocol|bridge`).
 - **v3.8.0 Cellular Organ Suite:** `fractalpus auction` (conflict-cone auction scheduler) | `fractalpus autophagy-bot` (sleep autophagy PR bot) | `fractalpus autopilot` (autonomous wave autopilot) | `fractalpus bon-mav` (Best-of-N multi-agent verification) | `fractalpus cartridge` (portable domain cartridges) | `fractalpus ci-triage` (Auto-CI-Triage v2) | `fractalpus evo-daemon` (GEPA+DGM & 4D MAP-Elites daemon) | `fractalpus gh-browser-farm` (32+ tab Chrome/Edge farm) | `fractalpus gh-cerebellum` (live procedural cerebellum) | `fractalpus gh-gauntlet` (zero-AXTree dogfood gauntlet) | `fractalpus gh-screenspot` (ScreenSpot-Pro/OSWorld grounding benchmarks) | `fractalpus gh-som-zoom` (Set-of-Mark + crop-zoom grounding) | `fractalpus humanizer` (Blood-first jargon translator & metaphor dialogue) | `fractalpus leaderboard` (signed Pareto leaderboard) | `fractalpus mcp` (zero-dep Living-Organism MCP server) | `fractalpus memory` (HippoRAG-2 bi-temporal hypergraph recall) | `fractalpus merkle` (SLSA-for-Agents Merkle provenance) | `fractalpus neuro-pbt` (Neuro-PBT evolution) | `fractalpus podcast` (Kokoro GPU podcast cue compiler, renderer & verifier) | `fractalpus stigmergic-board` (stigmergic blackboard) | `fractalpus supervisor-daemon` (120s/240s heartbeat supervisor) | `fractalpus voi-plan` (VoI scout allocator).
 
-## 21 Bundled Skills (`skills/*/SKILL.md`)
+## 22 Bundled Skills (`skills/*/SKILL.md`)
 
 `astra-sniper`, `blood`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `humanizer`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade`.
 
@@ -105,7 +105,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x10 (50-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v4.0.0` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v4.0.0` · `90` top-level CLI commands · `5` PCP levels × `10` core PCP roles · `21` bundled skills · `72` scripts · `16` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v4.0.0` · `92` top-level CLI commands · `5` PCP levels × `10` core PCP roles · `22` bundled skills · `72` scripts · `16` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.

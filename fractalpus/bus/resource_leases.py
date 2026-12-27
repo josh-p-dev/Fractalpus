@@ -30,6 +30,26 @@ def _identifier(value):
     return value
 
 
+def _observe(db, resource):
+    """Read under the writer lock and retire observed expirations permanently."""
+    row = db.execute(
+        "SELECT holder, fence, expires_ns FROM leases WHERE resource=?", (resource,)
+    ).fetchone()
+    owner, generation, expiry = row or (None, 0, 0)
+    now = time.time_ns()
+    if owner is not None and now >= expiry:
+        _clear_holder(db, resource)
+        owner, expiry = None, 0
+    return owner, generation, expiry, now
+
+
+def _clear_holder(db, resource):
+    # Preserve the fence across both expiry and explicit release.
+    db.execute(
+        "UPDATE leases SET holder=NULL, expires_ns=0 WHERE resource=?", (resource,)
+    )
+
+
 def resource_lease(
     ops_dir, action, resource, *, holder=None, ttl_seconds=300, fence=None
 ):
@@ -56,12 +76,8 @@ def resource_lease(
         db.execute("""CREATE TABLE IF NOT EXISTS leases (
             resource TEXT PRIMARY KEY, holder TEXT, fence INTEGER NOT NULL,
             expires_ns INTEGER NOT NULL)""")
-        row = db.execute(
-            "SELECT holder, fence, expires_ns FROM leases WHERE resource=?", (resource,)
-        ).fetchone()
-        owner, generation, expiry = row or (None, 0, 0)
-        now = time.time_ns()
-        active = owner is not None and now < expiry
+        owner, generation, expiry, now = _observe(db, resource)
+        active = owner is not None
         outcome = "held" if active else "available"
         if action == "acquire":
             if ttl_seconds > (_MAX - now) // _NS:
@@ -85,11 +101,7 @@ def resource_lease(
             if not active or owner != holder or generation != fence:
                 outcome = "denied"
             else:
-                # Preserve the generation even across explicit releases.
-                db.execute(
-                    "UPDATE leases SET holder=NULL, expires_ns=0 WHERE resource=?",
-                    (resource,),
-                )
+                _clear_holder(db, resource)
                 active, outcome = False, "released"
 
     result = dict(
@@ -112,13 +124,35 @@ def resource_lease(
     except Exception as exc:
         # A failed secondary append must never hide a committed grant.
         result["telemetry_error"] = str(exc)
+    if outcome == "acquired":
+        # Ledger I/O can block beyond the TTL. Never hold the writer during it.
+        with (
+            closing(sqlite3.connect(ops / "resource_leases.sqlite3", timeout=10)) as db,
+            db,
+        ):
+            db.execute("BEGIN IMMEDIATE")
+            current, fence_now, _, now = _observe(db, resource)
+        if fence_now != generation or current != holder or now >= expiry:
+            result.update(
+                ok=False,
+                outcome="superseded" if fence_now != generation else "expired",
+                holder=None,
+                expires_ns=None,
+            )
+    if action == "acquire":
+        result["acquired"] = result["ok"]
     return result
 
 
 def _command(args):
     try:
+        ops_dir = args.ops_dir
+        if ops_dir is None:
+            from hooks._hook_envelope import resolve_ops_dir
+
+            ops_dir = resolve_ops_dir()
         result = resource_lease(
-            args.ops_dir,
+            ops_dir,
             args.lease_action,
             args.resource,
             holder=getattr(args, "holder", None),
@@ -140,7 +174,7 @@ def register_lease_command(subparsers, org_bus_mod=None):
         action = actions.add_parser(name, allow_abbrev=False)
         action.add_argument("--resource", required=True)
         action.add_argument(
-            "--ops-dir", default=".ops", help="Shared local bus state directory"
+            "--ops-dir", help="Shared local bus state directory"
         )
         if name != "status":
             action.add_argument("--holder", required=True)

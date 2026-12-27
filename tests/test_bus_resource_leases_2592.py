@@ -67,6 +67,76 @@ def test_invalid_ttl(tmp_path, ttl):
     assert resource_lease(tmp_path, "status", "gpu")["fence"] == 0
 
 
+@pytest.mark.parametrize("successor", [None, "b", "a"])
+def test_grant_delayed_by_telemetry(tmp_path, monkeypatch, successor):
+    now = 0
+    monkeypatch.setattr(leases, "time", SimpleNamespace(time_ns=lambda: now))
+    grants = []
+
+    def delayed_emit(*args, detail, **kwargs):
+        nonlocal now
+        if detail["fence"] == 1:
+            now = detail["expires_ns"] + 1
+            if successor:
+                grants.append(
+                    resource_lease(tmp_path, "acquire", "gpu", holder=successor)
+                )
+
+    monkeypatch.setattr(
+        "fractalpus.smartscripts.recorder.emit_capability_ledger_event", delayed_emit
+    )
+    first = resource_lease(tmp_path, "acquire", "gpu", holder="a", ttl_seconds=1)
+    assert first["acquired"] is False and first["ok"] is False
+    assert first["outcome"] == ("superseded" if successor else "expired")
+    assert first["holder"] is None and first["expires_ns"] is None
+    assert first["fence"] == 1
+    if successor:
+        assert grants[0]["acquired"] and grants[0]["fence"] == 2
+        assert resource_lease(tmp_path, "status", "gpu")["holder"] == successor
+
+
+def test_observed_expiry_survives_clock_rollback(tmp_path, monkeypatch):
+    now = 0
+    monkeypatch.setattr(leases, "time", SimpleNamespace(time_ns=lambda: now))
+    grant = resource_lease(tmp_path, "acquire", "gpu", holder="a")
+    now = grant["expires_ns"]
+    assert resource_lease(tmp_path, "status", "gpu")["outcome"] == "available"
+    now -= 1
+    assert resource_lease(tmp_path, "status", "gpu")["outcome"] == "available"
+    assert not resource_lease(tmp_path, "release", "gpu", holder="a", fence=1)["ok"]
+    second = resource_lease(tmp_path, "acquire", "gpu", holder="b")
+    assert second["acquired"] and second["fence"] == 2
+
+
+def test_cli_ops_precedence(tmp_path, monkeypatch, capsys):
+    from argparse import ArgumentParser
+
+    from hooks import _hook_envelope
+
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (tmp_path / ".git").touch()
+    monkeypatch.chdir(nested)
+    monkeypatch.setattr(_hook_envelope, "__file__", str(nested / "hook.py"))
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    parser = ArgumentParser()
+    leases.register_lease_command(parser.add_subparsers())
+
+    def claim(expected, *extra):
+        args = parser.parse_args(
+            ["lease", "acquire", "--resource", "gpu", "--holder", "a", *extra]
+        )
+        assert args.func(args) == 0
+        assert json.loads(capsys.readouterr().out)["acquired"]
+        assert (expected / "resource_leases.sqlite3").is_file()
+
+    claim(tmp_path / ".ops")
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "shared"))
+    claim(tmp_path / "shared")
+    claim(tmp_path / "explicit", "--ops-dir", str(tmp_path / "explicit"))
+    assert not (nested / ".ops").exists()
+
+
 def test_bus_and_ledger(tmp_path, capsys, monkeypatch):
     from scripts import org_bus
 

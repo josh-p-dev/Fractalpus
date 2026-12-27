@@ -594,6 +594,66 @@ def _compute_lane_last_activity_ts(card: Mapping[str, Any], repo_root: Path) -> 
     return max(candidates) if candidates else 0.0
 
 
+def _emit_friction_radar_telemetry(
+    *,
+    ops_dir: Path | str | None,
+    status: str,
+    counts: dict[str, int],
+    alarms_count: int,
+    now: float,
+    is_effective: bool,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry for Friction Radar."""
+    if not (
+        os.environ.get("FRACTALPUS_OPS_DIR")
+        or (ops_dir is not None and Path(ops_dir).is_dir())
+    ):
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.vitals.friction_radar"
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        return record_organ_activation(
+            organ_id,
+            phase="session_start:friction_radar.scan_completed",
+            invoked=True,
+            effective=bool(is_effective),
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "fractalpus.vitals.runner",
+                "activation_mechanism": "fractalpus.vitals.friction_radar:run_friction_radar",
+                "default_on": True,
+                "activation_mode": "default_on",
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": bool(is_effective),
+                    "before": "unscanned",
+                    "after": f"status={status}:alarms={alarms_count}",
+                    "receipt_id": f"friction_radar:{int(now)}:{status}:{alarms_count}",
+                },
+            },
+            detail={
+                "surface": "session_start",
+                "event": "friction_radar.scan_completed",
+                "status": status,
+                "counts": counts,
+                "alarms_count": alarms_count,
+            },
+        )
+    except Exception:
+        return None
+
+
 def run_friction_radar(
     *,
     repo_root: Path | str | None = None,
@@ -953,16 +1013,27 @@ def run_friction_radar(
                     if res.get("emitted"):
                         emitted_alerts.append(res)
 
+    status = "alarm" if alarms else "ok"
+    counts = {
+        "red_pr_stalled": len(red_pr_stalled),
+        "green_pr_starved": len(green_pr_starved),
+        "stalled_lanes": len(stalled_lanes),
+        "repeated_failure_families": len(repeated_failure_families),
+        "emitted_alerts": len(emitted_alerts),
+    }
+    evaluated_prs = sum(1 for pr in pr_list if pr.get("isDraft") is not True)
+    _emit_friction_radar_telemetry(
+        ops_dir=resolved_ops_dir,
+        status=status,
+        counts=counts,
+        alarms_count=len(alarms),
+        now=now,
+        is_effective=bool(alarms or evaluated_prs > 0 or shift_cards or systemic_cures),
+    )
     return {
         "schema_version": "1.0",
-        "status": "alarm" if alarms else "ok",
-        "counts": {
-            "red_pr_stalled": len(red_pr_stalled),
-            "green_pr_starved": len(green_pr_starved),
-            "stalled_lanes": len(stalled_lanes),
-            "repeated_failure_families": len(repeated_failure_families),
-            "emitted_alerts": len(emitted_alerts),
-        },
+        "status": status,
+        "counts": counts,
         "red_pr_stalled": red_pr_stalled,
         "green_pr_starved": green_pr_starved,
         "stalled_lanes": stalled_lanes,

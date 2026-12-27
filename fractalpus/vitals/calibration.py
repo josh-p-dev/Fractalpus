@@ -213,6 +213,15 @@ def _suggest_calibrated_threshold(
     return max(_CALIBRATION_THRESHOLD_MIN, min(_CALIBRATION_THRESHOLD_MAX, best_t))
 
 
+def _build_threshold_provenance(*, reason: str, expiry: str) -> dict[str, Any]:
+    """Build a Reason+Expiry provenance block for a persisted threshold entry."""
+    return {
+        "reason": reason,
+        "expiry": expiry,
+        "superseded_by": None,
+    }
+
+
 def _check_jev_calibration(
     ops_dir: Path,
     *,
@@ -398,15 +407,14 @@ def _check_jev_calibration(
                         "rolled_back": True,
                         "consecutive_improved_windows": 0,
                         "last_window_brier": round(post_brier, 6),
-                        "provenance": {
-                            "reason": (
+                        "provenance": _build_threshold_provenance(
+                            reason=(
                                 f"auto_rollback: rolling Brier degraded "
                                 f"{degradation:.4f} > {_CALIBRATION_ROLLBACK_DEGRADATION} "
                                 f"over {_CALIBRATION_ROLLBACK_WINDOW} outcomes"
                             ),
-                            "expiry": expiry_iso,
-                            "superseded_by": None,
-                        },
+                            expiry=expiry_iso,
+                        ),
                     }
                     rolled_back_keys.append(key_str)
                     thresholds_dirty = True
@@ -454,15 +462,14 @@ def _check_jev_calibration(
                         "post_tune_baseline_brier": round(curr_brier, 6),
                         "consecutive_improved_windows": consec,
                         "last_window_brier": round(curr_brier, 6),
-                        "provenance": {
-                            "reason": (
+                        "provenance": _build_threshold_provenance(
+                            reason=(
                                 f"auto_tuned: Brier improved {improvement:.4f} >= "
                                 f"{_CALIBRATION_IMPROVEMENT_MIN} across {consec} "
                                 f"consecutive windows (delta={new_threshold - current_threshold:+.4f})"
                             ),
-                            "expiry": expiry_iso,
-                            "superseded_by": None,
-                        },
+                            expiry=expiry_iso,
+                        ),
                     }
                     tuned_keys.append(key_str)
                     thresholds_dirty = True
@@ -519,6 +526,57 @@ def _check_jev_calibration(
         status = "advisory"
     else:
         status = "ok"
+
+    if ops_dir.is_dir() or os.environ.get("FRACTALPUS_OPS_DIR"):
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            organ_id = "fractalpus.vitals.calibration"
+            eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+            effective = bool(groups_out or tuned_keys or rolled_back_keys)
+            record_organ_activation(
+                organ_id,
+                phase="close_wave",
+                invoked=True,
+                effective=effective,
+                provenance="live_execution",
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "producer_id": organ_id,
+                    "identified_consumer": "fractalpus.vitals.runner",
+                    "activation_mechanism": "close_wave:run_vitals",
+                    "default_on": True,
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "producer_id": organ_id,
+                    "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                    "provenance": "live_execution",
+                    "crash_count": 0,
+                    "behavioral_delta": {
+                        "changed": effective,
+                        "before": "uncalibrated",
+                        "after": (
+                            f"status={status}:groups={len(groups_out)}"
+                            f":advisories={len(advisories)}:tuned={len(tuned_keys)}"
+                            f":rolled_back={len(rolled_back_keys)}"
+                        ),
+                        "receipt_id": f"calibration:{status}:{len(rows)}:{valid_count}",
+                    },
+                },
+                detail={
+                    "surface": "close_wave",
+                    "event": "vitals.calibration.threshold_suggestion_emitted",
+                    "status": status,
+                    "groups_count": len(groups_out),
+                    "advisories_count": len(advisories),
+                    "tuned_count": len(tuned_keys),
+                    "rolled_back_count": len(rolled_back_keys),
+                },
+                ops_dir=eff_ops,
+            )
+        except Exception:
+            pass
 
     return (
         {

@@ -18,9 +18,17 @@ from pathlib import Path
 import tempfile
 import time
 from typing import Any
+from uuid import uuid4
 
 from fractalpus.evolution.gepa_dgm_daemon import DEFAULT_E_VALUE_THRESHOLD
-from fractalpus.map_elites.runtime import outcome_candidate_id
+from fractalpus.map_elites import DEFAULT_ARCHIVE_PATH, MapElitesArchive, initialize_archive
+from fractalpus.map_elites.runtime import (
+    DecisionReceipt,
+    is_live_outcome,
+    outcome_candidate_id,
+    update_archive_from_outcomes,
+)
+from fractalpus.rsi._io import file_lock, sha256_canonical_json
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     check_path_immutable,
@@ -120,7 +128,7 @@ def _load_elites(
 ) -> list[Mapping[str, Any]]:
     if elites is not None:
         return [item for item in elites if isinstance(item, Mapping)]
-    archive_path = root / ".ops" / "map_elites_archive.json"
+    archive_path = root / DEFAULT_ARCHIVE_PATH
     if not archive_path.is_file():
         return []
     try:
@@ -131,7 +139,8 @@ def _load_elites(
         return []
     cells = data.get("cells")
     if isinstance(cells, Mapping):
-        return [item for item in cells.values() if isinstance(item, Mapping)]
+        # Verify the hashed entries before using their fitness and safety evidence.
+        return [entry.to_dict() for entry in MapElitesArchive.from_dict(data).cells.values()]
     for key in ("elites", "top_elites"):
         items = data.get(key)
         if isinstance(items, list):
@@ -303,7 +312,22 @@ def evolve_repo_strategies(
     root = Path(repo_root)
     ledger_path = root / ".ops" / "evolution_strategies.json"
 
+    execution_id = execution_id.strip() or uuid4().hex
+    decision = DecisionReceipt(
+        root, _CAPABILITY_ID, surface="strategy_selection",
+        event="evolution.strategies_evaluated",
+        consumer="fractalpus.evolution.runtime.evolve_repo_strategies",
+        execution_id=execution_id, emit_ledger=emit_ledger,
+    )
     raw_outcomes = _load_outcomes(root, outcomes)
+    # The standalone repository consumer owns ingestion. The brain cycle
+    # supplies its own outcomes and has already updated the archive.
+    if outcomes is None and elites is None:
+        initialize_archive(root, execution_id=execution_id, emit_ledger=emit_ledger)
+        if raw_outcomes:
+            update_archive_from_outcomes(
+                root, outcomes=raw_outcomes, execution_id=execution_id, emit_ledger=emit_ledger,
+            )
     raw_elites = _load_elites(root, elites)
 
     promoted_strategies: list[dict[str, Any]] = []
@@ -316,7 +340,8 @@ def evolve_repo_strategies(
     groups: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     for source, records in (("outcome", raw_outcomes), ("elite", raw_elites)):
         for record in records:
-            groups.setdefault(outcome_candidate_id(record), []).append((source, record))
+            if is_live_outcome(record):
+                groups.setdefault(outcome_candidate_id(record), []).append((source, record))
 
     for candidate_id, copies in groups.items():
         source, primary = copies[0]
@@ -387,47 +412,50 @@ def evolve_repo_strategies(
             candidate["reason"] = "pareto_dominated"
             held_strategies.append(candidate)
 
-    evaluated = len(groups)
-    credited = [
-        item for item in promoted_strategies if credit_archive or item["source"] == "outcome"
-    ]
-    tokens_saved_est = sum(int(item["tokens_saved_est"]) for item in credited)
-    ms_saved = sum((float(item["ms_saved"]) for item in credited), 0.0)
-    effective = bool(credited) or any(
-        credit_archive or item["source"] == "outcome" for item in reverted_strategies
-    )
+    def decisions(report: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+        return {
+            item["candidate_id"]: (item["target_path"], item["verdict"])
+            for key in ("promoted_strategies", "reverted_strategies")
+            for item in report.get(key, [])
+        }
 
-    result: dict[str, Any] = {
-        "organ": _CAPABILITY_ID,
-        "evaluated": int(evaluated),
-        "promoted_strategies": promoted_strategies,
-        "held_strategies": held_strategies,
-        "reverted_strategies": reverted_strategies,
-        "ledger_path": str(ledger_path),
-        "tokens_saved_est": int(tokens_saved_est),
-        "ms_saved": float(ms_saved),
-        "effective": bool(effective),
-    }
+    with file_lock(ledger_path):
+        previous = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
+        before = decisions(previous)
+        changed = [
+            item for item in promoted_strategies + reverted_strategies
+            if (credit_archive or item["source"] == "outcome")
+            and before.get(item["candidate_id"]) != (item["target_path"], item["verdict"])
+        ]
+        credited = [item for item in changed if item["verdict"] == "promoted"]
+        tokens_saved_est = sum(item["tokens_saved_est"] for item in credited)
+        ms_saved = sum((item["ms_saved"] for item in credited), 0.0)
+        result: dict[str, Any] = {
+            "organ": _CAPABILITY_ID,
+            "evaluated": len(groups),
+            "promoted_strategies": promoted_strategies,
+            "held_strategies": held_strategies,
+            "reverted_strategies": reverted_strategies,
+            "ledger_path": str(ledger_path),
+            "tokens_saved_est": tokens_saved_est,
+            "ms_saved": ms_saved,
+            "effective": bool(changed),
+        }
+        receipt = {
+            "schema_version": _RECEIPT_SCHEMA_VERSION,
+            "timestamp_utc": _utc_now_iso(),
+            "execution_id": execution_id,
+            "e_value_threshold": float(DEFAULT_E_VALUE_THRESHOLD),
+            **result,
+        }
+        _atomic_write_json_retry(ledger_path, receipt)
+        persisted = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if persisted != receipt:
+            raise ValueError("Strategy receipt verification failed")
 
-    receipt = {
-        "schema_version": _RECEIPT_SCHEMA_VERSION,
-        "timestamp_utc": _utc_now_iso(),
-        "execution_id": execution_id,
-        "e_value_threshold": float(DEFAULT_E_VALUE_THRESHOLD),
-        **result,
-    }
-    _atomic_write_json_retry(ledger_path, receipt)
-
-    if emit_ledger:
-        from fractalpus.octopus_brain.ledger import record_organ_result
-
-        record_organ_result(
-            root,
-            capability_id=_CAPABILITY_ID,
-            execution_id=execution_id,
-            effective=effective,
-            tokens_saved_est=tokens_saved_est,
-            ms_saved=ms_saved,
+    if changed:
+        decision.verify_change(
+            sha256_canonical_json(before), sha256_canonical_json(decisions(persisted)),
+            strategy_updates=len(changed), tokens_saved_est=tokens_saved_est, ms_saved=ms_saved,
         )
-
     return result

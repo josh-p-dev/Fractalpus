@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
-import subprocess
-import sys
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -171,10 +167,77 @@ def _count_jev_live_receipts(
     return total
 
 
-def _check_config_keys(jev_cfg: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+def _emit_core_check_telemetry(
+    *,
+    check_name: str,
+    status: str,
+    effective: bool,
+    ops_dir: Path | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry for a core check."""
+    if not (os.environ.get("FRACTALPUS_OPS_DIR") or (ops_dir is not None and ops_dir.is_dir())):
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        is_effective = bool(effective)
+        organ_id = "fractalpus.vitals.checks_core"
+        payload: dict[str, Any] = {
+            "surface": "session_start",
+            "event": "vitals.core_checks.completed",
+            "check": check_name,
+            "status": status,
+        }
+        if detail:
+            payload.update(detail)
+        decision_contract = {
+            "schema_version": "DecisionContractV1",
+            "default_on": True,
+            "activation_mechanism": "session_start",
+            "producer_id": organ_id,
+            "consumer_id": "fractalpus.vitals.runner",
+        }
+        decision_effect = {
+            "schema_version": "DecisionEffectV1",
+            "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+            "behavioral_delta": (
+                {"changed": True, "check": check_name, "status": status}
+                if is_effective
+                else {"changed": False, "check": check_name, "status": status}
+            ),
+        }
+        record_organ_activation(
+            organ_id,
+            phase="session_start",
+            invoked=True,
+            effective=is_effective,
+            detail=payload,
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return
+
+
+def _check_config_keys(
+    jev_cfg: Mapping[str, Any],
+    *,
+    ops_dir: Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Validate keys under ``jev.live_hooks`` against ``KNOWN_LIVE_HOOK_KEYS``."""
     raw_hooks = jev_cfg.get("live_hooks")
     if not isinstance(raw_hooks, Mapping):
+        _emit_core_check_telemetry(
+            check_name="config_keys",
+            status="ok",
+            effective=False,
+            ops_dir=ops_dir,
+            detail={"known_count": 0, "unknown_count": 0},
+        )
         return {"status": "ok", "unknown_keys": [], "known_keys": []}, []
 
     unknown_keys: list[str] = []
@@ -195,6 +258,13 @@ def _check_config_keys(jev_cfg: Mapping[str, Any]) -> tuple[dict[str, Any], list
             )
 
     status = "alarm" if unknown_keys else "ok"
+    _emit_core_check_telemetry(
+        check_name="config_keys",
+        status=status,
+        effective=bool(known_keys or unknown_keys),
+        ops_dir=ops_dir,
+        detail={"known_count": len(known_keys), "unknown_count": len(unknown_keys)},
+    )
     return {"status": status, "unknown_keys": unknown_keys, "known_keys": known_keys}, alarms
 
 
@@ -218,6 +288,13 @@ def _check_jev_live(
     )
 
     if not required:
+        _emit_core_check_telemetry(
+            check_name="jev_live",
+            status="ok",
+            effective=False,
+            ops_dir=ops_dir,
+            detail={"active_gear": active_gear, "required": False, "receipt_count": 0},
+        )
         return (
             {
                 "status": "ok",
@@ -232,6 +309,13 @@ def _check_jev_live(
     receipt_count = _count_jev_live_receipts(ops_dir)
     if receipt_count == 0:
         if cold_day1_repo:
+            _emit_core_check_telemetry(
+                check_name="jev_live",
+                status="no_opportunity",
+                effective=False,
+                ops_dir=ops_dir,
+                detail={"active_gear": active_gear, "required": False, "receipt_count": 0},
+            )
             return (
                 {
                     "status": "no_opportunity",
@@ -255,6 +339,13 @@ def _check_jev_live(
                     f"(clean ephemeral worktree without .ops Jev receipt history)."
                 ),
             }
+            _emit_core_check_telemetry(
+                check_name="jev_live",
+                status="advisory",
+                effective=True,
+                ops_dir=ops_dir,
+                detail={"active_gear": active_gear, "required": False, "receipt_count": 0},
+            )
             return (
                 {
                     "status": "advisory",
@@ -275,6 +366,13 @@ def _check_jev_live(
                 f"(gear={active_gear}, enabled_hooks=[{hooks_summary}])."
             ),
         }
+        _emit_core_check_telemetry(
+            check_name="jev_live",
+            status="alarm",
+            effective=True,
+            ops_dir=ops_dir,
+            detail={"active_gear": active_gear, "required": True, "receipt_count": 0},
+        )
         return (
             {
                 "status": "alarm",
@@ -287,6 +385,13 @@ def _check_jev_live(
             [alarm],
         )
 
+    _emit_core_check_telemetry(
+        check_name="jev_live",
+        status="ok",
+        effective=True,
+        ops_dir=ops_dir,
+        detail={"active_gear": active_gear, "required": True, "receipt_count": receipt_count},
+    )
     return (
         {
             "status": "ok",
@@ -560,6 +665,17 @@ def _check_cul_outcomes(
         "cul_preemption_count": preemption_count,
         "cul_abstention_rate": abstention_rate,
     }
+    _emit_core_check_telemetry(
+        check_name="cul_outcomes",
+        status=status,
+        effective=count > 0,
+        ops_dir=ops_dir,
+        detail={
+            "enabled": enabled,
+            "cul_outcomes_count": count,
+            "cul_live_success_count": non_abstained_success_count,
+        },
+    )
     return result, alarms
 
 
@@ -570,6 +686,13 @@ def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, 
     try:
         report = _borax_stub_audit.run_borax_stub_audit(root)
     except Exception as exc:
+        _emit_core_check_telemetry(
+            check_name="borax_stub_audit",
+            status="error",
+            effective=False,
+            ops_dir=root / ".ops",
+            detail={"total_modules": 0, "p0_count": 0},
+        )
         return (
             {
                 "status": "error",
@@ -608,4 +731,15 @@ def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, 
                 ),
             }
         )
+    _emit_core_check_telemetry(
+        check_name="borax_stub_audit",
+        status=check["status"],
+        effective=bool(check["total_modules"] > 0 or p0_count > 0),
+        ops_dir=root / ".ops",
+        detail={
+            "total_modules": check["total_modules"],
+            "p0_count": p0_count,
+            "p1_count": p1_count,
+        },
+    )
     return check, alarms

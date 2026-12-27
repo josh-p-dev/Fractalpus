@@ -6,7 +6,7 @@ OpenRouter ``deepseek/deepseek-v4.1-flash-1214`` with deterministic S0 fallbacks
 1. ``summarize_spooled_output``: Semantic Log Spooler for >8KB tool outputs with
    SHA-256 content caching and mandatory secret/path redaction.
 2. ``synthesize_lane_briefing``: L0-L4 Pre-Dispatch Context Synthesizer producing
-   a surgical <=150-word briefing (pure-stdlib fast-path when <=120 words).
+   a surgical <=150-word briefing (pure-stdlib fast-path when <=24 words).
 3. ``distill_trace_candidates``: Read-only Stop/Sleep Trace Semantic Distiller
    emitting candidate ArrivalTablet + SmartScript JSON structures.
 """
@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -77,25 +78,211 @@ def is_embedded_llm_disabled() -> bool:
     return os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() in _TRUTHY
 
 
+def _read_key_file(raw_path: str) -> str:
+    """Read an API key from a file path if it exists and is readable (fail-open)."""
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    try:
+        key_path = Path(cleaned).expanduser()
+        if not key_path.is_file():
+            return ""
+        content = key_path.read_text(encoding="utf-8-sig").strip()
+        for line in content.splitlines():
+            tok = line.strip()
+            if tok and not tok.startswith("#"):
+                return tok
+    except Exception:
+        pass
+    return ""
+
+
+def _read_key_from_json(json_path: Path) -> str:
+    """Read OpenRouter API key from a JSON secrets file (zero disk writes, fail-open)."""
+    try:
+        if not json_path.is_file():
+            return ""
+        raw = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, Mapping):
+            for key_name in ("OPENROUTER_API_KEY", "openrouter_api_key"):
+                val = raw.get(key_name)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            key_file = raw.get("openrouter_key_file")
+            if isinstance(key_file, str) and key_file.strip():
+                file_val = _read_key_file(key_file)
+                if file_val:
+                    return file_val
+    except Exception:
+        pass
+    return ""
+
+
+def _read_key_from_hkcu_env() -> str:
+    """Windows HKCU\\Environment fallback (hermetically skipped inside pytest)."""
+    if os.name != "nt":
+        return ""
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("FRACTALPUS_ALLOW_REGISTRY_IN_PYTEST", "").strip() != "1"
+    ):
+        return ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+            for val_name in ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_FILE"):
+                try:
+                    raw_val, _ = winreg.QueryValueEx(reg_key, val_name)
+                except OSError:
+                    continue
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    continue
+                if val_name == "OPENROUTER_API_KEY":
+                    return raw_val.strip()
+                file_val = _read_key_file(raw_val)
+                if file_val:
+                    return file_val
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_existing_ops_dir(ops_dir: str | Path | None = None) -> Path | None:
+    """Resolve an already-initialized ``.ops`` directory without ever creating it."""
+    candidates: list[Path] = []
+    if ops_dir is not None:
+        try:
+            candidates.append(Path(ops_dir))
+        except Exception:
+            pass
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        candidates.append(Path(env_ops))
+    try:
+        candidates.append(Path.cwd() / ".ops")
+    except Exception:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _meter_embedded_openrouter_call(
+    resolved_ops: Path,
+    *,
+    action: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    base_url_custom: bool,
+) -> None:
+    """Fail-open BudgetLedger + DecisionEffectV1 metering for a successful S2 call."""
+    cost_usd: float = 0.0
+    receipt_id = f"hook_acc_{uuid.uuid4().hex[:12]}"
+
+    # 1. BudgetLedger metering (fail-open; always close DB handle).
+    ledger: Any = None
+    try:
+        from fractalpus.budget.ledger import (
+            BudgetLedger,
+            DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
+            estimate_openrouter_cost_usd,
+        )
+
+        est = estimate_openrouter_cost_usd(input_tokens, output_tokens, model=model)
+        cost_usd = float(est) if est is not None else 0.0
+        db_path = resolved_ops / "budget_ledger.db"
+        ledger = BudgetLedger(db_path)
+        handle = ledger.reserve(
+            "hook_accelerators",
+            DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
+            max(cost_usd, 1e-9),
+        )
+        commit_receipt = ledger.commit(handle.reservation_id, cost_usd)
+        if getattr(commit_receipt, "reservation_id", None):
+            receipt_id = str(commit_receipt.reservation_id)
+    except Exception:
+        pass
+    finally:
+        if ledger is not None:
+            try:
+                ledger.close()
+            except Exception:
+                pass
+
+    # 2. DecisionContractV1 + DecisionEffectV1 telemetry (fail-open).
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        record_organ_activation(
+            "fractalpus.intel.hook_accelerators",
+            phase=f"intel:{action}",
+            invoked=True,
+            effective=True,
+            provenance="live_execution",
+            ops_dir=resolved_ops,
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": "fractalpus.intel.hook_accelerators",
+                "identified_consumer": f"hook_accelerators.{action}",
+                "activation_mechanism": "embedded_openrouter_s2",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": "fractalpus.intel.hook_accelerators",
+                "claimed_state": "EFFECTIVE",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": True,
+                    "before": f"raw:{action}",
+                    "after": f"s2:{model}:in={input_tokens}:out={output_tokens}",
+                    "receipt_id": receipt_id,
+                },
+            },
+            detail={
+                "model": model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "base_url_custom": base_url_custom,
+            },
+        )
+    except Exception:
+        pass
+
+
 def resolve_openrouter_api_key(api_key: str | None = None) -> str:
-    """Resolve OpenRouter API key from explicit arg, env, or ``~/.fractalpus/secrets.json``."""
+    """Resolve OpenRouter API key across explicit arg, env, local/user JSON, and HKCU."""
     if isinstance(api_key, str) and api_key.strip():
         return api_key.strip()
     env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if env_key:
         return env_key
+    env_key_file = os.environ.get("OPENROUTER_API_KEY_FILE", "").strip()
+    if env_key_file:
+        file_val = _read_key_file(env_key_file)
+        if file_val:
+            return file_val
     try:
-        secrets_path = Path.home() / ".fractalpus" / "secrets.json"
-        if secrets_path.is_file():
-            raw = json.loads(secrets_path.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, Mapping):
-                for key_name in ("OPENROUTER_API_KEY", "openrouter_api_key"):
-                    val = raw.get(key_name)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
+        local_val = _read_key_from_json(Path.cwd() / ".ops" / "fractalpus.local.json")
+        if local_val:
+            return local_val
     except Exception:
         pass
-    return ""
+    try:
+        user_val = _read_key_from_json(Path.home() / ".fractalpus" / "secrets.json")
+        if user_val:
+            return user_val
+    except Exception:
+        pass
+    return _read_key_from_hkcu_env()
 
 
 def redact_for_egress(text: str) -> str:
@@ -128,10 +315,15 @@ def _call_embedded_openrouter(
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_tokens: int | None = None,
+    ops_dir: str | Path | None = None,
+    action: str = "hook_accelerator",
 ) -> str | None:
     """Invoke embedded OpenRouter via optional ``openrouter_client`` or pure-stdlib HTTP."""
     if not api_key or is_embedded_llm_disabled():
         return None
+
+    resolved_ops = _resolve_existing_ops_dir(ops_dir)
+    base_url_custom = bool(base_url)
 
     # Optional dynamic integration with Y-1's openrouter_client when no custom base_url override.
     if base_url is None:
@@ -149,12 +341,38 @@ def _call_embedded_openrouter(
                     timeout_seconds=timeout_seconds,
                     max_tokens=max_tokens,
                 )
+                txt_out = ""
+                in_tok: int | None = None
+                out_tok: int | None = None
                 if isinstance(res, str) and res.strip():
-                    return res.strip()
-                if isinstance(res, Mapping):
+                    txt_out = res.strip()
+                elif isinstance(res, Mapping):
                     txt = res.get("text") or res.get("content")
                     if isinstance(txt, str) and txt.strip():
-                        return txt.strip()
+                        txt_out = txt.strip()
+                    usage = res.get("usage")
+                    if isinstance(usage, Mapping):
+                        raw_in = usage.get("prompt_tokens")
+                        if raw_in is None:
+                            raw_in = usage.get("input_tokens")
+                        raw_out = usage.get("completion_tokens")
+                        if raw_out is None:
+                            raw_out = usage.get("output_tokens")
+                        if isinstance(raw_in, int) and raw_in >= 0:
+                            in_tok = raw_in
+                        if isinstance(raw_out, int) and raw_out >= 0:
+                            out_tok = raw_out
+                if txt_out:
+                    if resolved_ops is not None:
+                        _meter_embedded_openrouter_call(
+                            resolved_ops,
+                            action=action,
+                            model=model,
+                            input_tokens=in_tok if in_tok is not None else max(1, len(prompt) // 4),
+                            output_tokens=out_tok if out_tok is not None else max(1, len(txt_out) // 4),
+                            base_url_custom=False,
+                        )
+                    return txt_out
         except Exception:
             pass
 
@@ -195,7 +413,31 @@ def _call_embedded_openrouter(
                 if isinstance(msg, Mapping):
                     content = msg.get("content")
                     if isinstance(content, str) and content.strip():
-                        return content.strip()
+                        txt_out = content.strip()
+                        if resolved_ops is not None:
+                            usage = parsed.get("usage")
+                            in_tok = None
+                            out_tok = None
+                            if isinstance(usage, Mapping):
+                                raw_in = usage.get("prompt_tokens")
+                                if raw_in is None:
+                                    raw_in = usage.get("input_tokens")
+                                raw_out = usage.get("completion_tokens")
+                                if raw_out is None:
+                                    raw_out = usage.get("output_tokens")
+                                if isinstance(raw_in, int) and raw_in >= 0:
+                                    in_tok = raw_in
+                                if isinstance(raw_out, int) and raw_out >= 0:
+                                    out_tok = raw_out
+                            _meter_embedded_openrouter_call(
+                                resolved_ops,
+                                action=action,
+                                model=model,
+                                input_tokens=in_tok if in_tok is not None else max(1, len(prompt) // 4),
+                                output_tokens=out_tok if out_tok is not None else max(1, len(txt_out) // 4),
+                                base_url_custom=base_url_custom,
+                            )
+                        return txt_out
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
         return None
     except Exception:
@@ -262,6 +504,7 @@ def summarize_spooled_output(
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     enabled: bool = True,
+    ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 1: Semantic Log Spooler for >8KB tool outputs (fail-open, SHA-256 cached)."""
     raw_bytes = raw_text.encode("utf-8", errors="replace")
@@ -325,6 +568,8 @@ def summarize_spooled_output(
             model=model,
             timeout_seconds=timeout_seconds,
             max_tokens=None,
+            ops_dir=ops_dir,
+            action="summarize_spooled_output",
         )
         if llm_text:
             llm_lines = [ln.strip() for ln in llm_text.splitlines() if ln.strip()][:8]
@@ -374,12 +619,13 @@ def synthesize_lane_briefing(
     raw_context: str,
     *,
     max_words: int = 150,
-    compact_threshold_words: int = 120,
+    compact_threshold_words: int = 24,
     api_key: str | None = None,
     base_url: str | None = None,
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     enabled: bool = True,
+    ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 2: L0-L4 Pre-Dispatch Context Synthesizer (<=150 words, fail-open)."""
     cleaned = str(raw_context or "").strip()
@@ -411,6 +657,8 @@ def synthesize_lane_briefing(
             model=model,
             timeout_seconds=timeout_seconds,
             max_tokens=None,
+            ops_dir=ops_dir,
+            action="synthesize_lane_briefing",
         )
         if llm_text:
             clamped = _clamp_words(llm_text, max_words)
@@ -438,6 +686,7 @@ def distill_trace_candidates(
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     enabled: bool = True,
+    ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 3: Read-only Stop/Sleep Trace Semantic Distiller.
 
@@ -470,6 +719,8 @@ def distill_trace_candidates(
             model=model,
             timeout_seconds=timeout_seconds,
             max_tokens=None,
+            ops_dir=ops_dir,
+            action="distill_trace_candidates",
         )
         if llm_text:
             candidate_str = llm_text.strip()

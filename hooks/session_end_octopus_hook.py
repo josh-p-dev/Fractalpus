@@ -30,6 +30,7 @@ from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -947,6 +948,146 @@ def _phase_scar_harvest(
     return harvested
 
 
+def _load_hook_accelerators() -> Any | None:
+    """Load sibling ``fractalpus/intel/hook_accelerators.py`` via spec_from_file_location (fail-open)."""
+    mod_name = "fractalpus.intel.hook_accelerators"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    acc_path = (
+        Path(__file__).resolve().parent.parent
+        / "fractalpus"
+        / "intel"
+        / "hook_accelerators.py"
+    )
+    if not acc_path.is_file():
+        return None
+    inserted = False
+    mod: Any = None
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, str(acc_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        if mod_name not in sys.modules:
+            sys.modules[mod_name] = mod
+            inserted = True
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001
+        if inserted and sys.modules.get(mod_name) is mod:
+            sys.modules.pop(mod_name, None)
+        return None
+
+
+def _phase_s2_trace_distillation(
+    ops_dir: Path,
+    payload: dict[str, Any],
+    now_iso: str,
+    deadline: float,
+) -> dict[str, Any]:
+    """Optional S2 trace semantic distillation when budget >= 500ms or explicitly enabled."""
+    disabled_raw = os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower()
+    if disabled_raw in {"1", "true", "yes", "on"}:
+        return {"invoked": False, "persisted": False, "reason": "disabled_by_env"}
+
+    force_enabled = os.environ.get("FRACTALPUS_STOP_ENABLE_S2", "").strip() == "1"
+    remaining = deadline - time.monotonic()
+    if not force_enabled and remaining < 0.5:
+        return {"invoked": False, "persisted": False, "reason": "budget_below_500ms"}
+
+    traces: list[Any] = []
+    max_traces = 20
+
+    def _add_trace(item: Any) -> None:
+        if len(traces) >= max_traces or item is None:
+            return
+        if isinstance(item, dict):
+            if item:
+                traces.append(dict(item))
+        elif isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                traces.append(stripped)
+        else:
+            text = str(item).strip()
+            if text:
+                traces.append(text)
+
+    for key in ("errors", "scars", "failures", "commands"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            for entry in val:
+                _add_trace(entry)
+                if len(traces) >= max_traces:
+                    break
+        elif isinstance(val, (str, dict)):
+            _add_trace(val)
+        if len(traces) >= max_traces:
+            break
+
+    if len(traces) < max_traces:
+        for rel_name in ("graveyard.jsonl", "trajectory.jsonl", "tool_trajectory.jsonl"):
+            if len(traces) >= max_traces:
+                break
+            for rec in reversed(_read_tail_jsonl(ops_dir / rel_name)):
+                _add_trace(rec)
+                if len(traces) >= max_traces:
+                    break
+
+    if not traces:
+        return {"invoked": False, "persisted": False, "reason": "no_traces"}
+
+    acc_mod = _load_hook_accelerators()
+    distill_fn = getattr(acc_mod, "distill_trace_candidates", None) if acc_mod is not None else None
+    if not callable(distill_fn):
+        return {"invoked": False, "persisted": False, "reason": "hook_accelerators_unavailable"}
+
+    timeout_s = min(3.0, max(0.5, remaining))
+    kwargs: dict[str, Any] = {"timeout_seconds": timeout_s}
+    try:
+        sig = inspect.signature(distill_fn)
+        if "ops_dir" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["ops_dir"] = ops_dir
+    except (TypeError, ValueError):
+        pass
+
+    distilled = distill_fn(traces, **kwargs)
+    if not isinstance(distilled, dict):
+        return {"invoked": True, "persisted": False, "reason": "invalid_distill_result"}
+
+    engine = str(distilled.get("engine") or "unknown")
+    record = {
+        "schema_version": str(distilled.get("schema_version") or "trace_distill.v1"),
+        "ts_utc": now_iso,
+        "source": ORGAN_NAME,
+        "engine": engine,
+        "arrival_tablets": distilled.get("arrival_tablets")
+        if isinstance(distilled.get("arrival_tablets"), list)
+        else [],
+        "smartscripts": distilled.get("smartscripts")
+        if isinstance(distilled.get("smartscripts"), list)
+        else [],
+        "trace_count": len(traces),
+    }
+
+    persisted = False
+    out_path = ops_dir / "distilled_trace_candidates.jsonl"
+    write_deadline = max(deadline, time.monotonic() + 0.05) if force_enabled else deadline
+    with suppress(OSError, TimeoutError):
+        _append_jsonl(out_path, [record], write_deadline)
+        persisted = True
+
+    return {
+        "invoked": True,
+        "persisted": persisted,
+        "engine": engine,
+        "trace_count": len(traces),
+    }
+
+
 def _check_federation_consent(ops_dir: Path) -> bool:
     cfg = _read_json_file(ops_dir / "fractalpus.json", default={})
     if not isinstance(cfg, dict):
@@ -1095,6 +1236,11 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     with suppress(Exception), _journal_lock(ops_dir / "graveyard.jsonl", deadline):
         scars_harvested = _phase_scar_harvest(ops_dir, data, event_type, now_iso, deadline)
 
+    # Phase B2: Optional S2 trace semantic distillation (fail-open, budget-gated).
+    s2_res: dict[str, Any] = {}
+    with suppress(Exception):
+        s2_res = _phase_s2_trace_distillation(ops_dir, data, now_iso, deadline)
+
     # Phase C: Bounded local bi-temporal memory/pheromone rollup.
     with suppress(Exception), _journal_lock(ops_dir / "pheromones.jsonl", deadline):
         rollup_updated, local_only, federation_emitted = _phase_memory_rollup(
@@ -1188,6 +1334,8 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
         "octopus_brain_invoked": bool(brain_res.get("invoked")),
         "octopus_brain_classified": int(brain_res.get("classified", 0)),
         "octopus_brain_effective": int(brain_res.get("effective", 0)),
+        "s2_trace_distill_engine": str(s2_res.get("engine") or ""),
+        "s2_trace_distill_persisted": bool(s2_res.get("persisted", False)),
         "rollup_updated": rollup_updated,
         "local_only": local_only,
         "federation_emitted": federation_emitted,

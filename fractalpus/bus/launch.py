@@ -534,10 +534,26 @@ def _bind_pre_dispatch_context(
     bound_prompt = prompt_text
     if sections:
         raw_sections_text = "\n\n".join(sections)
+        squad_context = raw_sections_text
+        try:
+            from fractalpus.intel.pre_dispatch_squad import build_pre_dispatch_squad_context
+
+            enriched = build_pre_dispatch_squad_context(
+                raw_sections_text,
+                prompt_text=prompt_text,
+                owned_globs=owned_globs or (),
+                repo_root=resolved_cwd,
+            )
+            if isinstance(enriched, str) and enriched.strip():
+                squad_context = enriched
+                if enriched.strip() != raw_sections_text.strip():
+                    meta["pre_dispatch_squad_enriched"] = True
+        except Exception:
+            squad_context = raw_sections_text
         try:
             from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
 
-            synth = synthesize_lane_briefing(raw_sections_text)
+            synth = synthesize_lane_briefing(squad_context, ops_dir=ops_dir)
             meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
             if (
                 synth.get("compressed")

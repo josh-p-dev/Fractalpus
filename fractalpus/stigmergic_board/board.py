@@ -782,3 +782,18 @@ class StigmergicBoard:
             ops_dir=self._infer_ops_dir(),
         )
         return base_digest
+
+    def build_clue_header(
+        self,
+        scopes: str | Iterable[str] = (),
+        *,
+        max_bytes: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Assemble a bounded MemoRAG System-1 clue header from active repel pheromones."""
+        from fractalpus.stigmergic_board.memorag_clue_index import MemoRAGClueIndex
+
+        index = MemoRAGClueIndex(board=self)
+        scope_arg: str | tuple[str, ...] = scopes if isinstance(scopes, str) else tuple(scopes)
+        header = index.build_clue_header(scope_arg, max_bytes=max_bytes, now=now)
+        return header.to_dict()

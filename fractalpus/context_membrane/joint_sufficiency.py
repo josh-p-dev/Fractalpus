@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
+from fractalpus.context_membrane.sleep_briefing_fademem import (
+    FadeMemScarManager,
+    SleepBriefingStore,
+)
 from fractalpus.humanizer.communication_profile import (
     extract_locked_receipts,
     verify_locked_receipts,
@@ -459,6 +463,9 @@ def project_for_consumer(
     max_bytes: int = 2048,
     available_shard_ids: Sequence[str] | None = None,
     required_couplings: Mapping[str, Sequence[str]] | None = None,
+    briefing_store: SleepBriefingStore | None = None,
+    briefing_domain: str | None = None,
+    scar_manager: FadeMemScarManager | None = None,
 ) -> MembraneProjection:
     """Project raw tool output or ``EvidenceShard``s into a consumer-specific membrane."""
     role = consumer_role if consumer_role in CONSUMER_ROLES else "builder_debug"
@@ -469,6 +476,35 @@ def project_for_consumer(
     else:
         all_shards = list(raw_or_shards)
         original_text = "\n".join(s.text for s in all_shards)
+
+    if briefing_domain:
+        store = briefing_store if briefing_store is not None else SleepBriefingStore(ops_dir=None)
+        pack = store.get(briefing_domain)
+        if pack is not None:
+            all_shards.insert(
+                0,
+                EvidenceShard(
+                    shard_id=f"sleep_briefing_{pack.domain}",
+                    kind="requirement",
+                    text=pack.content,
+                    cone_id="local",
+                ),
+            )
+
+    if scar_manager is not None:
+        selection = scar_manager.select_for_budget(
+            max(128, int(max_bytes) // 2),
+            evict_stale=False,
+        )
+        for scar in selection.active:
+            all_shards.append(
+                EvidenceShard(
+                    shard_id=f"fademem_scar_{scar.scar_id}",
+                    kind="requirement",
+                    text=scar.summary,
+                    cone_id="local",
+                )
+            )
 
     original_bytes = len(original_text.encode("utf-8"))
     selected = _select_shards_for_role(

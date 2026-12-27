@@ -271,26 +271,27 @@ def _extract_workspace_candidates(payload: dict[str, Any] | None, event: Any | N
 
 
 def _lookup_expected_sha256_from_sums(bin_path: Path) -> str | None:
-    sums_path = bin_path.parent / "SHA256SUMS.txt"
-    try:
-        if not sums_path.is_file():
-            return None
-        text = sums_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return None
     target_name = bin_path.name
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for filename in ("SHA256SUMS.txt", "fractalpus-native-SHA256SUMS.txt"):
+        sums_path = bin_path.parent / filename
+        try:
+            if not sums_path.is_file():
+                continue
+            text = sums_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
             continue
-        match = _SHA256SUM_LINE_RE.match(stripped)
-        if not match:
-            continue
-        digest_hex = match.group(1).lower()
-        raw_entry = match.group(2).strip()
-        entry_base = Path(raw_entry.replace("\\", "/")).name
-        if raw_entry == target_name or entry_base == target_name:
-            return digest_hex
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _SHA256SUM_LINE_RE.match(stripped)
+            if not match:
+                continue
+            digest_hex = match.group(1).lower()
+            raw_entry = match.group(2).strip()
+            entry_base = Path(raw_entry.replace("\\", "/")).name
+            if raw_entry == target_name or entry_base == target_name:
+                return digest_hex
     return None
 
 

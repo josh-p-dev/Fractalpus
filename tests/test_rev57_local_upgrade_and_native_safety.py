@@ -909,3 +909,42 @@ def test_isolated_hook_canary_pure_stdlib_and_lazy_bucket_a(tmp_path: Path) -> N
     lazy_out = json.loads(lazy_proc.stdout.decode("utf-8"))
     assert lazy_out["decision"] == "deny"
     assert lazy_out["topo_loaded"] is False
+
+
+def test_upgrade_cell_wires_local_main_and_dispatcher_accepts_both_sha256sums_names(
+    tmp_path: Path,
+) -> None:
+    """Both upgrade_cmd and upgrade_cell accept --local-main, and dispatcher reads SHA256SUMS.txt + fractalpus-native-SHA256SUMS.txt."""
+    import argparse
+    from fractalpus.commands.cli_cells import upgrade_cell
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cell.register_parser(sub)
+    parsed = parser.parse_args(
+        ["upgrade", "--local-main", "--repo-root", str(tmp_path), "--skip-native", "--json"]
+    )
+    assert parsed.local_main is True
+    assert parsed.repo_root == str(tmp_path)
+    assert parsed.skip_native is True
+    assert parsed.json is True
+
+    # --local-main + --check must fail closed with rc=2 in upgrade_cell too.
+    bad = parser.parse_args(["upgrade", "--local-main", "--check", "--json"])
+    assert upgrade_cell.cmd_upgrade(bad) == 2
+
+    # Dispatcher SHA256 lookup must accept both SHA256SUMS.txt and fractalpus-native-SHA256SUMS.txt.
+    bin_dir = tmp_path / "native_bin"
+    bin_dir.mkdir()
+    fake_bin = bin_dir / "fractalpus-native.exe"
+    fake_bin.write_bytes(b"native-binary-payload")
+    digest = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
+
+    prefixed = bin_dir / "fractalpus-native-SHA256SUMS.txt"
+    prefixed.write_text(f"{digest}  fractalpus-native.exe\n", encoding="utf-8")
+    assert pre_disp._lookup_expected_sha256_from_sums(fake_bin) == digest
+
+    prefixed.unlink()
+    standard = bin_dir / "SHA256SUMS.txt"
+    standard.write_text(f"{digest}  fractalpus-native.exe\n", encoding="utf-8")
+    assert pre_disp._lookup_expected_sha256_from_sums(fake_bin) == digest

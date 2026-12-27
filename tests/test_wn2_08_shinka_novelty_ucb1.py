@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from fractalpus.evolution import (
     UCB1OperatorBandit,
     extract_e_value_delta,
 )
+from fractalpus.evolution.shinka_novelty_ucb1 import _hash64_str
 
 _BASE_CANDIDATE = '''
 def compute_weighted_score(items, weights, threshold=0.5):
@@ -474,3 +476,130 @@ def test_extract_e_value_delta_contracts_effects_and_crashes() -> None:
     assert realized == pytest.approx(1.4)
     with pytest.raises(ValueError, match="Unknown operator"):
         bandit.record_outcome("nonexistent_operator", 0.5)
+
+
+def test_crashed_objects_and_nested_containers_never_earn_positive_reward() -> None:
+    assert extract_e_value_delta(SimpleNamespace(crashed=True, e_value=4)) == 0.0
+    assert (
+        extract_e_value_delta(
+            {
+                "decision_contract": {
+                    "behavioral_delta": {"crashed": True, "e_value_delta": 4}
+                }
+            }
+        )
+        == 0.0
+    )
+    assert (
+        extract_e_value_delta(
+            SimpleNamespace(
+                decision_contract=SimpleNamespace(
+                    behavioral_delta={"crashed": True, "e_value_delta": 4}
+                )
+            )
+        )
+        == 0.0
+    )
+    # Negative penalty preserved on object-nested crash.
+    assert extract_e_value_delta(
+        SimpleNamespace(
+            decision_contract=SimpleNamespace(
+                behavioral_delta={"crashed": True, "e_value_delta": -1.5}
+            )
+        )
+    ) == pytest.approx(-1.5)
+    # Cycle protection.
+    cyclic: dict[str, object] = {"e_value_delta": 1.25}
+    cyclic["decision_effect"] = cyclic
+    assert extract_e_value_delta(cyclic) == pytest.approx(1.25)
+
+    cyclic_crash: dict[str, object] = {"crashed": True, "e_value_delta": 3.0}
+    cyclic_crash["contract"] = cyclic_crash
+    assert extract_e_value_delta(cyclic_crash) == 0.0
+
+
+def test_explicit_numeric_reward_preserved_with_metadata() -> None:
+    assert extract_e_value_delta(-2, effect={"crashed": True}) == pytest.approx(-2.0)
+    assert extract_e_value_delta(4, effect={"crashed": True}) == 0.0
+    assert extract_e_value_delta(3, contract={"id": 1}) == pytest.approx(3.0)
+
+    bandit = UCB1OperatorBandit()
+    realized = bandit.record_outcome(
+        "algorithmic_rewrite", -2, effect={"crashed": True}
+    )
+    assert realized == pytest.approx(-2.0)
+
+
+def test_canonicalization_distinguishes_lexical_binding_field_roles_and_none_fields() -> (
+    None
+):
+    flt_lambda = ShinkaNoveltyFilter()
+    d_outer = flt_lambda.evaluate(
+        "def f(x): return (lambda y: x)\n", candidate_id="outer"
+    )
+    d_inner = flt_lambda.evaluate(
+        "def f(x): return (lambda y: y)\n", candidate_id="inner"
+    )
+    assert d_outer.accepted is True
+    assert d_inner.wl_signature != d_outer.wl_signature
+    assert d_inner.accepted is True
+    assert d_inner.latency_ms < 2.0
+
+    flt_slice = ShinkaNoveltyFilter()
+    d_prefix = flt_slice.evaluate("def f(x): return x[:2]\n", candidate_id="prefix")
+    d_suffix = flt_slice.evaluate("def f(x): return x[2:]\n", candidate_id="suffix")
+    assert d_prefix.accepted is True
+    assert d_suffix.wl_signature != d_prefix.wl_signature
+    assert d_suffix.accepted is True
+    assert d_suffix.latency_ms < 2.0
+
+    flt_sub = ShinkaNoveltyFilter()
+    d_ab = flt_sub.evaluate("def f(a, b): return a - b\n", candidate_id="ab")
+    d_ba = flt_sub.evaluate("def f(a, b): return b - a\n", candidate_id="ba")
+    assert d_ab.accepted is True
+    assert d_ba.wl_signature != d_ab.wl_signature
+    assert d_ba.accepted is True
+
+
+def test_ucb1_sliding_window_prevents_operator_starvation() -> None:
+    bandit = UCB1OperatorBandit(window_size=2)
+    for _ in range(15):
+        op = bandit.select_operator()
+        bandit.record_outcome(op, 1.0)
+    summary = bandit.summary()
+    pulls = [
+        summary["arms"][op]["cumulative_pulls"] for op in DEFAULT_MUTATION_OPERATORS
+    ]
+    assert pulls == [3, 3, 3, 3, 3]
+
+    # Never-pulled operators must be prioritized ahead of evicted previously-pulled arms.
+    bandit2 = UCB1OperatorBandit(window_size=2)
+    bandit2.record_outcome(DEFAULT_MUTATION_OPERATORS[0], 1.0)
+    bandit2.record_outcome(DEFAULT_MUTATION_OPERATORS[1], 1.0)
+    bandit2.record_outcome(DEFAULT_MUTATION_OPERATORS[2], 1.0)
+    assert bandit2.select_operator() == DEFAULT_MUTATION_OPERATORS[3]
+
+
+def test_auto_candidate_id_skips_existing_archive_ids() -> None:
+    flt = ShinkaNoveltyFilter()
+    src_a = "def alpha(x):\n    return x + 1\n"
+    src_b = "def beta(values):\n    return sum(v * v for v in values)\n"
+
+    flt.register("cand-1", src_a)
+    d_b = flt.evaluate(src_b)
+    assert d_b.accepted is True
+    assert "cand-1" in flt._by_id
+    assert "cand-2" in flt._by_id
+
+    dup_a = flt.evaluate(src_a, candidate_id="dup-a")
+    assert dup_a.accepted is False
+    assert dup_a.nearest_id == "cand-1"
+
+
+def test_hash64_str_cache_is_bounded() -> None:
+    assert _hash64_str.cache_info().maxsize == 4096
+    for i in range(4200):
+        _hash64_str(f"wn2-08-bound-check-{i}")
+    info = _hash64_str.cache_info()
+    assert info.maxsize == 4096
+    assert info.currsize <= 4096

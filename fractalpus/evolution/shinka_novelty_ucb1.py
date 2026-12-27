@@ -121,12 +121,30 @@ _FALLBACK_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|[^\sA-Za-z0-9_]+"
 )
 
+_NESTED_CONTAINER_KEYS = (
+    "decision_effect",
+    "decision_contract",
+    "effect",
+    "contract",
+)
 _DELTA_CONTAINER_KEYS = (
     "behavioral_delta",
     "behavioral_delta_receipt",
     "downstream_receipt",
 )
 _NUMERIC_DELTA_KEYS = ("e_value_delta", "e_value", "fitness_delta", "delta", "reward")
+_PRIMITIVE_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    list,
+    tuple,
+    set,
+    frozenset,
+)
 
 
 _MASK64 = (1 << 64) - 1
@@ -134,7 +152,7 @@ _FNV_OFFSET = 14695981039346656037
 _FNV_PRIME = 1099511628211
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=4096)
 def _hash64_str(payload: str) -> int:
     """Deterministic C-accelerated 64-bit blake2b digest for structural labels."""
     digest = blake2b(payload.encode("utf-8"), digest_size=8).digest()
@@ -216,12 +234,13 @@ def _strip_leading_docstring(body: list[ast.stmt]) -> None:
 
 
 class _Scope:
-    __slots__ = ("mapping", "counter", "is_comprehension", "preserved")
+    __slots__ = ("mapping", "counter", "is_comprehension", "depth", "preserved")
 
-    def __init__(self, *, is_comprehension: bool = False) -> None:
+    def __init__(self, *, is_comprehension: bool = False, depth: int = 0) -> None:
         self.mapping: dict[str, str] = {}
         self.counter: int = 0
         self.is_comprehension: bool = is_comprehension
+        self.depth: int = depth
         self.preserved: set[str] = set()
 
     def bind(self, name: str) -> str:
@@ -230,7 +249,7 @@ class _Scope:
         existing = self.mapping.get(name)
         if existing is not None:
             return existing
-        canonical = f"v{self.counter}"
+        canonical = f"s{self.depth}_v{self.counter}"
         self.counter += 1
         self.mapping[name] = canonical
         return canonical
@@ -239,7 +258,7 @@ class _Scope:
         if name in _PRESERVED_BUILTINS or name in self.preserved:
             return None, name
         previous = self.mapping.get(name)
-        canonical = f"v{self.counter}"
+        canonical = f"s{self.depth}_v{self.counter}"
         self.counter += 1
         self.mapping[name] = canonical
         return previous, canonical
@@ -249,7 +268,7 @@ class _AlphaNormalizer(ast.NodeTransformer):
     """Scope-aware alpha-normalizer for local variables, parameters, and bindings."""
 
     def __init__(self) -> None:
-        self._scopes: list[_Scope] = [_Scope(is_comprehension=False)]
+        self._scopes: list[_Scope] = [_Scope(is_comprehension=False, depth=0)]
 
     def _current(self) -> _Scope:
         return self._scopes[-1]
@@ -318,7 +337,7 @@ class _AlphaNormalizer(ast.NodeTransformer):
         if node.returns is not None:
             node.returns = self.visit(node.returns)
 
-        scope = _Scope(is_comprehension=False)
+        scope = _Scope(is_comprehension=False, depth=len(self._scopes))
         self._collect_declared_globals(node.body, scope)
         self._scopes.append(scope)
         try:
@@ -341,7 +360,7 @@ class _AlphaNormalizer(ast.NodeTransformer):
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
         node.bases = [self.visit(b) for b in node.bases]
         node.keywords = [self.visit(kw) for kw in node.keywords]
-        scope = _Scope(is_comprehension=False)
+        scope = _Scope(is_comprehension=False, depth=len(self._scopes))
         self._scopes.append(scope)
         try:
             node.body = [self.visit(stmt) for stmt in node.body]
@@ -351,7 +370,7 @@ class _AlphaNormalizer(ast.NodeTransformer):
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.Lambda:
         self._visit_args_annotations_and_defaults(node.args)
-        scope = _Scope(is_comprehension=False)
+        scope = _Scope(is_comprehension=False, depth=len(self._scopes))
         self._scopes.append(scope)
         try:
             self._bind_arguments(node.args, scope)
@@ -423,7 +442,7 @@ class _AlphaNormalizer(ast.NodeTransformer):
         if not generators:
             return self.generic_visit(node)
         generators[0].iter = self.visit(generators[0].iter)
-        scope = _Scope(is_comprehension=True)
+        scope = _Scope(is_comprehension=True, depth=len(self._scopes))
         self._scopes.append(scope)
         try:
             generators[0].target = self.visit(generators[0].target)
@@ -561,23 +580,33 @@ def _extract_ast_features(
     _hash = _hash64_str
     _node_lbl = _node_label
 
-    def _collect(node: ast.AST) -> int:
+    def _collect(node: ast.AST, field_name: str = "") -> int:
         idx = len(labels)
-        labels.append(_node_lbl(node))
-        kids: list[int] = []
-        children_list.append(kids)
+        base_lbl = _node_lbl(node)
         nd = node.__dict__
+        absent: list[str] = []
+        field_entries: list[tuple[str, Any]] = []
         for field in node._fields:
             val = nd.get(field)
             if val is None:
-                continue
+                absent.append(f"!{field}")
+            else:
+                field_entries.append((field, val))
+        if absent:
+            base_lbl = f"{base_lbl}|{','.join(absent)}"
+        if field_name:
+            base_lbl = f"{field_name}:{base_lbl}"
+        labels.append(base_lbl)
+        kids: list[int] = []
+        children_list.append(kids)
+        for field, val in field_entries:
             vt = type(val)
             if vt is list:
                 for item in val:
                     if isinstance(item, _AST) and not isinstance(item, _ignored):
-                        kids.append(_collect(item))
+                        kids.append(_collect(item, field))
             elif isinstance(val, _AST) and not isinstance(val, _ignored):
-                kids.append(_collect(val))
+                kids.append(_collect(val, field))
         return idx
 
     _collect(tree)
@@ -845,8 +874,11 @@ class ShinkaNoveltyFilter:
         """Evaluate a candidate against archived programs before execution."""
         t0 = time.perf_counter()
         if candidate_id is None:
-            self._auto_seq += 1
-            cid = f"cand-{self._auto_seq}"
+            while True:
+                self._auto_seq += 1
+                cid = f"cand-{self._auto_seq}"
+                if cid not in self._by_id:
+                    break
         else:
             cid = candidate_id
 
@@ -944,32 +976,84 @@ class ShinkaNoveltyFilter:
         }
 
 
-def _has_crash_signal(containers: list[Mapping[str, Any]]) -> bool:
+def _is_traversable(obj: Any) -> bool:
+    if isinstance(obj, Mapping):
+        return True
+    if isinstance(obj, _PRIMITIVE_TYPES):
+        return False
+    if isinstance(obj, type) or callable(obj):
+        return False
+    return True
+
+
+def _get_container_value(src: Any, key: str) -> Any:
+    if isinstance(src, Mapping):
+        return src.get(key)
+    return getattr(src, key, None)
+
+
+def _collect_containers(raw_sources: list[Any]) -> tuple[list[Any], list[Any]]:
+    all_containers: list[Any] = []
+    delta_containers: list[Any] = []
+    seen_all: set[int] = set()
+    seen_delta: set[int] = set()
+    queue: deque[tuple[Any, bool]] = deque()
+
+    for src in raw_sources:
+        if _is_traversable(src):
+            queue.append((src, False))
+
+    while queue:
+        cur, is_delta = queue.popleft()
+        obj_id = id(cur)
+        if is_delta and obj_id not in seen_delta:
+            seen_delta.add(obj_id)
+            delta_containers.append(cur)
+        if obj_id in seen_all:
+            continue
+        seen_all.add(obj_id)
+        all_containers.append(cur)
+
+        for nested_key in _NESTED_CONTAINER_KEYS:
+            child = _get_container_value(cur, nested_key)
+            if _is_traversable(child):
+                queue.append((child, False))
+        for delta_key in _DELTA_CONTAINER_KEYS:
+            child = _get_container_value(cur, delta_key)
+            if _is_traversable(child):
+                queue.append((child, True))
+
+    return all_containers, delta_containers
+
+
+def _has_crash_signal(containers: list[Any]) -> bool:
     for src in containers:
-        if src.get("crashed") is True:
+        if _get_container_value(src, "crashed") is True:
             return True
         if any(
-            isinstance(src.get(k), str) and src[k].strip()
-            for k in ("error_type", "crash_reason")
+            isinstance(v, str) and v.strip()
+            for v in (
+                _get_container_value(src, k) for k in ("error_type", "crash_reason")
+            )
         ):
             return True
         for k in ("crash_count", "crashes"):
-            val = _finite_number(src.get(k))
+            val = _finite_number(_get_container_value(src, k))
             if val is not None and val > 0.0:
                 return True
-        ec = _finite_number(src.get("exit_code"))
+        ec = _finite_number(_get_container_value(src, "exit_code"))
         if ec is not None and ec != 0.0:
             return True
     return False
 
 
-def _extract_numeric_from_mapping(src: Mapping[str, Any]) -> float | None:
+def _extract_numeric_from_mapping(src: Any) -> float | None:
     for key in _NUMERIC_DELTA_KEYS:
-        num = _finite_number(src.get(key))
+        num = _finite_number(_get_container_value(src, key))
         if num is not None:
             return num
-    before = _finite_number(src.get("before"))
-    after = _finite_number(src.get("after"))
+    before = _finite_number(_get_container_value(src, "before"))
+    after = _finite_number(_get_container_value(src, "after"))
     if before is not None and after is not None:
         return after - before
     return None
@@ -1004,86 +1088,43 @@ def extract_e_value_delta(
         )
     if isinstance(outcome, bool):
         raise ValueError("bool is not a valid e_value_delta")
+
+    explicit_reward: float | None = None
     if isinstance(outcome, (int, float)):
         num = _finite_number(outcome)
         if num is None:
             raise ValueError(f"e_value_delta must be finite, got {outcome!r}")
         if contract is None and effect is None:
             return num
+        explicit_reward = num
 
-    raw_sources: list[Any] = [outcome]
+    raw_sources: list[Any] = []
+    if explicit_reward is None and outcome is not None:
+        raw_sources.append(outcome)
     if effect is not None:
         raw_sources.append(effect)
     if contract is not None:
         raw_sources.append(contract)
 
-    containers: list[Mapping[str, Any]] = []
-    for src in raw_sources:
-        if isinstance(src, Mapping):
-            containers.append(src)
-            for nested_key in (
-                "decision_effect",
-                "decision_contract",
-                "effect",
-                "contract",
-            ):
-                nested = src.get(nested_key)
-                if isinstance(nested, Mapping):
-                    containers.append(nested)
-            for delta_key in _DELTA_CONTAINER_KEYS:
-                delta_obj = src.get(delta_key)
-                if isinstance(delta_obj, Mapping):
-                    containers.append(delta_obj)
-            # Check nested decision_effect -> behavioral_delta as well.
-            de = src.get("decision_effect")
-            if isinstance(de, Mapping):
-                for delta_key in _DELTA_CONTAINER_KEYS:
-                    delta_obj = de.get(delta_key)
-                    if isinstance(delta_obj, Mapping):
-                        containers.append(delta_obj)
+    all_containers, delta_containers = _collect_containers(raw_sources)
+    crashed = _has_crash_signal(all_containers)
 
-    crashed = _has_crash_signal(containers)
+    if explicit_reward is not None:
+        return min(0.0, explicit_reward) if crashed else explicit_reward
 
-    # First check nested behavioral_delta mappings for explicit deltas / before-after.
     extracted: float | None = None
-    for src in containers:
-        for delta_key in _DELTA_CONTAINER_KEYS:
-            delta_obj = src.get(delta_key)
-            if isinstance(delta_obj, Mapping):
-                val = _extract_numeric_from_mapping(delta_obj)
-                if val is not None:
-                    extracted = val
-                    break
-        if extracted is not None:
+    for src in delta_containers:
+        val = _extract_numeric_from_mapping(src)
+        if val is not None:
+            extracted = val
             break
 
-    # Next check top-level / nested contract & effect mappings directly.
     if extracted is None:
-        for src in containers:
+        for src in all_containers:
             val = _extract_numeric_from_mapping(src)
             if val is not None:
                 extracted = val
                 break
-
-    # Finally inspect attribute-bearing objects (e.g., GateDecision / ExperimentResult).
-    if extracted is None:
-        for src in raw_sources:
-            if isinstance(src, Mapping):
-                continue
-            for attr in ("e_value_delta", "e_value", "fitness_delta"):
-                if hasattr(src, attr):
-                    val = _finite_number(getattr(src, attr))
-                    if val is not None:
-                        extracted = val
-                        break
-            if extracted is not None:
-                break
-            bd = getattr(src, "behavioral_delta", None)
-            if isinstance(bd, Mapping):
-                val = _extract_numeric_from_mapping(bd)
-                if val is not None:
-                    extracted = val
-                    break
 
     if extracted is None:
         if crashed:
@@ -1153,6 +1194,7 @@ class UCB1OperatorBandit:
         self._last_reward: dict[str, float | None] = {
             op: None for op in self._operators
         }
+        self._last_pull_step: dict[str, int] = {op: -1 for op in self._operators}
         self._total_steps = 0
 
     @property
@@ -1201,8 +1243,25 @@ class UCB1OperatorBandit:
         return scores
 
     def select_operator(self) -> str:
-        """Select the highest-scoring operator with deterministic tuple-order tie-breaking."""
+        """Select the highest-scoring operator with starvation-free tie-breaking."""
         scores = self.ucb_scores()
+        inf_ops = [
+            (idx, op)
+            for idx, op in enumerate(self._operators)
+            if math.isinf(scores[op])
+        ]
+        if inf_ops:
+            _, best_op = min(
+                inf_ops,
+                key=lambda item: (
+                    self._cumulative_pulls[item[1]] > 0,
+                    self._last_pull_step[item[1]],
+                    self._cumulative_pulls[item[1]],
+                    item[0],
+                ),
+            )
+            return best_op
+
         best_op = self._operators[0]
         best_score = scores[best_op]
         for op in self._operators[1:]:
@@ -1232,6 +1291,7 @@ class UCB1OperatorBandit:
         self._window.append((operator, reward))
         self._cumulative_pulls[operator] += 1
         self._last_reward[operator] = reward
+        self._last_pull_step[operator] = self._total_steps
         self._total_steps += 1
         return reward
 

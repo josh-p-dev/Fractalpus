@@ -235,6 +235,20 @@ def test_env_overrides_and_fallbacks_preserve_gpu_preference(
     assert rep_cpu_pref.selected_device == "cpu"
     assert rep_cpu_pref.any_runtime_gpu_verified is True
 
+    # Valid FRACTALPUS_ACCELERATOR_PYTHON outside candidates updates global any_runtime_* truth
+    rep_outside_gpu = hd.discover_hardware(
+        candidates=["/py/cpu/python"],
+        current_python="/py/cpu/python",
+        env={"FRACTALPUS_ACCELERATOR_PYTHON": "/py/gpu/python"},
+    )
+    assert rep_outside_gpu.selected_python == "/py/gpu/python"
+    assert rep_outside_gpu.override_source == "FRACTALPUS_ACCELERATOR_PYTHON"
+    assert rep_outside_gpu.selected_device == "cuda"
+    assert rep_outside_gpu.runtime_cuda_verified is True
+    assert rep_outside_gpu.any_runtime_cuda_verified is True
+    assert rep_outside_gpu.any_runtime_gpu_verified is True
+    assert "/py/gpu/python" in rep_outside_gpu.gpu_interpreters
+
     # Specific unavailable GPU backend (mlx) falls back to another verified GPU (cuda) before cpu
     rep_mlx_fallback = hd.discover_hardware(
         candidates=["/py/cpu/python", "/py/gpu/python"],
@@ -317,6 +331,22 @@ def test_amd_rocm_classified_as_rocm_not_cuda(
     assert report.runtime_cuda_verified is False
     assert report.cuda_available is False
     assert report.rocm.runtime_rocm_verified is True
+
+    # Honesty Ladder: ROCm driver detected with CPU-only runtime => diagnostic emitted
+    monkeypatch.setattr(
+        hd,
+        "probe_interpreter",
+        lambda p, **kw: _make_probe(str(p), cuda=False, rocm=False),
+    )
+    rep_rocm_cpu = hd.discover_hardware(
+        candidates=["/opt/rocm-venv/bin/python"],
+        current_python="/opt/rocm-venv/bin/python",
+        env={},
+    )
+    assert rep_rocm_cpu.rocm.driver_detected is True
+    assert rep_rocm_cpu.runtime_rocm_verified is False
+    assert rep_rocm_cpu.selected_device == "cpu"
+    assert any("rocm-smi" in d.lower() for d in rep_rocm_cpu.diagnostics)
 
 
 # 7. Multi-Python candidate discovery across Conda, uv, pyenv, VIRTUAL_ENV, CONDA_PREFIX, env override

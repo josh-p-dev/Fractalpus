@@ -19,6 +19,7 @@ Honesty Ladder invariants:
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import json
 import os
@@ -488,7 +489,7 @@ def _detect_simd_flags(
                 (39, "avx"),
                 (40, "avx2"),
                 (41, "avx512"),
-                (29, "neon"),
+                (19, "neon"),
             )
             for code, name in win_flags:
                 if is_present(code):
@@ -579,12 +580,17 @@ def _python_in_env_dir(env_dir: Path, *, is_windows: bool) -> list[Path]:
     ]
 
 
-def _discover_windows_py_launcher(*, timeout_s: float = 3.0) -> list[Path]:
+def _discover_windows_py_launcher(
+    *,
+    timeout_s: float = 3.0,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
     results: list[Path] = []
-    if not shutil.which("py"):
+    env_map = os.environ if env is None else env
+    if not shutil.which("py", path=env_map.get("PATH")):
         return results
     try:
-        proc = _run_cmd(["py", "-0p"], timeout_s=timeout_s)
+        proc = _run_cmd(["py", "-0p"], timeout_s=timeout_s, env=env_map)
         if proc.returncode != 0:
             return results
         for line in (proc.stdout or "").splitlines():
@@ -751,7 +757,7 @@ def discover_python_candidates(
 
     # 8. System interpreters
     if win:
-        for py in _discover_windows_py_launcher():
+        for py in _discover_windows_py_launcher(env=env_map):
             _add(py)
     else:
         for sys_py in (
@@ -803,67 +809,69 @@ if not deep:
     print(json.dumps(result))
     sys.exit(0)
 
-try:
-    import torch  # type: ignore
-
-    result["torch_installed"] = True
-    result["torch_version"] = getattr(torch, "__version__", None)
-    torch_ver = getattr(torch, "version", None)
-    cuda_ver = getattr(torch_ver, "cuda", None) if torch_ver is not None else None
-    hip_ver = getattr(torch_ver, "hip", None) if torch_ver is not None else None
-    result["torch_cuda_version"] = cuda_ver
-    result["torch_hip_version"] = hip_ver
-
-    raw_cuda = False
+if importlib.util.find_spec("torch") is not None:
     try:
-        raw_cuda = bool(torch.cuda.is_available())
-    except Exception:
+        import torch  # type: ignore
+
+        result["torch_installed"] = True
+        result["torch_version"] = getattr(torch, "__version__", None)
+        torch_ver = getattr(torch, "version", None)
+        cuda_ver = getattr(torch_ver, "cuda", None) if torch_ver is not None else None
+        hip_ver = getattr(torch_ver, "hip", None) if torch_ver is not None else None
+        result["torch_cuda_version"] = cuda_ver
+        result["torch_hip_version"] = hip_ver
+
         raw_cuda = False
-
-    if raw_cuda and hip_ver:
-        result["runtime_rocm_verified"] = True
-        result["runtime_cuda_verified"] = False
-        result["cuda_available"] = False
-    elif raw_cuda and cuda_ver:
-        result["runtime_cuda_verified"] = True
-        result["runtime_rocm_verified"] = False
-        result["cuda_available"] = True
-    else:
-        result["runtime_cuda_verified"] = False
-        result["runtime_rocm_verified"] = False
-        result["cuda_available"] = False
-
-    if result["runtime_cuda_verified"] or result["runtime_rocm_verified"]:
         try:
-            cnt = int(torch.cuda.device_count())
-            result["gpu_count"] = cnt
-            if cnt > 0:
-                result["gpu_name"] = str(torch.cuda.get_device_name(0))
+            raw_cuda = bool(torch.cuda.is_available())
+        except Exception:
+            raw_cuda = False
+
+        if raw_cuda and hip_ver:
+            result["runtime_rocm_verified"] = True
+            result["runtime_cuda_verified"] = False
+            result["cuda_available"] = False
+        elif raw_cuda and cuda_ver:
+            result["runtime_cuda_verified"] = True
+            result["runtime_rocm_verified"] = False
+            result["cuda_available"] = True
+        else:
+            result["runtime_cuda_verified"] = False
+            result["runtime_rocm_verified"] = False
+            result["cuda_available"] = False
+
+        if result["runtime_cuda_verified"] or result["runtime_rocm_verified"]:
+            try:
+                cnt = int(torch.cuda.device_count())
+                result["gpu_count"] = cnt
+                if cnt > 0:
+                    result["gpu_name"] = str(torch.cuda.get_device_name(0))
+            except Exception:
+                pass
+
+        try:
+            backends = getattr(torch, "backends", None)
+            mps = getattr(backends, "mps", None)
+            if mps is not None and bool(mps.is_available()):
+                result["runtime_mps_verified"] = True
         except Exception:
             pass
-
-    try:
-        backends = getattr(torch, "backends", None)
-        mps = getattr(backends, "mps", None)
-        if mps is not None and bool(mps.is_available()):
-            result["runtime_mps_verified"] = True
     except Exception:
         pass
-except Exception:
-    pass
 
-try:
-    import mlx.core as mx  # type: ignore
+if importlib.util.find_spec("mlx") is not None:
+    try:
+        import mlx.core as mx  # type: ignore
 
-    result["mlx_installed"] = True
-    metal = getattr(mx, "metal", None)
-    if metal is not None and hasattr(metal, "is_available"):
-        result["runtime_mlx_verified"] = bool(metal.is_available())
-    else:
-        dev = str(mx.default_device()).lower()
-        result["runtime_mlx_verified"] = "gpu" in dev or "metal" in dev
-except Exception:
-    pass
+        result["mlx_installed"] = True
+        metal = getattr(mx, "metal", None)
+        if metal is not None and hasattr(metal, "is_available"):
+            result["runtime_mlx_verified"] = bool(metal.is_available())
+        else:
+            dev = str(mx.default_device()).lower()
+            result["runtime_mlx_verified"] = "gpu" in dev or "metal" in dev
+    except Exception:
+        pass
 
 print(json.dumps(result))
 """
@@ -1074,34 +1082,24 @@ def discover_hardware(
         current_python=cur_py,
     )
 
-    # Probe all candidates (broken ones recorded as healthy=False, never shadow working ones)
-    probes: list[InterpreterProbe] = [
-        probe_interpreter(
-            p,
+    # Probe all candidates concurrently (preserving deterministic order)
+    def _probe_one(path: Path) -> InterpreterProbe:
+        return probe_interpreter(
+            path,
             required_packages=required_packages,
             deep_import=deep_import,
             timeout_s=timeout_s,
             env=env_map,
         )
-        for p in cand_paths
-    ]
 
-    # Global multi-Python truth
-    any_cuda = any(p.healthy and p.runtime_cuda_verified for p in probes)
-    any_rocm = any(p.healthy and p.runtime_rocm_verified for p in probes)
-    any_mps = any(p.healthy and p.runtime_mps_verified for p in probes)
-    any_mlx = any(p.healthy and p.runtime_mlx_verified for p in probes)
-    any_gpu = any_cuda or any_rocm or any_mps or any_mlx
-    gpu_interpreters = [p.python for p in probes if p.healthy and p.any_gpu_verified]
+    if len(cand_paths) > 1:
+        max_workers = min(len(cand_paths), max(4, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            probes = list(pool.map(_probe_one, cand_paths))
+    else:
+        probes = [_probe_one(p) for p in cand_paths]
 
-    apple_cap.runtime_mps_verified = any_mps
-    apple_cap.runtime_mlx_verified = any_mlx
-    rocm_cap.runtime_rocm_verified = any_rocm
-
-    # Eligible interpreters (healthy and have all required packages)
-    eligible = [p for p in probes if p.healthy and not p.missing_packages]
-
-    # Check FRACTALPUS_ACCELERATOR_PYTHON override
+    # Check & merge FRACTALPUS_ACCELERATOR_PYTHON BEFORE computing global multi-Python truth
     accel_env = env_map.get("FRACTALPUS_ACCELERATOR_PYTHON", "").strip()
     override_probe: InterpreterProbe | None = None
     if accel_env:
@@ -1119,8 +1117,6 @@ def discover_hardware(
                 env=env_map,
             )
             probes.insert(0, matched)
-            if matched.healthy and not matched.missing_packages:
-                eligible.insert(0, matched)
         if matched.healthy and not matched.missing_packages:
             override_probe = matched
             override_source = "FRACTALPUS_ACCELERATOR_PYTHON"
@@ -1132,6 +1128,21 @@ def discover_hardware(
             )
             warnings_list.append(msg)
             diagnostics_list.append(msg)
+
+    # Global multi-Python truth (includes FRACTALPUS_ACCELERATOR_PYTHON if probed)
+    any_cuda = any(p.healthy and p.runtime_cuda_verified for p in probes)
+    any_rocm = any(p.healthy and p.runtime_rocm_verified for p in probes)
+    any_mps = any(p.healthy and p.runtime_mps_verified for p in probes)
+    any_mlx = any(p.healthy and p.runtime_mlx_verified for p in probes)
+    any_gpu = any_cuda or any_rocm or any_mps or any_mlx
+    gpu_interpreters = [p.python for p in probes if p.healthy and p.any_gpu_verified]
+
+    apple_cap.runtime_mps_verified = any_mps
+    apple_cap.runtime_mlx_verified = any_mlx
+    rocm_cap.runtime_rocm_verified = any_rocm
+
+    # Eligible interpreters (healthy and have all required packages)
+    eligible = [p for p in probes if p.healthy and not p.missing_packages]
 
     # Select interpreter & device
     selected: InterpreterProbe | None = None
@@ -1210,6 +1221,16 @@ def discover_hardware(
             "NVIDIA GPU driver detected via nvidia-smi, but none of the probed Python "
             "runtimes have verified CUDA-enabled PyTorch (CPU-only wheels or PyTorch not "
             "installed). Reporting runtime_cuda_verified=False and cuda_available=False."
+        )
+        warnings_list.append(msg)
+        diagnostics_list.append(msg)
+
+    # Honesty Ladder diagnostic: AMD ROCm driver detected but no verified ROCm runtime
+    if deep_import and rocm_cap.driver_detected and not any_rocm:
+        msg = (
+            "AMD ROCm driver detected via rocm-smi, but none of the probed Python "
+            "runtimes have verified ROCm-enabled PyTorch (CPU-only wheels or PyTorch not "
+            "installed). Reporting runtime_rocm_verified=False."
         )
         warnings_list.append(msg)
         diagnostics_list.append(msg)

@@ -21,11 +21,15 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     run_cli(owned)
 }
 
-priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out("$s\n")?
+        true
     } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("oracle_rsi: stdout write failed"),
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oracle_rsi: stdout write failed")
+            false
+        }
     }
 }
 
@@ -114,16 +118,18 @@ priv fn firewall_exit_code_from_json(verdict_json: str) -> u8 {
     1u8
 }
 
-priv fn print_usage() needs { std.sys.Stdio } {
+priv fn print_usage() -> bool needs { std.sys.Stdio } {
     write_stdout_line("usage: oracle_rsi <command> [FILE]")
-    write_stdout_line("")
-    write_stdout_line("commands:")
-    write_stdout_line("  --version         print crate version JSON")
-    write_stdout_line("  self-test         run in-process oracle, firewall, and capsule smoke checks")
-    write_stdout_line("  oracle [FILE]     evaluate paired e-value receipts JSON (file or stdin)")
-    write_stdout_line("  firewall [FILE]   evaluate DGM reward-hack firewall JSON (file or stdin)")
-    write_stdout_line("  capsule [FILE]    verify ProofCarryingCapsule JSON (file or stdin)")
-    write_stdout_line("  --help, -h, help  show this help text")
+        && write_stdout_line("")
+        && write_stdout_line("commands:")
+        && write_stdout_line("  --version         print crate version JSON")
+        && write_stdout_line("  self-test         run in-process oracle, firewall, and capsule smoke checks")
+        && write_stdout_line("  oracle [FILE]          evaluate paired e-value receipts JSON (file or stdin)")
+        && write_stdout_line("  firewall [FILE]        evaluate DGM reward-hack firewall JSON (file or stdin)")
+        && write_stdout_line("  capsule [FILE]         verify ProofCarryingCapsule JSON (file or stdin)")
+        && write_stdout_line("  tournament             run in-process adversarial falsification tournament")
+        && write_stdout_line("  counterfactual [FILE]  evaluate counterfactual ledger JSON (file or stdin)")
+        && write_stdout_line("  --help, -h, help       show this help text")
 }
 
 priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } {
@@ -156,12 +162,20 @@ priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } {
     let capsule_hex = sha256_str_hex("abc")
     let capsule_ok = capsule_hex == SHA256_ABC_EXPECTED
 
-    let all_ok = oracle_ok && fw_block_ok && fw_allow_ok && capsule_ok
+    // 4. Adversarial falsification tournament smoke check.
+    let t_report = run_falsification_tournament()
+    let t_ok = t_report.ok
+    let t_poisoned_accepted = t_report.poisoned_accepted
+
+    let all_ok = oracle_ok && fw_block_ok && fw_allow_ok && capsule_ok && t_ok
     let ok_str = if all_ok { "true" } else { "false" }
     let o_str = if oracle_ok { "PROMOTE" } else { "FAIL" }
     let fb_str = if fw_block_ok { "BLOCK" } else { "FAIL" }
     let fa_str = if fw_allow_ok { "ALLOW" } else { "FAIL" }
-    write_stdout_line("{\"ok\":$ok_str,\"oracle\":\"$o_str\",\"firewall_block\":\"$fb_str\",\"firewall_allow\":\"$fa_str\",\"capsule_sha256_abc\":\"$capsule_hex\"}")
+    let t_ok_str = if t_ok { "true" } else { "false" }
+    if !write_stdout_line("{\"ok\":$ok_str,\"oracle\":\"$o_str\",\"firewall_block\":\"$fb_str\",\"firewall_allow\":\"$fa_str\",\"capsule_sha256_abc\":\"$capsule_hex\",\"tournament_ok\":$t_ok_str,\"tournament_poisoned_accepted\":$t_poisoned_accepted}") {
+        return 1u8
+    }
     if all_ok { 0u8 } else { 1u8 }
 }
 
@@ -172,12 +186,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     let cmd = args[0u64].clone()
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
-        write_stdout_line(VERSION_JSON)
-        return 0u8
+        return if write_stdout_line(VERSION_JSON) { 0u8 } else { 1u8 }
     }
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
-        print_usage()
-        return 0u8
+        return if print_usage() { 0u8 } else { 1u8 }
     }
     if cmd == "self-test" {
         if args.len() > 1u64 {
@@ -193,8 +205,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             return 2u8
         }
         let verdict = evaluate_oracle_json(input)
-        write_stdout_line(verdict)
-        return 0u8
+        return if write_stdout_line(verdict) { 0u8 } else { 1u8 }
     }
     if cmd == "firewall" {
         let .Some(input) = read_input_json(args) else { return 2u8 }
@@ -203,7 +214,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             return 2u8
         }
         let verdict = evaluate_firewall_json(input)
-        write_stdout_line(verdict)
+        if !write_stdout_line(verdict) {
+            return 1u8
+        }
         return firewall_exit_code_from_json(verdict)
     }
     if cmd == "capsule" {
@@ -213,8 +226,31 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             return 2u8
         }
         let verdict = verify_capsule_json(input)
-        write_stdout_line(verdict)
-        return 0u8
+        return if write_stdout_line(verdict) { 0u8 } else { 1u8 }
+    }
+    if cmd == "tournament" {
+        if args.len() > 1u64 {
+            write_stderr_line("oracle_rsi: tournament takes no arguments")
+            return 2u8
+        }
+        let report = run_falsification_tournament()
+        let out = tournament_report_to_json(report)
+        if !write_stdout_line(out) {
+            return 1u8
+        }
+        return if json_contains(out, "\"ok\":true") { 0u8 } else { 1u8 }
+    }
+    if cmd == "counterfactual" {
+        let .Some(input) = read_input_json(args) else { return 2u8 }
+        if input.trim().is_empty() {
+            write_stderr_line("oracle_rsi: empty input JSON")
+            return 2u8
+        }
+        let verdict = evaluate_counterfactual_json(input)
+        if !write_stdout_line(verdict) {
+            return 1u8
+        }
+        return if json_contains(verdict, "\"ok\":true") { 0u8 } else { 1u8 }
     }
     write_stderr_line("oracle_rsi: unknown command: $cmd")
     2u8

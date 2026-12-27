@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -21,7 +22,7 @@ from fractalpus.smartscripts.auto_composer import (
     render_smartscript_v2_dag,
     validate_portal_plan,
 )
-from fractalpus.smartscripts.dag import PLAN_SCHEMA_VERSION, DagPlan
+from fractalpus.smartscripts.dag import PLAN_SCHEMA_VERSION, DagPlan, canonical_json_dumps
 
 
 def _seed_repo(tmp_path: Path) -> Path:
@@ -283,16 +284,106 @@ def test_graduate_portal_atomic_and_discoverable(tmp_path: Path) -> None:
     plan = compose_portal_plan("Run py-lint and py-test", catalog, composition_id="py-verify-portal")
 
     store_dir = repo / ".ops" / "smartscripts"
-    receipt = graduate_portal(plan, store_dir, catalog=catalog)
+    receipt = graduate_portal(plan, store_dir, catalog=catalog, allow_unverified_offline=True)
 
+    assert receipt["graduated"] is True and receipt["outcome"] == "act"
     out_file = Path(receipt["path"])
     assert out_file.is_file()
     assert out_file.name == "py-verify-portal.portal.json"
-    assert len(receipt["content_sha256"]) == 64
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    saved_hash = saved.pop("content_sha256")
+    expected_hash = hashlib.sha256(canonical_json_dumps(saved).encode("utf-8")).hexdigest()
+    assert receipt["content_sha256"] == saved_hash == expected_hash
 
     # Re-discovering catalog now includes the graduated portal for recursive composition!
     catalog2 = discover_portal_catalog(repo)
     assert any(n.id == "py-verify-portal" and n.kind == "smartscript" for n in catalog2)
+
+
+def test_consequential_intelligence_perturbation_matrix(tmp_path: Path) -> None:
+    """SS-09..SS-11 Law-4 three-outcome perturbation matrix for graduate_portal."""
+    repo = _seed_repo(tmp_path)
+    catalog = discover_portal_catalog(repo)
+    # Strip native podcast blood verb to simulate a strict lint/test-only catalog
+    lint_test_catalog = [n for n in catalog if n.id != "blood:podcast"]
+
+    # 1. satisfies -> act, graduated=True, .portal.json written
+    plan_ok = compose_portal_plan(
+        "Run py-lint and py-test",
+        lint_test_catalog,
+        composition_id="ci-satisfies",
+        jev_fn=lambda _p, _g: {
+            "covers_goal": True,
+            "missing_safety_gate": False,
+            "verdict": "proceed",
+        },
+    )
+    store_ok = tmp_path / "store_ok"
+    r_ok = graduate_portal(plan_ok, store_ok, catalog=lint_test_catalog)
+    assert r_ok["graduated"] is True and r_ok["outcome"] == "act"
+    assert (store_ok / "ci-satisfies.portal.json").is_file()
+
+    # 2. fails -> hold, graduated=False, ZERO file written
+    plan_fail = compose_portal_plan(
+        "Run py-lint and py-test",
+        lint_test_catalog,
+        composition_id="ci-fails",
+        jev_fn=lambda _p, _g: {
+            "covers_goal": False,
+            "missing_safety_gate": False,
+            "verdict": "fail",
+        },
+    )
+    store_fail = tmp_path / "store_fail"
+    r_fail = graduate_portal(plan_fail, store_fail, catalog=lint_test_catalog)
+    assert r_fail["graduated"] is False and r_fail["outcome"] == "hold"
+    assert not list(store_fail.glob("*.portal.json")) if store_fail.exists() else True
+
+    # 3. cannot-tell -> escalate, graduated=False, ZERO file written
+    plan_ct = compose_portal_plan(
+        "Run py-lint and py-test",
+        lint_test_catalog,
+        composition_id="ci-cannot-tell",
+        jev_fn=lambda _p, _g: {"covers_goal": None, "verdict": "cannot-tell"},
+    )
+    store_ct = tmp_path / "store_ct"
+    r_ct = graduate_portal(plan_ct, store_ct, catalog=lint_test_catalog)
+    assert r_ct["graduated"] is False and r_ct["outcome"] == "escalate"
+    assert not list(store_ct.glob("*.portal.json")) if store_ct.exists() else True
+
+    # 4. unavailable (jev_fn raises RuntimeError) -> escalate, graduated=False, ZERO file written
+    def _boom(_p: dict, _g: str) -> dict:
+        raise RuntimeError("hosted jev unreachable")
+
+    plan_unavail = compose_portal_plan(
+        "Run py-lint and py-test",
+        lint_test_catalog,
+        composition_id="ci-unavailable",
+        jev_fn=_boom,
+    )
+    assert plan_unavail.jev_appraisal is not None
+    assert plan_unavail.jev_appraisal["source"] == "jev_unavailable"
+    store_unavail = tmp_path / "store_unavail"
+    r_unavail = graduate_portal(plan_unavail, store_unavail, catalog=lint_test_catalog)
+    assert r_unavail["graduated"] is False and r_unavail["outcome"] == "escalate"
+    assert not list(store_unavail.glob("*.portal.json")) if store_unavail.exists() else True
+
+    # 5. no_jev on multi-clause goal with unmet podcast clause -> needs_synthesis=True, covers_goal=False, hold
+    plan_gap = compose_portal_plan(
+        "lint Python, run tests, and deliver a playable 45-minute Kokoro podcast",
+        lint_test_catalog,
+        composition_id="ci-unmet-clause",
+    )
+    assert any(n.needs_synthesis for n in plan_gap.nodes)
+    assert plan_gap.jev_appraisal is not None
+    assert plan_gap.jev_appraisal["covers_goal"] is False
+    assert plan_gap.jev_appraisal["verdict"] == "hold"
+    store_gap = tmp_path / "store_gap"
+    r_gap = graduate_portal(
+        plan_gap, store_gap, catalog=lint_test_catalog, allow_unverified_offline=True
+    )
+    assert r_gap["graduated"] is False and r_gap["outcome"] == "hold"
+    assert not list(store_gap.glob("*.portal.json")) if store_gap.exists() else True
 
 
 def test_cli_compose_subcommands_pipeable(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,16 +419,17 @@ def test_cli_compose_subcommands_pipeable(tmp_path: Path, capsys: pytest.Capture
     verify_out = json.loads(capsys.readouterr().out)
     assert verify_out["valid"] is True
 
-    # portal --graduate --json
+    # portal --graduate --allow-unverified-offline --json
     args_portal = parser.parse_args(
         [
             "compose",
             "portal",
             "--goal",
-            "verify python",
+            "py-lint and py-test",
             "--repo-root",
             str(repo),
             "--graduate",
+            "--allow-unverified-offline",
             "--json",
         ]
     )

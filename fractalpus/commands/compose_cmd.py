@@ -107,7 +107,12 @@ def _cmd_portal(args: argparse.Namespace) -> int:
             if args.store_dir
             else repo_root / ".ops" / "smartscripts"
         )
-        result["graduation"] = graduate_portal(plan, store_dir, catalog=catalog)
+        result["graduation"] = graduate_portal(
+            plan,
+            store_dir,
+            catalog=catalog,
+            allow_unverified_offline=bool(getattr(args, "allow_unverified_offline", False)),
+        )
 
     if args.out:
         out_path = Path(args.out).resolve()
@@ -120,7 +125,11 @@ def _cmd_portal(args: argparse.Namespace) -> int:
     else:
         print(f"Compiled portal '{plan.composition_id}' -> smartscript.v2 ({len(plan.nodes)} nodes)")
         if "graduation" in result:
-            print(f"Graduated to: {result['graduation']['path']}")
+            grad = result["graduation"]
+            if grad.get("graduated"):
+                print(f"Graduated to: {grad['path']}")
+            else:
+                print(f"Graduation {grad.get('status')} ({grad.get('outcome')}): {grad.get('reason')}")
         if "out_path" in result:
             print(f"Wrote output: {result['out_path']}")
     return 0
@@ -180,6 +189,11 @@ def register_parser(
     p_portal.add_argument("--goal", required=True, help="Natural-language composition goal.")
     p_portal.add_argument("--repo-root", default=None, help="Repository root path.")
     p_portal.add_argument("--graduate", action="store_true", help="Graduate into .ops/smartscripts/.")
+    p_portal.add_argument(
+        "--allow-unverified-offline",
+        action="store_true",
+        help="Allow graduating a clause-covered offline plan without hosted Jev approval.",
+    )
     p_portal.add_argument("--store-dir", default=None, help="Custom store dir for graduation.")
     p_portal.add_argument("--out", default=None, help="Optional output JSON file path.")
     p_portal.add_argument("--json", action="store_true", help="Emit JSON output.")

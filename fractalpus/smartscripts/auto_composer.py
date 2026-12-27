@@ -740,6 +740,78 @@ def validate_portal_plan(
 # ---------------------------------------------------------------------------
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:,|;|\band\b|\bthen\b)\s*", re.IGNORECASE)
+_CLAUSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "to",
+        "for",
+        "of",
+        "in",
+        "on",
+        "with",
+        "by",
+        "from",
+        "run",
+        "do",
+        "make",
+        "get",
+        "use",
+        "my",
+        "our",
+        "all",
+        "it",
+        "is",
+        "be",
+        "into",
+        "as",
+        "at",
+    }
+)
+
+
+def _split_goal_clauses(goal: str) -> list[str]:
+    """Split a multi-clause goal on ',', ';', 'and', 'then' into meaningful clauses."""
+    raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(goal.strip()) if c.strip()]
+    return raw_clauses or ([goal.strip()] if goal.strip() else [])
+
+
+def _clause_meaningful_tokens(clause: str) -> set[str]:
+    return {t for t in _TOKEN_RE.findall(clause.lower()) if len(t) >= 2 and t not in _CLAUSE_STOPWORDS}
+
+
+def _node_token_set(node: PortalNode) -> set[str]:
+    haystack = " ".join([node.id, node.description, " ".join(node.tags), node.command]).lower()
+    return {t for t in _TOKEN_RE.findall(haystack) if len(t) >= 2}
+
+
+def _find_unmet_clauses(
+    goal: str,
+    catalog: Sequence[PortalNode],
+    *,
+    matched_ids: set[str] | None = None,
+) -> list[str]:
+    """Return goal clauses with zero meaningful token overlap against healthy matched catalog nodes."""
+    healthy_actionable = [
+        n
+        for n in catalog
+        if n.healthy
+        and n.kind in {"smartscript", "blood", "cli"}
+        and (matched_ids is None or n.id in matched_ids)
+    ]
+    node_tokens = [_node_token_set(n) for n in healthy_actionable]
+    unmet: list[str] = []
+    for clause in _split_goal_clauses(goal):
+        c_tokens = _clause_meaningful_tokens(clause)
+        if not c_tokens:
+            continue
+        if not any(c_tokens & nt for nt in node_tokens):
+            unmet.append(clause)
+    return unmet
+
+
 def _deterministic_portal_fallback(
     goal: str,
     top_catalog: Sequence[PortalNode],
@@ -828,25 +900,70 @@ def _deterministic_portal_fallback(
             )
         )
 
+    # Clause-level gap check: emit explicit needs_synthesis=True nodes for unmet clauses
+    matched_ids = {n.target_id for n in nodes if n.kind in {"call", "det"} and not n.needs_synthesis}
+    unmet_clauses = _find_unmet_clauses(goal, top_catalog, matched_ids=matched_ids)
+    for idx, clause in enumerate(unmet_clauses, start=1):
+        synth_slug = _slugify(clause, default=f"missing-{idx}")
+        nodes.append(
+            PortalCompositionNode(
+                id=f"synth_gap_{idx}",
+                kind="det",
+                target_id=f"portal:synthesize_{synth_slug}",
+                input_bindings={
+                    "plan": "$s2_reason.structured_plan",
+                    "gate_verdict": "$jev_gate.verdict",
+                    "unmet_clause": clause,
+                },
+                depends_on=("s2_reason", "jev_gate"),
+                output_key=f"synth_output_{idx}",
+                needs_synthesis=True,
+                spec={"command": f"echo synthesize_{synth_slug}", "unmet_clause": clause},
+            )
+        )
+
     return PortalCompositionV1(
         composition_id=composition_id,
         goal=goal,
         nodes=tuple(nodes),
-        metadata={"synthesizer": "deterministic_fallback"},
+        metadata={
+            "synthesizer": "deterministic_fallback",
+            "unmet_clauses": unmet_clauses,
+        },
     )
 
 
-def _default_jev_appraisal(plan: PortalCompositionV1) -> dict[str, Any]:
+def _default_jev_appraisal(
+    plan: PortalCompositionV1,
+    catalog: Sequence[PortalNode] | None = None,
+) -> dict[str, Any]:
     kinds = {n.kind for n in plan.nodes}
     reused = [n.target_id for n in plan.nodes if n.kind in {"call", "det"} and not n.needs_synthesis]
     has_gate = "jev_s1" in kinds or "branch" in kinds
     reuse_score = round(len(reused) / max(1, len(plan.nodes)), 3)
+    has_synthesis_gap = any(n.needs_synthesis for n in plan.nodes)
+
+    unmet_clauses: list[str] = []
+    if catalog is not None:
+        unmet_clauses = _find_unmet_clauses(plan.goal, catalog, matched_ids=set(reused))
+    elif isinstance(plan.metadata.get("unmet_clauses"), list):
+        unmet_clauses = [str(c) for c in plan.metadata["unmet_clauses"]]
+
+    covers_goal = (
+        len(plan.nodes) >= 1
+        and bool(plan.goal.strip())
+        and not has_synthesis_gap
+        and len(unmet_clauses) == 0
+    )
+    verdict = "hold" if (not covers_goal or not has_gate) else "proceed"
     return {
         "source": "deterministic_fallback",
-        "covers_goal": len(plan.nodes) >= 1 and bool(plan.goal.strip()),
+        "covers_goal": covers_goal,
+        "unmet_clauses": unmet_clauses,
         "unnecessary_complexity": len(plan.nodes) > 12,
         "missing_safety_gate": not has_gate,
         "portal_reuse_score": reuse_score,
+        "verdict": verdict,
     }
 
 
@@ -945,7 +1062,7 @@ def compose_portal_plan(
         candidate = _deterministic_portal_fallback(goal, top_catalog, comp_id)
         synth_source = "deterministic_fallback"
 
-    # Gear 1 (Jev S1, fail-open)
+    # Gear 1 (Jev S1, fail-open with honest jev_unavailable tracking)
     appraisal: dict[str, Any] | None = None
     if jev_fn is not None:
         try:
@@ -953,11 +1070,23 @@ def compose_portal_plan(
             if isinstance(raw_appraisal, Mapping):
                 appraisal = dict(raw_appraisal)
                 appraisal.setdefault("source", "jev_s1")
-        except Exception:
-            appraisal = None
+            else:
+                appraisal = {
+                    "source": "jev_unavailable",
+                    "verdict": "cannot-tell",
+                    "covers_goal": None,
+                    "error": f"TypeError:expected_mapping_got_{type(raw_appraisal).__name__}",
+                }
+        except Exception as exc:
+            appraisal = {
+                "source": "jev_unavailable",
+                "verdict": "cannot-tell",
+                "covers_goal": None,
+                "error": type(exc).__name__,
+            }
 
     if appraisal is None:
-        appraisal = _default_jev_appraisal(candidate)
+        appraisal = _default_jev_appraisal(candidate, catalog=catalog)
 
     # Gear 0 (S0, fail-closed)
     report = validate_portal_plan(
@@ -1096,15 +1225,95 @@ def render_smartscript_v2_dag(
     return dag_plan.to_dict()
 
 
+_HOLD_VERDICTS: frozenset[str] = frozenset({"fail", "fails", "reject", "revise", "hold"})
+_ESCALATE_VERDICTS: frozenset[str] = frozenset(
+    {"cannot-tell", "cannot_tell", "uncertain", "escalate"}
+)
+_ACT_VERDICTS: frozenset[str] = frozenset({"pass", "proceed", "act", "approve", "satisfies"})
+
+
+def _evaluate_graduation_gate(
+    comp: PortalCompositionV1,
+    *,
+    allow_unverified_offline: bool = False,
+) -> tuple[str, str]:
+    """Law-4 three-outcome graduation gate: returns ('act' | 'escalate' | 'hold', reason)."""
+    appraisal = comp.jev_appraisal if isinstance(comp.jev_appraisal, Mapping) else {}
+    verdict = str(appraisal.get("verdict", "") or "").strip().lower()
+    source = str(appraisal.get("source", "") or "").strip().lower()
+    covers_goal = appraisal.get("covers_goal")
+    missing_safety_gate = appraisal.get("missing_safety_gate")
+    has_synthesis_gap = any(n.needs_synthesis for n in comp.nodes)
+
+    # 1. HOLD: explicit failure, unmet goal, missing safety gate, or unbuilt synthesis nodes
+    if covers_goal is False:
+        return "hold", "jev_appraisal_covers_goal_false"
+    if verdict in _HOLD_VERDICTS:
+        return "hold", f"jev_verdict_{verdict}"
+    if missing_safety_gate is True:
+        return "hold", "missing_safety_gate"
+    if has_synthesis_gap:
+        return "hold", "contains_needs_synthesis_nodes"
+
+    # 2. ESCALATE: uncertain / unavailable Jev, or unverified offline fallback without opt-in
+    if verdict in _ESCALATE_VERDICTS:
+        return "escalate", f"jev_verdict_{verdict}"
+    if source == "jev_unavailable":
+        return "escalate", f"jev_unavailable:{appraisal.get('error', 'unknown')}"
+    if not appraisal or (source == "deterministic_fallback" and not allow_unverified_offline):
+        return "escalate", "unverified_offline_fallback_requires_jev_or_opt_in"
+
+    # 3. ACT: affirmative Jev approval or explicit allow_unverified_offline on covered plan
+    if source == "deterministic_fallback" and allow_unverified_offline:
+        return "act", "allow_unverified_offline_clause_covered"
+    if covers_goal is True and (not verdict or verdict in _ACT_VERDICTS):
+        return "act", f"jev_approved:{verdict or 'covers_goal'}"
+
+    return "escalate", f"ambiguous_appraisal:verdict={verdict!r},covers_goal={covers_goal!r}"
+
+
 def graduate_portal(
     plan: PortalCompositionV1 | Mapping[str, Any],
     store_dir: str | Path,
     *,
     catalog: Sequence[PortalNode] | None = None,
+    allow_unverified_offline: bool = False,
+    raise_on_hold: bool = False,
 ) -> dict[str, Any]:
-    """Atomically graduate a verified portal composition into ``<store_dir>/<id>.portal.json``."""
+    """Atomically graduate a verified portal composition into ``<store_dir>/<id>.portal.json``.
+
+    Enforces Law-4 three-outcome consequential intelligence gating:
+    - ``hold``: writes ZERO files; returns ``status="held", outcome="hold", graduated=False``.
+    - ``escalate``: writes ZERO files; returns ``status="escalated", outcome="escalate", graduated=False``.
+    - ``act``: atomically writes ``.portal.json``; returns ``status="graduated", outcome="act", graduated=True``.
+    """
     comp = plan if isinstance(plan, PortalCompositionV1) else PortalCompositionV1.from_dict(plan)
     report = validate_portal_plan(comp, catalog=catalog, raise_on_error=True)
+
+    outcome, reason = _evaluate_graduation_gate(
+        comp, allow_unverified_offline=allow_unverified_offline
+    )
+    if outcome == "hold":
+        if raise_on_hold:
+            raise PortalValidationError(f"Graduation held ({reason})")
+        return {
+            "status": "held",
+            "outcome": "hold",
+            "graduated": False,
+            "composition_id": comp.composition_id,
+            "reason": reason,
+            "jev_appraisal": copy.deepcopy(comp.jev_appraisal),
+        }
+    if outcome == "escalate":
+        return {
+            "status": "escalated",
+            "outcome": "escalate",
+            "graduated": False,
+            "composition_id": comp.composition_id,
+            "reason": reason,
+            "jev_appraisal": copy.deepcopy(comp.jev_appraisal),
+        }
+
     dag_dict = render_smartscript_v2_dag(comp, catalog=catalog)
 
     target_dir = Path(store_dir).resolve()
@@ -1155,6 +1364,8 @@ def graduate_portal(
 
     return {
         "status": "graduated",
+        "outcome": "act",
+        "graduated": True,
         "composition_id": comp.composition_id,
         "path": str(target_path),
         "content_sha256": content_sha256,

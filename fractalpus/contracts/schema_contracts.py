@@ -1,0 +1,205 @@
+"""Exact preflight snapshots. Share the producer's returned SHA-256 independently
+of .ops/contracts/<name>.json. Use a new versioned name for a new interface.
+
+JSON/OpenAPI and ABI descriptors use JSON objects (ordered layouts use arrays).
+ABI also accepts literal source text, e.g. Blood or protobuf declarations.
+Dataclasses describe ordered fields, resolved wire types and default presence.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import types
+from dataclasses import MISSING, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Literal, NoReturn, Union, get_args, get_origin, get_type_hints
+
+Kind = Literal["json", "abi", "dataclass"]
+
+
+class ContractMismatch(ValueError):
+    """A blocked lane. The corresponding ledger event is available as receipt."""
+
+    def __init__(self, reason: str, receipt: dict[str, Any]):
+        super().__init__(reason)
+        self.receipt = receipt
+
+
+def _wire_type(t: Any, stack: tuple = ()) -> Any:
+    if t in (str, int, float, bool, bytes, type(None)):
+        return t.__name__
+    if isinstance(t, type) and is_dataclass(t):
+        if t in stack:
+            raise ValueError("recursive dataclass needs an explicit schema")
+        hints = get_type_hints(t, include_extras=True)
+        return [
+            {
+                "name": f.name,
+                "type": _wire_type(hints[f.name], stack + (t,)),
+                "required": f.default is MISSING and f.default_factory is MISSING,
+            }
+            for f in fields(t)
+        ]
+    origin = get_origin(t)
+    args = get_args(t)
+    if origin in (list, dict, tuple, Union, types.UnionType) and args:
+        tag = "union" if origin in (Union, types.UnionType) else origin.__name__
+        return {tag: ["..." if a is Ellipsis else _wire_type(a, stack) for a in args]}
+    raise ValueError(f"unsupported wire type {t!r}")
+
+
+def _check_json(value: Any) -> None:
+    if type(value) is dict:
+        for key, child in value.items():
+            if type(key) is not str:
+                raise ValueError("schema keys must be strings")
+            _check_json(child)
+    elif type(value) is list:
+        for child in value:
+            _check_json(child)
+    elif type(value) not in (str, int, float, bool, type(None)):
+        raise ValueError("non-JSON schema value")
+
+
+def _snapshot(name: str, producer: str, kind: Kind, schema: Any) -> bytes:
+    if not isinstance(name, str) or not re.fullmatch(
+        r"[a-z0-9][a-z0-9_.-]{0,119}", name
+    ):
+        raise ValueError("invalid contract name")
+    if (
+        not isinstance(producer, str)
+        or not producer.strip()
+        or producer != producer.strip()
+    ):
+        raise ValueError("invalid producer")
+    if kind == "dataclass":
+        if not isinstance(schema, type) or not is_dataclass(schema):
+            raise ValueError("expected a dataclass type")
+        schema = _wire_type(schema)
+    elif kind == "abi" and isinstance(schema, str) and schema.strip():
+        pass
+    elif kind in ("json", "abi") and type(schema) is dict and schema:
+        _check_json(schema)
+    else:
+        raise ValueError("invalid contract kind or empty schema")
+    envelope = dict(version=1, name=name, producer=producer, kind=kind, schema=schema)
+    return json.dumps(
+        envelope, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def freeze_contract(name: str, producer: str, kind: Kind, schema: Any) -> str:
+    """Compute the immutable pin without touching disk."""
+    return hashlib.sha256(_snapshot(name, producer, kind, schema)).hexdigest()
+
+
+def _block(
+    root: Path,
+    name: str,
+    producer: str,
+    lane: str,
+    reason: str,
+    expected: str,
+    actual: str | None,
+) -> NoReturn:
+    from fractalpus.smartscripts import recorder
+
+    ledger = root / ".ops/capability_ledger.jsonl"
+    failures = recorder.get_deferred_write_failures()
+    event = recorder.emit_capability_ledger_event(
+        ledger,
+        capability_id="schema_contracts",
+        kind="contract",
+        state="effective",
+        detail={
+            "contract": name,
+            "producer_lane": producer,
+            "reason": reason,
+            "expected_sha256": expected,
+            "actual_sha256": actual,
+            "decision_effect": {
+                "schema_version": "DecisionEffectV1",
+                "consumer_id": lane,
+                "activation_mechanism": "schema_contracts.preflight",
+                "default_on": True,
+                "behavioral_delta": {"before": "pending", "after": "blocked"},
+            },
+        },
+    )
+    if failures != recorder.get_deferred_write_failures():
+        raise OSError(f"Failed to persist rejection to {ledger}")
+    raise ContractMismatch(f"{name}: {reason}", event)
+
+
+def publish_contract(
+    root: Path, name: str, producer: str, kind: Kind, schema: Any
+) -> str:
+    """Atomically publish once. Identical retries return the same pin."""
+    data = _snapshot(name, producer, kind, schema)
+    pin = hashlib.sha256(data).hexdigest()
+    path = Path(root) / ".ops/contracts" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        temp = Path(staging) / path.name
+        temp.write_bytes(data)
+        # Link only a complete file, never replace a concurrent winner.
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            existing = path.read_bytes()
+            if existing != data:
+                _block(
+                    Path(root),
+                    name,
+                    producer,
+                    producer,
+                    "publication conflict",
+                    hashlib.sha256(existing).hexdigest(),
+                    pin,
+                )
+    return pin
+
+
+def validate_contract(
+    root: Path,
+    name: str,
+    producer: str,
+    consumer: str,
+    kind: Kind,
+    schema: Any,
+    *,
+    expected_sha256: str,
+) -> str:
+    """Require agreement of independent pin, published bytes and local declaration."""
+    if (
+        not isinstance(consumer, str)
+        or not consumer.strip()
+        or consumer.strip() == producer
+    ):
+        raise ValueError("expected a distinct consumer lane")
+    if not re.fullmatch("[0-9a-f]{64}", expected_sha256):
+        raise ValueError("invalid SHA-256 pin")
+    local = freeze_contract(name, producer, kind, schema)
+    path = Path(root) / ".ops/contracts" / f"{name}.json"
+    try:
+        published = hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        published = None
+    if published != expected_sha256:
+        reason = "missing snapshot" if published is None else "snapshot pin mismatch"
+        _block(Path(root), name, producer, consumer, reason, expected_sha256, published)
+    if local != expected_sha256:
+        _block(
+            Path(root),
+            name,
+            producer,
+            consumer,
+            "consumer schema drift",
+            expected_sha256,
+            local,
+        )
+    return local

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -142,6 +143,37 @@ def test_quarantine_rules(tmp_path: Path) -> None:
                  "unaudited-crypto pkg", "kernel-caps-missing", "banned-crypto-dep", "forbidden-blood-cmd"):
         assert f"[{rule}]" in proc.stdout
     assert proc.stdout.count("[unseeded-map]") == 2
+
+
+def test_quarantine_recovers_from_workflow_apostrophe() -> None:
+    scan = runpy.run_path(str(QUARANTINE_SH))["scan"]
+    workflow = "- name: Build (don't publish)\n" + "  echo ok\n" * 25
+    workflow += '  run: subprocess.run([blood_bin, "doctor"])\n'
+    assert list(scan("workflow.yml", workflow)) == [("forbidden-blood-cmd", 27)]
+
+
+def test_quarantine_repeated_variable_token_budget() -> None:
+    commands = runpy.run_path(str(QUARANTINE_SH))["commands"]
+    script = "$" + "blood" * 4096 + " build\n$env:prefixBLOODsuffix doctor"
+    start = time.perf_counter()
+    hits = list(commands(script))
+    elapsed = time.perf_counter() - start
+    assert hits == [("forbidden-blood-cmd", 2)]
+    assert elapsed < 0.1, f"20 KiB variable scan took {elapsed:.3f}s"
+
+
+def test_quarantine_mixed_case_manifest() -> None:
+    scan = runpy.run_path(str(QUARANTINE_SH))["scan"]
+    assert ("banned-crypto-dep", '"tls"') in list(scan("module/Package.blood", 'Dep { name: "tls" }'))
+
+
+def test_quarantine_rejects_abbreviated_self_test() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(QUARANTINE_SH), "--self"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 2
+    assert "--self" in proc.stderr
 
 
 def test_quarantine_sh_64kb_pathological_yaml(tmp_path: Path) -> None:

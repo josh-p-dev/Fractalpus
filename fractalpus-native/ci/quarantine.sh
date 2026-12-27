@@ -42,7 +42,7 @@ CHECKS = [(label, re.compile(pattern, re.ASCII)) for label, pattern in RULES.ite
 def source(rel, text):
     previous = False
     for number, line in enumerate(text.split('\n'), 1):
-        if not any(key in line for key in ('std.', 'pkg/', 'blood-hazard-allow:')):
+        if 'std.' not in line and 'pkg/' not in line and 'blood-hazard-allow:' not in line:
             previous = False
             continue
         code, _, comment = SOURCE.sub(
@@ -90,7 +90,8 @@ def manifest(rel, text):
 
 SUB = 'doc' + 'tor'
 COMMAND = re.compile(
-    r"""(?:\bblood(?:\.exe)?|\$(?:env:)?\{?\w*blood\w*\}?|\$\{\{\s*env\.(?:fp_)?blood_bin\s*\}\})"""
+    # Check containment once, then consume the variable as a single word.
+    r"""(?:\bblood(?:\.exe)?|\$(?:env:)?\{?(?=\w*blood)\w+\}?|\$\{\{\s*env\.(?:fp_)?blood_bin\s*\}\})"""
     r"""["']?\s+["']?""" + SUB + r'\b', re.ASCII
 )
 HASH = re.compile(STRING + r"|'[^']*(?:'|$)|#.*")
@@ -105,7 +106,6 @@ def commands(text):
     # Track the latest ordered blood, comma, quoted subcommand sequence.
     # A matching close only needs to check that it began inside that list.
     stack = []
-    quote = ''
     blood = comma = complete = (-1, -1)
     for number, line in enumerate(text.split('\n'), 1):
         if line.lstrip().startswith(('#', '//')):
@@ -115,6 +115,8 @@ def commands(text):
                 line = line[:match.start()]
                 break
         hit = bool(COMMAND.search(line))
+        # Keep multiline lists open, but don't carry a YAML apostrophe into later lines.
+        quote = ''
         escaped = -1
         for event in EVENT.finditer(line):
             item = event[0]
@@ -143,13 +145,11 @@ def commands(text):
         if hit:
             yield 'forbidden-blood-cmd', number
             stack.clear()
-        if not stack:
-            quote = ''
 
 
 def scan(rel, text):
     name = rel.rsplit('/', 1)[-1]
-    if name == 'package.blood':
+    if name.lower() == 'package.blood':
         yield from manifest(rel, text)
     elif name.lower().endswith('.blood'):
         if name != 'workspace.blood' and not rel.startswith(NEGATIVE):
@@ -161,7 +161,8 @@ def scan(rel, text):
 def files(root):
     if not root.is_dir():
         raise SystemExit(f'ERROR: scan root does not exist: {root}')
-    if root == NATIVE and (REPO / '.git').exists():
+    # On Windows, walk the live tree directly to avoid Git process and index overhead.
+    if os.name != 'nt' and root == NATIVE and (REPO / '.git').exists():
         # Include untracked and ignored fixtures, and read live working-tree contents.
         paths = subprocess.check_output(
             ['git', 'ls-files', '-z', '--cached', '--others', '--',
@@ -174,7 +175,7 @@ def files(root):
             elif rel.count('/') == 2 and rel.lower().endswith(('.yaml', '.yml')):
                 yield rel, REPO / rel
     else:
-        # Standalone fixtures and exported source trees have no Git index.
+        # Also supports standalone fixtures and exported trees without a Git index.
         def fail(error):
             raise error
 
@@ -228,7 +229,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--bash-root')
     parser.add_argument('--skip-self-test', action='store_true')
     parser.add_argument('--self-test-only', action='store_true')

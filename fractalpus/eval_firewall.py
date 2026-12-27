@@ -20,6 +20,16 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.eval.consequential_perturbation import (
+    DEFAULT_PERTURBATION_SCENARIOS,
+    PerturbationReport,
+    build_flattening_realm_pack,
+    evaluate_flattening_realm,
+    run_perturbation_suite,
+    score_intervention_outcome,
+    should_trigger_intelligence,
+)
+
 DEFAULT_ALPHA = 0.05
 DEFAULT_E_PROCESS_P1 = 0.75
 DEFAULT_MONOTONIC_E_P1: float = 0.85
@@ -2062,3 +2072,52 @@ def evaluate_experiential_tdd_theater_oracle(
         checks=normalized,
         receipt_digest=sha256_canonical(digest_payload),
     )
+
+
+# ---------------------------------------------------------------------------
+# Consequential-Intelligence Perturbation, 7-Noul Flattening & Restraint Gates
+# ---------------------------------------------------------------------------
+
+
+def audit_consequential_intelligence(
+    subject_fn: Callable[[Any, Callable[[Any], dict[str, Any]] | None], Mapping[str, Any]],
+    base_input: Any,
+    *,
+    scenarios: Sequence[str] = DEFAULT_PERTURBATION_SCENARIOS,
+) -> PerturbationReport:
+    """Run the universal consequential-intelligence perturbation gate via eval_firewall."""
+    return run_perturbation_suite(subject_fn, base_input, scenarios=scenarios)
+
+
+def check_flattening_realm(
+    asked: str,
+    plan: str,
+    noul_verdicts: Mapping[str, Any],
+    *,
+    rulings: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build the 7-Noul Flattening Realm pack and apply Law 4 Three-Outcome Reduction."""
+    pack = build_flattening_realm_pack(asked, plan, rulings=rulings)
+    evaluation = evaluate_flattening_realm(noul_verdicts)
+    return {
+        "pack": pack,
+        "evaluation": evaluation.to_dict(),
+        "decision": evaluation.decision,
+    }
+
+
+def gate_intelligence_trigger(
+    prev_digest: str | None,
+    next_state: Any,
+) -> tuple[bool, str, str]:
+    """Apply the clock & entropy restraint firewall before invoking an intelligence judge."""
+    return should_trigger_intelligence(prev_digest, next_state)
+
+
+def credit_intervention_outcome(
+    predicted_risk: float,
+    intervention_taken: bool,
+    final_outcome: str,
+) -> dict[str, Any]:
+    """Score intervention-aware learning credit (SS-31) via eval_firewall."""
+    return score_intervention_outcome(predicted_risk, intervention_taken, final_outcome)

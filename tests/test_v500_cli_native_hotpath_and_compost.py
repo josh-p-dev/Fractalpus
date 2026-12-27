@@ -1,0 +1,475 @@
+"""Behavioral tests for v5.0.0 CLI native hot-path portal, command composting, and doctor_cells."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fractalpus import cli, cli_native_portal, doctor
+from fractalpus.commands import architect_cmd, mcp_cmd, status_cmd
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _make_native_shim(
+    tmp_path: Path,
+    *,
+    exit_code: int = 0,
+    version_str: str = "fractalpus-native 5.0.0-test",
+) -> tuple[Path, Path]:
+    """Create a real executable native binary shim and return (exe_path, log_path)."""
+    bin_dir = tmp_path / "native_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    log_path = bin_dir / "invocations.jsonl"
+    py_script = bin_dir / "shim_impl.py"
+    py_script.write_text(
+        (
+            "import json, sys\n"
+            f"LOG = {str(log_path)!r}\n"
+            f"EXIT_CODE = {int(exit_code)}\n"
+            f"VERSION = {version_str!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'argv': args}) + '\\n')\n"
+            "if args == ['--version']:\n"
+            "    print(VERSION)\n"
+            "    sys.exit(EXIT_CODE)\n"
+            "print(json.dumps({'native_shim': True, 'argv': args}))\n"
+            "sys.exit(EXIT_CODE)\n"
+        ),
+        encoding="utf-8",
+    )
+
+    if os.name == "nt":
+        exe = bin_dir / "fractalpus-native.cmd"
+        exe.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        exe = bin_dir / "fractalpus-native"
+        exe.write_text(
+            f'#!{sys.executable}\n'
+            f'import runpy\n'
+            f'runpy.run_path({str(py_script)!r}, run_name="__main__")\n',
+            encoding="utf-8",
+        )
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return exe, log_path
+
+
+def _write_sha256sums(exe: Path, digest: str | None = None) -> Path:
+    actual = digest if digest is not None else _sha256_file(exe)
+    sums = exe.parent / "SHA256SUMS.txt"
+    sums.write_text(f"{actual}  {exe.name}\n", encoding="utf-8")
+    return sums
+
+
+def _read_invocations(log_path: Path) -> list[list[str]]:
+    if not log_path.is_file():
+        return []
+    return [
+        json.loads(line)["argv"]
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _read_ledger_events(ledger_path: Path) -> list[dict[str, Any]]:
+    if not ledger_path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 1. cli_native_portal.py Zero-Heavy-Import & Fail-Closed SHA-256 Contract
+# ---------------------------------------------------------------------------
+
+
+def test_cli_native_portal_zero_heavy_imports() -> None:
+    """Importing fractalpus.cli_native_portal must not pull in heavy stdlib/cutover modules."""
+    code = (
+        "import json, sys\n"
+        "import fractalpus.cli_native_portal\n"
+        "loaded = {\n"
+        "    'argparse': 'argparse' in sys.modules,\n"
+        "    'urllib': any(m == 'urllib' or m.startswith('urllib.') for m in sys.modules),\n"
+        "    'native_cutover': 'fractalpus.native_cutover' in sys.modules,\n"
+        "}\n"
+        "print(json.dumps(loaded))\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == {"argparse": False, "urllib": False, "native_cutover": False}
+
+
+def test_resolve_native_binary_fail_closed_on_sha256_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe, _ = _make_native_shim(tmp_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    # Mismatched SHA-256 must fail closed
+    _write_sha256sums(exe, "0" * 64)
+    resolved, actual_sha, reason = cli_native_portal.resolve_native_binary(tmp_path)
+    assert resolved is None
+    assert actual_sha == _sha256_file(exe)
+    assert reason == "sha256_mismatch"
+
+    # Matching SHA-256 must succeed
+    _write_sha256sums(exe)
+    resolved_ok, sha_ok, reason_ok = cli_native_portal.resolve_native_binary(tmp_path)
+    assert resolved_ok == exe.resolve()
+    assert sha_ok == _sha256_file(exe)
+    assert reason_ok == "verified_sha256sums"
+
+
+@pytest.mark.parametrize("val", ["1", "true", "TRUE", "yes", "on", " On "])
+def test_is_native_disabled_truthy(monkeypatch: pytest.MonkeyPatch, val: str) -> None:
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", val)
+    assert cli_native_portal.is_native_disabled() is True
+
+
+@pytest.mark.parametrize("val", ["", "0", "false", "no", "off"])
+def test_is_native_disabled_falsy(monkeypatch: pytest.MonkeyPatch, val: str) -> None:
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", val)
+    assert cli_native_portal.is_native_disabled() is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status", "--verify-live"],
+        ["status", "--jev"],
+        ["status", "--jev=fast"],
+        ["status", "--openrouter"],
+        ["status", "--deepseek"],
+        ["status", "-h"],
+        ["status", "--help"],
+    ],
+)
+def test_has_yin_yang_s1_s2_flags_detects_bypass_flags(argv: list[str]) -> None:
+    assert cli_native_portal.has_yin_yang_s1_s2_flags(argv) is True
+    assert cli_native_portal.has_yin_yang_s1_s2_flags(["status", "--native", "--json"]) is False
+
+
+# ---------------------------------------------------------------------------
+# 2. Real Subprocess Native Hot-Path Intercept & Seamless Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_cli_native_version_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exe, log_path = _make_native_shim(tmp_path, version_str="fractalpus-native 5.0.0-alpha")
+    _write_sha256sums(exe)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    rc = cli.main(["--native-version", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["available"] is True
+    assert payload["version"] == "fractalpus-native 5.0.0-alpha"
+    assert Path(payload["binary_path"]).resolve() == exe.resolve()
+    assert payload["sha256"] == _sha256_file(exe)
+    assert payload["reason"] == "verified_sha256sums"
+    assert _read_invocations(log_path) == [["--version"]]
+
+
+@pytest.mark.parametrize("flag", ["--native", "--fast"])
+def test_cli_status_native_and_fast_dispatch_and_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    rc = cli.main(["status", flag, "--json"])
+    assert rc == 0
+    assert _read_invocations(log_path) == [["status", "--json"]]
+
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    events = _read_ledger_events(ledger_path)
+    assert len(events) == 2
+    assert events[0]["capability_id"] == "native_blood.status"
+    assert events[0]["state"] == "invoked"
+    assert events[0]["provenance"] == "live_execution"
+    assert events[1]["capability_id"] == "native_blood.status"
+    assert events[1]["state"] == "effective"
+    assert events[1]["provenance"] == "live_execution"
+    assert events[1]["parent_event_id"] == events[0]["event_id"]
+    assert events[1]["execution_id"] == events[0]["execution_id"]
+
+
+def test_cli_status_json_without_native_preserves_python_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.setenv("FRACTALPUS_NATIVE_FIRST", "1")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+
+    rc = cli.main(["status", "--json", "--repo", str(tmp_path)])
+    assert rc == 0
+    assert _read_invocations(log_path) == []
+    payload = json.loads(capsys.readouterr().out)
+    for key in ("plugin_root", "upstream_version", "repo", "status_reader", "schema_version"):
+        assert key in payload
+
+
+def test_cli_architect_and_mcp_native_dispatch_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe_ok, log_ok = _make_native_shim(tmp_path / "ok", exit_code=0)
+    _write_sha256sums(exe_ok)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe_ok))
+
+    assert cli.main(["architect", "scan", str(tmp_path), "--native"]) == 0
+    assert cli.main(["mcp", "serve", "--native"]) == 0
+    assert _read_invocations(log_ok) == [
+        ["architect", "scan", str(tmp_path)],
+        ["mcp", "serve"],
+    ]
+
+    # Non-zero exit from verified native binary propagates fail-closed without Python fallback
+    exe_fail, log_fail = _make_native_shim(tmp_path / "fail", exit_code=7)
+    _write_sha256sums(exe_fail)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe_fail))
+
+    rc_mcp = cli.main(["mcp", "serve", "--native"])
+    assert rc_mcp == 7
+    fail_invocations = _read_invocations(log_fail)
+    assert fail_invocations == [["mcp", "serve"]]
+
+    events = _read_ledger_events(tmp_path / ".ops" / "capability_ledger.jsonl")
+    degraded = [e for e in events if e["capability_id"] == "native_blood.mcp" and e["state"] == "degraded"]
+    assert degraded
+    assert degraded[-1]["metadata"]["fallback_reason"] == "native_exit_7"
+
+    # Missing binary or OSError still returns None so Python fallback can run
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(tmp_path / "missing" / "fractalpus-native"))
+    monkeypatch.setattr(cli_native_portal, "resolve_native_binary", lambda _r=None: (None, "", "binary_not_found"))
+    assert cli_native_portal.try_native_cli_hotpath(["mcp", "serve", "--native"], repo_root=tmp_path) is None
+
+    monkeypatch.setattr(cli_native_portal, "resolve_native_binary", lambda _r=None: (exe_fail, "a" * 64, "verified_sha256sums"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+    assert cli_native_portal.try_native_cli_hotpath(["mcp", "serve", "--native"], repo_root=tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_forwarded"),
+    [
+        (["quality-gates"], ["quality-gates"]),
+        (["architect", "scan", "--native"], ["architect", "scan"]),
+    ],
+)
+def test_cli_native_nonzero_exit_fail_closed_no_python_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    expected_forwarded: list[str],
+) -> None:
+    """Verified native non-zero exit must propagate fail-closed without Python redispatch."""
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path, exit_code=2)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert _read_invocations(log_path) == [expected_forwarded]
+    # Python fallback did not execute or emit any stdout/stderr
+    assert captured.out == ""
+    assert captured.err == ""
+    events = _read_ledger_events(tmp_path / ".ops" / "capability_ledger.jsonl")
+    degraded = [e for e in events if e["state"] == "degraded"]
+    assert degraded
+    assert degraded[-1]["metadata"]["fallback_reason"] == "native_exit_2"
+
+
+def test_cli_hooks_version_native_and_disable_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+
+    assert cli.main(["hooks", "--version"]) == 0
+    assert _read_invocations(log_path) == [["hooks", "--version"]]
+
+    # When disabled, native shim is NOT invoked
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
+    res = cli_native_portal.try_native_cli_hotpath(["hooks", "--version"], repo_root=tmp_path)
+    assert res is None
+    assert len(_read_invocations(log_path)) == 1
+
+
+@pytest.mark.parametrize("flag", ["--verify-live", "--jev", "--help"])
+def test_yin_yang_flags_never_intercepted_even_with_native_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    exe, log_path = _make_native_shim(tmp_path)
+    _write_sha256sums(exe)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.setenv("FRACTALPUS_NATIVE_FIRST", "1")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+
+    assert cli_native_portal.try_native_cli_hotpath(["architect", "scan", flag], repo_root=tmp_path) is None
+    assert _read_invocations(log_path) == []
+
+
+# ---------------------------------------------------------------------------
+# 3. Command Module S0 Composting
+# ---------------------------------------------------------------------------
+
+
+def test_command_modules_delegate_to_native_portal_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+
+    # status_cmd.cmd_status with --native / --fast
+    ns_status = argparse.Namespace(repo=str(tmp_path), plugins_dir=None, json=True, native=True, fast=False)
+    assert status_cmd.cmd_status(ns_status) == 0
+
+    # architect_cmd._dispatch_architect with --native
+    assert architect_cmd._dispatch_architect(["scan", str(tmp_path), "--native"]) == 0
+
+    # mcp_cmd.cmd_mcp with FRACTALPUS_NATIVE_FIRST=1
+    monkeypatch.setenv("FRACTALPUS_NATIVE_FIRST", "1")
+    ns_mcp = argparse.Namespace(mcp_action="serve", repo_root=str(tmp_path), native=False)
+    assert mcp_cmd.cmd_mcp(ns_mcp) == 0
+
+    invocations = _read_invocations(log_path)
+    assert ["status", "--repo", str(tmp_path), "--json"] in invocations
+    assert ["architect", "scan", str(tmp_path)] in invocations
+    assert ["mcp", "serve", "--repo-root", str(tmp_path)] in invocations
+
+    # Fallback when native is disabled
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"")))
+    assert mcp_cmd.cmd_mcp(ns_mcp) == 0
+    assert len(_read_invocations(log_path)) == len(invocations)
+
+
+# ---------------------------------------------------------------------------
+# 4. Strangler-Fig doctor.py -> doctor_cells/** Cellular Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_doctor_and_doctor_cells_loc_under_400() -> None:
+    doctor_file = REPO_ROOT / "fractalpus" / "doctor.py"
+    cells_dir = REPO_ROOT / "fractalpus" / "doctor_cells"
+    assert doctor_file.is_file()
+    assert cells_dir.is_dir()
+
+    cell_files = sorted(cells_dir.glob("*.py"))
+    assert len(cell_files) >= 10
+    for path in [doctor_file, *cell_files]:
+        loc = len(path.read_text(encoding="utf-8").splitlines())
+        assert loc < 400, f"{path.relative_to(REPO_ROOT)} has {loc} LOC (must be < 400)"
+
+
+def test_doctor_facade_reexports_all_contracts_and_checks() -> None:
+    required_exports = (
+        "CHECK_IDS",
+        "run_doctor",
+        "format_human",
+        "main",
+        "audit_split_brain_parity",
+        "audit_topology_parallelism",
+        "audit_ghost_hands_readiness",
+        "normalize_crlf_receipts",
+        "_CHECK_REGISTRY",
+    )
+    for name in required_exports:
+        assert hasattr(doctor, name), f"fractalpus.doctor missing re-export {name}"
+
+    assert doctor.CHECK_IDS
+    assert set(doctor._CHECK_REGISTRY) == set(doctor.CHECK_IDS)
+    for check_id, fn in doctor._CHECK_REGISTRY.items():
+        assert check_id in doctor.CHECK_IDS
+        assert callable(fn)
+        assert hasattr(doctor, fn.__name__), f"fractalpus.doctor missing check function {fn.__name__}"
+
+
+def test_doctor_registry_monkeypatch_honored_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel_called: list[Path] = []
+
+    def _custom_check(repo_root: Path, _ctx: dict[str, Any]) -> dict[str, Any]:
+        sentinel_called.append(repo_root)
+        return doctor._make_check(
+            "ops.state_files",
+            status="ok",
+            symptom="custom live monkeypatch check",
+        )
+
+    monkeypatch.setitem(doctor._CHECK_REGISTRY, "ops.state_files", _custom_check)
+    report = doctor.run_doctor(repo_root=tmp_path, check="ops.state_files")
+    assert sentinel_called == [tmp_path.resolve()]
+    assert report["checks"][0]["symptom"] == "custom live monkeypatch check"
+
+
+def test_doctor_run_ops_state_files_schema(tmp_path: Path) -> None:
+    report = doctor.run_doctor(repo_root=tmp_path, check="ops.state_files")
+    assert report["schema_version"] == "1.0"
+    assert isinstance(report["duration_ms"], (int, float))
+    assert report["duration_ms"] >= 0
+    assert len(report["checks"]) == 1
+    assert report["checks"][0]["id"] == "ops.state_files"

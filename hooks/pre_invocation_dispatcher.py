@@ -199,8 +199,12 @@ def _collect_pre_invocation_output(
             additional_contexts.append(hac.strip())
 
 
-def dispatch_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch a parsed PreInvocation payload through all 3 hooks in deterministic order."""
+def _get_native_cutover() -> Any:
+    return _load_sibling_module("native_cutover")
+
+
+def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
+    """Dispatch a parsed PreInvocation payload through native Blood fast-path or Python hooks."""
     env = _get_envelope()
     if not isinstance(payload, dict) or not payload:
         return {}
@@ -213,7 +217,28 @@ def dispatch_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     additional_contexts: list[str] = []
     termination_behavior: list[str] = []
 
-    # 1. pcp_recovery_hook
+    native_certified_s0 = False
+    if allow_native:
+        try:
+            nc = _get_native_cutover()
+            probe_user = os.environ.get("FRACTALPUS_NATIVE_PROBE_USER_BINS", "").strip().lower() in _OPT_OUT_TRUTHY
+            native_res = nc.try_native_hook_phase("pre-invocation", payload, include_user_bins=probe_user)
+            if native_res.ok and isinstance(native_res.response, dict):
+                if _is_deny_response(native_res.response):
+                    return native_res.response
+                _collect_pre_invocation_output(
+                    native_res.response,
+                    inject_steps,
+                    system_messages,
+                    additional_contexts,
+                    termination_behavior,
+                )
+                if native_res.certified_s0 and not nc.is_double_check_s0_enabled():
+                    native_certified_s0 = True
+        except Exception as exc:
+            _log_stderr("native_cutover degraded", f"{type(exc).__name__}: {exc}")
+
+    # 1. pcp_recovery_hook (always runs: Blood pre-invocation handles topology/staleness/nudges, not PCP recovery)
     try:
         pcp_mod = _load_sibling_module("pcp_recovery_hook")
         pcp_res = pcp_mod.handle_pre_invocation(payload)
@@ -225,29 +250,30 @@ def dispatch_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         _log_stderr("pcp_recovery_hook degraded", f"{type(exc).__name__}: {exc}")
 
-    # 2. shift_staleness_guard
-    try:
-        stale_mod = _load_sibling_module("shift_staleness_guard")
-        stale_res = stale_mod.handle_pre_invocation(payload)
-        if _is_deny_response(stale_res):
-            return stale_res
-        _collect_pre_invocation_output(
-            stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
-        )
-    except Exception as exc:
-        _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
+    if not native_certified_s0:
+        # 2. shift_staleness_guard
+        try:
+            stale_mod = _load_sibling_module("shift_staleness_guard")
+            stale_res = stale_mod.handle_pre_invocation(payload)
+            if _is_deny_response(stale_res):
+                return stale_res
+            _collect_pre_invocation_output(
+                stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
+            )
+        except Exception as exc:
+            _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
 
-    # 3. fractal_topology_guard (PreInvocation phase)
-    try:
-        topo_mod = _load_sibling_module("fractal_topology_guard")
-        topo_res = topo_mod.handle_payload(payload)
-        if _is_deny_response(topo_res):
-            return topo_res
-        _collect_pre_invocation_output(
-            topo_res, inject_steps, system_messages, additional_contexts, termination_behavior
-        )
-    except Exception as exc:
-        _log_stderr("fractal_topology_guard degraded", f"{type(exc).__name__}: {exc}")
+        # 3. fractal_topology_guard (PreInvocation phase)
+        try:
+            topo_mod = _load_sibling_module("fractal_topology_guard")
+            topo_res = topo_mod.handle_payload(payload)
+            if _is_deny_response(topo_res):
+                return topo_res
+            _collect_pre_invocation_output(
+                topo_res, inject_steps, system_messages, additional_contexts, termination_behavior
+            )
+        except Exception as exc:
+            _log_stderr("fractal_topology_guard degraded", f"{type(exc).__name__}: {exc}")
 
     # 4. Default-ON stigmergic pheromone context (pure-stdlib safe, fail-open)
     try:

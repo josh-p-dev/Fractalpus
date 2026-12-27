@@ -527,6 +527,15 @@ priv fn same_input_strings(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
+priv fn has_null_byte(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if s.byte(i) == 0 { break true }
+        continue(i + 1)
+    }
+}
+
 // Keep the first object's fields exactly once. Even an empty object counts
 // when checking subsequent aliases for contradictions.
 priv fn inspect_input_envelope(
@@ -548,7 +557,10 @@ priv fn inspect_input_envelope(
     let action = extract_input_alias(input, ["action", "Action", "swarm_action"])
     let subagent = extract_input_alias(input, ["TypeName", "type_name", "subagent_type", "subagentType"])
     let sched = extract_schedule_sig(input)
-    if cmd.conflicting || action.conflicting || subagent.conflicting || sched.conflicting {
+    let cwd = extract_input_alias(input, ["Cwd", "cwd"])
+    let cwd_has_null = has_null_byte(cwd.value)
+    let cwd_trimmed = if cwd_has_null { "" } else { cwd.value.trim() }
+    if cmd.conflicting || action.conflicting || subagent.conflicting || sched.conflicting || cwd.conflicting || cwd_has_null {
         ev.has_conflicting_command_aliases = true
     }
     let paths: Vec<str> = []
@@ -562,12 +574,14 @@ priv fn inspect_input_envelope(
         ev.write_contents = contents
         ev.swarm_action = action.value
         ev.subagent_type = subagent.value
+        ev.cwd = cwd_trimmed
         first_sched_sig = sched.value
     } else if ev.command_line.trim() != cmd.value.trim()
         || !same_input_strings(ev.file_paths, paths)
         || !same_input_strings(ev.write_contents, contents)
         || ev.swarm_action.trim() != action.value.trim()
         || ev.subagent_type.trim() != subagent.value.trim()
+        || ev.cwd != cwd_trimmed
         || first_sched_sig != sched.value {
         ev.has_conflicting_command_aliases = true
     }
@@ -709,11 +723,13 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
         }
     }
 
-    let cwd_raw = map_get_str(root, "cwd")
-    if !cwd_raw.is_empty() {
-        ev.cwd = cwd_raw
-    } else if !ev.workspace_paths.is_empty() {
-        ev.cwd = ev.workspace_paths[0].clone()
+    if ev.cwd.is_empty() {
+        let cwd_raw = map_get_str(root, "cwd").trim()
+        if !cwd_raw.is_empty() {
+            ev.cwd = cwd_raw
+        } else if !ev.workspace_paths.is_empty() {
+            ev.cwd = ev.workspace_paths[0].clone()
+        }
     }
 
     let ad1 = map_get_str(root, "artifactDirectoryPath")

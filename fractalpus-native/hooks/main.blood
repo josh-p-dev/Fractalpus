@@ -4,13 +4,21 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
     if args.is_empty() {
         return run_pre_tool_use()
     }
-    let subcmd = args[0]
+    let eff_args = if args[0] == "hook" || args[0] == "hooks" {
+        args[1..]
+    } else {
+        args
+    }
+    if eff_args.is_empty() {
+        return run_pre_tool_use()
+    }
+    let subcmd = eff_args[0]
     if subcmd == "--version" || subcmd == "-V" || subcmd == "version" {
         let _ok = write_json_line("fractalpus-hooks 0.1.0 (blood-native)")
         return 0
     }
     if subcmd == "--help" || subcmd == "-h" || subcmd == "help" {
-        let _ok = write_json_line("usage: fractalpus-hooks [pre-tool-use|post-tool-use|pre-invocation|session-start|stop|safety|isolation-canary|--version|--help]")
+        let _ok = write_json_line("usage: fractalpus-hooks [hook|hooks] [pre-tool-use|post-tool-use|pre-invocation|session-start|stop|safety|isolation-canary|--version|--help]")
         return 0
     }
     if subcmd == "safety" { return run_safety() }
@@ -19,7 +27,7 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
     if subcmd == "pre-invocation" { return run_pre_invocation() }
     if subcmd == "session-start" || subcmd == "session_start" { return run_session_start() }
     if subcmd == "stop" || subcmd == "session-end" || subcmd == "session_end" { return run_stop() }
-    if subcmd == "isolation-canary" { return run_isolation_canary(args) }
+    if subcmd == "isolation-canary" { return run_isolation_canary(eff_args) }
     let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown hook verb\"}")
     2
 }

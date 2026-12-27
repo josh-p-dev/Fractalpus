@@ -1954,6 +1954,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fractalpus {_fast_get_plugin_version(get_plugin_root().resolve())}")
         return 0
 
+    from .cli_native_portal import try_native_cli_hotpath
+
+    native_rc = try_native_cli_hotpath(effective_argv)
+    if native_rc is not None:
+        return int(native_rc)
+
     domain_resolved = False
     try:
         from fractalpus.commands.domain_router import (

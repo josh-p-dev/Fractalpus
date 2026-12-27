@@ -25,6 +25,7 @@ from fractalpus.pheromones import (
     PheromoneBlackboard,
     PheromoneEntry,
     PheromoneSignal,
+    resolve_default_repo_id,
     sanitize_public_text,
 )
 from fractalpus.smartscripts._primitives import (
@@ -215,7 +216,9 @@ class StigmergicBusBridge:
         telemetry_path: str | Path | None = None,
     ) -> None:
         self.ops_dir = Path(ops_dir)
-        self.repo_id = repo_id
+        self.repo_id = repo_id or resolve_default_repo_id(
+            self.ops_dir.parent if self.ops_dir.name == ".ops" else self.ops_dir
+        )
         self.enabled = bool(enabled)
         self.use_jev = bool(use_jev)
         self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else None
@@ -369,6 +372,113 @@ class StigmergicBusBridge:
             except (OSError, TimeoutError, json.JSONDecodeError):
                 continue
         return signals
+
+    def sense_pre_invocation_context(
+        self,
+        keys: Sequence[str] | None = None,
+        *,
+        max_chars: int = 400,
+        now: float | None = None,
+        limit: int = 6,
+    ) -> dict[str, Any]:
+        """Sense decayed pheromones and render a compact ``[STIGMERGY]`` advisory block."""
+        empty: dict[str, Any] = {
+            "block": "",
+            "repel_keys": [],
+            "attract_keys": [],
+            "signals": {},
+        }
+        if not self.enabled or max_chars <= 0:
+            return empty
+        try:
+            signals = self.blackboard.summarize_signals(keys, now=now, limit=limit)
+        except (InsufficientBudgetError, LeakageError):
+            raise
+        except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
+            return empty
+        if not signals:
+            return empty
+        repel_sigs = sorted(
+            (s for s in signals.values() if s.repel > 0.0 and s.repel >= s.attract),
+            key=lambda s: (-s.repel, s.key),
+        )
+        attract_sigs = sorted(
+            (s for s in signals.values() if s.attract > 0.0 and s.attract > s.repel),
+            key=lambda s: (-s.net_score, s.key),
+        )
+        lines: list[str] = ["[STIGMERGY]"]
+        used = len(lines[0])
+        for label, group in (("repel", repel_sigs), ("attract", attract_sigs)):
+            for sig in group:
+                val = sig.repel if label == "repel" else sig.net_score
+                entry = sanitize_public_text(f"- {label}:{sig.key} ({val:.2f})")
+                rem = max_chars - used - 1
+                if rem <= 4:
+                    break
+                if len(entry) > rem:
+                    entry = entry[: max(1, rem - 3)].rstrip() + "..."
+                lines.append(entry)
+                used += 1 + len(entry)
+        block = "\n".join(lines) if len(lines) > 1 else ""
+        return {
+            "block": block,
+            "repel_keys": [s.key for s in repel_sigs],
+            "attract_keys": [s.key for s in attract_sigs],
+            "signals": {
+                k: {
+                    "attract": round(s.attract, 4),
+                    "repel": round(s.repel, 4),
+                    "claim": round(s.claim, 4),
+                    "net_score": round(s.net_score, 4),
+                    "is_claimed": bool(s.is_claimed),
+                }
+                for k, s in signals.items()
+            },
+        }
+
+    def record_post_tool_feedback(
+        self,
+        key: str,
+        *,
+        succeeded: bool,
+        agent_id: str = "hook",
+        reason: str = "",
+        strength: float = 0.5,
+        ttl_s: float | None = 3600.0,
+        decay: bool = True,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Reinforce attract/repel pheromone and decay expired entries after tool execution."""
+        if not self.enabled:
+            return {"ok": False, "skipped": "disabled"}
+        safe_key = _validate_non_empty_public_str(key, "key")
+        kind = "attract" if succeeded else "repel"
+        safe_reason = reason or ("tool_ok" if succeeded else "tool_failed")
+        try:
+            pruned = self.blackboard.decay_and_prune(now=now) if decay else 0
+            self.blackboard.reinforce(
+                safe_key,
+                float(strength),
+                kind=kind,
+                agent_id=agent_id,
+                reason=safe_reason,
+                ttl_s=ttl_s,
+                now=now,
+            )
+            sig = self.blackboard.sense(safe_key, now=now)
+        except (InsufficientBudgetError, LeakageError):
+            raise
+        except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            return {"ok": False, "key": safe_key, "error": type(exc).__name__}
+        return {
+            "ok": True,
+            "key": safe_key,
+            "kind": kind,
+            "attract": round(sig.attract, 4),
+            "repel": round(sig.repel, 4),
+            "net_score": round(sig.net_score, 4),
+            "pruned_count": pruned,
+        }
 
     def post_retire_settle(
         self,

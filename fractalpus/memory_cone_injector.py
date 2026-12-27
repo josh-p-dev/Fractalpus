@@ -53,7 +53,7 @@ _DB_FILENAME = "board.sqlite3"
 _DEFAULT_JSON_PHEROMONE_DECAY = 0.05
 
 _INACTIVE_STATUS_VALUES: frozenset[str] = frozenset(
-    {"retired", "inactive", "archived", "superseded"}
+    {"retired", "inactive", "archived", "superseded", "revoked"}
 )
 _GENERIC_TOKENS: frozenset[str] = frozenset(
     {
@@ -86,12 +86,27 @@ class _CachedOpsState:
     hypergraph: BiTemporalHypergraph
     records_by_id: dict[str, BiTemporalRecord]
     scar_ids: frozenset[str]
+    revoked_record_ids: frozenset[str]
     json_pheromones: tuple[PheromoneEntry, ...]
-    ppr_cache: dict[tuple[str, str | None, int, int], list[Any]]
+    ppr_cache: dict[tuple[Any, ...], Any]
 
 
 _OPS_CACHE: dict[str, _CachedOpsState] = {}
 _SQLITE_CACHE: dict[str, tuple[tuple[int, int, int, int], tuple[dict[str, Any], ...]]] = {}
+_REVOCATION_CACHE: dict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], frozenset[str], frozenset[str], dict[str, str], bool],
+] = {}
+_REVOCATION_REL_PATHS: tuple[Path, ...] = (
+    Path("capsule_ledger.json"),
+    Path("capsule_ledger.jsonl"),
+    Path("capsules") / "ledger.json",
+    Path("capsules") / "ledger.jsonl",
+    Path("capsules") / "revoked.json",
+    Path("revoked_capsules.json"),
+)
+_NATIVE_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_NATIVE_MAX_BUDGET_CHARS: int = 799
 
 
 @dataclass(frozen=True)
@@ -107,6 +122,11 @@ class ConeInjectionResult:
     cache_hit: bool
     ledger_recorded: bool
     effective: bool
+    engine: str = "python_fallback"
+    native_used: bool = False
+    fallback_reason: str | None = None
+    binary_sha256: str | None = None
+    revoked_dropped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +139,11 @@ class ConeInjectionResult:
             "cache_hit": bool(self.cache_hit),
             "ledger_recorded": bool(self.ledger_recorded),
             "effective": bool(self.effective),
+            "engine": self.engine,
+            "native_used": bool(self.native_used),
+            "fallback_reason": self.fallback_reason,
+            "binary_sha256": self.binary_sha256,
+            "revoked_dropped": int(self.revoked_dropped),
         }
 
 
@@ -637,6 +662,476 @@ def _is_scar_record(rec: BiTemporalRecord, scar_ids: frozenset[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# ProofCarryingCapsule Revocation Checking (pure-stdlib, cached)
+# ---------------------------------------------------------------------------
+
+
+def _extract_signer_key_id(cap_obj: Mapping[str, Any]) -> str | None:
+    sig = cap_obj.get("signature")
+    if isinstance(sig, Mapping) and isinstance(sig.get("key_id"), str) and sig["key_id"].strip():
+        return sig["key_id"].strip()
+    kid = cap_obj.get("key_id")
+    if isinstance(kid, str) and kid.strip():
+        return kid.strip()
+    return None
+
+
+def _load_disk_revocations(
+    ops_dir: Path,
+) -> tuple[frozenset[str], frozenset[str], dict[str, str], bool, tuple[tuple[str, int, int], ...]]:
+    """Read revoked capsule/key IDs & signer map from ``.ops`` ledger files (fail-closed)."""
+    sigs: list[tuple[str, int, int]] = []
+    present: list[Path] = []
+    for rel in _REVOCATION_REL_PATHS:
+        cand = ops_dir / rel
+        sig = _stat_sig(cand)
+        if sig is not None:
+            sigs.append(sig)
+            present.append(cand)
+    sig_tuple = tuple(sorted(sigs, key=lambda item: item[0]))
+    cache_key = str(ops_dir.resolve())
+    with _CACHE_LOCK:
+        cached = _REVOCATION_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig_tuple:
+            return cached[1], cached[2], cached[3], cached[4], sig_tuple
+
+    revoked_cids: set[str] = set()
+    revoked_kids: set[str] = set()
+    signer_map: dict[str, str] = {}
+    corrupt = False
+    for path in present:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            corrupt = True
+            continue
+        if not text:
+            corrupt = True
+            continue
+        if path.suffix.lower() == ".jsonl":
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    corrupt = True
+                    continue
+                if not isinstance(row, Mapping):
+                    corrupt = True
+                    continue
+                cap_obj = row.get("capsule")
+                cid_val = ""
+                if isinstance(cap_obj, Mapping):
+                    cid_val = str(cap_obj.get("capsule_id") or "").strip()
+                    kid = _extract_signer_key_id(cap_obj)
+                    if cid_val and kid:
+                        signer_map[cid_val] = kid
+                elif row.get("capsule_id"):
+                    cid_val = str(row["capsule_id"]).strip()
+                if "revoked" in row and not isinstance(row["revoked"], bool):
+                    corrupt = True
+                elif row.get("revoked") is True and cid_val:
+                    revoked_cids.add(cid_val)
+                if "revoked_key_ids" in row:
+                    raw_rk = row.get("revoked_key_ids")
+                    if isinstance(raw_rk, (list, tuple)) and all(isinstance(k, str) for k in raw_rk):
+                        revoked_kids.update(k for k in raw_rk if k)
+                    else:
+                        corrupt = True
+        else:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                corrupt = True
+                continue
+            if isinstance(data, list):
+                if all(isinstance(cid, str) for cid in data):
+                    revoked_cids.update(cid for cid in data if cid)
+                else:
+                    corrupt = True
+            elif isinstance(data, Mapping):
+                for field in ("revoked", "revoked_capsule_ids"):
+                    if field in data:
+                        vals = data[field]
+                        if isinstance(vals, (list, tuple)) and all(isinstance(cid, str) for cid in vals):
+                            revoked_cids.update(cid for cid in vals if cid)
+                        else:
+                            corrupt = True
+                if "revoked_key_ids" in data:
+                    rk_vals = data["revoked_key_ids"]
+                    if isinstance(rk_vals, (list, tuple)) and all(isinstance(k, str) for k in rk_vals):
+                        revoked_kids.update(k for k in rk_vals if k)
+                    else:
+                        corrupt = True
+                capsules_map = data.get("capsules")
+                if isinstance(capsules_map, Mapping):
+                    for cid, cap_obj in capsules_map.items():
+                        if isinstance(cap_obj, Mapping):
+                            kid = _extract_signer_key_id(cap_obj)
+                            if kid:
+                                signer_map[str(cid)] = kid
+            else:
+                corrupt = True
+
+    cids_f = frozenset(revoked_cids)
+    kids_f = frozenset(revoked_kids)
+    with _CACHE_LOCK:
+        _REVOCATION_CACHE[cache_key] = (sig_tuple, cids_f, kids_f, signer_map, corrupt)
+    return cids_f, kids_f, signer_map, corrupt, sig_tuple
+
+
+def _merge_revocation_state(
+    ops_dir: Path,
+    *,
+    trust_policy: Any = None,
+    capsule_ledger: Any = None,
+    revoked_capsule_ids: Sequence[str] | frozenset[str] | None = None,
+    revoked_key_ids: Sequence[str] | frozenset[str] | None = None,
+) -> tuple[frozenset[str], frozenset[str], dict[str, str], bool, tuple[Any, ...]]:
+    disk_cids, disk_kids, disk_signers, corrupt, disk_sig = _load_disk_revocations(ops_dir)
+    cids = set(disk_cids)
+    kids = set(disk_kids)
+    signer_map = dict(disk_signers)
+    if revoked_capsule_ids:
+        cids.update(str(x) for x in revoked_capsule_ids if x)
+    if revoked_key_ids:
+        kids.update(str(x) for x in revoked_key_ids if x)
+    if trust_policy is not None:
+        tp_cids = getattr(trust_policy, "revoked_capsule_ids", ())
+        tp_kids = getattr(trust_policy, "revoked_key_ids", ())
+        if isinstance(tp_cids, Sequence) and not isinstance(tp_cids, (str, bytes)):
+            cids.update(str(x) for x in tp_cids if x)
+        if isinstance(tp_kids, Sequence) and not isinstance(tp_kids, (str, bytes)):
+            kids.update(str(x) for x in tp_kids if x)
+    ledger_revoked_attr = getattr(capsule_ledger, "_revoked", None)
+    if isinstance(ledger_revoked_attr, (set, frozenset, list, tuple)):
+        cids.update(str(x) for x in ledger_revoked_attr if x)
+    ledger_caps_attr = getattr(capsule_ledger, "_capsules", None)
+    if isinstance(ledger_caps_attr, Mapping):
+        for cid, cap in ledger_caps_attr.items():
+            sig = getattr(cap, "signature", None)
+            if isinstance(sig, Mapping) and isinstance(sig.get("key_id"), str) and sig["key_id"].strip():
+                signer_map[str(cid)] = sig["key_id"].strip()
+    cids_f = frozenset(cids)
+    kids_f = frozenset(kids)
+    rev_key: tuple[Any, ...] = (
+        disk_sig,
+        corrupt,
+        tuple(sorted(cids_f)),
+        tuple(sorted(kids_f)),
+        tuple(sorted(signer_map.items())),
+        id(capsule_ledger) if capsule_ledger is not None else 0,
+    )
+    return cids_f, kids_f, signer_map, corrupt, rev_key
+
+
+def _extract_capsule_and_key_ids(rec: BiTemporalRecord) -> tuple[list[str], list[str], bool]:
+    payload = rec.payload
+    cap_ids: list[str] = []
+    key_ids: list[str] = []
+    has_capsule_meta = False
+    if rec.record_id:
+        cap_ids.append(rec.record_id)
+    for k in ("capsule_id", "source_capsule_id", "proof_capsule_id"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            cap_ids.append(v.strip())
+            has_capsule_meta = True
+    for k in ("parent_capsule_ids", "capsule_ids"):
+        v = payload.get(k)
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                if item and str(item).strip():
+                    cap_ids.append(str(item).strip())
+                    has_capsule_meta = True
+    for k in ("key_id", "signing_key_id"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            key_ids.append(v.strip())
+            has_capsule_meta = True
+    for nested_key in ("signature", "proof_certificate"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, Mapping):
+            has_capsule_meta = True
+            kid = nested.get("key_id")
+            if isinstance(kid, str) and kid.strip():
+                key_ids.append(kid.strip())
+    cap_obj = payload.get("capsule")
+    if isinstance(cap_obj, Mapping):
+        has_capsule_meta = True
+        cid = cap_obj.get("capsule_id")
+        if isinstance(cid, str) and cid.strip():
+            cap_ids.append(cid.strip())
+        sig = cap_obj.get("signature")
+        if isinstance(sig, Mapping) and sig.get("key_id"):
+            key_ids.append(str(sig["key_id"]).strip())
+    return cap_ids, key_ids, has_capsule_meta
+
+
+def _is_record_revoked(
+    rec: BiTemporalRecord,
+    revoked_capsule_ids: frozenset[str],
+    revoked_key_ids: frozenset[str],
+    *,
+    signer_map: Mapping[str, str] | None = None,
+    revoked_record_ids: frozenset[str] = frozenset(),
+    capsule_ledger: Any = None,
+    revocation_store_corrupt: bool = False,
+) -> bool:
+    payload = rec.payload
+    if rec.record_id in revoked_record_ids or payload.get("revoked") is True:
+        return True
+    for status_key in ("status", "state", "capsule_status"):
+        val = payload.get(status_key)
+        if val is not None and str(val).strip().lower() == "revoked":
+            return True
+    cap_ids, key_ids, has_meta = _extract_capsule_and_key_ids(rec)
+    if signer_map:
+        for cid in cap_ids:
+            mapped_kid = signer_map.get(cid)
+            if mapped_kid:
+                key_ids.append(mapped_kid)
+    if revocation_store_corrupt and has_meta:
+        return True
+    if revoked_capsule_ids and any(cid in revoked_capsule_ids for cid in cap_ids):
+        return True
+    if revoked_key_ids and any(kid in revoked_key_ids for kid in key_ids):
+        return True
+    is_revoked_fn = getattr(capsule_ledger, "is_revoked", None)
+    if callable(is_revoked_fn):
+        for cid in cap_ids:
+            try:
+                if bool(is_revoked_fn(cid)):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Verified Native Blood Memory PPR Routing (circuit-breaker + fallback)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _PprCandidate:
+    record_id: str
+    score: float
+    hop_distance: int
+
+
+def _try_native_memory_ppr(
+    root: Path,
+    ops_dir: Path,
+    profile: _ConeProfile,
+    *,
+    as_of: str | float | int | None,
+    as_of_given: bool,
+    eval_ts: float,
+    hops: int,
+    recall_k: int,
+    max_chars: int,
+    timeout_s: float,
+    record_ledger: bool,
+    ledger_path: Path,
+    native_dispatcher: Any = None,
+) -> tuple[list[_PprCandidate] | None, bool, str, str | None, str | None]:
+    """Query verified ``fractalpus-native memory query`` with fail-closed fallback."""
+    import os
+    import subprocess
+
+    if os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _NATIVE_OPT_OUT_TRUTHY:
+        return None, False, "python_fallback", "env_opt_out", None
+
+    try:
+        from fractalpus.native_cutover.circuit_breaker import CircuitState
+        from fractalpus.native_cutover.dispatcher import (
+            NativeHotPathDispatcher,
+            emit_native_dispatch_ledger,
+        )
+        from fractalpus.native_cutover.manifest import UNIFIED_BINARY_TARGET
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+    except Exception:
+        return None, False, "python_fallback", "native_dispatcher_unavailable", None
+
+    t0 = time.perf_counter()
+    dispatcher = native_dispatcher or NativeHotPathDispatcher(root, timeout_s=timeout_s)
+    sha = ""
+
+    def _fallback(
+        reason: str,
+        *,
+        trip: bool = False,
+        record_failure: bool = False,
+        sha_hex: str = "",
+    ) -> tuple[None, bool, str, str, str | None]:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        try:
+            if trip:
+                dispatcher.breaker.trip_open("memory", reason)
+            elif record_failure:
+                dispatcher.breaker.record_failure("memory", reason)
+        except Exception:
+            pass
+        if record_ledger:
+            try:
+                emit_native_dispatch_ledger(
+                    ledger_path,
+                    domain="memory",
+                    phase="cone_injector",
+                    used_native=False,
+                    elapsed_ms=elapsed,
+                    binary_sha256=sha_hex,
+                    fallback_reason=reason,
+                )
+            except Exception:
+                pass
+        return None, False, "python_fallback", reason, (sha_hex or None)
+
+    probe_acquired = False
+    probe_completed = False
+    try:
+        try:
+            if not dispatcher.breaker.allow_native("memory"):
+                st = dispatcher.breaker.get_state("memory")
+                probe_completed = True
+                return _fallback(f"circuit_breaker_{st.state.value.lower()}")
+            probe_acquired = dispatcher.breaker.get_state("memory").state == CircuitState.HALF_OPEN
+            exe, vr, _src = dispatcher.resolve_verified_unified_binary()
+        except Exception as exc:
+            probe_completed = True
+            return _fallback(f"resolver_error:{type(exc).__name__}", record_failure=probe_acquired)
+
+        if exe is None or not vr.verified:
+            probe_completed = True
+            return _fallback(
+                f"tampered:{vr.reason}" if vr.tampered else f"binary_unavailable:{vr.reason}",
+                trip=bool(vr.tampered),
+                record_failure=probe_acquired,
+                sha_hex=vr.actual_sha256 or "",
+            )
+        sha = (vr.actual_sha256 or "").strip().lower()
+        try:
+            v_ok, v_reason, v_trip, _ = dispatcher._validate_verdict_report(
+                domain="memory",
+                resolved_target=UNIFIED_BINARY_TARGET,
+                actual_sha256=sha,
+                require_verdict=True,
+            )
+        except Exception as exc:
+            probe_completed = True
+            return _fallback(f"verdict_check_error:{type(exc).__name__}", record_failure=probe_acquired, sha_hex=sha)
+        if not v_ok:
+            probe_completed = True
+            return _fallback(v_reason, trip=v_trip, record_failure=probe_acquired, sha_hex=sha)
+
+        budget_chars = max(1, min(_NATIVE_MAX_BUDGET_CHARS, int(max_chars) if max_chars > 0 else 1))
+        sub_argv: list[str] = [
+            "query", "--json", "--hops", str(hops), "--top-k", str(recall_k),
+            "--budget-chars", str(budget_chars),
+        ]
+        pyramid_path = (ops_dir / "research" / "prior_art_pyramid.jsonl").resolve()
+        graveyard_path = (ops_dir / "graveyard.jsonl").resolve()
+        causal_path = (ops_dir / "causal_graveyard.json").resolve()
+        if pyramid_path.is_file():
+            sub_argv.extend(["--pyramid", str(pyramid_path)])
+        if graveyard_path.is_file():
+            sub_argv.extend(["--graveyard", str(graveyard_path)])
+        if causal_path.is_file():
+            sub_argv.extend(["--causal-graveyard", str(causal_path)])
+        if profile.globs:
+            sub_argv.extend(["--globs", ",".join(profile.globs)])
+        if as_of_given and as_of is not None:
+            sub_argv.extend(["--as-of", str(as_of)])
+        # Omit --now-ts: native maps kind="claim" to capsule_kind="pheromone" with
+        # default created_at=0/ttl=3600, which falsely expires non-pheromone claims.
+        # Python enforces _is_valid_at_time + valid_to/expires_utc + revocation below.
+        sub_argv.append(profile.query_text)
+
+        try:
+            argv = dispatcher._build_argv_for_domain(exe, "memory", sub_argv)
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                timeout=timeout_s,
+                check=False,
+                cwd=str(root),
+                **windows_silent_subprocess_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            probe_completed = True
+            return _fallback("native_timeout", record_failure=True, sha_hex=sha)
+        except OSError as exc:
+            probe_completed = True
+            return _fallback(f"native_os_error:{type(exc).__name__}", record_failure=True, sha_hex=sha)
+        if proc.returncode != 0:
+            probe_completed = True
+            return _fallback(f"native_nonzero_exit:{proc.returncode}", record_failure=True, sha_hex=sha)
+
+        try:
+            payload = json.loads(proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            probe_completed = True
+            return _fallback("native_invalid_json", record_failure=True, sha_hex=sha)
+        if not isinstance(payload, Mapping) or payload.get("ok") is not True:
+            probe_completed = True
+            return _fallback("native_error_payload", record_failure=True, sha_hex=sha)
+        raw_results = payload.get("results")
+        if not isinstance(raw_results, list):
+            probe_completed = True
+            return _fallback("native_missing_results", record_failure=True, sha_hex=sha)
+
+        candidates: list[_PprCandidate] = []
+        for item in raw_results:
+            if not isinstance(item, Mapping):
+                probe_completed = True
+                return _fallback("native_malformed_result", record_failure=True, sha_hex=sha)
+            rid = str(item.get("record_id") or "").strip()
+            raw_score = item.get("score", 0.0)
+            raw_hop = item.get("hop_distance", 1)
+            if not rid or isinstance(raw_score, bool) or isinstance(raw_hop, bool) or not isinstance(raw_hop, int) or raw_hop < 0:
+                probe_completed = True
+                return _fallback("native_malformed_result", record_failure=True, sha_hex=sha)
+            try:
+                score = float(raw_score)
+            except (TypeError, ValueError, OverflowError):
+                probe_completed = True
+                return _fallback("native_malformed_result", record_failure=True, sha_hex=sha)
+            if not math.isfinite(score):
+                probe_completed = True
+                return _fallback("native_malformed_result", record_failure=True, sha_hex=sha)
+            candidates.append(_PprCandidate(record_id=rid, score=score, hop_distance=raw_hop))
+
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        probe_completed = True
+        try:
+            dispatcher.breaker.record_success("memory")
+        except Exception:
+            pass
+        if record_ledger:
+            try:
+                emit_native_dispatch_ledger(
+                    ledger_path,
+                    domain="memory",
+                    phase="cone_injector",
+                    used_native=True,
+                    elapsed_ms=elapsed,
+                    binary_sha256=sha,
+                )
+            except Exception:
+                pass
+        return candidates, True, "native", None, sha
+    finally:
+        if probe_acquired and not probe_completed:
+            try:
+                dispatcher.breaker.record_failure("memory", "probe_aborted")
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Cached Loading of Ops Files
 # ---------------------------------------------------------------------------
 
@@ -686,13 +1181,26 @@ def _load_ops_state_cached(ops_dir: Path) -> tuple[_CachedOpsState, bool]:
     graph = BiTemporalHypergraph()
     records_by_id: dict[str, BiTemporalRecord] = {}
     scar_ids: set[str] = set()
+    revoked_record_ids: set[str] = set()
 
     def _ingest_dict(raw: Mapping[str, Any], *, force_scar: bool = False) -> None:
+        raw_rid = str(raw.get("record_id") or raw.get("id") or "").strip()
+        is_revoked_tombstone = raw.get("revoked") is True or any(
+            str(raw.get(k) or "").strip().lower() == "revoked"
+            for k in ("status", "state", "capsule_status")
+        )
+        if is_revoked_tombstone:
+            if raw_rid:
+                revoked_record_ids.add(raw_rid)
+                records_by_id.pop(raw_rid, None)
+            return
         if not _is_structurally_eligible(raw):
             return
         try:
             rec = normalize_bitemporal_record(raw)
         except (TypeError, ValueError):
+            return
+        if rec.record_id in revoked_record_ids:
             return
         graph.add_record(rec)
         records_by_id[rec.record_id] = rec
@@ -775,6 +1283,7 @@ def _load_ops_state_cached(ops_dir: Path) -> tuple[_CachedOpsState, bool]:
         hypergraph=graph,
         records_by_id=records_by_id,
         scar_ids=frozenset(scar_ids),
+        revoked_record_ids=frozenset(revoked_record_ids),
         json_pheromones=tuple(json_pheromones),
         ppr_cache={},
     )
@@ -1233,11 +1742,21 @@ def inject_cone_memory(
     record_ledger: bool = True,
     ledger_path: str | Path | None = None,
     provenance: str = "live_execution",
+    trust_policy: Any = None,
+    capsule_ledger: Any = None,
+    revoked_capsule_ids: Sequence[str] | frozenset[str] | None = None,
+    revoked_key_ids: Sequence[str] | frozenset[str] | None = None,
+    use_native: bool = True,
+    native_timeout_s: float = 0.25,
+    native_dispatcher: Any = None,
 ) -> ConeInjectionResult:
     """Query cone-scoped bi-temporal PPR claims, active scars, and pheromones."""
     t0 = time.perf_counter()
-    root = Path(repo_root)
-    resolved_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
+    root = Path(repo_root).resolve()
+    resolved_ops = (Path(ops_dir) if ops_dir is not None else root / ".ops").resolve()
+    target_ledger = (
+        Path(ledger_path) if ledger_path is not None else resolved_ops / "capability_ledger.jsonl"
+    )
 
     norm_globs = extract_owned_globs(
         root,
@@ -1252,9 +1771,6 @@ def inject_cone_memory(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ledger_ok = False
         if record_ledger:
-            target_ledger = (
-                Path(ledger_path) if ledger_path is not None else resolved_ops / "capability_ledger.jsonl"
-            )
             ledger_ok = _emit_ledger_receipt(
                 target_ledger,
                 glob_count=0,
@@ -1289,27 +1805,123 @@ def inject_cone_memory(
 
     profile = _build_cone_profile(norm_globs, str(task_context or ""))
     cached_state, cache_hit = _load_ops_state_cached(resolved_ops)
+    rev_cids, rev_kids, signer_map, rev_corrupt, rev_key = _merge_revocation_state(
+        resolved_ops,
+        trust_policy=trust_policy,
+        capsule_ledger=capsule_ledger,
+        revoked_capsule_ids=revoked_capsule_ids,
+        revoked_key_ids=revoked_key_ids,
+    )
 
-    # 1. Bi-temporal PPR recall over cached hypergraph
+    # 1. Bi-temporal PPR recall: verified fractalpus-native memory -> Python fallback
     ppr_hits: list[dict[str, Any]] = []
     scar_hits: list[dict[str, Any]] = []
-    if top_k > 0 and profile.query_text.strip() and cached_state.records_by_id:
+    revoked_dropped = 0
+    engine = "python_fallback"
+    native_used = False
+    fallback_reason: str | None = None
+    binary_sha256: str | None = None
+
+    if top_k > 0 and profile.query_text.strip() and (cached_state.records_by_id or cached_state.revoked_record_ids):
+        import os as _os
+
         recall_k = max(top_k * 3, 15)
         norm_hops = max(1, int(hops))
-        ppr_key = (profile.query_text, str(as_of) if as_of_given else None, norm_hops, recall_k)
-        with _CACHE_LOCK:
-            raw_results = cached_state.ppr_cache.get(ppr_key)
-        if raw_results is None:
-            raw_results = cached_state.hypergraph.ppr_recall(
-                profile.query_text,
-                as_of=as_of,
-                hops=norm_hops,
-                top_k=recall_k,
-            )
+        env_opted_out = _os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _NATIVE_OPT_OUT_TRUTHY
+        eff_use_native = bool(use_native) and not env_opted_out
+        # Include verdict & breaker stat sigs so warm fallback stays <1ms while
+        # promoting a verdict, updating the breaker, or toggling env opt-out
+        # invalidates the cache immediately.
+        verdict_sig = _stat_sig(root / ".ops" / "native_cutover_verdict.json")
+        breaker_sig = _stat_sig(root / ".ops" / "native_circuit_breaker.json")
+        ppr_key = (
+            profile.query_text,
+            str(as_of) if as_of_given else None,
+            norm_hops,
+            recall_k,
+            eff_use_native,
+            rev_key,
+            verdict_sig,
+            breaker_sig,
+        )
+        cached_entry = None
+        if native_dispatcher is None:
             with _CACHE_LOCK:
-                cached_state.ppr_cache[ppr_key] = raw_results
-        for item in raw_results:
-            rec = item.record
+                cached_entry = cached_state.ppr_cache.get(ppr_key)
+        # Revalidate routing eligibility on cached native entries (breaker state).
+        if cached_entry is not None and cached_entry[2]:
+            try:
+                from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker
+
+                if not NativeCircuitBreaker(root / ".ops" / "native_circuit_breaker.json").allow_native("memory"):
+                    cached_entry = None
+            except Exception:
+                cached_entry = None
+        if cached_entry is not None:
+            raw_candidates, engine, native_used, fallback_reason, binary_sha256 = cached_entry
+        else:
+            raw_candidates = None
+            if use_native:
+                native_cands, native_used, engine, fallback_reason, binary_sha256 = _try_native_memory_ppr(
+                    root,
+                    resolved_ops,
+                    profile,
+                    as_of=as_of,
+                    as_of_given=as_of_given,
+                    eval_ts=eval_ts,
+                    hops=norm_hops,
+                    recall_k=recall_k,
+                    max_chars=max_chars,
+                    timeout_s=native_timeout_s,
+                    record_ledger=record_ledger,
+                    ledger_path=target_ledger,
+                    native_dispatcher=native_dispatcher,
+                )
+                if native_used and native_cands is not None:
+                    raw_candidates = native_cands
+            if raw_candidates is None:
+                py_results = cached_state.hypergraph.ppr_recall(
+                    profile.query_text,
+                    as_of=as_of,
+                    hops=norm_hops,
+                    top_k=recall_k,
+                )
+                raw_candidates = [
+                    _PprCandidate(
+                        record_id=it.record.record_id,
+                        score=float(it.score),
+                        hop_distance=int(it.hop_distance),
+                    )
+                    for it in py_results
+                ]
+            if native_dispatcher is None:
+                with _CACHE_LOCK:
+                    cached_state.ppr_cache[ppr_key] = (
+                        raw_candidates,
+                        engine,
+                        native_used,
+                        fallback_reason,
+                        binary_sha256,
+                    )
+
+        for cand in raw_candidates:
+            if cand.record_id in cached_state.revoked_record_ids:
+                revoked_dropped += 1
+                continue
+            rec = cached_state.records_by_id.get(cand.record_id)
+            if rec is None:
+                continue
+            if _is_record_revoked(
+                rec,
+                rev_cids,
+                rev_kids,
+                signer_map=signer_map,
+                revoked_record_ids=cached_state.revoked_record_ids,
+                capsule_ledger=capsule_ledger,
+                revocation_store_corrupt=rev_corrupt,
+            ):
+                revoked_dropped += 1
+                continue
             if not _is_valid_at_time(rec, eval_ts, as_of_given=as_of_given):
                 continue
             if not _record_matches_cone(rec, profile):
@@ -1321,8 +1933,8 @@ def inject_cone_memory(
                             "record_id": rec.record_id,
                             "kind": rec.kind,
                             "summary": sanitize_public_text(_scar_display_summary(rec)),
-                            "score": round(float(item.score), 6),
-                            "hop_distance": int(item.hop_distance),
+                            "score": round(float(cand.score), 6),
+                            "hop_distance": int(cand.hop_distance),
                             "t_valid": rec.t_valid,
                             "t_invalid": rec.t_invalid,
                         }
@@ -1334,8 +1946,8 @@ def inject_cone_memory(
                             "record_id": rec.record_id,
                             "kind": rec.kind,
                             "summary": sanitize_public_text(rec.summary),
-                            "score": round(float(item.score), 6),
-                            "hop_distance": int(item.hop_distance),
+                            "score": round(float(cand.score), 6),
+                            "hop_distance": int(cand.hop_distance),
                             "t_valid": rec.t_valid,
                             "t_invalid": rec.t_invalid,
                         }
@@ -1409,6 +2021,11 @@ def inject_cone_memory(
         cache_hit=cache_hit,
         ledger_recorded=ledger_ok,
         effective=effective,
+        engine=engine,
+        native_used=native_used,
+        fallback_reason=fallback_reason,
+        binary_sha256=binary_sha256,
+        revoked_dropped=revoked_dropped,
     )
 
 

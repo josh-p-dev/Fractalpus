@@ -8,7 +8,7 @@ Adaptive Conformal Inference (ACI) online updates and fail-closed gating.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -17,6 +17,27 @@ from pathlib import Path
 import tempfile
 import time
 from typing import Any
+from urllib.parse import unquote
+import base64
+import re
+
+VERIFICATION_TIERS: tuple[str, ...] = (
+    "tier_1_blood_proof",
+    "tier_2_bon_mav_quorum",
+    "tier_3_astra_1pass",
+)
+ELIGIBLE_NATIVE_QUALITY_GATES: frozenset[str] = frozenset(
+    {"anti-sandbag", "elegance", "oss-shield", "conformal-holdout", "proof-causal", "all"}
+)
+_CORE_RISK_TIERS: frozenset[str] = frozenset({"core_bus_hooks_security"})
+_HIGH_RISK_TIERS: frozenset[str] = frozenset({"cul_ui", "core_bus_hooks_security"})
+_HOLDOUT_LEAK_MARKERS: tuple[str, ...] = (
+    ".ops/eval_holdout/",
+    "holdout_secret_canary",
+    "benchmarks/frontier_holdout_pack.json",
+    "contamination_canary",
+    "witness_solution",
+)
 
 RISK_TIERS: tuple[str, ...] = (
     "docs_lint",
@@ -102,6 +123,40 @@ class ConformalDecision:
     should_escalate: bool
     escalation_reason: str
     jev_status: str = "ok"
+
+
+@dataclass(frozen=True)
+class VerificationLadderDecision:
+    """Adaptive verification-depth verdict selected from calibrated conformal risk."""
+
+    tier: str
+    tier_level: int
+    risk_tier: str
+    nonconformity_score: float
+    effective_score: float
+    threshold: float | None
+    alpha: float
+    n_samples: int
+    brier_ece: float | None
+    scar_proximity: float
+    should_escalate: bool
+    run_bon_mav: bool
+    run_astra_1pass: bool
+    reason: str
+    jev_status: str = "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier, "tier_level": self.tier_level, "risk_tier": self.risk_tier,
+            "nonconformity_score": float(self.nonconformity_score) if _is_valid_number(self.nonconformity_score) else None,
+            "effective_score": float(self.effective_score) if _is_valid_number(self.effective_score) else None,
+            "threshold": float(self.threshold) if self.threshold is not None else None,
+            "alpha": float(self.alpha), "n_samples": int(self.n_samples),
+            "brier_ece": float(self.brier_ece) if self.brier_ece is not None and _is_valid_number(self.brier_ece) else None,
+            "scar_proximity": float(self.scar_proximity) if _is_valid_number(self.scar_proximity) else None,
+            "should_escalate": bool(self.should_escalate), "run_bon_mav": bool(self.run_bon_mav),
+            "run_astra_1pass": bool(self.run_astra_1pass), "reason": self.reason, "jev_status": self.jev_status,
+        }
 
 
 @dataclass
@@ -259,6 +314,80 @@ class ConformalGate:
             should_escalate=False,
             escalation_reason="within_conformal_bound",
             jev_status=jev_status,
+        )
+
+    def select_verification_tier(
+        self,
+        risk_tier: str,
+        nonconformity_score: float,
+        *,
+        brier_ece: float | None = None,
+        scar_proximity: float = 0.0,
+        jev_status: str = "ok",
+    ) -> VerificationLadderDecision:
+        """Select Tier-1 (Blood+proof), Tier-2 (+BoN-MAV), or Tier-3 (+1-pass Astra)."""
+        state = self._get_tier(risk_tier)
+        n_samples = len(state.scores)
+        threshold = self.threshold_for(risk_tier)
+        raw_score = float(nonconformity_score) if _is_valid_number(nonconformity_score) else math.nan
+        valid_ece = brier_ece is None or (_is_valid_number(brier_ece) and float(brier_ece) >= 0.0)
+        valid_scar = _is_valid_number(scar_proximity) and float(scar_proximity) >= 0.0
+        ece_val = float(brier_ece) if (brier_ece is not None and valid_ece) else None
+        scar_val = float(scar_proximity) if valid_scar else math.nan
+
+        if (
+            jev_status in FAIL_CLOSED_JEV_STATUSES
+            or not _is_valid_number(nonconformity_score)
+            or not valid_ece
+            or not valid_scar
+        ):
+            reason = (
+                f"jev_status_{jev_status}"
+                if jev_status in FAIL_CLOSED_JEV_STATUSES
+                else "invalid_risk_signal"
+            )
+            return VerificationLadderDecision(
+                tier=VERIFICATION_TIERS[2], tier_level=3, risk_tier=risk_tier,
+                nonconformity_score=raw_score, effective_score=math.nan, threshold=threshold,
+                alpha=state.alpha, n_samples=n_samples, brier_ece=ece_val, scar_proximity=scar_val,
+                should_escalate=True, run_bon_mav=True, run_astra_1pass=True,
+                reason=reason, jev_status=jev_status,
+            )
+
+        ece_adj = min(0.30, ece_val) if ece_val is not None else 0.0
+        scar_adj = min(0.35, scar_val)
+        eff_score = raw_score + 0.5 * ece_adj + 0.5 * scar_adj
+        decision = self.evaluate(risk_tier, eff_score, jev_status=jev_status)
+
+        if scar_val >= 0.5 or (ece_val is not None and ece_val >= 0.15):
+            level = 3
+            reason = "scar_proximity_high" if scar_val >= 0.5 else "brier_ece_high"
+        elif decision.escalation_reason == "cold_start":
+            level = 3 if risk_tier in _HIGH_RISK_TIERS else 2
+            reason = "cold_start_high_risk" if level == 3 else "cold_start"
+        elif decision.should_escalate:
+            severe = threshold is not None and eff_score > threshold * 1.5
+            level = 3 if (severe or risk_tier in _CORE_RISK_TIERS) else 2
+            reason = "nonconformity_severe" if severe else (
+                "core_tier_escalated" if risk_tier in _CORE_RISK_TIERS else "nonconformity_exceeds_threshold"
+            )
+        elif risk_tier in _CORE_RISK_TIERS:
+            level = 2
+            reason = "core_tier_minimum_bon_mav"
+        elif (ece_val is not None and ece_val >= 0.10) or scar_val >= 0.25:
+            level = 2
+            reason = "calibrated_risk_elevated"
+        else:
+            level = 1
+            reason = "within_conformal_bound"
+
+        return VerificationLadderDecision(
+            tier=VERIFICATION_TIERS[level - 1], tier_level=level, risk_tier=risk_tier,
+            nonconformity_score=raw_score, effective_score=round(eff_score, 6),
+            threshold=decision.threshold, alpha=decision.alpha, n_samples=decision.n_samples,
+            brier_ece=ece_val, scar_proximity=scar_val, should_escalate=level >= 2,
+            run_bon_mav=level >= 2, run_astra_1pass=level >= 3,
+            reason=reason, jev_status=jev_status,
         )
 
     def update(self, risk_tier: str, nonconformity_score: float, is_error: bool) -> float:
@@ -499,3 +628,159 @@ def _infer_is_error(row: Mapping[str, Any], error_key: str) -> bool | None:
             if norm in _FALSE_OUTCOME_LABELS:
                 return False
     return None
+
+
+_B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{4,}")
+
+
+def _canon_token(s: str) -> str:
+    return unquote(s).strip().replace("\\", "/").lower()
+
+
+def _expand_searchable(raw: str) -> str:
+    parts = [_canon_token(raw)]
+    norm_b64 = raw.replace("-", "+").replace("_", "/")
+    for tok in _B64_TOKEN_RE.findall(norm_b64):
+        if len(tok) % 4 == 1:
+            continue
+        padded = tok + ("=" * ((4 - len(tok) % 4) % 4))
+        try:
+            decoded = base64.b64decode(padded, validate=False).decode("utf-8", errors="ignore")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if decoded:
+            parts.append(_canon_token(decoded))
+    return "\n".join(parts)
+
+
+def _python_conformal_holdout_fallback(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure-Python fallback matching ``fractalpus-native quality-gates conformal-holdout``."""
+    raw_res = payload.get("residuals")
+    raw_alpha = payload.get("alpha", 0.1)
+    raw_pred = payload.get("point_pred", 0.0)
+    raw_obs = payload.get("observed_y", 0.0)
+    holdout_ids = [_canon_token(str(x)) for x in (payload.get("holdout_ids") or ()) if str(x).strip()]
+    raw_train = [str(x) for x in (payload.get("train_ids") or ()) if str(x).strip()]
+    leaked: set[str] = set()
+    leaked_rows = 0
+    for raw_row in raw_train:
+        row = _expand_searchable(raw_row)
+        hit = False
+        for h in holdout_ids:
+            if h in row:
+                leaked.add(h)
+                hit = True
+        for marker in _HOLDOUT_LEAK_MARKERS:
+            if marker in row:
+                leaked.add(marker)
+                hit = True
+        if hit:
+            leaked_rows += 1
+    contamination = {
+        "clean": leaked_rows == 0,
+        "leaked_count": leaked_rows,
+        "leaked_ids": sorted(leaked),
+        "contamination_rate": (leaked_rows / len(raw_train)) if raw_train else 0.0,
+    }
+    if (
+        not isinstance(raw_res, Sequence)
+        or isinstance(raw_res, (str, bytes))
+        or any(not _is_valid_number(x) for x in raw_res)
+        or not all(_is_valid_number(v) for v in (raw_alpha, raw_pred, raw_obs))
+    ):
+        return {"ok": False, "error": "invalid_numeric_input", "contamination": contamination}
+    residuals = sorted(abs(float(x)) for x in raw_res)
+    if not residuals:
+        return {"ok": False, "error": "empty_calibration", "contamination": contamination}
+    alpha, point_pred, observed_y = float(raw_alpha), float(raw_pred), float(raw_obs)
+    if not (0.0 < alpha < 1.0):
+        return {"ok": False, "error": "invalid_alpha", "contamination": contamination}
+    n = len(residuals)
+    idx = max(0, min(n - 1, math.ceil((n + 1) * (1.0 - alpha)) - 1))
+    q = residuals[idx]
+    lower, upper = point_pred - q, point_pred + q
+    return {
+        "ok": True,
+        "conformal": {
+            "quantile": q, "lower": lower, "upper": upper,
+            "covered": lower <= observed_y <= upper, "n_cal": n, "alpha": alpha,
+        },
+        "contamination": contamination,
+    }
+
+
+def dispatch_native_quality_gate(
+    subcommand: str,
+    payload: Mapping[str, Any],
+    *,
+    fallback_fn: Callable[[], dict[str, Any]],
+    repo_root: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    install_root: Path | str | None = None,
+    search_path: bool | None = None,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Dispatch an eligible check via verified ``fractalpus-native quality-gates``."""
+    subcmd = str(subcommand).strip().lower()
+    if subcmd not in ELIGIBLE_NATIVE_QUALITY_GATES:
+        raise ValueError(f"Unsupported quality-gates subcommand: {subcommand!r}")
+    t0 = time.perf_counter_ns()
+    def _fb(reason: str) -> dict[str, Any]:
+        return {
+            "result": fallback_fn(), "backend": "python_fallback", "used_native": False,
+            "reason": reason, "elapsed_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 4),
+            "binary_sha256": None,
+        }
+    if repo_root is None:
+        return _fb("no_repo_root")
+    try:
+        from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+    except ImportError as exc:
+        if exc.name and exc.name.split(".")[0] != "fractalpus":
+            raise
+        return _fb("dispatcher_unavailable")
+    dispatcher = NativeHotPathDispatcher(
+        repo_root=repo_root, install_root=install_root,
+        ledger_path=ledger_path, search_path=search_path, timeout_s=timeout_s,
+    )
+    stdin_bytes = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    res = dispatcher.dispatch(
+        "quality-gates", [subcmd], fallback_fn=fallback_fn,
+        stdin_bytes=stdin_bytes, timeout_s=timeout_s, parse_json=True,
+    )
+    return {
+        "result": res.value, "backend": "native_blood" if res.used_native else "python_fallback",
+        "used_native": bool(res.used_native), "reason": res.reason,
+        "elapsed_ms": round(float(res.elapsed_ms), 4), "binary_sha256": res.binary_sha256,
+    }
+
+
+def compute_conformal_interval_checked(
+    residuals: Sequence[float], alpha: float, point_pred: float, observed_y: float, *,
+    holdout_ids: Sequence[str] = (), train_ids: Sequence[str] = (),
+    repo_root: Path | str | None = None, ledger_path: Path | str | None = None,
+    install_root: Path | str | None = None, search_path: bool | None = None, timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Run split-conformal + holdout check via native Blood ``quality-gates`` or Python fallback."""
+    raw_res = list(residuals)
+    if any(not _is_valid_number(r) for r in raw_res) or not all(_is_valid_number(v) for v in (alpha, point_pred, observed_y)):
+        payload_bad: dict[str, Any] = {
+            "residuals": [r for r in raw_res if not isinstance(r, bool) and isinstance(r, (int, float)) and math.isfinite(float(r))],
+            "alpha": alpha, "point_pred": point_pred, "observed_y": observed_y,
+            "holdout_ids": [str(x) for x in holdout_ids], "train_ids": [str(x) for x in train_ids],
+        }
+        return {
+            "result": {"ok": False, "error": "invalid_numeric_input", "contamination": _python_conformal_holdout_fallback(payload_bad)["contamination"]},
+            "backend": "python_fallback", "used_native": False, "reason": "invalid_numeric_input",
+            "elapsed_ms": 0.0, "binary_sha256": None,
+        }
+    payload: dict[str, Any] = {
+        "residuals": [float(r) for r in raw_res],
+        "alpha": float(alpha), "point_pred": float(point_pred), "observed_y": float(observed_y),
+        "holdout_ids": [str(x) for x in holdout_ids], "train_ids": [str(x) for x in train_ids],
+    }
+    return dispatch_native_quality_gate(
+        "conformal-holdout", payload, fallback_fn=lambda: _python_conformal_holdout_fallback(payload),
+        repo_root=repo_root, ledger_path=ledger_path, install_root=install_root,
+        search_path=search_path, timeout_s=timeout_s,
+    )

@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import fnmatch
 import os
+from pathlib import Path
 import posixpath
 import re
 import textwrap
@@ -24,6 +25,7 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.conformal_gate import ConformalGate, dispatch_native_quality_gate
 from fractalpus.quorum_policy import BallotOutcome, QuorumBallot
 
 
@@ -110,6 +112,9 @@ class BoNMAVReport:
             "output_usd_per_1m": TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
         }
     )
+    verification_tier: str = "tier_2_bon_mav_quorum"
+    ladder_decision: dict[str, Any] | None = None
+    native_gate_results: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +131,9 @@ class BoNMAVReport:
             "token_cost_ratio": round(self.token_cost_ratio, 4),
             "best_of_n": self.best_of_n,
             "pricing_basis": dict(self.pricing_basis),
+            "verification_tier": self.verification_tier,
+            "ladder_decision": dict(self.ladder_decision) if self.ladder_decision is not None else None,
+            "native_gate_results": dict(self.native_gate_results),
         }
 
 
@@ -519,6 +527,16 @@ _LOCAL_PATH_LEAK_RE = re.compile(
 )
 
 
+def _redact_finding_snippet(rule_id: str, snippet: str) -> str:
+    """Redact secret/privacy material from finding snippets before report exposure."""
+    if rule_id.startswith(("SEC_", "PRIV_")):
+        return f"[REDACTED:{rule_id}]"
+    for _, pattern, _ in (*_HIGH_CONFIDENCE_SECRET_PATTERNS, *_CONTEXTUAL_SECRET_PATTERNS):
+        if pattern.search(snippet):
+            return f"[REDACTED:{rule_id}]"
+    return snippet
+
+
 def verify_privacy_security_rails(
     chunks: Sequence[DiffFileChunk],
     diff_text: str,
@@ -545,64 +563,19 @@ def verify_privacy_security_rails(
             stripped = text.strip()
             for rule_id, pattern, msg in _HIGH_CONFIDENCE_SECRET_PATTERNS:
                 if pattern.search(text):
-                    findings.append(
-                        AspectFinding(
-                            rule_id=rule_id,
-                            severity="critical",
-                            message=msg,
-                            file_path=chunk.file_path,
-                            line_number=lineno,
-                            snippet=stripped[:100],
-                        )
-                    )
+                    findings.append(AspectFinding(rule_id=rule_id, severity="critical", message=msg, file_path=chunk.file_path, line_number=lineno, snippet=_redact_finding_snippet(rule_id, stripped[:100])))
             if stripped.startswith("#"):
                 continue
             for rule_id, pattern, msg in _CONTEXTUAL_SECRET_PATTERNS:
                 if pattern.search(text):
-                    findings.append(
-                        AspectFinding(
-                            rule_id=rule_id,
-                            severity="critical",
-                            message=msg,
-                            file_path=chunk.file_path,
-                            line_number=lineno,
-                            snippet=stripped[:100],
-                        )
-                    )
+                    findings.append(AspectFinding(rule_id=rule_id, severity="critical", message=msg, file_path=chunk.file_path, line_number=lineno, snippet=_redact_finding_snippet(rule_id, stripped[:100])))
             if _FORBIDDEN_PATH_RE.search(text):
-                findings.append(
-                    AspectFinding(
-                        rule_id="SEC_FORBIDDEN_CRED_PATH",
-                        severity="critical",
-                        message="Direct access to forbidden credential/secret file path detected.",
-                        file_path=chunk.file_path,
-                        line_number=lineno,
-                        snippet=stripped[:100],
-                    )
-                )
+                findings.append(AspectFinding(rule_id="SEC_FORBIDDEN_CRED_PATH", severity="critical", message="Direct access to forbidden credential/secret file path detected.", file_path=chunk.file_path, line_number=lineno, snippet=_redact_finding_snippet("SEC_FORBIDDEN_CRED_PATH", stripped[:100])))
             for rule_id, pattern, msg in _UNSAFE_EXEC_PATTERNS:
                 if pattern.search(text):
-                    findings.append(
-                        AspectFinding(
-                            rule_id=rule_id,
-                            severity="high",
-                            message=msg,
-                            file_path=chunk.file_path,
-                            line_number=lineno,
-                            snippet=stripped[:100],
-                        )
-                    )
+                    findings.append(AspectFinding(rule_id=rule_id, severity="high", message=msg, file_path=chunk.file_path, line_number=lineno, snippet=_redact_finding_snippet(rule_id, stripped[:100])))
             if _LOCAL_PATH_LEAK_RE.search(text):
-                findings.append(
-                    AspectFinding(
-                        rule_id="PRIV_LOCAL_PATH_LEAK",
-                        severity="high",
-                        message="Machine-local user home path leaked in source diff.",
-                        file_path=chunk.file_path,
-                        line_number=lineno,
-                        snippet=stripped[:100],
-                    )
-                )
+                findings.append(AspectFinding(rule_id="PRIV_LOCAL_PATH_LEAK", severity="high", message="Machine-local user home path leaked in source diff.", file_path=chunk.file_path, line_number=lineno, snippet=_redact_finding_snippet("PRIV_LOCAL_PATH_LEAK", stripped[:100])))
 
     passed = len(findings) == 0
     score = 1.0 if passed else 0.0
@@ -1336,19 +1309,46 @@ def verify_diff(
     aspects: Sequence[str] | None = None,
     use_jev: bool = True,
     best_of_n: int = 1,
+    conformal_gate: ConformalGate | None = None,
+    risk_tier: str = "unit_fix",
+    nonconformity_score: float | None = None,
+    brier_ece: float | None = None,
+    scar_proximity: float = 0.0,
+    repo_root: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    use_native_quality_gates: bool | None = None,
 ) -> BoNMAVReport:
     """Run orthogonal Aspect Verifiers over a unified diff and aggregate via QuorumBallot."""
     if best_of_n < 1:
         raise ValueError("best_of_n must be >= 1")
 
-    selected_names = tuple(aspects) if aspects is not None else list_aspects()
+    chunks = parse_unified_diff(diff_text)
+    ladder_dict: dict[str, Any] | None = None
+    verification_tier = "tier_2_bon_mav_quorum"
+    if conformal_gate is not None:
+        raw_score: Any = (
+            nonconformity_score
+            if nonconformity_score is not None
+            else min(0.95, 0.05 + 0.01 * min(len(chunks), 10) + 0.0005 * min(sum(len(c.added_lines) for c in chunks), 180))
+        )
+        ladder = conformal_gate.select_verification_tier(
+            risk_tier, raw_score, brier_ece=brier_ece, scar_proximity=scar_proximity,
+        )
+        verification_tier = ladder.tier
+        ladder_dict = ladder.to_dict()
+
+    if aspects is not None:
+        selected_names = tuple(aspects)
+    elif ladder_dict is not None and verification_tier == "tier_1_blood_proof":
+        selected_names = ("privacy_security_rails",) if "privacy_security_rails" in ASPECT_REGISTRY else list_aspects()[:1]
+    else:
+        selected_names = list_aspects()
     unknown = [name for name in selected_names if name not in ASPECT_REGISTRY]
     if unknown:
         raise ValueError(f"Unknown aspect(s): {', '.join(unknown)}")
     if not selected_names:
         raise ValueError("At least one aspect must be selected")
 
-    chunks = parse_unified_diff(diff_text)
     verdicts: list[AspectVerdict] = []
 
     for name in selected_names:
@@ -1405,6 +1405,52 @@ def verify_diff(
         approved = True
         outcome = "APPROVED"
 
+    native_gate_results: dict[str, Any] = {}
+    native_enabled = (repo_root is not None) if use_native_quality_gates is None else bool(use_native_quality_gates)
+    if native_enabled:
+        sec_verdict = next((v for v in verdicts if v.aspect == "privacy_security_rails"), None)
+        if sec_verdict is None:
+            sec_verdict = verify_privacy_security_rails(chunks, diff_text)
+            if not sec_verdict.passed:
+                vetoed_by = (*vetoed_by, "privacy_security_rails")
+                approved = False
+                outcome = "VETOED"
+        per_file_results: list[dict[str, Any]] = []
+        for chunk in (c for c in chunks if not _is_pure_file_deletion(c)):
+            fpath = chunk.file_path if chunk.file_path != "<inline>" else "diff.py"
+            body = "\n".join(text for _, text in chunk.added_lines)
+            chunk_findings = [
+                {**f.to_dict(), "snippet": _redact_finding_snippet(f.rule_id, f.snippet)}
+                for f in sec_verdict.findings if f.file_path == chunk.file_path
+            ]
+            chunk_ok = not chunk_findings
+            res = dispatch_native_quality_gate(
+                "oss-shield",
+                {"file_path": fpath, "content": body},
+                fallback_fn=lambda ok=chunk_ok, fp=fpath, cf=chunk_findings: {
+                    "passed": ok, "verdict": "ALLOW" if ok else "BLOCK", "file_path": fp, "findings": cf,
+                },
+                repo_root=repo_root, ledger_path=ledger_path,
+            )
+            per_file_results.append(res)
+            native_oss = res["result"]
+            if isinstance(native_oss, dict) and (
+                native_oss.get("passed") is False or str(native_oss.get("verdict") or "").upper() == "BLOCK"
+            ):
+                if "native_oss_shield" not in vetoed_by and "privacy_security_rails" not in vetoed_by:
+                    vetoed_by = (*vetoed_by, "native_oss_shield")
+                    approved = False
+                    outcome = "VETOED"
+        agg_passed = all(
+            isinstance(r["result"], dict) and r["result"].get("passed") is not False and str(r["result"].get("verdict") or "").upper() != "BLOCK"
+            for r in per_file_results
+        )
+        native_gate_results["oss-shield"] = {
+            "backend": "native_blood" if per_file_results and all(r["used_native"] for r in per_file_results) else "python_fallback",
+            "used_native": bool(per_file_results) and all(r["used_native"] for r in per_file_results),
+            "result": {"passed": agg_passed, "verdict": "ALLOW" if agg_passed else "BLOCK", "files_checked": len(per_file_results)},
+        }
+
     total_tokens = sum(v.tokens_used for v in verdicts)
     total_cost_usd = sum(v.cost_usd for v in verdicts)
     mono_tokens = estimate_monolithic_baseline_tokens(diff_text)
@@ -1424,6 +1470,9 @@ def verify_diff(
         monolithic_baseline_cost_usd=mono_cost,
         token_cost_ratio=ratio,
         best_of_n=best_of_n,
+        verification_tier=verification_tier,
+        ladder_decision=ladder_dict,
+        native_gate_results=native_gate_results,
     )
 
 

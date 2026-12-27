@@ -213,6 +213,15 @@ def _health_lock(skill_dir: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _step_index_or_default(step: Any, idx: int) -> int:
+    raw = getattr(step, "step_index", None)
+    if raw is None and isinstance(step, Mapping):
+        raw = step.get("step_index")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return idx
+
+
 def _read_state_file(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1415,7 +1424,7 @@ class SelfHealingEngine:
         candidate_steps = copy.deepcopy(manifest.steps)
         target_pos: int | None = None
         for idx, st in enumerate(candidate_steps):
-            if st.step_index == failure_ctx.failed_step_index:
+            if _step_index_or_default(st, idx) == failure_ctx.failed_step_index:
                 target_pos = idx
                 break
         if target_pos is None and 0 <= failure_ctx.failed_step_index < len(candidate_steps):
@@ -1438,7 +1447,8 @@ class SelfHealingEngine:
         aggregate_outputs = _merge_outputs(step_outputs)
         total_tokens = int(proposal.repair_tokens_used)
 
-        for step in candidate_steps[target_pos:]:
+        for offset, step in enumerate(candidate_steps[target_pos:]):
+            step_idx = _step_index_or_default(step, target_pos + offset)
             context: dict[str, Any] = {
                 "inputs": effective_inputs,
                 "outputs": aggregate_outputs,
@@ -1449,7 +1459,7 @@ class SelfHealingEngine:
                 if not cond_ok:
                     step_outputs.append(
                         {
-                            "step_index": step.step_index,
+                            "step_index": step_idx,
                             "skipped": True,
                             "outputs": {},
                             "exit_code": 0,
@@ -1463,7 +1473,7 @@ class SelfHealingEngine:
                     step.params, effective_inputs, step_outputs
                 )
             except (KeyError, IndexError) as exc:
-                msg = f"template_render_failed at step {step.step_index}: {exc}"
+                msg = f"template_render_failed at step {step_idx}: {exc}"
                 self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
                 return HealResult(
                     healed=False,
@@ -1497,10 +1507,10 @@ class SelfHealingEngine:
                     err_msg = str(
                         step_res.get("error_message")
                         or step_res.get("stderr")
-                        or f"step {step.step_index} failed with exit_code={step_res.get('exit_code')}"
+                        or f"step {step_idx} failed with exit_code={step_res.get('exit_code')}"
                     )
                 else:
-                    err_msg = f"step {step.step_index} failed during heal re-execution"
+                    err_msg = f"step {step_idx} failed during heal re-execution"
                 self._record_failure(skill_dir, manifest.skill_id, manifest.version, err_msg)
                 return HealResult(
                     healed=False,
@@ -1595,6 +1605,22 @@ class SelfHealingEngine:
                 active_data["degraded"] = False
                 active_data["consecutive_failures"] = 0
                 _write_json_atomic(active_path, active_data)
+
+            # Clear mutable out-of-seal degraded flags on v1.manifest.json so doctor agrees.
+            v1_manifest_path = skill_dir / "v1.manifest.json"
+            if v1_manifest_path.is_file() and v1_manifest_path != new_manifest_path:
+                try:
+                    v1_raw = json.loads(v1_manifest_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(v1_raw, dict)
+                        and (not v1_raw.get("skill_id") or str(v1_raw["skill_id"]) == manifest.skill_id)
+                        and (v1_raw.get("degraded") is not False or v1_raw.get("consecutive_failures") != 0)
+                    ):
+                        v1_raw["degraded"] = False
+                        v1_raw["consecutive_failures"] = 0
+                        _write_json_atomic(v1_manifest_path, v1_raw)
+                except (OSError, ValueError, UnicodeDecodeError):
+                    pass
 
             try:
                 refresh_capability_index(runtime.store.store_dir)

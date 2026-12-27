@@ -1597,6 +1597,100 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+_EXPERIENTIAL_UI_EXTENSIONS: frozenset[str] = frozenset(
+    {".html", ".htm", ".css", ".scss", ".svg", ".tsx", ".jsx", ".vue", ".svelte"}
+)
+_EXPERIENTIAL_UI_TOKENS: tuple[str, ...] = (
+    "ui",
+    "frontend",
+    "browser",
+    "portal",
+    "visual",
+    "render",
+    "widget",
+    "component",
+    "view",
+    "template",
+    "cul_pool",
+)
+
+
+def collect_experiential_ui_paths(changed_files: Sequence[str]) -> tuple[str, ...]:
+    """Return changed repo-relative paths touching UI, visual, or portal surfaces."""
+    matched: list[str] = []
+    for raw in changed_files:
+        norm = str(raw).strip().replace("\\", "/")
+        if not norm:
+            continue
+        low = norm.lower()
+        ext = Path(low).suffix
+        stem = Path(low).stem
+        parts = set(re.split(r"[/._-]+", low))
+        segments = set(re.split(r"[/]+", low))
+        if ext in _EXPERIENTIAL_UI_EXTENSIONS or any(
+            tok in parts or tok in segments or tok == stem
+            for tok in _EXPERIENTIAL_UI_TOKENS
+        ):
+            matched.append(norm)
+    return tuple(sorted(set(matched)))
+
+
+def build_portal_triage_signals(
+    report: JevTriageReport | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Distill a JevTriageReport into compact portal synthesis & oracle routing signals."""
+    data = report.to_dict() if hasattr(report, "to_dict") else dict(report)
+    verdict = str(data.get("verdict") or "ALLOW")
+    risk_tier = str(data.get("risk_tier") or "low").lower()
+    changed_files = tuple(str(f) for f in (data.get("changed_files") or ()))
+    raw_findings = data.get("findings") or ()
+    finding_codes = sorted(
+        {
+            str(f.get("code") if isinstance(f, Mapping) else getattr(f, "code", "")).strip()
+            for f in raw_findings
+            if (isinstance(f, Mapping) and f.get("code")) or getattr(f, "code", "")
+        }
+    )
+    smartscript_candidates = data.get("smartscript_candidates") or ()
+    ui_paths = collect_experiential_ui_paths(changed_files)
+    requires_ui_check = bool(ui_paths)
+    has_test_files = any(_is_test_py_file(f) for f in changed_files)
+    has_prod_files = any(_is_prod_py_file(f) for f in changed_files)
+    risk_elevated = risk_tier in {"high", "critical"}
+    stub_or_gap = any(
+        code in {"BORAX_UNWIRED_OR_STUB", "TEST_COVERAGE_GAP"} for code in finding_codes
+    )
+    requires_tdd_theater_audit = bool(
+        risk_elevated or stub_or_gap or (has_test_files and has_prod_files) or requires_ui_check
+    )
+
+    combos: list[str] = []
+    if requires_ui_check:
+        combos.extend(["browser_jev_visual_reflex", "ghost_hands_live_qa_loop"])
+    if risk_elevated or stub_or_gap or verdict != "ALLOW":
+        combos.append("tournament_jev_repograph")
+    if smartscript_candidates:
+        combos.append("smartscripts_sleep_flywheel")
+    dedup_combos = tuple(dict.fromkeys(combos))
+
+    return {
+        "schema_version": "fractalpus.portal_triage_signals.v1",
+        "verdict": verdict,
+        "risk_tier": risk_tier,
+        "fast_path_used": bool(data.get("fast_path_used", False)),
+        "live_verified": bool(data.get("live_verified", False)),
+        "jev_status": str(data.get("jev_status") or "skipped"),
+        "finding_codes": finding_codes,
+        "changed_files": list(changed_files),
+        "ui_paths": list(ui_paths),
+        "requires_experiential_ui_check": requires_ui_check,
+        "requires_tdd_theater_audit": requires_tdd_theater_audit,
+        "recommended_portal_combos": list(dedup_combos),
+        "smartscript_candidate_count": len(smartscript_candidates),
+        "privacy_rail": "synthetic_local_only",
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "DEFAULT_MODEL",
@@ -1608,6 +1702,8 @@ __all__ = [
     "SmartScriptCandidate",
     "JevTriageReport",
     "collect_diff_context",
+    "collect_experiential_ui_paths",
+    "build_portal_triage_signals",
     "run_static_detectors",
     "build_compact_jev_state",
     "mine_smartscript_candidates",

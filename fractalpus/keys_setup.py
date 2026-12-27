@@ -1,0 +1,620 @@
+"""Unified downstream API key setup & model whitelist configuration.
+
+Pure Python 3.10+ stdlib, zero hardcoded paths or secrets.
+
+Manages local-only credentials for **OpenRouter** and **Jev System-1**
+(`jev-1.16.0`) with strict zero-secret-leak guarantees:
+
+Resolution precedence (identical for both providers):
+1. Process environment variable (`OPENROUTER_API_KEY` / `JEV_API_KEY`)
+2. Key-file environment variable (`OPENROUTER_API_KEY_FILE` / `JEV_API_KEY_FILE`)
+3. Untracked repo-local `.ops/fractalpus.local.json`
+4. Global machine store `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write)
+5. Windows user environment registry (`HKCU\\Environment` via `winreg`)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from typing import Any, Mapping, Sequence
+import urllib.error
+import urllib.request
+
+__all__ = [
+    "DEFAULT_JEV_BASE_URL",
+    "DEFAULT_OPENROUTER_BASE_URL",
+    "DEFAULT_RECOMMENDED_MODEL",
+    "DEFAULT_WHITELIST_MODELS",
+    "clear_key",
+    "configure_model_whitelist",
+    "default_global_config_path",
+    "default_secrets_path",
+    "keys_status",
+    "resolve_key",
+    "set_key",
+    "verify_live",
+]
+
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai"
+DEFAULT_RECOMMENDED_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_WHITELIST_MODELS: tuple[str, ...] = (
+    "deepseek/deepseek-v4.1-flash-1214",
+    "deepseek/deepseek-v4.1-flash-1214:batch",
+    "deepseek/deepseek-v4.1-flash-1214:tee",
+    "deepseek/deepseek-v4.1-flash-1214:floor",
+    "deepseek/deepseek-v4.1-flash-1214:nitro",
+    "~deepseek/deepseek-flash-latest",
+)
+
+_PROVIDER_SPECS: dict[str, dict[str, str]] = {
+    "openrouter": {
+        "env_var": "OPENROUTER_API_KEY",
+        "file_env_var": "OPENROUTER_API_KEY_FILE",
+        "local_key_field": "openrouter_api_key",
+        "local_file_field": "openrouter_key_file",
+        "secret_key_field": "openrouter_api_key",
+        "secret_file_field": "openrouter_key_file",
+    },
+    "jev": {
+        "env_var": "JEV_API_KEY",
+        "file_env_var": "JEV_API_KEY_FILE",
+        "local_key_field": "jev_api_key",
+        "local_file_field": "jev_key_file",
+        "secret_key_field": "jev_api_key",
+        "secret_file_field": "jev_key_file",
+    },
+}
+
+
+def default_secrets_path() -> Path:
+    """Return the default global machine secrets store path."""
+    return Path.home() / ".fractalpus" / "secrets.json"
+
+
+def default_global_config_path() -> Path:
+    """Return the default global machine Fractalpus config path."""
+    return Path.home() / ".fractalpus" / "config.json"
+
+
+def _normalize_provider(provider: str) -> str:
+    norm = str(provider or "").strip().lower()
+    if norm not in _PROVIDER_SPECS:
+        raise ValueError(
+            f"Unsupported provider {provider!r}; expected one of: {', '.join(sorted(_PROVIDER_SPECS))}"
+        )
+    return norm
+
+
+def _read_text_secret_file(path_value: str | Path) -> str | None:
+    try:
+        raw = Path(path_value).expanduser().read_text(encoding="utf-8")
+    except OSError:
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any], *, secret_mode: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(serialized)
+        if secret_mode and os.name != "nt":
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp_path, path)
+        if secret_mode and os.name != "nt":
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_windows_hkcu_env(var_name: str) -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+            value, _reg_type = winreg.QueryValueEx(key, var_name)
+    except OSError:
+        return None
+    cleaned = str(value or "").strip()
+    return cleaned or None
+
+
+def _write_windows_hkcu_env(var_name: str, value: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        "Environment",
+        0,
+        winreg.KEY_SET_VALUE,
+    ) as key:
+        winreg.SetValueEx(key, var_name, 0, winreg.REG_SZ, value)
+    return True
+
+
+def _delete_windows_hkcu_env(var_name: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            "Environment",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, var_name)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def resolve_key(
+    provider: str,
+    *,
+    repo_root: Path | str | None = None,
+    secrets_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_windows_registry: bool = True,
+) -> tuple[str | None, str | None]:
+    """Resolve *(secret_value, source_label)* for *provider*.
+
+    Internal callers may use the returned secret for outbound HTTPS auth
+    headers; never print, log, or serialize the secret value.
+    """
+    prov = _normalize_provider(provider)
+    spec = _PROVIDER_SPECS[prov]
+    env_map: Mapping[str, str] = os.environ if env is None else env
+
+    # 1. Direct environment variable
+    direct_env = str(env_map.get(spec["env_var"], "") or "").strip()
+    if direct_env:
+        return direct_env, f"env:{spec['env_var']}"
+
+    # 2. Key-file environment variable
+    file_env = str(env_map.get(spec["file_env_var"], "") or "").strip()
+    if file_env:
+        from_env_file = _read_text_secret_file(file_env)
+        if from_env_file:
+            return from_env_file, f"env_file:{spec['file_env_var']}"
+
+    # 3. Repo-local untracked .ops/fractalpus.local.json
+    if repo_root is not None:
+        local_cfg_path = Path(repo_root).expanduser() / ".ops" / "fractalpus.local.json"
+        local_cfg = _read_json_dict(local_cfg_path)
+        local_file = str(local_cfg.get(spec["local_file_field"], "") or "").strip()
+        if local_file:
+            from_local_file = _read_text_secret_file(local_file)
+            if from_local_file:
+                return from_local_file, "local_json:key_file"
+        local_val = str(local_cfg.get(spec["local_key_field"], "") or "").strip()
+        if local_val:
+            return local_val, "local_json:inline"
+
+    # 4. Global machine store ~/.fractalpus/secrets.json
+    store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
+    store_data = _read_json_dict(store)
+    store_val = str(store_data.get(spec["secret_key_field"], "") or "").strip()
+    if store_val:
+        return store_val, "global_secrets:inline"
+    store_file = str(store_data.get(spec["secret_file_field"], "") or "").strip()
+    if store_file:
+        from_store_file = _read_text_secret_file(store_file)
+        if from_store_file:
+            return from_store_file, "global_secrets:key_file"
+
+    # 5. Windows HKCU\Environment registry
+    if allow_windows_registry:
+        reg_val = _read_windows_hkcu_env(spec["env_var"])
+        if reg_val:
+            return reg_val, f"hkcu_env:{spec['env_var']}"
+
+    return None, None
+
+
+def keys_status(
+    *,
+    repo_root: Path | str | None = None,
+    secrets_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_windows_registry: bool = True,
+) -> dict[str, Any]:
+    """Return non-sensitive status for OpenRouter and Jev keys.
+
+    Guarantees that NO key bytes or key substrings are ever included.
+    """
+    store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
+    providers: dict[str, dict[str, Any]] = {}
+    for prov in ("openrouter", "jev"):
+        val, source = resolve_key(
+            prov,
+            repo_root=repo_root,
+            secrets_path=store,
+            env=env,
+            allow_windows_registry=allow_windows_registry,
+        )
+        providers[prov] = {
+            "configured": bool(val),
+            "source": source,
+            "env_var": _PROVIDER_SPECS[prov]["env_var"],
+        }
+    return {
+        "store_path": str(store),
+        "store_exists": store.is_file(),
+        "providers": providers,
+    }
+
+
+def set_key(
+    provider: str,
+    value: str | None = None,
+    *,
+    from_file: Path | str | None = None,
+    persist_user_env: bool = False,
+    secrets_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist an API key for *provider* into ``~/.fractalpus/secrets.json``.
+
+    On Windows with ``persist_user_env=True``, writes directly to
+    ``HKCU\\Environment`` via ``winreg`` so the secret never enters a
+    subprocess argv. Never returns key bytes.
+    """
+    prov = _normalize_provider(provider)
+    spec = _PROVIDER_SPECS[prov]
+
+    if from_file is not None:
+        loaded = _read_text_secret_file(from_file)
+        if not loaded:
+            raise ValueError(f"Key file is empty or unreadable: {from_file}")
+        secret_value = loaded
+    else:
+        secret_value = str(value or "").strip()
+
+    if not secret_value:
+        raise ValueError(f"Refusing to store an empty API key for provider {prov!r}.")
+
+    store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
+    data = _read_json_dict(store)
+    data[spec["secret_key_field"]] = secret_value
+    _atomic_write_json(store, data, secret_mode=True)
+
+    persisted_user_env = False
+    if persist_user_env:
+        persisted_user_env = _write_windows_hkcu_env(spec["env_var"], secret_value)
+
+    return {
+        "ok": True,
+        "provider": prov,
+        "store_path": str(store),
+        "persisted_user_env": persisted_user_env,
+        "configured": True,
+    }
+
+
+def clear_key(
+    provider: str,
+    *,
+    clear_user_env: bool = True,
+    secrets_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Remove stored credentials for *provider* (or ``'all'``)."""
+    targets = ("openrouter", "jev") if str(provider).strip().lower() == "all" else (_normalize_provider(provider),)
+    store = Path(secrets_path).expanduser() if secrets_path is not None else default_secrets_path()
+    data = _read_json_dict(store)
+    removed_from_store: list[str] = []
+    removed_from_user_env: list[str] = []
+
+    changed = False
+    for prov in targets:
+        spec = _PROVIDER_SPECS[prov]
+        for field in (spec["secret_key_field"], spec["secret_file_field"]):
+            if field in data:
+                data.pop(field, None)
+                changed = True
+                if prov not in removed_from_store:
+                    removed_from_store.append(prov)
+        if clear_user_env and _delete_windows_hkcu_env(spec["env_var"]):
+            removed_from_user_env.append(prov)
+
+    if changed and store.is_file():
+        _atomic_write_json(store, data, secret_mode=True)
+
+    return {
+        "ok": True,
+        "providers": list(targets),
+        "store_path": str(store),
+        "removed_from_store": removed_from_store,
+        "removed_from_user_env": removed_from_user_env,
+    }
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "[REDACTED]")
+
+
+def _post_json(
+    url: str,
+    payload: Mapping[str, Any],
+    api_key: str,
+    *,
+    timeout_s: float,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any] | None, str | None]:
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "fractalpus-keys-setup/1.0",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                return status, parsed if isinstance(parsed, dict) else {"raw": parsed}, None
+            except json.JSONDecodeError:
+                return status, None, _redact_secret(raw[:200], api_key)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        return int(exc.code), None, _redact_secret(f"HTTP {exc.code}: {err_body or exc.reason}", api_key)
+    except Exception as exc:
+        return 0, None, _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+
+
+def _extract_chat_content(data: Mapping[str, Any] | None) -> str:
+    if not isinstance(data, Mapping):
+        return ""
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            msg = first.get("message")
+            if isinstance(msg, Mapping):
+                return str(msg.get("content") or "")
+            return str(first.get("text") or "")
+    return str(data.get("output") or data.get("content") or "")
+
+
+def verify_live(
+    provider: str = "all",
+    *,
+    repo_root: Path | str | None = None,
+    secrets_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    openrouter_base_url: str | None = None,
+    jev_base_url: str | None = None,
+    timeout_s: float = 15.0,
+    allow_windows_registry: bool = True,
+) -> dict[str, Any]:
+    """Run minimal live API verification for OpenRouter and/or Jev.
+
+    - OpenRouter: ``deepseek/deepseek-v4.1-flash-1214`` with
+      ``reasoning={"effort": "none"}`` and safe ``content or ""``.
+    - Jev: minimal ``noul`` check on ``jev-1.16.0``.
+
+    Never returns or leaks API key bytes in any field or error message.
+    """
+    norm = str(provider or "all").strip().lower()
+    targets = ("openrouter", "jev") if norm == "all" else (_normalize_provider(norm),)
+    results: dict[str, dict[str, Any]] = {}
+
+    for prov in targets:
+        api_key, source = resolve_key(
+            prov,
+            repo_root=repo_root,
+            secrets_path=secrets_path,
+            env=env,
+            allow_windows_registry=allow_windows_registry,
+        )
+        if not api_key:
+            results[prov] = {
+                "ok": False,
+                "configured": False,
+                "source": None,
+                "error": f"{_PROVIDER_SPECS[prov]['env_var']} is not configured",
+            }
+            continue
+
+        if prov == "openrouter":
+            base = (openrouter_base_url or DEFAULT_OPENROUTER_BASE_URL).rstrip("/")
+            url = f"{base}/chat/completions"
+            payload: dict[str, Any] = {
+                "model": DEFAULT_RECOMMENDED_MODEL,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 8,
+                "reasoning": {"effort": "none"},
+            }
+            status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
+            content = _extract_chat_content(parsed)
+            results[prov] = {
+                "ok": 200 <= status < 300 and err is None,
+                "configured": True,
+                "source": source,
+                "status_code": status,
+                "model": DEFAULT_RECOMMENDED_MODEL,
+                "reply_preview": content[:40],
+                "error": err,
+            }
+        else:
+            base = (jev_base_url or DEFAULT_JEV_BASE_URL).rstrip("/")
+            url = f"{base}/v1/chat/completions"
+            payload = {
+                "model": "jev-1.16.0",
+                "messages": [{"role": "user", "content": "noul"}],
+                "max_tokens": 8,
+            }
+            status, parsed, err = _post_json(url, payload, api_key, timeout_s=timeout_s)
+            content = _extract_chat_content(parsed)
+            results[prov] = {
+                "ok": 200 <= status < 300 and err is None,
+                "configured": True,
+                "source": source,
+                "status_code": status,
+                "model": "jev-1.16.0",
+                "reply_preview": content[:40],
+                "error": err,
+            }
+
+    overall_ok = all(item["ok"] for item in results.values())
+    return {
+        "ok": overall_ok,
+        "results": results,
+    }
+
+
+def _dedupe_str_list(items: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _apply_whitelist_to_config(
+    existing: dict[str, Any],
+    *,
+    models: Sequence[str],
+    default_model: str,
+    default_routing_mode: str,
+) -> dict[str, Any]:
+    updated = dict(existing)
+
+    # Preserve all existing banned_models fields and append allow_overrides
+    banned = updated.get("banned_models")
+    if isinstance(banned, dict):
+        banned_copy = dict(banned)
+        existing_overrides = banned_copy.get("allow_overrides")
+        prev_list = list(existing_overrides) if isinstance(existing_overrides, list) else []
+        banned_copy["allow_overrides"] = _dedupe_str_list([*prev_list, *models])
+        updated["banned_models"] = banned_copy
+    else:
+        updated["banned_models"] = {
+            "allow_overrides": _dedupe_str_list(list(models)),
+        }
+
+    # Preserve any existing embedded_llm fields and update whitelist/routing keys
+    embedded = updated.get("embedded_llm")
+    embedded_copy = dict(embedded) if isinstance(embedded, dict) else {}
+    existing_wl = embedded_copy.get("whitelisted_models")
+    prev_wl = list(existing_wl) if isinstance(existing_wl, list) else []
+    embedded_copy["default_model"] = default_model
+    embedded_copy["whitelisted_models"] = _dedupe_str_list([default_model, *prev_wl, *models])
+    embedded_copy["auto_provider_routing"] = True
+    embedded_copy["default_routing_mode"] = default_routing_mode
+    updated["embedded_llm"] = embedded_copy
+
+    return updated
+
+
+def configure_model_whitelist(
+    repo_root: Path | str | None = None,
+    *,
+    models: Sequence[str] | None = None,
+    default_model: str = DEFAULT_RECOMMENDED_MODEL,
+    default_routing_mode: str = "balanced",
+    write_global: bool = True,
+    global_config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Whitelist recommended OpenRouter models in repo and/or global config.
+
+    Cleanly updates ``.ops/fractalpus.json`` (when ``repo_root`` is provided)
+    and ``~/.fractalpus/config.json`` (when ``write_global=True``), preserving
+    all existing configuration keys.
+    """
+    model_list = _dedupe_str_list(
+        list(models) if models is not None else list(DEFAULT_WHITELIST_MODELS)
+    )
+    if default_model and default_model not in model_list:
+        model_list.insert(0, default_model)
+
+    updated_paths: list[str] = []
+
+    if repo_root is not None:
+        repo_path = Path(repo_root).expanduser().resolve()
+        ops_dir = repo_path / ".ops"
+        if ops_dir.is_dir() or (ops_dir / "fractalpus.json").is_file():
+            repo_cfg_path = ops_dir / "fractalpus.json"
+            existing_repo = _read_json_dict(repo_cfg_path)
+            merged_repo = _apply_whitelist_to_config(
+                existing_repo,
+                models=model_list,
+                default_model=default_model,
+                default_routing_mode=default_routing_mode,
+            )
+            _atomic_write_json(repo_cfg_path, merged_repo, secret_mode=False)
+            updated_paths.append(str(repo_cfg_path))
+
+    if write_global:
+        g_path = (
+            Path(global_config_path).expanduser()
+            if global_config_path is not None
+            else default_global_config_path()
+        )
+        existing_global = _read_json_dict(g_path)
+        merged_global = _apply_whitelist_to_config(
+            existing_global,
+            models=model_list,
+            default_model=default_model,
+            default_routing_mode=default_routing_mode,
+        )
+        _atomic_write_json(g_path, merged_global, secret_mode=False)
+        updated_paths.append(str(g_path))
+
+    return {
+        "ok": True,
+        "default_model": default_model,
+        "whitelisted_models": model_list,
+        "auto_provider_routing": True,
+        "default_routing_mode": default_routing_mode,
+        "updated_paths": updated_paths,
+    }

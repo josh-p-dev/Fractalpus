@@ -563,6 +563,28 @@
         "allow_shared_cache": { "type": "boolean" }
       }
     },
+    "embedded_llm": {
+      "type": "object",
+      "description": "Embedded programmatic System-2 LLM organ configuration (OpenRouter DeepSeek V4.1-1214).",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "provider": { "type": "string", "default": "openrouter" },
+        "endpoint": { "type": "string", "default": "https://openrouter.ai/api/v1/chat/completions" },
+        "default_model": { "type": "string", "default": "deepseek/deepseek-v4.1-flash-1214" },
+        "fast_model": { "type": "string", "default": "deepseek/deepseek-v4.1-flash-1214" },
+        "fast_provider_sort": { "type": "string", "default": "throughput" },
+        "batch_model": { "type": "string", "default": "deepseek/deepseek-v4.1-flash-1214:batch" },
+        "tee_model": { "type": "string", "default": "deepseek/deepseek-v4.1-flash-1214:tee" },
+        "fallback_alias": { "type": "string", "default": "~deepseek/deepseek-flash-latest" },
+        "context_window_tokens": { "type": "integer", "minimum": 1, "default": 1048576 },
+        "fail_open": { "type": "boolean", "default": true },
+        "redact_egress": { "type": "boolean", "default": true },
+        "cache_enabled": { "type": "boolean", "default": true },
+        "daily_budget_usd": { "type": "number", "minimum": 0, "default": 1.0 },
+        "timeout_seconds": { "type": "number", "minimum": 1, "default": 30 }
+      }
+    },
     "cul": {
       "type": "object",
       "description": "Optional CUL (Computer-Use Lease) configuration for gated desktop/window automation.",

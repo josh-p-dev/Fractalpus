@@ -237,6 +237,221 @@ _JIT_DISTILLER_TOOLS: frozenset[str] = frozenset({
     "exec_command",
     "terminal",
 })
+_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _load_hook_accelerators() -> Any | None:
+    """Lazy-load ``fractalpus.intel.hook_accelerators`` (pure-stdlib, fail-open)."""
+    cache_key = "hook_accelerators"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mod_name = "fractalpus.intel.hook_accelerators"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _MODULE_CACHE[cache_key] = existing
+        return existing
+    sibling_path = _HOOKS_DIR.parent / "fractalpus" / "intel" / "hook_accelerators.py"
+    if sibling_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, str(sibling_path))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                spec.loader.exec_module(module)
+                _MODULE_CACHE[cache_key] = module
+                return module
+        except Exception:
+            sys.modules.pop(mod_name, None)
+    try:
+        imported = importlib.import_module(mod_name)
+        _MODULE_CACHE[cache_key] = imported
+        return imported
+    except Exception:
+        return None
+
+
+def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 8192) -> str:
+    """Fast-path extraction of raw tool output text ONLY when > ``threshold_bytes``."""
+    for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            if len(val.encode("utf-8", errors="replace")) > threshold_bytes:
+                return val
+            return ""
+        if isinstance(val, dict):
+            parts = [
+                str(val.get(k) or "")
+                for k in ("stdout", "stderr", "output", "text", "content")
+                if isinstance(val.get(k), str) and val.get(k)
+            ]
+            if parts:
+                joined = "\n".join(parts)
+                if len(joined.encode("utf-8", errors="replace")) > threshold_bytes:
+                    return joined
+                return ""
+    return ""
+
+
+def _load_stigmergic_bridge_module() -> Any | None:
+    """Lazy-load ``fractalpus.stigmergic_bus_bridge`` (pure-stdlib safe, fail-open)."""
+    cache_key = "stigmergic_bus_bridge"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mod_name = "fractalpus.stigmergic_bus_bridge"
+    fp_dir = str(_HOOKS_DIR.parent / "fractalpus")
+    if Path(fp_dir).is_dir():
+        fp_mod = sys.modules.get("fractalpus")
+        if fp_mod is None:
+            fp_pkg = types.ModuleType("fractalpus")
+            fp_pkg.__path__ = [fp_dir]  # type: ignore[attr-defined]
+            fp_pkg.__package__ = "fractalpus"
+            sys.modules["fractalpus"] = fp_pkg
+        elif hasattr(fp_mod, "__path__") and fp_dir not in list(fp_mod.__path__):
+            try:
+                fp_mod.__path__.insert(0, fp_dir)
+            except (AttributeError, TypeError):
+                pass
+    try:
+        mod = importlib.import_module(mod_name)
+        _MODULE_CACHE[cache_key] = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _resolve_stigmergy_workspace(payload: dict[str, Any], event: Any) -> Path | None:
+    candidates: list[str] = []
+    for key in ("cwd", "workspace_root", "repo_root"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for list_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(list_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    ev_cwd = getattr(event, "cwd", "")
+    if isinstance(ev_cwd, str) and ev_cwd.strip():
+        candidates.append(ev_cwd.strip())
+    for raw in candidates:
+        base = Path(raw)
+        if (base / ".ops").is_dir():
+            return base
+    return None
+
+
+def _extract_stigmergy_feedback_key(
+    tool_lower: str,
+    event: Any,
+    payload: dict[str, Any],
+    workspace: Path,
+) -> str:
+    args = getattr(event, "tool_input", None)
+    if not isinstance(args, dict):
+        args = payload.get("tool_input") or payload.get("toolCall", {}).get("arguments") or {}
+    if not isinstance(args, dict):
+        return f"tool:{tool_lower}"
+    for path_key in ("Path", "TargetFile", "file_path", "path"):
+        raw_p = args.get(path_key)
+        if isinstance(raw_p, str) and raw_p.strip():
+            p = Path(raw_p.strip())
+            resolved_ws = workspace.resolve()
+            resolved_p = (p if p.is_absolute() else resolved_ws / p).resolve()
+            try:
+                rel = resolved_p.relative_to(resolved_ws).as_posix()
+                return f"file:{rel}"
+            except (OSError, ValueError):
+                return f"file:{p.name}" if p.name else f"tool:{tool_lower}"
+    for cmd_key in ("CommandLine", "command", "cmd"):
+        raw_c = args.get(cmd_key)
+        if isinstance(raw_c, str) and raw_c.strip():
+            # Skip leading shell env-assignment prefixes (e.g. PASSWORD=... pytest)
+            # so secret values never leak into pheromone keys or advisories.
+            tokens = [t.strip("'\"`") for t in raw_c.strip().split() if t.strip("'\"`")]
+            first = ""
+            for tok in tokens:
+                if tok in ("env", "sudo", "command"):
+                    continue
+                if "=" in tok:
+                    continue
+                first = tok
+                break
+            if not first:
+                return f"tool:{tool_lower}"
+            exe = Path(first).name.lower().removesuffix(".exe")
+            safe_exe = "".join(ch for ch in exe if ch.isalnum() or ch in "._-")[:32]
+            if safe_exe and not safe_exe.startswith(("sk-", "ghp_", "glpat-", "akia")):
+                return f"cmd:{safe_exe}"
+    return f"tool:{tool_lower}"
+
+
+def _infer_tool_succeeded(payload: dict[str, Any]) -> bool:
+    try:
+        ptu_mod = _load_sibling_module("post_tool_use")
+        extractor = getattr(ptu_mod, "_extract_outcome_fields", None)
+        if callable(extractor):
+            exit_code, is_error, _diag = extractor(payload)
+            if is_error or (exit_code is not None and exit_code != 0):
+                return False
+    except Exception:
+        pass
+    for err_flag in ("is_error", "isError"):
+        if payload.get(err_flag) is True:
+            return False
+    if payload.get("error"):
+        return False
+    for container_key in ("tool_response", "toolResponse", "tool_result", "toolResult", "result"):
+        resp = payload.get(container_key)
+        if not isinstance(resp, dict):
+            continue
+        if resp.get("is_error") is True or resp.get("isError") is True:
+            return False
+        if resp.get("ok") is False or resp.get("success") is False:
+            return False
+        status_raw = resp.get("status")
+        if isinstance(status_raw, str) and status_raw.strip().lower() in (
+            "error", "err", "fail", "failed", "exception", "timeout",
+        ):
+            return False
+        for rc_key in ("exit_code", "exitCode", "returncode", "return_code"):
+            rc = resp.get(rc_key)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                return False
+    return True
+
+
+def _record_stigmergic_feedback(
+    payload: dict[str, Any],
+    event: Any,
+    tool_lower: str,
+) -> dict[str, Any] | None:
+    if os.environ.get("FRACTALPUS_DISABLE_STIGMERGY_HOOKS", "").strip().lower() in _OPT_OUT_TRUTHY:
+        return None
+    workspace = _resolve_stigmergy_workspace(payload, event)
+    if workspace is None:
+        return None
+    bridge_mod = _load_stigmergic_bridge_module()
+    if bridge_mod is None:
+        return None
+    bridge_cls = getattr(bridge_mod, "StigmergicBusBridge", None)
+    if bridge_cls is None:
+        return None
+    key = _extract_stigmergy_feedback_key(tool_lower, event, payload, workspace)
+    succeeded = _infer_tool_succeeded(payload)
+    agent_id = _extract_inbox_conv_id(payload, event) or "hook"
+    bridge = bridge_cls(workspace / ".ops", repo_id="", enabled=True, use_jev=False)
+    res = bridge.record_post_tool_feedback(
+        key,
+        succeeded=succeeded,
+        agent_id=agent_id,
+        reason=f"{tool_lower}:{'ok' if succeeded else 'fail'}",
+        strength=0.5,
+        decay=True,
+    )
+    return res if isinstance(res, dict) and res.get("ok") is True else None
 
 
 _URGENT_PRIORITIES: frozenset[str] = frozenset({"urgent", "high"})
@@ -586,6 +801,31 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             _log_stderr("post_tool_use degraded", f"{type(exc).__name__}: {exc}")
 
+    # 1b. Rev-65 Semantic Log Spooler (>8KB outputs only; <0.5ms no-op otherwise, fail-open)
+    if (
+        tool_lower in _POST_TOOL_USE_TOOLS
+        and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in _OPT_OUT_TRUTHY
+    ):
+        try:
+            oversized_text = _extract_oversized_tool_text(payload, threshold_bytes=8192)
+            if oversized_text:
+                acc = _load_hook_accelerators()
+                sum_fn = getattr(acc, "summarize_spooled_output", None) if acc is not None else None
+                if callable(sum_fn):
+                    sem_res = sum_fn(oversized_text, threshold_bytes=8192)
+                    if isinstance(sem_res, dict) and sem_res.get("digest"):
+                        extras["semanticSpool"] = {
+                            "engine": sem_res.get("engine"),
+                            "sha256": sem_res.get("sha256"),
+                            "cache_hit": bool(sem_res.get("cache_hit")),
+                        }
+                        if sem_res.get("engine") == "embedded_s2_deepseek_v4_1_1214":
+                            advisory = f"[SEMANTIC-SPOOL] {sem_res['digest']}"
+                            if advisory not in additional_contexts:
+                                additional_contexts.append(advisory)
+        except Exception as exc:
+            _warn_degraded("hook_accelerators", exc)
+
     # 2. symbol_guard_hook (mode "post")
     if tool_lower in _SYMBOL_GUARD_TOOLS:
         try:
@@ -682,6 +922,22 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                         additional_contexts.append(advisory)
         except Exception as exc:
             _warn_degraded("autonomic_jit_distiller", exc)
+
+    # 7. Default-ON stigmergic pheromone decay/reinforcement (pure-stdlib safe, fail-open)
+    if tool_lower in _TELEMETRY_TOOLS:
+        try:
+            stig_res = _record_stigmergic_feedback(payload, event, tool_lower)
+            if stig_res is not None:
+                extras["stigmergyFeedback"] = stig_res
+                if stig_res.get("kind") == "repel" and float(stig_res.get("repel", 0.0)) >= 1.0:
+                    advisory = (
+                        f"[STIGMERGY] Elevated repel on {stig_res.get('key', '')} "
+                        f"(repel={stig_res.get('repel', 0.0):.2f})"
+                    )
+                    if advisory not in additional_contexts:
+                        additional_contexts.append(advisory)
+        except Exception as exc:
+            _warn_degraded("stigmergic_bus_bridge", exc)
 
     resp: dict[str, Any] = {}
     merged_ac = "\n".join(additional_contexts)

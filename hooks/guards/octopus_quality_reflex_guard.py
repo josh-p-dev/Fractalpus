@@ -141,6 +141,72 @@ _EVAL_CONTAMINATION_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Pure-stdlib T12 VerificationObligation validator (runs in python -I -S -B standalone mode).
+_REQUIRED_OBLIGATION_FIELDS = ("claim", "base_sha", "head_sha", "failure_fingerprint", "reproduction_command", "oracle")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_TRIVIAL_REPRO_CMD_RE = re.compile(r"^\s*(?:true|:|exit\s+0|echo\b.*|python3?\s+-c\s+[\"']?(?:pass)?[\"']?)\s*$", re.IGNORECASE)
+_HOLLOW_ORACLE_VALUES = frozenset({"ok", "pass", "passed", "true", "none", "n/a", "tbd", "todo"})
+_OBLIGATION_KEYS = ("verification_obligation", "verificationObligation", "verification_obligations", "verificationObligations", "require_obligations", "requireObligations")
+
+
+def validate_verification_obligation_stdlib(raw: Any) -> list[str]:
+    """Return T12 validation failure reasons for a ``VerificationObligation`` mapping."""
+    if not isinstance(raw, dict) or not raw:
+        return ["obligation_empty_or_not_mapping"]
+    reasons: list[str] = []
+    values = {k: (raw[k].strip() if isinstance(raw.get(k), str) and raw[k].strip() else "") for k in _REQUIRED_OBLIGATION_FIELDS}
+    reasons.extend(f"missing_required_field:{k}" for k, v in values.items() if not v)
+    if values["base_sha"] and not _HEX_SHA_RE.match(values["base_sha"]):
+        reasons.append("invalid_base_sha")
+    if values["head_sha"] and not _HEX_SHA_RE.match(values["head_sha"]):
+        reasons.append("invalid_head_sha")
+    if values["base_sha"] and values["head_sha"] and values["base_sha"].lower() == values["head_sha"].lower():
+        reasons.append("base_and_head_sha_identical")
+    if values["reproduction_command"] and _TRIVIAL_REPRO_CMD_RE.match(values["reproduction_command"]):
+        reasons.append("trivial_reproduction_command")
+    if values["oracle"] and values["oracle"].lower() in _HOLLOW_ORACLE_VALUES:
+        reasons.append("hollow_oracle")
+    raw_modeled = raw.get("modeled_only")
+    if raw_modeled is not None and not isinstance(raw_modeled, bool):
+        reasons.append("invalid_modeled_only_type")
+    if raw_modeled is True or raw.get("executed") is not True:
+        reasons.append("unexecuted_or_modeled_evidence")
+    eb, eh = raw.get("exit_code_base"), raw.get("exit_code_head")
+    valid_eb = isinstance(eb, int) and not isinstance(eb, bool)
+    valid_eh = isinstance(eh, int) and not isinstance(eh, bool)
+    if eb is not None and not valid_eb:
+        reasons.append("invalid_exit_code_base_type")
+    if eh is not None and not valid_eh:
+        reasons.append("invalid_exit_code_head_type")
+    if raw.get("reproduced_on_base") is not True or not valid_eb or eb == 0:
+        reasons.append("not_reproduced_on_base")
+    if raw.get("verified_on_head") is not True or not valid_eh or eh != 0:
+        reasons.append("not_verified_on_head")
+    return reasons
+
+
+def _check_verification_obligations(payload: dict[str, Any], tool_args: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Enforce block-authoritative T12 VerificationObligation checks when present/required."""
+    candidates: list[Any] = []
+    required = False
+    for m in (payload, tool_args):
+        required = required or m.get("require_obligations") is True or m.get("requireObligations") is True
+        for k in ("verification_obligation", "verificationObligation"):
+            if k in m:
+                candidates.append(m[k])
+        for k in ("verification_obligations", "verificationObligations"):
+            if isinstance(m.get(k), list):
+                required = required or not m[k]
+                candidates.extend(m[k])
+            elif k in m:
+                candidates.append(m[k])
+    if not candidates and not required:
+        return False, []
+    if required and not candidates:
+        return True, ["[T12-OBLIGATION] missing verification_obligation"]
+    reasons = [f"[T12-OBLIGATION] obligation_{i}: {', '.join(e)}" for i, item in enumerate(candidates) if (e := validate_verification_obligation_stdlib(item))]
+    return bool(reasons), reasons
+
 _EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "write",
     "edit",
@@ -514,7 +580,8 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
         diff_text = "\n".join(filter(None, (diff_text, *_extract_patch_texts(tool_args))))
         file_contents.setdefault("inline", _extract_written_text("apply_patch", tool_args))
 
-    if not (changed_files or file_contents or diff_text or command):
+    ob_blocked, ob_reasons = _check_verification_obligations(payload, tool_args)
+    if not (changed_files or file_contents or diff_text or command or ob_blocked):
         return {
             "decision": "allow",
             "reason": "",
@@ -582,6 +649,16 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
             block_reasons = list(result.block_reasons)
             advisories = [*result.advisories, *result.ledger_warnings]
 
+    if ob_blocked:
+        blocked = True
+        reflex_dict = dict(reflex_dict)
+        reflex_dict["blocked"] = True
+        reflex_dict["passed"] = False
+        reflex_dict["verification_obligations"] = {"passed": False, "reasons": list(ob_reasons)}
+        for msg in reversed(ob_reasons):
+            if msg not in block_reasons:
+                block_reasons.insert(0, msg)
+
     if violation:
         blocked = True
         reflex_dict["blocked"] = True
@@ -619,7 +696,8 @@ def check_octopus_quality_reflex(ctx: GuardContext) -> dict[str, Any] | None:
     `evaluate_pre_tool_use`. Returns `None` on allow/advisory so existing
     topology guard self-tests and non-blocking flows are undisturbed.
     """
-    if not ctx.is_direct_edit and not ctx.is_cmd:
+    has_obligation_field = any(k in m for m in (ctx.payload, ctx.args or {}) for k in _OBLIGATION_KEYS)
+    if not ctx.is_direct_edit and not ctx.is_cmd and not has_obligation_field:
         tool_name = (ctx.tool_name or "").strip().lower()
         if tool_name not in _EDIT_TOOL_NAMES and tool_name != "execute_command":
             return None
@@ -678,4 +756,5 @@ __all__ = [
     "check_octopus_quality_reflex",
     "evaluate_pre_tool_use",
     "report_post_edit_advisories",
+    "validate_verification_obligation_stdlib",
 ]

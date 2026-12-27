@@ -2536,7 +2536,7 @@ pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>
     }
 
     let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"ok\":true,\"root\":")
+    out.push_str("{\"ok\":true,\"status\":\"inventory_only\",\"mode\":\"inventory_only\",\"executed\":false,\"benchmark_executed\":false,\"external_calls_made\":0,\"root\":")
     push_json_str(mut out, subpath)
     out.push_str(",\"crate_count\":")
     push_u64(mut out, crates.len())
@@ -2566,7 +2566,7 @@ pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"crate_count\":0}" }
+    ToolCallOutcome { ok: true, effective: false, payload_json: out.to_str() ?? "{\"ok\":true,\"status\":\"inventory_only\",\"executed\":false,\"crate_count\":0}" }
 }
 
 // =========================================================================
@@ -2639,7 +2639,9 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"ok\":true,\"action\":")
     push_json_str(mut out, action)
-    out.push_str(",\"status\":\"inspected\",\"executed\":false,\"mode\":\"read_only\",\"profile_present\":")
+    out.push_str(",\"status\":\"inspected\",\"executed\":false,\"mutation_executed\":false,\"inspection_completed\":")
+    push_bool(mut out, target_present)
+    out.push_str(",\"mode\":\"read_only\",\"profile_present\":")
     push_bool(mut out, profile_present)
     out.push_str(",\"profile_valid\":")
     push_bool(mut out, profile_valid)
@@ -3511,10 +3513,13 @@ pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value
     }
 
     let ready = peer_sniper_enabled && codex_enabled
-    let out = std.bytes.Bytes.with_capacity(320u64)
-    out.push_str("{\"ok\":true,\"mode\":")
+    let status_label = if mode == "dry_run" { "dry_run" } else { "status_only" }
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"ok\":true,\"status\":")
+    push_json_str(mut out, status_label)
+    out.push_str(",\"mode\":")
     push_json_str(mut out, mode)
-    out.push_str(",\"config_present\":")
+    out.push_str(",\"executed\":false,\"sniper_executed\":false,\"config_present\":")
     push_bool(mut out, base_present)
     out.push_str(",\"override_present\":")
     push_bool(mut out, ops_present)
@@ -3525,7 +3530,7 @@ pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value
     out.push_str(",\"ready_for_dispatch\":")
     push_bool(mut out, ready)
     out.push_str(",\"external_calls_made\":0}")
-    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"external_calls_made\":0}" }
+    ToolCallOutcome { ok: true, effective: false, payload_json: out.to_str() ?? "{\"ok\":true,\"status\":\"status_only\",\"executed\":false,\"external_calls_made\":0}" }
 }
 
 // =========================================================================

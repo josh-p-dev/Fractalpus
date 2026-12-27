@@ -9,6 +9,7 @@ from typing import Any
 from ._common import (
     _facade_attr,
     _parse_paginated_json_list,
+    emit_board_decision_receipt,
     resolve_repo,
     run_gh,
 )
@@ -127,6 +128,18 @@ def cmd_pr_closes(args: argparse.Namespace) -> int:
         fmt=fmt,
         repo=repo,
     )
+    emit_board_decision_receipt(
+        producer_id="fractalpus.board_cells.graphql_fetch",
+        consumer_id="fractalpus.board_cells.audit_and_pr",
+        activation_mechanism="fractalpus.board_cells.audit_and_pr:cmd_pr_closes",
+        provenance="live_execution",
+        behavioral_delta={
+            "changed": len(result.get("issues") or []) > 1,
+            "before": {"issue_count": 1},
+            "after": {"issue_count": len(result.get("issues") or [])},
+            "receipt_id": f"pr-closes:{repo}:{args.issue}",
+        },
+    )
     print(result["rendered"])
     return 0
 
@@ -213,6 +226,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
         stale_hours=float(args.stale_hours),
         repo=repo,
         strict=bool(args.strict),
+    )
+    summary_data = report.get("summary") or {}
+    by_sev_data = summary_data.get("by_severity") or {}
+    total_findings = int(summary_data.get("total_findings", 0) or 0)
+    p0_count = int(by_sev_data.get("P0", 0) or 0)
+    strict_failed = bool(report.get("strict_failed", False))
+    emit_board_decision_receipt(
+        producer_id="fractalpus.board_cells.drift_analysis",
+        consumer_id="fractalpus.board_cells.audit_and_pr",
+        activation_mechanism="fractalpus.board_cells.audit_and_pr:cmd_audit",
+        provenance="live_execution",
+        ops_dir=ops_dir or None,
+        behavioral_delta={
+            "changed": bool(total_findings > 0 or strict_failed),
+            "before": {"audit_verdict": "clean", "exit_code": 0},
+            "after": {
+                "audit_verdict": (
+                    "strict_failed"
+                    if strict_failed
+                    else ("findings" if total_findings > 0 else "clean")
+                ),
+                "exit_code": 1 if strict_failed else 0,
+                "total_findings": total_findings,
+                "p0_findings": p0_count,
+            },
+            "receipt_id": f"board-audit:{repo}:{total_findings}:{p0_count}",
+        },
+        crashed=False,
     )
     if getattr(args, "summary", False):
         summary = report.get("summary") or {}

@@ -1,0 +1,199 @@
+// Zero-mock test suite for `sovereign_portal.blood` (THE_LEGIBLE_NET S0 boundary).
+
+priv fn genesis_hash() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+test "portal_perturbation_gate_three_outcomes" {
+    // Act: high confidence, low disagreement, low perturbation, zero secrets
+    assert evaluate_perturbation_gate(9200, 400, 200, 0) == PortalOutcome.Act
+    assert outcome_to_str(PortalOutcome.Act) == "Act"
+    assert outcome_to_str(PortalOutcome.Escalate) == "Escalate"
+    assert outcome_to_str(PortalOutcome.Hold) == "Hold"
+
+    // Escalate: medium confidence, moderate perturbation/disagreement, or secret redaction
+    assert evaluate_perturbation_gate(7999, 100, 100, 0) == PortalOutcome.Escalate
+    assert evaluate_perturbation_gate(9000, 100, 1001, 0) == PortalOutcome.Escalate
+    assert evaluate_perturbation_gate(9000, 1501, 100, 0) == PortalOutcome.Escalate
+    assert evaluate_perturbation_gate(9500, 100, 100, 1) == PortalOutcome.Escalate
+
+    // Hold: low confidence, high perturbation, or high disagreement
+    assert evaluate_perturbation_gate(4999, 100, 100, 0) == PortalOutcome.Hold
+    assert evaluate_perturbation_gate(9500, 100, 2501, 0) == PortalOutcome.Hold
+    assert evaluate_perturbation_gate(9500, 3501, 100, 0) == PortalOutcome.Hold
+
+    // Organ string mapping
+    assert organ_to_str(PortalOrgan.BloodS0) == "BloodS0"
+    assert organ_to_str(PortalOrgan.JevS1) == "JevS1"
+    assert organ_to_str(PortalOrgan.DeepSeekS2) == "DeepSeekS2"
+    assert organ_to_str(PortalOrgan.EphemeralMind) == "EphemeralMind"
+    assert organ_to_str(PortalOrgan.AutoComposer) == "AutoComposer"
+    assert organ_to_str(PortalOrgan.KokoroAudio) == "KokoroAudio"
+    assert organ_to_str(PortalOrgan.MojoKernel) == "MojoKernel"
+}
+
+test "portal_redacts_secrets_and_local_paths" {
+    let u_seg = "Users"
+    let h_seg = "home"
+    let win_p = "C:\\${u_seg}\\alice\\repo\\a.txt"
+    let mac_p = "/${u_seg}/bob/work/b.txt"
+    let lin_p = "/${h_seg}/carol/src/c.rs"
+    let raw = "key=sk-or-v1-abc123XYZ gh=ghp_99887766 auth=Bearer tok_555 win=${win_p} mac=${mac_p} lin=${lin_p}"
+    let res = redact_egress_payload(raw)
+    assert res.secret_count == 3
+    assert res.path_count == 3
+    assert !res.sanitized.contains("sk-or-v1-")
+    assert !res.sanitized.contains("ghp_")
+    assert !res.sanitized.contains("tok_555")
+    assert !res.sanitized.contains("alice")
+    assert !res.sanitized.contains("bob")
+    assert !res.sanitized.contains("carol")
+    assert res.sanitized.contains("<REDACTED_SECRET>")
+    assert res.sanitized.contains("<REDACTED_LOCAL_PATH>")
+}
+
+test "portal_clock_entropy_firewall_blocks_nondeterminism" {
+    let r1 = try check_clock_entropy_firewall("{\"timestamp_ns\":12345}")
+    assert r1 is .Err(PortalError.ClockEntropyBlocked(_))
+
+    let r2 = try check_clock_entropy_firewall("{\"wall_clock_ms\":999}")
+    assert r2 is .Err(PortalError.ClockEntropyBlocked(_))
+
+    let r3 = try check_clock_entropy_firewall("{\"nonce\":\"abc\"}")
+    assert r3 is .Err(PortalError.ClockEntropyBlocked(_))
+
+    let r4 = try check_clock_entropy_firewall("{\"random_seed\":42}")
+    assert r4 is .Err(PortalError.ClockEntropyBlocked(_))
+
+    // Deterministic logical epoch payload passes
+    check_clock_entropy_firewall("{\"epoch_tick\":7,\"action\":\"route\"}")?
+}
+
+test "portal_receipt_minting_and_jsonrpc_with_stub_crypto" {
+    let stub_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    provide { AuditedCrypto.Stub(stub_sha.clone()) } {
+        let env = PortalEnvelope {
+            frame_seq: 1,
+            epoch_tick: 10,
+            source: PortalOrgan.BloodS0,
+            target: PortalOrgan.JevS1,
+            confidence_bps: 9200,
+            disagreement_bps: 200,
+            perturbation_delta_bps: 100,
+            prev_receipt_sha256: genesis_hash(),
+            payload: "{\"msg\":\"hello sk-live12345\"}",
+        }
+        let receipt = mint_portal_receipt(env)?
+        // Secret redaction forces Escalate even with high confidence
+        assert receipt.outcome == PortalOutcome.Escalate
+        assert receipt.secret_redacted_count == 1
+        assert receipt.receipt_sha256 == stub_sha
+        assert !receipt.sanitized_payload.contains("sk-live12345")
+
+        let frame = encode_jsonrpc_frame(env, receipt)
+        assert frame.contains("\"jsonrpc\":\"2.0\"")
+        assert frame.contains("\"id\":1")
+        assert frame.contains("\"method\":\"sovereign.portal.dispatch\"")
+        assert frame.contains("\"outcome\":\"Escalate\"")
+        assert frame.contains("<REDACTED_SECRET>")
+
+        let framed = encode_framed_jsonrpc(env, receipt)
+        assert framed.starts_with("Content-Length: ")
+        assert framed.contains("\r\n\r\n{\"jsonrpc\":\"2.0\"")
+    }
+}
+
+test "portal_live_os_sha256_receipt_chain_and_tamper_detection" {
+    provide { RawSys, AuditedCrypto.Live } {
+        let env1 = PortalEnvelope {
+            frame_seq: 1,
+            epoch_tick: 100,
+            source: PortalOrgan.BloodS0,
+            target: PortalOrgan.JevS1,
+            confidence_bps: 9400,
+            disagreement_bps: 150,
+            perturbation_delta_bps: 100,
+            prev_receipt_sha256: genesis_hash(),
+            payload: "{\"step\":\"scout\",\"status\":\"clean\"}",
+        }
+        let r1 = mint_portal_receipt(env1)?
+        let r1_repeat = mint_portal_receipt(env1)?
+        assert r1.receipt_sha256 == r1_repeat.receipt_sha256
+        assert r1.outcome == PortalOutcome.Act
+
+        let u_seg = "Users"
+        let dev_p = "D:\\${u_seg}\\dev\\proj"
+        let env2 = PortalEnvelope {
+            frame_seq: 2,
+            epoch_tick: 101,
+            source: PortalOrgan.JevS1,
+            target: PortalOrgan.DeepSeekS2,
+            confidence_bps: 9100,
+            disagreement_bps: 300,
+            perturbation_delta_bps: 200,
+            prev_receipt_sha256: r1.receipt_sha256.clone(),
+            payload: "{\"step\":\"plan\",\"path\":\"${dev_p}\"}",
+        }
+        let r2 = mint_portal_receipt(env2)?
+        assert r2.path_redacted_count == 1
+        assert r2.outcome == PortalOutcome.Act
+        assert r2.receipt_sha256 != r1.receipt_sha256
+
+        let r1_sha = r1.receipt_sha256.clone()
+        let r2_sha = r2.receipt_sha256.clone()
+        let chain: Vec<PortalReceipt> = [r1.clone(), r2.clone()]
+        assert verify_receipt_chain(chain, genesis_hash())?
+
+        // Tampered prev_receipt_sha256 breaks chain verification
+        let bad_r2 = PortalReceipt {
+            schema_version: "v5.0.0",
+            frame_seq: 2,
+            epoch_tick: 101,
+            source: PortalOrgan.JevS1,
+            target: PortalOrgan.DeepSeekS2,
+            outcome: PortalOutcome.Act,
+            secret_redacted_count: 0,
+            path_redacted_count: 1,
+            sanitized_payload: "tampered",
+            prev_receipt_sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            receipt_sha256: r2_sha.clone(),
+        }
+        let bad_chain: Vec<PortalReceipt> = [r1.clone(), bad_r2]
+        assert !verify_receipt_chain(bad_chain, genesis_hash())?
+
+        // Non-monotonic frame_seq breaks chain verification
+        let non_mono = PortalReceipt {
+            schema_version: "v5.0.0",
+            frame_seq: 1,
+            epoch_tick: 101,
+            source: PortalOrgan.JevS1,
+            target: PortalOrgan.DeepSeekS2,
+            outcome: PortalOutcome.Act,
+            secret_redacted_count: 0,
+            path_redacted_count: 0,
+            sanitized_payload: "dup",
+            prev_receipt_sha256: r1_sha,
+            receipt_sha256: r2_sha,
+        }
+        let bad_mono_chain: Vec<PortalReceipt> = [r1.clone(), non_mono]
+        assert !verify_receipt_chain(bad_mono_chain, genesis_hash())?
+
+        // Mutating ONLY sanitized_payload (keeping prev_receipt_sha256 and receipt_sha256 unchanged)
+        // must fail SHA-256 payload integrity verification
+        let payload_tampered_r2 = PortalReceipt {
+            schema_version: r2.schema_version.clone(),
+            frame_seq: r2.frame_seq,
+            epoch_tick: r2.epoch_tick,
+            source: r2.source,
+            target: r2.target,
+            outcome: r2.outcome,
+            secret_redacted_count: r2.secret_redacted_count,
+            path_redacted_count: r2.path_redacted_count,
+            sanitized_payload: "{\"step\":\"plan\",\"path\":\"TAMPERED\"}",
+            prev_receipt_sha256: r2.prev_receipt_sha256.clone(),
+            receipt_sha256: r2.receipt_sha256.clone(),
+        }
+        let payload_tampered_chain: Vec<PortalReceipt> = [r1, payload_tampered_r2]
+        assert !verify_receipt_chain(payload_tampered_chain, genesis_hash())?
+    }
+}

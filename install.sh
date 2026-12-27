@@ -8,6 +8,7 @@ PLUGIN_DIR="${HOME:+${HOME}/.gemini/config/plugins/fractalpus}"
 BASE_URL=""
 TARGETS="native"
 RESCUE_MODE=0
+NATIVE_ONLY=0
 DRY_RUN=0
 SKIP_PATH_UPDATE=0
 
@@ -39,6 +40,7 @@ Options:
   --base-url <url>        Override release base URL (file://, http://127.0.0.1, http://localhost, https://)
   --targets <native>      Install target (default: native unified binary)
   --rescue                Run full v3.5-v4.0.0 split-brain rescue & emit parity receipt
+  --native-only           Install ONLY fractalpus-native binary + alias + PATH + canary (skip plugin & Python sync)
   --dry-run               Print resolved plan without modifying any files
   --skip-path-update      Do not modify shell profile PATH entries
   -h, --help              Show this help message and exit
@@ -547,6 +549,10 @@ parse_args() {
                 RESCUE_MODE=1
                 shift
                 ;;
+            --native-only)
+                NATIVE_ONLY=1
+                shift
+                ;;
             --dry-run)
                 DRY_RUN=1
                 shift
@@ -591,7 +597,7 @@ detect_platform() {
             ARCH="arm64"
             ;;
         *)
-            die "Unsupported platform: ${raw_os}/${raw_arch}. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
+            die "Unsupported platform: ${raw_os}/${raw_arch}. Published release assets: fractalpus-native-windows-x86_64.exe (or fractalpus-native-win-x64.exe), fractalpus-native-linux-x86_64 (or fractalpus-native-linux-x64), fractalpus-native-macos-arm64."
             ;;
     esac
 }
@@ -2294,60 +2300,108 @@ discover_python_interpreters() {
     done
 }
 
-run_downstream_rescue() {
-    local tag="$1" native_bin="$2" native_sha="$3" plugin_dir="$4" alias_bin="$5"
-    local ver="${tag#v}" wheel_url py first_py="" py_ver py_json="" canary_path="" canary_ok="false" canary_status="skipped_missing"
-    local legacy_migrated="false" ss_status="skipped"
+sync_local_python_environments() {
+    local tag="$1" native_bin="$2" alias_bin="$3"
+    local ver="${tag#v}" wheel_url py idx=0 count=0 synced=0
     wheel_url="https://github.com/${REPO_SLUG}/releases/download/${tag}/fractalpus-${ver}-py3-none-any.whl"
 
     while IFS= read -r py; do
         [ -n "$py" ] || continue
-        if [ -z "$first_py" ]; then first_py="$py"; fi
-        if [ "$BASE_SCHEME" != "file" ]; then
-            "$py" -m pip install --upgrade --force-reinstall --no-deps "$wheel_url" >/dev/null 2>&1 \
-                || "$py" -m pip install --upgrade --force-reinstall "fractalpus==${ver}" >/dev/null 2>&1 || true
+        if [ "$idx" -gt 0 ]; then
+            if ! (cd /tmp && PYTHONPATH="" "$py" -B -c "import fractalpus" >/dev/null 2>&1); then
+                idx=$((idx + 1))
+                continue
+            fi
         fi
-        py_ver="$(cd /tmp && PYTHONPATH="" "$py" -B -c "import fractalpus; print(getattr(fractalpus, '__version__', ''))" 2>/dev/null || true)"
-        [ -n "$py_json" ] && py_json="${py_json},"
-        py_json="${py_json}{\"interpreter\":\"${py}\",\"version\":\"${py_ver}\"}"
+        idx=$((idx + 1))
+        count=$((count + 1))
+        if [ "$BASE_SCHEME" != "file" ]; then
+            if "$py" -m pip install --upgrade --force-reinstall --no-deps "$wheel_url" >/dev/null 2>&1 \
+                || "$py" -m pip install --upgrade --force-reinstall --no-deps "fractalpus==${ver}" >/dev/null 2>&1; then
+                synced=$((synced + 1))
+            fi
+        else
+            synced=$((synced + 1))
+        fi
     done < <(discover_python_interpreters)
 
-    # Restore native alias symlink if pip overwrote it.
+    if [ "$count" -eq 0 ]; then
+        log "Python environment sync: 0 Python interpreters detected; skipping cleanly."
+        return 0
+    fi
+
+    # Always restore native alias symlink if pip overwrote a shim.
     if [ -n "$alias_bin" ] && [ -x "$native_bin" ]; then
         replace_symlink_atomic "fractalpus-native" "$alias_bin" || true
     fi
 
-    for cand in \
-        "${plugin_dir}/fractalpus/hook_isolation_canary.py" \
-        "${plugin_dir}/hook_isolation_canary.py" \
-        "$(pwd)/fractalpus/hook_isolation_canary.py"; do
-        if [ -f "$cand" ]; then
-            canary_path="$cand"
-            break
-        fi
-    done
-    # Always invoke hook_isolation_canary.py by resolved path with explicit --plugin-root (NEVER -m with -S).
-    if [ -n "$first_py" ] && [ -n "$canary_path" ]; then
-        if "$first_py" -I -S -B "$canary_path" --plugin-root "$plugin_dir" --strict >/dev/null 2>&1; then
-            canary_ok="true"
-            canary_status="passed"
-        else
-            canary_status="failed"
-        fi
+    if [ "$BASE_SCHEME" = "file" ]; then
+        log "Python environment sync: ${count} interpreter(s) detected (local file:// BaseUrl; skipped network pip calls)."
+    else
+        log "Python environment sync: synced ${synced}/${count} interpreter(s)."
     fi
-    if [ -n "$first_py" ]; then
-        if [ -f ".ops/ORG_CONFIG.json" ]; then
-            if "$first_py" -m fractalpus.cli upgrade --migrate-legacy >/dev/null 2>&1; then
-                legacy_migrated="true"
+}
+
+run_downstream_rescue() {
+    local tag="$1" native_bin="$2" native_sha="$3" plugin_dir="$4" alias_bin="$5"
+    local ver="${tag#v}" wheel_url py first_py="" py_ver py_json="" canary_path="" canary_ok="false" canary_status="skipped_missing"
+    local legacy_migrated="false" ss_status="skipped" native_only_json="false"
+    wheel_url="https://github.com/${REPO_SLUG}/releases/download/${tag}/fractalpus-${ver}-py3-none-any.whl"
+
+    if [ "$NATIVE_ONLY" -eq 1 ]; then
+        native_only_json="true"
+        canary_status="skipped_native_only"
+        ss_status="skipped_native_only"
+    else
+        while IFS= read -r py; do
+            [ -n "$py" ] || continue
+            if [ -z "$first_py" ]; then first_py="$py"; fi
+            if [ "$BASE_SCHEME" != "file" ]; then
+                "$py" -m pip install --upgrade --force-reinstall --no-deps "$wheel_url" >/dev/null 2>&1 \
+                    || "$py" -m pip install --upgrade --force-reinstall "fractalpus==${ver}" >/dev/null 2>&1 || true
+            fi
+            py_ver="$(cd /tmp && PYTHONPATH="" "$py" -B -c "import fractalpus; print(getattr(fractalpus, '__version__', ''))" 2>/dev/null || true)"
+            [ -n "$py_json" ] && py_json="${py_json},"
+            py_json="${py_json}{\"interpreter\":\"${py}\",\"version\":\"${py_ver}\"}"
+        done < <(discover_python_interpreters)
+
+        # Restore native alias symlink if pip overwrote it.
+        if [ -n "$alias_bin" ] && [ -x "$native_bin" ]; then
+            replace_symlink_atomic "fractalpus-native" "$alias_bin" || true
+        fi
+
+        for cand in \
+            "${plugin_dir}/fractalpus/hook_isolation_canary.py" \
+            "${plugin_dir}/hook_isolation_canary.py" \
+            "$(pwd)/fractalpus/hook_isolation_canary.py"; do
+            if [ -f "$cand" ]; then
+                canary_path="$cand"
+                break
+            fi
+        done
+        # Always invoke hook_isolation_canary.py by resolved path with explicit --plugin-root (NEVER -m with -S).
+        if [ -n "$first_py" ] && [ -n "$canary_path" ]; then
+            if "$first_py" -I -S -B "$canary_path" --plugin-root "$plugin_dir" --strict >/dev/null 2>&1; then
+                canary_ok="true"
+                canary_status="passed"
+            else
+                canary_status="failed"
             fi
         fi
-        if "$first_py" -B -c "import pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); sys.exit(0 if not r.get('still_degraded') else 1)" >/dev/null 2>&1; then
-            ss_status="healthy"
-        else
-            ss_status="needs_review"
+        if [ -n "$first_py" ]; then
+            if [ -f ".ops/ORG_CONFIG.json" ]; then
+                if "$first_py" -m fractalpus.cli upgrade --migrate-legacy >/dev/null 2>&1; then
+                    legacy_migrated="true"
+                fi
+            fi
+            if "$first_py" -B -c "import pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); sys.exit(0 if not r.get('still_degraded') else 1)" >/dev/null 2>&1; then
+                ss_status="healthy"
+            else
+                ss_status="needs_review"
+            fi
         fi
     fi
-    log "PARITY_RECEIPT={\"schema_version\":\"1.0\",\"rescue_mode\":true,\"target_tag\":\"${tag}\",\"pythons\":[${py_json}],\"native_binary\":\"${native_bin}\",\"native_sha256\":\"${native_sha}\",\"mcp_recycled_pids\":\"${RECYCLED_MCP_PIDS}\",\"smartscripts\":\"${ss_status}\",\"hook_canary_ok\":${canary_ok},\"hook_canary_status\":\"${canary_status}\",\"legacy_migrated\":${legacy_migrated}}"
+    log "PARITY_RECEIPT={\"schema_version\":\"1.0\",\"rescue_mode\":true,\"native_only\":${native_only_json},\"target_tag\":\"${tag}\",\"pythons\":[${py_json}],\"native_binary\":\"${native_bin}\",\"native_sha256\":\"${native_sha}\",\"mcp_recycled_pids\":\"${RECYCLED_MCP_PIDS}\",\"smartscripts\":\"${ss_status}\",\"hook_canary_ok\":${canary_ok},\"hook_canary_status\":\"${canary_status}\",\"legacy_migrated\":${legacy_migrated}}"
 }
 
 main() {
@@ -2412,6 +2466,8 @@ main() {
         log "  Plugin dir:       ${PLUGIN_DIR}"
         log "  Rollback dir:     ${PREV_DIR}"
         log "  Targets:          ${TARGETS}"
+        log "  Sums manifest:    SHA256SUMS.txt (prefers fractalpus-native-SHA256SUMS.txt)"
+        log "  Native-only mode: $([ "$NATIVE_ONLY" -eq 1 ] && printf 'enabled' || printf 'disabled')"
         log "  Rescue mode:      $([ "$RESCUE_MODE" -eq 1 ] && printf 'enabled' || printf 'disabled')"
         if [ "$SKIP_PATH_UPDATE" -eq 1 ]; then
             log "  PATH update:      skipped (--skip-path-update)"
@@ -2434,13 +2490,22 @@ main() {
     fetch_sha256_manifest "$sums_file" "fractalpus-native-${OS}-${ARCH}"
     log "Using checksum manifest: ${SUMS_MANIFEST_NAME}."
 
-    # Strictly locate canonical unversioned binary asset in SHA256SUMS.txt (no legacy versioned fallback)
+    # Strictly locate canonical unversioned binary asset (or 3-OS short alias) in SHA256SUMS.txt
     local bin_asset="fractalpus-native-${OS}-${ARCH}"
+    local bin_short_alias=""
+    if [ "$OS" = "linux" ] && [ "$ARCH" = "x86_64" ]; then
+        bin_short_alias="fractalpus-native-linux-x64"
+    elif [ "$OS" = "macos" ] && [ "$ARCH" = "arm64" ]; then
+        bin_short_alias="fractalpus-native-macos-arm64"
+    fi
     local bin_hash=""
     if lookup_checksum_strict "$sums_file" "$bin_asset"; then
         bin_hash="$LOOKUP_HASH"
+    elif [ -n "$bin_short_alias" ] && [ "$bin_short_alias" != "$bin_asset" ] && lookup_checksum_strict "$sums_file" "$bin_short_alias"; then
+        bin_asset="$bin_short_alias"
+        bin_hash="$LOOKUP_HASH"
     else
-        die "Canonical binary asset '${bin_asset}' is absent from SHA256SUMS.txt (tag: ${RESOLVED_TAG}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
+        die "Canonical binary asset '${bin_asset}' is absent from SHA256SUMS.txt (tag: ${RESOLVED_TAG}). Published release assets: fractalpus-native-windows-x86_64.exe (or fractalpus-native-win-x64.exe), fractalpus-native-linux-x86_64 (or fractalpus-native-linux-x64), fractalpus-native-macos-arm64."
     fi
 
     # Download & verify primary binary
@@ -2449,19 +2514,21 @@ main() {
     verify_sha256_file "$bin_asset" "$bin_hash"
     log "Verified SHA-256 checksum for ${bin_asset}."
 
-    # Optionally locate, download & verify plugin bundle tarball
+    # Optionally locate, download & verify plugin bundle tarball (skipped in --native-only mode)
     local plugin_asset="" plugin_hash="" staged_plugin=""
-    for cand in \
-        "fractalpus-plugin-${ver}.tar.gz" \
-        "fractalpus-plugin-${RESOLVED_TAG}.tar.gz" \
-        "fractalpus-plugin.tar.gz" \
-        "plugin-bundle.tar.gz"; do
-        if lookup_checksum_strict "$sums_file" "$cand"; then
-            plugin_asset="$cand"
-            plugin_hash="$LOOKUP_HASH"
-            break
-        fi
-    done
+    if [ "$NATIVE_ONLY" -eq 0 ]; then
+        for cand in \
+            "fractalpus-plugin-${ver}.tar.gz" \
+            "fractalpus-plugin-${RESOLVED_TAG}.tar.gz" \
+            "fractalpus-plugin.tar.gz" \
+            "plugin-bundle.tar.gz"; do
+            if lookup_checksum_strict "$sums_file" "$cand"; then
+                plugin_asset="$cand"
+                plugin_hash="$LOOKUP_HASH"
+                break
+            fi
+        done
+    fi
 
     if [ -n "$plugin_asset" ]; then
         staged_plugin="${STAGING_DIR}/${plugin_asset}"
@@ -2527,19 +2594,60 @@ main() {
         log "Synced plugin assets into ${PLUGIN_DIR}."
     fi
 
-    # Post-swap verification (strictly validate NUL-free structured self-test JSON via temp file)
+    # Post-swap 5/5 Anti-Brick canary verification:
+    local canary_passed=0 canary_total=5 canary_check5_skipped=0
+    # 1. Binary file integrity & SHA-256 verified
+    local live_sha
+    live_sha="$(compute_sha256_value "$native_bin" 2>/dev/null || true)"
+    if [ "$live_sha" != "$bin_hash" ]; then
+        die "Post-swap verification failed: SHA-256 mismatch on activated binary '${native_bin}'."
+    fi
+    canary_passed=$((canary_passed + 1))
+    # 2. fractalpus-native --version exits 0
     local post_self_test_file="${STAGING_DIR}/post_self_test.out"
     "$native_bin" --version >/dev/null \
         || die "Post-swap verification failed: '${native_bin} --version' exited non-zero."
+    canary_passed=$((canary_passed + 1))
+    # 3. fractalpus-native self-test --json returns strict UTF-8 top-level boolean ok=true
     "$native_bin" self-test --json > "$post_self_test_file" \
         || die "Post-swap verification failed: '${native_bin} self-test --json' exited non-zero."
     if ! is_self_test_ok_json_file "$post_self_test_file"; then
         die "Post-swap verification failed: '${native_bin} self-test --json' did not report top-level boolean ok=true."
     fi
+    canary_passed=$((canary_passed + 1))
+    # 4. Alias fractalpus --version exits 0
     "$alias_bin" --version >/dev/null \
         || die "Post-swap verification failed: '${alias_bin} --version' exited non-zero."
+    canary_passed=$((canary_passed + 1))
+    # 5. Hook isolation / S0 canary probe (or --help in --native-only mode)
+    if [ "$NATIVE_ONLY" -eq 1 ]; then
+        "$native_bin" --help >/dev/null \
+            || die "Post-swap verification failed: '${native_bin} --help' exited non-zero."
+        canary_passed=$((canary_passed + 1))
+    else
+        local canary_py="" canary_path=""
+        canary_py="$(discover_python_interpreters | head -n 1 || true)"
+        for cand in "${PLUGIN_DIR}/fractalpus/hook_isolation_canary.py" "${PLUGIN_DIR}/hook_isolation_canary.py"; do
+            if [ -f "$cand" ]; then
+                canary_path="$cand"
+                break
+            fi
+        done
+        if [ -n "$canary_py" ] && [ -n "$canary_path" ]; then
+            "$canary_py" -I -S -B "$canary_path" --plugin-root "$PLUGIN_DIR" --strict >/dev/null 2>&1 \
+                || die "Post-swap verification failed: hook_isolation_canary.py --strict exited non-zero."
+            canary_passed=$((canary_passed + 1))
+        else
+            canary_check5_skipped=1
+        fi
+    fi
 
     ROLLBACK_ARMED=0
+    if [ "$canary_check5_skipped" -eq 1 ]; then
+        log "Anti-Brick canary: ${canary_passed}/${canary_total} passed (check 5 skipped: hook_isolation_canary.py or python unavailable)"
+    else
+        log "Anti-Brick canary: ${canary_passed}/${canary_total} passed"
+    fi
     log "Installed Fractalpus (${RESOLVED_TAG}) to ${native_bin} (symlink: ${alias_bin} -> fractalpus-native)."
 
     if [ "$SKIP_PATH_UPDATE" -eq 0 ]; then
@@ -2548,6 +2656,8 @@ main() {
 
     if [ "$RESCUE_MODE" -eq 1 ]; then
         run_downstream_rescue "$RESOLVED_TAG" "$native_bin" "$bin_hash" "$PLUGIN_DIR" "$alias_bin"
+    elif [ "$NATIVE_ONLY" -eq 0 ]; then
+        sync_local_python_environments "$RESOLVED_TAG" "$native_bin" "$alias_bin"
     fi
 }
 

@@ -1216,6 +1216,130 @@ def _rmtree_safe(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _is_dir_lock_error(exc: BaseException) -> bool:
+    """Return True for Windows sharing violations (WinError 32/5) or PermissionError on dir rename."""
+    if isinstance(exc, PermissionError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32)
+
+
+def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
+    """Atomically overwrite files from ``src_dir`` into ``dst_dir`` and prune removed entries."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src_files: set[Path] = set()
+    src_dirs: set[Path] = set()
+
+    for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src_dir)
+        if rel_dir != Path("."):
+            src_dirs.add(rel_dir)
+            target_dir = dst_dir / rel_dir
+            if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
+                target_dir.unlink()
+            target_dir.mkdir(parents=True, exist_ok=True)
+        for dname in dirnames:
+            sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
+            src_dirs.add(sub_rel)
+            target_sub = dst_dir / sub_rel
+            if target_sub.exists() and (is_link(target_sub) or not target_sub.is_dir()):
+                target_sub.unlink()
+            target_sub.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
+            src_files.add(file_rel)
+            src_file = src_dir / file_rel
+            dst_file = dst_dir / file_rel
+            if dst_file.exists() and dst_file.is_dir() and not is_link(dst_file):
+                shutil.rmtree(dst_file)
+            elif is_link(dst_file):
+                dst_file.unlink()
+            _atomic_copy_file(src_file, dst_file)
+
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(dst_dir)
+        for fname in filenames:
+            file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
+            if file_rel not in src_files:
+                (dst_dir / file_rel).unlink()
+        for dname in dirnames:
+            sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
+            if sub_rel not in src_dirs:
+                sub_path = dst_dir / sub_rel
+                if is_link(sub_path):
+                    try:
+                        sub_path.unlink()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        sub_path.rmdir()
+                    except OSError:
+                        pass
+
+
+def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
+    """Copy ``live`` into ``backup`` atomically, falling back to in-place sync if ``backup`` is locked."""
+    tmp_backup = live.with_name(f".{live.name}.backup-tmp.{os.urandom(4).hex()}")
+    retired: Path | None = None
+    try:
+        shutil.copytree(live, tmp_backup, symlinks=False)
+        if backup.exists():
+            retired = live.with_name(f".{live.name}.backup-{time.time_ns()}")
+            try:
+                backup.rename(retired)
+                tmp_backup.rename(backup)
+            except OSError as exc:
+                if not _is_dir_lock_error(exc):
+                    if retired.exists() and not backup.exists():
+                        retired.rename(backup)
+                    raise
+                if retired.exists() and not backup.exists():
+                    retired.rename(backup)
+                retired = None
+                _sync_tree_in_place(tmp_backup, backup)
+        else:
+            tmp_backup.rename(backup)
+    finally:
+        if tmp_backup.exists():
+            _rmtree_safe(tmp_backup)
+        if retired is not None and retired.exists():
+            _rmtree_safe(retired)
+
+
+def _activate_staged_in_place_fallback(
+    staged: Path,
+    live: Path,
+    verify: Callable[[Path], bool],
+) -> None:
+    """Windows WinError 32 fallback: backup live, atomically overwrite files from staged + prune, verify or roll back."""
+    backup = backup_path(live)
+    if is_link(live) or is_link(backup) or (backup.exists() and not backup.is_dir()):
+        raise OSError("refusing in-place activation on linked or invalid plugin copy slot")
+    if not live.is_dir() or not staged.is_dir():
+        raise OSError("in-place activation fallback requires existing staged and live directories")
+
+    temp_quarantine: Path | None = None
+    if verify(live):
+        _snapshot_dir_to_backup(live, backup)
+        rollback_source = backup
+    else:
+        temp_quarantine = live.with_name(f".{live.name}.quarantined.{time.time_ns()}")
+        shutil.copytree(live, temp_quarantine, symlinks=False)
+        rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
+
+    try:
+        _sync_tree_in_place(staged, live)
+        _rmtree_safe(staged)
+        if not verify(live):
+            raise OSError("post-swap hook canary failed")
+    except BaseException:
+        _sync_tree_in_place(rollback_source, live)
+        raise
+    else:
+        if temp_quarantine is not None and temp_quarantine.exists():
+            _rmtree_safe(temp_quarantine)
+
+
 def run_local_self_upgrade(
     repo_root: Path | str,
     *,
@@ -1296,7 +1420,24 @@ def run_local_self_upgrade(
     staged_created = False
     swapped_copy_slot = False
     had_live_before = False
+    mcp_recycled = False
     backup_slot = backup_path(live_plugin)
+
+    def _run_mcp_recycle_once() -> None:
+        nonlocal mcp_recycled
+        if mcp_recycled:
+            return
+        recycle_info = recycle_stale_mcp_processes(
+            version,
+            process_lister=process_lister,
+            process_killer=process_killer,
+        )
+        mcp_recycled = True
+        receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
+        if recycle_info["errors"]:
+            receipt["mcp_recycle_errors"] = list(recycle_info["errors"])
+        if os.name == "nt" and recycle_info["recycled_pids"] and process_killer is None:
+            time.sleep(0.25)
 
     def _rollback_swapped_plugin() -> None:
         if not swapped_copy_slot or is_link(live_plugin):
@@ -1310,14 +1451,19 @@ def run_local_self_upgrade(
                 else:
                     receipt["rollback_error"] = f"fresh install removal incomplete: {live_plugin}"
             elif backup_slot.exists() and not is_link(backup_slot):
-                quarantine_and_restore(live_plugin, backup_slot)
+                try:
+                    quarantine_and_restore(live_plugin, backup_slot)
+                except OSError as q_exc:
+                    if not (_is_dir_lock_error(q_exc) and live_plugin.is_dir() and not is_link(live_plugin)):
+                        raise
+                    _sync_tree_in_place(backup_slot, live_plugin)
                 receipt["rolled_back"] = True
         except OSError as rb_exc:
             receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
 
     try:
-        # 1. Acquire plugin_lock FIRST, stage & run preflight canaries, and activate plugin atomically
-        # before mutating wheels or native binaries.
+        # 1. Acquire plugin_lock FIRST, stage & run preflight canaries, recycle stale MCP PIDs before swap,
+        # and activate plugin atomically (with Windows WinError 32 in-place fallback) before mutating wheels or native binaries.
         target_plugins_dir.mkdir(parents=True, exist_ok=True)
         with plugin_lock(live_plugin):
             if is_link(live_plugin):
@@ -1363,6 +1509,9 @@ def run_local_self_upgrade(
                         f"native_deny_parity_ok={preflight['native_deny_parity_ok']}"
                     )
 
+                # Recycle stale fractalpus mcp serve PIDs BEFORE renaming live_plugin so open cwd handles release.
+                _run_mcp_recycle_once()
+
                 def _verify_for_swap(candidate_path: Path) -> bool:
                     res = _verify_plugin_slot(
                         candidate_path,
@@ -1372,7 +1521,7 @@ def run_local_self_upgrade(
                     )
                     if not res["ok"]:
                         return False
-                    # Only invoke post_swap_verifier after `staged` has been renamed onto `live`.
+                    # Only invoke post_swap_verifier after `staged` has been activated onto `live`.
                     if (
                         post_swap_verifier is not None
                         and not staged.exists()
@@ -1383,6 +1532,23 @@ def run_local_self_upgrade(
 
                 try:
                     activate_staged_plugin(staged, live_plugin, _verify_for_swap)
+                    receipt["swap_strategy"] = "atomic_rename"
+                except OSError as swap_exc:
+                    if (
+                        _is_dir_lock_error(swap_exc)
+                        and live_plugin.is_dir()
+                        and staged.is_dir()
+                        and not is_link(live_plugin)
+                    ):
+                        try:
+                            _activate_staged_in_place_fallback(staged, live_plugin, _verify_for_swap)
+                            receipt["swap_strategy"] = "in_place_winerror32_fallback"
+                        except BaseException:
+                            receipt["rolled_back"] = True
+                            raise
+                    else:
+                        receipt["rolled_back"] = True
+                        raise
                 except BaseException:
                     receipt["rolled_back"] = True
                     raise
@@ -1446,15 +1612,8 @@ def run_local_self_upgrade(
                     _rollback_swapped_plugin()
                     raise
 
-        # 4. Recycle only stale/lagging fractalpus mcp serve processes by numeric PID.
-        recycle_info = recycle_stale_mcp_processes(
-            version,
-            process_lister=process_lister,
-            process_killer=process_killer,
-        )
-        receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
-        if recycle_info["errors"]:
-            receipt["mcp_recycle_errors"] = list(recycle_info["errors"])
+        # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
+        _run_mcp_recycle_once()
         receipt["live_swap_utc"] = _utc_now_iso()
         receipt["ok"] = True
         if wheel_info is not None:

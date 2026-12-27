@@ -675,6 +675,83 @@ def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
     assert coll_sentinel.read_text(encoding="utf-8") == "other-process"
 
 
+def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror32(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale MCP PIDs recycle BEFORE directory swap, and WinError 32 falls back to backup + atomic overwrite + prune."""
+    repo_dir = tmp_path / "repo_win32"
+    _init_mini_plugin_repo(repo_dir, branch="main", version="3.9.9")
+    (repo_dir / "NEW_FILE.txt").write_text("NEW_CONTENT_V399", encoding="utf-8")
+    subprocess.run(["git", "add", "NEW_FILE.txt"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add new file"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
+
+    plugins_dir = tmp_path / "plugins_win32"
+    live_plugin = plugins_dir / "fractalpus"
+    _copy_known_good_plugin(repo_dir, live_plugin, marker_text="OLD_LOCKED_LIVE")
+    (live_plugin / "stale_subdir").mkdir()
+    (live_plugin / "stale_subdir" / "obsolete.txt").write_text("remove-me", encoding="utf-8")
+
+    events: list[str] = []
+    fake_procs = [
+        {"pid": 24680, "cmdline": "python -m fractalpus mcp serve --version 3.8.0"},
+        {"pid": 24681, "cmdline": "fractalpus mcp serve"},  # unversioned: preserved
+    ]
+
+    def _winerror32_activate(_staged: Path, _live: Path, _verify: Any) -> None:
+        events.append("activate_staged_plugin")
+        err = PermissionError("sharing violation")
+        err.winerror = 32  # type: ignore[attr-defined]
+        raise err
+
+    monkeypatch.setattr(lsu, "activate_staged_plugin", _winerror32_activate)
+
+    rec = lsu.run_local_self_upgrade(
+        repo_dir,
+        plugins_dir=plugins_dir,
+        skip_native=True,
+        skip_wheel=True,
+        probe_where=False,
+        process_lister=lambda: fake_procs,
+        process_killer=lambda pid: (events.append(f"kill:{pid}") or True),
+    )
+    assert rec["ok"] is True, rec
+    assert rec["swap_strategy"] == "in_place_winerror32_fallback"
+    assert rec["mcp_recycled_pids"] == [24680]
+    assert events == ["kill:24680", "activate_staged_plugin"]
+    assert json.loads((live_plugin / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.9"
+    assert (live_plugin / "NEW_FILE.txt").read_text(encoding="utf-8") == "NEW_CONTENT_V399"
+    assert not (live_plugin / "GOOD_MARKER.txt").exists()
+    assert not (live_plugin / "stale_subdir" / "obsolete.txt").exists()
+    backup = plugins_dir / ".fractalpus.prev_known_good"
+    assert backup.is_dir()
+    assert (backup / "GOOD_MARKER.txt").read_text(encoding="utf-8") == "OLD_LOCKED_LIVE"
+    assert not any(p.name.startswith(".fractalpus.staging") for p in plugins_dir.iterdir())
+
+    # WinError 32 fallback + post-swap canary failure must restore live in-place from backup and prune new files.
+    live_rb = tmp_path / "plugins_win32_rb" / "fractalpus"
+    _copy_known_good_plugin(repo_dir, live_rb, marker_text="LOCKED_KNOWN_GOOD_RB")
+    rec_rb = lsu.run_local_self_upgrade(
+        repo_dir,
+        plugins_dir=live_rb.parent,
+        skip_native=True,
+        skip_wheel=True,
+        probe_where=False,
+        post_swap_verifier=lambda _p: False,
+    )
+    assert rec_rb["ok"] is False
+    assert rec_rb["rolled_back"] is True
+    assert (live_rb / "GOOD_MARKER.txt").read_text(encoding="utf-8") == "LOCKED_KNOWN_GOOD_RB"
+    assert json.loads((live_rb / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.0"
+    assert not (live_rb / "NEW_FILE.txt").exists()
+    assert not any(p.name.startswith(".fractalpus.staging") for p in live_rb.parent.iterdir())
+
+
 # ---------------------------------------------------------------------------
 # 4. Honest Living MCP Ledger Receipts
 # ---------------------------------------------------------------------------

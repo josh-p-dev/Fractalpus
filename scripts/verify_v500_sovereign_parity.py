@@ -28,10 +28,8 @@ from pathlib import Path
 from typing import Any
 
 _REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT_DEFAULT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT_DEFAULT))
 
-from fractalpus.sovereign.yin_yang_portal import (  # noqa: E402
+from fractalpus.sovereign.yin_yang_portal import (
     REDACTED_LOCAL_PATH_TOKEN,
     REDACTED_SECRET_TOKEN,
     SovereignPortalSession,

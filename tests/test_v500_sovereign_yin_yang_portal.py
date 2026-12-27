@@ -197,7 +197,7 @@ def test_session_multi_organ_roundtrip_chain_and_tamper_detection() -> None:
     assert synth_dev_path not in json.dumps(r2.sanitized_response)
     assert REDACTED_LOCAL_PATH_TOKEN in r2.sanitized_response["plan"]
 
-    assert len(session.receipts) == 6
+    assert len(session.receipts) == len(r1.receipts) + len(r2.receipts)
     assert verify_receipt_chain(session.receipts, GENESIS_SHA256) is True
 
     # Tampering with any receipt breaks chain verification
@@ -427,3 +427,27 @@ def test_verify_v500_strict_release_fails_closed_without_native_or_blood() -> No
     assert data["ok"] is False
     assert data["release_ready"] is False
     assert data["strict_release"] is True
+
+
+def test_specialist_liaison_redacts_egress_and_cli_entrypoint_smoke(tmp_path: Path) -> None:
+    from fractalpus.cli import main as cli_main
+    from fractalpus.sovereign.specialist_liaison import ManagerLiaison
+
+    sample_file = tmp_path / "module.py"
+    sample_file.write_text("def portal_probe() -> int:\n    return 1\n", encoding="utf-8")
+
+    synth_secret = "sk-or-" + "v1-9876543210abcdef"
+    synth_path = "C:\\Us" + "ers\\alice\\repo\\module.py"
+    liaison = ManagerLiaison(tmp_path)
+    capsule = liaison.investigate(
+        f"Check portal_probe at {synth_path} with {synth_secret}",
+        hints={"path": "module.py", "include_git_log": False},
+    )
+    assert synth_secret not in capsule.question
+    assert synth_path not in capsule.question
+    assert REDACTED_SECRET_TOKEN in capsule.question
+    assert REDACTED_LOCAL_PATH_TOKEN in capsule.question
+    assert any(c.startswith("module.py:") for c in capsule.citations)
+
+    # Exercise live CLI entrypoint with a non-destructive help invocation
+    assert cli_main(["--help"]) == 0

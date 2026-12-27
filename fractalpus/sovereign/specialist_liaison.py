@@ -35,6 +35,7 @@ from fractalpus.sovereign.ephemeral_mind import (
     IndividualCartridge,
     run_ephemeral_mind,
 )
+from fractalpus.sovereign.yin_yang_portal import redact_egress_payload
 
 ALLOWED_SPECIALIST_PROBES: tuple[str, ...] = (
     "read_file_slice",
@@ -477,18 +478,20 @@ class ManagerLiaison:
             )
 
         dedup_citations = tuple(dict.fromkeys(all_citations))
-        summary = (
+        safe_question = redact_egress_payload(question).redacted_text
+        raw_summary = (
             f"Executed {len(receipts)} bounded probe(s) with {len(dedup_citations)} citation(s)."
         )
+        summary = redact_egress_payload(raw_summary).redacted_text
         capsule_payload = {
-            "question": question,
+            "question": safe_question,
             "specialist_id": self.cartridge.cartridge_id,
             "summary": summary,
             "citations": list(dedup_citations),
             "probe_receipts": [r.to_dict() for r in receipts],
         }
         return EvidenceCapsule(
-            question=question,
+            question=safe_question,
             specialist_id=self.cartridge.cartridge_id,
             summary=summary,
             citations=dedup_citations,

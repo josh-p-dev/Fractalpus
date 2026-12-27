@@ -13,6 +13,9 @@ from fractalpus.humanizer.bridge import (
     get_metaphor_pack,
     score_text,
 )
+from fractalpus.smartscripts.humanizer_portal_pack import (
+    run_investigative_humanizer_portal,
+)
 from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
 
 
@@ -83,6 +86,19 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         _emit(result, as_json=as_json, plain_key="markdown")
         return 0
 
+    if subcmd == "investigate":
+        text = _read_input_text(args)
+        result = run_investigative_humanizer_portal(
+            topic=str(getattr(args, "topic", "") or "engineering update"),
+            source_text=text,
+            repo_root=str(getattr(args, "repo_root", ".") or "."),
+            metaphor=getattr(args, "metaphor", None),
+            audience=str(getattr(args, "audience", "exhausted_founder") or "exhausted_founder"),
+            deterministic=bool(getattr(args, "deterministic", False)),
+        )
+        _emit(result, as_json=as_json, plain_key="prose")
+        return 0
+
     print(json.dumps({"error": f"Unknown humanizer subcommand: {subcmd}"}), file=sys.stderr)
     return 2
 
@@ -145,6 +161,30 @@ def register_parser(
     p_dial.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
     p_dial.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_dial.set_defaults(func=cmd_humanizer)
+
+    p_inv = hum_sub.add_parser(
+        "investigate",
+        help="Run the standalone 5-stage Sovereign Investigative Humanizer outside Antigravity.",
+    )
+    p_inv.add_argument("--topic", required=True, help="Topic or headline to investigate and humanize.")
+    p_inv.add_argument("--input", default=None, help="Input file path or '-' for stdin.")
+    p_inv.add_argument("--text", default=None, help="Inline source notes.")
+    p_inv.add_argument("--repo-root", default=".", help="Repository root for read-only investigation.")
+    p_inv.add_argument(
+        "--metaphor",
+        choices=("kitchen", "pit_crew", "organism"),
+        default=None,
+        help="Optional extensible metaphor pack.",
+    )
+    p_inv.add_argument(
+        "--audience",
+        choices=("exhausted_founder", "downstream_dev", "executive"),
+        default="exhausted_founder",
+        help="Target audience fatigue profile.",
+    )
+    p_inv.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
+    p_inv.add_argument("--json", action="store_true", help="Emit full InvestigativeHumanizeReceipt JSON.")
+    p_inv.set_defaults(func=cmd_humanizer)
 
     p_hum.set_defaults(func=cmd_humanizer)
     return p_hum

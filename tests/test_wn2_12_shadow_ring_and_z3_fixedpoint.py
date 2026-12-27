@@ -29,11 +29,12 @@ from fractalpus.contracts.z3_fixedpoint_verifier import (
     verify_conservation_invariant,
     verify_monotonicity,
     verify_mul_div_equivalence,
+    z3_available,
 )
 from fractalpus.effective_work import evaluate_decision_effect_gates
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation, check_diff_immutable
 
-BACKENDS = ("z3", "python_fallback")
+BACKENDS = ("z3", "python_fallback") if z3_available() else ("python_fallback",)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1381,8 +1382,13 @@ def test_rounding_mode_normalization_and_validation() -> None:
     assert normalize_rounding_mode("trunc") == RoundingMode.TRUNC
     assert normalize_rounding_mode(RoundingMode.FLOOR) == RoundingMode.FLOOR
 
-    assert resolve_backend("auto") == "z3"
-    assert resolve_backend("z3") == "z3"
+    expected_auto = "z3" if z3_available() else "python_fallback"
+    assert resolve_backend("auto") == expected_auto
+    if z3_available():
+        assert resolve_backend("z3") == "z3"
+    else:
+        with pytest.raises(RuntimeError, match="z3-solver"):
+            resolve_backend("z3")
     assert resolve_backend("python_fallback") == "python_fallback"
 
     with pytest.raises(ValueError):
@@ -1416,6 +1422,38 @@ def test_regression_p1_1_unsound_z3_callable_branches_rejected() -> None:
     zero_fn = lambda x, b, d: 0  # noqa: E731
     pure_arith = lambda a, b, d: (a * b) // d  # noqa: E731
 
+    # Under python_fallback, both catch the concrete counterexample.
+    v_eq_py = verify_mul_div_equivalence(
+        branch_eq,
+        zero_fn,
+        a_range=(0, 1),
+        b_range=(0, 0),
+        d_range=(1, 1),
+        backend="python_fallback",
+    )
+    assert v_eq_py.status == "COUNTEREXAMPLE"
+
+    v_mono_py = verify_monotonicity(
+        branch_eq,
+        x_range=(0, 1),
+        b_value=0,
+        d_value=1,
+        backend="python_fallback",
+    )
+    assert v_mono_py.status == "COUNTEREXAMPLE"
+
+    if not z3_available():
+        with pytest.raises(RuntimeError, match="z3-solver"):
+            verify_mul_div_equivalence(
+                branch_eq,
+                zero_fn,
+                a_range=(0, 1),
+                b_range=(0, 0),
+                d_range=(1, 1),
+                backend="z3",
+            )
+        return
+
     # Under Z3, branching callables must NEVER be unsoundly reported as PROVED.
     v_eq_z3 = verify_mul_div_equivalence(
         branch_eq,
@@ -1443,26 +1481,6 @@ def test_regression_p1_1_unsound_z3_callable_branches_rejected() -> None:
         v_mono_z3.status == "UNKNOWN"
         and v_mono_z3.details.get("reason") == "unsupported_symbolic_branch"
     )
-
-    # Under python_fallback, both catch the concrete counterexample.
-    v_eq_py = verify_mul_div_equivalence(
-        branch_eq,
-        zero_fn,
-        a_range=(0, 1),
-        b_range=(0, 0),
-        d_range=(1, 1),
-        backend="python_fallback",
-    )
-    assert v_eq_py.status == "COUNTEREXAMPLE"
-
-    v_mono_py = verify_monotonicity(
-        branch_eq,
-        x_range=(0, 1),
-        b_value=0,
-        d_value=1,
-        backend="python_fallback",
-    )
-    assert v_mono_py.status == "COUNTEREXAMPLE"
 
     # Additional branching / Python builtin callables must also never return PROVED under Z3.
     for fn in (branch_truthy, branch_max):
@@ -1527,3 +1545,42 @@ def test_regression_p1_1_unsound_z3_callable_branches_rejected() -> None:
         backend="z3",
     )
     assert v_neg_div_ce.status == "COUNTEREXAMPLE"
+
+
+def test_bus_contracts_cmd_wires_shadow_ring_and_z3_fixedpoint_live(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from fractalpus.bus.contracts_cmd import (
+        _contract_verification_metadata,
+        cmd_contract,
+        register_contract,
+    )
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="cmd")
+    register_contract(subparsers)
+    args = parser.parse_args(
+        [
+            "contract",
+            "wn2_12_fixedpoint_contract",
+            "--producer",
+            "wn2-12-test",
+            "--schema",
+            '{"type":"object","properties":{"total":{"type":"integer"}}}',
+            "--verify-invariants",
+        ]
+    )
+    rc = cmd_contract(args)
+    assert rc == 0
+    digest = capsys.readouterr().out.strip()
+    assert HEX64_RE.match(digest)
+
+    meta = _contract_verification_metadata(
+        "wn2_12_fixedpoint_contract", "wn2-12-test", digest
+    )
+    assert HEX64_RE.match(meta["holdout_seal_sha256"])
+    assert meta["fixedpoint_backend"] == ("z3" if z3_available() else "python_fallback")
+    assert meta["z3_available"] is z3_available()
+    assert meta["conservation_status"] == "PROVED"

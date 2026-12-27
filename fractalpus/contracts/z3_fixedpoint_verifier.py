@@ -92,6 +92,7 @@ __all__ = [
     "verify_conservation_invariant",
     "verify_monotonicity",
     "verify_mul_div_equivalence",
+    "z3_available",
 ]
 
 
@@ -151,6 +152,11 @@ def _import_z3() -> Any | None:
         return importlib.import_module("z3")
     except Exception:
         return None
+
+
+def z3_available() -> bool:
+    """Return True when the optional ``z3-solver`` package can be imported."""
+    return _import_z3() is not None
 
 
 def resolve_backend(backend: BackendName = "auto") -> ResolvedBackend:

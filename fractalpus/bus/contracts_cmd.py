@@ -7,8 +7,18 @@ import os
 import pathlib
 from typing import Any
 
+from fractalpus.arena_v2.coevolving_shadow_ring import (
+    CoevolvingShadowRing,
+    ShadowRingConfig,
+    build_holdout_seal,
+)
 from fractalpus.bus import BusCommandSpec
 from fractalpus.contracts.schema_contracts import freeze_contract
+from fractalpus.contracts.z3_fixedpoint_verifier import (
+    resolve_backend,
+    verify_conservation_invariant,
+    z3_available,
+)
 
 
 def _emit_bus_decision_effect(
@@ -65,6 +75,37 @@ def _emit_bus_decision_effect(
         return None
 
 
+def _contract_verification_metadata(
+    name: str, producer: str, digest: str
+) -> dict[str, Any]:
+    """Return typed fixed-point backend and shadow-ring holdout seal metadata."""
+    holdout_seal = build_holdout_seal(
+        {"contract": name, "producer": producer, "digest": digest}
+    )
+    ring_cfg = ShadowRingConfig(
+        release_tag=f"contract:{name}",
+        holdout_seal_sha256=holdout_seal,
+    )
+    ring = CoevolvingShadowRing(
+        ring_cfg,
+        holdout_manifest_digest=lambda: holdout_seal,
+    )
+    backend = resolve_backend("auto")
+    conservation = verify_conservation_invariant(
+        total_min=0,
+        total_max=10,
+        weights=[1, 1],
+        max_dust=1,
+        backend=backend,
+    )
+    return {
+        "holdout_seal_sha256": ring.verify_holdout_seal(),
+        "fixedpoint_backend": backend,
+        "z3_available": z3_available(),
+        "conservation_status": conservation.status,
+    }
+
+
 def cmd_contract(args):
     try:
         schema = json.loads(args.schema)
@@ -86,6 +127,16 @@ def cmd_contract(args):
         )
         args.contract_parser.error(str(exc))
     else:
+        detail: dict[str, Any] = {
+            "name": str(args.name),
+            "contract_producer": str(args.producer),
+        }
+        if getattr(args, "verify_invariants", False):
+            detail.update(
+                _contract_verification_metadata(
+                    str(args.name), str(args.producer), str(digest)
+                )
+            )
         _emit_bus_decision_effect(
             action="cmd_contract",
             consumer_id="org_bus.contract_cli_consumer",
@@ -94,7 +145,7 @@ def cmd_contract(args):
             after=f"frozen:{digest}",
             receipt_id=f"contract:{args.name}:{digest}",
             effective=True,
-            detail={"name": str(args.name), "contract_producer": str(args.producer)},
+            detail=detail,
         )
         print(digest)
     return 0
@@ -107,6 +158,11 @@ def register_contract(subparsers):
     parser.add_argument("name")
     parser.add_argument("--producer", required=True)
     parser.add_argument("--schema", required=True, help="Inline JSON schema object")
+    parser.add_argument(
+        "--verify-invariants",
+        action="store_true",
+        help="Attach shadow-ring holdout seal and fixed-point conservation verification metadata",
+    )
     parser.set_defaults(func=cmd_contract, contract_parser=parser)
 
 

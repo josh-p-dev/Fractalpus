@@ -58,8 +58,13 @@ def compute_weighted_score({prefix}_seq, {prefix}_w, {prefix}_cut=0.5):
 
 
 def test_package_exports_are_available() -> None:
-    assert "algorithmic_rewrite" in DEFAULT_MUTATION_OPERATORS
-    assert len(DEFAULT_MUTATION_OPERATORS) == 5
+    assert {
+        "algorithmic_rewrite",
+        "boundary_hardening",
+        "vectorization_blood_demotion",
+        "portal_composition",
+        "strangler_split",
+    }.issubset(DEFAULT_MUTATION_OPERATORS)
     flt = ShinkaNoveltyFilter()
     bandit = UCB1OperatorBandit()
     assert isinstance(flt.config, ShinkaNoveltyConfig)

@@ -35,6 +35,7 @@ jobs:
     outputs:
       ci_path: ${{ steps.classify.outputs.ci_path }}
       full_matrix_required: ${{ steps.classify.outputs.full_matrix_required }}
+      native_interop_required: ${{ steps.classify.outputs.native_interop_required }}
       pytest_targets: ${{ steps.classify.outputs.pytest_targets }}
       shard_matrix: ${{ steps.classify.outputs.shard_matrix }}
       shard_count: ${{ steps.classify.outputs.shard_count }}
@@ -67,6 +68,7 @@ jobs:
             {
               echo "ci_path=full_matrix"
               echo "full_matrix_required=true"
+              echo "native_interop_required=true"
               echo "pytest_targets=tests"
               echo "shard_count=4"
               echo "shard_matrix=[1,2,3,4]"
@@ -103,6 +105,8 @@ jobs:
           if not kv.get("ci_path"):
               raise SystemExit(1)
           if kv.get("full_matrix_required") not in ("true", "false"):
+              raise SystemExit(1)
+          if kv.get("native_interop_required") not in ("true", "false"):
               raise SystemExit(1)
           if not kv.get("pytest_targets"):
               raise SystemExit(1)
@@ -145,10 +149,11 @@ jobs:
             {
               echo "ci_path=fast_main"
               echo "full_matrix_required=false"
-              echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py tests/test_organ_activation_audit.py"
+              echo "native_interop_required=true"
+              echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py tests/test_organ_activation_audit.py tests/test_r50_native_blood_runner.py tests/test_r53_2_unified_native_blood_binary.py tests/test_bb6_native_security_concurrency_interop.py"
               echo "shard_count=1"
               echo "shard_matrix=[1]"
-              echo "selected_test_count=7"
+              echo "selected_test_count=10"
             } >> "$GITHUB_OUTPUT"
           else
             emit_defaults
@@ -382,12 +387,19 @@ jobs:
           shard_count = max(1, int(os.environ.get("SHARD_COUNT", "1")))
 
           files = set()
+          missing_targets = []
           for target in targets:
               p = Path(target)
               if p.is_dir():
                   files.update(str(f) for f in p.rglob("test_*.py"))
               elif p.is_file():
                   files.add(str(p))
+              else:
+                  missing_targets.append(target)
+
+          if missing_targets:
+              print(f"ERROR: Missing required test target(s): {', '.join(missing_targets)}", file=sys.stderr)
+              sys.exit(1)
 
           sorted_files = sorted(files)
           shard_files = sorted_files[shard - 1 :: shard_count]
@@ -402,21 +414,193 @@ jobs:
 
   fast-gate:
     name: Fast gate (ubuntu-latest / Python 3.12)
-    needs: [classify-risk, fast-gate-static, fast-gate-tests]
+    needs: [classify-risk, fast-gate-static, fast-gate-tests, native-blood-interop]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Verify fast-gate-static and fast-gate-tests
+      - name: Verify fast-gate-static, fast-gate-tests, and native-blood-interop
         env:
           STATIC_RESULT: ${{ needs.fast-gate-static.result }}
           TESTS_RESULT: ${{ needs.fast-gate-tests.result }}
+          NATIVE_INTEROP_RESULT: ${{ needs.native-blood-interop.result }}
+          NATIVE_INTEROP_REQUIRED: ${{ needs.classify-risk.outputs.native_interop_required }}
+          PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
+          FULL_MATRIX_REQUIRED: ${{ needs.classify-risk.outputs.full_matrix_required }}
+          EVENT_NAME: ${{ github.event_name }}
+          CI_FULL: ${{ vars.FRACTALPUS_CI_FULL || 'false' }}
         run: |
-          if [ "$STATIC_RESULT" = "success" ] && [ "$TESTS_RESULT" = "success" ]; then
-            exit 0
+          REQUIRE_NATIVE=0
+          case " $PYTEST_TARGETS " in
+            *" tests/test_bb6_native_security_concurrency_interop.py "*|*" tests "*)
+              REQUIRE_NATIVE=1
+              ;;
+          esac
+          if [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$FULL_MATRIX_REQUIRED" = "true" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
+            REQUIRE_NATIVE=1
           fi
-          echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT" >&2
-          exit 1
+          if [ "$STATIC_RESULT" != "success" ] || [ "$TESTS_RESULT" != "success" ]; then
+            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT" >&2
+            exit 1
+          fi
+          if [ "$REQUIRE_NATIVE" = "1" ] && [ "$NATIVE_INTEROP_RESULT" != "success" ]; then
+            echo "native-blood-interop is required (native_interop_required=$NATIVE_INTEROP_REQUIRED, targets='$PYTEST_TARGETS', full_matrix=$FULL_MATRIX_REQUIRED, event=$EVENT_NAME) but result=$NATIVE_INTEROP_RESULT" >&2
+            exit 1
+          fi
+          if [ "$REQUIRE_NATIVE" = "0" ] && [ "$NATIVE_INTEROP_RESULT" != "success" ] && [ "$NATIVE_INTEROP_RESULT" != "skipped" ]; then
+            echo "native-blood-interop=$NATIVE_INTEROP_RESULT" >&2
+            exit 1
+          fi
+          exit 0
+
+  native-blood-interop:
+    name: Native Blood interop (ubuntu-latest / Python 3.12)
+    needs: classify-risk
+    if: >-
+      needs.classify-risk.outputs.native_interop_required == 'true' ||
+      contains(needs.classify-risk.outputs.pytest_targets, 'tests/test_bb6_native_security_concurrency_interop.py') ||
+      needs.classify-risk.outputs.pytest_targets == 'tests' ||
+      needs.classify-risk.outputs.full_matrix_required == 'true' ||
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      vars.FRACTALPUS_CI_FULL == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FP_BLOOD_VERSION: "0.0.23"
+      FP_BLOOD_PLATFORM: "linux-x86_64"
+      FP_BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Fractalpus and dev dependencies
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
+
+      - name: Verify Clang 16+ (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+          MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+          if [ "${MAJOR:-0}" -lt 16 ]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            if command -v clang-16 >/dev/null 2>&1; then
+              LLVM_BIN="/usr/lib/llvm-16/bin"
+              if [ -d "${LLVM_BIN}" ]; then
+                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
+                export PATH="${LLVM_BIN}:${PATH}"
+              fi
+              export CC="clang-16"
+              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
+            fi
+            clang --version
+            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+            if [ "${MAJOR:-0}" -lt 16 ]; then
+              echo "ERROR: Clang 16+ required on Linux, found major version ${MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified Clang major=${MAJOR} (>= 16)"
+
+      - name: Cache Blood v0.0.23 toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blood-toolchain
+          key: blood-tc-v2-${{ env.FP_BLOOD_PLATFORM }}-${{ env.FP_BLOOD_SHA256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
+
+      - name: Restore shared Blood build DB
+        id: cache-blood-db
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-interop-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
+          restore-keys: |
+            ${{ env.FP_BLOOD_PLATFORM }}-interop-db-
+
+      - name: Install pinned Blood v0.0.23 toolchain
+        shell: bash
+        env:
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_BLOOD_ARCHIVE: blood-0.0.23-linux-x86_64.tar.gz
+          FP_BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: bash fractalpus-native/ci/verify_toolchain.sh
+
+      - name: Build unified fractalpus-native binary
+        shell: bash
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          UNIFIED_OUT: ${{ runner.temp }}/fractalpus-native
+        run: |
+          set -euo pipefail
+          SHARED_DB="${FP_BLOOD_DB_ROOT}/workspace"
+          mkdir -p "${SHARED_DB}"
+          if [ -f "fractalpus-native/package.lock" ]; then
+            (cd fractalpus-native && "${FP_BLOOD_BIN}" pkg fetch)
+          fi
+          if [ -f "fractalpus-native/cli/package.lock" ]; then
+            (cd fractalpus-native/cli && "${FP_BLOOD_BIN}" pkg fetch)
+          fi
+          (cd fractalpus-native && "${FP_BLOOD_BIN}" build --release fractalpus_cli.main --db "${SHARED_DB}" -o "${UNIFIED_OUT}")
+          test -s "${UNIFIED_OUT}"
+          chmod +x "${UNIFIED_OUT}"
+          {
+            printf 'FRACTALPUS_UNIFIED_NATIVE_BIN=%s\n' "${UNIFIED_OUT}"
+            printf 'FRACTALPUS_REQUIRE_NATIVE_INTEROP=1\n'
+          } >> "${GITHUB_ENV}"
+
+      - name: Run mandatory native Blood interop pytest suite (zero skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLOOD_BIN="${FP_BLOOD_BIN}"
+          JUNIT_XML="${RUNNER_TEMP:-/tmp}/bb6-interop-junit.xml"
+          rm -f "${JUNIT_XML}"
+          python -B -m pytest -q -rs --junitxml="${JUNIT_XML}" tests/test_bb6_native_security_concurrency_interop.py
+          JUNIT_XML="${JUNIT_XML}" python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_path = Path(os.environ["JUNIT_XML"])
+          root = ET.parse(xml_path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"native-blood-interop junit: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          if tests <= 0 or skipped != 0 or failures != 0 or errors != 0:
+              raise SystemExit(1)
+          PY
+
+      - name: Clean teardown
+        if: always() && env.FP_BLOOD_BIN != ''
+        shell: bash
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: bash fractalpus-native/ci/teardown.sh
+
+      - name: Save shared Blood build DB
+        if: success() && steps.cache-blood-db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-interop-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
 
   full-matrix:
     name: Full matrix (scheduled/tag)

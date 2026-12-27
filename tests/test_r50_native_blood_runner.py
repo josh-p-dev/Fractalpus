@@ -244,7 +244,28 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
     assert self_test["returncode"] == 0 and self_test["ok"] is True
     parsed = json.loads(self_test["stdout"])
     assert parsed["ok"] is True
-    assert parsed["passed"] == parsed["total"] == len(expected_crates)
+    expected_canonical_crates = {
+        "kernel",
+        "hooks",
+        "bus_comms",
+        "autopilot",
+        "smartscripts",
+        "architect",
+        "memory",
+        "mcp",
+        "oracle_rsi",
+        "board_ship_lease",
+        "board_ship_disjoint",
+        "board_ship_browser_mcp",
+        "octopus_brain",
+        "quality_gates",
+        "wire_mesh",
+        "sys_ffi",
+        "cli",
+    }
+    assert parsed["passed"] == parsed["total"] == 17
+    assert isinstance(parsed["crates"], list) and len(parsed["crates"]) == 17
+    assert set(parsed["crates"]) == expected_canonical_crates
     event = _ledger(tmp_path)[-1]
     assert event["state"] == "effective"
     assert event["detail"]["scope"] == "native"

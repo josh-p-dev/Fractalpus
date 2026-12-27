@@ -1791,8 +1791,31 @@ def _resolve_organ_probe_path(
     return f"fractalpus/organ_probes/{organ_id}.py"
 
 
+_WAVE_PREFIX_RE = re.compile(r"^(?:wave|rev)[-_][A-Za-z0-9._-]+$", re.IGNORECASE)
+_NON_ORGAN_CAPABILITY_KINDS = frozenset({"smartscript", "skill", "mcp_tool", "command"})
+_LIVE_PROVENANCE_SOURCES = frozenset({"live", "live_execution"})
+
+
+def _is_non_live_or_synthetic_record(rec: Mapping[str, Any]) -> bool:
+    """Return True when a ledger record is explicitly marked synthetic/non-live."""
+    prov = rec.get("provenance")
+    prov_dict = prov if isinstance(prov, Mapping) else None
+    detail = rec.get("detail")
+    detail_dict = detail if isinstance(detail, Mapping) else None
+    for container in (rec, prov_dict, detail_dict):
+        if isinstance(container, Mapping):
+            if any(container.get(flag) for flag in ("dry_run", "fixture", "synthetic_test")):
+                return True
+    source = prov_dict.get("source") if isinstance(prov_dict, Mapping) else prov
+    if isinstance(source, str):
+        norm = source.strip().lower()
+        if norm and norm not in _LIVE_PROVENANCE_SOURCES:
+            return True
+    return False
+
+
 def extract_wave_id(rec: Mapping[str, Any]) -> str:
-    """Canonical SSOT extractor for real wave_id (never falls back to execution_id)."""
+    """Canonical SSOT extractor for real wave_id (never falls back to generic execution_id)."""
     for container in (rec, rec.get("detail"), rec.get("provenance")):
         if not isinstance(container, Mapping):
             continue
@@ -1802,6 +1825,9 @@ def extract_wave_id(rec: Mapping[str, Any]) -> str:
                 text = str(val).strip()
                 if text:
                     return text
+    exec_id = str(rec.get("execution_id") or "").strip()
+    if exec_id and _WAVE_PREFIX_RE.match(exec_id):
+        return exec_id
     return ""
 
 
@@ -1918,7 +1944,10 @@ def _scan_capability_ledger_rows(
         provenance = rec.get("provenance")
         if isinstance(provenance, Mapping):
             provenance = provenance.get("source")
-        if provenance and not live:
+        if (provenance and not live) or _is_non_live_or_synthetic_record(rec):
+            continue
+        kind_norm = str(rec.get("kind") or "").strip().lower()
+        if kind_norm in _NON_ORGAN_CAPABILITY_KINDS:
             continue
         wave_id = extract_wave_id(rec)
         organ_id = str(
@@ -1951,7 +1980,8 @@ def _scan_capability_ledger_rows(
             invoked_delta = 1
 
         effective_delta = 0
-        if live and state == "effective" and _has_observed_benefit(rec):
+        legacy_organ_live = provenance is None and kind_norm == "organ"
+        if (live or legacy_organ_live) and state == "effective" and _has_observed_benefit(rec):
             effective_delta = min(counts, default=1)
 
         _record_wave(wave_times, wave_id, rec)

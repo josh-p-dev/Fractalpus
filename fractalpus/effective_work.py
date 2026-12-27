@@ -23,7 +23,7 @@ def is_live_event(event: Mapping[str, Any]) -> bool:
 
 
 _SAVINGS = {
-    "saved_ms": ("saved_ms",),
+    "saved_ms": ("saved_ms", "ms_saved"),
     "tokens_saved": ("tokens_saved", "saved_tokens"),
     "usd_saved": ("usd_saved", "cost_saved_usd", "saved_usd"),
 }

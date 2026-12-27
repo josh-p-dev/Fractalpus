@@ -201,7 +201,10 @@ def _resolve_active_gear(
                 continue
             row_rid = str(row.get("receipt_id") or "").strip()
             row_cid = str(row.get("conversation_id") or "").strip()
-            matched = (receipt_id and row_rid == receipt_id) or (cid and row_cid == cid)
+            if receipt_id:
+                matched = row_rid == receipt_id
+            else:
+                matched = bool(cid and row_cid == cid)
             if not matched:
                 continue
             row_gear = str(row.get("active_gear") or row.get("selected_gear") or row.get("gear") or "").strip().lower()
@@ -213,6 +216,9 @@ def _resolve_active_gear(
                         row_gear = str(tb.get("selected_gear") or "").strip().lower()
             if row_gear and row_gear != "unknown":
                 return row_gear
+            if receipt_id:
+                # Exact receipt matched with missing/unknown gear: do not fall back to an earlier dispatch.
+                break
 
     for key in ("active_gear", "gear"):
         val = str(ctx.get(key) or "").strip().lower()
@@ -231,7 +237,6 @@ def _extract_verified_outcome_evidence(
     slot: str = "",
 ) -> dict[str, Any]:
     """Strictly separate verified engineering outcomes from bare administrative retirement."""
-    sources: list[dict[str, Any]] = []
     done_sentinel_data: dict[str, Any] | None = None
     expected_cid = str(
         conversation_id or ctx.get("conversation_id") or card.get("conversation_id") or ""
@@ -247,22 +252,6 @@ def _extract_verified_outcome_evidence(
             slot_ok = (not expected_slot) or (not done_slot) or (done_slot == expected_slot)
             if cid_ok and slot_ok:
                 done_sentinel_data = parsed_done
-    for container in (ctx, done_sentinel_data, card):
-        if not isinstance(container, dict):
-            continue
-        for nested_key in ("outcome_evidence", "verified_outcome"):
-            nested = container.get(nested_key)
-            if isinstance(nested, dict):
-                sources.append(nested)
-        sources.append(container)
-
-    # Explicit outcome_verified=False in highest-priority source vetoes verification immediately.
-    explicit_verified_flag: bool | None = None
-    for src in sources:
-        if "outcome_verified" in src and isinstance(src["outcome_verified"], bool):
-            explicit_verified_flag = src["outcome_verified"]
-            break
-
     def _src_pr(src: dict[str, Any]) -> int | None:
         raw_pr = src.get("pr_number")
         if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
@@ -276,31 +265,64 @@ def _extract_verified_outcome_evidence(
                 return raw_sha.strip()
         return ""
 
+    source_entries: list[tuple[dict[str, Any], int | None, str]] = []
+    for container in (ctx, done_sentinel_data, card):
+        if not isinstance(container, dict):
+            continue
+        c_pr = _src_pr(container)
+        c_sha = _src_sha(container)
+        for nested_key in ("outcome_evidence", "verified_outcome"):
+            nested = container.get(nested_key)
+            if isinstance(nested, dict):
+                n_pr = _src_pr(nested)
+                n_sha = _src_sha(nested)
+                # Inherit parent container artifact identity when nested dict omits its own.
+                eff_pr = n_pr if n_pr is not None else c_pr
+                eff_sha = n_sha or c_sha
+                source_entries.append((nested, eff_pr, eff_sha))
+        source_entries.append((container, c_pr, c_sha))
+
     # Establish primary artifact identity from the highest-priority source that declares one.
     pr_number: int | None = None
     candidate_sha = ""
-    for src in sources:
-        s_pr = _src_pr(src)
-        s_sha = _src_sha(src)
+    for _src, s_pr, s_sha in source_entries:
         if s_pr is not None or s_sha:
             pr_number = s_pr
             candidate_sha = s_sha
             break
 
-    # Filter sources to those compatible with the primary artifact identity (prevent cross-PR contamination).
+    # Filter sources to those compatible with the primary artifact identity.
+    # When both primary and source declare an artifact identity, require at least ONE
+    # shared matching identity field (pr_number or candidate_sha) and zero conflicts so
+    # unrelated artifacts (e.g. candidate_sha="other" vs pr_number=123) cannot be combined.
     compatible_sources: list[dict[str, Any]] = []
-    for src in sources:
-        s_pr = _src_pr(src)
-        s_sha = _src_sha(src)
-        if pr_number is not None and s_pr is not None and s_pr != pr_number:
-            continue
-        if candidate_sha and s_sha and s_sha != candidate_sha:
-            continue
-        if pr_number is None and s_pr is not None:
-            pr_number = s_pr
-        if not candidate_sha and s_sha:
-            candidate_sha = s_sha
+    for src, s_pr, s_sha in source_entries:
+        src_has_identity = s_pr is not None or bool(s_sha)
+        primary_has_identity = pr_number is not None or bool(candidate_sha)
+        if src_has_identity and primary_has_identity:
+            if pr_number is not None and s_pr is not None and s_pr != pr_number:
+                continue
+            if candidate_sha and s_sha and s_sha != candidate_sha:
+                continue
+            shares_pr = pr_number is not None and s_pr is not None and s_pr == pr_number
+            shares_sha = bool(candidate_sha) and bool(s_sha) and s_sha == candidate_sha
+            if not (shares_pr or shares_sha):
+                continue
+            if pr_number is None and s_pr is not None:
+                pr_number = s_pr
+            if not candidate_sha and s_sha:
+                candidate_sha = s_sha
         compatible_sources.append(src)
+
+    # Apply outcome_verified veto ONLY from compatible sources (after filtering incompatible sources).
+    explicit_verified_flag: bool | None = None
+    for src in compatible_sources:
+        if "outcome_verified" in src and isinstance(src["outcome_verified"], bool):
+            explicit_verified_flag = src["outcome_verified"]
+            break
+
+    engineering_rolled_back = any(src.get("rolled_back") is True for src in compatible_sources)
+    effective_rolled_back = bool(rollback_flag) or engineering_rolled_back
 
     if explicit_verified_flag is False:
         return {
@@ -312,6 +334,7 @@ def _extract_verified_outcome_evidence(
             "first_pass_ci": False,
             "merged": False,
             "first_pass_merge": False,
+            "rolled_back": effective_rolled_back,
             "verifier_verdict": "",
             "independent_verifier_passed": False,
             "verified_pass": False,
@@ -394,6 +417,7 @@ def _extract_verified_outcome_evidence(
             "first_pass_ci": False,
             "merged": False,
             "first_pass_merge": False,
+            "rolled_back": effective_rolled_back,
             "verifier_verdict": verifier_verdict,
             "independent_verifier_passed": False,
             "verified_pass": False,
@@ -417,7 +441,7 @@ def _extract_verified_outcome_evidence(
         and verifier_verdict != "FAIL"
         and independent_verifier_passed is not False
     )
-    verified_success = (not rollback_flag) and (merged_out or non_pr_success)
+    verified_success = (not effective_rolled_back) and (merged_out or non_pr_success)
     return {
         "outcome_verified": True,
         "retirement_only": False,
@@ -427,6 +451,7 @@ def _extract_verified_outcome_evidence(
         "first_pass_ci": first_pass_ci_out,
         "merged": merged_out,
         "first_pass_merge": first_pass_merge_out,
+        "rolled_back": effective_rolled_back,
         "verifier_verdict": verifier_verdict,
         "independent_verifier_passed": iv_out,
         "verified_pass": verified_success,
@@ -546,25 +571,27 @@ def _update_pareto_bandit_on_retire(
     tier_path = target_ops / "tier_outcomes.jsonl"
     if tier_path.is_file():
         try:
-            for raw_line in tier_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                if row.get("outcome_verified") is not True or row.get("retirement_only") is True:
-                    continue
-                row_cid = str(row.get("conversation_id") or "").strip()
-                if row_cid:
-                    canonical_by_cid[row_cid] = row
-                else:
-                    unkeyed_verified.append(row)
+            tier_text = tier_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            pass
+            # Preserve existing pareto_bandit_state.json on incomplete/failed ledger read.
+            return 0
+        for raw_line in tier_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("outcome_verified") is not True or row.get("retirement_only") is True:
+                continue
+            row_cid = str(row.get("conversation_id") or "").strip()
+            if row_cid:
+                canonical_by_cid[row_cid] = row
+            else:
+                unkeyed_verified.append(row)
 
     new_verified = 0
     for rec in shift_records:
@@ -581,29 +608,54 @@ def _update_pareto_bandit_on_retire(
         return 0
 
     dedup_records = list(canonical_by_cid.values()) + unkeyed_verified
+    applied_records = 0
     for rec in dedup_records:
+        try:
+            if rec.get("rolled_back") is True:
+                direct_reward = 0.0
+            elif rec.get("reward_scalar") is not None and not isinstance(rec.get("reward_scalar"), bool):
+                direct_reward = float(rec.get("reward_scalar"))
+            else:
+                direct_reward = 1.0 if bool(rec.get("passed", False) or rec.get("merged", False)) else 0.0
+            if not math.isfinite(direct_reward):
+                continue
+            raw_usd = rec.get("actual_usd")
+            if raw_usd is None or isinstance(raw_usd, bool):
+                cost_usd = 0.0
+            else:
+                cost_usd = float(raw_usd)
+                if not math.isfinite(cost_usd) or cost_usd < 0.0:
+                    continue
+            raw_lat = rec.get("latency_s") if rec.get("latency_s") is not None else rec.get("wall_seconds")
+            if raw_lat is None or isinstance(raw_lat, bool):
+                latency_ms = None
+            else:
+                lat_val = float(raw_lat)
+                if not math.isfinite(lat_val) or lat_val < 0.0:
+                    continue
+                latency_ms = lat_val * 1000.0
+                if not math.isfinite(latency_ms):
+                    continue
+        except (TypeError, ValueError, OverflowError):
+            # Quarantine malformed/overflowing historical measurements individually.
+            continue
+
         model_val = str(rec.get("model") or "").strip()
         level_val = str(rec.get("level") or "L2").strip()
         gear_val = str(rec.get("active_gear") or "unknown").strip()
         arm_id = model_val or f"{level_val}:{gear_val}"
         if arm_id not in pb.arm_ids:
             pb.register_arm(ArmSpec(arm_id=arm_id))
-        if rec.get("rolled_back") is True:
-            direct_reward = 0.0
-        elif rec.get("reward_scalar") is not None and not isinstance(rec.get("reward_scalar"), bool):
-            direct_reward = float(rec.get("reward_scalar"))
-        else:
-            direct_reward = 1.0 if bool(rec.get("passed", False) or rec.get("merged", False)) else 0.0
-        raw_usd = rec.get("actual_usd")
-        cost_usd = float(raw_usd) if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0 else 0.0
-        raw_lat = rec.get("latency_s") if rec.get("latency_s") is not None else rec.get("wall_seconds")
-        latency_ms = float(raw_lat) * 1000.0 if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0 else None
         pb.update(
             arm_id,
             direct_reward=direct_reward,
             cost_usd=cost_usd,
             latency_ms=latency_ms,
         )
+        applied_records += 1
+
+    if applied_records == 0:
+        return 0
 
     updates = new_verified
 
@@ -1061,7 +1113,7 @@ def _run_post_retire_hooks(
                 wall_seconds=wall_s,
                 first_pass_ci=evidence["first_pass_ci"],
                 merged=evidence["merged"],
-                rolled_back=rollback_flag,
+                rolled_back=evidence["rolled_back"],
                 pr_number=evidence["pr_number"],
                 commit_sha=evidence["candidate_sha"],
                 candidate_sha=evidence["candidate_sha"],
@@ -1104,6 +1156,7 @@ def _run_post_retire_hooks(
                     "model": model_val,
                     "active_gear": gear_val,
                     "passed": evidence["verified_pass"],
+                    "rolled_back": evidence["rolled_back"],
                     "outcome_verified": evidence["outcome_verified"],
                     "reward_scalar": evidence["reward_scalar"],
                     "wave_id": resolved_wave_id,

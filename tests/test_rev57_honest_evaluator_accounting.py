@@ -11,6 +11,8 @@ from pathlib import Path
 import types
 from typing import Any
 
+import pytest
+
 from fractalpus.autophagy.runtime import score_organ_roi_from_ledger
 from fractalpus.bus import launch as bus_launch
 from fractalpus.bus import retire as bus_retire
@@ -1367,3 +1369,431 @@ def test_routing_telemetry_reads_adaptive_routing_mode_key() -> None:
         )
         == "active"
     )
+
+
+# ---------------------------------------------------------------------------
+# 9. Shift-Left Astra Round-4 Regression Suite (All 5 P1 + 4 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_artifact_identities_cannot_combine_and_incompatible_veto_ignored() -> None:
+    # P1 #1a: ctx has candidate_sha="other", card has pr_number=123, merged=True -> NO shared identity.
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {"pr_number": 123, "merged": True},
+        {"candidate_sha": "other"},
+        False,
+    )
+    assert ev["outcome_verified"] is False
+    assert ev["reward_scalar"] == 0.0
+
+    # P1 #1b: incompatible card source with outcome_verified=False must not veto primary ctx artifact.
+    ev_veto = bus_retire._extract_verified_outcome_evidence(
+        {"pr_number": 999, "outcome_verified": False},
+        {"pr_number": 123, "candidate_sha": "sha123", "merged": True, "ci_passed": True},
+        False,
+    )
+    assert ev_veto["outcome_verified"] is True
+    assert ev_veto["verified_pass"] is True
+    assert ev_veto["reward_scalar"] == 1.0
+
+
+def test_engineering_rollback_without_budget_rollback_zeros_reward_and_emits_true(
+    tmp_path: Path,
+) -> None:
+    # P1 #2: card has commit_sha="abc", merged=True, rolled_back=True with rollback_budget=False.
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {"commit_sha": "abc", "merged": True, "rolled_back": True},
+        {},
+        False,
+    )
+    assert ev["outcome_verified"] is True
+    assert ev["rolled_back"] is True
+    assert ev["verified_pass"] is False
+    assert ev["reward_scalar"] == 0.0
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "99999999-1111-4111-8111-111111111111"
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-eng-rb",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "commit_sha": "abc",
+            "merged": True,
+            "rolled_back": True,
+            "rollback_budget": False,
+        },
+    )
+    rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    assert len(rows) == 1
+    assert rows[0]["rolled_back"] is True
+    assert rows[0]["reward_scalar"] == 0.0
+    assert rows[0]["outcome_verified"] is True
+
+
+def test_thompson_strict_routing_outcome_v1_quarantined_without_opt_in(tmp_path: Path) -> None:
+    # P1 #3: bare routing_outcome_v1 with gear=high, passed=True must be quarantined by default.
+    ledger = tmp_path / "routing_ledger.jsonl"
+    _write_jsonl(
+        ledger,
+        [{"schema": "routing_outcome_v1", "gear": "high", "passed": True}],
+    )
+    strict_bandit = ContextualThompsonBandit()
+    assert strict_bandit.ingest_routing_ledger(ledger) == 0
+    assert strict_bandit.quarantined_unverified_rows == 1
+    assert strict_bandit._total_observations == 0
+
+    legacy_bandit = ContextualThompsonBandit()
+    assert legacy_bandit.ingest_routing_ledger(ledger, require_verified=False) == 1
+    assert legacy_bandit._total_observations == 1
+
+
+def test_exact_receipt_id_gear_match_does_not_fallback_to_earlier_dispatch(
+    tmp_path: Path,
+) -> None:
+    # P1 #4: (r1, high) followed by (r2, unknown) for same conversation_id resolves r2 -> unknown.
+    ops_dir = tmp_path / ".ops"
+    _write_jsonl(
+        ops_dir / "routing_ledger.jsonl",
+        [
+            {"receipt_id": "r1", "conversation_id": "conv-same", "active_gear": "high"},
+            {"receipt_id": "r2", "conversation_id": "conv-same", "active_gear": "unknown"},
+        ],
+    )
+    gear_r2 = bus_retire._resolve_active_gear(
+        "conv-same",
+        {"routing_receipt_id": "r2"},
+        {},
+        ops_dir,
+    )
+    assert gear_r2 == "unknown"
+    gear_r1 = bus_retire._resolve_active_gear(
+        "conv-same",
+        {"routing_receipt_id": "r1"},
+        {},
+        ops_dir,
+    )
+    assert gear_r1 == "high"
+
+
+def test_real_record_organ_result_parity_across_both_autophagy_engines_without_allowlist(
+    tmp_path: Path,
+) -> None:
+    # P1 #5 + P2 #9: real record_organ_result + smartscript + fixture-only organ ->
+    # BOTH score_organ_roi_from_ledger and detect_borax_shelfware_organs agree WITHOUT organ_ids!
+    from fractalpus.octopus_brain.ledger import record_organ_result
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "MISSION.json").write_text(
+        json.dumps({"status": "active", "wave_id": "rev57-wave-1"}),
+        encoding="utf-8",
+    )
+    record_organ_result(
+        tmp_path,
+        capability_id="real_brain_organ",
+        execution_id="cycle-1",
+        effective=True,
+        tokens_saved_est=100,
+        ms_saved=45.0,
+    )
+    record_organ_result(
+        tmp_path,
+        capability_id="real_brain_organ",
+        execution_id="cycle-2",
+        effective=True,
+        tokens_saved_est=120,
+        ms_saved=55.0,
+        wave_id="rev57-wave-2",
+    )
+    # Append a smartscript and a fixture-only organ across 2 waves (0 effective)
+    with (ops_dir / "capability_ledger.jsonl").open("a", encoding="utf-8") as fh:
+        for w in ("rev57-wave-1", "rev57-wave-2"):
+            fh.write(
+                json.dumps(
+                    {
+                        "capability_id": "some_smartscript",
+                        "kind": "smartscript",
+                        "state": "invoked",
+                        "provenance": "live_execution",
+                        "detail": {"wave_id": w},
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "capability_id": "fixture_only_organ",
+                        "kind": "organ",
+                        "state": "invoked",
+                        "fixture": True,
+                        "detail": {"wave_id": w},
+                    }
+                )
+                + "\n"
+            )
+
+    rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
+    assert rt["untagged_records_skipped"] == 0
+    assert "real_brain_organ" in rt["keep_organs"]
+    assert rt["organ_scores"]["real_brain_organ"]["ms_saved"] == pytest.approx(100.0)
+    assert "some_smartscript" not in rt["organ_scores"]
+    assert "fixture_only_organ" not in rt["organ_scores"]
+
+    cons = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2)
+    assert "real_brain_organ" not in cons["compost_ids"]
+    assert "some_smartscript" not in cons["compost_ids"]
+    assert "fixture_only_organ" not in cons["compost_ids"]
+
+
+def test_thompson_incremental_correction_matches_fresh_replay_and_all_ledgers(
+    tmp_path: Path,
+) -> None:
+    # P2 #6 + P2 #7: incremental $10/10s success -> $2/2s rollback matches fresh replay bit-for-bit,
+    # and corrections work consistently across routing_ledger, role_outcomes, and specialization/role_outcomes.
+    ops_dir = tmp_path / "ops_inc"
+    ops_dir.mkdir(parents=True)
+    cid = "aaaaaaaa-7777-4777-8777-777777777777"
+    tier_path = ops_dir / "tier_outcomes.jsonl"
+    _write_jsonl(
+        tier_path,
+        [
+            {
+                "conversation_id": cid,
+                "active_gear": "high",
+                "level": "L2",
+                "role": "builder",
+                "outcome_verified": True,
+                "pr_number": 8801,
+                "candidate_sha": "sha8801",
+                "merged": True,
+                "reward_scalar": 1.0,
+                "actual_usd": 10.0,
+                "wall_seconds": 10.0,
+            }
+        ],
+    )
+    inc = ContextualThompsonBandit()
+    inc.ingest_ops_dir(ops_dir)
+
+    # Append rollback correction ($2 / 2s) and re-ingest incrementally.
+    with tier_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "conversation_id": cid,
+                    "active_gear": "high",
+                    "level": "L2",
+                    "role": "builder",
+                    "outcome_verified": True,
+                    "pr_number": 8801,
+                    "candidate_sha": "sha8801",
+                    "merged": True,
+                    "rolled_back": True,
+                    "reward_scalar": 0.0,
+                    "actual_usd": 2.0,
+                    "wall_seconds": 2.0,
+                }
+            )
+            + "\n"
+        )
+    inc.ingest_ops_dir(ops_dir)
+    fresh = ContextualThompsonBandit.from_ops_dir(ops_dir)
+
+    inc_post = inc.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    fresh_post = fresh.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    assert inc_post["observations"] == 1
+    assert inc_post["alpha"] == fresh_post["alpha"]
+    assert inc_post["beta"] == fresh_post["beta"]
+    assert inc_post["mean_cost_usd"] == pytest.approx(2.0)
+    assert inc_post["mean_latency_s"] == pytest.approx(2.0)
+    assert inc_post == fresh_post
+
+    # Also verify specialization + role_outcomes + routing_ledger apply latest-per-conv correction.
+    for subdir, filename, rows in (
+        (
+            "ops_role",
+            "role_outcomes.jsonl",
+            [
+                {
+                    "conversation_id": "c-role",
+                    "gear": "high",
+                    "level": "L2",
+                    "role": "builder",
+                    "outcome_verified": True,
+                    "pr_number": 8802,
+                    "verified_pass": True,
+                    "cost_usd": 10.0,
+                    "wall_seconds": 10.0,
+                },
+                {
+                    "conversation_id": "c-role",
+                    "gear": "high",
+                    "level": "L2",
+                    "role": "builder",
+                    "outcome_verified": True,
+                    "pr_number": 8802,
+                    "rolled_back": True,
+                    "verified_pass": False,
+                    "cost_usd": 2.0,
+                    "wall_seconds": 2.0,
+                },
+            ],
+        ),
+        (
+            "ops_routing",
+            "routing_ledger.jsonl",
+            [
+                {
+                    "schema": "routing_outcome_v1",
+                    "conversation_id": "c-rt",
+                    "gear": "high",
+                    "level": "L2",
+                    "role": "builder",
+                    "outcome_verified": True,
+                    "pr_number": 8803,
+                    "passed": True,
+                    "actual_usd": 10.0,
+                    "latency_s": 10.0,
+                },
+                {
+                    "schema": "routing_outcome_v1",
+                    "conversation_id": "c-rt",
+                    "gear": "high",
+                    "level": "L2",
+                    "role": "builder",
+                    "outcome_verified": True,
+                    "pr_number": 8803,
+                    "rolled_back": True,
+                    "passed": False,
+                    "actual_usd": 2.0,
+                    "latency_s": 2.0,
+                },
+            ],
+        ),
+    ):
+        d = tmp_path / subdir
+        _write_jsonl(d / filename, rows)
+        b = ContextualThompsonBandit.from_ops_dir(d)
+        assert b._total_observations == 1
+        p = b.select(
+            level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+        ).gear_posteriors["high"]
+        assert p["alpha"] == b.prior_alpha
+        assert p["beta"] == b.prior_beta + 1.0
+        assert p["mean_cost_usd"] == pytest.approx(2.0)
+
+    # Verify _record_role_outcome_event supersedes prior attempt for same conversation_id.
+    spec_ops = tmp_path / "ops_spec"
+    spec_ops.mkdir(parents=True)
+    assert routing_telemetry_cell._record_role_outcome_event(
+        ops_dir=spec_ops,
+        conversation_id="c-spec-1",
+        role_id="builder",
+        task_family="general",
+        verified_pass=True,
+        first_pass_merge=True,
+        ci_passed=True,
+        outcome_verified=True,
+    )
+    assert routing_telemetry_cell._record_role_outcome_event(
+        ops_dir=spec_ops,
+        conversation_id="c-spec-1",
+        role_id="builder",
+        task_family="general",
+        verified_pass=False,
+        first_pass_merge=False,
+        ci_passed=False,
+        outcome_verified=True,
+    )
+    from fractalpus.specialization.store import SpecializationStore
+
+    store = SpecializationStore(spec_ops / "specialization", resolve_worktree=False, auto_evolve=False)
+    cards = store.load_scorecards()
+    card = cards[("builder", "", "general")]
+    assert card.n_attempts == 1
+    assert card.n_verified == 0
+
+
+def test_pareto_rebuild_preserves_state_on_oserror_and_quarantines_overflow_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2 #8: OSError reading tier_outcomes.jsonl preserves existing pareto_bandit_state.json;
+    # 501-digit reward_scalar is quarantined individually without aborting rebuild.
+    ops_dir = tmp_path / ".ops"
+    (ops_dir / "routing").mkdir(parents=True)
+    tier_path = ops_dir / "tier_outcomes.jsonl"
+    _write_jsonl(
+        tier_path,
+        [
+            {
+                "conversation_id": "conv-hist-ok",
+                "model": "gemini-helium-high",
+                "outcome_verified": True,
+                "reward_scalar": 1.0,
+                "actual_usd": 1.50,
+            },
+            {
+                "conversation_id": "conv-hist-overflow",
+                "model": "gemini-helium-high",
+                "outcome_verified": True,
+                "reward_scalar": int("9" * 501),
+                "actual_usd": 0.10,
+            },
+        ],
+    )
+    # Normal rebuild quarantines the 501-digit row and succeeds with $1.50 + $0.25 = $1.75.
+    updates = bus_retire._update_pareto_bandit_on_retire(
+        target_ops=ops_dir,
+        shift_records=[
+            {
+                "conversation_id": "conv-new",
+                "model": "gemini-helium-high",
+                "outcome_verified": True,
+                "reward_scalar": 1.0,
+                "actual_usd": 0.25,
+            }
+        ],
+    )
+    assert updates == 1
+    pb_path = ops_dir / "routing" / "pareto_bandit_state.json"
+    state_ok = json.loads(pb_path.read_text(encoding="utf-8"))
+    assert state_ok["total_spend_usd"] == pytest.approx(1.75)
+
+    # Simulate OSError reading tier_outcomes.jsonl -> existing state ($1.75) MUST be preserved!
+    orig_read_text = Path.read_text
+
+    def _boom_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "tier_outcomes.jsonl":
+            raise OSError("simulated disk read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _boom_read_text)
+    updates_err = bus_retire._update_pareto_bandit_on_retire(
+        target_ops=ops_dir,
+        shift_records=[
+            {
+                "conversation_id": "conv-after-err",
+                "model": "gemini-helium-high",
+                "outcome_verified": True,
+                "reward_scalar": 1.0,
+                "actual_usd": 0.25,
+            }
+        ],
+    )
+    assert updates_err == 0
+    monkeypatch.undo()
+    state_after = json.loads(pb_path.read_text(encoding="utf-8"))
+    assert state_after["total_spend_usd"] == pytest.approx(1.75)
+

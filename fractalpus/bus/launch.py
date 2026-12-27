@@ -747,6 +747,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
             _explicit_lane_model = str(entry.get("model") or "").strip()
+            _has_pinned_lane_model = bool(_explicit_lane_model) and _explicit_lane_model.lower() != "auto"
             resolved_model = ob.route_model_for_role(
                 pcp_level,
                 pcp_role,
@@ -760,7 +761,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 epic=epic_val,
             )
             entry["model"] = resolved_model
-            dispatch_policy = None if _explicit_lane_model else ob.get_last_dispatch_policy()
+            dispatch_policy = None if _has_pinned_lane_model else ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
                 at_info = dispatch_policy.get("auto_transmission")
@@ -1637,6 +1638,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
     _explicit_one_model = str(args.model or "").strip()
+    _has_pinned_one_model = bool(_explicit_one_model) and _explicit_one_model.lower() != "auto"
     resolved_model = ob.route_model_for_role(
         pcp_level,
         pcp_role,
@@ -1649,7 +1651,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    launch_dispatch_policy = None if _explicit_one_model else ob.get_last_dispatch_policy()
+    launch_dispatch_policy = None if _has_pinned_one_model else ob.get_last_dispatch_policy()
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(

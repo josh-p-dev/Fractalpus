@@ -20,7 +20,7 @@ import tempfile
 from typing import Any
 import uuid
 
-from .ledger import record_organ_result, summarize_organ_ledger
+from .ledger import _resolve_active_wave_id, record_organ_result, summarize_organ_ledger
 from .promote_gate import shadow_verify_and_promote
 
 __all__ = ["run_self_tooling_cycle"]
@@ -102,6 +102,7 @@ def run_self_tooling_cycle(
     extra_candidates: Sequence[Mapping[str, Any]] | None = None,
     min_observation_waves: int = 1,
     execution_id: str | None = None,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one complete 6-organ Octopus Brain self-tooling cycle."""
     from fractalpus.autophagy import score_organ_roi_from_ledger
@@ -113,6 +114,7 @@ def run_self_tooling_cycle(
 
     repo_path = Path(repo_root).resolve()
     exec_id = (execution_id or "").strip() or f"cycle-{uuid.uuid4().hex[:12]}"
+    active_wave_id = _resolve_active_wave_id(repo_path, wave_id) or None
     loaded_outcomes = _load_outcomes(repo_path, outcomes)
     organs: dict[str, dict[str, Any]] = {}
 
@@ -129,7 +131,11 @@ def run_self_tooling_cycle(
             result = hook(repo_path, execution_id=exec_id, emit_ledger=False, **kwargs)
         except Exception:
             record_organ_result(
-                repo_path, capability_id=name, execution_id=exec_id, effective=False
+                repo_path,
+                capability_id=name,
+                execution_id=exec_id,
+                effective=False,
+                wave_id=active_wave_id,
             )
             raise
         result["source"] = f"{hook.__module__}.{hook.__name__}"
@@ -142,6 +148,7 @@ def run_self_tooling_cycle(
             tokens_saved_est=result["tokens_saved_est"] if credit_savings else 0,
             ms_saved=result["ms_saved"] if credit_savings else 0.0,
             detail={"source": result["source"]},
+            wave_id=active_wave_id,
         )
         organs[name] = result
         return result

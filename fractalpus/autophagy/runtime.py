@@ -166,11 +166,20 @@ def score_organ_roi_from_ledger(
             if state == "invoked":
                 entry["invoked"] += 1
             elif state == "effective":
-                if live and has_observed_benefit(record):
+                legacy_organ_live = prov_source is None and kind_norm == "organ"
+                if (live or legacy_organ_live) and has_observed_benefit(record):
                     entry["effective"] += 1
                     savings = observed_savings(record)
+                    has_mb = any(
+                        isinstance(c, Mapping) and "measured_benefit" in c
+                        for c in (record, record.get("detail"), record.get("provenance"))
+                    )
                     if "tokens_saved" in savings:
                         entry["tokens_saved_est"] += max(0, int(savings["tokens_saved"]))
+                    elif not has_mb:
+                        tok_est = _extract_numeric(record, "tokens_saved_est")
+                        if tok_est is not None and tok_est > 0:
+                            entry["tokens_saved_est"] += max(0, int(tok_est))
                     if "saved_ms" in savings:
                         entry["ms_saved"] += max(0.0, float(savings["saved_ms"]))
 

@@ -265,6 +265,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
+        no_worktree_pool=True,
     )
     rc_one = bus_launch.cmd_launch_one(args_one, org_bus_mod=stub_ob)
     assert rc_one == 0
@@ -315,6 +316,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
+        no_worktree_pool=True,
     )
     rc_m = bus_launch.cmd_launch(args_manifest, org_bus_mod=stub_ob)
     assert rc_m == 0
@@ -391,6 +393,10 @@ def test_closed_loop_thompson_pareto_and_cage_cal_launch_to_retire(tmp_path: pat
             "active_gear": "cruise",
             "actual_usd": 0.04,
             "wall_seconds": 12.5,
+            "pr_number": 9001,
+            "candidate_sha": "sha9001",
+            "ci_passed": True,
+            "merged": True,
             "voter_records": voters,
             "communication_edges": edges,
         },
@@ -423,6 +429,10 @@ def test_closed_loop_thompson_pareto_and_cage_cal_launch_to_retire(tmp_path: pat
             "model": selected_model,
             "active_gear": "cruise",
             "actual_usd": 0.03,
+            "pr_number": 9002,
+            "candidate_sha": "sha9002",
+            "ci_passed": True,
+            "merged": True,
         },
     )
     ts2 = json.loads(ts_path.read_text(encoding="utf-8"))

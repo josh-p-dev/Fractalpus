@@ -86,6 +86,32 @@ def _exclusive_file_lock(fh: Any) -> Iterator[None]:
                 pass
 
 
+def _resolve_active_wave_id(repo_root: Path | str, explicit_wave_id: str | None = None, detail: dict[str, Any] | None = None) -> str:
+    """Resolve active wave_id from explicit argument, detail, FRACTALPUS_WAVE_ID, or .ops/MISSION.json."""
+    if explicit_wave_id is not None and str(explicit_wave_id).strip():
+        return str(explicit_wave_id).strip()
+    if isinstance(detail, dict):
+        for k in ("wave_id", "release_tag", "release"):
+            v = str(detail.get(k) or "").strip()
+            if v:
+                return v
+    env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
+    if env_wave:
+        return env_wave
+    mission_path = Path(repo_root) / ".ops" / "MISSION.json"
+    if mission_path.is_file():
+        try:
+            mission = json.loads(mission_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(mission, dict) and str(mission.get("status") or "").strip().lower() == "active":
+                for k in ("wave_id", "release_tag", "release", "mission_id"):
+                    v = str(mission.get(k) or "").strip()
+                    if v:
+                        return v
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
 def emit_organ_event(
     repo_root: Path | str,
     *,
@@ -98,6 +124,7 @@ def emit_organ_event(
     execution_id: str = "",
     parent_event_id: str | None = None,
     provenance: str = "live",
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Atomically append a single-line JSONL organ event to the capability ledger."""
     if state not in VALID_ORGAN_STATES:
@@ -106,8 +133,16 @@ def emit_organ_event(
         )
 
     merged_detail: dict[str, Any] = copy.deepcopy(dict(detail)) if detail is not None else {}
-    merged_detail["tokens_saved_est"] = int(tokens_saved_est) if state == "effective" else 0
-    merged_detail["ms_saved"] = float(ms_saved) if state == "effective" else 0.0
+    ms_val = float(ms_saved) if state == "effective" else 0.0
+    tok_val = int(tokens_saved_est) if state == "effective" else 0
+    merged_detail["tokens_saved_est"] = tok_val
+    merged_detail["ms_saved"] = ms_val
+    if state == "effective" and ms_val > 0.0:
+        merged_detail["saved_ms"] = ms_val
+
+    resolved_wave = _resolve_active_wave_id(repo_root, wave_id, merged_detail)
+    if resolved_wave:
+        merged_detail.setdefault("wave_id", resolved_wave)
 
     record: dict[str, Any] = {
         "schema_version": "1.0",
@@ -122,6 +157,8 @@ def emit_organ_event(
         "provenance": str(provenance),
         "detail": merged_detail,
     }
+    if resolved_wave:
+        record["wave_id"] = resolved_wave
 
     payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8"
@@ -153,15 +190,20 @@ def record_organ_result(
     tokens_saved_est: int = 0,
     ms_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
+    wave_id: str | None = None,
+    provenance: str = "live",
 ) -> int:
     """Record a single invocation and link any successful result to it."""
     exec_id = execution_id.strip() or uuid.uuid4().hex
+    resolved_wave = _resolve_active_wave_id(repo_root, wave_id, detail)
     invoked = emit_organ_event(
         repo_root,
         capability_id=capability_id,
         state="invoked",
         execution_id=exec_id,
         detail=detail,
+        provenance=provenance,
+        wave_id=resolved_wave or None,
     )
     if effective is not True:
         return 1
@@ -174,6 +216,8 @@ def record_organ_result(
         tokens_saved_est=tokens_saved_est,
         ms_saved=ms_saved,
         detail=detail,
+        provenance=provenance,
+        wave_id=resolved_wave or None,
     )
     return 2
 

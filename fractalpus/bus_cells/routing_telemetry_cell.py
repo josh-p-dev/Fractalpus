@@ -613,12 +613,29 @@ def _record_role_outcome_event(
         return False
     try:
         store = store_cls(ops_dir / "specialization")
+        conv_norm = str(conversation_id or "").strip()
+        if conv_norm and hasattr(store, "outcomes_path") and store.outcomes_path.is_file():
+            # Supersede any prior outcome event for the same conversation_id so a rollback/correction
+            # replaces the earlier attempt instead of double-counting n_attempts on RoleScorecardV1.
+            try:
+                from fractalpus.storage_io import locked_read_jsonl, locked_rewrite_jsonl
+
+                existing_rows = locked_read_jsonl(store.outcomes_path)
+                filtered_rows = [
+                    r
+                    for r in existing_rows
+                    if str(r.get("conversation_id") or "").strip() != conv_norm
+                ]
+                if len(filtered_rows) != len(existing_rows):
+                    locked_rewrite_jsonl(store.outcomes_path, filtered_rows)
+            except Exception:
+                pass
         event = event_cls(
             schema_version="1.0",
             event_id=f"roe-{uuid.uuid4().hex[:16]}",
             outcome_link_id=str(outcome_link_id or ""),
             receipt_id=str(receipt_id or ""),
-            conversation_id=str(conversation_id or ""),
+            conversation_id=conv_norm,
             role_id=_norm_role(role_id or "coordinator"),
             prompt_sha256=str(prompt_sha256 or ""),
             task_family=str(task_family or "general"),

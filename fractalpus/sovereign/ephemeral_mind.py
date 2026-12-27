@@ -5,7 +5,6 @@ OpenAI-compatible chat completions endpoint), executing bounded 1..N turn parall
 tool calls with strict allowlist enforcement, pre-egress secret/path redaction,
 S0 typed JSON output validation, and immediate session dissolution.
 """
-# wiring-exempt: reason=staged_sovereign_runtime_disjoint_from_cli_commands expiry=2027-01-31
 
 from __future__ import annotations
 

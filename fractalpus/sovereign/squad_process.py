@@ -6,7 +6,6 @@ concurrency and HTTP 429 backpressure (zero invented hard-cap constants),
 performs multi-stage structured handoffs, and logs AutonomicEvolutionTelemetry
 to `.ops/sovereign/process_telemetry.jsonl`.
 """
-# wiring-exempt: reason=staged_sovereign_runtime_disjoint_from_cli_commands expiry=2027-01-31
 
 from __future__ import annotations
 

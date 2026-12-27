@@ -731,3 +731,22 @@ def test_astra_p1_p2_regressions_schema_retry_tools_isolation_and_mission_coerci
     packet = SovereignStandaloneAdapter().prepare_mission_handoff(tmp_path, mission_path=bad_mission)
     assert packet.revision is None
     assert packet.goal_mode is False
+
+
+def test_live_cli_intel_harness_entrypoint(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+    from fractalpus.commands.intel_cmd import cmd_intel
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "MISSION.json").write_text(
+        json.dumps({"project": "Fractalpus", "revision": 67, "goal_mode": True}),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(intel_cmd="harness", repo_root=str(tmp_path), json=True)
+    rc = cmd_intel(args)
+    assert rc == 0
+    captured = json.loads(capsys.readouterr().out)
+    assert captured["command"] == "harness"
+    assert "sovereign_standalone" in captured["available_harnesses"]
+    assert captured["mission_handoff"]["revision"] == 67

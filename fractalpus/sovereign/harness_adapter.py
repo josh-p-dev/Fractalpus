@@ -5,7 +5,6 @@ seats can ride whichever frontier subscription wins that week (Antigravity,
 Codex CLI, Claude Code, or Sovereign Standalone CLI) while SmartScripts, Blood
 crates, and Ephemeral Squad Processes stay 100% harness-agnostic.
 """
-# wiring-exempt: reason=staged_sovereign_runtime_disjoint_from_cli_commands expiry=2027-01-31
 
 from __future__ import annotations
 

@@ -22,6 +22,20 @@ from fractalpus.intel.openrouter_client import (
     save_openrouter_key,
 )
 from fractalpus.intel.triad import CognitiveTriad
+from fractalpus.sovereign.ephemeral_mind import (
+    EphemeralMindSpec,
+    IndividualCartridge,
+    run_ephemeral_mind,
+)
+from fractalpus.sovereign.harness_adapter import (
+    detect_active_harness,
+    list_harness_adapters,
+)
+from fractalpus.sovereign.squad_process import (
+    AutonomicProcessRunner,
+    SquadMemberSlot,
+    SquadTopology,
+)
 
 
 def _read_prompt(args: argparse.Namespace) -> str:
@@ -74,6 +88,78 @@ def cmd_intel(args: argparse.Namespace) -> int:
             as_json=as_json,
         )
         return 0
+
+    if subcmd == "harness":
+        repo_root = Path(getattr(args, "repo_root", None) or ".").resolve()
+        active = detect_active_harness(repo_root=repo_root)
+        handoff = active.prepare_mission_handoff(repo_root)
+        mcp_spec = active.mcp_registration_spec(repo_root)
+        hook_spec = active.hook_install_spec(repo_root)
+        _emit(
+            {
+                "command": "harness",
+                "active_harness": active.harness_id,
+                "display_name": active.display_name,
+                "available_harnesses": [a.harness_id for a in list_harness_adapters()],
+                "mission_handoff": handoff.to_dict(),
+                "mcp_registration": mcp_spec.to_dict(),
+                "hook_install": hook_spec.to_dict(),
+            },
+            as_json=as_json,
+        )
+        return 0
+
+    if subcmd == "mind":
+        prompt = _read_prompt(args)
+        cartridge = IndividualCartridge(
+            cartridge_id=str(getattr(args, "cartridge_id", None) or "cli-ephemeral-mind"),
+            specialty=str(getattr(args, "specialty", None) or "general-analysis"),
+            system_prompt=str(
+                getattr(args, "system", None)
+                or "Respond concisely with accurate, verified facts."
+            ),
+            routing_mode="fast" if bool(getattr(args, "fast", False)) else "standard",
+        )
+        spec_kwargs: dict[str, Any] = {
+            "cartridge": cartridge,
+            "max_turns": int(getattr(args, "max_turns", 3) or 3),
+        }
+        model_override = getattr(args, "model", None)
+        if model_override:
+            spec_kwargs["model"] = str(model_override)
+        receipt = run_ephemeral_mind(EphemeralMindSpec(**spec_kwargs), {"prompt": prompt})
+        _emit({"command": "mind", **receipt.to_dict()}, as_json=as_json)
+        return 0 if receipt.ok else 1
+
+    if subcmd == "squad":
+        prompt = _read_prompt(args)
+        inv_cart = IndividualCartridge(
+            cartridge_id="cli-investigator",
+            specialty="focused-investigation",
+            system_prompt="Investigate the prompt and emit concise structured JSON.",
+            routing_mode="fast" if bool(getattr(args, "fast", False)) else "standard",
+        )
+        synth_cart = IndividualCartridge(
+            cartridge_id="cli-synthesizer",
+            specialty="synthesis",
+            system_prompt="Synthesize prior stage outputs into a concise JSON summary.",
+            routing_mode="fast" if bool(getattr(args, "fast", False)) else "standard",
+        )
+        topology = SquadTopology(
+            topology_id="cli-two-stage-squad",
+            name="Investigate -> Synthesize",
+            slots=(
+                SquadMemberSlot(slot_id="investigator-1", role="investigator", cartridge=inv_cart, stage=0),
+                SquadMemberSlot(slot_id="synthesizer-1", role="synthesizer", cartridge=synth_cart, stage=1),
+            ),
+        )
+        runner_kwargs: dict[str, Any] = {}
+        model_override = getattr(args, "model", None)
+        if model_override:
+            runner_kwargs["model"] = str(model_override)
+        result = AutonomicProcessRunner(**runner_kwargs).run(topology, {"prompt": prompt})
+        _emit({"command": "squad", **result.to_dict()}, as_json=as_json)
+        return 0 if result.ok else 1
 
     client = _build_client(args)
     try:
@@ -203,6 +289,31 @@ def register_parser(
     p_probe.add_argument("--live", action="store_true", help="Perform a live OpenRouter API probe.")
     p_probe.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     p_probe.set_defaults(func=cmd_intel, intel_cmd="probe")
+
+    p_harness = sub.add_parser(
+        "harness",
+        help="Detect active portable L0/L1 executive harness and emit mission/MCP/hook specs.",
+    )
+    p_harness.add_argument("--repo-root", default=".", help="Repository root containing .ops/MISSION.json.")
+    p_harness.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    p_harness.set_defaults(func=cmd_intel, intel_cmd="harness")
+
+    p_mind = sub.add_parser(
+        "mind",
+        help="Execute a single zero-history ephemeral micro-mind and dissolve it immediately.",
+    )
+    _add_prompt_args(p_mind)
+    p_mind.add_argument("--cartridge-id", default="cli-ephemeral-mind", help="Cartridge identifier.")
+    p_mind.add_argument("--specialty", default="general-analysis", help="Cartridge specialty label.")
+    p_mind.add_argument("--max-turns", type=int, default=3, help="Maximum bounded turns.")
+    p_mind.set_defaults(func=cmd_intel, intel_cmd="mind")
+
+    p_squad = sub.add_parser(
+        "squad",
+        help="Execute a multi-stage ephemeral micro-mind squad process with autonomic telemetry.",
+    )
+    _add_prompt_args(p_squad)
+    p_squad.set_defaults(func=cmd_intel, intel_cmd="squad")
 
     return p_intel
 

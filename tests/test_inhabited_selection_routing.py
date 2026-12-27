@@ -1,6 +1,7 @@
 """Behavioral tests for Stage-2 Lane S2-3: Unified wire-mesh router & honest bandit credit."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from fractalpus.bus_cells import role_routing_cell, specialist_capsule_cell
+from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
 from fractalpus.jev_features import (
     RoutingFeatureVectorV1,
     compute_action_propensity,
@@ -138,10 +140,24 @@ def test_routing_feature_vector_and_propensity_bounds() -> None:
     rfv1 = extract_routing_feature_vector(task)
     rfv2 = extract_routing_feature_vector(task)
     assert isinstance(rfv1, RoutingFeatureVectorV1)
+    expected_digest = hashlib.sha256(
+        json.dumps(rfv1.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     assert rfv1.feature_hash() == rfv2.feature_hash()
-    assert len(rfv1.feature_hash()) == 64
-    assert len(rfv1.to_topology_vec()) == 5
-    assert len(rfv1.to_context_vector()) == 7
+    assert rfv1.feature_hash() == expected_digest
+    assert rfv1.to_topology_vec() == [
+        rfv1.complexity_score,
+        rfv1.risk_score,
+        rfv1.fan_in_norm,
+        rfv1.fan_out_norm,
+        1.0,
+    ]
+    ctx_vec = rfv1.to_context_vector()
+    assert ctx_vec[0] == rfv1.risk_score
+    assert ctx_vec[1] == rfv1.complexity_score
+    assert ctx_vec[5] == rfv1.budget_headroom_ratio
+    assert ctx_vec[-1] == 1.0
+    assert all(0.0 <= v <= 1.0 for v in ctx_vec)
 
     # Propensity sums to 1.0 across arms and is strictly in (0, 1].
     scores = {"eco": 0.2, "cruise": 0.8, "high": 0.5, "overdrive": 0.1}
@@ -210,7 +226,7 @@ def test_thompson_bandit_and_topology_router_log_unified_vector_and_propensity()
         task_spec=task,
     )
     assert 0.0 < sel_u.propensity <= 1.0
-    assert len(sel_u.feature_hash) == 64
+    assert sel_u.feature_hash == expected_rfv.feature_hash()
 
     topo = route_topology(task)
     # Deterministic argmax policy reports exact propensity 1.0.
@@ -226,29 +242,24 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
     role_routing_cell.reset_dispatch_policy_state()
 
     # 1. Eligible child route uses verified native wire-mesh when available.
-    class _FakeNativeDispatcher:
-        def __init__(self, repo_root: Path, timeout_s: float = 2.0) -> None:
-            self.repo_root = repo_root
-            self.timeout_s = timeout_s
+    def _native_ok(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
+        assert domain == "wire-mesh"
+        assert argv[0] == "route"
+        # Automatic routes must omit --model so Blood selects the model itself.
+        assert "--model" not in argv
+        return SimpleNamespace(
+            used_native=True,
+            value={
+                "topology": "TwoTierLean",
+                "selected_model": "gemini-helium-low",
+                "tier": "L2",
+                "gear": "cruise",
+            },
+            reason="ok",
+            binary_sha256="abc123",
+        )
 
-        def dispatch(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
-            assert domain == "wire-mesh"
-            assert argv[0] == "route"
-            # Automatic routes must omit --model so Blood selects the model itself.
-            assert "--model" not in argv
-            return SimpleNamespace(
-                used_native=True,
-                value={
-                    "topology": "TwoTierLean",
-                    "selected_model": "gemini-helium-low",
-                    "tier": "L2",
-                    "gear": "cruise",
-                },
-                reason="ok",
-                binary_sha256="abc123",
-            )
-
-    monkeypatch.setattr(role_routing_cell, "_NativeHotPathDispatcher", _FakeNativeDispatcher)
+    monkeypatch.setattr(NativeHotPathDispatcher, "dispatch", _native_ok)
     model_native = role_routing_cell.route_model_for_role(
         "l2",
         "builder",
@@ -265,26 +276,23 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
     assert sr_native["binary_sha256"] == "abc123"
     assert sr_native["topology"] == "TwoTierLean"
     assert 0.0 < sr_native["propensity"] <= 1.0
-    assert len(sr_native["feature_hash"]) == 64
+    assert sr_native["feature_hash"] == dp_native["feature_hash"]
+    assert int(sr_native["feature_hash"], 16) >= 0
 
     # 2. If native wire-mesh returns a banned/child-disallowed model, fail closed to Python!
-    class _BadNativeDispatcher:
-        def __init__(self, repo_root: Path, timeout_s: float = 2.0) -> None:
-            pass
-
-        def dispatch(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
-            return SimpleNamespace(
-                used_native=True,
-                value={
-                    "topology": "TwoTierLean",
-                    "selected_model": "gemini-4-carbon-high",
-                },
-                reason="ok",
-                binary_sha256="bad000",
-            )
+    def _native_bad_model(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
+        return SimpleNamespace(
+            used_native=True,
+            value={
+                "topology": "TwoTierLean",
+                "selected_model": "gemini-4-carbon-high",
+            },
+            reason="ok",
+            binary_sha256="bad000",
+        )
 
     role_routing_cell.reset_dispatch_policy_state()
-    monkeypatch.setattr(role_routing_cell, "_NativeHotPathDispatcher", _BadNativeDispatcher)
+    monkeypatch.setattr(NativeHotPathDispatcher, "dispatch", _native_bad_model)
     model_safe = role_routing_cell.route_model_for_role(
         "l2",
         "builder",
@@ -346,7 +354,8 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
     assert dp_pin["selection_receipt"]["propensity"] == 1.0
 
     # 5. Python fallback mirrors Blood high-risk gate (single-subsystem R3 -> Heterogeneous4Tier).
-    monkeypatch.setattr(role_routing_cell, "_NativeHotPathDispatcher", None)
+    monkeypatch.undo()
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
     fb_high_risk = role_routing_cell._dispatch_wire_mesh_route(
         norm_lvl="l2",
         gear="cruise",
@@ -454,24 +463,10 @@ def test_selection_receipt_stamped_into_pcp_card_without_cross_lane_bleed(tmp_pa
     assert diff_model["feature_hash"] != "b" * 64
 
     # Rejected overlay render fallback must clear overlay_id in selection_receipt.
-    def _fake_render_fail_overlay(*, card, card_source, workspace_root, overlay=None):
-        if overlay is not None:
-            raise ValueError("overlay rejected")
-        return {"prompt_sha256": "c" * 64}
-
-    fake_pcp = SimpleNamespace(render_pcp=_fake_render_fail_overlay)
-    orig_ob_attr = specialist_capsule_cell._ob_attr
-
-    def _fake_ob_attr(name: str, default=None):
-        if name == "pcp_engine":
-            return fake_pcp
-        return orig_ob_attr(name, default)
-
-    with patch.object(specialist_capsule_cell, "_ob_attr", _fake_ob_attr):
-        res_hashes = specialist_capsule_cell._render_launch_pcp_hashes(
-            card={"level": "l2", "role": "builder", "model": "gemini-helium-low"},
-            overlay={"overlay_id": "ov-rejected", "instructions": "bad"},
-        )
-    assert res_hashes["prompt_sha256"] == "c" * 64
+    res_hashes = specialist_capsule_cell._render_launch_pcp_hashes(
+        card={"level": "l2", "role": "builder", "model": "gemini-helium-low"},
+        overlay={"overlay_id": "ov-rejected", "role": "invalid_role", "instructions": "bad"},
+    )
+    assert res_hashes["prompt_sha256"]
     assert "overlay_receipt_sha256" not in res_hashes
     assert res_hashes["selection_receipt"]["overlay_id"] == ""

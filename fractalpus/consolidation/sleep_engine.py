@@ -21,6 +21,7 @@ import dataclasses
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import uuid
 
 from fractalpus.arena.singularity_arena import (
     EXIT_REGRESSION,
@@ -3329,10 +3331,91 @@ def _emit_post_wave_scorecard(
         return {"status": "error", "written": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _stamp_octopus_cycle_ledger_elapsed_ms(
+    repo_path: Path,
+    *,
+    execution_id: str,
+    elapsed_ms: float,
+    wave_id: str | None = None,
+) -> None:
+    """Backfill positive wall-clock ``elapsed_ms`` on rows emitted by *execution_id*.
+
+    ``octopus_brain.ledger.record_organ_result`` omits ``detail.elapsed_ms``; stamping
+    the measured cycle wall-clock duration on rows belonging to this exact ``execution_id``
+    keeps ``.ops/capability_ledger.jsonl`` compliant with post-wave ``close-wave``
+    invariants without mutating unrelated historical rows.
+    """
+    ledger_path = repo_path / ".ops" / "capability_ledger.jsonl"
+    if not ledger_path.is_file():
+        return
+    try:
+        raw_lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    changed = False
+    updated_lines: list[str] = []
+    safe_elapsed = max(0.001, round(float(elapsed_ms), 3))
+    clean_wave = str(wave_id or "").strip()
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            updated_lines.append(line)
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            updated_lines.append(line)
+            continue
+        if isinstance(row, dict) and row.get("execution_id") == execution_id:
+            detail = row.get("detail")
+            if not isinstance(detail, dict):
+                detail = {}
+                row["detail"] = detail
+            raw_el = detail.get("elapsed_ms")
+            needs_el = True
+            if isinstance(raw_el, (int, float)) and not isinstance(raw_el, bool) and float(raw_el) > 0.0:
+                needs_el = False
+            if needs_el:
+                detail["elapsed_ms"] = safe_elapsed
+                changed = True
+            if clean_wave and not str(row.get("wave_id") or "").strip():
+                row["wave_id"] = clean_wave
+                if not str(detail.get("wave_id") or "").strip():
+                    detail["wave_id"] = clean_wave
+                changed = True
+            updated_lines.append(json.dumps(row, sort_keys=True))
+        else:
+            updated_lines.append(line)
+    if not changed:
+        return
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=ledger_path.parent,
+            prefix=f".{ledger_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write("\n".join(updated_lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, ledger_path)
+    except OSError:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def _run_bounded_octopus_cycle(
     repo_path: Path,
     *,
     timeout_s: float,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Run ``octopus_brain.cycle.run_self_tooling_cycle()`` bounded & fail-open."""
     try:
@@ -3342,11 +3425,21 @@ def _run_bounded_octopus_cycle(
 
     box: dict[str, Any] = {}
     done = threading.Event()
+    exec_id = f"sleep-{uuid.uuid4().hex[:12]}"
+    call_kwargs: dict[str, Any] = {"min_observation_waves": 2}
+    try:
+        params = inspect.signature(run_self_tooling_cycle).parameters
+        if "execution_id" in params:
+            call_kwargs["execution_id"] = exec_id
+        if wave_id and "wave_id" in params:
+            call_kwargs["wave_id"] = str(wave_id)
+    except (TypeError, ValueError):
+        pass
     t0 = time.perf_counter()
 
     def _target() -> None:
         try:
-            box["report"] = run_self_tooling_cycle(repo_path, min_observation_waves=2)
+            box["report"] = run_self_tooling_cycle(repo_path, **call_kwargs)
         except Exception as exc:
             box["error"] = f"{type(exc).__name__}: {exc}"
         finally:
@@ -3355,7 +3448,14 @@ def _run_bounded_octopus_cycle(
     worker = threading.Thread(target=_target, name="sleep-octopus-cycle", daemon=True)
     worker.start()
     finished = done.wait(timeout=max(0.1, float(timeout_s)))
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 2))
+    if finished:
+        _stamp_octopus_cycle_ledger_elapsed_ms(
+            repo_path,
+            execution_id=exec_id,
+            elapsed_ms=elapsed_ms,
+            wave_id=wave_id,
+        )
     if not finished:
         return {
             "status": "timeout",
@@ -3370,7 +3470,7 @@ def _run_bounded_octopus_cycle(
         "status": "ok",
         "ran": True,
         "elapsed_ms": elapsed_ms,
-        "execution_id": report.get("execution_id") if isinstance(report, Mapping) else None,
+        "execution_id": report.get("execution_id") if isinstance(report, Mapping) else exec_id,
         "promoted_count": len(report.get("promoted") or []) if isinstance(report, Mapping) else 0,
     }
 
@@ -3557,7 +3657,7 @@ def run_post_wave_consolidation(
         if persist and enable_octopus_cycle and rem_octo > 0.5:
             if ops_path.resolve() == (repo_path / ".ops").resolve():
                 octopus_cycle_receipt = _run_bounded_octopus_cycle(
-                    repo_path, timeout_s=min(10.0, rem_octo)
+                    repo_path, timeout_s=min(10.0, rem_octo), wave_id=str(wave_id)
                 )
             else:
                 octopus_cycle_receipt = {

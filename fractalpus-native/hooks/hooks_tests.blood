@@ -426,6 +426,55 @@ test "integration: --version and empty payload via run_cli" {
     }
 }
 
+test "integration: isolation-canary checks the native policy and rejects invalid flags" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc = run_cli_args(["isolation-canary", "--strict", "--json"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let .Some(parsed) = parse_json_opt(out) else { assert false; return }
+        assert bb1_parse_bool_field(out, "isolated") is .Some(true)
+        let .Some(viols) = parsed.get_view_str("violations") else { assert false; return }
+        assert viols.is_array()
+        assert viols.len() == 0
+        let .Some(probes) = parsed.get_view_str("probes") else { assert false; return }
+        assert probes.is_array()
+        assert probes.len() == 5
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc = run_cli_args(["isolation-canary", "--plugin-root", "/nonexistent_plugin_root", "--strict", "--json"])
+        assert rc == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert bb1_parse_bool_field(out, "ok") is .Some(false)
+        assert bb1_parse_bool_field(out, "isolated") is .Some(false)
+    }
+    provide { std.sys.Random.Fixed } {
+        let broken_cfg = default_safety_config()
+        broken_cfg.block_inline_secrets = false
+        let res = evaluate_isolation_canary(broken_cfg)
+        assert res.benign_allow_ok
+        assert res.secret_block_ok
+        assert !res.inline_secret_block_ok
+        assert !res.ok
+        assert !res.healthy
+        let json_out = format_isolation_canary_json(res)
+        assert json_out == "{\"ok\":false,\"healthy\":false,\"benign_allow_ok\":true,\"secret_block_ok\":true,\"inline_secret_block_ok\":false}"
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc = run_cli_args(["isolation-canary", "--bad"])
+        assert rc == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.trim() == "{\"ok\":false,\"error\":\"unknown isolation-canary flag\"}"
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\".env.secret.canary\"}}")
+        let rc = run_cli_args(["pre-tool-use"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"decision\":\"deny\"")
+        assert out.contains(".env")
+    }
+}
+
 test "integration: safety antigravity codex malformed custom config and cul kill switch" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force origin feat/a\"}}}")
@@ -494,6 +543,176 @@ test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain
         assert rc == 0
         assert out.contains("\"decision\":\"allow\"")
         assert out.contains("wake up now")
+    }
+}
+
+test "inbox refuses traversal and contended queue mutations" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_hook_inbox")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let path = join_path(base, "l0.jsonl")
+        let sentinel = join_path(base, ".l0.jsonl.lock")
+        let double_lock = join_path(base, ".l0.jsonl.lock.lock")
+        let raw_lock = join_path(base, "l0.jsonl.lock")
+        std.sys.write_text(path, "keep\n")?
+        assert !append_line_to_file("${base}/nested/../l0.jsonl", "unexpected")
+        let maybe_lock = std.sys.Fs.try_lock_path(path, .Exclusive)?
+        let .Some(lock) = move maybe_lock else { assert false; return }
+        defer std.sys.Fs.Lock.release(move lock)
+        assert std.sys.Fs.exists(sentinel)?
+        assert !std.sys.Fs.exists(double_lock)?
+        assert !std.sys.Fs.exists(raw_lock)?
+        assert !append_line_to_file(path, "unexpected")
+        assert std.sys.Fs.read_text(path)? == "keep\n"
+    }
+}
+
+test "integration: logical L0 role resolves l0.jsonl and V1 message envelopes under shared sentinel lock" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text(
+            "/repo/.ops/bus_directory.json",
+            "{\"entries\":{\"@l0\":{\"conversation_id\":\"cid-l0-active\",\"level\":\"L0\",\"role\":\"l0\",\"slot\":\"l0\"}}}",
+        )?
+        let v1_msg = "{\"idempotency_key\":\"v1-1\",\"envelope\":{\"kind\":\"BLOCKED\",\"priority\":\"URGENT\",\"sender_cid\":\"cid-w1\",\"message\":\"v1-message-body\"}}\n"
+        let wd_msg = "{\"idempotency_key\":\"wd-1\",\"envelope\":{\"kind\":\"HOOK_WATCHDOG_ROLLBACK\",\"priority\":\"URGENT\",\"from\":\"hook_watchdog\",\"body\":\"watchdog-body\"}}\n"
+        std.sys.write_text("/repo/.ops/bus_inbox/cid-l0-active.jsonl", v1_msg)?
+        std.sys.write_text("/repo/.ops/bus_inbox/l0.jsonl", wd_msg)?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-l0-active\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}")
+        let rc = run_cli_args(["pre-tool-use"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("v1-message-body")
+        assert out.contains("watchdog-body")
+        assert !fs_exists("/repo/.ops/bus_inbox/cid-l0-active.jsonl")
+        assert !fs_exists("/repo/.ops/bus_inbox/l0.jsonl")
+    }
+}
+
+test "integration: burst urgent alerts overflow without loss across multiple drains" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/cid-burst.jsonl"
+        let filler = std.bytes.Bytes.with_capacity(800)
+        loop (i: u64 = 0) {
+            if i >= 800 { break }
+            filler.push_byte(120)
+            continue(i + 1)
+        }
+        let pad = filler.to_str() ?? ""
+        let m1 = "{\"idempotency_key\":\"b1\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_ONE $pad\"}\n"
+        let m2 = "{\"idempotency_key\":\"b2\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_TWO $pad\"}\n"
+        let m3 = "{\"idempotency_key\":\"b3\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_THREE $pad\"}\n"
+        let m4 = "{\"idempotency_key\":\"b4\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_FOUR $pad\"}\n"
+        let norm = "{\"idempotency_key\":\"n1\",\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"message\":\"keep-normal\"}\n"
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(m1)
+        raw.push_str(m2)
+        raw.push_str(m3)
+        raw.push_str(m4)
+        raw.push_str(norm)
+        std.sys.write_text(path, raw.to_str() ?? "")?
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-burst\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}")
+        let rc1 = run_cli_args(["pre-tool-use"])
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc1 == 0
+        assert out1.contains("ALERT_ONE")
+        assert out1.contains("ALERT_TWO")
+        assert !out1.contains("ALERT_THREE")
+        assert !out1.contains("ALERT_FOUR")
+        let rem1 = std.sys.Fs.read_text(path)?
+        assert rem1.contains("ALERT_THREE")
+        assert rem1.contains("ALERT_FOUR")
+        assert rem1.contains("keep-normal")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/cid-burst.jsonl"
+        let filler = std.bytes.Bytes.with_capacity(800)
+        loop (i: u64 = 0) {
+            if i >= 800 { break }
+            filler.push_byte(120)
+            continue(i + 1)
+        }
+        let pad = filler.to_str() ?? ""
+        let m1 = "{\"idempotency_key\":\"b1\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_ONE $pad\"}\n"
+        let m2 = "{\"idempotency_key\":\"b2\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_TWO $pad\"}\n"
+        let m3 = "{\"idempotency_key\":\"b3\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"ALERT_THREE $pad\"}\n"
+        let norm = "{\"idempotency_key\":\"n1\",\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"message\":\"keep-normal\"}\n"
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(m1)
+        raw.push_str(m2)
+        raw.push_str(m3)
+        raw.push_str(norm)
+        std.sys.write_text(path, raw.to_str() ?? "")?
+
+        // First drain delivers b1 + b2, retains b3 + normal
+        let ev = make_cmd_event("run_command", "git status")
+        ev.cwd = "/repo"
+        ev.conversation_id = "cid-burst"
+        let d1 = drain_urgent_inbox(ev)
+        assert d1.contains("ALERT_ONE")
+        assert d1.contains("ALERT_TWO")
+        assert !d1.contains("ALERT_THREE")
+        assert d1.len() <= 2432
+        // Second drain delivers b3, retains normal
+        let d2 = drain_urgent_inbox(ev)
+        assert d2.contains("ALERT_THREE")
+        assert !d2.contains("ALERT_ONE")
+        assert !d2.contains("ALERT_TWO")
+        assert std.sys.Fs.read_text(path)? == norm
+    }
+
+    provide { std.sys.Random.Fixed, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/cid-huge.jsonl"
+        let big = std.bytes.Bytes.with_capacity(3000)
+        loop (i: u64 = 0) {
+            if i >= 3000 { break }
+            big.push_byte(121)
+            continue(i + 1)
+        }
+        let bstr = big.to_str() ?? ""
+        let m1 = "{\"idempotency_key\":\"h1\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"HUGE_HEAD $bstr\"}\n"
+        let m2 = "{\"idempotency_key\":\"h2\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"AFTER_HUGE\"}\n"
+        std.sys.write_text(path, std.text.concat(m1, m2))?
+
+        let ev = make_cmd_event("run_command", "git status")
+        ev.cwd = "/repo"
+        ev.conversation_id = "cid-huge"
+        // Under origin/main BB-1's whole-record-first budget contract, drain 1 delivers
+        // in-budget AFTER_HUGE without head-of-line blocking and retains HUGE_HEAD intact;
+        // drain 2 then delivers HUGE_HEAD truncated to budget and removes the empty spool.
+        let d1 = drain_urgent_inbox(ev)
+        assert d1.contains("AFTER_HUGE")
+        assert !d1.contains("HUGE_HEAD")
+        assert d1.len() <= 2432
+        assert std.sys.Fs.read_text(path)? == m1
+        let d2 = drain_urgent_inbox(ev)
+        assert d2.contains("HUGE_HEAD")
+        assert !d2.contains("AFTER_HUGE")
+        assert d2.len() <= 2432
+        assert !fs_exists(path)
+    }
+}
+
+test "integration: watchdog alerts drain through native pre-tool-use and preserve pending normal mail" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/l0.jsonl"
+        let normal = "{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"keep\"}\n"
+        let alert = "{\"recipient_key\":\"@l0\",\"idempotency_key\":\"w1\",\"envelope\":{\"to\":\"@l0\",\"from\":\"hook_watchdog\",\"kind\":\"HOOK_WATCHDOG_ROLLBACK\",\"priority\":\"URGENT\",\"body\":\"rollback_failed:empty\"}}\n"
+        std.sys.write_text(path, std.text.concat(normal, alert))?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"l0\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}")
+        let rc = run_cli_args(["pre-tool-use"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("HOOK_WATCHDOG_ROLLBACK")
+        assert out.contains("rollback_failed:empty")
+        assert std.sys.Fs.read_text(path)? == normal
     }
 }
 

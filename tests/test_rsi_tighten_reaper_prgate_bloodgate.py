@@ -754,6 +754,7 @@ def test_both_reapers_defer_on_git_errors_and_recheck_after_probe(
         ("status", "transcript"), ("status", "resumed"),
     ):
         lane.live = "IDLE"
+        os.utime(lane.transcript, (lane.now - 7500, lane.now - 7500))
         probes.clear()
         lane.sweep()
         assert probes and not lane.archived

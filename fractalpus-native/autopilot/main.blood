@@ -1,8 +1,30 @@
 namespace autopilot
 
+@derive(Eq, Show, std.Json)
+priv struct WatchRemoveReceipt {
+    pub ok: bool,
+    pub removed: bool,
+    pub id: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CliErrorReceipt {
+    pub ok: bool,
+    pub error: str,
+}
+
 priv fn parse_i64_arg(s: str, fallback: i64) -> i64 {
     try {
         std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
     } catch {
         std.Malformed { .. } => fallback,
         std.Overflow { .. } => fallback,
@@ -28,9 +50,116 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+priv fn write_cli_error(err_code: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.json.encode(CliErrorReceipt {
+        ok: false,
+        error: err_code.clone(),
+    }))
+}
+
+// Forward service configuration to the detached serve process.
+priv fn parse_start_args(args: [str]) -> Option<BreakawayStartConfig> {
+    let binary_path: str = ""
+    let db_path: str = ""
+    let lock_path: str = ""
+    let port: u16 = 0
+    let ready_file: str = ""
+    let shifts_dir: str = ""
+    let inbox_dir: str = ""
+    let cwd: str = ""
+    let extra_args: Vec<str> = []
+    let has_hook_binary = false
+    let has_watchdog_dirs = false
+    let has_subscriptions = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 < args.len() {
+            let val = args[i + 1]
+            if flag == "--binary" {
+                binary_path = val.clone()
+                i += 2
+                continue
+            } else if flag == "--db" {
+                db_path = val.clone()
+                i += 2
+                continue
+            } else if flag == "--lock" {
+                lock_path = val.clone()
+                i += 2
+                continue
+            } else if flag == "--port" {
+                port = parse_u16_arg(val, port)
+                i += 2
+                continue
+            } else if flag == "--ready-file" {
+                ready_file = val.clone()
+                i += 2
+                continue
+            } else if flag == "--shifts-dir" {
+                shifts_dir = val.clone()
+                i += 2
+                continue
+            } else if flag == "--inbox-dir" {
+                inbox_dir = val.clone()
+                i += 2
+                continue
+            } else if flag == "--cwd" {
+                cwd = val.clone()
+                i += 2
+                continue
+            } else if flag == "--subscriptions" || flag == "--ci-base-interval-sec"
+                || flag == "--ci-max-interval-sec" || flag == "--binary-path"
+                || flag == "--live-dir" || flag == "--prev-dir" || flag == "--l0-inbox-dir"
+                || flag == "--watchdog-interval-sec" || flag == "--repo-path"
+                || flag == "--worktree-path" || flag == "--blood-bin" || flag == "--min-free-bytes"
+                || flag == "--inbox-ttl-sec" || flag == "--blood-cache-max-gb"
+                || flag == "--reaper-interval-sec" || flag == "--heartbeat-interval-sec"
+                || flag == "--red-zone-interval-sec" || flag == "--nudge-sec"
+                || flag == "--rescue-sec" || flag == "--default-budget" || flag == "--state-file" {
+                if flag == "--binary-path" { has_hook_binary = !val.is_empty() }
+                if flag == "--live-dir" || flag == "--prev-dir" || flag == "--l0-inbox-dir" {
+                    has_watchdog_dirs = true
+                }
+                if flag == "--subscriptions" { has_subscriptions = !val.is_empty() }
+                extra_args.push(flag.clone())
+                extra_args.push(val.clone())
+                i += 2
+                continue
+            }
+        }
+        return .None
+    }
+
+    if binary_path.is_empty() || db_path.is_empty() || lock_path.is_empty() {
+        return .None
+    }
+
+    // The standalone daemon cannot dispatch hooks. Never probe it implicitly.
+    if (has_watchdog_dirs && !has_hook_binary) || (has_subscriptions && inbox_dir.is_empty()) {
+        return .None
+    }
+    .Some(BreakawayStartConfig {
+        binary_path: binary_path,
+        db_path: db_path,
+        lock_path: lock_path,
+        port: port,
+        ready_file: ready_file,
+        shifts_dir: shifts_dir,
+        inbox_dir: inbox_dir,
+        cwd: cwd,
+        extra_args,
+    })
+}
+
+priv fn start_exit_code(receipt: StartReceipt) -> u8 {
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
     if args.len() == 0 {
-        std.sys.Stdio.eprintln("usage: fractalpus-autopilot <serve|scan|version> [options]")
+        write_cli_error("missing_subcommand")
         return 2
     }
 
@@ -84,7 +213,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         }
 
         if shifts_dir.is_empty() || inbox_dir.is_empty() {
-            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"missing_required_scan_args\"}")
+            write_cli_error("missing_required_scan_args")
             return 2
         }
 
@@ -92,7 +221,56 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"scan_failed\"}")
+                write_cli_error("scan_failed")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0
+    }
+
+    if cmd == "red-scan" {
+        let shifts_dir: str = ""
+        let inbox_dir: str = ""
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+        let state_file: str = ""
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                } else if flag == "--state-file" {
+                    state_file = val.clone()
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if shifts_dir.is_empty() || inbox_dir.is_empty() {
+            write_cli_error("missing_required_red_scan_args")
+            return 2
+        }
+
+        let receipt = try {
+            scan_red_zone_alerts(shifts_dir, inbox_dir, now_sec, state_file)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_cli_error("red_scan_failed")
                 return 1
             },
         }
@@ -163,7 +341,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         }
 
         if db_path.is_empty() || lock_path.is_empty() {
-            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"missing_required_serve_args\"}")
+            write_cli_error("missing_required_serve_args")
             return 2
         }
 
@@ -179,14 +357,447 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             default_budget: default_budget,
             state_file: state_file,
         }
-        return run_rpc_server(cfg)
+
+        let svc = default_service_config(cfg)
+        let j: u64 = 1
+        while j < args.len() {
+            let flag = args[j]
+            if j + 1 < args.len() {
+                let val = args[j + 1]
+                if flag == "--binary-path" {
+                    svc.binary_path = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--live-dir" {
+                    svc.live_dir = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--prev-dir" {
+                    svc.prev_known_good_dir = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--l0-inbox-dir" {
+                    svc.l0_inbox_dir = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--watchdog-interval-sec" {
+                    svc.watchdog_interval_sec = parse_i64_arg(val, svc.watchdog_interval_sec)
+                    j += 2
+                    continue
+                } else if flag == "--subscriptions" {
+                    svc.subscriptions_path = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--ci-base-interval-sec" {
+                    svc.ci_base_interval_sec = parse_i64_arg(val, svc.ci_base_interval_sec)
+                    j += 2
+                    continue
+                } else if flag == "--ci-max-interval-sec" {
+                    svc.ci_max_interval_sec = parse_i64_arg(val, svc.ci_max_interval_sec)
+                    j += 2
+                    continue
+                } else if flag == "--repo-path" {
+                    svc.repo_path = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--worktree-path" {
+                    svc.worktree_path = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--blood-bin" {
+                    svc.blood_bin = val.clone()
+                    j += 2
+                    continue
+                } else if flag == "--min-free-bytes" {
+                    svc.min_free_bytes_threshold = parse_u64_arg(val, svc.min_free_bytes_threshold)
+                    j += 2
+                    continue
+                } else if flag == "--inbox-ttl-sec" {
+                    svc.inbox_ttl_sec = parse_i64_arg(val, svc.inbox_ttl_sec)
+                    j += 2
+                    continue
+                } else if flag == "--blood-cache-max-gb" {
+                    svc.blood_cache_max_gb = parse_u64_arg(val, svc.blood_cache_max_gb)
+                    j += 2
+                    continue
+                } else if flag == "--reaper-interval-sec" {
+                    svc.reaper_interval_sec = parse_i64_arg(val, svc.reaper_interval_sec)
+                    j += 2
+                    continue
+                } else if flag == "--heartbeat-interval-sec" {
+                    svc.heartbeat_interval_sec = parse_i64_arg(val, svc.heartbeat_interval_sec)
+                    j += 2
+                    continue
+                } else if flag == "--red-zone-interval-sec" {
+                    svc.red_zone_interval_sec = parse_i64_arg(val, svc.red_zone_interval_sec)
+                    j += 2
+                    continue
+                }
+            }
+            j += 1
+        }
+
+        if (!svc.live_dir.is_empty() || !svc.prev_known_good_dir.is_empty() || !svc.l0_inbox_dir.is_empty())
+            && (svc.binary_path.is_empty() || svc.live_dir.is_empty() || svc.prev_known_good_dir.is_empty() || svc.l0_inbox_dir.is_empty()) {
+            write_cli_error("incomplete_watchdog_configuration")
+            return 2
+        }
+        if !svc.subscriptions_path.is_empty() && svc.base.inbox_dir.is_empty() {
+            write_cli_error("missing_watcher_inbox")
+            return 2
+        }
+        return run_rpc_server_with_services(svc)
     }
 
-    std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
+    if cmd == "start" {
+        let .Some(cfg) = parse_start_args(args.view_of()) else {
+            write_cli_error("missing_required_start_args")
+            return 2
+        }
+        let receipt = try {
+            provide { DetachedProcess.Host } {
+                start_breakaway_daemon(cfg)?
+            }
+        } catch {
+            e => {
+                write_cli_error("start_failed: $e")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return start_exit_code(receipt)
+    }
+
+    if cmd == "watch-pr" {
+        let subs_path: str = ""
+        let pr: str = ""
+        let notify: str = ""
+        let repo: str = ""
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--subscriptions" {
+                    subs_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--pr" {
+                    pr = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--notify" {
+                    notify = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--repo" {
+                    repo = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if subs_path.is_empty() || pr.is_empty() || notify.is_empty() || repo.is_empty() {
+            write_cli_error("missing_required_watch_pr_args")
+            return 2
+        }
+
+        let sub = try {
+            watch_register_pr(subs_path, pr, notify, repo, now_sec)?
+        } catch {
+            e => {
+                write_cli_error("watch_pr_failed: $e")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(sub))
+        return 0
+    }
+
+    if cmd == "watch-release" {
+        let subs_path: str = ""
+        let tag: str = ""
+        let notify: str = ""
+        let repo: str = ""
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--subscriptions" {
+                    subs_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--tag" {
+                    tag = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--notify" {
+                    notify = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--repo" {
+                    repo = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if subs_path.is_empty() || tag.is_empty() || notify.is_empty() || repo.is_empty() {
+            write_cli_error("missing_required_watch_release_args")
+            return 2
+        }
+
+        let sub = try {
+            watch_register_release(subs_path, tag, notify, repo, now_sec)?
+        } catch {
+            e => {
+                write_cli_error("watch_release_failed: $e")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(sub))
+        return 0
+    }
+
+    if cmd == "watch-remove" {
+        let subs_path: str = ""
+        let id: str = ""
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--subscriptions" {
+                    subs_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--id" {
+                    id = val.clone()
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if subs_path.is_empty() || id.is_empty() {
+            write_cli_error("missing_required_watch_remove_args")
+            return 2
+        }
+
+        let removed = try {
+            watch_remove(subs_path, id)?
+        } catch {
+            e => {
+                write_cli_error("watch_remove_failed: $e")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(WatchRemoveReceipt {
+            ok: true,
+            removed: removed,
+            id: id,
+        }))
+        return 0
+    }
+
+    if cmd == "watchdog-tick" {
+        let binary_path: str = ""
+        let live_dir: str = ""
+        let prev_dir: str = ""
+        let l0_inbox_dir: str = ""
+        let interval_sec: i64 = 60
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--binary-path" {
+                    binary_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--live-dir" {
+                    live_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--prev-dir" {
+                    prev_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--l0-inbox-dir" {
+                    l0_inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--interval-sec" {
+                    interval_sec = parse_i64_arg(val, interval_sec)
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if binary_path.is_empty() || live_dir.is_empty() || prev_dir.is_empty() || l0_inbox_dir.is_empty() {
+            write_cli_error("missing_required_watchdog_tick_args")
+            return 2
+        }
+
+        let wcfg = WatchdogConfig {
+            binary_path: binary_path,
+            live_dir: live_dir,
+            prev_known_good_dir: prev_dir,
+            l0_inbox_dir: l0_inbox_dir,
+            interval_sec: interval_sec,
+        }
+
+        let receipt = try {
+            provide { HookCanaryRunner.Host } {
+                run_hook_watchdog_tick(wcfg, now_sec)?
+            }
+        } catch {
+            e => {
+                write_cli_error("watchdog_tick_failed: $e")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "reaper-tick" {
+        let repo_path: str = ""
+        let worktree_path: str = ""
+        let inbox_dir: str = ""
+        let blood_bin: str = "blood"
+        let min_free_bytes: u64 = 10_737_418_240u64
+        let inbox_ttl_sec: i64 = 86400
+        let blood_cache_max_gb: u64 = 4u64
+        let db_path: str = ""
+        let default_budget: i64 = 1_000_000
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--repo-path" {
+                    repo_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--worktree-path" {
+                    worktree_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--blood-bin" {
+                    blood_bin = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--min-free-bytes" {
+                    min_free_bytes = parse_u64_arg(val, min_free_bytes)
+                    i += 2
+                    continue
+                } else if flag == "--inbox-ttl-sec" {
+                    inbox_ttl_sec = parse_i64_arg(val, inbox_ttl_sec)
+                    i += 2
+                    continue
+                } else if flag == "--blood-cache-max-gb" {
+                    blood_cache_max_gb = parse_u64_arg(val, blood_cache_max_gb)
+                    i += 2
+                    continue
+                } else if flag == "--db" {
+                    db_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--default-budget" {
+                    default_budget = parse_i64_arg(val, default_budget)
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if repo_path.is_empty() {
+            write_cli_error("missing_required_reaper_tick_args")
+            return 2
+        }
+
+        let rcfg = DiskReaperConfig {
+            repo_path: repo_path,
+            worktree_path: worktree_path,
+            inbox_dir: inbox_dir,
+            blood_bin: blood_bin,
+            min_free_bytes_threshold: min_free_bytes,
+            inbox_ttl_sec: inbox_ttl_sec,
+            blood_cache_max_gb: blood_cache_max_gb,
+        }
+
+        let receipt = if !db_path.is_empty() {
+            let engine = try {
+                ledger_open(db_path, default_budget)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_cli_error("ledger_open_failed")
+                    return 1
+                },
+                e => {
+                    write_cli_error("ledger_open_failed: $e")
+                    return 1
+                },
+            }
+            defer ledger_close(move engine)
+
+            provide { DiskSpace.Host, ReaperRunner.Host } {
+                run_disk_reaper_tick(rcfg, mut engine, now_sec)
+            }
+        } else {
+            provide { DiskSpace.Host, ReaperRunner.Host } {
+                run_disk_reaper_fs_only(rcfg, now_sec)
+            }
+        }
+
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 1u8 }
+    }
+
+    write_cli_error("unknown_subcommand")
     2
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
     let owned: Vec<str> = []
     for i in 0u64..args.len() {
         owned.push(args[i].clone())
@@ -195,8 +806,12 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
         let args = std.os.args()
+        // The detached argv also supports the unified binary's subcommand prefix.
+        if args.len() > 0u64 && args[0] == "autopilot" {
+            return run_cli_args(args.view_of()[1..args.len()])
+        }
         run_cli(args)
     }
 }

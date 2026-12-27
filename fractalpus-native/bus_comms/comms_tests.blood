@@ -355,6 +355,91 @@ test "directory CRUD and rebind_logical_role" {
     }
 }
 
+test "same-CID register_entry preserves rebound_at_utc for rotation grace window" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        let _ = bus_comms.directory.register_entry(
+            "@l0", "cid-old",
+            bus_comms.directory.EntryMeta {
+                slot: "l0-slot", role: "l0", level: "L0", parent_cid: "",
+                owned_globs: ["src/**"], topics: [],
+            },
+            ops,
+        )?
+        let rebound = bus_comms.directory.rebind_logical_role(
+            bus_comms.directory.RebindArgs { role_key: "@l0", new_cid: "cid-new", old_cid: "cid-old" },
+            ops,
+        )?
+        let rebound_ts = match rebound {
+            bus_comms.envelope.JsonVal.Obj(m) => bus_comms.envelope.json_get_str(m, "rebound_at_utc"),
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert !rebound_ts.is_empty()
+
+        // Write a distinct past rebound_at_utc (e.g. 899s before now) to prove refresh preserves the exact stored timestamp.
+        let dir_val = bus_comms.directory.load_directory(ops)?
+        let dir_map = match dir_val {
+            bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+            _ => { assert false; return },
+        }
+        let entries = bus_comms.envelope.json_get_obj(dir_map, "entries")?
+        let entry_obj = bus_comms.envelope.json_get_obj(entries, "@l0")?
+        entry_obj.insert("rebound_at_utc", bus_comms.envelope.JsonVal.Str("2026-12-26T18:20:00Z"))
+        entries.insert("@l0", bus_comms.envelope.JsonVal.Obj(move entry_obj))
+        dir_map.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+        write_text_file(std.path.join(ops, "bus_directory.json"), bus_comms.envelope.to_pretty_json(bus_comms.envelope.JsonVal.Obj(move dir_map)))?
+
+        // Same-CID registration refresh MUST preserve rebound_at_utc!
+        let refreshed = bus_comms.directory.register_entry(
+            "@l0", "cid-new",
+            bus_comms.directory.EntryMeta {
+                slot: "l0-slot-v2", role: "l0", level: "L0", parent_cid: "",
+                owned_globs: ["src/**"], topics: ["#alerts"],
+            },
+            ops,
+        )?
+        match refreshed {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "conversation_id") == "cid-new"
+                assert bus_comms.envelope.json_get_str(m, "slot") == "l0-slot-v2"
+                assert bus_comms.envelope.json_get_str(m, "rebound_at_utc") == "2026-12-26T18:20:00Z"
+            },
+            _ => assert false,
+        }
+
+        // Verify persisted directory also retains rebound_at_utc across reload.
+        let reloaded = bus_comms.directory.load_directory(ops)?
+        match reloaded {
+            bus_comms.envelope.JsonVal.Obj(dm) => {
+                let re_entries = bus_comms.envelope.json_get_obj(dm, "entries")?
+                let re_l0 = bus_comms.envelope.json_get_obj(re_entries, "@l0")?
+                assert bus_comms.envelope.json_get_str(re_l0, "rebound_at_utc") == "2026-12-26T18:20:00Z"
+            },
+            _ => assert false,
+        }
+
+        // Different-CID register_entry must NOT inherit the old CID's rebound_at_utc.
+        let replaced = bus_comms.directory.register_entry(
+            "@l0", "cid-other",
+            bus_comms.directory.EntryMeta {
+                slot: "l0-slot-v3", role: "l0", level: "L0", parent_cid: "",
+                owned_globs: [], topics: [],
+            },
+            ops,
+        )?
+        match replaced {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "rebound_at_utc").is_empty()
+                assert bus_comms.envelope.json_get_str_list(m, "previous_cids").contains("cid-new")
+            },
+            _ => assert false,
+        }
+    }
+}
+
 test "discover_shift_cards skips manifests, dedups CIDs, reads fractalpus.json" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let ops = "/ops"
@@ -437,6 +522,120 @@ test "resolve_address all 9 branches plus cycle safety and CID dedup" {
         let _ = bus_comms.directory.subscribe_topic("#cyc-a", uuid_known, ops)?
         let r_cyc = bus_comms.directory.resolve_address("#cyc-a", "", ops, [])?
         assert r_cyc.len() == 1u64 && r_cyc[0u64].conversation_id == uuid_known
+    }
+}
+
+test "host inbox drain defers a busy recipient and spool signals contention without overwriting" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_bus_inbox_lock")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ops = td.path()
+        let first = make_simple_env("worker", "BLOCKED", .None, "first", "sender-a")?
+        let second = make_simple_env("worker", "DONE", .None, "second", "sender-b")?
+        let other = make_simple_env("other", "DONE", .None, "third", "sender-c")?
+        let _ = bus_comms.directory.spool_to_inbox("worker", first, ops, "offline")?
+        let _ = bus_comms.directory.spool_to_inbox("other", other, ops, "offline")?
+        let inbox_dir = std.path.join(ops, "bus_inbox")
+        let path = std.path.join(inbox_dir, "worker.jsonl")
+        let sentinel = std.path.join(inbox_dir, ".worker.jsonl.lock")
+        let double_lock = std.path.join(inbox_dir, ".worker.jsonl.lock.lock")
+        let raw_lock = std.path.join(inbox_dir, "worker.jsonl.lock")
+        assert std.sys.Fs.exists(sentinel)?
+        assert !std.sys.Fs.exists(double_lock)?
+        assert !std.sys.Fs.exists(raw_lock)?
+        let lock_opt = std.sys.Fs.try_lock_path(path, .Exclusive)?
+        let .Some(lock) = move lock_opt else { assert false; return }
+        let busy = try {
+            let _ = bus_comms.directory.spool_to_inbox("worker", second, ops, "offline")?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.WouldBlock,
+            std.Malformed { .. } => false,
+        }
+        let partial = try bus_comms.directory.drain_inbox(["other", "worker"], ops, true)
+        std.sys.Fs.Lock.release(move lock)
+        assert busy
+        match partial {
+            .Ok(items) => assert items.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        assert bus_comms.directory.list_inbox(["worker"], ops)?.len() == 1u64
+        assert bus_comms.directory.list_inbox(["other"], ops)?.is_empty()
+        let _ = bus_comms.directory.spool_to_inbox("worker", second, ops, "offline")?
+        assert bus_comms.directory.drain_inbox(["worker"], ops, true)?.len() == 2u64
+        assert bus_comms.directory.list_inbox(["worker"], ops)?.is_empty()
+    }
+}
+
+test "linked inbox root cannot redirect a spool, lock or acknowledgement" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_bus_link")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ops = td.path()
+        let outside = std.path.join(ops, "other")
+        let link = std.path.join(ops, "bus_inbox")
+        let path = std.path.join(outside, "worker.jsonl")
+        let raw = "{\"idempotency_key\":\"original\"}\n"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(path, raw)?
+        if std.os.target() is .Windows {
+            let cmd = std.sys.command("cmd")
+            cmd.args = ["/d", "/c", "mklink", "/J", link.replace("/", "\\"), outside.replace("/", "\\")]
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let _ = std.sys.Process.run(cmd)?
+        } else {
+            std.sys.Fs.symlink(outside, link)?
+        }
+        assert std.sys.Fs.read_text(std.path.join(link, "worker.jsonl"))? == raw
+        let env = make_simple_env("worker", "DONE", .None, "new", "sender")?
+        let rejected: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox("worker", env, ops, "offline")
+        assert rejected is .None
+        assert (try bus_comms.directory.drain_inbox(["worker"], ops, true)) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == raw
+        assert !std.sys.Fs.exists(std.path.join(outside, ".worker.jsonl.lock"))?
+        assert !std.sys.Fs.exists(std.text.concat(path, ".lock"))?
+    }
+}
+
+test "session start renders watchdog, scanner and CI urgent bodies before acknowledging" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        std.sys.Fs.make_dir_all("/ops/bus_inbox")?
+        let ci = "{\"idempotency_key\":\"ci\",\"envelope\":{\"kind\":\"CI_GREEN\",\"priority\":\"URGENT\",\"to\":\"worker\",\"from\":\"ci_release_watcher\",\"body\":\"checks passed\"}}\n"
+        let red = "{\"idempotency_key\":\"red\",\"envelope\":{\"kind\":\"HANDOFF\",\"priority\":\"URGENT\",\"to\":\"worker\",\"from\":\"autopilot_scanner\",\"body\":\"rotate now\"}}\n"
+        let wd = "{\"idempotency_key\":\"wd\",\"envelope\":{\"kind\":\"HOOK_WATCHDOG_ROLLBACK\",\"priority\":\"URGENT\",\"to\":\"@l0\",\"from\":\"hook_watchdog\",\"body\":\"restore failed\"}}\n"
+        std.sys.write_text("/ops/bus_inbox/worker.jsonl", std.text.concat(ci, red))?
+        std.sys.write_text("/ops/bus_inbox/l0.jsonl", wd)?
+        let result = bus_comms.directory.drain_inbox_for_session_start(
+            bus_comms.directory.SessionStartArgs { cid: "worker", role: "", slot: "", level: "L0" }, ops,
+        )?
+        let bus_comms.envelope.JsonVal.Obj(m) = result else { assert false; return }
+        assert bus_comms.envelope.json_get_opt_i64(m, "drained_count") == .Some(3i64)
+        let summary = bus_comms.envelope.json_get_str(m, "rendered_summary")
+        assert summary.contains("checks passed") && summary.contains("from=ci_release_watcher")
+        assert summary.contains("rotate now") && summary.contains("from=autopilot_scanner")
+        assert summary.contains("restore failed") && summary.contains("to=@l0")
+        assert bus_comms.directory.list_inbox(["worker", "@l0"], ops)?.is_empty()
+    }
+}
+
+test "malformed queue survives spool and partial drain without losing healthy acknowledgements" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        let path = "/ops/bus_inbox/broken.jsonl"
+        let raw = "{\"idempotency_key\":\"prior\"}\n{truncated"
+        std.sys.Fs.make_dir_all("/ops/bus_inbox")?
+        std.sys.write_text(path, raw)?
+        let env = make_simple_env("broken", "BLOCKED", .None, "later", "sender-a")?
+        let rejected: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox("broken", env, ops, "offline")
+        assert rejected is .None
+        let good = make_simple_env("good", "DONE", .None, "ok", "sender-b")?
+        let _ = bus_comms.directory.spool_to_inbox("good", good, ops, "offline")?
+        assert bus_comms.directory.drain_inbox(["good", "broken"], ops, true)?.len() == 1u64
+        assert bus_comms.directory.list_inbox(["good"], ops)?.is_empty()
+        assert (try bus_comms.directory.drain_inbox(["broken"], ops, true)) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == raw
     }
 }
 

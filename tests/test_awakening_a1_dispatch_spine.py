@@ -249,6 +249,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         pcp_pin=[],
         custom_layer=[],
         repo_root=str(tmp_path),
+        no_worktree_pool=True,  # Prompt fixture has no Git checkout to provision.
         shifts_dir=str(tmp_path / "shifts"),
         no_central_index=True,
         owned_glob=["fractalpus/bus/launch.py"],
@@ -265,7 +266,6 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
-        no_worktree_pool=True,
     )
     rc_one = bus_launch.cmd_launch_one(args_one, org_bus_mod=stub_ob)
     assert rc_one == 0
@@ -302,6 +302,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         slot="",
         project_id="proj-test",
         repo_root=str(tmp_path),
+        no_worktree_pool=True,  # Prompt fixture has no Git checkout to provision.
         shifts_dir=str(tmp_path / "shifts"),
         no_central_index=True,
         parent_cid="",
@@ -316,7 +317,6 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
-        no_worktree_pool=True,
     )
     rc_m = bus_launch.cmd_launch(args_manifest, org_bus_mod=stub_ob)
     assert rc_m == 0
@@ -954,13 +954,14 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
     real_done = _write_json(tmp_path / "real_DONE.json", {"status": "done"})
     assert reap_orphans._done_sentinel_exists({"done_sentinel": str(missing_done)}) is False
     assert reap_orphans._done_sentinel_exists({"done_sentinel": str(real_done)}) is True
+    _write_json(real_done, {"conversation_id": "l2-done", "slot": "l2_done", "status": "done"})
 
     # Shift cards:
     # - l0-new: RUNNING (active L0)
     # - l0-old: IDLE (superseded L0 -> must be reaped + stamped)
     # - l1-old: IDLE, child of l0-old (superseded L1 -> must be reaped + stamped)
     # - l2-running: RUNNING, no DONE.json -> MUST BE PRESERVED
-    # - l2-zombie: IDLE, >60m old, missing DONE.json -> must be reaped as zombie
+    # - l2-zombie: IDLE past the two-hour coordinator grace, missing DONE.json
     # - l2-done: IDLE, real DONE.json -> must be reaped + stamped
     cards = [
         {
@@ -996,7 +997,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
             "slot": "l2_zombie",
             "parent_conversation_id": "l0-new",
             "done_sentinel": str(missing_done),
-            "launch_utc": _iso_offset(minutes=-90),
+            "launch_utc": _iso_offset(minutes=-121),
         },
         {
             "conversation_id": "l2-done",
@@ -1038,6 +1039,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
                     # Orphan in THIS workspace with [Sniper] marker & IDLE -> MUST BE REAPED
                     {
                         "conversationId": "ws-orphan-idle",
+                        "updateTime": _iso_offset(hours=-3),
                         "workspaceRoot": str(tmp_path),
                         "annotations": {"title": "[Sniper] old crashed run", "archived": False},
                         "state": {"runState": "RUN_STATE_IDLE"},

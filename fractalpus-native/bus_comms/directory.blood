@@ -410,6 +410,7 @@ pub fn register_entry(
     let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
 
     let previous_cids: Vec<str> = []
+    let preserved_rebound_at: str = ""
     if entries.get_view_str(clean_key) is .Some(bus_comms.envelope.JsonVal.Obj(existing)) {
         let prev = bus_comms.envelope.json_get_str_list(existing, "previous_cids")
         for c in prev {
@@ -418,7 +419,12 @@ pub fn register_entry(
             }
         }
         let old_cid = bus_comms.envelope.json_get_str(existing, "conversation_id")
-        if !old_cid.is_empty() && old_cid != clean_cid && !vec_contains_str(previous_cids, old_cid) {
+        if old_cid == clean_cid {
+            let existing_rebound = bus_comms.envelope.json_get_str(existing, "rebound_at_utc").trim()
+            if !existing_rebound.is_empty() {
+                preserved_rebound_at = existing_rebound
+            }
+        } else if !old_cid.is_empty() && !vec_contains_str(previous_cids, old_cid) {
             previous_cids.push(move old_cid)
         }
     }
@@ -434,6 +440,9 @@ pub fn register_entry(
     entry_map.insert("owned_globs", str_vec_to_json_arr(clean_globs))
     entry_map.insert("topics", str_vec_to_json_arr(clean_topics))
     entry_map.insert("previous_cids", str_vec_to_json_arr(previous_cids))
+    if !preserved_rebound_at.is_empty() {
+        entry_map.insert("rebound_at_utc", bus_comms.envelope.JsonVal.Str(move preserved_rebound_at))
+    }
     entry_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
 
     let entry_val = bus_comms.envelope.JsonVal.Obj(entry_map.clone())
@@ -1232,14 +1241,35 @@ pub fn resolve_address_json(
 // 5. Durable Inbox (<ops_dir>/bus_inbox/<safe_cid>.jsonl)
 // ============================================================================
 
-priv fn read_jsonl_records(path: str) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } {
-    if !path_exists_safe(path) {
-        return []
+// Validate both the queue and its lock. A lock inside a linked inbox would
+// serialize access to the wrong directory. Recheck under the recipient lock.
+priv fn validate_inbox_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = path.clone()
+    while !cur.is_empty() {
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: cur.clone() },
+        }
+        if st is .Some(info) {
+            if info.kind is .Symlink {
+                fail std.sys.IoError { kind: .Other { code: 40i32 }, path: cur.clone() }
+            }
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent == cur { break }
+        cur = parent
     }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let text = match raw_opt {
-        .Some(s) => s,
-        .None => return [],
+}
+
+// A read or decode failure must never be mistaken for an empty inbox.
+priv fn read_jsonl_records(path: str) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    validate_inbox_path(path)?
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Other { code: 22i32 }, path: path.clone() },
     }
     let records: Vec<bus_comms.envelope.JsonVal> = []
     let lines = text.lines()
@@ -1251,6 +1281,8 @@ priv fn read_jsonl_records(path: str) -> Vec<bus_comms.envelope.JsonVal> needs {
         let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(stripped)
         if parsed_opt is .Some(bus_comms.envelope.JsonVal.Obj(m)) {
             records.push(bus_comms.envelope.JsonVal.Obj(move m))
+        } else {
+            fail std.sys.IoError { kind: .Other { code: 22i32 }, path: path.clone() }
         }
     }
     records
@@ -1300,11 +1332,23 @@ pub fn spool_to_inbox(
 
     let inbox_path = inbox_file_path(clean_recipient, ops_dir)
     let dir = inbox_dir_path(ops_dir)
+    validate_inbox_path(inbox_path)?
     if !path_exists_safe(dir) {
         std.sys.Fs.make_dir_all(dir)?
     }
 
-    let existing = read_jsonl_records(inbox_path)
+    // Use the exact same sibling sentinel (<dir>/.<leaf>.lock) as Python by
+    // passing inbox_path directly — try_lock_path adds the leading dot and
+    // trailing .lock itself.
+    let safe_key = safe_cid(clean_recipient)
+    let sentinel_path = std.path.join(dir, ".$safe_key.jsonl.lock")
+    validate_inbox_path(sentinel_path)?
+    let lock_opt = std.sys.Fs.try_lock_path(inbox_path, .Exclusive)?
+    let .Some(lock) = move lock_opt else {
+        fail std.sys.IoError { kind: .WouldBlock, path: sentinel_path }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let existing = read_jsonl_records(inbox_path)?
     for item in existing {
         if item is bus_comms.envelope.JsonVal.Obj(im) {
             let existing_idem = extract_record_idem(im)
@@ -1334,6 +1378,7 @@ pub fn spool_to_inbox(
     }
     out_buf.push_str(bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move record)))
     out_buf.push_byte(10u8)
+    validate_inbox_path(inbox_path)?
     std.sys.Fs.write_atomic(inbox_path, out_buf.view_of())?
 
     let ok_res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
@@ -1354,7 +1399,7 @@ pub fn list_inbox(
     let seen_idem: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
     for key in keys {
         let inbox_path = inbox_file_path(key, ops_dir)
-        let items = read_jsonl_records(inbox_path)
+        let items = read_jsonl_records(inbox_path)?
         for item in items {
             if item is bus_comms.envelope.JsonVal.Obj(im) {
                 let idem = extract_record_idem(im)
@@ -1371,23 +1416,43 @@ pub fn list_inbox(
     records
 }
 
+priv fn drain_one_inbox(inbox_path: str, sentinel_path: str) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    validate_inbox_path(inbox_path)?
+    if !std.sys.Fs.exists(inbox_path)? { return [] }
+    validate_inbox_path(sentinel_path)?
+    let lock_opt = std.sys.Fs.try_lock_path(inbox_path, .Exclusive)?
+    let .Some(lock) = move lock_opt else { return [] }
+    defer std.sys.Fs.Lock.release(move lock)
+    let items = read_jsonl_records(inbox_path)?
+    if !items.is_empty() {
+        let empty_buf = std.bytes.Bytes.new()
+        validate_inbox_path(inbox_path)?
+        std.sys.Fs.write_atomic(inbox_path, empty_buf.view_of())?
+    }
+    items
+}
+
 pub fn drain_inbox(
     recipient_keys: Vec<str>,
     ops_dir: str,
     ack: bool,
 ) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if !ack { return list_inbox(recipient_keys, ops_dir)? }
     let keys = normalize_recipient_keys(recipient_keys)?
     let drained: Vec<bus_comms.envelope.JsonVal> = []
+    let first_error: Option<std.sys.IoError> = .None
     let seen_idem: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
     for key in keys {
+        let safe_key = safe_cid(key)
         let inbox_path = inbox_file_path(key, ops_dir)
-        if !path_exists_safe(inbox_path) {
-            continue
-        }
-        let items = read_jsonl_records(inbox_path)
-        if ack {
-            let empty_buf = std.bytes.Bytes.new()
-            std.sys.Fs.write_atomic(inbox_path, empty_buf.view_of())?
+        let sentinel_path = std.path.join(inbox_dir_path(ops_dir), ".$safe_key.jsonl.lock")
+        // A later failure must not discard previously acknowledged records.
+        // Failed queues remain intact and report their error on the next drain.
+        let items = drain_one_inbox(inbox_path, sentinel_path) catch {
+            e => {
+                if first_error is .None { first_error = .Some(e) }
+                continue
+            },
         }
         for item in items {
             if item is bus_comms.envelope.JsonVal.Obj(im) {
@@ -1401,6 +1466,9 @@ pub fn drain_inbox(
                 drained.push(item.clone())
             }
         }
+    }
+    if drained.is_empty() {
+        if first_error is .Some(err) { fail err }
     }
     drained
 }
@@ -1446,6 +1514,23 @@ pub fn drain_inbox_for_session_start(
             let env_data: bus_comms.envelope.JsonVal = match rm.get_view_str("envelope") {
                 .Some(bus_comms.envelope.JsonVal.Obj(em)) => bus_comms.envelope.JsonVal.Obj(em.clone()),
                 _ => bus_comms.envelope.JsonVal.Obj(rm.clone()),
+            }
+            // The hook reader also accepts urgent body/from alerts. Preserve
+            // their custom kinds and metadata instead of coercing to a V1
+            // envelope with no message, or silently dropping the summary.
+            if env_data is bus_comms.envelope.JsonVal.Obj(alert) {
+                let body = bus_comms.envelope.json_get_str(alert, "body")
+                let priority = bus_comms.envelope.json_get_str(alert, "priority")
+                if !body.is_empty() && to_ascii_upper(priority) == "URGENT" && bus_comms.envelope.json_get_str(alert, "message").is_empty() {
+                    let kind = bus_comms.envelope.json_get_str(alert, "kind")
+                    let sender = bus_comms.envelope.json_get_str(alert, "from")
+                    let target = bus_comms.envelope.json_get_str(alert, "to")
+                    let subject = bus_comms.envelope.json_get_str(alert, "subject")
+                    let summary = "[COMMS:URGENT:$kind] to=$target from=$sender\n$subject\n$body"
+                    rendered_parts.push(bus_comms.envelope.redact_secret_text(summary, 2400u64))
+                    envelopes.push(env_data.clone())
+                    continue
+                }
             }
             let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = try bus_comms.envelope.envelope_from_json(env_data)
             match env_opt {

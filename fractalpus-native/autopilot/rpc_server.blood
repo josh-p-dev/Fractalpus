@@ -1,5 +1,8 @@
 namespace autopilot
 
+pub const RPC_MAX_FRAME_BYTES: u64 = 65536u64
+pub const RPC_CLIENT_TIMEOUT_NS: u64 = 2_000_000_000u64
+
 pub struct DaemonConfig {
     pub db_path: str,
     pub lock_path: str,
@@ -13,10 +16,66 @@ pub struct DaemonConfig {
     pub state_file: str,
 }
 
+pub struct DaemonServiceConfig {
+    pub base: DaemonConfig,
+    pub binary_path: str,
+    pub live_dir: str,
+    pub prev_known_good_dir: str,
+    pub l0_inbox_dir: str,
+    pub watchdog_interval_sec: i64,
+    pub subscriptions_path: str,
+    pub ci_base_interval_sec: i64,
+    pub ci_max_interval_sec: i64,
+    pub repo_path: str,
+    pub worktree_path: str,
+    pub blood_bin: str,
+    pub min_free_bytes_threshold: u64,
+    pub inbox_ttl_sec: i64,
+    pub blood_cache_max_gb: u64,
+    pub reaper_interval_sec: i64,
+    pub heartbeat_interval_sec: i64,
+    pub red_zone_interval_sec: i64,
+}
+
+pub fn default_service_config(base: DaemonConfig) -> DaemonServiceConfig {
+    DaemonServiceConfig {
+        base: base.clone(),
+        binary_path: "",
+        live_dir: "",
+        prev_known_good_dir: "",
+        l0_inbox_dir: "",
+        watchdog_interval_sec: 60,
+        subscriptions_path: "",
+        ci_base_interval_sec: 15,
+        ci_max_interval_sec: 300,
+        repo_path: "",
+        worktree_path: "",
+        blood_bin: "blood",
+        min_free_bytes_threshold: 10_737_418_240u64,
+        inbox_ttl_sec: 86_400,
+        blood_cache_max_gb: 4u64,
+        reaper_interval_sec: 300,
+        heartbeat_interval_sec: 30,
+        red_zone_interval_sec: 60,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PingResponse {
+    pub ok: bool,
+    pub pong: bool,
+    pub pid: i32,
+    pub port: u16,
+    pub db_path: str,
+    pub lock_path: str,
+}
+
 @derive(Eq, Show, std.Json)
 priv struct StatusResponse {
     pub ok: bool,
     pub status: str,
+    pub pid: i32,
+    pub port: u16,
     pub db_path: str,
     pub lock_path: str,
 }
@@ -28,6 +87,7 @@ priv struct ReadyPayload {
     pub port: u16,
     pub db_path: str,
     pub lock_path: str,
+    pub started_epoch: i64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -41,6 +101,17 @@ priv struct LockHeldPayload {
 priv struct RpcErrorPayload {
     pub ok: bool,
     pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WatchRemoveRpcResponse {
+    pub ok: bool,
+    pub removed: bool,
+    pub id: str,
+}
+
+priv fn rpc_error_json(code: str) -> str {
+    std.json.encode(RpcErrorPayload { ok: false, error: code.clone() })
 }
 
 priv fn rpc_get_str(m: std.SecureMap<str, std.json.Value>, key: str, fallback: str) -> str {
@@ -78,6 +149,216 @@ priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000
 }
 
+priv fn dispatch_core_rpc(
+    mut engine: BudgetLedgerEngine,
+    cfg: DaemonConfig,
+    default_subs_path: str,
+    pid: i32,
+    bound_port: u16,
+    req: std.SecureMap<str, std.json.Value>,
+    op: str,
+    now_default: i64,
+) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if op == "ping" {
+        let resp = std.json.encode(PingResponse {
+            ok: true,
+            pong: true,
+            pid,
+            port: bound_port,
+            db_path: cfg.db_path.clone(),
+            lock_path: cfg.lock_path.clone(),
+        })
+        return .Some((resp, false))
+    }
+
+    if op == "status" {
+        let resp = std.json.encode(StatusResponse {
+            ok: true,
+            status: "running",
+            pid,
+            port: bound_port,
+            db_path: cfg.db_path.clone(),
+            lock_path: cfg.lock_path.clone(),
+        })
+        return .Some((resp, false))
+    }
+
+    if op == "shutdown" {
+        return .Some(("{\"ok\":true,\"shutting_down\":true}", true))
+    }
+
+    if op == "init_scope" {
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let total_budget = rpc_get_i64(req, "total_budget", 0)
+        let resp = try {
+            let res = ledger_init_scope(mut engine, scope_key, total_budget)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "reserve" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let agent_id = rpc_get_str(req, "agent_id", "")
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let amount = rpc_get_i64(req, "amount", 0)
+        let ttl_sec = rpc_get_i64(req, "ttl_sec", 60)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_reserve(mut engine, reservation_id, agent_id, scope_key, amount, ttl_sec, now_sec)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "commit" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let actual_amount = rpc_get_i64(req, "actual_amount", 0)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_commit(mut engine, reservation_id, actual_amount, now_sec)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "rollback" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let reason = rpc_get_str(req, "reason", "")
+        let resp = try {
+            let res = ledger_rollback(mut engine, reservation_id, reason)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "expire_settle" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_expire_settle(mut engine, reservation_id, now_sec)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "settle_all_expired" {
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_settle_all_expired(mut engine, now_sec)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "summary" {
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let resp = try {
+            let res = ledger_summary(mut engine, scope_key)?
+            std.json.encode(res)
+        } catch {
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); rpc_error_json("ledger_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "heartbeat_scan" {
+        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir)
+        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let nudge_sec = rpc_get_i64(req, "nudge_sec", cfg.nudge_sec)
+        let rescue_sec = rpc_get_i64(req, "rescue_sec", cfg.rescue_sec)
+        let state_file = rpc_get_str(req, "state_file", cfg.state_file)
+        let resp = try {
+            let receipt = scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
+            std.json.encode(receipt)
+        } catch {
+            std.sys.IoError { .. } => rpc_error_json("scan_error"),
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "red_zone_scan" {
+        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir)
+        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let state_file = rpc_get_str(req, "state_file", cfg.state_file)
+        let resp = try {
+            let receipt = scan_red_zone_alerts(shifts_dir, inbox_dir, now_sec, state_file)?
+            std.json.encode(receipt)
+        } catch {
+            std.sys.IoError { .. } => rpc_error_json("red_zone_scan_error"),
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "watch_pr" {
+        let subs_path = rpc_get_str(req, "subscriptions_path", default_subs_path)
+        let pr_first = rpc_get_str(req, "pr", "")
+        let pr_number = if pr_first.is_empty() { rpc_get_str(req, "pr_number", "") } else { pr_first }
+        let notify = rpc_get_str(req, "notify", "")
+        let repo = rpc_get_str(req, "repo", "")
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        if subs_path.is_empty() || pr_number.is_empty() || notify.is_empty() {
+            return .Some((rpc_error_json("missing_watch_pr_args"), false))
+        }
+        let resp = try {
+            let sub = watch_register_pr(subs_path, pr_number, notify, repo, now_sec)?
+            std.json.encode(sub)
+        } catch {
+            e => { std.sys.Stdio.eprintln("watch_pr_error: $e"); rpc_error_json("watch_pr_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "watch_release" {
+        let subs_path = rpc_get_str(req, "subscriptions_path", default_subs_path)
+        let tag = rpc_get_str(req, "tag", "")
+        let notify = rpc_get_str(req, "notify", "")
+        let repo = rpc_get_str(req, "repo", "")
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        if subs_path.is_empty() || tag.is_empty() || notify.is_empty() {
+            return .Some((rpc_error_json("missing_watch_release_args"), false))
+        }
+        let resp = try {
+            let sub = watch_register_release(subs_path, tag, notify, repo, now_sec)?
+            std.json.encode(sub)
+        } catch {
+            e => { std.sys.Stdio.eprintln("watch_release_error: $e"); rpc_error_json("watch_release_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    if op == "watch_remove" {
+        let subs_path = rpc_get_str(req, "subscriptions_path", default_subs_path)
+        let id = rpc_get_str(req, "id", "")
+        if subs_path.is_empty() || id.is_empty() {
+            return .Some((rpc_error_json("missing_watch_remove_args"), false))
+        }
+        let resp = try {
+            let removed = watch_remove(subs_path, id)?
+            std.json.encode(WatchRemoveRpcResponse { ok: true, removed, id })
+        } catch {
+            e => { std.sys.Stdio.eprintln("watch_remove_error: $e"); rpc_error_json("watch_remove_error") },
+        }
+        return .Some((resp, false))
+    }
+
+    .None
+}
+
 pub fn handle_rpc_line(
     mut engine: BudgetLedgerEngine,
     cfg: DaemonConfig,
@@ -92,191 +373,480 @@ pub fn handle_rpc_line(
 
     let op = rpc_get_str(req, "op", "")
     let now_default = now_epoch_sec()
+    let pid = std.os.current_pid().to_i32()
 
-    if op == "init_scope" {
-        let scope_key = rpc_get_str(req, "scope_key", "")
-        let total_budget = rpc_get_i64(req, "total_budget", 0)
-        let resp = try {
-            let res = ledger_init_scope(mut engine, scope_key, total_budget)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
+    if dispatch_core_rpc(mut engine, cfg, "", pid, cfg.port, req, op, now_default) is .Some(res) {
+        return res
     }
 
-    if op == "reserve" {
-        let reservation_id = rpc_get_str(req, "reservation_id", "")
-        let agent_id = rpc_get_str(req, "agent_id", "")
-        let scope_key = rpc_get_str(req, "scope_key", "")
-        let amount = rpc_get_i64(req, "amount", 0)
-        let ttl_sec = rpc_get_i64(req, "ttl_sec", 60)
-        let now_sec = rpc_get_i64(req, "now_sec", now_default)
-        let resp = try {
-            let res = ledger_reserve(mut engine, reservation_id, agent_id, scope_key, amount, ttl_sec, now_sec)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
-    }
-
-    if op == "commit" {
-        let reservation_id = rpc_get_str(req, "reservation_id", "")
-        let actual_amount = rpc_get_i64(req, "actual_amount", 0)
-        let now_sec = rpc_get_i64(req, "now_sec", now_default)
-        let resp = try {
-            let res = ledger_commit(mut engine, reservation_id, actual_amount, now_sec)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
-    }
-
-    if op == "rollback" {
-        let reservation_id = rpc_get_str(req, "reservation_id", "")
-        let reason = rpc_get_str(req, "reason", "")
-        let resp = try {
-            let res = ledger_rollback(mut engine, reservation_id, reason)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
-    }
-
-    if op == "expire_settle" {
-        let reservation_id = rpc_get_str(req, "reservation_id", "")
-        let now_sec = rpc_get_i64(req, "now_sec", now_default)
-        let resp = try {
-            let res = ledger_expire_settle(mut engine, reservation_id, now_sec)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
-    }
-
-    if op == "summary" {
-        let scope_key = rpc_get_str(req, "scope_key", "")
-        let resp = try {
-            let res = ledger_summary(mut engine, scope_key)?
-            std.json.encode(res)
-        } catch {
-            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
-        }
-        return (resp, false)
-    }
-
-    if op == "heartbeat_scan" {
-        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir)
-        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir)
-        let now_sec = rpc_get_i64(req, "now_sec", now_default)
-        let nudge_sec = rpc_get_i64(req, "nudge_sec", cfg.nudge_sec)
-        let rescue_sec = rpc_get_i64(req, "rescue_sec", cfg.rescue_sec)
-        let state_file = rpc_get_str(req, "state_file", cfg.state_file)
-        let resp = try {
-            let receipt = scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
-            std.json.encode(receipt)
-        } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "scan_error" }),
-        }
-        return (resp, false)
-    }
-
-    if op == "status" {
-        let resp = std.json.encode(StatusResponse {
-            ok: true,
-            status: "running",
-            db_path: cfg.db_path.clone(),
-            lock_path: cfg.lock_path.clone(),
-        })
-        return (resp, false)
-    }
-
-    if op == "shutdown" {
-        return ("{\"ok\":true,\"shutting_down\":true}", true)
+    if op == "ci_watcher_tick" || op == "hook_watchdog_tick" || op == "disk_reaper_tick" {
+        return ("{\"ok\":false,\"error\":\"service_unavailable_in_pure_dispatch\"}", false)
     }
 
     ("{\"ok\":false,\"error\":\"unknown_op\"}", false)
+}
+
+pub fn handle_rpc_line_with_context(
+    mut engine: BudgetLedgerEngine,
+    cfg: DaemonConfig,
+    svc: DaemonServiceConfig,
+    pid: i32,
+    bound_port: u16,
+    line: str,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32 } {
+    let req = try {
+        std.json.decode_secure_map<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return ("{\"ok\":false,\"error\":\"malformed_json\"}", false),
+        std.sys.IoError { .. } => return ("{\"ok\":false,\"error\":\"malformed_json\"}", false),
+    }
+
+    let op = rpc_get_str(req, "op", "")
+    let now_default = now_epoch_sec()
+
+    // Network clients may trigger configured services, but may never select
+    // executables, mutation targets, retention policy, or a settlement clock.
+    if op == "heartbeat_scan" {
+        if cfg.shifts_dir.is_empty() || cfg.inbox_dir.is_empty()
+            || rpc_get_str(req, "shifts_dir", cfg.shifts_dir) != cfg.shifts_dir
+            || rpc_get_str(req, "inbox_dir", cfg.inbox_dir) != cfg.inbox_dir
+            || rpc_get_str(req, "state_file", cfg.state_file) != cfg.state_file {
+            return (rpc_error_json("service_override_denied"), false)
+        }
+    }
+    if op == "watch_pr" || op == "watch_release" || op == "watch_remove" {
+        if req.get_view("subscriptions_path") is .Some(_) || req.get_view("now_sec") is .Some(_) {
+            return (rpc_error_json("service_override_denied"), false)
+        }
+        if svc.subscriptions_path.is_empty() || cfg.inbox_dir.is_empty() || svc.ci_base_interval_sec <= 0 {
+            return (rpc_error_json("ci_watcher_disabled"), false)
+        }
+    }
+    if op == "ci_watcher_tick" || op == "hook_watchdog_tick" || op == "disk_reaper_tick"
+        || op == "settle_all_expired" || op == "red_zone_scan" {
+        if req.len() != 1u64 {
+            return (rpc_error_json("service_override_denied"), false)
+        }
+    }
+    if op == "ci_watcher_tick" && (svc.subscriptions_path.is_empty() || cfg.inbox_dir.is_empty() || svc.ci_base_interval_sec <= 0) {
+        return (rpc_error_json("ci_watcher_disabled"), false)
+    }
+    if op == "hook_watchdog_tick" && (svc.binary_path.is_empty() || svc.live_dir.is_empty()
+        || svc.prev_known_good_dir.is_empty() || svc.l0_inbox_dir.is_empty() || svc.watchdog_interval_sec <= 0) {
+        return (rpc_error_json("hook_watchdog_disabled"), false)
+    }
+    if op == "disk_reaper_tick" && (svc.repo_path.is_empty() || svc.reaper_interval_sec <= 0) {
+        return (rpc_error_json("disk_reaper_disabled"), false)
+    }
+    if op == "red_zone_scan" && (cfg.shifts_dir.is_empty() || cfg.inbox_dir.is_empty()) {
+        return (rpc_error_json("red_zone_disabled"), false)
+    }
+
+    if dispatch_core_rpc(mut engine, cfg, svc.subscriptions_path, pid, bound_port, req, op, now_default) is .Some(res) {
+        return res
+    }
+
+    if op == "ci_watcher_tick" {
+        let ci_cfg = CiWatcherConfig {
+            subscriptions_path: svc.subscriptions_path.clone(),
+            inbox_dir: cfg.inbox_dir.clone(),
+            base_interval_sec: svc.ci_base_interval_sec,
+            max_interval_sec: svc.ci_max_interval_sec,
+        }
+        let now_sec = now_default
+        let resp = try {
+            provide { GhWatcher.Live, ConnectRpcNudge.Loopback } {
+                let receipt = run_ci_watcher_tick(ci_cfg, now_sec)?
+                std.json.encode(receipt)
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("ci_watcher_error: $e"); rpc_error_json("ci_watcher_error") },
+        }
+        return (resp, false)
+    }
+
+    if op == "hook_watchdog_tick" {
+        let wd_cfg = WatchdogConfig {
+            binary_path: svc.binary_path.clone(),
+            live_dir: svc.live_dir.clone(),
+            prev_known_good_dir: svc.prev_known_good_dir.clone(),
+            l0_inbox_dir: svc.l0_inbox_dir.clone(),
+            interval_sec: svc.watchdog_interval_sec,
+        }
+        let now_sec = now_default
+        let resp = try {
+            provide { HookCanaryRunner.Host } {
+                let receipt = run_hook_watchdog_tick(wd_cfg, now_sec)?
+                std.json.encode(receipt)
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("hook_watchdog_error: $e"); rpc_error_json("hook_watchdog_error") },
+        }
+        return (resp, false)
+    }
+
+    if op == "disk_reaper_tick" {
+        let dr_cfg = DiskReaperConfig {
+            repo_path: svc.repo_path.clone(),
+            worktree_path: svc.worktree_path.clone(),
+            inbox_dir: cfg.inbox_dir.clone(),
+            blood_bin: svc.blood_bin.clone(),
+            min_free_bytes_threshold: svc.min_free_bytes_threshold,
+            inbox_ttl_sec: svc.inbox_ttl_sec,
+            blood_cache_max_gb: svc.blood_cache_max_gb,
+        }
+        let now_sec = now_default
+        let resp = provide { DiskSpace.Host, ReaperRunner.Host } {
+            let receipt = run_disk_reaper_tick(dr_cfg, mut engine, now_sec)
+            std.json.encode(receipt)
+        }
+        return (resp, false)
+    }
+
+    ("{\"ok\":false,\"error\":\"unknown_op\"}", false)
+}
+
+priv fn send_line_best_effort(
+    client: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    wire: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(wire))
+    let total = tx.len()
+    let sent: u64 = 0u64
+    let deadline_ns = std.sys.Clock.now() + RPC_CLIENT_TIMEOUT_NS
+    let events: Vec<std.sys.PollEvent> = []
+
+    let mod_res = try std.sys.Poll.modify_fd(mut poller, client.borrow(), tok, std.sys.Interest.of(.Writable))
+    if mod_res is .Err(_) {
+        return false
+    }
+    defer {
+        let _ = try std.sys.Poll.modify_fd(mut poller, client.borrow(), tok, std.sys.Interest.of(.Readable))
+    }
+
+    while sent < total {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return false
+        }
+        let send_res = try std.sys.Net.send_from(client, tx, sent)
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                sent = sent + n
+            },
+            .Err(_e) => {
+                let rem_now = std.sys.Clock.now()
+                if rem_now >= deadline_ns {
+                    return false
+                }
+                let rem_ns = deadline_ns - rem_now
+                events.clear()
+                let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+                match wait_res {
+                    .Ok(ready) => {
+                        if ready == 0u64 {
+                            return false
+                        }
+                        for i in 0u64..events.len() {
+                            if events[i].error {
+                                return false
+                            }
+                        }
+                    },
+                    .Err(_pe) => return false,
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn find_newline_byte(bs: [u8]) -> Option<u64> {
+    for i in 0u64..bs.len() {
+        if bs[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn serve_client(
     move client: std.os.Fd,
     mut engine: BudgetLedgerEngine,
     cfg: DaemonConfig,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    svc: DaemonServiceConfig,
+    pid: i32,
+    bound_port: u16,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32 } {
     defer std.sys.Net.close_quiet(move client)
 
-    let pending: str = ""
-    let should_shutdown = false
-
-    while !should_shutdown {
-        let chunk = std.bytes.Bytes.with_capacity(4096)
-        let n = try {
-            std.sys.Net.recv_upto(client, mut chunk, 65536)?
-        } catch {
-            std.sys.IoError { .. } => break,
-        }
-
-        if n == 0 {
-            let rem = pending.trim()
-            if !rem.is_empty() {
-                let (resp, stop) = handle_rpc_line(mut engine, cfg, rem)
-                let wire = "$resp\n"
-                try {
-                    std.sys.Net.send(client, std.bytes.of_str(wire).view_of())?
-                } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("client_send_failed"),
-                }
-                if stop {
-                    should_shutdown = true
-                }
-            }
-            break
-        }
-
-        let text = try {
-            chunk.to_str()?
-        } catch {
-            std.Malformed { .. } => continue,
-        }
-        pending.push(text)
-
-        while !should_shutdown {
-            let nl_idx = try {
-                pending.find("\n")?
-            } catch {
-                std.NotFound {} => break,
-            }
-
-            let raw_line = pending[0..nl_idx].clone()
-            let rest = pending[(nl_idx + 1)..pending.len()].clone()
-            pending = rest
-
-            let trimmed = raw_line.trim()
-            if !trimmed.is_empty() {
-                let (resp, stop) = handle_rpc_line(mut engine, cfg, trimmed)
-                let wire = "$resp\n"
-                try {
-                    std.sys.Net.send(client, std.bytes.of_str(wire).view_of())?
-                } catch {
-                    std.sys.IoError { .. } => return stop,
-                }
-                if stop {
-                    should_shutdown = true
-                }
-            }
-        }
+    let nb_res = try std.sys.Net.set_nonblocking(client, true)
+    match nb_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("client_set_nonblocking_failed: $e")
+            return false
+        },
     }
 
-    should_shutdown
+    provide { std.sys.Poll.Live } {
+        let poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("client_poll_open_failed")
+                return false
+            },
+        }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+
+        let tok = std.sys.Token { raw: 1u64 }
+        try {
+            std.sys.Poll.register_fd(mut poller, client.borrow(), tok, std.sys.Interest.of(.Readable))?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("client_poll_register_failed")
+                return false
+            },
+        }
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, client.borrow())
+        }
+
+        let pending = std.bytes.Bytes.new()
+        let should_shutdown = false
+        let deadline_ns = std.sys.Clock.now() + RPC_CLIENT_TIMEOUT_NS
+        let events: Vec<std.sys.PollEvent> = []
+        let frame_err = false
+
+        while !should_shutdown && !frame_err {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"read_timeout\"}\n")
+                break
+            }
+
+            let want_max: u64 = if pending.len() < RPC_MAX_FRAME_BYTES {
+                let left = RPC_MAX_FRAME_BYTES - pending.len() + 1u64
+                if left < 4096u64 { left } else { 4096u64 }
+            } else {
+                1u64
+            }
+
+            let chunk = std.bytes.Bytes.with_capacity(want_max)
+            let recv_res = try std.sys.Net.recv_upto(client, mut chunk, want_max)
+            match recv_res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        if !pending.is_empty() {
+                            if pending.len() > RPC_MAX_FRAME_BYTES {
+                                let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"frame_too_large\"}\n")
+                                break
+                            }
+                            let eof_text = try {
+                                std.text.from_utf8_slice(pending.view_of())?
+                            } catch {
+                                std.Malformed { .. } => {
+                                    let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"invalid_utf8\"}\n")
+                                    break
+                                },
+                            }
+                            let rem = eof_text.trim()
+                            if !rem.is_empty() {
+                                let (resp, stop) = handle_rpc_line_with_context(mut engine, cfg, svc, pid, bound_port, rem)
+                                let wire = "$resp\n"
+                                let _ = send_line_best_effort(client, mut poller, tok, wire)
+                                if stop {
+                                    should_shutdown = true
+                                }
+                            }
+                        }
+                        break
+                    }
+
+                    pending.push_bytes(chunk.view_of())
+
+                    while !should_shutdown {
+                        if std.sys.Clock.now() >= deadline_ns {
+                            return false
+                        }
+                        let maybe_nl = find_newline_byte(pending.view_of())
+                        let .Some(nl_idx) = maybe_nl else { break }
+
+                        if nl_idx > RPC_MAX_FRAME_BYTES {
+                            let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"frame_too_large\"}\n")
+                            frame_err = true
+                            break
+                        }
+
+                        let raw_line = try {
+                            let line_slice = pending.view_of()[0..nl_idx]
+                            std.text.from_utf8_slice(line_slice)?
+                        } catch {
+                            std.Malformed { .. } => {
+                                let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"invalid_utf8\"}\n")
+                                frame_err = true
+                                break
+                            },
+                        }
+
+                        let next_pending = std.bytes.Bytes.new()
+                        let rem_start = nl_idx + 1u64
+                        let pv_len = pending.len()
+                        if rem_start < pv_len {
+                            let rest_slice = pending.view_of()[rem_start..pv_len]
+                            next_pending.push_bytes(rest_slice)
+                        }
+                        pending = next_pending
+                        // Keep one deadline across frames so a persistent connection
+                        // cannot monopolize the service scheduler indefinitely.
+
+                        let trimmed = raw_line.trim()
+                        if !trimmed.is_empty() {
+                            let (resp, stop) = handle_rpc_line_with_context(mut engine, cfg, svc, pid, bound_port, trimmed)
+                            let wire = "$resp\n"
+                            if !send_line_best_effort(client, mut poller, tok, wire) {
+                                return stop
+                            }
+                            if stop {
+                                should_shutdown = true
+                            }
+                        }
+                    }
+
+                    if !frame_err && !should_shutdown && pending.len() > RPC_MAX_FRAME_BYTES {
+                        let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"frame_too_large\"}\n")
+                        break
+                    }
+                },
+                .Err(_e) => {
+                    let rem_now = std.sys.Clock.now()
+                    if rem_now >= deadline_ns {
+                        let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"read_timeout\"}\n")
+                        break
+                    }
+                    let rem_ns = deadline_ns - rem_now
+                    events.clear()
+                    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+                    match wait_res {
+                        .Ok(ready) => {
+                            if ready == 0u64 {
+                                let _ = send_line_best_effort(client, mut poller, tok, "{\"ok\":false,\"error\":\"read_timeout\"}\n")
+                                break
+                            }
+                            let had_err = false
+                            for i in 0u64..events.len() {
+                                if events[i].error {
+                                    had_err = true
+                                }
+                            }
+                            if had_err {
+                                break
+                            }
+                        },
+                        .Err(_pe) => break,
+                    }
+                },
+            }
+        }
+
+        should_shutdown
+    }
 }
 
-pub fn run_rpc_server(
-    cfg: DaemonConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+priv fn min_wait_for_due(now_sec: i64, due_sec: i64, cur_wait_ns: u64) -> u64 {
+    if due_sec <= now_sec {
+        return 0u64
+    }
+    let rem_sec = (due_sec - now_sec).to_u64()
+    let rem_ns = rem_sec * 1_000_000_000u64
+    if rem_ns < cur_wait_ns { rem_ns } else { cur_wait_ns }
+}
+
+priv fn _try_dispatch_scheduled_tick(
+    sink: view std.sync.Sink<i64>,
+    in_flight: view std.sync.Shared<std.sync.Atomic<u32>>,
+    now_sec: i64,
+) {
+    let (_, won) = std.sync.Shared.with(in_flight) { flag =>
+        flag.compare_exchange(0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    }
+    if !won {
+        return
+    }
+    if sink.try_send(now_sec) is .Err(_) {
+        std.sync.Shared.with(in_flight) { flag =>
+            flag.store(0u32, std.sync.Ordering.Release)
+        }
+    }
+}
+
+priv fn _run_default_ci_tick(ci_cfg: CiWatcherConfig, ci_env: CiWatcherEnvSnapshot, tick_now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random } {
+    try {
+        provide { GhWatcher.Live, ConnectRpcNudge.LoopbackWithEnv(ci_env) } {
+            let _ = run_ci_watcher_tick_with_env(ci_cfg, tick_now, ci_env.bus_directory)?
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("ci_watcher_tick_error: $e"),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CiWorkerMode {
+    Live,
+    StallProbe { sleep_ms: i64 },
+}
+
+priv fn _run_ci_stall_probe(ci_cfg: CiWatcherConfig, sleep_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let started_path = std.path.join(ci_cfg.inbox_dir, "ci_stall.started")
+    let done_path = std.path.join(ci_cfg.inbox_dir, "ci_stall.done")
+    let prev = try {
+        if std.sys.Fs.exists(started_path)? {
+            std.sys.Fs.read_text(started_path)?
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ci_stall_probe_read_io_error: $kind")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("ci_stall_probe_read_malformed")
+            ""
+        },
+    }
+    try {
+        std.sys.Fs.write_atomic(started_path, std.bytes.of_str("${prev}x").view_of())?
+    } catch {
+        e => std.sys.Stdio.eprintln("ci_stall_probe_started_write_error: $e"),
+    }
+    std.sys.Clock.sleep(std.time.millis(sleep_ms))
+    try {
+        std.sys.Fs.write_atomic(done_path, std.bytes.of_str("ok").view_of())?
+    } catch {
+        e => std.sys.Stdio.eprintln("ci_stall_probe_done_write_error: $e"),
+    }
+}
+
+priv fn run_rpc_server_with_ci_mode(
+    svc: DaemonServiceConfig,
+    ci_mode: CiWorkerMode,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+    let cfg = svc.base.clone()
+    cfg.db_path = canonicalize_daemon_path("", cfg.db_path)
+    cfg.lock_path = canonicalize_daemon_path("", cfg.lock_path)
+    if !cfg.ready_file.is_empty() {
+        cfg.ready_file = canonicalize_daemon_path("", cfg.ready_file)
+    }
+
     let maybe_guard = try {
         singleton_acquire(cfg.lock_path)?
     } catch {
@@ -333,7 +903,14 @@ pub fn run_rpc_server(
     let bound_port = try {
         std.sys.Net.local_port(listener)?
     } catch {
-        std.sys.IoError { .. } => cfg.port,
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"local_port_failed\"}")
+            return 1
+        },
+    }
+    if bound_port == 0 {
+        std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"local_port_failed\"}")
+        return 1
     }
 
     try {
@@ -352,7 +929,10 @@ pub fn run_rpc_server(
                 try {
                     std.sys.Fs.make_dir_all(parent_dir)?
                 } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("ready_dir_create_failed"),
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"ready_dir_create_failed\"}")
+                        return 1
+                    },
                 }
             }
         }
@@ -363,6 +943,7 @@ pub fn run_rpc_server(
             port: bound_port,
             db_path: cfg.db_path.clone(),
             lock_path: cfg.lock_path.clone(),
+            started_epoch: guard.started_epoch,
         })
         try {
             std.sys.Fs.write_atomic(cfg.ready_file, std.bytes.of_str(ready_json).view_of())?
@@ -374,15 +955,313 @@ pub fn run_rpc_server(
         }
     }
 
-    let shutting_down = false
-    while !shutting_down {
-        let client = try {
-            std.sys.Net.accept(listener)?
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("listener_set_nonblocking_failed: $e")
+            return 1
+        },
+    }
+
+    let hb_enabled = svc.heartbeat_interval_sec > 0 && !cfg.shifts_dir.is_empty() && !cfg.inbox_dir.is_empty()
+    let rz_enabled = svc.red_zone_interval_sec > 0 && !cfg.shifts_dir.is_empty() && !cfg.inbox_dir.is_empty()
+    let wd_enabled = svc.watchdog_interval_sec > 0
+        && !svc.binary_path.is_empty()
+        && !svc.live_dir.is_empty()
+        && !svc.prev_known_good_dir.is_empty()
+        && !svc.l0_inbox_dir.is_empty()
+    let ci_enabled = svc.ci_base_interval_sec > 0 && !svc.subscriptions_path.is_empty() && !cfg.inbox_dir.is_empty()
+    let dr_enabled = svc.reaper_interval_sec > 0 && !svc.repo_path.is_empty()
+
+    let start_sec = now_epoch_sec()
+    let next_hb_sec = start_sec + svc.heartbeat_interval_sec
+    let next_rz_sec = start_sec + svc.red_zone_interval_sec
+    let next_wd_sec = start_sec + svc.watchdog_interval_sec
+    let next_ci_sec = start_sec + svc.ci_base_interval_sec
+    let next_dr_sec = start_sec + svc.reaper_interval_sec
+
+    provide { std.sys.Poll.Live } {
+        let poller = try {
+            std.sys.Poll.open()?
         } catch {
-            std.sys.IoError { .. } => continue,
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"listener_poll_open_failed\"}")
+                return 1
+            },
         }
-        shutting_down = serve_client(move client, mut engine, cfg)
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+
+        let listen_tok = std.sys.Token { raw: 1u64 }
+        try {
+            std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"listener_poll_register_failed\"}")
+                return 1
+            },
+        }
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+        }
+
+        let events: Vec<std.sys.PollEvent> = []
+        let shutting_down = false
+        let ci_env = snapshot_ci_watcher_env()
+        scope {
+                let hb_ch = std.sync.Channel.new<i64>(1u64)
+                let hb_sink = std.sync.Channel.sink(hb_ch)
+                let hb_busy = std.sync.Shared.new_atomic<u32>(0u32)
+                let hb_shifts = cfg.shifts_dir.clone()
+                let hb_inbox = cfg.inbox_dir.clone()
+                let hb_nudge = cfg.nudge_sec
+                let hb_rescue = cfg.rescue_sec
+                let hb_state = cfg.state_file.clone()
+                let hb_task = fork {
+                    let busy_w = std.sync.Shared.share(hb_busy)
+                    defer std.sync.Shared.release_atomic(move busy_w)
+                    if hb_enabled {
+                        while true {
+                            let tick_res = try hb_ch.recv()
+                            let .Ok(tick_now) = tick_res else { break }
+                            try {
+                                let _ = scan_shifts(hb_shifts, hb_inbox, tick_now, hb_nudge, hb_rescue, hb_state)?
+                            } catch {
+                                e => std.sys.Stdio.eprintln("heartbeat_tick_error: $e"),
+                            }
+                            std.sync.Shared.with(busy_w) { flag =>
+                                flag.store(0u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                }
+
+                let rz_ch = std.sync.Channel.new<i64>(1u64)
+                let rz_sink = std.sync.Channel.sink(rz_ch)
+                let rz_busy = std.sync.Shared.new_atomic<u32>(0u32)
+                let rz_shifts = cfg.shifts_dir.clone()
+                let rz_inbox = cfg.inbox_dir.clone()
+                let rz_state = cfg.state_file.clone()
+                let rz_task = fork {
+                    let busy_w = std.sync.Shared.share(rz_busy)
+                    defer std.sync.Shared.release_atomic(move busy_w)
+                    if rz_enabled {
+                        while true {
+                            let tick_res = try rz_ch.recv()
+                            let .Ok(tick_now) = tick_res else { break }
+                            try {
+                                let _ = scan_red_zone_alerts(rz_shifts, rz_inbox, tick_now, rz_state)?
+                            } catch {
+                                e => std.sys.Stdio.eprintln("red_zone_tick_error: $e"),
+                            }
+                            std.sync.Shared.with(busy_w) { flag =>
+                                flag.store(0u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                }
+
+                let wd_ch = std.sync.Channel.new<i64>(1u64)
+                let wd_sink = std.sync.Channel.sink(wd_ch)
+                let wd_busy = std.sync.Shared.new_atomic<u32>(0u32)
+                let wd_cfg = WatchdogConfig {
+                    binary_path: svc.binary_path.clone(),
+                    live_dir: svc.live_dir.clone(),
+                    prev_known_good_dir: svc.prev_known_good_dir.clone(),
+                    l0_inbox_dir: svc.l0_inbox_dir.clone(),
+                    interval_sec: svc.watchdog_interval_sec,
+                }
+                let wd_task = fork {
+                    let busy_w = std.sync.Shared.share(wd_busy)
+                    defer std.sync.Shared.release_atomic(move busy_w)
+                    if wd_enabled {
+                        while true {
+                            let tick_res = try wd_ch.recv()
+                            let .Ok(tick_now) = tick_res else { break }
+                            try {
+                                provide { HookCanaryRunner.Host } {
+                                    let receipt = run_hook_watchdog_tick(wd_cfg, tick_now)?
+                                    if !receipt.ok {
+                                        std.sys.Stdio.eprintln("watchdog_tick_error: ${receipt.reason}")
+                                    }
+                                }
+                            } catch {
+                                e => std.sys.Stdio.eprintln("watchdog_tick_error: $e"),
+                            }
+                            std.sync.Shared.with(busy_w) { flag =>
+                                flag.store(0u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                }
+
+                let ci_ch = std.sync.Channel.new<i64>(1u64)
+                let ci_sink = std.sync.Channel.sink(ci_ch)
+                let ci_busy = std.sync.Shared.new_atomic<u32>(0u32)
+                let ci_cfg = CiWatcherConfig {
+                    subscriptions_path: svc.subscriptions_path.clone(),
+                    inbox_dir: cfg.inbox_dir.clone(),
+                    base_interval_sec: svc.ci_base_interval_sec,
+                    max_interval_sec: svc.ci_max_interval_sec,
+                }
+                let ci_task = fork {
+                    let busy_w = std.sync.Shared.share(ci_busy)
+                    defer std.sync.Shared.release_atomic(move busy_w)
+                    if ci_enabled {
+                        while true {
+                            let tick_res = try ci_ch.recv()
+                            let .Ok(tick_now) = tick_res else { break }
+                            match ci_mode {
+                                .Live => _run_default_ci_tick(ci_cfg, ci_env, tick_now),
+                                .StallProbe { sleep_ms } => _run_ci_stall_probe(ci_cfg, sleep_ms),
+                            }
+                            std.sync.Shared.with(busy_w) { flag =>
+                                flag.store(0u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                }
+
+                let dr_ch = std.sync.Channel.new<i64>(1u64)
+                let dr_sink = std.sync.Channel.sink(dr_ch)
+                let dr_busy = std.sync.Shared.new_atomic<u32>(0u32)
+                let dr_cfg = DiskReaperConfig {
+                    repo_path: svc.repo_path.clone(),
+                    worktree_path: svc.worktree_path.clone(),
+                    inbox_dir: cfg.inbox_dir.clone(),
+                    blood_bin: svc.blood_bin.clone(),
+                    min_free_bytes_threshold: svc.min_free_bytes_threshold,
+                    inbox_ttl_sec: svc.inbox_ttl_sec,
+                    blood_cache_max_gb: svc.blood_cache_max_gb,
+                }
+                let dr_task = fork {
+                    let busy_w = std.sync.Shared.share(dr_busy)
+                    defer std.sync.Shared.release_atomic(move busy_w)
+                    if dr_enabled {
+                        while true {
+                            let tick_res = try dr_ch.recv()
+                            let .Ok(tick_now) = tick_res else { break }
+                            provide { DiskSpace.Host, ReaperRunner.Host } {
+                                let receipt = run_disk_reaper_fs_only(dr_cfg, tick_now)
+                                if !receipt.ok {
+                                    let details = std.json.encode(receipt)
+                                    std.sys.Stdio.eprintln("disk_reaper_tick_error: $details")
+                                }
+                            }
+                            std.sync.Shared.with(busy_w) { flag =>
+                                flag.store(0u32, std.sync.Ordering.Release)
+                            }
+                        }
+                    }
+                }
+
+                while !shutting_down {
+                    let now_sec = now_epoch_sec()
+
+                    if hb_enabled && now_sec >= next_hb_sec {
+                        next_hb_sec = now_sec + svc.heartbeat_interval_sec
+                        _try_dispatch_scheduled_tick(hb_sink, hb_busy, now_sec)
+                    }
+
+                    if rz_enabled && now_sec >= next_rz_sec {
+                        next_rz_sec = now_sec + svc.red_zone_interval_sec
+                        _try_dispatch_scheduled_tick(rz_sink, rz_busy, now_sec)
+                    }
+
+                    if wd_enabled && now_sec >= next_wd_sec {
+                        next_wd_sec = now_sec + svc.watchdog_interval_sec
+                        _try_dispatch_scheduled_tick(wd_sink, wd_busy, now_sec)
+                    }
+
+                    if ci_enabled && now_sec >= next_ci_sec {
+                        next_ci_sec = now_sec + svc.ci_base_interval_sec
+                        _try_dispatch_scheduled_tick(ci_sink, ci_busy, now_sec)
+                    }
+
+                    if dr_enabled && now_sec >= next_dr_sec {
+                        next_dr_sec = now_sec + svc.reaper_interval_sec
+                        // Keep BudgetLedgerEngine mutations strictly on the accept loop thread;
+                        // slow disk probes and subprocesses run on the dedicated dr worker.
+                        try {
+                            let exp = ledger_settle_all_expired(mut engine, now_sec)?
+                            if !exp.ok {
+                                std.sys.Stdio.eprintln("disk_reaper_ledger_error: ${exp.error}")
+                            }
+                        } catch {
+                            e => std.sys.Stdio.eprintln("disk_reaper_ledger_error: $e"),
+                        }
+                        _try_dispatch_scheduled_tick(dr_sink, dr_busy, now_sec)
+                    }
+
+                    let accept_res = try std.sys.Net.accept(listener)
+                    match accept_res {
+                        .Ok(client) => {
+                            shutting_down = serve_client(move client, mut engine, cfg, svc, guard.pid, bound_port)
+                        },
+                        .Err(_e) => {
+                            let wait_ns: u64 = 250_000_000u64
+                            let check_sec = now_epoch_sec()
+                            if hb_enabled { wait_ns = min_wait_for_due(check_sec, next_hb_sec, wait_ns) }
+                            if rz_enabled { wait_ns = min_wait_for_due(check_sec, next_rz_sec, wait_ns) }
+                            if wd_enabled { wait_ns = min_wait_for_due(check_sec, next_wd_sec, wait_ns) }
+                            if ci_enabled { wait_ns = min_wait_for_due(check_sec, next_ci_sec, wait_ns) }
+                            if dr_enabled { wait_ns = min_wait_for_due(check_sec, next_dr_sec, wait_ns) }
+                            if wait_ns == 0u64 {
+                                continue
+                            }
+                            events.clear()
+                            let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+                            if wait_res is .Err(pe) {
+                                std.sys.Stdio.eprintln("listener_poll_wait_error: $pe")
+                            }
+                        },
+                    }
+                }
+
+                std.sync.Sink.close(hb_sink)
+                std.sync.Sink.release(move hb_sink)
+                std.sync.Sink.close(rz_sink)
+                std.sync.Sink.release(move rz_sink)
+                std.sync.Sink.close(wd_sink)
+                std.sync.Sink.release(move wd_sink)
+                std.sync.Sink.close(ci_sink)
+                std.sync.Sink.release(move ci_sink)
+                std.sync.Sink.close(dr_sink)
+                std.sync.Sink.release(move dr_sink)
+
+                std.tasks.Task.join_ok(move hb_task)
+                std.tasks.Task.join_ok(move rz_task)
+                std.tasks.Task.join_ok(move wd_task)
+                std.tasks.Task.join_ok(move ci_task)
+                std.tasks.Task.join_ok(move dr_task)
+
+                std.sync.Channel.release(move hb_ch)
+                std.sync.Channel.release(move rz_ch)
+                std.sync.Channel.release(move wd_ch)
+                std.sync.Channel.release(move ci_ch)
+                std.sync.Channel.release(move dr_ch)
+
+                std.sync.Shared.release_atomic(move hb_busy)
+                std.sync.Shared.release_atomic(move rz_busy)
+                std.sync.Shared.release_atomic(move wd_busy)
+                std.sync.Shared.release_atomic(move ci_busy)
+                std.sync.Shared.release_atomic(move dr_busy)
+        }
     }
 
     0
+}
+
+pub fn run_rpc_server_with_services(
+    svc: DaemonServiceConfig,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+    run_rpc_server_with_ci_mode(svc, CiWorkerMode.Live)
+}
+
+pub fn run_rpc_server(
+    cfg: DaemonConfig,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+    run_rpc_server_with_services(default_service_config(cfg))
 }

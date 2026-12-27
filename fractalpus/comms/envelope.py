@@ -293,11 +293,18 @@ class CommsEnvelopeV1:
     def from_dict(cls, data: dict[str, Any]) -> CommsEnvelopeV1:
         if not isinstance(data, dict):
             raise ValueError("CommsEnvelopeV1.from_dict expects a dict")
+        raw_message = data.get("message", "")
+        if not isinstance(raw_message, str) or not raw_message.strip():
+            raw_body = data.get("body", "")
+            if isinstance(raw_body, str) and raw_body.strip():
+                raw_message = raw_body
+            elif not isinstance(raw_message, str):
+                raw_message = ""
         return cls(
             to=data.get("to", ""),
             kind=data.get("kind", ""),
             priority=data.get("priority"),
-            message=data.get("message", ""),
+            message=raw_message,
             payload=data.get("payload") if data.get("payload") is not None else {},
             sender_cid=data.get("sender_cid", ""),
             sender_role=data.get("sender_role", ""),

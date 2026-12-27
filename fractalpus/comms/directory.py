@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Any, Iterator
 
@@ -66,6 +67,8 @@ __all__ = [
 _DIRECTORY_FILENAME = "bus_directory.json"
 _INBOX_DIRNAME = "bus_inbox"
 _ROTATION_JOURNAL_FILENAME = "_rotation_journal.jsonl"
+_LOCAL_THREAD_LOCKS_GUARD = threading.Lock()
+_LOCAL_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _SAFE_CID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -163,104 +166,116 @@ def _read_json_file(path: str | Path, default: Any = None) -> Any:
         return default
 
 
+def _get_local_thread_lock(lock_path: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    with _LOCAL_THREAD_LOCKS_GUARD:
+        lk = _LOCAL_THREAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _LOCAL_THREAD_LOCKS[key] = lk
+        return lk
+
+
 @contextmanager
 def _file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
-    if _hook_file_lock is not None:
-        with _hook_file_lock(lock_path, timeout_s=timeout_s):
-            yield
-        return
-
     target = Path(lock_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    tlock = _get_local_thread_lock(target)
+    with tlock:
+        if _hook_file_lock is not None:
+            with _hook_file_lock(target, timeout_s=timeout_s):
+                yield
+            return
 
-    msvcrt_mod: Any = None
-    fcntl_mod: Any = None
-    if os.name == "nt":
-        try:
-            import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
-        except ImportError:
-            msvcrt_mod = None
-    else:
-        try:
-            import fcntl as fcntl_mod  # type: ignore[import-not-found]
-        except ImportError:
-            fcntl_mod = None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
 
-    if msvcrt_mod is not None:
-        fh = open(target, "a+b")
-        locked = False
+        msvcrt_mod: Any = None
+        fcntl_mod: Any = None
+        if os.name == "nt":
+            try:
+                import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
+            except ImportError:
+                msvcrt_mod = None
+        else:
+            try:
+                import fcntl as fcntl_mod  # type: ignore[import-not-found]
+            except ImportError:
+                fcntl_mod = None
+
+        if msvcrt_mod is not None:
+            fh = open(target, "a+b")
+            locked = False
+            try:
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                yield
+            finally:
+                if locked:
+                    try:
+                        fh.seek(0)
+                        msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                fh.close()
+            return
+
+        if fcntl_mod is not None:
+            fh = open(target, "a+b")
+            locked = False
+            try:
+                while True:
+                    try:
+                        fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                yield
+            finally:
+                if locked:
+                    try:
+                        fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+                    except OSError:
+                        pass
+                fh.close()
+            return
+
+        fd: int | None = None
+        acquired = False
         try:
             while True:
                 try:
-                    fh.seek(0)
-                    msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
-                    locked = True
+                    fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                    acquired = True
                     break
-                except OSError:
+                except FileExistsError:
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.01)
+                except OSError:
+                    break
             yield
         finally:
-            if locked:
+            if fd is not None:
                 try:
-                    fh.seek(0)
-                    msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
+                    os.close(fd)
                 except OSError:
                     pass
-            fh.close()
-        return
-
-    if fcntl_mod is not None:
-        fh = open(target, "a+b")
-        locked = False
-        try:
-            while True:
+            if acquired:
                 try:
-                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.01)
-            yield
-        finally:
-            if locked:
-                try:
-                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+                    target.unlink()
                 except OSError:
                     pass
-            fh.close()
-        return
-
-    fd: int | None = None
-    acquired = False
-    try:
-        while True:
-            try:
-                fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                acquired = True
-                break
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.01)
-            except OSError:
-                break
-        yield
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if acquired:
-            try:
-                target.unlink()
-            except OSError:
-                pass
 
 
 def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
@@ -483,6 +498,7 @@ def register_entry(
         directory = load_directory(ops_dir)
         existing = directory["entries"].get(clean_key)
         previous_cids: list[str] = []
+        preserved_rebound_at_utc = ""
         if isinstance(existing, dict):
             prev = existing.get("previous_cids")
             if isinstance(prev, list):
@@ -490,6 +506,10 @@ def register_entry(
             old_cid = str(existing.get("conversation_id") or "")
             if old_cid and old_cid != clean_cid and old_cid not in previous_cids:
                 previous_cids.append(old_cid)
+            if old_cid == clean_cid:
+                raw_rebound = existing.get("rebound_at_utc")
+                if isinstance(raw_rebound, str) and raw_rebound.strip():
+                    preserved_rebound_at_utc = raw_rebound.strip()
 
         now = _utc_now_iso()
         entry: dict[str, Any] = {
@@ -504,6 +524,8 @@ def register_entry(
             "previous_cids": previous_cids,
             "updated_at_utc": now,
         }
+        if preserved_rebound_at_utc:
+            entry["rebound_at_utc"] = preserved_rebound_at_utc
         directory["entries"][clean_key] = entry
 
         for topic in clean_topics:
@@ -1608,6 +1630,49 @@ def drain_urgent_inbox(
     return drained
 
 
+def _render_fallback_envelope_text(env_data: dict[str, Any]) -> str:
+    """Render a redacted fallback push text for unknown-kind or legacy envelopes."""
+    priority_str = redact_secret_text(str(env_data.get("priority") or "NORMAL").strip().upper(), max_len=32) or "NORMAL"
+    kind_str = redact_secret_text(str(env_data.get("kind") or "UNKNOWN").strip().upper(), max_len=64) or "UNKNOWN"
+    to_str = redact_secret_text(str(env_data.get("to") or env_data.get("recipient_cid") or "unknown").strip(), max_len=120) or "unknown"
+    sender_parts = [
+        redact_secret_text(str(p).strip(), max_len=120)
+        for p in (
+            env_data.get("sender_role") or env_data.get("from"),
+            env_data.get("sender_slot"),
+            env_data.get("sender_cid"),
+        )
+        if isinstance(p, str) and p.strip()
+    ]
+    sender_str = "/".join(sender_parts) if sender_parts else "unknown"
+    env_id = redact_secret_text(
+        str(env_data.get("envelope_id") or env_data.get("id") or env_data.get("idempotency_key") or "unknown").strip(),
+        max_len=120,
+    ) or "unknown"
+    lines = [f"[COMMS:{priority_str}:{kind_str}] to={to_str} from={sender_str} id={env_id}"]
+    subject = env_data.get("subject")
+    if isinstance(subject, str) and subject.strip():
+        lines.append(redact_secret_text(subject.strip(), max_len=240))
+    raw_msg = env_data.get("message")
+    if not isinstance(raw_msg, str) or not raw_msg.strip():
+        raw_msg = env_data.get("body")
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        lines.append(redact_secret_text(raw_msg.strip(), max_len=2000))
+    payload = env_data.get("payload")
+    if isinstance(payload, dict) and payload:
+        compact_payload = json.dumps(
+            redact_payload(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+        if len(compact_payload) > 400:
+            compact_payload = compact_payload[:397] + "..."
+        lines.append(f"payload={compact_payload}")
+    return "\n".join(lines)
+
+
 def drain_inbox_for_session_start(
     cid: str,
     *,
@@ -1691,7 +1756,8 @@ def drain_inbox_for_session_start(
             envelopes.append(env.to_dict())
             rendered_parts.append(env.render_push_text())
         except ValueError:
-            envelopes.append(env_data)
+            envelopes.append(redact_payload(env_data))
+            rendered_parts.append(_render_fallback_envelope_text(env_data))
 
     rendered_summary = "\n---\n".join(rendered_parts)
     return {

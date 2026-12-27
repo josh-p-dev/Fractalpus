@@ -2,12 +2,12 @@ Package {
     name: "fractalpus_cli"
     version: "0.1.0"
     entry: "fractalpus_cli.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "fractalpus_kernel", source: .Path { path: "../kernel" }, caps: [] }
         Dep { name: "fractalpus_hooks", source: .Path { path: "../hooks" }, caps: [.Fs, .Random, .Stdio] }
         Dep { name: "bus_comms", source: .Path { path: "../bus_comms" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }
-        Dep { name: "autopilot", source: .Path { path: "../autopilot" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "autopilot", source: .Path { path: "../autopilot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "smartscripts", source: .Path { path: "../smartscripts" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "architect", source: .Path { path: "../architect" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "memory", source: .Path { path: "../memory" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }

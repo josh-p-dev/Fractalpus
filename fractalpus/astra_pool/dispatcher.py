@@ -175,9 +175,12 @@ def build_review_disposition(
     p1_count = int(data.get("p1_count") or 0)
     p2_count = int(data.get("p2_count") or 0)
     raw_verdict = str(data.get("verdict") or "UNKNOWN").upper()
+    has_blocking_findings = p0_count > 0 or p1_count > 0 or any(
+        str(f.get("severity") or "").upper() in ("P0", "P1") for f in findings if isinstance(f, Mapping)
+    )
     if error or exit_code != 0:
-        verdict = "FAIL" if raw_verdict == "FAIL" else "UNKNOWN"
-    elif p0_count > 0 or p1_count > 0:
+        verdict = "FAIL" if has_blocking_findings else "UNKNOWN"
+    elif has_blocking_findings:
         verdict = "FAIL"
     elif raw_verdict == "PASS":
         verdict = "PASS"
@@ -483,21 +486,17 @@ def _record_audit(
             exit_code=result["exit_code"], error="audit_refs_changed",
         )
         return
-    if m.compile_scars and (
-        parsed["verdict"] == "FAIL" or parsed.get("p0_count", 0) > 0 or parsed.get("p1_count", 0) > 0
-    ):
-        scar_compilation = _compile_scars(m, text, result["wave_id"])
-        result["scar_compilation"] = scar_compilation
     if head_sha:
         merge_base_sha = _git_sha(root, "merge-base", base, "HEAD") or base_sha
-    disposition = build_review_disposition(
+    # Persist the non-PASS receipt BEFORE optional scar compilation so an interrupted
+    # compile can never leave a previous PASS receipt usable for this SHA.
+    provisional_disposition = build_review_disposition(
         pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
         merge_base_sha=merge_base_sha, base_ref=base, parsed=parsed,
         exit_code=result["exit_code"], error=str(result.get("error") or ""),
-        scar_compilation=scar_compilation,
     )
-    result["review_disposition"] = disposition
-    result["compiled_tablet_ids"] = list(disposition["compiled_tablet_ids"])
+    result["review_disposition"] = provisional_disposition
+    result["compiled_tablet_ids"] = []
     if head_sha:
         path = write_astra_pre_pr_receipt(
             root, head_sha=head_sha, base_sha=base_sha, merge_base_sha=merge_base_sha,
@@ -505,10 +504,34 @@ def _record_audit(
             report_path=Path(m.output_path) if result.get("output_bytes") else None,
             output_sha256=result.get("output_sha256", ""), model=m.model,
             effort=result["effort"], wave_id=result["wave_id"],
-            review_disposition=disposition, scar_compilation=scar_compilation,
+            review_disposition=provisional_disposition,
         )
         result["astra_receipt_path"] = str(path)
         result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
+    if m.compile_scars and (
+        parsed["verdict"] == "FAIL" or parsed.get("p0_count", 0) > 0 or parsed.get("p1_count", 0) > 0
+    ):
+        scar_compilation = _compile_scars(m, text, result["wave_id"])
+        result["scar_compilation"] = scar_compilation
+        disposition = build_review_disposition(
+            pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
+            merge_base_sha=merge_base_sha, base_ref=base, parsed=parsed,
+            exit_code=result["exit_code"], error=str(result.get("error") or ""),
+            scar_compilation=scar_compilation,
+        )
+        result["review_disposition"] = disposition
+        result["compiled_tablet_ids"] = list(disposition["compiled_tablet_ids"])
+        if head_sha:
+            path = write_astra_pre_pr_receipt(
+                root, head_sha=head_sha, base_sha=base_sha, merge_base_sha=merge_base_sha,
+                base_ref=base, parsed=parsed,
+                report_path=Path(m.output_path) if result.get("output_bytes") else None,
+                output_sha256=result.get("output_sha256", ""), model=m.model,
+                effort=result["effort"], wave_id=result["wave_id"],
+                review_disposition=disposition, scar_compilation=scar_compilation,
+            )
+            result["astra_receipt_path"] = str(path)
+            result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
 
 
 def _run_one(
@@ -583,14 +606,12 @@ def _run_one(
             _record_audit(m, result, text, base, refs)
         except (OSError, ValueError) as exc:
             result.setdefault("error", str(exc))
-            result.setdefault(
-                "review_disposition",
-                build_review_disposition(
-                    pr_id=m.source_pr, reviewed_sha=refs[0], base_sha=refs[1],
-                    base_ref=base, parsed={"verdict": "UNKNOWN"},
-                    exit_code=result.get("exit_code", 1), error=str(result.get("error") or exc),
-                ),
+            result["review_disposition"] = build_review_disposition(
+                pr_id=m.source_pr, reviewed_sha=refs[0], base_sha=refs[1],
+                base_ref=base, parsed={"verdict": "UNKNOWN"},
+                exit_code=result.get("exit_code", 1), error=str(result.get("error") or exc),
             )
+            result["compiled_tablet_ids"] = []
     elif text:
         verdict = parse_astra_audit_report(text)["verdict"]
         if verdict != "UNKNOWN" or _VERDICT_HEADER.search(text):

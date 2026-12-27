@@ -988,15 +988,19 @@ def format_tablet_card(tablet: ArrivalTablet | dict[str, Any]) -> str:
 
 def _iter_matching_repo_files(
     root: Path, globs: tuple[str, ...], suffixes: frozenset[str], max_files: int = 256
-) -> list[Path]:
+) -> tuple[list[Path], bool]:
+    """Return ``(matching_files, truncated)``, inspecting explicit literal paths first."""
     found: list[Path] = []
+    seen: set[Path] = set()
     patterns = [g.replace("\\", "/").removeprefix("./") for g in globs] or ["**"]
-    for clean in patterns:
-        if not any(c in clean for c in "*?["):
-            cand = root / clean
-            if cand.is_file() and (not suffixes or cand.suffix.lower() in suffixes) and cand not in found:
-                found.append(cand)
-            continue
+    literals = [p for p in patterns if not any(c in p for c in "*?[")]
+    wildcards = [p for p in patterns if any(c in p for c in "*?[")]
+    for clean in literals:
+        cand = root / clean
+        if cand.is_file() and (not suffixes or cand.suffix.lower() in suffixes) and cand not in seen:
+            seen.add(cand)
+            found.append(cand)
+    for clean in wildcards:
         prefix_parts = []
         for part in clean.split("/"):
             if any(c in part for c in "*?["):
@@ -1012,11 +1016,12 @@ def _iter_matching_repo_files(
                 rel = cand.relative_to(root)
                 if suffixes and rel.suffix.lower() not in suffixes:
                     continue
-                if (clean == "**" or _tablet_glob_match(rel.as_posix(), clean)) and cand not in found:
-                    found.append(cand)
+                if (clean == "**" or _tablet_glob_match(rel.as_posix(), clean)) and cand not in seen:
                     if len(found) >= max_files:
-                        return found
-    return found
+                        return found, True
+                    seen.add(cand)
+                    found.append(cand)
+    return found, False
 
 
 def _build_compiled_tablet_probe(spec: dict[str, Any]) -> _Probe:
@@ -1029,6 +1034,7 @@ def _build_compiled_tablet_probe(spec: dict[str, Any]) -> _Probe:
     def probe(root: Path, targets: Sequence[Path] | None) -> _Result:
         evidence: list[str] = []
         resolved_root = root.resolve(strict=targets is not None)
+        truncated = False
         if targets is not None:
             candidates = []
             for t in targets:
@@ -1042,15 +1048,17 @@ def _build_compiled_tablet_probe(spec: dict[str, Any]) -> _Probe:
                 ):
                     continue
                 candidates.append(p)
+            if not candidates:
+                return "BLOCKED_P0", ["No eligible source files"]
         else:
-            candidates = _iter_matching_repo_files(resolved_root, globs, suffixes)
+            candidates, truncated = _iter_matching_repo_files(resolved_root, globs, suffixes)
 
         for path in candidates:
             rel = path.relative_to(resolved_root).as_posix()
             try:
                 text = _read_source(path).decode("utf-8-sig", errors="replace")
-            except OSError:
-                continue
+            except OSError as exc:
+                return "BLOCKED_P0", [f"{rel}: cannot inspect source: {exc}"]
             if kind == "ast_predicate":
                 try:
                     lines = _ast_predicate_lines(_python_tree(text), pattern)
@@ -1066,7 +1074,11 @@ def _build_compiled_tablet_probe(spec: dict[str, Any]) -> _Probe:
                         break
             if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
                 return severity, evidence[:_MAX_EVIDENCE_PER_TABLET]
-        return (severity, evidence[:_MAX_EVIDENCE_PER_TABLET]) if evidence else ("CONFIRMED", [])
+        if evidence:
+            return severity, evidence[:_MAX_EVIDENCE_PER_TABLET]
+        if truncated:
+            return "BLOCKED_P0", ["Compiled tablet scan exceeded 256 matching files (incomplete coverage)"]
+        return "CONFIRMED", []
 
     return probe
 
@@ -1099,11 +1111,14 @@ def load_compiled_arrival_tablets(
     except OSError as exc:
         return _invalid_store_tablet("T-ASTRA-STORE-UNREADABLE", f"Cannot read {path.name}: {exc}")
     if not raw.strip():
-        return []
+        return _invalid_store_tablet("T-ASTRA-STORE-INVALID", f"Compiled tablets store {path.name} is empty")
     try:
         data = json.loads(raw)
-        entries = data if isinstance(data, list) else data.get("tablets", [])
-        if not isinstance(entries, list):
+        if isinstance(data, list):
+            entries = data
+        elif isinstance(data, dict) and isinstance(data.get("tablets"), list):
+            entries = data["tablets"]
+        else:
             raise ValueError("Expected a list or {'tablets': [...]} object")
         tablets: list[ArrivalTablet] = []
         for entry in entries:

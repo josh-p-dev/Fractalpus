@@ -877,7 +877,15 @@ class ReopenTriggerRegistry:
             elif event == "challenge":
                 self._challenges.append(CrossLanguageChallenge.from_dict(entry["record"]))
             elif event == "affordance_unlock":
-                self._affordance_unlocks.append(AffordanceUnlockEvent.from_dict(entry["record"]))
+                raw_rec = entry.get("record")
+                if isinstance(raw_rec, dict) and all(
+                    isinstance(raw_rec.get(k), str) and raw_rec.get(k)
+                    for k in ("event_id", "capability_id", "lane_id")
+                ):
+                    try:
+                        self._affordance_unlocks.append(AffordanceUnlockEvent.from_dict(raw_rec))
+                    except (KeyError, TypeError, ValueError):
+                        pass
 
     def register(self, trigger: ReopenTrigger) -> ReopenTrigger:
         """Register (or replace) a reopen trigger and persist to JSONL."""
@@ -978,11 +986,12 @@ class ReopenTriggerRegistry:
                 dedup_reasons = tuple(dict.fromkeys(reasons))
                 dedup_trigs = tuple(dict.fromkeys(trig_ids))
                 cmd = format_command(card["entry_command"])
-                lat = float(card["measured_latency_ms"])
+                lat = card["measured_latency_ms"]
+                lat_label = f"{lat:.3f}ms" if lat is not None else "n/a"
                 alert = re.sub(
                     r"[\r\n]+",
                     " ",
-                    f"[AFFORDANCE_UNLOCK] {cid} ({lat:.3f}ms) for {lane_id}: "
+                    f"[AFFORDANCE_UNLOCK] {cid} ({lat_label}) for {lane_id}: "
                     f"{','.join(dedup_reasons)} -> run: {cmd}",
                 ).strip()
                 digest = hashlib.sha256(f"{lane_id}|{cid}|{emitted_iso}".encode("utf-8")).hexdigest()[:12]
@@ -1549,7 +1558,7 @@ class AffordanceUnlockEvent:
     matched_reasons: tuple[str, ...] = ()
     matched_trigger_ids: tuple[str, ...] = ()
     runnable_command: str = ""
-    measured_latency_ms: float = 0.0
+    measured_latency_ms: float | None = None
     one_line_alert: str = ""
     emitted_utc: str = field(default_factory=utc_now_iso)
     expiry_utc: str = ""
@@ -1578,6 +1587,12 @@ class AffordanceUnlockEvent:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AffordanceUnlockEvent:
+        raw_lat = data.get("measured_latency_ms")
+        lat = (
+            float(raw_lat)
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(float(raw_lat))
+            else None
+        )
         return cls(
             event_id=str(data["event_id"]),
             capability_id=str(data["capability_id"]),
@@ -1585,7 +1600,7 @@ class AffordanceUnlockEvent:
             matched_reasons=tuple(data.get("matched_reasons", ())),
             matched_trigger_ids=tuple(data.get("matched_trigger_ids", ())),
             runnable_command=str(data.get("runnable_command", "")),
-            measured_latency_ms=float(data.get("measured_latency_ms", 0.0)),
+            measured_latency_ms=lat,
             one_line_alert=str(data.get("one_line_alert", "")),
             emitted_utc=str(data.get("emitted_utc", utc_now_iso())),
             expiry_utc=str(data.get("expiry_utc", "")),
@@ -1602,10 +1617,16 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
 
 def _coerce_capability_card(raw: Any) -> dict[str, Any]:
     extra = dict(_get_field(raw, "extra_metrics", None) or {})
-    lat = float(_get_field(raw, "measured_latency_ms", 0.0) or 0.0)
+    raw_lat = _get_field(raw, "measured_latency_ms", None)
+    lat: float | None = (
+        float(raw_lat)
+        if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(float(raw_lat))
+        else None
+    )
     supersedes = tuple(str(s).strip() for s in (_get_field(raw, "supersedes", ()) or ()) if str(s).strip())
     metrics = dict(extra)
-    metrics.setdefault("latency_ms", lat)
+    if lat is not None:
+        metrics.setdefault("latency_ms", lat)
     if supersedes and "supersedes" not in metrics:
         metrics["supersedes"] = list(supersedes)
     return {
@@ -1633,6 +1654,7 @@ def _coerce_open_lane(raw: Any) -> dict[str, Any]:
 
 
 def _card_dict_satisfies_trigger(card: dict[str, Any], trigger: ReopenTrigger) -> bool:
+    # Require explicit scope overlap so an untagged/unglobbed decision never matches unrelated tools.
     in_scope = False
     if trigger.affected_globs and card["affected_globs"] and globs_overlap(trigger.affected_globs, card["affected_globs"]):
         in_scope = True
@@ -1641,8 +1663,6 @@ def _card_dict_satisfies_trigger(card: dict[str, Any], trigger: ReopenTrigger) -
     elif trigger.chosen_option and card["supersedes"]:
         chosen = normalize_tag(trigger.chosen_option)
         in_scope = any(normalize_tag(sup) == chosen for sup in card["supersedes"])
-    elif not (trigger.affected_globs or trigger.abstraction_tags or trigger.chosen_option):
-        in_scope = True
     if not in_scope or not trigger.reopen_conditions:
         return False
     checks = [cond.evaluate(card["metrics"], card["preserved_invariants"])[0] for cond in trigger.reopen_conditions]

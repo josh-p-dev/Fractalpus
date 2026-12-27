@@ -836,9 +836,13 @@ def _read_tablets(path: Path) -> list[dict[str, Any]]:
     except FileNotFoundError:
         return []
     if not text.strip():
-        return []
+        raise ValueError(f"Compiled tablets store {path.name} is empty")
     data = json.loads(text)
-    return data if isinstance(data, list) else data.get("tablets", [])
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("tablets"), list):
+        return data["tablets"]
+    raise ValueError("Expected a list or {'tablets': [...]} object")
 
 
 def compile_rule_to_arrival_tablet(
@@ -960,8 +964,15 @@ def compile_scars_from_findings(
                                 candidate, expiry_days=tablet_expiry_days, now_utc=now_dt
                             )
                         )
-                    except (ImportError, ValueError):
-                        pass
+                    except (ImportError, ValueError) as exc:
+                        tablet_err = f"tablet_compile_failed: {exc}"
+                        rejected.append(
+                            {
+                                "rule_id": candidate.rule_id,
+                                "passed": False,
+                                "rejection_reason": tablet_err,
+                            }
+                        )
                 continue
             rejection = test["rejection_reason"]
             rejected.append({"rule_id": candidate.rule_id, **test})
@@ -976,12 +987,17 @@ def compile_scars_from_findings(
                 repo_root=root,
             )
         )
+    tablet_errors: list[str] = []
     if promoted:
         promoted = _merge_rules(target, promoted, now)
-    if compiled_tablets:
-        compiled_tablets = _merge_compiled_tablets(tablet_target, compiled_tablets, now)
     if entries:
         _append_scars(graveyard, entries)
+    if compiled_tablets:
+        try:
+            compiled_tablets = _merge_compiled_tablets(tablet_target, compiled_tablets, now)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            tablet_errors.append(f"tablet_persist_failed: {exc}")
+            compiled_tablets = []
     counts = {
         "wave_id": wave,
         "source_pr": source_pr,
@@ -1008,6 +1024,7 @@ def compile_scars_from_findings(
         "promoted_rules": promoted,
         "compiled_tablets": compiled_tablets,
         "compiled_tablet_ids": [t["tablet_id"] for t in compiled_tablets],
+        "tablet_errors": tablet_errors,
         "graveyard_entries": entries,
         "rejected_rules": rejected,
         "rules_path": str(target),

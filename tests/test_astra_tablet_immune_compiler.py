@@ -194,13 +194,66 @@ def test_corrupt_compiled_tablets_store_fails_closed(tmp_path: Path) -> None:
     (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
     store = repo / COMPILED_TABLETS_RELPATH
     store.parent.mkdir(parents=True)
-    store.write_text("{not valid json", encoding="utf-8")
+    for payload in ("{not valid json", "", "   \n", "{}", "null", '{"tablets": "bad"}'):
+        store.write_text(payload, encoding="utf-8")
+        loaded = load_compiled_arrival_tablets(repo)
+        assert len(loaded) == 1
+        assert loaded[0].severity == "BLOCKED_P0"
+        report = run_arrival_tablets(repo, target_paths=["src/a.py"])
+        assert report.verdict == "BLOCKED_P0"
 
-    loaded = load_compiled_arrival_tablets(repo)
-    assert len(loaded) == 1
-    assert loaded[0].severity == "BLOCKED_P0"
-    report = run_arrival_tablets(repo, target_paths=["src/a.py"])
-    assert report.verdict == "BLOCKED_P0"
+
+def test_compiled_tablet_truncation_unreadable_and_zero_eligible_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    for i in range(260):
+        (repo / "pkg" / f"m_{i:03d}.py").write_text("x = 1\n", encoding="utf-8")
+    expiry = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    spec = serialize_compiled_tablet(
+        {
+            "tablet_id": "T-ASTRA-EXECTEST",
+            "title": "No exec",
+            "severity": "BLOCKED_P0",
+            "falsifies_assumption": "No exec calls",
+            "expiry_utc": expiry,
+            "language": "python",
+            "kind": "ast_predicate",
+            "pattern_or_ast_predicate": "ast:call:exec",
+            "affected_globs": ["pkg/*.py"],
+            "source_pr": "#2655",
+            "rule_id": "scar-rule-exectest",
+        }
+    )
+    store = repo / COMPILED_TABLETS_RELPATH
+    store.parent.mkdir(parents=True)
+    store.write_text(json.dumps({"tablets": [spec]}), encoding="utf-8")
+
+    # Exceeding 256 matching files fails closed instead of silently confirming.
+    trunc_report = run_arrival_tablets(repo, tablet_ids=["T-ASTRA-EXECTEST"])
+    assert trunc_report.verdict == "BLOCKED_P0"
+    assert any("incomplete coverage" in e for e in trunc_report.diffs[0].evidence)
+
+    # Explicitly selecting the tablet against an ineligible file fails closed.
+    (repo / "README.md").write_text("# docs\n", encoding="utf-8")
+    ineligible = run_arrival_tablets(repo, target_paths=["README.md"], tablet_ids=["T-ASTRA-EXECTEST"])
+    assert ineligible.verdict == "BLOCKED_P0"
+
+    # PermissionError while reading a matching file fails closed.
+    import fractalpus.epistemic.arrival_tablets as tablets_mod
+
+    orig_read = tablets_mod._read_source
+
+    def _deny(path: Path) -> bytes:
+        if path.name == "m_000.py":
+            raise PermissionError("access denied")
+        return orig_read(path)
+
+    monkeypatch.setattr(tablets_mod, "_read_source", _deny)
+    denied = run_arrival_tablets(repo, target_paths=["pkg/m_000.py"], tablet_ids=["T-ASTRA-EXECTEST"])
+    assert denied.verdict == "BLOCKED_P0"
+    assert any("cannot inspect source" in e for e in denied.diffs[0].evidence)
 
 
 def test_dispatcher_record_audit_emits_review_disposition_and_compiles_tablets(
@@ -250,17 +303,42 @@ def test_dispatcher_record_audit_emits_review_disposition_and_compiles_tablets(
     assert receipt["review_disposition"]["hold_merge"] is True
     assert receipt["review_disposition"]["compiled_tablet_ids"] == disp["compiled_tablet_ids"]
 
-    # Empty or failed service never produces an approving PASS disposition.
-    empty_disp = build_review_disposition(
+    # Empty or failed service (incl. timeout exit 124) never approves or requests code repair.
+    timeout_disp = build_review_disposition(
         pr_id="#2655",
         reviewed_sha=head_sha,
-        parsed={"verdict": "PASS"},
-        exit_code=1,
-        error="codex_failed",
+        parsed={"verdict": "FAIL", "p0_count": 0, "p1_count": 0, "findings": []},
+        exit_code=124,
+        error="timeout",
     )
-    assert empty_disp["hold_merge"] is True
-    assert empty_disp["verdict"] != "PASS"
-    assert empty_disp["disposition"] == "unverified_hold"
+    assert timeout_disp["hold_merge"] is True
+    assert timeout_disp["verdict"] == "UNKNOWN"
+    assert timeout_disp["disposition"] == "unverified_hold"
+
+    # Prior PASS receipt is overwritten BEFORE optional scar compilation runs.
+    import fractalpus.astra_pool.dispatcher as disp_mod
+
+    pass_res = dict(result)
+    pass_res.pop("error", None)
+    _record_audit(mission, pass_res, "Verdict: PASS\n", "main", (head_sha, base_sha))
+    receipt_path = Path(pass_res["astra_receipt_path"])
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["verdict"] == "PASS"
+
+    seen_during_compile: dict = {}
+
+    def _boom_compile(_m, _t, _w):
+        seen_during_compile.update(json.loads(receipt_path.read_text(encoding="utf-8")))
+        raise RuntimeError("interrupted")
+
+    orig_compile = disp_mod._compile_scars
+    disp_mod._compile_scars = _boom_compile
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _record_audit(mission, dict(result), fail_text, "main", (head_sha, base_sha))
+    finally:
+        disp_mod._compile_scars = orig_compile
+    assert seen_during_compile["verdict"] == "FAIL"
+    assert seen_during_compile["review_disposition"]["hold_merge"] is True
 
     # Clean PASS approves merge with zero compiled tablets.
     pass_disp = build_review_disposition(
@@ -354,6 +432,96 @@ def test_reopen_registry_detects_affordance_unlocks_and_isolates_unrelated_lanes
     assert via_helper[0].lane_id == "lane-other"
 
 
+def test_scar_compiler_survives_corrupt_tablet_store_and_reports_oversized_tablet(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    tablet_store = repo / COMPILED_TABLETS_RELPATH
+    tablet_store.parent.mkdir(parents=True)
+    tablet_store.write_text("{corrupt", encoding="utf-8")
+    report = (
+        "Verdict: FAIL\n\n"
+        "[P0] Shell injection in src/a.py\n"
+        "Scope: src/**\n"
+        "```python\n"
+        "subprocess.run(cmd, shell=True)\n"
+        "```\n\n"
+        "[P1] Review concurrency design in src/a.py\n"
+        "Potential race under load; consider locking.\n"
+    )
+    res = compile_scars_from_astra_report(report, repo_root=repo, source_pr="#2655", wave_id="rev64", emit_ledger=False)
+    assert res["promoted_count"] == 1
+    assert res["graveyard_count"] == 1
+    assert res["compiled_tablets_count"] == 0
+    assert res["tablet_errors"]
+    assert (repo / ".ops" / "graveyard.jsonl").is_file()
+
+    # Oversized tablet (>4KB from 140 paths) is explicitly reported in rejected_rules.
+    repo2 = tmp_path / "repo2"
+    (repo2 / "src").mkdir(parents=True)
+    many_paths = ", ".join(f"src/very_long_module_name_{i:03d}.py" for i in range(140))
+    big_report = (
+        "Verdict: FAIL\n\n"
+        "[P0] Shell injection across many files\n"
+        f"Scope: {many_paths}\n"
+        "```python\n"
+        "subprocess.run(cmd, shell=True)\n"
+        "```\n"
+    )
+    big_res = compile_scars_from_astra_report(big_report, repo_root=repo2, source_pr="#2655", wave_id="rev64", emit_ledger=False)
+    assert big_res["promoted_count"] == 1
+    assert big_res["compiled_tablets_count"] == 0
+    assert any("tablet_compile_failed" in r["rejection_reason"] for r in big_res["rejected_rules"])
+
+
+def test_unscoped_trigger_and_missing_latency_never_trigger_false_unlocks(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / ".ops" / "reopen_triggers.jsonl"
+    now = "2026-12-26T20:00:00Z"
+    expiry = "2027-01-25T20:00:00Z"
+    reg = ReopenTriggerRegistry(store)
+    reg.register(
+        ReopenTrigger(
+            decision_id="dec-db-cache",
+            abandoned_option="db-cache",
+            reopen_conditions=(ReopenCondition(dimension="latency", operator="<", threshold=5.0, metric_key="latency_ms"),),
+            affected_globs=(),
+            runnable_probe_cmd=("lease-ownership", "59"),
+            expiry_utc=expiry,
+            created_utc=now,
+        )
+    )
+    # Untargeted/unglobbed decision must NOT match an unrelated markdown formatter.
+    md_card = {"capability_id": "md-fmt", "measured_latency_ms": 0.1, "affected_domains": ["docs"], "entry_command": "mdfmt"}
+    db_lane = {"lane_id": "lane-db", "open_domains": ["database"], "open_decision_ids": ["dec-db-cache"]}
+    assert reg.detect_affordance_unlocks([md_card], [db_lane], now_utc=now) == []
+
+    # Missing latency must NOT fabricate 0.000ms to satisfy <5ms trigger.
+    reg.register(
+        ReopenTrigger(
+            decision_id="dec-scoped-lat",
+            abandoned_option="fast-path",
+            reopen_conditions=(ReopenCondition(dimension="latency", operator="<", threshold=5.0, metric_key="latency_ms"),),
+            affected_globs=("src/*.py",),
+            runnable_probe_cmd=("lease-ownership", "59"),
+            expiry_utc=expiry,
+            created_utc=now,
+        )
+    )
+    no_lat_card = {"capability_id": "cap-no-lat", "affected_globs": ["src/*.py"], "entry_command": "run"}
+    events = reg.detect_affordance_unlocks(
+        [no_lat_card],
+        [{"lane_id": "lane-src", "open_files": ["src/app.py"], "open_decision_ids": ["dec-scoped-lat"]}],
+        now_utc=now,
+    )
+    assert len(events) == 1
+    assert events[0].measured_latency_ms is None
+    assert "(n/a)" in events[0].one_line_alert
+    assert "trigger:dec-scoped-lat" not in events[0].matched_reasons
+
+
 def test_mcp_epistemic_tablets_and_reopen_radar_remain_compatible(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / ".ops").mkdir(parents=True)
@@ -361,8 +529,9 @@ def test_mcp_epistemic_tablets_and_reopen_radar_remain_compatible(tmp_path: Path
     (repo / "src" / "clean.py").write_text("value = 42\n", encoding="utf-8")
 
     store = repo / ".ops" / "reopen_triggers.jsonl"
-    now = "2026-12-26T20:00:00Z"
-    expiry = "2027-01-25T20:00:00Z"
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expiry = (now_dt + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     reg = ReopenTriggerRegistry(store)
     reg.register(
         ReopenTrigger(
@@ -381,6 +550,9 @@ def test_mcp_epistemic_tablets_and_reopen_radar_remain_compatible(tmp_path: Path
         now_utc=now,
         persist=True,
     )
+    # Malformed affordance_unlock record must not break MCP reopen_radar replay.
+    with store.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "affordance_unlock", "record": {}}) + "\n")
 
     tab_status = call_tool("epistemic_tablets", {"action": "status"}, repo_root=repo)
     assert tab_status["ok"] is True

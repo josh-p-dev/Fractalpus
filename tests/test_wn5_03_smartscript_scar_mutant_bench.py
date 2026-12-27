@@ -25,7 +25,14 @@ def _valid_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "scar_id": scar_id,
         "dedupe_key": f"scar:{scar_id}",
+        "severity": "P1",
+        "category": "contract_parity",
+        "source_pr": "#2398",
+        "title": "Clean SCAR_CONTRACT verification fixture",
+        "counterexample": "Missing required SCAR_CONTRACT field or inverted fail-closed gate",
+        "expected_behavior": "Reject malformed or unsafe payloads fail-closed",
         "affected_paths": ["fractalpus/smartscripts/compiler.py"],
+        "target_test_path": "tests/test_wn5_03_smartscript_scar_mutant_bench.py",
         "param_type": "str",
         "param_value": "42",
         "spent_ms": 10,
@@ -406,7 +413,8 @@ def test_parity_bench_mismatch_honors_require_parity() -> None:
     assert strict_report.passed is False
     assert "byte_exact_parity_mismatch" in strict_report.failure_reasons
     assert strict_report.python_sha256 != strict_report.native_sha256
-    assert len(strict_report.parity_diffs) == 1
+    assert len(strict_report.parity_diffs) == 3
+    assert [d["iteration"] for d in strict_report.parity_diffs] == [0, 1, 2]
 
     relaxed_report = bench.run_native_vs_python_parity_bench(
         iterations=3,
@@ -598,7 +606,9 @@ def test_cli_json_outputs_and_ledger_emission_for_all_subcommands(
     assert out_cmp["native_status"] == "native_unavailable"
     assert out_cmp["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert out_cmp["decision_effect"]["schema_version"] == "DecisionEffectV1"
-    assert out_cmp["decision_effect"]["claimed_state"] == "EFFECTIVE"
+    assert out_cmp["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_cmp["decision_effect"]["behavioral_delta"]["changed"] is False
+    assert out_cmp["decision_effect"]["crash_count"] == 0
 
     rc_rep = _dispatch_cli(
         ["smartscript-bench", "report", "--iterations", "3", "--native-bin", missing_bin, "--json"]
@@ -610,6 +620,9 @@ def test_cli_json_outputs_and_ledger_emission_for_all_subcommands(
     assert out_rep["parity"]["native_status"] == "native_unavailable"
     assert out_rep["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert out_rep["decision_effect"]["schema_version"] == "DecisionEffectV1"
+    assert out_rep["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_rep["decision_effect"]["behavioral_delta"]["changed"] is False
+    assert out_rep["decision_effect"]["crash_count"] == 0
 
     ledger_path = tmp_path / "capability_ledger.jsonl"
     assert ledger_path.is_file()
@@ -632,11 +645,9 @@ def test_cli_json_outputs_and_ledger_emission_for_all_subcommands(
         if r.get("event_type") == "effective"
         and r.get("detail", {}).get("decision_effect_state") == "EFFECTIVE"
     }
-    assert {
-        "smartscript_bench:mutate",
-        "smartscript_bench:compare",
-        "smartscript_bench:report",
-    }.issubset(effective_phases)
+    assert "smartscript_bench:mutate" in effective_phases
+    assert "smartscript_bench:compare" not in effective_phases
+    assert "smartscript_bench:report" not in effective_phases
 
 
 def test_cli_human_readable_outputs_for_all_subcommands(
@@ -700,7 +711,7 @@ def test_cli_strict_exit_codes_and_invalid_args(
     strict_payload = json.loads(capsys.readouterr().out)
     assert strict_payload["passed"] is False
     assert strict_payload["decision_effect"]["claimed_state"] == "INVOKED"
-    assert strict_payload["decision_effect"]["crash_count"] == 1
+    assert strict_payload["decision_effect"]["crash_count"] == 0
 
     assert _dispatch_cli(["smartscript-bench", "mutate"]) == 0
     capsys.readouterr()
@@ -728,3 +739,269 @@ def test_cli_subprocess_module_smoke(tmp_path: Path) -> None:
     assert payload["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert payload["decision_effect"]["schema_version"] == "DecisionEffectV1"
     assert (tmp_path / "capability_ledger.jsonl").is_file()
+
+
+# ---------------------------------------------------------------------------
+# D. Pass-1 P1 blocker regression tests (P1-1 through P1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_inverted_baseline_probe_fails_mutation_report_and_changes_receipt() -> None:
+    baseline_report = bench.run_scar_mutation_check()
+    default_probes = bench.build_default_probes()
+    modified_probes: list[bench.ContractProbe] = []
+    inverted = False
+    for probe in default_probes:
+        if probe.probe_id == "PRB-BASE-OK":
+            modified_probes.append(
+                bench.ContractProbe(
+                    probe_id=probe.probe_id,
+                    target_predicate=probe.target_predicate,
+                    payload=dict(probe.payload),
+                    expected_allowed=False,
+                    expected_reason=probe.expected_reason,
+                    expect_redacted_substrings=probe.expect_redacted_substrings,
+                    check_fn=probe.check_fn,
+                )
+            )
+            inverted = True
+        else:
+            modified_probes.append(probe)
+
+    assert inverted is True
+    report = bench.run_scar_mutation_check(probes=modified_probes)
+
+    assert report.passed is False
+    assert report.baseline_passed is False
+    assert "PRB-BASE-OK" in report.baseline_failures
+    assert any("PRB-BASE-OK" in reason for reason in report.failure_reasons)
+    assert report.receipt_sha256 != baseline_report.receipt_sha256
+
+    as_dict = report.to_dict()
+    assert "baseline_passed" in as_dict
+    assert "baseline_failures" in as_dict
+    assert as_dict["baseline_passed"] is False
+    assert "PRB-BASE-OK" in as_dict["baseline_failures"]
+
+
+def test_p1_2_minimal_scar_id_and_dedupe_key_rejected() -> None:
+    result = bench.evaluate_scar_contract({"scar_id": "abc", "dedupe_key": "scar:abc"})
+    assert result["allowed"] is False
+    assert "missing_required_accepted" in result["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("field", "mode"),
+    [
+        ("counterexample", "delete"),
+        ("counterexample", "blank"),
+        ("expected_behavior", "delete"),
+        ("expected_behavior", "blank"),
+        ("source_pr", "delete"),
+        ("source_pr", "blank"),
+        ("severity", "delete"),
+        ("severity", "blank"),
+        ("category", "delete"),
+        ("category", "blank"),
+        ("title", "delete"),
+        ("title", "blank"),
+        ("affected_paths", "delete"),
+    ],
+)
+def test_p1_2_missing_or_blank_required_scar_contract_field_rejected(
+    field: str,
+    mode: str,
+) -> None:
+    payload = _valid_payload()
+    if mode == "delete":
+        del payload[field]
+    else:
+        payload[field] = "   "
+
+    result = bench.evaluate_scar_contract(payload)
+    assert result["allowed"] is False
+    assert "missing_required_accepted" in result["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("affected_paths", "expected_reason"),
+    [
+        (["C:foo.py"], "non_relative_affected_path"),
+        ("foo.py", "invalid_affected_paths"),
+        (None, "invalid_affected_paths"),
+    ],
+)
+def test_p1_2_invalid_affected_paths_rejected(
+    affected_paths: Any,
+    expected_reason: str,
+) -> None:
+    result = bench.evaluate_scar_contract(_valid_payload(affected_paths=affected_paths))
+    assert result["allowed"] is False
+    assert expected_reason in result["reasons"]
+
+
+def test_p1_3_parity_bench_detects_non_final_iteration_divergence() -> None:
+    py_outputs = iter([{"v": 2}, {"v": 2}])
+    nat_outputs = iter([{"v": 99}, {"v": 2}])
+
+    report = bench.run_native_vs_python_parity_bench(
+        iterations=2,
+        python_runner=lambda: next(py_outputs),
+        native_runner=lambda: next(nat_outputs),
+    )
+
+    assert report.byte_exact_parity is False
+    assert report.passed is False
+    assert "byte_exact_parity_mismatch" in report.failure_reasons
+    assert len(report.parity_diffs) >= 1
+    first_diff = report.parity_diffs[0]
+    assert first_diff["iteration"] == 0
+    assert first_diff["python"] == 2
+    assert first_diff["native"] == 99
+
+
+def test_p1_3_duplicate_json_keys_rejected_in_native_and_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bin = tmp_path / "fractalpus-native"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+    fixture_path = tmp_path / "ledger.jsonl"
+    fixture_path.write_text("", encoding="utf-8")
+
+    dup_stdout = '{"ok": true, "a": 1, "a": 2}'
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=dup_stdout,
+            stderr="",
+        ),
+    )
+
+    with pytest.raises(ValueError, match=r"(?i)duplicate.*key"):
+        bench._run_native_ledger_summary(fake_bin, fixture_path)
+
+    report = bench.run_native_vs_python_parity_bench(
+        iterations=2,
+        native_bin=fake_bin,
+    )
+    assert report.native_status == "native_error"
+    assert report.passed is False
+    assert report.byte_exact_parity is None
+    assert any("duplicate" in reason.lower() for reason in report.failure_reasons)
+
+    dup_ledger = tmp_path / "dup_capability_ledger.jsonl"
+    dup_ledger.write_text(
+        '{"event": "invoked", "event": "executed", "latency_ms": 0, "tokens_saved": 0}\n',
+        encoding="utf-8",
+    )
+    summary = bench.summarize_ledger_jsonl(dup_ledger)
+    assert summary["skipped_lines"] == 1
+    assert summary["invoked"] == 0
+    assert summary["executed"] == 0
+
+
+def test_p1_4_strict_native_unavailable_mismatch_and_error_crash_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path))
+    missing_bin = str(tmp_path / "no-native-bin")
+
+    rc_cmp = _dispatch_cli(
+        [
+            "smartscript-bench",
+            "compare",
+            "--strict",
+            "--iterations",
+            "2",
+            "--native-bin",
+            missing_bin,
+            "--json",
+        ]
+    )
+    out_cmp = json.loads(capsys.readouterr().out)
+    assert rc_cmp == 1
+    assert out_cmp["native_status"] == "native_unavailable"
+    assert out_cmp["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_cmp["decision_effect"]["behavioral_delta"]["changed"] is False
+    assert out_cmp["decision_effect"]["crash_count"] == 0
+
+    rc_rep = _dispatch_cli(
+        [
+            "smartscript-bench",
+            "report",
+            "--strict",
+            "--iterations",
+            "2",
+            "--native-bin",
+            missing_bin,
+            "--json",
+        ]
+    )
+    out_rep = json.loads(capsys.readouterr().out)
+    assert rc_rep == 1
+    assert out_rep["parity"]["native_status"] == "native_unavailable"
+    assert out_rep["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_rep["decision_effect"]["behavioral_delta"]["changed"] is False
+    assert out_rep["decision_effect"]["crash_count"] == 0
+
+    metrics = bench.compute_latency_metrics([0.2, 0.3])
+    mismatch_report = bench.ParityBenchReport(
+        schema_version=bench.SCHEMA_VERSION,
+        iterations=2,
+        benchmark_workload="smartscripts_ledger_summary",
+        python_metrics=metrics,
+        native_status="ok",
+        native_available=True,
+        native_binary=str(tmp_path / "fake-native"),
+        native_unavailable_reason=None,
+        native_metrics=metrics,
+        speedup_ratio=1.0,
+        native_sub_1ms=True,
+        byte_exact_parity=False,
+        parity_diffs=({"iteration": 0, "path": "$.v", "kind": "value_mismatch", "python": 2, "native": 99},),
+        python_sha256="a" * 64,
+        native_sha256="b" * 64,
+        passed=False,
+        failure_reasons=("byte_exact_parity_mismatch",),
+        receipt_sha256="c" * 64,
+    )
+    monkeypatch.setattr(bench_cli, "run_native_vs_python_parity_bench", lambda **_kw: mismatch_report)
+    rc_mismatch = _dispatch_cli(["smartscript-bench", "compare", "--strict", "--json"])
+    out_mismatch = json.loads(capsys.readouterr().out)
+    assert rc_mismatch == 1
+    assert out_mismatch["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_mismatch["decision_effect"]["crash_count"] == 0
+
+    error_report = bench.ParityBenchReport(
+        schema_version=bench.SCHEMA_VERSION,
+        iterations=2,
+        benchmark_workload="smartscripts_ledger_summary",
+        python_metrics=metrics,
+        native_status="native_error",
+        native_available=False,
+        native_binary=str(tmp_path / "fake-native"),
+        native_unavailable_reason="RuntimeError: simulated native crash",
+        native_metrics=None,
+        speedup_ratio=None,
+        native_sub_1ms=None,
+        byte_exact_parity=None,
+        parity_diffs=(),
+        python_sha256="a" * 64,
+        native_sha256=None,
+        passed=False,
+        failure_reasons=("native_error:RuntimeError: simulated native crash",),
+        receipt_sha256="d" * 64,
+    )
+    monkeypatch.setattr(bench_cli, "run_native_vs_python_parity_bench", lambda **_kw: error_report)
+    rc_error = _dispatch_cli(["smartscript-bench", "compare", "--strict", "--json"])
+    out_error = json.loads(capsys.readouterr().out)
+    assert rc_error == 1
+    assert out_error["decision_effect"]["claimed_state"] == "INVOKED"
+    assert out_error["decision_effect"]["crash_count"] == 1

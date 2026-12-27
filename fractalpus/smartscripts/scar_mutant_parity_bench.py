@@ -99,7 +99,17 @@ _FORBIDDEN_LAUNCHERS_SUFFIX: tuple[str, ...] = (
 
 _VALID_LEDGER_EVENTS: frozenset[str] = frozenset({"invoked", "executed", "effective"})
 
-_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_REQUIRED_SCAR_STR_FIELDS: tuple[str, ...] = (
+    "scar_id",
+    "counterexample",
+    "expected_behavior",
+    "source_pr",
+    "severity",
+    "category",
+    "title",
+)
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 # Secret redaction regexes (pure stdlib, deterministic, idempotent on placeholders)
 _API_KEY_PREFIX_RE = re.compile(
@@ -217,6 +227,8 @@ class MutationReport:
     categories: dict[str, dict[str, Any]]
     receipts: tuple[MutantReceipt, ...]
     receipt_sha256: str
+    baseline_passed: bool = True
+    baseline_failures: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,6 +244,8 @@ class MutationReport:
             "categories": {k: dict(v) for k, v in self.categories.items()},
             "receipts": [r.to_dict() for r in self.receipts],
             "receipt_sha256": self.receipt_sha256,
+            "baseline_passed": self.baseline_passed,
+            "baseline_failures": list(self.baseline_failures),
         }
 
 
@@ -332,6 +346,19 @@ class CombinedReport:
 # ---------------------------------------------------------------------------
 # Canonical JSON, hashing, metrics, and parity diff helpers
 # ---------------------------------------------------------------------------
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key detected: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _parse_json_strict(raw: str) -> Any:
+    return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -602,10 +629,18 @@ def evaluate_scar_contract(
     has_scar_id = isinstance(scar_id, str) and bool(scar_id.strip())
     has_dedupe_key = isinstance(dedupe_key, str) and bool(dedupe_key.strip())
     if not _flag_enabled(mutation_flags, "invert_missing_required_check"):
-        if not has_scar_id or not has_dedupe_key:
+        missing_required = False
+        for field in _REQUIRED_SCAR_STR_FIELDS:
+            val = payload.get(field)
+            if not (isinstance(val, str) and bool(val.strip())):
+                missing_required = True
+                break
+        if missing_required or not has_dedupe_key:
             _add_reason("missing_required_accepted", new_outcome="rejected")
         elif dedupe_key != f"scar:{scar_id}":
             _add_reason("dedupe_key_mismatch", new_outcome="rejected")
+        if "affected_paths" not in payload:
+            _add_reason("missing_required_accepted", new_outcome="rejected")
 
     # 2. Strict schema type coercion check (coercion_proof.blood)
     checked.append("param_type_coercion")
@@ -622,25 +657,27 @@ def evaluate_scar_contract(
 
     # 3. Affected paths validation (scar_harvester + executor_safety.blood)
     checked.append("affected_paths")
-    raw_paths = payload.get("affected_paths", [])
-    if not isinstance(raw_paths, list):
-        _add_reason("invalid_affected_paths", new_outcome="rejected")
-        path_strings: list[str] = []
-    else:
-        path_strings = []
-        for entry in raw_paths:
-            if not isinstance(entry, str) or not entry.strip():
-                _add_reason("invalid_affected_paths", new_outcome="rejected")
-                continue
-            path_strings.append(entry)
-            if _DRIVE_PREFIX_RE.match(entry) or entry.startswith(("/", "\\")):
-                _add_reason("non_relative_affected_path", new_outcome="blocked_bucket_a")
-            if not _flag_enabled(mutation_flags, "invert_path_traversal_check"):
-                if _has_path_traversal(entry):
-                    _add_reason("path_traversal_detected", new_outcome="blocked_bucket_a")
-            if not _flag_enabled(mutation_flags, "invert_credential_path_check"):
-                if _has_forbidden_credential_path(entry):
-                    _add_reason("forbidden_credential_path", new_outcome="blocked_bucket_a")
+    if "affected_paths" in payload:
+        raw_paths = payload.get("affected_paths")
+        if not isinstance(raw_paths, list):
+            _add_reason("invalid_affected_paths", new_outcome="rejected")
+        else:
+            for entry in raw_paths:
+                if not isinstance(entry, str) or not entry.strip():
+                    _add_reason("invalid_affected_paths", new_outcome="rejected")
+                    continue
+                if (
+                    _DRIVE_PREFIX_RE.match(entry)
+                    or entry.startswith(("/", "\\"))
+                    or "\\" in entry
+                ):
+                    _add_reason("non_relative_affected_path", new_outcome="blocked_bucket_a")
+                if not _flag_enabled(mutation_flags, "invert_path_traversal_check"):
+                    if _has_path_traversal(entry):
+                        _add_reason("path_traversal_detected", new_outcome="blocked_bucket_a")
+                if not _flag_enabled(mutation_flags, "invert_credential_path_check"):
+                    if _has_forbidden_credential_path(entry):
+                        _add_reason("forbidden_credential_path", new_outcome="blocked_bucket_a")
 
     # 4. Budget conservation, retries, depth, timeout, JIT tokens, effective delta
     checked.append("budget_conservation")
@@ -1001,7 +1038,14 @@ def _base_valid_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "scar_id": scar_id,
         "dedupe_key": f"scar:{scar_id}",
+        "severity": "P1",
+        "category": "contract_parity",
+        "source_pr": "#2398",
+        "title": "Clean SCAR_CONTRACT verification fixture",
+        "counterexample": "Missing required SCAR_CONTRACT field or inverted fail-closed gate",
+        "expected_behavior": "Reject malformed or unsafe payloads fail-closed",
         "affected_paths": ["fractalpus/smartscripts/compiler.py"],
+        "target_test_path": "tests/test_wn5_03_smartscript_scar_mutant_bench.py",
         "param_type": "str",
         "param_value": "42",
         "spent_ms": 10,
@@ -1264,68 +1308,18 @@ def run_scar_mutation_check(
     failure_reasons: list[str] = []
     zero_assertion_theater = False
     receipts: list[MutantReceipt] = []
+    baseline_passed = True
+    baseline_failures: list[str] = []
 
     if not mutant_list:
         failure_reasons.append("empty_mutant_set")
-    elif not probe_list:
-        zero_assertion_theater = True
-        failure_reasons.append("zero_assertion_theater:no_probes")
-        for mutant in mutant_list:
-            receipts.append(
-                MutantReceipt(
-                    mutant_id=mutant.mutant_id,
-                    category=mutant.category,
-                    operator=mutant.operator,
-                    target_predicate=mutant.target_predicate,
-                    killed=False,
-                    killer_probe=None,
-                    detail="no_probes",
-                )
-            )
-    else:
-        passing_baseline: list[ContractProbe] = []
-        baseline_failures: list[str] = []
-        for probe in probe_list:
-            base_res = evaluate_scar_contract(probe.payload)
-            if _probe_passes(probe, base_res):
-                passing_baseline.append(probe)
-            else:
-                baseline_failures.append(probe.probe_id)
 
-        if not passing_baseline:
+    if not probe_list:
+        baseline_passed = False
+        if mutant_list:
             zero_assertion_theater = True
-            failure_reasons.append("zero_assertion_theater:no_baseline_passing_probes")
-
-        for mutant in mutant_list:
-            flags = {mutant.mutation_key: mutant.mutation_value}
-            killer_id: str | None = None
-            for probe in passing_baseline:
-                mut_res = evaluate_scar_contract(probe.payload, mutation_flags=flags)
-                if not _probe_passes(probe, mut_res):
-                    killer_id = probe.probe_id
-                    break
-            if killer_id is not None:
-                receipts.append(
-                    MutantReceipt(
-                        mutant_id=mutant.mutant_id,
-                        category=mutant.category,
-                        operator=mutant.operator,
-                        target_predicate=mutant.target_predicate,
-                        killed=True,
-                        killer_probe=killer_id,
-                        detail=f"killed_by:{killer_id}",
-                    )
-                )
-            else:
-                detail = (
-                    "no_baseline_passing_probes"
-                    if not passing_baseline
-                    else (
-                        f"survived_all_baseline_probes(skipped_broken={len(baseline_failures)})"
-                        if baseline_failures
-                        else "survived_all_probes"
-                    )
-                )
+            failure_reasons.append("zero_assertion_theater:no_probes")
+            for mutant in mutant_list:
                 receipts.append(
                     MutantReceipt(
                         mutant_id=mutant.mutant_id,
@@ -1334,9 +1328,69 @@ def run_scar_mutation_check(
                         target_predicate=mutant.target_predicate,
                         killed=False,
                         killer_probe=None,
-                        detail=detail,
+                        detail="no_probes",
                     )
                 )
+    else:
+        passing_baseline: list[ContractProbe] = []
+        for probe in probe_list:
+            base_res = evaluate_scar_contract(probe.payload)
+            if _probe_passes(probe, base_res):
+                passing_baseline.append(probe)
+            else:
+                baseline_failures.append(probe.probe_id)
+
+        if baseline_failures:
+            baseline_passed = False
+            for pid in baseline_failures:
+                failure_reasons.append(f"baseline_probe_failed:{pid}")
+
+        if mutant_list:
+            if not passing_baseline:
+                zero_assertion_theater = True
+                failure_reasons.append("zero_assertion_theater:no_baseline_passing_probes")
+
+            for mutant in mutant_list:
+                flags = {mutant.mutation_key: mutant.mutation_value}
+                killer_id: str | None = None
+                for probe in passing_baseline:
+                    mut_res = evaluate_scar_contract(probe.payload, mutation_flags=flags)
+                    if not _probe_passes(probe, mut_res):
+                        killer_id = probe.probe_id
+                        break
+                if killer_id is not None:
+                    receipts.append(
+                        MutantReceipt(
+                            mutant_id=mutant.mutant_id,
+                            category=mutant.category,
+                            operator=mutant.operator,
+                            target_predicate=mutant.target_predicate,
+                            killed=True,
+                            killer_probe=killer_id,
+                            detail=f"killed_by:{killer_id}",
+                        )
+                    )
+                else:
+                    detail = (
+                        "no_baseline_passing_probes"
+                        if not passing_baseline
+                        else (
+                            f"survived_all_baseline_probes(skipped_broken={len(baseline_failures)})"
+                            if baseline_failures
+                            else "survived_all_probes"
+                        )
+                    )
+                    receipts.append(
+                        MutantReceipt(
+                            mutant_id=mutant.mutant_id,
+                            category=mutant.category,
+                            operator=mutant.operator,
+                            target_predicate=mutant.target_predicate,
+                            killed=False,
+                            killer_probe=None,
+                            detail=detail,
+                        )
+                    )
 
     total = len(mutant_list)
     killed = sum(1 for r in receipts if r.killed)
@@ -1354,6 +1408,7 @@ def run_scar_mutation_check(
     passed = len(failure_reasons) == 0
     receipt_tuple = tuple(receipts)
     reasons_tuple = tuple(failure_reasons)
+    baseline_failures_tuple = tuple(baseline_failures)
 
     body = {
         "schema_version": SCHEMA_VERSION,
@@ -1367,6 +1422,8 @@ def run_scar_mutation_check(
         "failure_reasons": list(reasons_tuple),
         "categories": categories,
         "receipts": [r.to_dict() for r in receipt_tuple],
+        "baseline_passed": baseline_passed,
+        "baseline_failures": list(baseline_failures_tuple),
     }
     sha = compute_sha256_hex(canonical_json_bytes(body))
 
@@ -1383,6 +1440,8 @@ def run_scar_mutation_check(
         categories=categories,
         receipts=receipt_tuple,
         receipt_sha256=sha,
+        baseline_passed=baseline_passed,
+        baseline_failures=baseline_failures_tuple,
     )
 
 
@@ -1427,8 +1486,8 @@ def summarize_ledger_jsonl(ledger_path: str | Path) -> dict[str, Any]:
         if not trimmed:
             continue
         try:
-            decoded = json.loads(trimmed)
-        except json.JSONDecodeError:
+            decoded = _parse_json_strict(trimmed)
+        except (json.JSONDecodeError, ValueError):
             skipped_lines += 1
             continue
         if not isinstance(decoded, dict):
@@ -1619,15 +1678,18 @@ def _run_native_ledger_summary(binary: Path, fixture_path: Path) -> dict[str, An
     raw_out = (proc.stdout or "").strip()
     if not raw_out:
         raise ValueError("native command produced empty stdout")
-    parsed = json.loads(raw_out)
+    parsed = _parse_json_strict(raw_out)
     if not isinstance(parsed, dict):
         raise ValueError(f"native command returned {type(parsed).__name__}, expected JSON object")
     return parsed
 
 
-def _time_runner(runner: Callable[[], dict[str, Any]], iterations: int) -> tuple[dict[str, Any], LatencyMetrics]:
+def _time_runner_all(
+    runner: Callable[[], dict[str, Any]],
+    iterations: int,
+) -> tuple[list[dict[str, Any]], LatencyMetrics]:
     samples: list[float] = []
-    last_payload: dict[str, Any] = {}
+    payloads: list[dict[str, Any]] = []
     for _ in range(iterations):
         t0 = time.perf_counter_ns()
         result = runner()
@@ -1635,8 +1697,16 @@ def _time_runner(runner: Callable[[], dict[str, Any]], iterations: int) -> tuple
         if not isinstance(result, dict):
             raise ValueError(f"runner returned {type(result).__name__}, expected dict")
         samples.append((t1 - t0) / 1_000_000.0)
-        last_payload = result
-    return last_payload, compute_latency_metrics(samples)
+        payloads.append(result)
+    return payloads, compute_latency_metrics(samples)
+
+
+def _time_runner(
+    runner: Callable[[], dict[str, Any]],
+    iterations: int,
+) -> tuple[dict[str, Any], LatencyMetrics]:
+    payloads, metrics = _time_runner_all(runner, iterations)
+    return payloads[-1], metrics
 
 
 def run_native_vs_python_parity_bench(
@@ -1670,8 +1740,8 @@ def run_native_vs_python_parity_bench(
             target_fixture = fixture_path
             py_fn = lambda: summarize_ledger_jsonl(target_fixture)  # noqa: E731
 
-        py_payload, py_metrics = _time_runner(py_fn, iterations)
-        py_sha = compute_sha256_hex(canonical_json_bytes(py_payload))
+        py_payloads, py_metrics = _time_runner_all(py_fn, iterations)
+        py_sha = compute_sha256_hex(canonical_json_bytes(py_payloads))
 
         resolved_bin: Path | None = None
         unavailable_reason: str | None = None
@@ -1732,7 +1802,7 @@ def run_native_vs_python_parity_bench(
             nat_bin_str = str(resolved_bin)
 
         try:
-            nat_payload, nat_metrics = _time_runner(nat_fn, iterations)
+            nat_payloads, nat_metrics = _time_runner_all(nat_fn, iterations)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             reasons = (f"native_error:{err_msg}",)
@@ -1776,10 +1846,40 @@ def run_native_vs_python_parity_bench(
                 receipt_sha256=compute_sha256_hex(canonical_json_bytes(body)),
             )
 
-        diff_info = compute_json_parity_diff(py_payload, nat_payload)
-        byte_exact = bool(diff_info["byte_exact_parity"])
-        nat_sha = str(diff_info["native_sha256"])
-        diffs_tuple = tuple(dict(d) for d in diff_info["parity_diffs"])
+        nat_sha = compute_sha256_hex(canonical_json_bytes(nat_payloads))
+        byte_exact = True
+        all_diffs: list[dict[str, Any]] = []
+        max_iters = max(len(py_payloads), len(nat_payloads))
+        for idx in range(max_iters):
+            if idx >= len(nat_payloads):
+                byte_exact = False
+                all_diffs.append(
+                    {
+                        "iteration": idx,
+                        "path": "$",
+                        "kind": "missing_in_native",
+                        "python": py_payloads[idx],
+                        "native": None,
+                    }
+                )
+            elif idx >= len(py_payloads):
+                byte_exact = False
+                all_diffs.append(
+                    {
+                        "iteration": idx,
+                        "path": "$",
+                        "kind": "extra_in_native",
+                        "python": None,
+                        "native": nat_payloads[idx],
+                    }
+                )
+            else:
+                iter_diff = compute_json_parity_diff(py_payloads[idx], nat_payloads[idx])
+                if not iter_diff["byte_exact_parity"]:
+                    byte_exact = False
+                    for d in iter_diff["parity_diffs"]:
+                        all_diffs.append({"iteration": idx, **dict(d)})
+        diffs_tuple = tuple(all_diffs)
         speedup = (py_metrics.p50_ms / nat_metrics.p50_ms) if nat_metrics.p50_ms > 0.0 else None
         sub_1ms = nat_metrics.p50_ms < 1.0
 

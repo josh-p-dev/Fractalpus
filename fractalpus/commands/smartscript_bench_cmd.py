@@ -32,6 +32,7 @@ def _emit_smartscript_bench_decision_effect(
     receipt_id: str,
     effective: bool = True,
     provenance: str = "live_execution",
+    crash_count: int = 0,
     detail: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     is_live_effective = bool(effective and provenance == "live_execution")
@@ -48,7 +49,7 @@ def _emit_smartscript_bench_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if is_live_effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": is_live_effective,
             "before": str(before),
@@ -105,6 +106,7 @@ def _cmd_mutate(args: argparse.Namespace) -> int:
         receipt_id=result.receipt_sha256,
         effective=bool(result.passed),
         provenance="live_execution",
+        crash_count=0,
         detail={
             "passed": result.passed,
             "total_mutants": result.total_mutants,
@@ -138,6 +140,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         print(f"smartscript-bench compare error: {exc}", file=sys.stderr)
         return 2
 
+    parity_verified = bool(
+        result.passed and result.native_available and result.byte_exact_parity is True
+    )
+    crash_count = 1 if result.native_status == "native_error" else 0
     contract, effect = _emit_smartscript_bench_decision_effect(
         action="compare",
         consumer_id="fractalpus.smartscripts.scar_mutant_bench.cli.compare",
@@ -148,8 +154,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             f"speedup={result.speedup_ratio}"
         ),
         receipt_id=result.receipt_sha256,
-        effective=bool(result.passed),
+        effective=parity_verified,
         provenance="live_execution",
+        crash_count=crash_count,
         detail={
             "passed": result.passed,
             "iterations": result.iterations,
@@ -166,7 +173,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     else:
         print(format_parity_summary(result))
 
-    if getattr(args, "strict", False) and not result.passed:
+    if getattr(args, "strict", False) and not parity_verified:
         return 1
     return 0
 
@@ -185,6 +192,13 @@ def _cmd_report(args: argparse.Namespace) -> int:
         print(f"smartscript-bench report error: {exc}", file=sys.stderr)
         return 2
 
+    parity_verified = bool(
+        result.parity.passed
+        and result.parity.native_available
+        and result.parity.byte_exact_parity is True
+    )
+    report_verified = bool(result.passed and result.mutation.passed and parity_verified)
+    crash_count = 1 if result.parity.native_status == "native_error" else 0
     contract, effect = _emit_smartscript_bench_decision_effect(
         action="report",
         consumer_id="fractalpus.smartscripts.scar_mutant_bench.cli.report",
@@ -199,8 +213,9 @@ def _cmd_report(args: argparse.Namespace) -> int:
             f"native_status={result.parity.native_status}"
         ),
         receipt_id=result.receipt_sha256,
-        effective=bool(result.passed),
+        effective=report_verified,
         provenance="live_execution",
+        crash_count=crash_count,
         detail={
             "passed": result.passed,
             "mutation_passed": result.mutation.passed,
@@ -217,7 +232,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     else:
         print(format_combined_summary(result))
 
-    if getattr(args, "strict", False) and not result.passed:
+    if getattr(args, "strict", False) and not report_verified:
         return 1
     return 0
 

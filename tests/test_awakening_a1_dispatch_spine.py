@@ -1169,7 +1169,7 @@ def test_retire_tree_protects_running_rebound_excluded_children_and_auto_reaps(
             return {
                 "conversation": {
                     "id": cid,
-                    "annotations": {"title": cid, "pinned": True, "archived": False},
+                    "annotations": {"title": cid, "pinned": cid == "parent-old", "archived": False},
                     "state": {"runState": state_map.get(cid, "RUN_STATE_IDLE")},
                 }
             }
@@ -1219,7 +1219,7 @@ def test_retire_tree_protects_running_rebound_excluded_children_and_auto_reaps(
             "conversation_id": "auto-reap-zombie",
             "level": "L2",
             "slot": "l2_auto_zombie",
-            "launch_utc": _iso_offset(hours=-2),
+            "launch_utc": _iso_offset(hours=-3),
         },
     )
     cs_updates.clear()

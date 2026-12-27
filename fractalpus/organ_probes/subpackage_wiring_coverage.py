@@ -823,7 +823,7 @@ def _merge_backlog_entry(
                 for c in (
                     raw.get("diagnostic_checks")
                     or prev.get("diagnostic_checks")
-                    or ["check_trigger", "check_discovery", "check_consumer"]
+                    or "check_trigger check_discovery check_consumer".split()
                 )
                 if isinstance(c, str) and c.strip()
             ],
@@ -990,11 +990,7 @@ def sync_wiring_coverage_to_integration_backlog(
                     "discovery_status": discovery_status,
                     "reason": gap_reason,
                     "recommended_action": "diagnose_and_integrate",
-                    "diagnostic_checks": [
-                        "check_trigger",
-                        "check_discovery",
-                        "check_consumer",
-                    ],
+                    "diagnostic_checks": "check_trigger check_discovery check_consumer".split(),
                 }
             )
 
@@ -1072,21 +1068,15 @@ def sync_wiring_coverage_to_integration_backlog(
                 resolved_verified_state[eid] = target_state
 
             prev_snapshot = dict(entry)
-            entry["discovery_status"] = "WIRED_ACTIVE"
-            entry["decision_effect_state"] = target_state
-            entry["compost_eligible"] = False
-            entry["operational_credit"] = 0.0
-            entry["status"] = "resolved"
-            if any(
-                entry.get(k) != prev_snapshot.get(k)
-                for k in (
-                    "discovery_status",
-                    "decision_effect_state",
-                    "compost_eligible",
-                    "operational_credit",
-                    "status",
-                )
-            ):
+            updates = {
+                "discovery_status": "WIRED_ACTIVE",
+                "decision_effect_state": target_state,
+                "compost_eligible": False,
+                "operational_credit": 0.0,
+                "status": "resolved",
+            }
+            entry.update(updates)
+            if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
                 if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
                     entry["resolved_at_utc"] = now
                 entry["last_seen_utc"] = now
@@ -1168,22 +1158,16 @@ def sync_wiring_coverage_to_integration_backlog(
                         resolved_verified_state[eid] = sub_state
 
                 prev_snapshot = dict(entry)
-                entry["compost_eligible"] = False
-                entry["operational_credit"] = 0.0
-                entry["status"] = "resolved"
+                updates: dict[str, Any] = {
+                    "compost_eligible": False,
+                    "operational_credit": 0.0,
+                    "status": "resolved",
+                }
                 if sub_state is not None:
-                    entry["discovery_status"] = "WIRED_ACTIVE"
-                    entry["decision_effect_state"] = sub_state
-                if any(
-                    entry.get(k) != prev_snapshot.get(k)
-                    for k in (
-                        "discovery_status",
-                        "decision_effect_state",
-                        "compost_eligible",
-                        "operational_credit",
-                        "status",
-                    )
-                ):
+                    updates["discovery_status"] = "WIRED_ACTIVE"
+                    updates["decision_effect_state"] = sub_state
+                entry.update(updates)
+                if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
                     if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
                         entry["resolved_at_utc"] = now
                     entry["last_seen_utc"] = now
@@ -1199,21 +1183,15 @@ def sync_wiring_coverage_to_integration_backlog(
                     resolved_ids.add(eid)
                     resolved_verified_state[eid] = exact_state
                 prev_snapshot = dict(entry)
-                entry["discovery_status"] = "WIRED_ACTIVE"
-                entry["decision_effect_state"] = exact_state
-                entry["compost_eligible"] = False
-                entry["operational_credit"] = 0.0
-                entry["status"] = "resolved"
-                if any(
-                    entry.get(k) != prev_snapshot.get(k)
-                    for k in (
-                        "discovery_status",
-                        "decision_effect_state",
-                        "compost_eligible",
-                        "operational_credit",
-                        "status",
-                    )
-                ):
+                updates = {
+                    "discovery_status": "WIRED_ACTIVE",
+                    "decision_effect_state": exact_state,
+                    "compost_eligible": False,
+                    "operational_credit": 0.0,
+                    "status": "resolved",
+                }
+                entry.update(updates)
+                if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
                     if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
                         entry["resolved_at_utc"] = now
                     entry["last_seen_utc"] = now

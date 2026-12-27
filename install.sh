@@ -6,6 +6,8 @@ TAG="latest"
 INSTALL_DIR="${HOME:+${HOME}/.local/bin}"
 PLUGIN_DIR="${HOME:+${HOME}/.gemini/config/plugins/fractalpus}"
 BASE_URL=""
+TARGETS="native"
+RESCUE_MODE=0
 DRY_RUN=0
 SKIP_PATH_UPDATE=0
 
@@ -35,6 +37,8 @@ Options:
   --install-dir <path>    Binary install directory (default: $HOME/.local/bin)
   --plugin-dir <path>     Plugin asset directory (default: $HOME/.gemini/config/plugins/fractalpus)
   --base-url <url>        Override release base URL (file://, http://127.0.0.1, http://localhost, https://)
+  --targets <native>      Install target (default: native unified binary)
+  --rescue                Run full v3.5-v4.0.0 split-brain rescue & emit parity receipt
   --dry-run               Print resolved plan without modifying any files
   --skip-path-update      Do not modify shell profile PATH entries
   -h, --help              Show this help message and exit
@@ -528,6 +532,21 @@ parse_args() {
                 require_value "--base-url" "$BASE_URL"
                 shift
                 ;;
+            --targets)
+                [ "$#" -ge 2 ] || die "Option --targets requires an argument."
+                require_value "--targets" "$2"
+                TARGETS="$2"
+                shift 2
+                ;;
+            --targets=*)
+                TARGETS="${1#--targets=}"
+                require_value "--targets" "$TARGETS"
+                shift
+                ;;
+            --rescue)
+                RESCUE_MODE=1
+                shift
+                ;;
             --dry-run)
                 DRY_RUN=1
                 shift
@@ -551,6 +570,9 @@ parse_args() {
     fi
     if [ -z "$PLUGIN_DIR" ]; then
         die "Plugin directory could not be determined (set HOME or pass --plugin-dir)."
+    fi
+    if [ "$TARGETS" != "native" ]; then
+        die "Unsupported --targets value '${TARGETS}'. Only 'native' (unified fractalpus-native binary) is supported."
     fi
 }
 
@@ -2116,6 +2138,218 @@ update_shell_path() {
     done
 }
 
+try_fetch_asset() {
+    local asset_name="$1"
+    local dest="$2"
+    case "$BASE_SCHEME" in
+        file)
+            local src="${BASE_FILE_DIR}/${asset_name}"
+            [ -f "$src" ] || return 1
+            cp "$src" "$dest"
+            ;;
+        https)
+            local http_code
+            http_code="$(curl -sSL --proto '=https' --tlsv1.2 -w '%{http_code}' "${BASE_URL}/${asset_name}" -o "$dest")" \
+                || die "Failed to query ${BASE_URL}/${asset_name}"
+            if [ "$http_code" = "404" ]; then
+                rm -f "$dest"
+                return 1
+            fi
+            [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ] \
+                || die "Unexpected HTTP ${http_code} downloading ${BASE_URL}/${asset_name}"
+            ;;
+        http-loopback)
+            local http_code
+            http_code="$(curl -sS --proto '=http' -w '%{http_code}' "${BASE_URL}/${asset_name}" -o "$dest")" \
+                || die "Failed to query ${BASE_URL}/${asset_name}"
+            if [ "$http_code" = "404" ]; then
+                rm -f "$dest"
+                return 1
+            fi
+            [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ] \
+                || die "Unexpected HTTP ${http_code} downloading ${BASE_URL}/${asset_name}"
+            ;;
+        *)
+            die "Internal error: unknown base scheme '${BASE_SCHEME}'."
+            ;;
+    esac
+    return 0
+}
+
+fetch_sha256_manifest() {
+    local dest="$1"
+    local required_asset="${2:-}"
+    local tmp_cand="${dest}.cand"
+    local primary_file="${dest}.primary"
+    SUMS_MANIFEST_NAME=""
+    : > "$dest"
+    rm -f "$primary_file"
+    local found_any=0
+    for cand_sums in "fractalpus-native-SHA256SUMS.txt" "SHA256SUMS.txt"; do
+        if try_fetch_asset "$cand_sums" "$tmp_cand"; then
+            # Validate manifest syntax immediately so corrupt manifests fail closed.
+            lookup_checksum_strict "$tmp_cand" "__validate_only__" >/dev/null 2>&1 || true
+            if [ "$found_any" -eq 0 ]; then
+                cp "$tmp_cand" "$dest"
+                cp "$tmp_cand" "$primary_file"
+                SUMS_MANIFEST_NAME="$cand_sums"
+                found_any=1
+            else
+                # Merge entries: reject conflicts, skip identical duplicates.
+                while IFS= read -r mline || [ -n "$mline" ]; do
+                    mline="$(printf '%s' "$mline" | tr -d '\r')"
+                    case "$mline" in ""|\#*) continue ;; esac
+                    mhash="$(printf '%s' "$mline" | sed -E 's/^([0-9a-fA-F]{64}).*$/\1/' | tr '[:upper:]' '[:lower:]')"
+                    mname="$(printf '%s' "$mline" | sed -E 's/^[0-9a-fA-F]{64}[[:space:]][[:space:]\*]?//')"
+                    mname="${mname#./}"
+                    if lookup_checksum_strict "$primary_file" "$mname"; then
+                        if [ "$LOOKUP_HASH" != "$mhash" ]; then
+                            rm -f "$tmp_cand" "$primary_file"
+                            die "Conflicting SHA-256 entry for '${mname}' between ${SUMS_MANIFEST_NAME} and ${cand_sums}."
+                        fi
+                    else
+                        printf '%s  %s\n' "$mhash" "$mname" >> "$dest"
+                    fi
+                done < "$tmp_cand"
+                if [ -n "$required_asset" ] && ! lookup_checksum_strict "$primary_file" "$required_asset" 2>/dev/null; then
+                    SUMS_MANIFEST_NAME="$cand_sums"
+                fi
+            fi
+            rm -f "$tmp_cand"
+        fi
+    done
+    rm -f "$primary_file"
+    [ "$found_any" -eq 1 ] || die "Neither fractalpus-native-SHA256SUMS.txt nor SHA256SUMS.txt found at ${BASE_URL}."
+}
+
+semver_lt() {
+    local cur="${1#v}" tgt="${2#v}"
+    printf '%s\n%s\n' "$cur" "$tgt" | awk -F. '
+        NR==1 { c1=$1+0; c2=$2+0; c3=$3+0 }
+        NR==2 { t1=$1+0; t2=$2+0; t3=$3+0 }
+        END {
+            if (c1 != t1) exit(c1 < t1 ? 0 : 1)
+            if (c2 != t2) exit(c2 < t2 ? 0 : 1)
+            exit(c3 < t3 ? 0 : 1)
+        }
+    '
+}
+
+RECYCLED_MCP_PIDS=""
+recycle_stale_mcp_pids() {
+    local target_ver="${1#v}"
+    local pid cmd first_tok exe_leaf match_line count pver
+    RECYCLED_MCP_PIDS=""
+    command -v ps >/dev/null 2>&1 || return 0
+    while IFS= read -r line; do
+        pid="$(printf '%s' "$line" | awk '{print $1}')"
+        cmd="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]+//')"
+        [ -n "$pid" ] && [ "$pid" != "$$" ] || continue
+        case "$pid" in *[!0-9]*) continue ;; esac
+        first_tok="$(printf '%s' "$cmd" | awk '{print $1}' | tr -d '"'\''')"
+        exe_leaf="$(basename "$first_tok" | tr '[:upper:]' '[:lower:]')"
+        case "$exe_leaf" in
+            fractalpus)
+                printf '%s\n' "$cmd" | awk '{exit !($2=="mcp" && $3=="serve")}' || continue
+                ;;
+            python|python3|python3.*)
+                printf '%s\n' "$cmd" | awk '{
+                    for (i=2; i<=NF; i++) {
+                        if ($i == "-m") exit !($(i+1)=="fractalpus" && $(i+2)=="mcp" && $(i+3)=="serve")
+                        if ($i ~ /^-[bBdEhiIOqRsSuvVx]+$/) continue
+                        exit 1
+                    }
+                    exit 1
+                }' || continue
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        match_line="$(printf '%s\n' "$cmd" | grep -Eo -- '--version(=|[[:space:]]+)v?[0-9]+\.[0-9]+\.[0-9]+' || true)"
+        [ -n "$match_line" ] || continue
+        count="$(printf '%s\n' "$match_line" | wc -l | tr -d ' ')"
+        [ "$count" = "1" ] || continue
+        pver="$(printf '%s\n' "$match_line" | sed -E 's/^--version(=|[[:space:]]+)v?//')"
+        if [ -n "$pver" ] && semver_lt "$pver" "$target_ver"; then
+            if kill -TERM "$pid" 2>/dev/null; then
+                if [ -z "$RECYCLED_MCP_PIDS" ]; then
+                    RECYCLED_MCP_PIDS="$pid"
+                else
+                    RECYCLED_MCP_PIDS="${RECYCLED_MCP_PIDS},${pid}"
+                fi
+            fi
+        fi
+    done < <(ps -eo pid=,args=)
+}
+
+discover_python_interpreters() {
+    local seen="|" py real
+    for cand in $(which -a python3 python 2>/dev/null || true); do
+        [ -x "$cand" ] || continue
+        real="$(cd "$(dirname "$cand")" && pwd -P)/$(basename "$cand")"
+        case "$seen" in *"|${real}|"*) continue ;; esac
+        seen="${seen}${real}|"
+        printf '%s\n' "$real"
+    done
+}
+
+run_downstream_rescue() {
+    local tag="$1" native_bin="$2" native_sha="$3" plugin_dir="$4" alias_bin="$5"
+    local ver="${tag#v}" wheel_url py first_py="" py_ver py_json="" canary_path="" canary_ok="false" canary_status="skipped_missing"
+    local legacy_migrated="false" ss_status="skipped"
+    wheel_url="https://github.com/${REPO_SLUG}/releases/download/${tag}/fractalpus-${ver}-py3-none-any.whl"
+
+    while IFS= read -r py; do
+        [ -n "$py" ] || continue
+        if [ -z "$first_py" ]; then first_py="$py"; fi
+        if [ "$BASE_SCHEME" != "file" ]; then
+            "$py" -m pip install --upgrade --force-reinstall --no-deps "$wheel_url" >/dev/null 2>&1 \
+                || "$py" -m pip install --upgrade --force-reinstall "fractalpus==${ver}" >/dev/null 2>&1 || true
+        fi
+        py_ver="$(cd /tmp && PYTHONPATH="" "$py" -B -c "import fractalpus; print(getattr(fractalpus, '__version__', ''))" 2>/dev/null || true)"
+        [ -n "$py_json" ] && py_json="${py_json},"
+        py_json="${py_json}{\"interpreter\":\"${py}\",\"version\":\"${py_ver}\"}"
+    done < <(discover_python_interpreters)
+
+    # Restore native alias symlink if pip overwrote it.
+    if [ -n "$alias_bin" ] && [ -x "$native_bin" ]; then
+        replace_symlink_atomic "fractalpus-native" "$alias_bin" || true
+    fi
+
+    for cand in \
+        "${plugin_dir}/fractalpus/hook_isolation_canary.py" \
+        "${plugin_dir}/hook_isolation_canary.py" \
+        "$(pwd)/fractalpus/hook_isolation_canary.py"; do
+        if [ -f "$cand" ]; then
+            canary_path="$cand"
+            break
+        fi
+    done
+    # Always invoke hook_isolation_canary.py by resolved path with explicit --plugin-root (NEVER -m with -S).
+    if [ -n "$first_py" ] && [ -n "$canary_path" ]; then
+        if "$first_py" -I -S -B "$canary_path" --plugin-root "$plugin_dir" --strict >/dev/null 2>&1; then
+            canary_ok="true"
+            canary_status="passed"
+        else
+            canary_status="failed"
+        fi
+    fi
+    if [ -n "$first_py" ]; then
+        if [ -f ".ops/ORG_CONFIG.json" ]; then
+            if "$first_py" -m fractalpus.cli upgrade --migrate-legacy >/dev/null 2>&1; then
+                legacy_migrated="true"
+            fi
+        fi
+        if "$first_py" -B -c "import pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); sys.exit(0 if not r.get('still_degraded') else 1)" >/dev/null 2>&1; then
+            ss_status="healthy"
+        else
+            ss_status="needs_review"
+        fi
+    fi
+    log "PARITY_RECEIPT={\"schema_version\":\"1.0\",\"rescue_mode\":true,\"target_tag\":\"${tag}\",\"pythons\":[${py_json}],\"native_binary\":\"${native_bin}\",\"native_sha256\":\"${native_sha}\",\"mcp_recycled_pids\":\"${RECYCLED_MCP_PIDS}\",\"smartscripts\":\"${ss_status}\",\"hook_canary_ok\":${canary_ok},\"hook_canary_status\":\"${canary_status}\",\"legacy_migrated\":${legacy_migrated}}"
+}
+
 main() {
     parse_args "$@"
     detect_platform
@@ -2177,6 +2411,8 @@ main() {
         log "  Alias symlink:    ${alias_bin} -> fractalpus-native"
         log "  Plugin dir:       ${PLUGIN_DIR}"
         log "  Rollback dir:     ${PREV_DIR}"
+        log "  Targets:          ${TARGETS}"
+        log "  Rescue mode:      $([ "$RESCUE_MODE" -eq 1 ] && printf 'enabled' || printf 'disabled')"
         if [ "$SKIP_PATH_UPDATE" -eq 1 ]; then
             log "  PATH update:      skipped (--skip-path-update)"
         else
@@ -2193,9 +2429,10 @@ main() {
         || die "Failed to create unique staging directory under ${STAGING_PARENT}."
     trap cleanup EXIT
 
-    # Download SHA256SUMS.txt
+    # Download checksum manifest (prefer fractalpus-native-SHA256SUMS.txt, fall back to SHA256SUMS.txt)
     local sums_file="${STAGING_DIR}/SHA256SUMS.txt"
-    fetch_asset "SHA256SUMS.txt" "$sums_file"
+    fetch_sha256_manifest "$sums_file" "fractalpus-native-${OS}-${ARCH}"
+    log "Using checksum manifest: ${SUMS_MANIFEST_NAME}."
 
     # Strictly locate canonical unversioned binary asset in SHA256SUMS.txt (no legacy versioned fallback)
     local bin_asset="fractalpus-native-${OS}-${ARCH}"
@@ -2265,6 +2502,11 @@ main() {
         snapshot_prev_known_good 0
     fi
 
+    # Recycle ONLY proven-older fractalpus mcp serve PIDs before swap when --rescue is enabled
+    if [ "$RESCUE_MODE" -eq 1 ]; then
+        recycle_stale_mcp_pids "$ver"
+    fi
+
     # Atomic swap + symlink + plugin sync + post-swap verification (rollback armed)
     PLUGIN_MUTATED=0
     ROLLBACK_ARMED=1
@@ -2302,6 +2544,10 @@ main() {
 
     if [ "$SKIP_PATH_UPDATE" -eq 0 ]; then
         update_shell_path
+    fi
+
+    if [ "$RESCUE_MODE" -eq 1 ]; then
+        run_downstream_rescue "$RESOLVED_TAG" "$native_bin" "$bin_hash" "$PLUGIN_DIR" "$alias_bin"
     fi
 }
 

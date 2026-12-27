@@ -42,6 +42,44 @@ _RECEIPT_REL_PATH = Path(".ops") / "rsi" / "host_upgrade_receipts.jsonl"
 _INSTALL_MARKER_FILE = ".fractalpus-managed"
 _DEFAULT_SHARED_DB_NAME = "fractalpus-native.db"
 
+_PLUGIN_COPY_WHITELIST_DIRS: frozenset[str] = frozenset(
+    {
+        "fractalpus",
+        "hooks",
+        "scripts",
+        "pcp",
+        "skills",
+        "mcp_server",
+        "assets",
+        "rules",
+        "schemas",
+        "templates",
+        "examples",
+        ".claude-plugin",
+        ".codex-plugin",
+    }
+)
+_PLUGIN_COPY_WHITELIST_FILES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "plugin.json",
+        "fractalpus.config.json",
+        "fractalpus.config.schema.json",
+        "hooks.json",
+        "mcp_config.json",
+        "README.md",
+        "LICENSE",
+        "CHANGELOG.md",
+        "AGENTS.md",
+        "llms.txt",
+    }
+)
+_PLUGIN_COPY_CORE_DOCS: tuple[str, ...] = (
+    "docs/AGENT-SETUP.md",
+    "docs/CAPABILITIES-AND-ROADMAP.md",
+    "docs/ARCHITECTURE.md",
+    "docs/GHOST-HANDS-CUL.md",
+)
 _PLUGIN_COPY_EXCLUDES: frozenset[str] = frozenset(
     {
         ".git",
@@ -62,6 +100,19 @@ _PLUGIN_COPY_EXCLUDES: frozenset[str] = frozenset(
     }
 )
 _PLUGIN_COPY_EXCLUDE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo", ".pyd"})
+
+
+def _is_malformed_entry_name(name: str) -> bool:
+    """Reject empty, traversal, control-char, or Windows-invalid/PUA-colon names."""
+    if not name or name in (".", ".."):
+        return True
+    if name.endswith((" ", ".")):
+        return True
+    for ch in name:
+        code = ord(ch)
+        if code < 0x20 or ch in ':<>"|?*' or 0xE000 <= code <= 0xF8FF:
+            return True
+    return False
 _VERSION_IN_PYPROJECT_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SEMVER_PARSE_RE = re.compile(
@@ -111,7 +162,16 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, make_executable: bool = Fals
             os.fsync(tf.fileno())
         if make_executable and os.name != "nt":
             os.chmod(tmp_path, 0o755)
-        os.replace(tmp_path, dest)
+        try:
+            os.replace(tmp_path, dest)
+        except OSError as replace_exc:
+            if not _is_dir_lock_error(replace_exc):
+                raise
+            # Windows WinError 32: if destination is locked with identical bytes, leave it in place.
+            if dest.is_file() and _sha256_file(dest) == hashlib.sha256(data).hexdigest().lower():
+                return
+            time.sleep(0.05)
+            os.replace(tmp_path, dest)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -139,7 +199,16 @@ def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -
             os.fsync(tf.fileno())
         if make_executable and os.name != "nt":
             os.chmod(tmp_path, 0o755)
-        os.replace(tmp_path, dest)
+        try:
+            os.replace(tmp_path, dest)
+        except OSError as replace_exc:
+            if not _is_dir_lock_error(replace_exc):
+                raise
+            # Windows WinError 32: if destination is locked with identical bytes, leave it in place.
+            if dest.is_file() and _sha256_file(dest) == _sha256_file(src):
+                return
+            time.sleep(0.05)
+            os.replace(tmp_path, dest)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -971,30 +1040,44 @@ def _copy_plugin_tree(
     version: str,
     create_dir: bool = True,
 ) -> None:
-    """Copy plugin runtime payload into ``staged_dir`` excluding VCS/dev/cache dirs."""
+    """Copy ONLY canonical plugin whitelist entries into ``staged_dir``.
+
+    Never calls ``source_root.iterdir()`` so malformed untracked repo debris
+    (temp test dirs with spaces, Unicode PUA colons, etc.) cannot trigger
+    ``[WinError 3]`` during plugin staging.
+    """
     if create_dir:
         staged_dir.mkdir(parents=True, exist_ok=False)
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
         ignored: set[str] = set()
         for name in names:
-            if name in _PLUGIN_COPY_EXCLUDES:
+            if name in _PLUGIN_COPY_EXCLUDES or _is_malformed_entry_name(name):
                 ignored.add(name)
                 continue
             if Path(name).suffix.lower() in _PLUGIN_COPY_EXCLUDE_SUFFIXES:
                 ignored.add(name)
         return ignored
 
-    for entry in source_root.iterdir():
-        if entry.name in _PLUGIN_COPY_EXCLUDES:
+    for dir_name in sorted(_PLUGIN_COPY_WHITELIST_DIRS):
+        entry = source_root / dir_name
+        if not entry.is_dir() or is_link(entry):
             continue
-        dest = staged_dir / entry.name
-        if entry.is_dir():
-            shutil.copytree(entry, dest, ignore=_ignore, symlinks=False)
-        elif entry.is_file():
-            if entry.suffix.lower() in _PLUGIN_COPY_EXCLUDE_SUFFIXES:
-                continue
-            shutil.copy2(entry, dest)
+        shutil.copytree(entry, staged_dir / dir_name, ignore=_ignore, symlinks=False)
+
+    for file_name in sorted(_PLUGIN_COPY_WHITELIST_FILES):
+        entry = source_root / file_name
+        if not entry.is_file() or is_link(entry):
+            continue
+        shutil.copy2(entry, staged_dir / file_name)
+
+    for rel_doc in _PLUGIN_COPY_CORE_DOCS:
+        entry = source_root / rel_doc
+        if not entry.is_file() or is_link(entry):
+            continue
+        dest_doc = staged_dir / rel_doc
+        dest_doc.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(entry, dest_doc)
 
     marker_payload = {
         "managed": True,

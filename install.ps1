@@ -4,6 +4,8 @@ param(
     [string]$InstallDir = '',
     [string]$PluginDir = '',
     [string]$BaseUrl = '',
+    [string]$Targets = 'native',
+    [switch]$Rescue,
     [switch]$DryRun,
     [switch]$SkipPathUpdate
 )
@@ -1765,6 +1767,282 @@ function Update-UserPath {
     }
 }
 
+function Resolve-Sha256Manifest {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][bool]$AllowLocalOverride,
+        [string]$RequiredAsset = ''
+    )
+    $selected = $null
+    $fallbackMap = $null
+    foreach ($manifestName in @('fractalpus-native-SHA256SUMS.txt', 'SHA256SUMS.txt')) {
+        $url = Join-BaseUrl -Base $BaseUrl -RelativePath $manifestName
+        $uri = Assert-AllowedUrl -Url $url -AllowLocalOverride $AllowLocalOverride
+        $content = $null
+        if ($uri.Scheme.ToLowerInvariant() -eq 'file') {
+            if (Test-Path -LiteralPath $uri.LocalPath -PathType Leaf) {
+                $content = [System.IO.File]::ReadAllText($uri.LocalPath, [System.Text.Encoding]::UTF8)
+            }
+        } else {
+            try {
+                $content = Get-RemoteText -Url $url -AllowLocalOverride $AllowLocalOverride
+            } catch {
+                $respProp = $_.Exception.PSObject.Properties['Response']
+                $code = if ($null -ne $respProp -and $null -ne $respProp.Value) { [int]$respProp.Value.StatusCode } else { 0 }
+                if ($code -ne 404) {
+                    throw
+                }
+            }
+        }
+        if ($null -eq $content) {
+            continue
+        }
+        # Always parse strictly so corrupt manifests fail closed immediately.
+        $parsedMap = ConvertFrom-Sha256Sums -Content $content
+        if ($null -ne $selected) {
+            foreach ($k in $parsedMap.Keys) {
+                if ($selected.Map.ContainsKey($k)) {
+                    if (-not [string]::Equals($selected.Map[$k], $parsedMap[$k], [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw ("Conflicting SHA-256 entry for '{0}' between {1} and {2}." -f $k, $selected.Name, $manifestName)
+                    }
+                } else {
+                    $selected.Map[$k] = $parsedMap[$k]
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($RequiredAsset) -and $selected.Map.ContainsKey($RequiredAsset) -and $null -eq $fallbackMap) {
+                $fallbackMap = $manifestName
+            }
+        } else {
+            $selected = [pscustomobject]@{
+                Name    = $manifestName
+                Content = $content
+                Map     = $parsedMap
+            }
+        }
+    }
+    if ($null -ne $selected) {
+        if ($null -ne $fallbackMap) {
+            $selected.Name = $fallbackMap
+        }
+        return $selected
+    }
+    throw 'Neither fractalpus-native-SHA256SUMS.txt nor SHA256SUMS.txt was found at release base URL.'
+}
+
+function Get-LocalPythonInterpreters {
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    $whereRes = Invoke-ProcessCaptured -FilePath 'where.exe' -Arguments @('python') -TimeoutMs 5000
+    if ($whereRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($whereRes.StdOut)) {
+        foreach ($line in ($whereRes.StdOut -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                $candidates.Add($trimmed)
+            }
+        }
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($cand in $candidates) {
+        if ($cand -match '(?i)\\WindowsApps\\') { continue }
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+        $norm = Get-NormalizedPath -Path $cand
+        if ($seen.Add($norm)) {
+            $found.Add($norm)
+        }
+    }
+    return $found.ToArray()
+}
+
+function Test-OlderSemver {
+    param([string]$Current, [string]$Target)
+    if ($Current -notmatch '^v?(\d+)\.(\d+)\.(\d+)$' -or $Target -notmatch '^v?(\d+)\.(\d+)\.(\d+)$') {
+        return $false
+    }
+    $c = [version]$Current.TrimStart('v', 'V')
+    $t = [version]$Target.TrimStart('v', 'V')
+    return ($c -lt $t)
+}
+
+function Split-WindowsCommandLineTokens {
+    param([string]$CmdLine)
+    $tokens = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($CmdLine)) { return $tokens.ToArray() }
+    $matches = [regex]::Matches($CmdLine, '"((?:\\.|[^"])*)"|(\S+)')
+    foreach ($m in $matches) {
+        if ($m.Groups[1].Success) {
+            $tokens.Add($m.Groups[1].Value)
+        } elseif ($m.Groups[2].Success) {
+            $tokens.Add($m.Groups[2].Value)
+        }
+    }
+    return $tokens.ToArray()
+}
+
+function Invoke-StaleMcpRecycle {
+    param([Parameter(Mandatory = $true)][string]$TargetVersion)
+    $recycled = New-Object 'System.Collections.Generic.List[int]'
+    try {
+        $procs = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.CommandLine)
+        }
+        foreach ($p in $procs) {
+            $procId = [int]$p.ProcessId
+            if ($procId -le 0 -or $procId -eq $PID) { continue }
+            $toks = @(Split-WindowsCommandLineTokens -CmdLine ([string]$p.CommandLine))
+            if ($toks.Count -lt 3) { continue }
+            $exeLeaf = [System.IO.Path]::GetFileName($toks[0]).ToLowerInvariant()
+            $argIdx = -1
+            if ($exeLeaf -match '^fractalpus(?:\.(?:exe|cmd|bat))?$') {
+                if ($toks[1].ToLowerInvariant() -eq 'mcp' -and $toks[2].ToLowerInvariant() -eq 'serve') {
+                    $argIdx = 3
+                }
+            } elseif ($exeLeaf -match '^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$') {
+                $i = 1
+                while ($i -lt $toks.Count) {
+                    if ($toks[$i] -ceq '-m') {
+                        if (($i + 3) -lt $toks.Count -and $toks[$i + 1].ToLowerInvariant() -eq 'fractalpus' -and $toks[$i + 2].ToLowerInvariant() -eq 'mcp' -and $toks[$i + 3].ToLowerInvariant() -eq 'serve') {
+                            $argIdx = $i + 4
+                        }
+                        break
+                    } elseif ($toks[$i] -match '^-[bBdEhiIOqRsSuvVx]+$') {
+                        $i++
+                    } else {
+                        break
+                    }
+                }
+            }
+            if ($argIdx -lt 0) { continue }
+            $foundVers = New-Object 'System.Collections.Generic.List[string]'
+            for ($k = $argIdx; $k -lt $toks.Count; $k++) {
+                if ($toks[$k] -ceq '--version' -and ($k + 1) -lt $toks.Count) {
+                    $foundVers.Add($toks[$k + 1])
+                    $k++
+                } elseif ($toks[$k].StartsWith('--version=')) {
+                    $foundVers.Add($toks[$k].Substring(10))
+                }
+            }
+            if ($foundVers.Count -ne 1) { continue }
+            if (Test-OlderSemver -Current $foundVers[0] -Target $TargetVersion) {
+                try {
+                    Stop-Process -Id $procId -Force -ErrorAction Stop
+                    $recycled.Add($procId)
+                } catch { }
+            }
+        }
+    } catch { }
+    return $recycled.ToArray()
+}
+
+function Invoke-DownstreamRescue {
+    param(
+        [Parameter(Mandatory = $true)][string]$ResolvedTag,
+        [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$PluginDir,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha,
+        [AllowEmptyCollection()][int[]]$RecycledMcpPids,
+        [Parameter(Mandatory = $true)][bool]$SkipPipNetwork
+    )
+    $verNoV = $ResolvedTag.TrimStart('v', 'V')
+    $pythons = @(Get-LocalPythonInterpreters)
+    $pyResults = New-Object 'System.Collections.Generic.List[object]'
+    $wheelUrl = "https://github.com/josh-p-dev/Fractalpus/releases/download/$ResolvedTag/fractalpus-$verNoV-py3-none-any.whl"
+    $canaryStatus = 'skipped_missing'
+    $canaryOk = $false
+    $canaryCmd = ''
+    $legacyMigrated = $false
+    $ssStatus = 'skipped'
+    $parityJson = $null
+
+    foreach ($py in $pythons) {
+        $ok = $false
+        $ver = ''
+        $err = $null
+        if (-not $SkipPipNetwork) {
+            $pipArgs = @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', '--no-deps', $wheelUrl)
+            $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments $pipArgs -TimeoutMs 120000
+            if ($pipRes.ExitCode -ne 0) {
+                $pipRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-m', 'pip', 'install', '--upgrade', '--force-reinstall', "fractalpus==$verNoV") -TimeoutMs 120000
+            }
+            if ($pipRes.ExitCode -ne 0) {
+                $err = $pipRes.StdErr.Trim()
+            }
+        }
+        $prevPyPath = $env:PYTHONPATH
+        $env:PYTHONPATH = ''
+        try {
+            $vRes = Invoke-ProcessCaptured -FilePath $py -Arguments @('-B', '-c', "import os, fractalpus; os.chdir(os.environ.get('TEMP','.')); print(getattr(fractalpus, '__version__', ''))") -TimeoutMs 15000
+        } finally {
+            $env:PYTHONPATH = $prevPyPath
+        }
+        if ($vRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($vRes.StdOut)) {
+            $ver = $vRes.StdOut.Trim()
+            $normVer = $ver.TrimStart('v', 'V')
+            if ($null -eq $err -and ($SkipPipNetwork -or $normVer -eq $verNoV)) {
+                $ok = $true
+            } elseif ($null -eq $err) {
+                $err = "version_mismatch:$normVer!=$verNoV"
+            }
+        } elseif ($null -eq $err) {
+            $err = 'import_failed'
+        }
+        $pyResults.Add([ordered]@{ interpreter = $py; ok = $ok; version = $ver; error = $err })
+    }
+
+    # Resolve hook_isolation_canary.py file path (NEVER use -m with -S because -S disables site-packages).
+    $canaryCandidates = @(
+        (Join-Path $PluginDir 'fractalpus\hook_isolation_canary.py'),
+        (Join-Path $PluginDir 'hook_isolation_canary.py'),
+        (Join-Path (Get-Location).Path 'fractalpus\hook_isolation_canary.py')
+    )
+    $canaryPath = $null
+    foreach ($c in $canaryCandidates) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { $canaryPath = $c; break }
+    }
+    if (@($pythons).Count -gt 0 -and $null -ne $canaryPath) {
+        $canaryCmd = ('"{0}" -I -S -B "{1}" --plugin-root "{2}" --strict' -f $pythons[0], $canaryPath, $PluginDir)
+        $cRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-I', '-S', '-B', $canaryPath, '--plugin-root', $PluginDir, '--strict') -TimeoutMs 30000
+        $canaryOk = ($cRes.ExitCode -eq 0)
+        $canaryStatus = if ($canaryOk) { 'passed' } else { 'failed' }
+    }
+
+    if (@($pythons).Count -gt 0) {
+        if (Test-Path -LiteralPath (Join-Path (Get-Location).Path '.ops\ORG_CONFIG.json') -PathType Leaf) {
+            $mRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.cli', 'upgrade', '--migrate-legacy') -TimeoutMs 30000
+            $legacyMigrated = ($mRes.ExitCode -eq 0)
+        }
+        $ssPy = "import json, pathlib, sys; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; r=run_smartscript_canary(pathlib.Path('.'), heal=True); print(json.dumps(r)); sys.exit(0 if not r.get('still_degraded') else 1)"
+        $ssRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-B', '-c', $ssPy) -TimeoutMs 30000
+        $ssStatus = if ($ssRes.ExitCode -eq 0) { 'healthy' } else { 'needs_review' }
+        $docRes = Invoke-ProcessCaptured -FilePath $pythons[0] -Arguments @('-m', 'fractalpus.doctor', '--check', 'parity.split_brain', '--json') -TimeoutMs 30000
+        if (-not [string]::IsNullOrWhiteSpace($docRes.StdOut)) {
+            try { $parityJson = $docRes.StdOut | ConvertFrom-Json } catch { $parityJson = $null }
+        }
+    }
+
+    $pluginVer = $null
+    $pjPath = Join-Path $PluginDir 'plugin.json'
+    if (Test-Path -LiteralPath $pjPath -PathType Leaf) {
+        try { $pluginVer = [string]((Get-Content -LiteralPath $pjPath -Raw | ConvertFrom-Json).version) } catch { }
+    }
+    $receipt = [ordered]@{
+        schema_version    = '1.0'
+        rescue_mode       = $true
+        target_tag        = $ResolvedTag
+        pythons           = $pyResults.ToArray()
+        plugin_version    = $pluginVer
+        native_binary     = $LiveBinary
+        native_sha256     = $ExpectedSha
+        mcp_recycled_pids = @($RecycledMcpPids)
+        mcp               = if ($null -ne $parityJson -and $null -ne $parityJson.parity_receipt) { $parityJson.parity_receipt.mcp } else { $null }
+        smartscripts      = $ssStatus
+        hook_canary_ok    = $canaryOk
+        hook_canary_status = $canaryStatus
+        hook_canary_cmd   = $canaryCmd
+        legacy_migrated   = $legacyMigrated
+    }
+    Write-Output ('PARITY_RECEIPT=' + ($receipt | ConvertTo-Json -Depth 6 -Compress))
+}
+
 # --- Main ---
 $resolvedInstallDir = Get-NormalizedPath -Path $(if ([string]::IsNullOrWhiteSpace($InstallDir)) { Get-DefaultInstallDir } else { $InstallDir })
 $resolvedPluginDir = Get-NormalizedPath -Path $(if ([string]::IsNullOrWhiteSpace($PluginDir)) { Get-DefaultPluginDir } else { $PluginDir })
@@ -1774,6 +2052,12 @@ if ([string]::IsNullOrWhiteSpace($installRoot)) {
 }
 
 $arch = Get-FractalpusArch
+if ([string]::IsNullOrWhiteSpace($Targets)) {
+    $Targets = 'native'
+}
+if (-not [string]::Equals($Targets.Trim(), 'native', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw ("Unsupported -Targets value '{0}'. Only 'native' (unified fractalpus-native binary) is supported." -f $Targets)
+}
 $useBaseUrl = -not [string]::IsNullOrWhiteSpace($BaseUrl)
 $resolvedTag = $Tag.Trim()
 if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
@@ -1797,9 +2081,8 @@ if ($useBaseUrl) {
 
 $verNoV = $resolvedTag.TrimStart('v', 'V')
 $verWithV = 'v' + $verNoV
-$sumsUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath 'SHA256SUMS.txt'
-$sumsContent = Get-RemoteText -Url $sumsUrl -AllowLocalOverride $useBaseUrl
-$sums = ConvertFrom-Sha256Sums -Content $sumsContent
+$sumsInfo = Resolve-Sha256Manifest -BaseUrl $assetBaseUrl -AllowLocalOverride $useBaseUrl -RequiredAsset "fractalpus-native-$arch.exe"
+$sums = $sumsInfo.Map
 
 $binAsset = "fractalpus-native-$arch.exe"
 if (-not $sums.ContainsKey($binAsset)) {
@@ -1836,6 +2119,9 @@ if ($DryRun) {
     Write-Output ("  AliasBinary:  {0}" -f $aliasBin)
     Write-Output ("  PluginDir:    {0}" -f $resolvedPluginDir)
     Write-Output ("  RollbackDir:  {0}" -f $prevDir)
+    Write-Output ("  Targets:      {0}" -f $Targets)
+    Write-Output ("  SumsManifest: {0}" -f $sumsInfo.Name)
+    Write-Output ("  RescueMode:   {0}" -f $(if ($Rescue) { 'enabled' } else { 'disabled' }))
     Write-Output ("  PathUpdate:   {0}" -f $(if ($SkipPathUpdate) { 'skipped' } else { 'enabled' }))
     return
 }
@@ -1918,6 +2204,14 @@ try {
     # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing) plugin dir.
     $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin ($null -ne $pluginSourceRoot)
 
+    $recycledMcpPids = @()
+    if ($Rescue) {
+        $recycledMcpPids = @(Invoke-StaleMcpRecycle -TargetVersion $verNoV)
+        if ($recycledMcpPids.Count -gt 0) {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
     # Atomic A/B swap + alias + plugin sync + post-swap verify with automatic rollback on any failure.
     $binarySwapped = $false
     $aliasSwapped = $false
@@ -1998,6 +2292,9 @@ try {
     Write-Output ("Installed fractalpus-native ({0}, {1}) to {2} (alias: {3} via {4})" -f $resolvedTag, $arch, $liveBin, $aliasBin, $aliasMode)
     if ($null -ne $pluginSourceRoot) {
         Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
+    }
+    if ($Rescue) {
+        Invoke-DownstreamRescue -ResolvedTag $resolvedTag -LiveBinary $liveBin -PluginDir $resolvedPluginDir -ExpectedSha $sums[$binAsset] -RecycledMcpPids $recycledMcpPids -SkipPipNetwork $useBaseUrl
     }
 } finally {
     if ($null -ne $pluginLock) {

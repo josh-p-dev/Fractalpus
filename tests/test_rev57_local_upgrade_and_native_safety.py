@@ -682,8 +682,8 @@ def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror3
     """Stale MCP PIDs recycle BEFORE directory swap, and WinError 32 falls back to backup + atomic overwrite + prune."""
     repo_dir = tmp_path / "repo_win32"
     _init_mini_plugin_repo(repo_dir, branch="main", version="3.9.9")
-    (repo_dir / "NEW_FILE.txt").write_text("NEW_CONTENT_V399", encoding="utf-8")
-    subprocess.run(["git", "add", "NEW_FILE.txt"], cwd=str(repo_dir), check=True, capture_output=True)
+    (repo_dir / "pcp" / "NEW_FILE.txt").write_text("NEW_CONTENT_V399", encoding="utf-8")
+    subprocess.run(["git", "add", "pcp/NEW_FILE.txt"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "-m", "add new file"],
         cwd=str(repo_dir),
@@ -725,7 +725,7 @@ def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror3
     assert rec["mcp_recycled_pids"] == [24680]
     assert events == ["kill:24680", "activate_staged_plugin"]
     assert json.loads((live_plugin / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.9"
-    assert (live_plugin / "NEW_FILE.txt").read_text(encoding="utf-8") == "NEW_CONTENT_V399"
+    assert (live_plugin / "pcp" / "NEW_FILE.txt").read_text(encoding="utf-8") == "NEW_CONTENT_V399"
     assert not (live_plugin / "GOOD_MARKER.txt").exists()
     assert not (live_plugin / "stale_subdir" / "obsolete.txt").exists()
     backup = plugins_dir / ".fractalpus.prev_known_good"
@@ -736,6 +736,7 @@ def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror3
     # WinError 32 fallback + post-swap canary failure must restore live in-place from backup and prune new files.
     live_rb = tmp_path / "plugins_win32_rb" / "fractalpus"
     _copy_known_good_plugin(repo_dir, live_rb, marker_text="LOCKED_KNOWN_GOOD_RB")
+    (live_rb / "pcp" / "NEW_FILE.txt").unlink()
     rec_rb = lsu.run_local_self_upgrade(
         repo_dir,
         plugins_dir=live_rb.parent,
@@ -748,7 +749,7 @@ def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror3
     assert rec_rb["rolled_back"] is True
     assert (live_rb / "GOOD_MARKER.txt").read_text(encoding="utf-8") == "LOCKED_KNOWN_GOOD_RB"
     assert json.loads((live_rb / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.0"
-    assert not (live_rb / "NEW_FILE.txt").exists()
+    assert not (live_rb / "pcp" / "NEW_FILE.txt").exists()
     assert not any(p.name.startswith(".fractalpus.staging") for p in live_rb.parent.iterdir())
 
 

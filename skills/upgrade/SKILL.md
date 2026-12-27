@@ -1,47 +1,62 @@
 ---
 name: upgrade
 description: >-
-  Check Fractalpus version/health and upgrade a repo or fleet to latest
-  using verified CLI flags (--from-github, --auto-upgrade, --all-repos).
+  Check Fractalpus version/health, rescue split-brain v3.5-v4.0.0 installs
+  (multi-Python, stale MCP, WinError 3/32, native binary), and upgrade cleanly.
 ---
 
-# `/upgrade` — Check & Upgrade Fractalpus
+# `/upgrade` — Check, Rescue & Upgrade Fractalpus
 
-Use this skill to inspect the current Fractalpus installation and upgrade a single repository or registered fleet cleanly.
+Use this skill to inspect Fractalpus, heal split-brain installs from `v3.5`–`v4.0.0`, and upgrade a repo or fleet cleanly.
 
 ## 1. Check Current State & Preview
 
-Run a non-destructive check first:
-
 ```bash
 fractalpus status --repo .
-fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
+python -m fractalpus.doctor --check parity.split_brain --json
+fractalpus upgrade --from-github --latest --auto-upgrade --dry-run --json
 ```
 
-## 2. Upgrade Current Repository
+## 2. 1-Command Split-Brain Rescue (`v3.5`–`v4.0.0`)
 
-```bash
-fractalpus upgrade --from-github --ref main --auto-upgrade
+**Windows (PowerShell):**
+```powershell
+& .\install.ps1 -Targets native -Rescue
 ```
 
-- Pin a specific tag/branch/SHA with `--ref <ref>` (defaults to `main`).
-- On Windows without symlink permissions, add `--mode copy`.
-- To force reinstall even when the commit SHA is unchanged, add `--force`.
-- To migrate a legacy `.ops/ORG_CONFIG.json`, add `--migrate-legacy`.
+**macOS / Linux:**
+```bash
+bash ./install.sh --targets native --rescue
+```
 
-## 3. Upgrade All Registered Fleet Repositories
+Both rescue runners:
+1. Auto-detect `fractalpus-native-SHA256SUMS.txt` (falling back to `SHA256SUMS.txt`), SHA-256 verify, and install unified `fractalpus-native`.
+2. Recycle **only** proven-older `fractalpus mcp serve` PIDs (never killing unrelated processes).
+3. Upgrade **all** detected Python interpreters on `PATH` (skipping `WindowsApps` stubs) to eliminate `miniconda3` vs `Python311` vs `Python310` split-brain.
+4. Run `python -I -S -B <resolved hook_isolation_canary.py> --strict` (never `-m`, because `-S` disables `site-packages`).
+5. Migrate legacy `.ops/ORG_CONFIG.json`, heal/verify SmartScripts, and emit an honest Full Parity Receipt.
+
+## 3. Standard CLI Upgrade (Single Repo or Fleet)
 
 ```bash
+fractalpus upgrade --from-github --latest --auto-upgrade --migrate-legacy
+# Track main instead of the pinned release: --ref main
+# Windows without symlinks: --mode copy
+# All registered repos:
 fractalpus fleet list
 fractalpus upgrade --all-repos --dry-run --json
 fractalpus upgrade --all-repos
 ```
 
-## 4. Verify After Upgrade
+## 4. Verify Every Organ Awakened
 
 ```bash
 fractalpus doctor --repo . --fix
+python -m fractalpus.doctor --check parity.split_brain --json
+python -B -c "import json, pathlib; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; print(json.dumps(run_smartscript_canary(pathlib.Path('.'), heal=True), indent=2))"
 fractalpus capabilities --verify-live
+fractalpus-native self-test --json
+python -I -S -B <resolved_hook_isolation_canary.py> --plugin-root <resolved_plugin_dir> --strict
 ```
 
-Confirm `fractalpus doctor` passes and `.ops/fractalpus.lock.json` is up to date. Use `fractalpus init --auto` for fresh repos or `fractalpus config` to inspect/update active settings. If `fractalpus` is not on `PATH`, run `python -m fractalpus.cli <command>`.
+Confirm all detected Pythons, `plugin.json`, `fractalpus-native`, live MCP tool count & `repo_root`, and SmartScripts agree. If `fractalpus` is not on `PATH`, run `python -m fractalpus.cli <command>`.

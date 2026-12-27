@@ -1,74 +1,84 @@
-# Upgrade & Migration Guide (`v3.9.x` -> `v4.0.0` "FOOM")
+# Upgrade & Migration Guide (`v3.5`–`v4.0.0` Rescue & Parity Healer)
 
-> **Single Source of Truth** for upgrading existing downstream Fractalpus installations from **`v3.9.x`** to **`v4.0.0` — "FOOM"** (Zero Pop-ups Edition) while preserving your `.ops/` mission state, model tiers, and local overrides.
+> **Single Source of Truth** for upgrading or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
 
 ---
 
-## Why Upgrade to `v4.0.0`
+## Why Upgrade & Heal Split-Brain Now
 
-Upgrading to **`v4.0.0` ("FOOM")** delivers the latest wheel, plugin/skills (**19 bundled skills**, **88 top-level CLI commands**, **5×10 PCP matrix**), `16`-crate native Blood acceleration, and critical downstream reliability fixes:
+Older `v3.5`–`v4.0.0` installations commonly hit four failure modes that this rescue healer eliminates:
 
-- **Clean `<3s` Day-0 Install & Workspace-Targeted Living MCP:** Zero-config `fractalpus init --auto` stack profiling, Day-0 polyglot AST cartography (`<=4KB` C5 Arrival Tablets in Blood), and a zero-dependency local Living MCP server (`roots/list` workspace auto-resolution, unified Octopus tool surface).
-- **Zero Windows Console Pop-ups (Epic `#2564`):** `CREATE_NO_WINDOW` (plus `SW_HIDE`) is now enforced across all 22 hook subprocesses (`PR #2577`) as well as autopilot, canary, bus, comms, and Astra runners (`PR #2578`) — eliminating disruptive console flashes on Windows / Miniconda setups.
-- **3-Layer Anti-Brick Shield (`python -I -S -B` Canary):** Pure-stdlib Bucket-A hook law, isolated `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py` verifying `5/5` probes outside site-packages and checkout), and atomic A/B plugin staging with auto-rollback and watchdog supervision.
-- **Prebuilt SHA-256 `16`-Crate `fractalpus-native` Binary (Zero Compiler Setup):** Automatic SHA-256-verified 3-OS native Blood (`v0.0.23`) binary install across `16` crates (including `lifecycle` native installer/doctor and `sys_ffi`) with zero local compiler required and fail-closed pure-Python fallback if unavailable.
-- **Downstream Field-Report Fixes (`#2588` / `PR #2599`):** Scoped public hygiene checks cleanly for downstream consumer repositories (`is_fractalpus_self: false`), deferred Day-0 native downloads (`PR #2554`), and hardened `pre-pr-verify` isolated-venv execution.
-- **Hosted-Jev System-1 API (Optional):** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`) with deterministic offline parity; only local deterministic tiers (`UIA` / `DXGI` / `DOM` / `SmartScripts`) execute at `$0` local.
+1. **Multi-Python Split-Brain:** `miniconda3`, `Python311`, and `Python310` on `PATH` resolve different `fractalpus` versions between CLI, hooks, and MCP.
+2. **Stale MCP / `[WinError 32]` Locks:** An older `fractalpus mcp serve` process keeps a live plugin directory or file locked during upgrade.
+3. **`[WinError 3]` Debris Staging Crashes:** Copying an unfiltered repo root tripped over untracked temp directories containing spaces or Unicode PUA colons. Local self-upgrade now copies **only** canonical plugin whitelist entries (`pyproject.toml`, `plugin.json`, `fractalpus.config.json`, `fractalpus.config.schema.json`, `fractalpus/`, `hooks/`, `scripts/`, `pcp/`, `skills/`, `mcp_server/`, `assets/`, `rules/`, `schemas/`, `templates/`, `examples/`, `README.md`, `LICENSE`).
+4. **Native Checksum & `-I -S -B` Canary Confusion:** Unified `fractalpus-native` manifests may ship as `fractalpus-native-SHA256SUMS.txt` or `SHA256SUMS.txt`, and `python -I -S -B` disables `site-packages` (so always pass the **resolved file path** to `hook_isolation_canary.py`, never `-m`).
 
-All upgrades run **without overwriting** your project's `.ops/` mission state, model tiers, or local overrides.
+All upgrades preserve `.ops/MISSION.json`, `.ops/fractalpus.json`, and `.ops/fractalpus.local.json`.
 
 **Just Tell Your Agent...**
-> *"Upgrade Fractalpus to `v4.0.0`, preserve our `.ops/` config, and verify with `fractalpus doctor --json`, `fractalpus capabilities --json`, and the `python -I -S -B` hook isolation canary."*
+> *"Run the Fractalpus v3.5–v4.0.0 split-brain rescue (`install.ps1 -Targets native -Rescue` or `install.sh --targets native --rescue`), verify `python -m fractalpus.doctor --check parity.split_brain --json`, and confirm all Pythons, plugin, native binary, MCP tools, and SmartScripts agree."*
 
 ---
 
-## Step 1: Preserve Your `.ops/` State & Preferences
+## Step 1: 1-Command Downstream Split-Brain Rescue
 
-Before upgrading, confirm your project-specific files in `.ops/` are intact (they are preserved automatically during upgrade):
-- `.ops/MISSION.json` — Active mission & milestone state
-- `.ops/fractalpus.json` — Project model tiers and org routing
-- `.ops/fractalpus.local.json` — Machine-local overrides (gitignored)
+### Windows (PowerShell)
+```powershell
+& .\install.ps1 -Targets native -Rescue
+```
+*(Preview first with `-DryRun`.)*
 
-*(Optional safety check)*:
+### macOS / Linux
 ```bash
-git status -s
+bash ./install.sh --targets native --rescue
+```
+*(Preview first with `--dry-run`.)*
+
+### What the Rescue Runner Performs
+1. **Unified Native Binary (`--targets native`):** Auto-detects `fractalpus-native-SHA256SUMS.txt`, falls back to `SHA256SUMS.txt`, verifies SHA-256 strictly (fails closed on mismatch or corrupt manifest), and runs pre-activation + post-swap `self-test --json`.
+2. **Surgical Stale MCP Recycling:** Terminates **only** proven-older `fractalpus mcp serve` PIDs (exact command-line + explicit semver `< target`); unrelated, unversioned, and newer processes are untouched.
+3. **All-Python Alignment:** Discovers every runnable Python `>= 3.10` on `PATH` (skipping `WindowsApps` stubs) and upgrades `fractalpus` across all of them so hooks, CLI, and MCP resolve the same version.
+4. **Isolated Hook Canary:** Runs `python -I -S -B <resolved hook_isolation_canary.py> --strict` (never `-m`).
+5. **Legacy Config & SmartScripts:** Migrates `.ops/ORG_CONFIG.json` when present (`fractalpus upgrade --migrate-legacy`) and runs SmartScript heal/verify (`run_smartscript_canary(path, heal=True)`).
+6. **Full Parity Receipt:** Prints a structured JSON receipt covering every Python interpreter, plugin version, native binary SHA-256, MCP tool count & `repo_root`, and SmartScripts health.
+
+---
+
+## Step 2: Standard GitHub / Wheel Upgrade
+
+If you prefer the CLI directly (or are upgrading a fleet):
+```bash
+fractalpus upgrade --from-github --latest --auto-upgrade --migrate-legacy
+# Track main instead of a release tag:
+fractalpus upgrade --from-github --ref main --auto-upgrade
+# Windows without symlink permissions:
+fractalpus upgrade --from-github --latest --mode copy --force
+# Registered fleet:
+fractalpus upgrade --all-repos --dry-run --json
+fractalpus upgrade --all-repos
 ```
 
 ---
 
-## Step 2: Upgrade Wheel, Plugin & Hooks
+## Step 3: Manual Verification Checklist (All Organs Awake)
 
-### Option A: Upgrade Directly from GitHub (Recommended)
 ```bash
-fractalpus upgrade --from-github --latest --auto-upgrade
-```
-*(To track the latest commit on `main` instead of the pinned `v4.0.0` release wheel, pass `--ref main`.)*
+# 1. Confirm zero multi-Python split-brain (Windows: where.exe python; POSIX: which -a python3 python)
+where.exe python
+python -B -c "import fractalpus; print(fractalpus.__version__)"
 
-### Option B: Upgrade from the Pinned `v4.0.0` Release Wheel
-```bash
-pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v4.0.0/fractalpus-4.0.0-py3-none-any.whl
-fractalpus install --mode copy --force
-fractalpus init --sync
-```
+# 2. Confirm unified native binary & hook isolation canary (resolved script path, NEVER -m)
+fractalpus-native self-test --json
+python -I -S -B fractalpus/hook_isolation_canary.py --plugin-root <resolved_plugin_dir> --strict
 
-> **Windows Multi-Interpreter Tip:** If you have multiple Python installations on `PATH` (for example, Miniconda + python.org + virtualenv), upgrade and verify using the exact interpreter your harness launches (`python -m pip install --upgrade ...` or `py -3 -m pip install --upgrade ...`, and verify `where python` / `python -c "import fractalpus; print(fractalpus.__version__)"`) so hooks and CLI resolve the same `4.0.0` wheel.
-
-This updates:
-1. The `fractalpus` Python package/CLI and prebuilt SHA-256 `16`-crate `fractalpus-native` binary (with fail-closed Python fallback)
-2. Bundled plugin tree (19 skills, 5×10 PCP matrix, 22 silent Windows-safe hook subprocess calls) and harness manifests
-3. Managed sections of `AGENTS.md` and git hooks
-
----
-
-## Step 3: Verify the Upgrade
-
-Run the verification suite after upgrading:
-```bash
-fractalpus doctor --json
-fractalpus capabilities --json
-python -I -S -B fractalpus/hook_isolation_canary.py --strict
+# 3. Confirm full parity receipt, SmartScripts, and capabilities
+fractalpus doctor --fix
+python -m fractalpus.doctor --check parity.split_brain --json
+python -B -c "import json, pathlib; from fractalpus.smartscripts.fleet_starter_pack import run_smartscript_canary; print(json.dumps(run_smartscript_canary(pathlib.Path('.'), heal=True), indent=2))"
+fractalpus capabilities --verify-live
 ```
 
-- `fractalpus doctor --json` confirms CLI, hooks, `.ops/` schema, lockfile sync, and optional Hosted-Jev (`jev-1.16.0`) readiness.
-- `fractalpus capabilities --json` confirms all capabilities are discovered and healthy.
-- `hook_isolation_canary --strict` confirms `5/5` isolated hook probes pass with zero eager non-stdlib imports.
+### Troubleshooting `[WinError 3]` / `[WinError 32]` on Windows
+- **`[WinError 3]` during local staging:** Ensure you are on the whitelist-staging `local_self_upgrade.py` (`fractalpus upgrade --local-main`); untracked debris directories at repo root are ignored completely.
+- **`[WinError 32]` sharing violation:** Close stale IDE/MCP sessions or let `install.ps1 -Rescue` / `local_self_upgrade.py` recycle proven-older `fractalpus mcp serve` PIDs before swapping; identical locked files are skipped safely and modified files fall back to atomic in-place sync + rollback.
+- **Stale MCP tool count or wrong `repo_root`:** Confirm `parity.split_brain` reports `mcp.tool_count >= 20` and `mcp.repo_root` equals your project root (never the global plugin directory).

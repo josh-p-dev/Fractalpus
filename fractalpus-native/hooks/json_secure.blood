@@ -349,10 +349,10 @@ priv fn is_apply_patch_key(k: str) -> bool {
 }
 
 priv fn is_write_content_key(k: str) -> bool {
+    // TargetContent, like Target and old_string, matches existing text.
     k == "Content" || k == "Replacement" || k == "ReplacementContent"
         || k == "content" || k == "new_str" || k == "new_string"
         || k == "new_source" || k == "NewSource" || k == "CodeContent" || k == "code_content"
-        || k == "TargetContent" || k == "patch" || k == "input" || k == "raw_input"
 }
 
 priv fn extract_fields_from_object(
@@ -730,6 +730,35 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
     ev.post_compact = map_get_bool(root, "postCompact") || map_get_bool(root, "post_compact")
 
     ev
+}
+
+test "hook inputs: secret removal is safe in direct and chunked replacements" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = default_safety_config()
+        let prefix = "ghp_"
+        let token = "${prefix}1234567890abcdef1234567890abcdef1234"
+        let edits = [
+            "{\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"notes.txt\",\"TargetContent\":\"$token\",\"ReplacementContent\":\"clean\"}}}",
+            "{\"toolCall\":{\"name\":\"multi_replace_file_content\",\"args\":{\"TargetFile\":\"notes.txt\",\"ReplacementChunks\":[{\"TargetContent\":\"$token\",\"ReplacementContent\":\"clean\"}]}}}",
+        ]
+        for raw in edits {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert !ev.has_conflicting_command_aliases
+            assert ev.write_contents.len() == 1 && ev.write_contents[0] == "clean"
+            assert evaluate_safety_policy(ev, cfg).allow
+        }
+        let writes = [
+            "{\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"notes.txt\",\"TargetContent\":\"clean\",\"ReplacementContent\":\"$token\"}}}",
+            "{\"toolCall\":{\"name\":\"multi_replace_file_content\",\"args\":{\"TargetFile\":\"notes.txt\",\"ReplacementChunks\":[{\"TargetContent\":\"clean\",\"ReplacementContent\":\"$token\"}]}}}",
+            "{\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\"notes.txt\",\"CodeContent\":\"$token\"}}}",
+        ]
+        for raw in writes {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert !ev.has_conflicting_command_aliases
+            assert ev.write_contents.len() == 1 && ev.write_contents[0] == token
+            assert !evaluate_safety_policy(ev, cfg).allow
+        }
+    }
 }
 
 test "hook inputs: mixed null and object aliases never suppress extracted fields" {

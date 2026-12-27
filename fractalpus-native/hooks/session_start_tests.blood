@@ -467,6 +467,24 @@ test "session_start: mission authority rejects github url slug invalid revision 
 // 4. Root Binding, Traversal Escape & Symlink Containment (Fix 1)
 // =========================================================================
 
+test "session_start: nested cwd finds nearest board without crossing worktree or workspace boundaries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "/repo", "owner/repo", "ANCESTOR_BOARD\n")?
+        std.sys.Fs.make_dir_all("/repo/src/lib")?
+        let nested = sst_eval("{\"cwd\":\"/repo/src/lib\"}")?
+        assert nested.contains("ANCESTOR_BOARD")
+        let scoped = sst_eval("{\"cwd\":\"/repo/src/lib\",\"workspacePaths\":[\"/repo\"]}")?
+        assert scoped.contains("ANCESTOR_BOARD")
+        assert sst_eval("{\"cwd\":\"/repo/src/lib\",\"workspacePaths\":[\"/repo/src\"]}")? == "{}"
+        std.sys.write_text("/repo/src/.git", "gitdir: /repo/.git/worktrees/src\n")?
+        assert sst_eval("{\"cwd\":\"/repo/src/lib\"}")? == "{}"
+        sst_seed_valid_repo("/repo/src", "/repo/src", "owner/sub", "INNER_BOARD\n")?
+        let inner = sst_eval("{\"cwd\":\"/repo/src/lib\"}")?
+        assert inner.contains("INNER_BOARD")
+        assert !inner.contains("ANCESTOR_BOARD")
+    }
+}
+
 test "session_start: binds root strictly to workspace_paths and ignores untrusted cwd" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         sst_seed_valid_repo("/trusted-A", "/trusted-A", "owner/a", "TRUSTED_A_BOARD\n")?
@@ -848,6 +866,38 @@ test "session_start: oversized files >64KiB handle utf8 boundaries and tail read
 // =========================================================================
 // 7. All 4 C5 Active Arrival Tablets
 // =========================================================================
+
+test "session_start: count actual SmartScripts once without Stop summaries or queued candidates" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "/repo", "owner/repo", "HEALTH_BOARD\n")?
+        let counts = ScCounts {
+            promoted_count: 0, tier_b_queued_count: 0, scars_written_count: 0,
+            scanned_lines: 0, budget_exceeded: false, rollup_written: true,
+        }
+        let consent = ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+        let stop = sc_build_summary_json(counts, consent, false)
+        let queued = jw_build_ledger_queued("candidate", "git push", 2, 1)
+        let ledger = "/repo/.ops/capability_ledger.jsonl"
+        let noise = "$stop\n$queued\n{\"kind\":\"tool\",\"status\":\"active\",\"name\":\"other\"}\n"
+        std.sys.write_text(ledger, noise)?
+        let empty = sst_eval("{\"cwd\":\"/repo\"}")?
+        assert empty.contains("active=0 degraded=0")
+        std.sys.Fs.make_dir_all("/repo/.ops/smartscripts")?
+        std.sys.write_text("/repo/.ops/smartscripts/capability_index.json", "{\"skills\":[]}")?
+        std.sys.write_text("/repo/.ops/smartscripts/status.json", sc_build_smartscript_json("status", "git status", 2))?
+        let promoted = sst_eval("{\"cwd\":\"/repo\"}")?
+        assert promoted.contains("active=1 degraded=0")
+        let distilled = jw_build_ledger_distilled("status", "git status", 2, 2)
+        let enabled = "{\"kind\":\"smartscript\",\"capability_id\":\"test\",\"state\":\"enabled\"}"
+        let retired = "{\"kind\":\"smartscript\",\"capability_id\":\"test\",\"state\":\"retired\"}"
+        std.sys.write_text(ledger, "$noise\n$distilled\n$retired\n$enabled\n$enabled\n")?
+        let mixed = sst_eval("{\"cwd\":\"/repo\"}")?
+        assert mixed.contains("active=2 degraded=0")
+        std.sys.write_text("/repo/.ops/smartscripts/status.json", "{\"slug\":\"status\",\"status\":\"disabled\"}")?
+        let disabled = sst_eval("{\"cwd\":\"/repo\"}")?
+        assert disabled.contains("active=1 degraded=1")
+    }
+}
 
 test "session_start: all four c5 arrival tablets graveyard filtering and smartscript vitals" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {

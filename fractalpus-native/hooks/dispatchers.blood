@@ -366,60 +366,52 @@ priv fn inbox_update_cursor(
     new_idems: Vec<str>,
     max_seq: u64,
     max_acked_seq: u64,
-) needs { std.sys.Fs, std.sys.Random } {
-    if cursor_path.is_empty() { return }
-    if new_idems.is_empty() && max_acked_seq == 0 && max_seq == 0 { return }
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if cursor_path.is_empty() { return true }
+    if new_idems.is_empty() && max_acked_seq == 0 && max_seq == 0 { return true }
     let prev_last_seq: u64 = 0
     let prev_acked_seq: u64 = 0
     let existing_keys: Vec<str> = []
-    if fs_read_text(cursor_path) is .Some(raw) {
-        if parse_json_opt(raw) is .Some(obj) {
-            if obj.get_view_str("last_seq") is .Some(v) {
-                if v.as_u64() is .Some(u) { prev_last_seq = u }
-            }
-            if obj.get_view_str("last_acked_seq") is .Some(v) {
-                if v.as_u64() is .Some(u) { prev_acked_seq = u }
-            }
-            if obj.get_view_str("acked_idempotency_keys") is .Some(av) {
-                existing_keys = extract_str_list_from_val(av)
-            }
+    if fs_presence(cursor_path) != .Absent {
+        let .Some(raw) = fs_read_text(cursor_path) else { return false }
+        let .Some(obj) = parse_json_opt(strip_utf8_bom(raw)) else { return false }
+        if obj.get_view_str("last_seq") is .Some(v) {
+            if v.as_u64() is .Some(u) { prev_last_seq = u }
+        }
+        if obj.get_view_str("last_acked_seq") is .Some(v) {
+            if v.as_u64() is .Some(u) { prev_acked_seq = u }
+        }
+        if obj.get_view_str("acked_idempotency_keys") is .Some(av) {
+            if !av.is_array() { return false }
+            existing_keys = extract_str_list_from_val(av)
         }
     }
-    let merged: Vec<str> = []
-    for k in existing_keys {
-        merged.push(k.clone())
+    let seen = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => { return false }
     }
-    for nk in new_idems {
-        let dup = for ek in merged {
-            if ek == nk { break true }
-        } else {
-            false
-        }
-        if !dup {
-            merged.push(nk.clone())
-        }
-    }
-    let start_i: u64 = if merged.len() > 500 { merged.len() - 500 } else { 0 }
     let final_last_seq = if max_seq > prev_last_seq { max_seq } else { prev_last_seq }
     let final_acked_seq = if max_acked_seq > prev_acked_seq { max_acked_seq } else { prev_acked_seq }
     let buf = std.bytes.Bytes.with_capacity(256)
-    buf.push_str("{\"schema_version\":1")
+    buf.push_str("{\"schema_version\":\"1.0\"")
     push_json_str_field(mut buf, false, "recipient_key", recipient_key)
     buf.push_str(",\"last_seq\":")
     buf.push_u64(final_last_seq)
     buf.push_str(",\"last_acked_seq\":")
     buf.push_u64(final_acked_seq)
     buf.push_str(",\"acked_idempotency_keys\":[")
-    let first = true
-    loop (i: u64 = start_i) {
-        if i >= merged.len() { break }
-        if !first { buf.push_byte(44) }
-        std.json.push_str(mut buf, merged[i])
-        first = false
-        continue(i + 1)
+    for nk in new_idems { existing_keys.push(nk.clone()) }
+    for key in existing_keys {
+        let cleaned = key.trim()
+        if cleaned.is_empty() || seen.contains_str(cleaned) { continue }
+        if !seen.is_empty() { buf.push_byte(44) }
+        std.json.push_str(mut buf, cleaned)
+        seen.insert(cleaned.clone(), true)
     }
     buf.push_str("]}\n")
-    let _ok = jw_write_atomic_text(cursor_path, buf.to_str() ?? "{}\n")
+    let encoded = buf.to_str() ?? ""
+    !encoded.is_empty() && jw_write_atomic_text(cursor_path, encoded)
 }
 
 priv fn finish_delivery(move pending: HookDelivery, delivered: bool) -> str needs { std.sys.Fs, std.sys.Random } {
@@ -430,18 +422,20 @@ priv fn finish_delivery(move pending: HookDelivery, delivered: bool) -> str need
             // Prefer a retry to overwriting any change made while stdout was blocked.
             if fs_read_text(update.path) is .Some(current) {
                 if current == update.original {
-                    if update.remaining.is_empty() {
-                        let _removed = fs_remove(update.path)
-                    } else {
-                        let _written = jw_write_atomic_text(update.path, update.remaining)
-                    }
-                    inbox_update_cursor(
+                    // Persist the acknowledgment before pruning the spool. On
+                    // failure leave the original rows intact for the next drain.
+                    if !inbox_update_cursor(
                         update.cursor_path,
                         update.recipient_key,
                         update.acked_idems,
                         update.max_seq,
                         update.max_acked_seq,
-                    )
+                    ) { continue }
+                    if update.remaining.is_empty() {
+                        let _removed = fs_remove(update.path)
+                    } else {
+                        let _written = jw_write_atomic_text(update.path, update.remaining)
+                    }
                 }
             }
         }
@@ -480,10 +474,10 @@ priv fn select_jsonl_urgent(
     }
     if !cursor_path.is_empty() {
         if fs_read_text(cursor_path) is .Some(craw) {
-            if parse_json_opt(craw) is .Some(cobj) {
+            if parse_json_opt(strip_utf8_bom(craw)) is .Some(cobj) {
                 if cobj.get_view_str("acked_idempotency_keys") is .Some(av) {
                     for ak in extract_str_list_from_val(av) {
-                        acked_map.insert(ak.clone(), true)
+                        acked_map.insert(ak.trim(), true)
                     }
                 }
             }
@@ -511,7 +505,7 @@ priv fn select_jsonl_urgent(
             .None => 0,
         }
         if row_seq > max_seq { max_seq = row_seq }
-        let idem = post_get_str_top_or_nested(obj, "idempotency_key")
+        let idem = post_get_str_top_or_nested(obj, "idempotency_key").trim()
         if !idem.is_empty() && acked_map.contains_str(idem) {
             // Already acknowledged in cursor: drop duplicate without re-delivering.
             selected = true
@@ -1024,6 +1018,18 @@ priv fn dedup_append_jsonl_locked(
     key_val: str,
     line: str,
 ) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
+    dedup_append_jsonl_event_locked(path, key_field, key_val, "", line)
+}
+
+// A queued candidate and a distillation receipt can share a slug. Check
+// both fields against the same locked snapshot that we extend below.
+priv fn dedup_append_jsonl_event_locked(
+    path: str,
+    key_field: str,
+    key_val: str,
+    event: str,
+    line: str,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
     let lock_path = "$path.lock"
     let attempt = try_inbox_lock(lock_path)
     let .Some(held) = move attempt else { return .None }
@@ -1045,7 +1051,7 @@ priv fn dedup_append_jsonl_locked(
         let t = row.trim()
         if t.is_empty() { continue }
         if parse_json_opt(t) is .Some(obj) {
-            if map_get_str(obj, key_field) == key_val {
+            if map_get_str(obj, key_field) == key_val && (event.is_empty() || map_get_str(obj, "event") == event) {
                 break true
             }
         }
@@ -1210,7 +1216,7 @@ priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ra
         let event = extract_hook_event(root)
         let level = resolve_caller_level(event, "L0")
         let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
-        let stale_banner = evaluate_staleness_banner(root, event)
+        let stale_banner = evaluate_staleness_banner_for_level(root, event, level)
         let combined_msg: str = if !msg.is_empty() && !stale_banner.is_empty() {
             "$msg\n$stale_banner"
         } else if !msg.is_empty() {
@@ -1223,6 +1229,60 @@ priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ra
     }
     write_json_line("{}")
     0
+}
+
+test "inbox: SessionStart from a nested cwd keeps the entire Python cursor across deliveries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src/lib")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
+        let path = "/repo/.ops/bus_inbox/alpha.jsonl"
+        let cursor = "/repo/.ops/bus_inbox/alpha.cursor.json"
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"schema_version\":\"1.0\",\"recipient_key\":\"alpha\",\"last_seq\":502,\"last_acked_seq\":501,\"acked_idempotency_keys\":[")
+        loop (i: u64 = 1) {
+            if i > 501 { break }
+            if i > 1 { buf.push_byte(44) }
+            std.json.push_str(mut buf, "key-$i")
+            continue(i + 1)
+        }
+        buf.push_str("]}")
+        std.sys.write_text(cursor, buf.to_str() ?? "")?
+        let old = "{\"seq\":1,\"idempotency_key\":\"key-1\",\"envelope\":{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"old-alert\"}}\n"
+        let fresh = "{\"seq\":502,\"idempotency_key\":\"key-502\",\"envelope\":{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"fresh-alert\"}}\n"
+        std.sys.write_text(path, "$old$fresh")?
+        let payload = "{\"cwd\":\"/repo/src/lib\",\"session_id\":\"alpha\"}"
+        let result = evaluate_session_start_payload(payload)
+        assert result.contains("fresh-alert")
+        assert !result.contains("old-alert")
+        let saved = std.sys.Fs.read_text(cursor)?
+        assert saved.contains("\"last_acked_seq\":502")
+        let parsed = parse_json_object_secure(saved)?
+        let count = match parsed.get_view_str("acked_idempotency_keys") {
+            .Some(keys) => keys.len(),
+            .None => 0,
+        }
+        assert count == 502
+        assert saved.contains("\"key-1\"")
+        assert saved.contains("\"key-502\"")
+        std.sys.write_text(path, old)?
+        assert !evaluate_session_start_payload(payload).contains("old-alert")
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "inbox: an unavailable cursor leaves delivered rows in the spool for retry" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        let path = "/in/.ops/bus_inbox/alpha.jsonl"
+        let row = "{\"seq\":9,\"idempotency_key\":\"k9\",\"priority\":\"HIGH\",\"summary\":\"retry-alert\"}\n"
+        std.sys.write_text(path, row)?
+        let pending = prepare_urgent_inbox(extract_hook_event(parse_json_object_secure("{\"cwd\":\"/in\",\"session_id\":\"alpha\"}")?))
+        assert pending.output.contains("retry-alert")
+        assert fs_make_dir_all("/in/.ops/bus_inbox/alpha.cursor.json")
+        let _output = finish_delivery(move pending, true)
+        assert std.sys.Fs.read_text(path)? == row
+    }
 }
 
 test "inbox: whole redacted records fit the budget and only successful stdout acknowledges them" {

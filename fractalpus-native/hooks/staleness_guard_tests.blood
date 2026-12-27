@@ -77,6 +77,65 @@ test "staleness: checkpoint done counting and post_compact" {
 // 3. Monotonic persistence (RED never regresses)
 // =========================================================================
 
+test "staleness: PreInvocation uses the L2 shift card without a payload hint" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ws/.ops/shifts")?
+        std.sys.write_text("/ws/.ops/shifts/worker.json", "{\"conversation_id\":\"worker\",\"level\":\"L2\"}")?
+        let tr = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
+        std.sys.write_text("/ws/tr.jsonl", tr)?
+        std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"worker\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"invocationNum\":0,\"transcriptPath\":\"/ws/tr.jsonl\"}")
+        assert run_pre_invocation() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("[SHIFT_ROTATION_TRIGGER]")
+        for path in ["/art/scratch/.fractalpus_shift_state.json", "/ws/.ops/shifts/worker.staleness.json"] {
+            let saved = fs_read_text(path) ?? ""
+            assert saved.contains("\"max_compactions\":2")
+            assert saved.contains("\"zone\":\"green\"")
+            assert saved.contains("\"last_zone\":\"green\"")
+        }
+        let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        assert evaluate_staleness_pre_tool(r, e, "L2").allow
+    }
+}
+
+test "staleness: Python RED survives omitted transcript and preserves shared session telemetry" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/art/scratch")?
+        let state = "/art/scratch/.fractalpus_shift_state.json"
+        let other = "{\"level\":\"yellow\",\"last_zone\":\"yellow\",\"max_steps\":305,\"last_reasons\":[\"steps=305 >= 300\"],\"compactions\":1,\"scan\":{\"checkpoint_count\":1},\"yellow_compaction_epoch\":1}"
+        let python = "{\"scan\":{\"checkpoint_count\":2},\"level\":\"red\",\"max_steps\":8,\"last_zone\":\"red\",\"compactions\":2,\"last_reasons\":[\"compactions=2 >= 2\"],\"yellow_compaction_epoch\":0}"
+        std.sys.write_text(state, "{\"worker:1\":$python,\"other\":$other}\n")?
+        let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker:1\",\"artifactDirectoryPath\":\"/art\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        // At L2 two compactions alone cannot produce RED. The Python zone must win.
+        let result = evaluate_staleness_pre_tool_with_banner(r, e, "L2")
+        assert !result.decision.allow
+        assert result.banner.contains("compactions=2 >= 2")
+        let saved = fs_read_text(state) ?? ""
+        assert saved.contains("\"other\":$other")
+        assert saved.contains("\"scan\":{\"checkpoint_count\":2}")
+        assert saved.contains("\"yellow_compaction_epoch\":0")
+        assert saved.contains("\"level\":\"red\"")
+        assert saved.contains("\"last_zone\":\"red\"")
+        assert saved.contains("\"last_reasons\":[\"compactions=2 >= 2\"]")
+        assert saved.contains("\"compactions\":2")
+        assert saved.contains("\"max_compactions\":2")
+        let (rm, em) = sg_test_parse_event("{\"conversationId\":\"worker:1\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        assert !evaluate_staleness_pre_tool(rm, em, "L2").allow
+    }
+}
+
+test "staleness: either Python zone can raise the native high-water mark" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/art/scratch")?
+        let state = "/art/scratch/.fractalpus_shift_state.json"
+        for key in ["level", "last_zone"] {
+            std.sys.write_text(state, "{\"worker\":{\"zone\":\"green\",\"$key\":\"red\",\"last_reasons\":[\"compactions=2 >= 2\"]}}")?
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker\",\"artifactDirectoryPath\":\"/art\"}")?
+            assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
+        }
+    }
+}
+
 test "staleness: monotonic red persistence" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":405}")?

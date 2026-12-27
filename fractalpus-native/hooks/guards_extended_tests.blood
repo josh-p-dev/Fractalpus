@@ -357,14 +357,6 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         assert gxt_eval("{}", ev_merge, "L3").allow
         std.sys.Fs.remove("/repo_pr/.ops/fractalpus.json")?
 
-        // Blocks gh pr create when receipt is blocked or failed.
-        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"blocked\":true}")?
-        assert !gxt_eval("{}", ev_create, "L3").allow
-        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
-        assert !gxt_eval("{}", ev_create, "L3").allow
-        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":false}")?
-        assert !gxt_eval("{}", ev_create, "L3").allow
-
         // Blocks gh pr merge (including repeated-space and tab variants) when receipt is unverified.
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":false,\"verified\":true}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
@@ -377,8 +369,12 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
 
-        // Allows gh pr merge when receipt is verified.
+        // The PR-specific merge receipt and ci_local create receipt are independent.
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"pr_number\":42}")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        std.sys.Fs.make_dir_all("/repo_pr/.ops/pre_pr_receipts")?
+        let ci_path = "/repo_pr/.ops/pre_pr_receipts/abcdef0123456789abcdef0123456789abcdef01.json"
+        std.sys.write_text(ci_path, "{\"schema_version\":\"1.0\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
         assert gxt_eval("{}", ev_create, "L3").allow
         assert gxt_eval("{}", ev_merge, "L3").allow
         assert gxt_eval("{}", ev_merge_dbl, "L3").allow
@@ -386,6 +382,7 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
 
         // Blocks gh pr merge when require_merge_receipt: true and receipt is missing.
         std.sys.Fs.remove("/repo_pr/.ops/pr_verify_receipt.json")?
+        std.sys.Fs.remove(ci_path)?
         std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":false,\"require_merge_receipt\":true}}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
         assert gxt_eval("{}", ev_create, "L3").allow
@@ -405,12 +402,41 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
     }
 }
 
-test "guards_extended: PR receipts require affirmative fields and match loose or detached HEAD" {
+test "guards_extended: ci_local requires exact current HEAD, boolean all_passed and a timestamp" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ci/.git")?
+        std.sys.Fs.make_dir_all("/ci/.ops/pre_pr_receipts")?
+        let sha = "abcdef0123456789abcdef0123456789abcdef01"
+        let stale = "abcdef0123456789abcdef0123456789abcdef02"
+        let path = "/ci/.ops/pre_pr_receipts/$sha.json"
+        let create = gxt_make_cwd_cmd("/ci", "run_command", "gh pr create")
+        std.sys.write_text("/ci/.git/HEAD", sha)?
+        assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_create_missing"
+        let invalid = [
+            "{",
+            "{\"head_sha\":\"$stale\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"abcdef0\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":false,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":\"true\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":true}",
+        ]
+        for rec in invalid {
+            std.sys.write_text(path, rec)?
+            assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_receipt"
+        }
+        std.sys.write_text(path, "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}")?
+        assert gxt_eval("{}", create, "L3").allow
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42"), "L3").allow
+        std.sys.write_text("/ci/.git/HEAD", stale)?
+        assert !gxt_eval("{}", create, "L3").allow
+    }
+}
+
+test "guards_extended: merge receipts require affirmative fields and match loose or detached HEAD" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/verify/.ops")?
         std.sys.Fs.make_dir_all("/verify/.git/refs/heads")?
         let path = "/verify/.ops/pr_verify_receipt.json"
-        let create = gxt_make_cwd_cmd("/verify", "run_command", "gh pr create")
         let merge = gxt_make_cwd_cmd("/verify", "run_command", "gh pr merge 42")
         std.sys.write_text("/verify/.git/HEAD", "ref: refs/heads/topic\n")?
         std.sys.write_text("/verify/.git/refs/heads/topic", "abcdef0123456789abcdef0123456789abcdef01\n")?
@@ -431,27 +457,22 @@ test "guards_extended: PR receipts require affirmative fields and match loose or
         ]
         for rec in invalid {
             std.sys.write_text(path, rec)?
-            assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_receipt"
             assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge"
         }
         let failures = ["block", "deny", "fail", "FAILED", "error"]
         for verdict in failures {
             std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"decision\":\"$verdict\",\"sha\":\"abcdef0\"}")?
-            assert !gxt_eval("{}", create, "L3").allow
             assert !gxt_eval("{}", merge, "L3").allow
         }
         let approvals = ["allow", "pass"]
         for verdict in approvals {
             std.sys.write_text(path, "{\"passed\":true,\"decision\":\"$verdict\",\"commit_sha\":\"ABCDEF0\"}")?
-            assert gxt_eval("{}", create, "L3").allow
             assert !gxt_eval("{}", merge, "L3").allow
         }
         std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"ABCDEF0\",\"pr_number\":\"42\"}")?
         assert gxt_eval("{}", merge, "L3").allow
-        assert gxt_eval("{}", create, "L3").allow
         std.sys.write_text("/verify/.git/HEAD", "1234567890abcdef1234567890abcdef12345678\n")?
         assert !gxt_eval("{}", merge, "L3").allow
-        assert !gxt_eval("{}", create, "L3").allow
         std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"head_sha\":\"1234567\",\"pr\":42}")?
         assert gxt_eval("{}", merge, "L3").allow
     }
@@ -628,6 +649,52 @@ test "guards_extended: smartscript_adhoc_guard capability_index healthy vs degra
 // =========================================================================
 // 6. guards_extended: l2_delegation_and_topology
 // =========================================================================
+
+test "guards_extended: L2 strict zero allows a sniper and blocks the next non-sniper edit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":0,\"sniper_max_files\":20}}")?
+        let raw = "{\"cwd\":\"/repo\",\"level\":\"L2\",\"sniper\":true,\"artifactDirectoryPath\":\"/art_l2_soft0\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/scripts/first.py\"}}}"
+        let root = parse_json_object_secure(raw)?
+        let ev = extract_hook_event(root)
+        assert evaluate_extended_pre_tool(root, ev, "L2").allow
+        let next = "{\"cwd\":\"/repo\",\"level\":\"L2\",\"artifactDirectoryPath\":\"/art_l2_soft0\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/scripts/second.py\"}}}"
+        let plain = parse_json_object_secure(next)?
+        let denied = evaluate_extended_pre_tool(plain, extract_hook_event(plain), "L2")
+        assert !denied.allow && denied.reason.contains("l2_direct_edit_soft_limit=0")
+        assert denied.reason.contains("launch-one --level L3")
+        let legacy = "{\"sniper\":true}"
+        ev.file_paths = ["hooks/guard.py"]
+        assert gxt_eval(legacy, ev, "L2").rule == "topology_sniper_scope"
+        ev.file_paths = ["scripts/second.py", "scripts/third.py"]
+        assert gxt_eval(legacy, ev, "L2").allow
+        ev.file_paths = ["scripts/fourth.py"]
+        assert gxt_eval(legacy, ev, "L2").rule == "topology_sniper_cap"
+    }
+}
+
+test "guards_extended: L2 sniper scope and cumulative distinct-file cap survive separate tool calls" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":0,\"sniper_max_files\":2}}")?
+        std.sys.write_text("/repo/.ops/shifts/s1.json", "{\"composable_role\":\"Sniper\",\"sniper_files\":[\"src/**/*.py\"]}")?
+        let ev = gxt_make_cwd_path("/repo", "s1", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        assert !gxt_eval("{\"sniper\":false}", ev, "L2").allow
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/./a.py"]
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py", "src/../other.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_sniper_scope"
+        ev.file_paths = ["src/sub/c.py"]
+        assert gxt_eval("{\"role\":\"sniper\",\"sniper_files\":[\"src/*.py\"]}", ev, "L2").rule == "topology_sniper_scope"
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_sniper_cap"
+        let state = fs_read_text("/art/scratch/.topology_l2_state.json") ?? ""
+        assert state.contains("src/a.py") && state.contains("src/sub/c.py") && !state.contains("src/b.py")
+    }
+}
 
 test "guards_extended: l2_delegation subagents swarm and direct edits" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {

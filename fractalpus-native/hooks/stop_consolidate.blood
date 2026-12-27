@@ -381,64 +381,115 @@ priv fn sc_starts_with_cmd_prefix(cmd_lower: str, prefix: str) -> bool {
     cmd_lower.len() == plen || cmd_lower.byte(plen) == 32
 }
 
-priv fn sc_entry_ineligible_for_tier_a(obj: std.SecureMap<str, std.json.Value>, cmd: str) -> bool {
-    if jit_is_truncated_command(cmd)
+// A missing item selects the secure top-level map (root or WAL row).
+// An array event or a tool result uses only its own fields, never its parent's.
+priv fn sc_direct_failure(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Option<str> {
+    let failed = false
+    let denied = false
+    let exit_code: i64 = 0
+    let keys = [
+        "error", "stderr", "is_error", "success", "ok", "status", "decision",
+        "exit_code", "returncode", "exitCode",
+    ]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        let .Some(v) = field else { continue }
+        if key == "error" || key == "stderr" {
+            if v.as_str_view() is .Some(msg) {
+                if !msg.trim().is_empty() { return .Some(msg.trim()) }
+            }
+            if key == "error" && (v.is_object() || (v.as_bool() ?? false)) {
+                failed = true
+            }
+        } else if key == "is_error" {
+            if v.as_bool() ?? false { failed = true }
+        } else if key == "success" || key == "ok" {
+            if !(v.as_bool() ?? true) { failed = true }
+        } else if key == "status" {
+            if v.as_str_view() is .Some(status) {
+                let st = ascii_lower(status.trim())
+                if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+                    failed = true
+                }
+            }
+        } else if key == "decision" {
+            if v.as_str_view() is .Some(decision) {
+                denied = ascii_lower(decision.trim()) == "deny"
+            }
+        } else if v.as_i64() is .Some(code) {
+            if code != 0 { exit_code = code }
+        }
+    }
+    if !failed && !denied && exit_code == 0 { return .None }
+    let reason = match item {
+        .Some(obj) => val_get_str(obj, "reason").trim(),
+        .None => map_get_str(root, "reason").trim(),
+    }
+    if !reason.is_empty() { return .Some(reason) }
+    if exit_code != 0 { return .Some("exit_code=$exit_code") }
+    if denied { return .Some("decision=deny") }
+    .Some("status=error")
+}
+
+// Both scar harvesting and promotion consult the same verdict, including
+// the single level of result envelopes accepted by PostToolUse.
+priv fn sc_failure_detail(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Option<str> {
+    if sc_direct_failure(root, item) is .Some(msg) { return .Some(msg) }
+    let keys = ["toolResult", "tool_result", "tool_response", "tool_output", "response", "result", "output"]
+    for key in keys {
+        let result: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        if result is .Some(v) {
+            if v.is_object() {
+                if sc_direct_failure(root, .Some(v)) is .Some(msg) { return .Some(msg) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_entry_ineligible(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+    cmd: str,
+) -> bool {
+    if cmd.len() > SC_MAX_CMD_LEN || jit_is_truncated_command(cmd)
         || jit_is_redacted_or_secret_marker(cmd)
-        || redact_secrets_report(cmd, 0).had_secret {
+        || redact_secrets_report(cmd, 0).had_secret
+        || sc_failure_detail(root, item) is .Some(_) {
         return true
     }
-    if obj.get_view_str("truncated") is .Some(v) {
-        if v.as_bool() ?? false {
-            return true
+    // WAL command summaries can be file paths. Legacy command-only rows
+    // remain eligible, but every explicit tool identity must be a shell.
+    let keys = ["tool", "tool_name", "toolCall", "truncated", "had_secret", "original_len"]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
         }
-    }
-    if obj.get_view_str("original_len") is .Some(ov) {
-        if ov.as_u64() is .Some(olen) {
-            if olen > cmd.len() {
-                return true
+        let .Some(v) = field else { continue }
+        if key == "tool" || key == "tool_name" {
+            let .Some(tool) = v.as_str_view() else { return true }
+            if !jw_is_shell_tool(tool) { return true }
+        } else if key == "toolCall" {
+            if v.get_view("name") is .Some(name) {
+                let .Some(tool) = name.as_str_view() else { return true }
+                if !jw_is_shell_tool(tool) { return true }
             }
-        }
-    }
-    if obj.get_view_str("is_error") is .Some(v) {
-        if v.as_bool() ?? false {
-            return true
-        }
-    }
-    if obj.get_view_str("had_secret") is .Some(v) {
-        if v.as_bool() ?? false {
-            return true
-        }
-    }
-    if obj.get_view_str("ok") is .Some(v) {
-        if v.as_bool() is .Some(ok_val) {
-            if !ok_val {
-                return true
-            }
-        }
-    }
-    let code_keys = ["exit_code", "returncode", "exitCode"]
-    for ck in code_keys {
-        if sc_map_nonzero_exit(obj, ck) is .Some(_) {
-            return true
-        }
-    }
-    let st = ascii_lower(map_get_str(obj, "status").trim())
-    if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
-        return true
-    }
-    if ascii_lower(map_get_str(obj, "decision").trim()) == "deny" {
-        return true
-    }
-    if obj.get_view_str("error") is .Some(ev) {
-        if ev.as_bool() is .Some(b) {
-            if b {
-                return true
-            }
-        } else if ev.as_str_view() is .Some(sv) {
-            if !sv.trim().is_empty() {
-                return true
-            }
-        } else if ev.is_object() {
+        } else if key == "original_len" {
+            if (v.as_u64() ?? 0) > cmd.len() { return true }
+        } else if v.as_bool() ?? false {
             return true
         }
     }
@@ -559,66 +610,6 @@ priv fn sc_record_command(
     }
 }
 
-priv fn sc_val_is_ineligible(item: std.json.Value, raw_cmd: str) -> bool {
-    if raw_cmd.len() > SC_MAX_CMD_LEN
-        || jit_is_truncated_command(raw_cmd) || jit_is_redacted_or_secret_marker(raw_cmd)
-    {
-        return true
-    }
-    if !item.is_object() {
-        return false
-    }
-    if item.get_view("is_error") is .Some(v) {
-        if v.as_bool() ?? false { return true }
-    }
-    if item.get_view("ok") is .Some(v) {
-        if v.as_bool() is .Some(b) {
-            if !b { return true }
-        }
-    }
-    if item.get_view("success") is .Some(v) {
-        if v.as_bool() is .Some(b) {
-            if !b { return true }
-        }
-    }
-    if item.get_view("had_secret") is .Some(v) {
-        if v.as_bool() ?? false { return true }
-    }
-    if item.get_view("truncated") is .Some(v) {
-        if v.as_bool() ?? false { return true }
-    }
-    let st = ascii_lower(val_get_str(item, "status").trim())
-    if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
-        return true
-    }
-    if ascii_lower(val_get_str(item, "decision").trim()) == "deny" {
-        return true
-    }
-    if sc_val_nonzero_exit(item, "exit_code") is .Some(_)
-        || sc_val_nonzero_exit(item, "returncode") is .Some(_)
-        || sc_val_nonzero_exit(item, "exitCode") is .Some(_)
-    {
-        return true
-    }
-    if item.get_view("error") is .Some(ev) {
-        if ev.as_bool() is .Some(b) {
-            if b { return true }
-        } else if ev.as_str_view() is .Some(sv) {
-            if !sv.trim().is_empty() { return true }
-        } else if ev.is_object() {
-            return true
-        }
-    }
-    let nested_keys = ["toolResult", "tool_result", "tool_response", "result"]
-    for nk in nested_keys {
-        if item.get_view(nk) is .Some(nv) {
-            if nv.is_object() && jw_check_error_obj(nv).is_error {
-                return true
-            }
-        }
-    }
-    false
-}
 
 priv fn sc_collect_root_commands(
     root: std.SecureMap<str, std.json.Value>,
@@ -644,7 +635,7 @@ priv fn sc_collect_root_commands(
                     }
                     if av.at_view(i) is .Some(item) {
                         let cmd = sc_extract_cmd_from_val(item)
-                        if !cmd.is_empty() && !sc_val_is_ineligible(item, cmd) {
+                        if !cmd.is_empty() && !sc_entry_ineligible(root, .Some(item), cmd) {
                             sc_record_command(cmd, mut counts, mut order, mut tier_a_blocked)
                         }
                     }
@@ -654,7 +645,7 @@ priv fn sc_collect_root_commands(
         }
     }
     let single = sc_extract_cmd_from_map(root)
-    if !single.is_empty() && !sc_entry_ineligible_for_tier_a(root, single) {
+    if !single.is_empty() && !sc_entry_ineligible(root, .None, single) {
         sc_record_command(single, mut counts, mut order, mut tier_a_blocked)
     }
     false
@@ -699,29 +690,15 @@ priv fn sc_build_tier_b_json(slug: str, safe_cmd: str, count: u64) -> str {
     out.to_str() ?? "{}"
 }
 
-priv fn sc_val_nonzero_exit(obj: std.json.Value, key: str) -> Option<i64> {
-    if obj.get_view(key) is .Some(v) {
-        if v.as_i64() is .Some(code) {
-            if code != 0 {
-                return .Some(code)
-            }
-        }
-    }
-    .None
+priv fn sc_scar_summary(cmd: str, detail: str) -> str {
+    let summary = if !cmd.is_empty() { "$cmd | $detail" } else { detail }
+    redact_secrets(summary, SC_MAX_SCAR_LEN)
 }
 
-priv fn sc_map_nonzero_exit(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
-    if m.get_view_str(key) is .Some(v) {
-        if v.as_i64() is .Some(code) {
-            if code != 0 {
-                return .Some(code)
-            }
-        }
-    }
-    .None
-}
-
-priv fn sc_extract_scar_from_value(obj: std.json.Value) -> Option<str> {
+priv fn sc_extract_scar_from_value(
+    root: std.SecureMap<str, std.json.Value>,
+    obj: view std.json.Value,
+) -> Option<str> {
     if obj.as_str_view() is .Some(sv) {
         let s = sv.trim()
         if !s.is_empty() {
@@ -729,130 +706,14 @@ priv fn sc_extract_scar_from_value(obj: std.json.Value) -> Option<str> {
         }
         return .None
     }
-    if !obj.is_object() {
-        return .None
-    }
-    let status = ascii_lower(val_get_str(obj, "status").trim())
-    let decision = ascii_lower(val_get_str(obj, "decision").trim())
-    let err_msg = val_get_str(obj, "error").trim()
-    let stderr_msg = val_get_str(obj, "stderr").trim()
-    let exit_opt: Option<i64> = match sc_val_nonzero_exit(obj, "exit_code") {
-        .Some(c) => .Some(c),
-        .None => sc_val_nonzero_exit(obj, "returncode"),
-    }
-    let is_err_bool = if obj.get_view("is_error") is .Some(v) {
-        v.as_bool() ?? false
-    } else {
-        false
-    }
-    let ok_false = if obj.get_view("ok") is .Some(v) {
-        match v.as_bool() { .Some(b) => !b, .None => false }
-    } else {
-        false
-    }
-    let succ_false = if obj.get_view("success") is .Some(v) {
-        match v.as_bool() { .Some(b) => !b, .None => false }
-    } else {
-        false
-    }
-    let is_failure = is_err_bool || ok_false || succ_false
-        || status == "error" || status == "failed" || status == "failure"
-        || decision == "deny"
-        || exit_opt is .Some(_)
-        || !err_msg.is_empty()
-        || !stderr_msg.is_empty()
-    if !is_failure {
-        return .None
-    }
-    let detail: str = if !err_msg.is_empty() {
-        err_msg
-    } else if !stderr_msg.is_empty() {
-        stderr_msg
-    } else {
-        let r = val_get_str(obj, "reason").trim()
-        if !r.is_empty() {
-            r
-        } else if exit_opt is .Some(c) {
-            "exit_code=$c"
-        } else if decision == "deny" {
-            "decision=deny"
-        } else {
-            "status=error"
-        }
-    }
-    let cmd = extract_cmd_from_object(obj)
-    let raw_summary = if !cmd.is_empty() {
-        "$cmd | $detail"
-    } else {
-        detail
-    }
-    .Some(redact_secrets(raw_summary, SC_MAX_SCAR_LEN))
+    if !obj.is_object() { return .None }
+    let .Some(detail) = sc_failure_detail(root, .Some(obj)) else { return .None }
+    .Some(sc_scar_summary(sc_extract_cmd_from_val(obj), detail))
 }
 
 priv fn sc_extract_scar_from_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
-    let status = ascii_lower(map_get_str(m, "status").trim())
-    let decision = ascii_lower(map_get_str(m, "decision").trim())
-    let err_msg = map_get_str(m, "error").trim()
-    let stderr_msg = map_get_str(m, "stderr").trim()
-    let exit_opt: Option<i64> = match sc_map_nonzero_exit(m, "exit_code") {
-        .Some(c) => .Some(c),
-        .None => sc_map_nonzero_exit(m, "returncode"),
-    }
-    let is_err_bool = if m.get_view_str("is_error") is .Some(v) {
-        v.as_bool() ?? false
-    } else {
-        false
-    }
-    let ok_false = if m.get_view_str("ok") is .Some(v) {
-        match v.as_bool() { .Some(b) => !b, .None => false }
-    } else {
-        false
-    }
-    let succ_false = if m.get_view_str("success") is .Some(v) {
-        match v.as_bool() { .Some(b) => !b, .None => false }
-    } else {
-        false
-    }
-    let is_failure = is_err_bool || ok_false || succ_false
-        || status == "error" || status == "failed" || status == "failure"
-        || decision == "deny"
-        || exit_opt is .Some(_)
-        || !err_msg.is_empty()
-        || !stderr_msg.is_empty()
-    if is_failure {
-        let detail: str = if !err_msg.is_empty() {
-            err_msg
-        } else if !stderr_msg.is_empty() {
-            stderr_msg
-        } else {
-            let r = map_get_str(m, "reason").trim()
-            if !r.is_empty() {
-                r
-            } else if exit_opt is .Some(c) {
-                "exit_code=$c"
-            } else if decision == "deny" {
-                "decision=deny"
-            } else {
-                "status=error"
-            }
-        }
-        let cmd = sc_extract_cmd_from_map(m)
-        let raw_summary = if !cmd.is_empty() {
-            "$cmd | $detail"
-        } else {
-            detail
-        }
-        return .Some(redact_secrets(raw_summary, SC_MAX_SCAR_LEN))
-    }
-    let nested_keys = ["toolResult", "tool_response"]
-    for nk in nested_keys {
-        if m.get_view_str(nk) is .Some(nv) {
-            if sc_extract_scar_from_value(nv) is .Some(s) {
-                return .Some(s)
-            }
-        }
-    }
-    .None
+    let .Some(detail) = sc_failure_detail(m, .None) else { return .None }
+    .Some(sc_scar_summary(sc_extract_cmd_from_map(m), detail))
 }
 
 priv fn sc_record_scar(
@@ -899,11 +760,16 @@ priv fn sc_load_consent(cwd: str) -> ScConsentInfo needs { std.sys.Fs, std.sys.R
     }
     if root.get_view_str("federation") is .Some(fed) {
         if fed.is_object() {
-            let cs = ascii_lower(val_get_str(fed, "consent_state").trim())
+            let cs = val_get_str(fed, "consent_state")
             if !cs.is_empty() {
+                let enabled = if fed.get_view("enabled") is .Some(flag) {
+                    flag.as_bool() ?? false
+                } else {
+                    false
+                }
                 return ScConsentInfo {
                     consent_state: cs.clone(),
-                    federation_allowed: cs == "granted",
+                    federation_allowed: enabled && cs == "granted",
                 }
             }
         }
@@ -1029,7 +895,7 @@ pub fn evaluate_stop_consolidate(
             counts.scanned_lines += 1
             if parse_json_opt(wal_lines[i]) is .Some(obj) {
                 let cmd = sc_extract_cmd_from_map(obj)
-                if !cmd.is_empty() && !sc_entry_ineligible_for_tier_a(obj, cmd) {
+                if !cmd.is_empty() && !sc_entry_ineligible(obj, .None, cmd) {
                     sc_record_command(cmd, mut cmd_counts, mut cmd_order, mut tier_a_blocked)
                 }
             }
@@ -1148,7 +1014,7 @@ pub fn evaluate_stop_consolidate(
                                     break
                                 }
                                 if ev.at_view(j) is .Some(item) {
-                                    if sc_extract_scar_from_value(item) is .Some(s) {
+                                    if sc_extract_scar_from_value(root, item) is .Some(s) {
                                         if sc_record_scar(s, graveyard_path, mut scars_seen) {
                                             counts.scars_written_count += 1
                                         }

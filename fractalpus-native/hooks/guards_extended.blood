@@ -34,6 +34,8 @@ priv struct GeTopoCfg {
     enforce_topology_hook: bool,
     l2_strict: bool,
     l2_direct_edit_soft_limit: u64,
+    sniper_max_files: u64,
+    l2_off: bool,
 }
 
 @derive(Copy)
@@ -2147,11 +2149,32 @@ priv fn ge_extract_pr_merge_target(tokens: Vec<str>, merge_idx: u64) -> GeMergeT
     GeMergeTarget { pr_number: pr_num, repo: cmd_repo }
 }
 
-priv fn ge_validate_pr_receipt(
+// ci_local.write_pre_pr_receipt binds a create check to an exact Git SHA.
+// It has no PR number and cannot authorize a later merge.
+priv fn ge_check_create_receipt(cwd: str, repo: str, required: bool) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
+    let path = join_path(cwd, ".ops/pre_pr_receipts/$sha.json")
+    if sha.len() != 40 || !fs_exists(path) {
+        if !required { return allow_decision() }
+        return deny_decision("pr_verify_gate_create_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr create`.")
+    }
+    let .Some(rec) = ge_read_json_file_map(path) else {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Corrupt pre-PR receipt for HEAD.")
+    }
+    let ts = first_non_empty(map_get_str(rec, "timestamp_utc"), map_get_str(rec, "timestamp"))
+    if ascii_lower(ge_trim(map_get_str(rec, "head_sha"))) != sha || !map_get_bool(rec, "all_passed") || ge_trim(ts).is_empty() {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Expected a timestamped passing pre-PR receipt for HEAD $sha.")
+    }
+    if !repo.is_empty() && repo != ascii_lower(ss_extract_config_repo(ge_load_fractalpus_cfg(cwd))) {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
+    }
+    allow_decision()
+}
+
+priv fn ge_validate_merge_receipt(
     rec: std.SecureMap<str, std.json.Value>,
     cwd: str,
     target: GeMergeTarget,
-    is_merge: bool,
 ) -> Option<str> needs { std.sys.Fs } {
     let decision = ascii_lower(ge_trim(map_get_str(rec, "decision")))
     if map_get_bool(rec, "blocked") || decision == "block" || decision == "deny"
@@ -2162,11 +2185,7 @@ priv fn ge_validate_pr_receipt(
     if !map_get_bool(rec, "passed") {
         return .Some("receipt requires boolean passed=true")
     }
-    if !map_get_bool(rec, "verified") {
-        if is_merge || rec.get_view_str("verified") is .Some(_) || (decision != "allow" && decision != "pass") {
-            return .Some("receipt lacks affirmative verification")
-        }
-    }
+    if !map_get_bool(rec, "verified") { return .Some("receipt lacks affirmative verification") }
     let .Some(head) = ge_resolve_git_head_sha(cwd) else {
         return .Some("unable to resolve current git HEAD SHA (fail-closed)")
     }
@@ -2186,29 +2205,25 @@ priv fn ge_validate_pr_receipt(
     if !target.repo.is_empty() && (rec_repo.is_empty() || rec_repo != target.repo) {
         return .Some("receipt repository '$rec_repo' does not match '${target.repo}'")
     }
-    if is_merge {
-        let .Some(cmd_pr) = target.pr_number else {
-            return .Some("missing PR number in gh pr merge command")
-        }
-        let pr_keys = ["pr_number", "pr"]
-        let matched_pr = false
-        for key in pr_keys {
-            if rec.get_view_str(key) is .Some(value) {
-                let pr = if value.as_str_view() is .Some(sv) {
-                    ge_trim(sv.to_owned())
-                } else if value.as_u64() is .Some(num) {
-                    topo_u64_to_str(num)
-                } else {
-                    return .Some("invalid receipt PR number")
-                }
-                if pr != cmd_pr { return .Some("receipt does not match PR #$cmd_pr") }
-                matched_pr = true
+    let .Some(cmd_pr) = target.pr_number else {
+        return .Some("missing PR number in gh pr merge command")
+    }
+    let pr_keys = ["pr_number", "pr"]
+    let matched_pr = false
+    for key in pr_keys {
+        if rec.get_view_str(key) is .Some(value) {
+            let pr = if value.as_str_view() is .Some(sv) {
+                ge_trim(sv.to_owned())
+            } else if value.as_u64() is .Some(num) {
+                topo_u64_to_str(num)
+            } else {
+                return .Some("invalid receipt PR number")
             }
-        }
-        if !matched_pr {
-            return .Some("receipt is missing PR identity for PR #$cmd_pr")
+            if pr != cmd_pr { return .Some("receipt does not match PR #$cmd_pr") }
+            matched_pr = true
         }
     }
+    if !matched_pr { return .Some("receipt is missing PR identity for PR #$cmd_pr") }
     .None
 }
 
@@ -2284,7 +2299,6 @@ priv fn ge_check_pr_verify_gate(
             }
         }
     }
-    let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
     if is_pr_create {
         if !event.cwd.is_empty() {
             if ge_read_git_head_raw(event.cwd) is .Some(ht) {
@@ -2303,15 +2317,12 @@ priv fn ge_check_pr_verify_gate(
                 "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
             )
         }
+        let result = ge_check_create_receipt(event.cwd, create_repo, require_create_receipt)
+        if !result.allow || !is_pr_merge { return result }
     }
+    let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
     if !fs_exists(receipt_path) {
-        if is_pr_create && require_create_receipt {
-            return deny_decision(
-                "pr_verify_gate_create_missing",
-                "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr create`.",
-            )
-        }
-        if is_pr_merge && require_merge_receipt {
+        if require_merge_receipt {
             return deny_decision(
                 "pr_verify_gate_merge_missing",
                 "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr merge`.",
@@ -2320,17 +2331,10 @@ priv fn ge_check_pr_verify_gate(
         return allow_decision()
     }
     let .Some(rec) = ge_read_json_file_map(receipt_path) else {
-        let code = if is_pr_create { "pr_verify_gate_receipt" } else { "pr_verify_gate_merge" }
-        return deny_decision(code, "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
-    }
-    if is_pr_create {
-        let ct = GeMergeTarget { pr_number: .None, repo: create_repo }
-        if ge_validate_pr_receipt(rec, event.cwd, ct, false) is .Some(why) {
-            return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] PR creation denied because $why.")
-        }
+        return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
     }
     for target in merge_targets {
-        if ge_validate_pr_receipt(rec, event.cwd, target, true) is .Some(why) {
+        if ge_validate_merge_receipt(rec, event.cwd, target) is .Some(why) {
             return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
         }
     }
@@ -2666,12 +2670,19 @@ priv fn ge_load_topo_cfg(cwd: str) -> GeTopoCfg needs { std.sys.Fs, std.sys.Rand
         enforce_topology_hook: base.enforce_topology_hook,
         l2_strict: base.l2_strict,
         l2_direct_edit_soft_limit: 0,
+        sniper_max_files: 10,
+        l2_off: false,
     }
     if ge_load_fractalpus_cfg(cwd) is .Some(root_cfg) {
         if root_cfg.get_view_str("topology") is .Some(t) {
             if t.is_object() {
                 cfg.enforce_topology_hook = val_get_bool_or(t, "enforce_topology_hook", cfg.enforce_topology_hook)
                 let mode = ascii_lower(ge_trim(val_get_str(t, "l2_enforce_mode")))
+                cfg.l2_off = mode == "off"
+                if t.get_view("sniper_max_files") is .Some(v) {
+                    let cap = v.as_u64() ?? 0
+                    if cap > 0 { cfg.sniper_max_files = cap }
+                }
                 if mode == "soft" || mode == "advisory" || mode == "off" {
                     cfg.l2_strict = false
                 } else if mode == "strict" {
@@ -2758,8 +2769,180 @@ priv fn ge_bus_launch_op(tokens: Vec<str>, start: u64) -> Option<str> {
     }
 }
 
+priv fn ge_sniper_card(event: HookEvent) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Fs, std.sys.Random } {
+    if !event.artifact_dir.is_empty() {
+        if ge_read_json_file_map(join_path(event.artifact_dir, "scratch/pcp_card.json")) is .Some(card) {
+            return .Some(card)
+        }
+    }
+    let caller = first_non_empty(event.conversation_id, event.session_id)
+    if !event.cwd.is_empty() && !caller.is_empty() {
+        let cid = safe_cid(caller)
+        if ge_read_json_file_map(join_path(event.cwd, ".ops/shifts/$cid.json")) is .Some(card) {
+            return .Some(card)
+        }
+    }
+    if event.artifact_dir.is_empty() { return .None }
+    ge_read_json_file_map(join_path(event.artifact_dir, "pcp_card.json"))
+}
+
+priv fn ge_sniper_flag(obj: std.SecureMap<str, std.json.Value>) -> bool {
+    map_get_bool(obj, "sniper") || ascii_lower(map_get_str(obj, "role").trim()) == "sniper"
+        || ascii_lower(map_get_str(obj, "composable_role").trim()) == "sniper"
+}
+
+priv fn ge_sniper_scope(root: std.SecureMap<str, std.json.Value>, event: HookEvent) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Random } {
+    let inherit = true
+    if root.get_view_str("sniper") is .Some(v) {
+        if v.as_bool() is .Some(false) { return .None }
+        inherit = v.is_null()
+    }
+    let enabled = ge_sniper_flag(root)
+    let files: Vec<str> = []
+    let has_list = false
+    if root.get_view_str("sniper_files") is .Some(v) {
+        if v.is_array() {
+            files = extract_str_list_from_val(v)
+            has_list = true
+        }
+    }
+    if ge_sniper_card(event) is .Some(card) {
+        if inherit && ge_sniper_flag(card) { enabled = true }
+        if !has_list {
+            if card.get_view_str("sniper_files") is .Some(v) {
+                if v.is_array() { files = extract_str_list_from_val(v) }
+            }
+        }
+    }
+    if !enabled { return .None }
+    let scope: Vec<str> = []
+    let cwd = ge_normalize_path_lower(event.cwd, "")
+    for file in files {
+        if !file.trim().is_empty() { scope.push(ge_rel_to_cwd(ge_normalize_path_lower(file, ""), cwd)) }
+    }
+    .Some(scope)
+}
+
+// _paths._compile_glob: only ** can cross a separator, and **/ can match zero directories.
+priv fn ge_sniper_matches(pattern: str, path: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern == path }
+    let rx = std.bytes.Bytes.new()
+    rx.push_byte(94)
+    loop (i: u64 = 0) {
+        if i >= pattern.len() { break }
+        if ge_starts_with_at_exact(pattern, i, "**/") {
+            rx.push_str("(?:.*/)?")
+            continue(i + 3)
+        }
+        if ge_starts_with_at_exact(pattern, i, "**") {
+            rx.push_str(".*")
+            continue(i + 2)
+        }
+        let b = pattern.byte(i)
+        if b == 42 {
+            rx.push_str("[^/]*")
+        } else if b == 63 {
+            rx.push_str("[^/]")
+        } else {
+            if b == 46 || b == 43 || b == 94 || b == 36 || b == 40 || b == 41
+                || b == 91 || b == 93 || b == 123 || b == 125 || b == 124 { rx.push_byte(92) }
+            rx.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    rx.push_byte(36)
+    mini_regex_search(rx.to_str() ?? "", path)
+}
+
+priv fn ge_sniper_bucket(path: str) -> str {
+    let name = topo_path_basename_from_norm(path)
+    if path.starts_with("tests/") || path.starts_with("test/") || path.contains("/tests/") || path.contains("/test/")
+        || (name.starts_with("test_") && name.ends_with(".py")) || name.ends_with("_test.py") { return "tests" }
+    if path.starts_with("docs/") || path.starts_with("pcp/") || path.contains("/docs/") || path.contains("/pcp/")
+        || name.ends_with(".md") || name == "llms.txt" { return "docs" }
+    if name.ends_with(".json") || name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") { return "config" }
+    let dirs = ["scripts/", "hooks/", "src/", "crates/", "packages/", "lib/"]
+    for dir in dirs {
+        if path.starts_with(dir) || path.contains("/$dir") { return "code" }
+    }
+    if name.ends_with(".py") || name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".go") || name.ends_with(".rs") { return "code" }
+    ""
+}
+
+priv fn ge_track_sniper_locked(path: str, targets: Vec<str>, cap: u64) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let state_error = deny_decision("topology_sniper_state", "Unable to persist the L2 sniper file count.")
+    let raw = if fs_presence(path) == .Absent { "{}" } else { fs_read_text(path) ?? "" }
+    let .Some(state) = parse_json_opt(raw) else { return state_error }
+    let files: Vec<str> = []
+    let buckets: Vec<str> = []
+    if state.get_view_str("edited_files") is .Some(v) {
+        if !v.is_array() { return state_error }
+        for name in extract_str_list_from_val(v) {
+            let normalized = ge_normalize_path_lower(name, "")
+            if !sn_vec_contains_str(files, normalized) { files.push(move normalized) }
+        }
+    }
+    if state.get_view_str("concern_buckets") is .Some(v) { buckets = extract_str_list_from_val(v) }
+    for target in targets {
+        if !sn_vec_contains_str(files, target) { files.push(target.clone()) }
+        let bucket = ge_sniper_bucket(target)
+        if !bucket.is_empty() && !sn_vec_contains_str(buckets, bucket) { buckets.push(move bucket) }
+    }
+    if files.len() > cap {
+        return deny_decision("topology_sniper_cap", "Sniper L2 edit cap exceeded ($cap files). Delegate via fractalpus bus launch-one --level L3.")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"edited_files\":")
+    sg_push_strings(mut out, files)
+    out.push_str(",\"concern_buckets\":")
+    sg_push_strings(mut out, buckets)
+    for key in state.keys_view() {
+        if key == "edited_files" || key == "concern_buckets" { continue }
+        if state.get_view_str(key) is .Some(value) {
+            out.push_byte(44)
+            std.json.push_str(mut out, key)
+            out.push_byte(58)
+            out.push_str(std.json.encode(value))
+        }
+    }
+    out.push_str("}\n")
+    let encoded = out.to_str() ?? ""
+    if encoded.is_empty() || !jw_write_atomic_text(path, encoded) { return state_error }
+    allow_decision()
+}
+
+priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<str>, max_files: u64) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    for target in targets {
+        if scope.is_empty() {
+            if target.starts_with("hooks/") || target == "fractalpus.config.json" || target == ".ops/fractalpus.json"
+                || target == "scripts/org_bus.py" || target == "scripts/pcp_engine.py" || target == "scripts/config_loader.py" {
+                return deny_decision("topology_sniper_scope", "Legacy sniper L2 edit denied on critical governance/hook file '$target'.")
+            }
+        } else {
+            let matched = for pattern in scope {
+                if ge_sniper_matches(pattern, target) { break true }
+            } else { false }
+            if !matched { return deny_decision("topology_sniper_scope", "Sniper L2 edit '$target' is not in declared sniper_files.") }
+        }
+    }
+    let cap: u64 = if scope.is_empty() && max_files > 3 { 3 } else { max_files }
+    let cid = safe_cid(first_non_empty(event.conversation_id, event.session_id))
+    let path = if !event.artifact_dir.is_empty() {
+        join_path(event.artifact_dir, "scratch/.topology_l2_state.json")
+    } else if !event.cwd.is_empty() {
+        join_path(event.cwd, ".ops/shifts/.topology_l2_state_$cid.json")
+    } else {
+        return deny_decision("topology_sniper_state", "Missing workspace or artifact directory for L2 sniper tracking.")
+    }
+    if !fs_make_dir_all(parent_dir(path)) { return deny_decision("topology_sniper_state", "Cannot create L2 sniper state directory.") }
+    let .Some(held) = try_inbox_lock("$path.lock") else { return deny_decision("topology_sniper_state", "L2 sniper state lock unavailable.") }
+    let result = ge_track_sniper_locked(path, targets, cap)
+    release_inbox_lock(move held)
+    result
+}
+
 priv fn ge_check_l2_delegation_and_topology(
-    _root: std.SecureMap<str, std.json.Value>,
+    root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
     role: str,
@@ -2800,15 +2983,24 @@ priv fn ge_check_l2_delegation_and_topology(
     // 2. Direct edit tools (CoS & readonly roles are NOT exempt!)
     if topo_is_direct_edit_tool(tool) {
         let block_edits = lvl == "L0" || lvl == "L1" || (lvl == "L2" && cfg.l2_strict && cfg.l2_direct_edit_soft_limit == 0)
-        if block_edits {
+        if block_edits || (lvl == "L2" && !cfg.l2_off) {
             let norm_cwd = ge_normalize_path_lower(event.cwd, "")
+            let targets: Vec<str> = []
             for fp in event.file_paths {
                 let norm_fp = ge_normalize_path_lower(fp, event.cwd)
-                if !topo_is_coordinator_allowed_path(ge_rel_to_cwd(norm_fp, norm_cwd)) {
-                    return deny_decision(
-                        "topology_coordinator_direct_edit",
-                        "[FRACTAL-TOPOLOGY GUARD] Direct source edit on '$fp' is blocked at $lvl; delegate via fractalpus bus.",
-                    )
+                let rel = ge_rel_to_cwd(norm_fp, norm_cwd)
+                if !topo_is_coordinator_allowed_path(rel) { targets.push(move rel) }
+            }
+            if !targets.is_empty() {
+                if lvl == "L2" {
+                    if ge_sniper_scope(root, event) is .Some(scope) {
+                        return ge_check_sniper_edits(event, targets, scope, cfg.sniper_max_files)
+                    }
+                    if block_edits {
+                        return deny_decision("topology_coordinator_direct_edit", "[FRACTAL-TOPOLOGY GUARD] L2 direct source edit blocked (l2_direct_edit_soft_limit=0). Delegate via fractalpus bus launch-one --level L3.")
+                    }
+                } else {
+                    return deny_decision("topology_coordinator_direct_edit", "[FRACTAL-TOPOLOGY GUARD] Direct source edit on '${targets[0]}' is blocked at $lvl; delegate via fractalpus bus.")
                 }
             }
         }

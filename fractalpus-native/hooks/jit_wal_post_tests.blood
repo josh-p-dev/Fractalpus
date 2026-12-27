@@ -470,6 +470,27 @@ test "jit_wal_post: 1 failed + 1 succeeded does not promote; 2 succeeded promote
 }
 
 // 13. P1 #15: Mutating git branch rejected; read-only git branch --show-current & -a qualify
+test "jit_wal_post: queued slug receives exactly one distilled receipt across retries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let path = "/repo/.ops/capability_ledger.jsonl"
+        let ev = jw_test_cmd_event("/repo", "run_command", "git status", "cid-retry")
+        let ok = jw_test_root("{\"exit_code\":0}")?
+        let failed = jw_test_root("{\"exit_code\":1}")?
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        assert run_post_tool_jit_wal(failed, ev).is_empty()
+        let queued = std.sys.Fs.read_text(path)?
+        assert queued.contains("\"event\":\"jit_candidate_queued\"")
+        assert run_post_tool_jit_wal(ok, ev).starts_with("[JIT-SMARTSCRIPT]")
+        let credited = std.sys.Fs.read_text(path)?
+        assert credited.starts_with(queued)
+        assert credited.contains("\"event\":\"jit_smartscript_distilled\"")
+        assert jw_test_count_lines(credited) == 2
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        assert std.sys.Fs.read_text(path)? == credited
+    }
+}
+
 test "jit_wal_post: mutating git branch rejected while read-only forms qualify" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops")?

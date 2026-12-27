@@ -173,13 +173,22 @@ test "stop_consolidate: consent gating unasked declined and granted" {
         assert out_missing.contains("\"federation_emitted\":false")
         assert out_missing.contains("\"local_only\":true")
 
-        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"declined\"}}")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"declined\",\"enabled\":true}}")?
         let out_declined = evaluate_stop_consolidate(root, sc_test_event("/repo"))
         assert out_declined.contains("\"federation_consent_state\":\"declined\"")
         assert out_declined.contains("\"federation_allowed\":false")
         assert out_declined.contains("\"federation_emitted\":false")
 
         std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"granted\"}}")?
+        let out_absent = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_absent.contains("\"federation_allowed\":false")
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"granted\",\"enabled\":false}}")?
+        let out_disabled = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_disabled.contains("\"federation_allowed\":false")
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"granted\",\"enabled\":\"true\"}}")?
+        let out_text = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_text.contains("\"federation_allowed\":false")
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"granted\",\"enabled\":true}}")?
         let out_granted = evaluate_stop_consolidate(root, sc_test_event("/repo"))
         assert out_granted.contains("\"federation_consent_state\":\"granted\"")
         assert out_granted.contains("\"federation_allowed\":true")
@@ -292,6 +301,44 @@ test "stop_consolidate: 2 failed git status writes scar and zero tier_a promotio
         let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
         assert out.contains("\"promoted_count\":0")
         assert out.contains("\"scars_written_count\":1")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+    }
+}
+
+test "stop_consolidate: success false and nested failures create scars without promotion" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let row = "{\"tool\":\"run_command\",\"command\":\"git status\",\"success\":false,\"exit_code\":0}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", "$row$row")?
+        let root = parse_json_object_secure("{\"events\":[{\"command\":\"git diff\",\"success\":false},{\"command\":\"git diff\",\"toolResult\":{\"exitCode\":2}}]}")?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"tier_b_queued_count\":0")
+        assert out.contains("\"scars_written_count\":3")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+    }
+}
+
+test "stop_consolidate: JIT read_file path summaries and non-shell events cannot promote" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let read_root = parse_json_object_secure("{\"success\":true}")?
+        let ev = empty_hook_event()
+        ev.cwd = "/repo"
+        ev.has_tool = true
+        ev.tool_name = "read_file"
+        ev.file_paths.push("git status")
+        assert run_post_tool_jit_wal(read_root, ev).is_empty()
+        assert run_post_tool_jit_wal(read_root, ev).is_empty()
+        let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert wal.contains("\"tool\":\"read_file\",\"command\":\"git status\"")
+        let root = parse_json_object_secure("{\"events\":[{\"tool_name\":\"read_file\",\"command\":\"git diff\"},{\"toolCall\":{\"name\":\"read_file\"},\"command\":\"git diff\"}]}")?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"scanned_lines\":2")
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"tier_b_queued_count\":0")
         assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
     }
 }

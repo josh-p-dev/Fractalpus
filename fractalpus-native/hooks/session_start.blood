@@ -1,7 +1,7 @@
 namespace fractalpus_hooks
 
 // Native SessionStart hook evaluator (Blood v0.0.23).
-// Effect row bounded to Fs, Clock, and Random (zero Net, Process, Stdio, or std.Unsafe).
+// Effect row bounded to Fs, Clock, and Random (zero Net, Process, Stdio, or Unsafe).
 // Uses std.SecureMap for all untrusted JSON payloads, canonical root-bound non-symlink paths,
 // bounded O_NOFOLLOW file reads, and quote-aware secret redaction with UTF-8-safe clamping.
 
@@ -464,6 +464,34 @@ priv fn ss_is_cwd_within_workspace(cand_cwd: str, ws: str) -> bool needs { std.s
     true
 }
 
+// Match pcp_engine's nearest repository marker. An explicit workspace is
+// also a trust boundary: never drain an inbox above it or across a worktree.
+priv fn ss_repo_root(start: str, boundary: str) -> str needs { std.sys.Fs } {
+    let cur = start.clone()
+    let root_len: u64 = if ss_is_win_drive_prefix(start) { 3 } else { 1 }
+    loop {
+        if cur.len() <= boundary.len() { return cur }
+        let ops = ss_join_canon_step(cur, ".ops")
+        let has_ops = try {
+            let st = std.sys.Fs.lstat(ops)?
+            (st.kind is .Dir) || (st.kind is .Symlink)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if has_ops || ss_lstat_state(ss_join_canon_step(cur, ".git")) == .Safe {
+            return cur
+        }
+        if cur.len() <= root_len { return start.clone() }
+        let parent = parent_dir(cur)
+        if parent.len() < root_len {
+            let root: view str = start[0..root_len]
+            cur = root.to_owned()
+        } else {
+            cur = parent
+        }
+    }
+}
+
 priv fn ss_resolve_trusted_root(event: HookEvent) -> Option<TrustedRoot> needs { std.sys.Fs } {
     if !event.workspace_paths.is_empty() {
         let valid_workspaces: Vec<str> = []
@@ -479,15 +507,11 @@ priv fn ss_resolve_trusted_root(event: HookEvent) -> Option<TrustedRoot> needs {
         let chosen = primary_ws
         if !event.cwd.is_empty() {
             if ss_canonicalize_path(event.cwd) is .Some(cand_cwd) {
-                let matched = for ws in valid_workspaces {
+                for ws in valid_workspaces {
                     if ss_is_cwd_within_workspace(cand_cwd, ws) {
-                        break true
+                        chosen = ss_repo_root(cand_cwd, ws)
+                        break
                     }
-                } else {
-                    false
-                }
-                if matched {
-                    chosen = cand_cwd
                 }
             }
         }
@@ -503,10 +527,11 @@ priv fn ss_resolve_trusted_root(event: HookEvent) -> Option<TrustedRoot> needs {
     let .Some(canon_cwd) = ss_canonicalize_path(event.cwd) else {
         return .None
     }
+    let repo = ss_repo_root(canon_cwd, "")
     let valid_workspaces: Vec<str> = []
-    valid_workspaces.push(canon_cwd.clone())
+    valid_workspaces.push(repo.clone())
     .Some(TrustedRoot {
-        trusted_root: canon_cwd,
+        trusted_root: repo,
         valid_workspaces: valid_workspaces,
     })
 }
@@ -1253,8 +1278,44 @@ priv fn ss_build_owned_glob_active_scars(
     out.to_str() ?? "- owned_glob_active_scars: active"
 }
 
-priv fn ss_build_smartscript_vitals(trusted_root: str) -> str needs { std.sys.Fs } {
+// One health state per script. Ignore invocations, queued candidates and
+// aggregate Stop receipts, which carry no per-script activation evidence.
+priv fn ss_note_script_health(
+    mut health: std.SecureMap<str, bool>,
+    raw: str,
+    artifact: bool,
+) needs { std.sys.Random } {
+    let .Some(obj) = parse_json_opt(raw) else { return }
+    let distilled = map_get_str(obj, "event") == "jit_smartscript_distilled" && map_get_bool(obj, "effective")
+    if !artifact && !distilled && map_get_str(obj, "kind") != "smartscript" { return }
+    let id = first_non_empty(map_get_str(obj, "slug"), first_non_empty(map_get_str(obj, "capability_id"), map_get_str(obj, "name")))
+    if id.trim().is_empty() || map_get_bool(obj, "queued") { return }
+    let st = ascii_lower(first_non_empty(map_get_str(obj, "status"), map_get_str(obj, "state")).trim())
+    let degraded = map_get_bool(obj, "degraded")
+        || st == "degraded" || st == "failing" || st == "quarantined"
+        || st == "disabled" || st == "retired"
+    // Respect the latest ledger transition, but a disabled artifact always wins.
+    if artifact && !degraded && health.contains_str(id) { return }
+    if degraded || st == "active" || st == "enabled" || st == "promoted" || distilled {
+        health.insert(id, degraded)
+    }
+}
+
+priv fn ss_build_smartscript_vitals(trusted_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(health) = sc_new_secure_str_bool() else { return "- smartscript_vitals: unavailable" }
+    if ss_safe_join_under_root(trusted_root, ".ops/capability_ledger.jsonl") is .Some(ledger_path) {
+        if fs_exists(ledger_path) {
+            if ss_read_tail_text_bounded(ledger_path, SS_MAX_FILE_BYTES) is .Some(raw) {
+                let lines = ss_last_non_empty_lines(raw, 200)
+                for line in lines {
+                    ss_note_script_health(mut health, line, false)
+                }
+            }
+        }
+    }
+
     let dir_count: u64 = 0
+    let remaining = SS_MAX_FILE_BYTES
     if ss_safe_join_under_root(trusted_root, ".ops/smartscripts") is .Some(dir_path) {
         if fs_exists(dir_path) {
             let entries = try {
@@ -1263,48 +1324,24 @@ priv fn ss_build_smartscript_vitals(trusted_root: str) -> str needs { std.sys.Fs
                 std.sys.IoError { .. } => []
             }
             for e in entries {
-                if !e.hidden && !e.name.starts_with(".") {
-                    dir_count += 1
-                }
+                if e.hidden || e.name.starts_with(".") { continue }
+                dir_count += 1
+                // Stop publishes the active artifact and only a summary in the ledger.
+                if dir_count > 200 || remaining == 0 || !e.name.ends_with(".json") { continue }
+                let .Some(path) = ss_safe_join_under_root(dir_path, e.name) else { continue }
+                let .Some(raw) = ss_read_text_complete_bounded(path, remaining) else { continue }
+                remaining -= raw.len()
+                ss_note_script_health(mut health, raw, true)
             }
         }
     }
 
     let active_count: u64 = 0
     let degraded_count: u64 = 0
-    if ss_safe_join_under_root(trusted_root, ".ops/capability_ledger.jsonl") is .Some(ledger_path) {
-        if fs_exists(ledger_path) {
-            if ss_read_tail_text_bounded(ledger_path, SS_MAX_FILE_BYTES) is .Some(raw) {
-                let lines = ss_last_non_empty_lines(raw, 200)
-                for line in lines {
-                    let parsed_opt: Option<std.json.Value> = try {
-                        .Some(std.json.Value.parse(line)?)
-                    } catch {
-                        std.json.Bad { .. } => .None
-                    }
-                    let .Some(obj) = parsed_opt else { continue }
-                    if !obj.is_object() {
-                        continue
-                    }
-                    let st = ascii_lower(val_get_str(obj, "status").trim())
-                    let is_degraded = val_get_bool_or(obj, "degraded", false)
-                        || st == "degraded"
-                        || st == "failing"
-                        || st == "quarantined"
-                        || st == "disabled"
-                        || st == "retired"
-                    if is_degraded {
-                        degraded_count += 1
-                    } else {
-                        active_count += 1
-                    }
-                }
-            }
+    for id in health.keys_view() {
+        if health.get_view_str(id) is .Some(degraded) {
+            if degraded.to_owned() { degraded_count += 1 } else { active_count += 1 }
         }
-    }
-
-    if active_count == 0 && degraded_count == 0 {
-        active_count = dir_count
     }
     "- smartscript_vitals: files=$dir_count active=$active_count degraded=$degraded_count"
 }

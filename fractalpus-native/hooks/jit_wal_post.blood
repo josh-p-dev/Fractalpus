@@ -1216,21 +1216,6 @@ priv fn jw_is_valid_smartscript_artifact(path: str, expected_slug: str) -> bool 
     false
 }
 
-priv fn jw_ledger_has_distilled(ledger_path: str, slug: str) -> bool needs { std.sys.Fs, std.sys.Random } {
-    if fs_presence(ledger_path) != .Present { return false }
-    let .Some(raw) = fs_read_text(ledger_path) else { return false }
-    for line in strip_utf8_bom(raw).lines() {
-        let t = line.trim()
-        if t.is_empty() { continue }
-        if parse_json_opt(t) is .Some(obj) {
-            if map_get_str(obj, "slug") == slug && map_get_str(obj, "event") == "jit_smartscript_distilled" {
-                return true
-            }
-        }
-    }
-    false
-}
-
 priv fn jw_build_candidate_jsonl(
     slug: str,
     motif_key: str,
@@ -1550,9 +1535,6 @@ pub fn run_post_tool_jit_wal(
     // sequence can STILL promote cleanly, and idempotently repair incomplete artifacts or missing ledger receipts.
     if orig_tier_a_safe && motif_counts.eligible >= 2 {
         let valid_existing = jw_is_valid_smartscript_artifact(smartscript_path, slug)
-        if valid_existing && jw_ledger_has_distilled(ledger_path, slug) {
-            return ""
-        }
         if !valid_existing {
             if !fs_make_dir_all(smartscripts_dir) {
                 return ""
@@ -1563,14 +1545,8 @@ pub fn run_post_tool_jit_wal(
             }
         }
         let ledger_line = jw_build_ledger_distilled(slug, motif_key, motif_counts.eligible, ts_ns)
-        if dedup_append_jsonl_locked(ledger_path, "slug", slug, ledger_line) is .Some(true) {
+        if dedup_append_jsonl_event_locked(ledger_path, "slug", slug, "jit_smartscript_distilled", ledger_line) is .Some(true) {
             return "[JIT-SMARTSCRIPT] Distilled '$slug' (${motif_counts.eligible}x motif)"
-        }
-        // If slug already had a queued ledger entry, still record the distilled event idempotently!
-        if !jw_ledger_has_distilled(ledger_path, slug) {
-            if append_line_to_file(ledger_path, ledger_line) {
-                return "[JIT-SMARTSCRIPT] Distilled '$slug' (${motif_counts.eligible}x motif)"
-            }
         }
         return ""
     }

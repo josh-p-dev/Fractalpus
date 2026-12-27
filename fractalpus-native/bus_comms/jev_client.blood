@@ -1,0 +1,3504 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// 1. Constants & Pricing Basis (Hosted TypeSafe Jev 1.16.0)
+// ============================================================================
+
+pub const DEFAULT_BASE_URL: str = "https://api.typesafe.ai"
+pub const DEFAULT_MODEL: str = "jev-1.16.0"
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30u64
+pub const DEFAULT_MAX_RETRIES: u64 = 2u64
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000u64
+pub const MAX_REQUEST_BODY_BYTES: u64 = 33_554_432u64
+pub const MAX_JSON_DEPTH: u64 = 64u64
+pub const JEV_RECEIPT_SCHEMA_VERSION: str = "1.0"
+pub const JEV_PROVIDER: str = "typesafe"
+
+pub const TYPESAFE_STD_2027_INPUT_USD_PER_1M: f64 = 0.042
+pub const TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: f64 = 0.0
+pub const HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
+
+pub fn estimate_hosted_jev_cost_usd(input_tokens: u64, output_tokens: u64) -> f64 {
+    let in_cost = (input_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_INPUT_USD_PER_1M
+    let out_cost = (output_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+    in_cost + out_cost
+}
+
+// ============================================================================
+// 2. Types & ExternalHttps Effect Service
+// ============================================================================
+
+pub struct HttpsPostRequest {
+    pub endpoint_url: str,
+    pub json_body: str,
+    pub api_key: str,
+    pub timeout_secs: u64,
+}
+
+pub struct HttpsPostResponse {
+    pub status_code: u16,
+    pub body: str,
+    pub stderr_summary: str,
+    pub retry_after_ms: Option<u64>,
+}
+
+pub enum JevError {
+    Config { message: str },
+    Transport { status_code: u16, message: str },
+    Http { status_code: u16, message: str },
+    Parse { message: str },
+    Io { message: str },
+}
+
+pub fn jev_error_message(err: JevError) -> str {
+    match err {
+        JevError.Config { message } => message.clone(),
+        JevError.Transport { status_code: _, message } => message.clone(),
+        JevError.Http { status_code: _, message } => message.clone(),
+        JevError.Parse { message } => message.clone(),
+        JevError.Io { message } => message.clone(),
+    }
+}
+
+pub struct JevReceipt {
+    pub schema_version: str,
+    pub provider: str,
+    pub hosted: bool,
+    pub requested_model: str,
+    pub answered_model: str,
+    pub endpoint_url: str,
+    pub status: str,
+    pub latency_ms: u64,
+    pub attempts: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd_est: f64,
+    pub pricing_basis: str,
+    pub error_summary: str,
+}
+
+pub struct JevAskResult {
+    pub answer: str,
+    pub raw_body: str,
+    pub receipt: JevReceipt,
+}
+
+pub struct JevFailure {
+    pub error: JevError,
+    pub receipt: JevReceipt,
+}
+
+pub service ExternalHttps {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError }
+}
+
+// ============================================================================
+// 3. Secret Redaction & URL Normalization
+// ============================================================================
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ci_at(s: str, pos: u64, pat_lower: str) -> bool {
+    let plen = pat_lower.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if to_ascii_lower_byte(s.byte(pos + i)) != pat_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_auth_headers(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "authorization") {
+            let j = i + 13u64
+            while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8) {
+                j += 1u64
+            }
+            if j < n && s.byte(j) == 58u8 {
+                let k = j + 1u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+            if j + 2u64 < n && s.byte(j) == 37u8 && to_ascii_lower_byte(s.byte(j + 1u64)) == 51u8 && to_ascii_lower_byte(s.byte(j + 2u64)) == 97u8 {
+                let k = j + 3u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn redact_bearer_any(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "bearer") {
+            let after = i + 6u64
+            if after < n && (s.byte(after) == 32u8 || s.byte(after) == 9u8 || s.byte(after) == 43u8) {
+                let j = after
+                while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8 || s.byte(j) == 43u8) {
+                    j += 1u64
+                }
+                let tok_start = j
+                while j < n {
+                    let b = s.byte(j)
+                    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 38u8 || b == 59u8 || b == 44u8 || b == 93u8 || b == 41u8 {
+                        break
+                    }
+                    j += 1u64
+                }
+                if j > tok_start {
+                    out.push_str("Bearer [REDACTED]")
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn redact_secrets(text: str, active_key: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let step1 = if !active_key.is_empty() {
+        text.replace(active_key, "[REDACTED]")
+    } else {
+        text.clone()
+    }
+    let step2 = redact_auth_headers(step1)
+    let step3 = redact_bearer_any(step2)
+    bus_comms.envelope.redact_secret_text(step3, 0u64)
+}
+
+priv fn has_ctrl_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforces HTTPS-only endpoint URLs and rejects control characters in URL/key
+/// to prevent SSRF (`file://`, `gopher://`), cleartext Bearer token exfiltration,
+/// and `curl -K` header injection.
+pub fn validate_jev_endpoint_url(url: str) fails { JevError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_ctrl_bytes(trimmed) {
+        fail JevError.Config { message: "endpoint URL must be non-empty without control characters" }
+    }
+    if !starts_with_ci_at(trimmed, 0u64, "https://") {
+        fail JevError.Config { message: "hosted Jev endpoint must use https:// scheme" }
+    }
+    if trimmed.len() <= 8u64 {
+        fail JevError.Config { message: "hosted Jev endpoint missing host" }
+    }
+}
+
+priv fn has_utf8_bom(s: str) -> bool {
+    s.len() >= 3u64 && s.byte(0u64) == 0xEFu8 && s.byte(1u64) == 0xBBu8 && s.byte(2u64) == 0xBFu8
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if has_utf8_bom(s) {
+        let rest: view str = s[3u64..s.len()]
+        return rest.to_owned()
+    }
+    s.clone()
+}
+
+pub fn normalize_jev_endpoint(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let raw = if trimmed.is_empty() { DEFAULT_BASE_URL } else { trimmed }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let base: view str = raw[0u64..end]
+    if base.ends_with("/v1/systemone") {
+        return base.to_owned()
+    }
+    if base.ends_with("/v1/ask") {
+        let prefix: view str = base[0u64..(base.len() - 7u64)]
+        let out = std.bytes.Bytes.with_capacity(prefix.len() + 13u64)
+        out.push_str(prefix)
+        out.push_str("/v1/systemone")
+        return out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+    }
+    if base.ends_with("/v1") {
+        let out = std.bytes.Bytes.with_capacity(base.len() + 10u64)
+        out.push_str(base)
+        out.push_str("/systemone")
+        return out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 13u64)
+    out.push_str(base)
+    out.push_str("/v1/systemone")
+    out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+}
+
+pub fn resolve_api_key() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("JEV_API_KEY") is .Some(v) {
+        let t = strip_utf8_bom(v).trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    ""
+}
+
+pub fn resolve_base_url(override_url: str) -> str needs { std.sys.Env } {
+    let ov = override_url.trim()
+    if !ov.is_empty() {
+        return move ov
+    }
+    if std.sys.Env.var("JEV_BASE_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    DEFAULT_BASE_URL
+}
+
+// ============================================================================
+// 4. OS-Audited curl Argv & Stdin Config (-K -) Builder
+// ============================================================================
+
+priv fn clamp_timeout_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0u64 {
+        DEFAULT_TIMEOUT_SECS
+    } else if timeout_secs > 600u64 {
+        600u64
+    } else {
+        timeout_secs
+    }
+}
+
+priv fn escape_curl_config_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_curl_argv(timeout_secs: u64) -> Vec<str> {
+    let clamped = clamp_timeout_secs(timeout_secs)
+    let timeout_str = std.text.show(clamped)
+    [
+        "--silent",
+        "--show-error",
+        "--include",
+        "--fail-with-body",
+        "--max-time",
+        move timeout_str,
+        "--request",
+        "POST",
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]
+}
+
+pub fn build_curl_stdin_config(endpoint_url: str, api_key: str, json_body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(endpoint_url.len() + api_key.len() + json_body.len() + 160u64)
+    out.push_str("url = \"")
+    out.push_str(escape_curl_config_value(endpoint_url))
+    out.push_str("\"\n")
+    out.push_str("header = \"Content-Type: application/json\"\n")
+    if !api_key.is_empty() {
+        out.push_str("header = \"Authorization: Bearer ")
+        out.push_str(escape_curl_config_value(api_key))
+        out.push_str("\"\n")
+    }
+    out.push_str("data-raw = \"")
+    out.push_str(escape_curl_config_value(json_body))
+    out.push_str("\"\n")
+    out.to_str() ?? ""
+}
+
+priv fn resolve_os_curl_binary() -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let win_curl = "C:\\Windows\\System32\\curl.exe"
+        let exists_res: Option<bool> = try std.sys.Fs.exists(win_curl)
+        if exists_res is .Some(true) {
+            return win_curl
+        }
+        return "curl"
+    }
+    let posix_curl = "/usr/bin/curl"
+    let exists_res: Option<bool> = try std.sys.Fs.exists(posix_curl)
+    if exists_res is .Some(true) {
+        return posix_curl
+    }
+    "curl"
+}
+
+priv fn parse_curl_write_out(raw_stdout: str) -> (u16, str) {
+    let trimmed = raw_stdout.trim()
+    if trimmed.is_empty() {
+        return (0u16, "")
+    }
+    // Find the last newline separating response body from %{http_code}
+    let n = trimmed.len()
+    let nl_pos: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        let idx = i - 1u64
+        if trimmed.byte(idx) == 10u8 {
+            nl_pos = idx
+            break
+        }
+        i -= 1u64
+    }
+    if nl_pos == n {
+        // No newline: stdout might be just the status code
+        let code_opt: Option<u64> = try std.num.parse_u64(trimmed)
+        match code_opt {
+            .Some(c) => {
+                if c <= 999u64 {
+                    return (c.to_u16(), "")
+                }
+            },
+            .None => (),
+        }
+        return (0u16, trimmed.clone())
+    }
+    let code_slice: view str = trimmed[(nl_pos + 1u64)..n]
+    let code_trimmed = code_slice.trim()
+    let code_opt: Option<u64> = try std.num.parse_u64(code_trimmed)
+    match code_opt {
+        .Some(c) => {
+            if c <= 999u64 {
+                let body_slice: view str = trimmed[0u64..nl_pos]
+                return (c.to_u16(), body_slice.to_owned())
+            }
+        },
+        .None => (),
+    }
+    (0u16, trimmed.clone())
+}
+
+pub fn parse_retry_after_ms(raw_val: str) -> Option<u64> {
+    let t = raw_val.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let int_opt: Option<u64> = try std.num.parse_u64(t)
+    if int_opt is .Some(secs) {
+        let ms = if secs > (MAX_RETRY_AFTER_MS / 1000u64) {
+            MAX_RETRY_AFTER_MS
+        } else {
+            secs * 1000u64
+        }
+        return .Some(ms)
+    }
+    let flt_opt: Option<f64> = try std.num.parse_f64(t)
+    if flt_opt is .Some(f) {
+        if is_finite_f64(f) && f >= 0.0 {
+            let scaled = f * 1000.0
+            if scaled >= MAX_RETRY_AFTER_MS.to_f64() {
+                return .Some(MAX_RETRY_AFTER_MS)
+            }
+            let floored = scaled.to_u64()
+            let rounded = if scaled > floored.to_f64() { floored + 1u64 } else { floored }
+            return .Some(if rounded > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { rounded })
+        }
+    }
+    .None
+}
+
+priv fn extract_retry_after_from_headers(header_block: str) -> Option<u64> {
+    let lines = header_block.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if starts_with_ci_at(trimmed, 0u64, "retry-after") {
+            let j: u64 = 11u64
+            let n = trimmed.len()
+            while j < n && (trimmed.byte(j) == 32u8 || trimmed.byte(j) == 9u8) {
+                j += 1u64
+            }
+            if j < n && trimmed.byte(j) == 58u8 {
+                let val_slice: view str = trimmed[(j + 1u64)..n]
+                return parse_retry_after_ms(val_slice)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_curl_response_with_headers(raw_stdout: str) -> (u16, str, Option<u64>) {
+    let (status_code, payload) = parse_curl_write_out(raw_stdout)
+    if status_code == 0u16 {
+        return (0u16, move payload, .None)
+    }
+    let cur = payload
+    let retry_after: Option<u64> = .None
+    while starts_with_ci_at(cur, 0u64, "http/") {
+        let sep_len: u64 = 4u64
+        let sep_opt: Option<u64> = try cur.find("\r\n\r\n")
+        let sep_pos: u64 = match sep_opt {
+            .Some(pos) => pos,
+            .None => {
+                sep_len = 2u64
+                let lf_opt: Option<u64> = try cur.find("\n\n")
+                match lf_opt {
+                    .Some(pos2) => pos2,
+                    .None => break,
+                }
+            },
+        }
+        let hdr_slice: view str = cur[0u64..sep_pos]
+        retry_after = extract_retry_after_from_headers(hdr_slice)
+        let rest_slice: view str = cur[(sep_pos + sep_len)..cur.len()]
+        cur = rest_slice.to_owned()
+    }
+    (status_code, move cur, retry_after)
+}
+
+priv fn process_curl_output(
+    exit_status: std.sys.Exit,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+    api_key: str,
+    clamped_timeout: u64,
+) -> HttpsPostResponse fails { JevError } {
+    let safe_stderr = redact_secrets(stderr.trim(), api_key)
+    if timed_out {
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets("curl timed out after ${std.text.show(clamped_timeout)}s", api_key),
+        }
+    }
+
+    let exit_code: i32 = match exit_status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+    // curl exit 22 indicates HTTP error status with --fail/--fail-with-body;
+    // any other nonzero exit (e.g. exit 28 timeout after HTTP 200 headers arrived)
+    // is a transport failure and must NOT enter JSON response parsing.
+    if exit_code != 0i32 && exit_code != 22i32 {
+        let base_msg = if safe_stderr.is_empty() {
+            "curl failed with exit code ${std.text.show(exit_code)}"
+        } else {
+            "curl failed (exit ${std.text.show(exit_code)}): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(base_msg, api_key),
+        }
+    }
+
+    let (status_code, body, retry_after_ms) = parse_curl_response_with_headers(stdout)
+    if status_code == 0u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl exited without HTTP status code"
+        } else {
+            safe_stderr.clone()
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+    if exit_code == 22i32 && status_code >= 200u16 && status_code < 300u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl failed with exit 22 despite HTTP ${std.text.show(status_code)}"
+        } else {
+            "curl failed (exit 22): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+
+    HttpsPostResponse {
+        status_code: status_code,
+        body: move body,
+        stderr_summary: move safe_stderr,
+        retry_after_ms: retry_after_ms,
+    }
+}
+
+pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        validate_jev_endpoint_url(req.endpoint_url)?
+        if has_ctrl_bytes(req.api_key) {
+            fail JevError.Config { message: "API key must not contain control characters" }
+        }
+        let clamped_timeout = clamp_timeout_secs(req.timeout_secs)
+        let curl_bin = resolve_os_curl_binary()
+        let argv = build_curl_argv(clamped_timeout)
+        let cfg = build_curl_stdin_config(req.endpoint_url, req.api_key, req.json_body)
+
+        let cmd = std.sys.Command {
+            program: move curl_bin,
+            args: move argv,
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (clamped_timeout + 5u64) * 1_000_000_000u64,
+            raw_win_args: .None,
+        }
+
+        let child = std.sys.spawn_stdin(cmd) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl spawn failed: ${e.path}", req.api_key),
+            }
+        }
+
+        let cfg_bytes = std.bytes.Bytes.with_capacity(cfg.len())
+        cfg_bytes.push_str(cfg)
+        let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+        if write_res is .Err(_) {
+            std.sys.PipeChild.abort(move child)
+            fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl stdin config write failed", req.api_key),
+            }
+        }
+        std.sys.PipeChild.close_stdin(mut child)
+
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl process wait failed: ${e.path}", req.api_key),
+            }
+        }
+
+        process_curl_output(out.status, out.timed_out, out.stdout, out.stderr, req.api_key, clamped_timeout)?
+    }
+}
+
+// ============================================================================
+// 5. Retry Policy, Receipt Serialization & JSONL Append
+// ============================================================================
+
+pub fn is_retryable_status(status_code: u16) -> bool {
+    status_code == 429u16
+        || status_code == 500u16
+        || status_code == 502u16
+        || status_code == 503u16
+        || status_code == 504u16
+        || status_code == 529u16
+}
+
+priv fn backoff_delay_ms(attempt_index: u64) -> u64 {
+    let shift = if attempt_index > 4u64 { 4u64 } else { attempt_index }
+    let mult = 1u64 << shift
+    let ms = 200u64 * mult
+    if ms > 2000u64 { 2000u64 } else { ms }
+}
+
+pub fn jev_receipt_to_json_val(
+    r: JevReceipt,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("schema_version", bus_comms.envelope.JsonVal.Str(r.schema_version.clone()))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(r.provider.clone()))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(r.hosted))
+    m.insert("requested_model", bus_comms.envelope.JsonVal.Str(r.requested_model.clone()))
+    m.insert("answered_model", bus_comms.envelope.JsonVal.Str(r.answered_model.clone()))
+    m.insert("endpoint_url", bus_comms.envelope.JsonVal.Str(r.endpoint_url.clone()))
+    m.insert("status", bus_comms.envelope.JsonVal.Str(r.status.clone()))
+    m.insert("latency_ms", bus_comms.envelope.JsonVal.Int(r.latency_ms.to_i64()))
+    m.insert("attempts", bus_comms.envelope.JsonVal.Int(r.attempts.to_i64()))
+    m.insert("input_tokens", bus_comms.envelope.JsonVal.Int(r.input_tokens.to_i64()))
+    m.insert("output_tokens", bus_comms.envelope.JsonVal.Int(r.output_tokens.to_i64()))
+    m.insert("cost_usd_est", bus_comms.envelope.JsonVal.Float(r.cost_usd_est))
+    m.insert("pricing_basis", bus_comms.envelope.JsonVal.Str(r.pricing_basis.clone()))
+    m.insert("error_summary", bus_comms.envelope.JsonVal.Str(r.error_summary.clone()))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+pub fn jev_receipt_to_json(r: JevReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let v = jev_receipt_to_json_val(r)?
+    bus_comms.envelope.to_canonical_json(v)
+}
+
+pub fn append_jev_receipt(
+    ops_dir: str,
+    receipt: JevReceipt,
+) needs { std.sys.Fs, std.sys.Random } fails { JevError } {
+    let base_dir = if ops_dir.trim().is_empty() { ".ops" } else { ops_dir.trim() }
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        e => fail JevError.Io { message: "failed to create ops dir: ${e.path}" }
+    }
+    let ledger_path = std.path.join(base_dir, "jev_receipts.jsonl")
+    let line_json = jev_receipt_to_json(receipt) catch {
+        _ => fail JevError.Io { message: "failed to serialize jev receipt" }
+    }
+    let line = std.bytes.Bytes.with_capacity(line_json.len() + 1u64)
+    line.push_str(line_json)
+    line.push_byte(10u8)
+
+    let fd = std.sys.Fs.open(ledger_path, std.sys.OpenHow.Append) catch {
+        e => fail JevError.Io { message: "failed to open receipt ledger: ${e.path}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line.view_of())
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        fail JevError.Io { message: "failed to append receipt ledger: ${e.path}" }
+    }
+    if close_res is .Err(e) {
+        fail JevError.Io { message: "failed to close receipt ledger: ${e.path}" }
+    }
+}
+
+// ============================================================================
+// 6. Hosted jev-1.16.0 System-1 Client (Strict SecureMap Hygiene + Validation)
+// ============================================================================
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn check_depth_and_finiteness(
+    val: bus_comms.envelope.JsonVal,
+    depth: u64,
+    is_response: bool,
+) fails { JevError } {
+    if depth > MAX_JSON_DEPTH {
+        if is_response {
+            fail JevError.Parse { message: "hosted jev response nesting depth exceeds 64" }
+        }
+        fail JevError.Config { message: "jev request nesting depth exceeds 64" }
+    }
+    match val {
+        bus_comms.envelope.JsonVal.Float(f) => {
+            if !is_finite_f64(f) {
+                if is_response {
+                    fail JevError.Parse { message: "hosted jev response contains non-finite number" }
+                }
+                fail JevError.Config { message: "jev request contains non-finite number" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            for item in xs {
+                check_depth_and_finiteness(item, depth + 1u64, is_response)?
+            }
+        },
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let keys = m.keys()
+            for k in keys {
+                if m.get_view_str(k) is .Some(v) {
+                    check_depth_and_finiteness(v, depth + 1u64, is_response)?
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_prob_f64(val: bus_comms.envelope.JsonVal, label: str) -> f64 fails { JevError } {
+    match val {
+        bus_comms.envelope.JsonVal.Int(n) => {
+            if n < 0i64 || n > 1i64 {
+                fail JevError.Parse { message: "$label must be within [0.0, 1.0]" }
+            }
+            n.to_f64()
+        },
+        bus_comms.envelope.JsonVal.Float(f) => {
+            if !is_finite_f64(f) {
+                fail JevError.Parse { message: "$label must be finite" }
+            }
+            if f < 0.0 || f > 1.0 {
+                fail JevError.Parse { message: "$label must be within [0.0, 1.0]" }
+            }
+            f
+        },
+        _ => fail JevError.Parse { message: "$label must be a finite numeric value in [0.0, 1.0]" },
+    }
+}
+
+priv fn validate_box_mapping(
+    bobj: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    label: str,
+) fails { JevError } {
+    let .Some(top_v) = bobj.get_view_str("top") else {
+        fail JevError.Parse { message: "$label missing required key: top" }
+    }
+    let .Some(left_v) = bobj.get_view_str("left") else {
+        fail JevError.Parse { message: "$label missing required key: left" }
+    }
+    let .Some(bottom_v) = bobj.get_view_str("bottom") else {
+        fail JevError.Parse { message: "$label missing required key: bottom" }
+    }
+    let .Some(right_v) = bobj.get_view_str("right") else {
+        fail JevError.Parse { message: "$label missing required key: right" }
+    }
+    let top = extract_prob_f64(top_v, "$label.top")?
+    let left = extract_prob_f64(left_v, "$label.left")?
+    let bottom = extract_prob_f64(bottom_v, "$label.bottom")?
+    let right = extract_prob_f64(right_v, "$label.right")?
+    if top > bottom {
+        fail JevError.Parse { message: "$label.top must be <= $label.bottom" }
+    }
+    if left > right {
+        fail JevError.Parse { message: "$label.left must be <= $label.right" }
+    }
+    if bobj.get_view_str("confidence") is .Some(cv) {
+        let _ = extract_prob_f64(cv, "$label.confidence")?
+    }
+}
+
+priv fn validate_answers_node(node: bus_comms.envelope.JsonVal) fails { JevError } {
+    match node {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let has_box_keys = m.contains("top") && m.contains("left") && m.contains("bottom") && m.contains("right")
+            if has_box_keys {
+                validate_box_mapping(m, "box")?
+            }
+            if m.contains("box") {
+                if m.get_view_str("confidence") is .Some(cv) {
+                    let _ = extract_prob_f64(cv, "box.confidence")?
+                }
+            }
+            let keys = m.keys()
+            for k in keys {
+                let .Some(v) = m.get_view_str(k) else {
+                    continue
+                }
+                if k == "noul" || k == "probability" || k == "score" {
+                    let _ = extract_prob_f64(v, k)?
+                } else if k == "probabilities" || k == "scores" {
+                    match v {
+                        bus_comms.envelope.JsonVal.Obj(pm) => {
+                            let pkeys = pm.keys()
+                            for pk in pkeys {
+                                if pm.get_view_str(pk) is .Some(pv) {
+                                    let _ = extract_prob_f64(pv, "$k[$pk]")?
+                                }
+                            }
+                        },
+                        bus_comms.envelope.JsonVal.Arr(pa) => {
+                            for idx in 0u64..pa.len() {
+                                let _ = extract_prob_f64(pa[idx], "$k[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "$k must be an object or array of probabilities" },
+                    }
+                } else if k == "box" {
+                    match v {
+                        bus_comms.envelope.JsonVal.Obj(bo) => validate_box_mapping(bo, "box")?,
+                        bus_comms.envelope.JsonVal.Arr(ba) => {
+                            if ba.len() != 4u64 {
+                                fail JevError.Parse { message: "box array must contain 4 coordinates" }
+                            }
+                            for idx in 0u64..4u64 {
+                                let _ = extract_prob_f64(ba[idx], "box[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "box must be a mapping or 4-element array" },
+                    }
+                } else {
+                    validate_answers_node(v)?
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            for item in xs {
+                validate_answers_node(item)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_token_u64(obj: std.SecureMap<str, bus_comms.envelope.JsonVal>, key: str) -> u64 {
+    match bus_comms.envelope.json_get_opt_i64(obj, key) {
+        .Some(n) => {
+            if n > 0i64 { n.to_u64() } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+pub struct QuestionSpec {
+    pub qid: str,
+    pub qtype: str,
+    pub choice_keys: Vec<str>,
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_choice_probabilities(
+    v: bus_comms.envelope.JsonVal,
+    qid: str,
+    choice_keys: Vec<str>,
+) fails { JevError } {
+    match v {
+        bus_comms.envelope.JsonVal.Obj(pm) => {
+            if pm.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities must not be empty" }
+            }
+            let pkeys = pm.keys()
+            for pk in pkeys {
+                if !choice_keys.is_empty() && !vec_contains_str(choice_keys, pk) {
+                    fail JevError.Parse { message: "hosted jev response choice '$qid' contains unexpected option: $pk" }
+                }
+                let .Some(pv) = pm.get_view_str(pk) else {
+                    continue
+                }
+                let _ = extract_prob_f64(pv, "probabilities[$pk]")?
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(pa) => {
+            if pa.is_empty() {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities array must not be empty" }
+            }
+            if !choice_keys.is_empty() && pa.len() != choice_keys.len() {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities length mismatch" }
+            }
+            for idx in 0u64..pa.len() {
+                let _ = extract_prob_f64(pa[idx], "probabilities[${std.text.show(idx)}]")?
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities must be an object or array" },
+    }
+}
+
+priv fn validate_has_non_id_field(
+    m: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    qid: str,
+) fails { JevError } {
+    let keys = m.keys()
+    let has_payload = for k in keys {
+        if k != "id" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_payload {
+        fail JevError.Parse { message: "hosted jev response answer for '$qid' must contain an answer value, not only 'id'" }
+    }
+}
+
+priv fn validate_answer_entry_for_spec(
+    val: bus_comms.envelope.JsonVal,
+    spec: QuestionSpec,
+) fails { JevError } {
+    let qid = spec.qid
+    let qtype = spec.qtype
+    match val {
+        bus_comms.envelope.JsonVal.Null => {
+            fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be null" }
+        },
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            if m.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be an empty object" }
+            }
+            validate_has_non_id_field(m, qid)?
+            if qtype == "noul" {
+                let .Some(nv) = m.get_view_str("noul") else {
+                    fail JevError.Parse { message: "hosted jev response noul answer for '$qid' missing required key: noul" }
+                }
+                let _ = extract_prob_f64(nv, "noul")?
+            } else if qtype == "choice" {
+                let has_probs = m.get_view_str("probabilities") is .Some(_)
+                let has_choice = m.get_view_str("choice") is .Some(_)
+                if !has_probs && !has_choice {
+                    fail JevError.Parse { message: "hosted jev response choice answer for '$qid' missing required key: probabilities or choice" }
+                }
+                if m.get_view_str("probabilities") is .Some(pv) {
+                    validate_choice_probabilities(pv, qid, spec.choice_keys)?
+                }
+                if m.get_view_str("choice") is .Some(cv) {
+                    match cv {
+                        bus_comms.envelope.JsonVal.Str(cs) => {
+                            let trimmed = cs.trim()
+                            if trimmed.is_empty() {
+                                fail JevError.Parse { message: "hosted jev response choice '$qid' value must not be empty" }
+                            }
+                            if !spec.choice_keys.is_empty() && !vec_contains_str(spec.choice_keys, trimmed) {
+                                fail JevError.Parse { message: "hosted jev response choice '$qid' selected unknown option: $trimmed" }
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "hosted jev response choice '$qid' value must be a string" },
+                    }
+                }
+                if m.get_view_str("probability") is .Some(prob_v) {
+                    let _ = extract_prob_f64(prob_v, "probability")?
+                }
+            } else if qtype == "score" {
+                let has_score = m.get_view_str("score") is .Some(_)
+                let has_scores = m.get_view_str("scores") is .Some(_)
+                if !has_score && !has_scores {
+                    fail JevError.Parse { message: "hosted jev response score answer for '$qid' missing required key: score or scores" }
+                }
+                if m.get_view_str("score") is .Some(sv) {
+                    let _ = extract_prob_f64(sv, "score")?
+                }
+                if m.get_view_str("scores") is .Some(ssv) {
+                    match ssv {
+                        bus_comms.envelope.JsonVal.Obj(sm) => {
+                            if sm.len() == 0u64 {
+                                fail JevError.Parse { message: "hosted jev response score '$qid' scores object must not be empty" }
+                            }
+                            let skeys = sm.keys()
+                            for sk in skeys {
+                                if sm.get_view_str(sk) is .Some(spv) {
+                                    let _ = extract_prob_f64(spv, "scores[$sk]")?
+                                }
+                            }
+                        },
+                        bus_comms.envelope.JsonVal.Arr(sa) => {
+                            if sa.is_empty() {
+                                fail JevError.Parse { message: "hosted jev response score '$qid' scores array must not be empty" }
+                            }
+                            for idx in 0u64..sa.len() {
+                                let _ = extract_prob_f64(sa[idx], "scores[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "hosted jev response score '$qid' scores must be an object or array" },
+                    }
+                }
+            } else if qtype == "box" {
+                if m.get_view_str("box") is .Some(bv) {
+                    match bv {
+                        bus_comms.envelope.JsonVal.Obj(bo) => validate_box_mapping(bo, "box")?,
+                        bus_comms.envelope.JsonVal.Arr(ba) => {
+                            if ba.len() != 4u64 {
+                                fail JevError.Parse { message: "box array must contain 4 coordinates" }
+                            }
+                            for idx in 0u64..4u64 {
+                                let _ = extract_prob_f64(ba[idx], "box[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "box must be a mapping or 4-element array" },
+                    }
+                } else if m.contains("top") && m.contains("left") && m.contains("bottom") && m.contains("right") {
+                    validate_box_mapping(m, "box")?
+                } else {
+                    fail JevError.Parse { message: "hosted jev response box answer for '$qid' missing required box coordinates" }
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            if xs.is_empty() {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be an empty array" }
+            }
+            if qtype == "noul" || qtype == "choice" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Str(s) => {
+            if s.trim().is_empty() {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be empty" }
+            }
+            if qtype == "noul" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must not be a string" }
+            }
+            if qtype == "choice" {
+                let trimmed = s.trim()
+                if !spec.choice_keys.is_empty() && !vec_contains_str(spec.choice_keys, trimmed) {
+                    fail JevError.Parse { message: "hosted jev response choice '$qid' selected unknown option: $trimmed" }
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Int(_) => {
+            if qtype == "noul" || qtype == "score" {
+                let _ = extract_prob_f64(val, qtype)?
+            } else if qtype == "choice" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Float(_) => {
+            if qtype == "noul" || qtype == "score" {
+                let _ = extract_prob_f64(val, qtype)?
+            } else if qtype == "choice" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Bool(_) => {
+            if qtype == "noul" || qtype == "choice" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must not be a boolean" }
+            }
+        },
+    }
+}
+
+priv fn validate_requested_questions_present(
+    answers_val: bus_comms.envelope.JsonVal,
+    expected_questions: Vec<QuestionSpec>,
+) fails { JevError } {
+    match answers_val {
+        bus_comms.envelope.JsonVal.Obj(am) => {
+            if am.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response 'answers' object must not be empty" }
+            }
+            for spec in expected_questions {
+                let .Some(entry) = am.get_view_str(spec.qid) else {
+                    fail JevError.Parse { message: "hosted jev response 'answers' missing requested question id: ${spec.qid}" }
+                }
+                validate_answer_entry_for_spec(entry, spec)?
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(aa) => {
+            if aa.is_empty() {
+                fail JevError.Parse { message: "hosted jev response 'answers' array must not be empty" }
+            }
+            for item in aa {
+                if item is bus_comms.envelope.JsonVal.Obj(im) {
+                    let item_id = bus_comms.envelope.json_get_str(im, "id")
+                    validate_has_non_id_field(im, item_id)?
+                }
+            }
+            for spec in expected_questions {
+                let found = for item in aa {
+                    if item is bus_comms.envelope.JsonVal.Obj(im) {
+                        if bus_comms.envelope.json_get_str(im, "id") == spec.qid {
+                            validate_answer_entry_for_spec(item, spec)?
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    fail JevError.Parse { message: "hosted jev response 'answers' missing requested question id: ${spec.qid}" }
+                }
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response 'answers' must be an object or array" },
+    }
+}
+
+priv fn validate_answers_container(answers_val: bus_comms.envelope.JsonVal) fails { JevError } {
+    match answers_val {
+        bus_comms.envelope.JsonVal.Obj(am) => {
+            let keys = am.keys()
+            for qid in keys {
+                if am.get_view_str(qid) is .Some(entry) {
+                    validate_answers_node(entry)?
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(aa) => {
+            for item in aa {
+                validate_answers_node(item)?
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response 'answers' must be an object or array" },
+    }
+}
+
+pub fn parse_and_validate_systemone_response_for_questions(
+    raw_body: str,
+    expected_questions: Vec<QuestionSpec>,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    if raw_body.trim().is_empty() {
+        fail JevError.Parse { message: "hosted jev response body must not be empty" }
+    }
+    if has_utf8_bom(raw_body) {
+        fail JevError.Parse { message: "hosted jev response must not start with UTF-8 BOM" }
+    }
+    let parsed = bus_comms.envelope.parse_json(raw_body) catch {
+        _ => fail JevError.Parse { message: "invalid JSON in hosted jev response" }
+    }
+    check_depth_and_finiteness(parsed, 0u64, true)?
+    match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let .Some(model_val) = m.get_view_str("model") else {
+                fail JevError.Parse { message: "hosted jev response missing required key: model" }
+            }
+            let answered_model = match model_val {
+                bus_comms.envelope.JsonVal.Str(s) => {
+                    let t = s.trim()
+                    if t.is_empty() {
+                        fail JevError.Parse { message: "hosted jev response 'model' must be a non-empty string" }
+                    }
+                    move t
+                },
+                _ => fail JevError.Parse { message: "hosted jev response 'model' must be a non-empty string" },
+            }
+            let .Some(answers_val) = m.get_view_str("answers") else {
+                fail JevError.Parse { message: "hosted jev response missing required key: answers" }
+            }
+            validate_requested_questions_present(answers_val, expected_questions)?
+            validate_answers_container(answers_val)?
+            let answer_out = bus_comms.envelope.to_canonical_json(answers_val)
+            let in_toks: u64 = extract_token_u64(m, "input_tokens")
+            let out_toks: u64 = extract_token_u64(m, "output_tokens")
+            if m.get_view_str("usage") is .Some(bus_comms.envelope.JsonVal.Obj(u)) {
+                let u_in = extract_token_u64(u, "input_tokens")
+                let u_out = extract_token_u64(u, "output_tokens")
+                if u_in > 0u64 { in_toks = u_in }
+                if u_out > 0u64 { out_toks = u_out }
+            }
+            (move answered_model, move answer_out, in_toks, out_toks)
+        },
+        _ => fail JevError.Parse { message: "hosted jev response must be a JSON object" },
+    }
+}
+
+pub fn parse_and_validate_systemone_response_for_qids(
+    raw_body: str,
+    expected_qids: Vec<str>,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    let specs: Vec<QuestionSpec> = []
+    for qid in expected_qids {
+        specs.push(QuestionSpec { qid: qid.clone(), qtype: "", choice_keys: [] })
+    }
+    parse_and_validate_systemone_response_for_questions(raw_body, specs)?
+}
+
+pub fn parse_and_validate_systemone_response(
+    raw_body: str,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    parse_and_validate_systemone_response_for_questions(raw_body, [])?
+}
+
+// --- Insertion-Order-Preserving JSON AST, Parser & Serializer (for outbound requests) ---
+
+priv struct OrdPair {
+    key: str,
+    val: OrdJson,
+}
+
+priv enum OrdJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Arr(Vec<OrdJson>),
+    Obj(Vec<OrdPair>),
+}
+
+priv struct OrdParser {
+    src: str,
+    pos: u64,
+    len: u64,
+}
+
+priv fn ord_skip_ws(mut p: OrdParser) {
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ord_hex_val(b: u8) -> u32 fails { JevError } {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_u32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_u32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_u32()
+    }
+    fail JevError.Config { message: "invalid hex escape in jev request JSON" }
+}
+
+priv fn ord_parse_hex4(mut p: OrdParser) -> u32 fails { JevError } {
+    if p.pos + 4u64 > p.len {
+        fail JevError.Config { message: "truncated unicode escape in jev request JSON" }
+    }
+    let h0 = ord_hex_val(p.src.byte(p.pos))?
+    let h1 = ord_hex_val(p.src.byte(p.pos + 1u64))?
+    let h2 = ord_hex_val(p.src.byte(p.pos + 2u64))?
+    let h3 = ord_hex_val(p.src.byte(p.pos + 3u64))?
+    p.pos += 4u64
+    (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+}
+
+priv fn ord_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ord_parse_string(mut p: OrdParser) -> str fails { JevError } {
+    if p.pos >= p.len || p.src.byte(p.pos) != 34u8 {
+        fail JevError.Config { message: "expected JSON string in jev request" }
+    }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos += 1u64
+            return out.to_str() catch {
+                _ => fail JevError.Config { message: "invalid UTF-8 string in jev request" }
+            }
+        }
+        if b < 32u8 {
+            fail JevError.Config { message: "unescaped control byte in jev request JSON string" }
+        }
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= p.len {
+                fail JevError.Config { message: "truncated escape in jev request JSON string" }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 34u8 {
+                out.push_byte(34u8)
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else if esc == 117u8 {
+                let u1 = ord_parse_hex4(mut p)?
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if p.pos + 2u64 <= p.len && p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 {
+                        p.pos += 2u64
+                        let u2 = ord_parse_hex4(mut p)?
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                            ord_push_utf8_scalar(mut out, cp)
+                        } else {
+                            fail JevError.Config { message: "invalid surrogate pair in jev request JSON" }
+                        }
+                    } else {
+                        fail JevError.Config { message: "unpaired high surrogate in jev request JSON" }
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    fail JevError.Config { message: "unpaired low surrogate in jev request JSON" }
+                } else {
+                    ord_push_utf8_scalar(mut out, u1)
+                }
+            } else {
+                fail JevError.Config { message: "invalid escape sequence in jev request JSON" }
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    fail JevError.Config { message: "unterminated string in jev request JSON" }
+}
+
+priv fn ord_parse_number(mut p: OrdParser) -> OrdJson fails { JevError } {
+    let start = p.pos
+    let is_float: bool = false
+    if p.pos < p.len && p.src.byte(p.pos) == 45u8 {
+        p.pos += 1u64
+    }
+    if p.pos >= p.len {
+        fail JevError.Config { message: "invalid number in jev request JSON" }
+    }
+    let first = p.src.byte(p.pos)
+    if first == 48u8 {
+        p.pos += 1u64
+    } else if first >= 49u8 && first <= 57u8 {
+        p.pos += 1u64
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    } else {
+        fail JevError.Config { message: "invalid number in jev request JSON" }
+    }
+    if p.pos < p.len && p.src.byte(p.pos) == 46u8 {
+        is_float = true
+        p.pos += 1u64
+        let frac_start = p.pos
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if p.pos == frac_start {
+            fail JevError.Config { message: "invalid fractional number in jev request JSON" }
+        }
+    }
+    if p.pos < p.len && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < p.len && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos += 1u64
+        }
+        let exp_start = p.pos
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if p.pos == exp_start {
+            fail JevError.Config { message: "invalid exponent in jev request JSON" }
+        }
+    }
+    let tok: view str = p.src[start..p.pos]
+    if is_float {
+        let f = std.num.parse_f64(tok) catch {
+            _ => fail JevError.Config { message: "invalid float in jev request JSON" }
+        }
+        if !is_finite_f64(f) {
+            fail JevError.Config { message: "jev request contains non-finite number" }
+        }
+        return OrdJson.Float(f)
+    }
+    let parsed_i64: Option<i64> = try std.num.parse_i64(tok)
+    match parsed_i64 {
+        .Some(n) => OrdJson.Int(n),
+        .None => {
+            let f = std.num.parse_f64(tok) catch {
+                _ => fail JevError.Config { message: "invalid integer in jev request JSON" }
+            }
+            if !is_finite_f64(f) {
+                fail JevError.Config { message: "jev request contains non-finite number" }
+            }
+            OrdJson.Float(f)
+        },
+    }
+}
+
+priv fn ord_parse_value(mut p: OrdParser, depth: u64) -> OrdJson fails { JevError } {
+    if depth > MAX_JSON_DEPTH {
+        fail JevError.Config { message: "jev request nesting depth exceeds 64" }
+    }
+    ord_skip_ws(mut p)
+    if p.pos >= p.len {
+        fail JevError.Config { message: "unexpected end of jev request JSON" }
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34u8 {
+        let s = ord_parse_string(mut p)?
+        return OrdJson.Str(move s)
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let pairs: Vec<OrdPair> = []
+        ord_skip_ws(mut p)
+        if p.pos < p.len && p.src.byte(p.pos) == 125u8 {
+            p.pos += 1u64
+            return OrdJson.Obj(move pairs)
+        }
+        while true {
+            ord_skip_ws(mut p)
+            let k = ord_parse_string(mut p)?
+            ord_skip_ws(mut p)
+            if p.pos >= p.len || p.src.byte(p.pos) != 58u8 {
+                fail JevError.Config { message: "expected ':' in jev request JSON object" }
+            }
+            p.pos += 1u64
+            let v = ord_parse_value(mut p, depth + 1u64)?
+            pairs.push(OrdPair { key: move k, val: move v })
+            ord_skip_ws(mut p)
+            if p.pos >= p.len {
+                fail JevError.Config { message: "unterminated object in jev request JSON" }
+            }
+            let sep = p.src.byte(p.pos)
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 125u8 {
+                p.pos += 1u64
+                return OrdJson.Obj(move pairs)
+            } else {
+                fail JevError.Config { message: "expected ',' or '}' in jev request JSON object" }
+            }
+        }
+        return OrdJson.Obj(move pairs)
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let arr: Vec<OrdJson> = []
+        ord_skip_ws(mut p)
+        if p.pos < p.len && p.src.byte(p.pos) == 93u8 {
+            p.pos += 1u64
+            return OrdJson.Arr(move arr)
+        }
+        while true {
+            let v = ord_parse_value(mut p, depth + 1u64)?
+            arr.push(move v)
+            ord_skip_ws(mut p)
+            if p.pos >= p.len {
+                fail JevError.Config { message: "unterminated array in jev request JSON" }
+            }
+            let sep = p.src.byte(p.pos)
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 93u8 {
+                p.pos += 1u64
+                return OrdJson.Arr(move arr)
+            } else {
+                fail JevError.Config { message: "expected ',' or ']' in jev request JSON array" }
+            }
+        }
+        return OrdJson.Arr(move arr)
+    }
+    if b == 116u8 {
+        if p.pos + 4u64 <= p.len && p.src.byte(p.pos + 1u64) == 114u8 && p.src.byte(p.pos + 2u64) == 117u8 && p.src.byte(p.pos + 3u64) == 101u8 {
+            p.pos += 4u64
+            return OrdJson.Bool(true)
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 102u8 {
+        if p.pos + 5u64 <= p.len && p.src.byte(p.pos + 1u64) == 97u8 && p.src.byte(p.pos + 2u64) == 108u8 && p.src.byte(p.pos + 3u64) == 115u8 && p.src.byte(p.pos + 4u64) == 101u8 {
+            p.pos += 5u64
+            return OrdJson.Bool(false)
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 110u8 {
+        if p.pos + 4u64 <= p.len && p.src.byte(p.pos + 1u64) == 117u8 && p.src.byte(p.pos + 2u64) == 108u8 && p.src.byte(p.pos + 3u64) == 108u8 {
+            p.pos += 4u64
+            return OrdJson.Null
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return ord_parse_number(mut p)?
+    }
+    fail JevError.Config { message: "unexpected token in jev request JSON" }
+}
+
+priv fn parse_ord_json(raw: str) -> OrdJson fails { JevError } {
+    if has_utf8_bom(raw) {
+        fail JevError.Config { message: "jev request JSON must not start with UTF-8 BOM" }
+    }
+    let p = OrdParser { src: raw.clone(), pos: 0u64, len: raw.len() }
+    let val = ord_parse_value(mut p, 0u64)?
+    ord_skip_ws(mut p)
+    if p.pos != p.len {
+        fail JevError.Config { message: "trailing data in jev request JSON" }
+    }
+    val
+}
+
+priv fn ord_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn ord_write_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(ord_hex_lower((b >> 4u8) & 0x0Fu8))
+            out.push_byte(ord_hex_lower(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn write_ord_json(mut out: std.bytes.Bytes, val: OrdJson) {
+    match val {
+        OrdJson.Null => out.push_str("null"),
+        OrdJson.Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        },
+        OrdJson.Int(n) => out.push_i64(n),
+        OrdJson.Float(f) => out.push_str(std.text.show(f)),
+        OrdJson.Str(s) => ord_write_json_str(mut out, s),
+        OrdJson.Arr(xs) => {
+            out.push_byte(91u8)
+            for i in 0u64..xs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                write_ord_json(mut out, xs[i])
+            }
+            out.push_byte(93u8)
+        },
+        OrdJson.Obj(pairs) => {
+            out.push_byte(123u8)
+            for i in 0u64..pairs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                ord_write_json_str(mut out, pairs[i].key)
+                out.push_byte(58u8)
+                write_ord_json(mut out, pairs[i].val)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+priv fn ord_json_to_str(val: OrdJson) -> str {
+    let out = std.bytes.Bytes.new()
+    write_ord_json(mut out, val)
+    out.to_str() ?? ""
+}
+
+priv fn ord_obj_find(pairs: Vec<OrdPair>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn validate_questions_and_extract_specs(
+    qpairs: Vec<OrdPair>,
+) -> Vec<QuestionSpec> fails { JevError } {
+    if qpairs.is_empty() {
+        fail JevError.Config { message: "jev request 'questions' must be a non-empty JSON object" }
+    }
+    let specs: Vec<QuestionSpec> = []
+    for pair in qpairs {
+        let qid = pair.key
+        match pair.val {
+            OrdJson.Obj(qbody) => {
+                let qtype: str = ""
+                let choice_keys: Vec<str> = []
+                if ord_obj_find(qbody, "type") is .Some(tidx) {
+                    match qbody[tidx].val {
+                        OrdJson.Str(t) => {
+                            if t != "noul" && t != "choice" && t != "score" && t != "box" {
+                                fail JevError.Config { message: "question '$qid' has unsupported type: $t" }
+                            }
+                            qtype = t.clone()
+                            if t == "choice" {
+                                if ord_obj_find(qbody, "criteria") is .Some(cidx) {
+                                    match qbody[cidx].val {
+                                        OrdJson.Obj(cm) => {
+                                            if cm.is_empty() {
+                                                fail JevError.Config { message: "question '$qid' choice criteria must be non-empty" }
+                                            }
+                                            for cp in cm {
+                                                choice_keys.push(cp.key.clone())
+                                            }
+                                        },
+                                        OrdJson.Arr(ca) => {
+                                            if ca.is_empty() {
+                                                fail JevError.Config { message: "question '$qid' choice criteria must be non-empty" }
+                                            }
+                                            for item in ca {
+                                                if item is OrdJson.Str(cs) {
+                                                    choice_keys.push(cs.clone())
+                                                }
+                                            }
+                                        },
+                                        _ => fail JevError.Config { message: "question '$qid' choice criteria must be a mapping or array" },
+                                    }
+                                }
+                            }
+                        },
+                        _ => fail JevError.Config { message: "question '$qid' type must be a string" },
+                    }
+                }
+                specs.push(QuestionSpec {
+                    qid: qid.clone(),
+                    qtype: move qtype,
+                    choice_keys: move choice_keys,
+                })
+            },
+            _ => fail JevError.Config { message: "question '$qid' must be a JSON object" },
+        }
+    }
+    specs
+}
+
+priv fn build_systemone_request_ord(
+    model: str,
+    prompt: str,
+    state_json: str,
+    questions_json: str,
+) -> (OrdJson, Vec<QuestionSpec>) fails { JevError } {
+    if has_utf8_bom(state_json) {
+        fail JevError.Config { message: "jev request state_json must not start with UTF-8 BOM" }
+    }
+    if has_utf8_bom(questions_json) {
+        fail JevError.Config { message: "jev request questions_json must not start with UTF-8 BOM" }
+    }
+    if has_utf8_bom(prompt) {
+        fail JevError.Config { message: "jev request prompt must not start with UTF-8 BOM" }
+    }
+    let clean_prompt = prompt.trim()
+    let clean_state = state_json.trim()
+    let clean_questions = questions_json.trim()
+
+    if clean_prompt.is_empty() && clean_state.is_empty() && clean_questions.is_empty() {
+        fail JevError.Config { message: "jev request requires --prompt or --state-json/--questions-json" }
+    }
+
+    let state_val = if !clean_state.is_empty() {
+        let parsed_s = parse_ord_json(clean_state)?
+        match parsed_s {
+            OrdJson.Obj(_) => move parsed_s,
+            _ => fail JevError.Config { message: "state_json must be a JSON object" },
+        }
+    } else {
+        let spairs: Vec<OrdPair> = []
+        if !clean_prompt.is_empty() {
+            spairs.push(OrdPair { key: "prompt", val: OrdJson.Str(clean_prompt.clone()) })
+        }
+        OrdJson.Obj(move spairs)
+    }
+
+    let (questions_val, specs) = if !clean_questions.is_empty() {
+        let parsed_q = parse_ord_json(clean_questions)?
+        match parsed_q {
+            OrdJson.Obj(qm) => {
+                let extracted = validate_questions_and_extract_specs(qm)?
+                (OrdJson.Obj(move qm), move extracted)
+            },
+            _ => fail JevError.Config { message: "questions_json must be a JSON object" },
+        }
+    } else if !clean_prompt.is_empty() {
+        let q0: Vec<OrdPair> = [
+            OrdPair { key: "type", val: OrdJson.Str("noul") },
+            OrdPair { key: "criteria", val: OrdJson.Str(clean_prompt.clone()) },
+        ]
+        let qm: Vec<OrdPair> = [
+            OrdPair { key: "q_0", val: OrdJson.Obj(move q0) },
+        ]
+        let extracted: Vec<QuestionSpec> = [
+            QuestionSpec { qid: "q_0", qtype: "noul", choice_keys: [] },
+        ]
+        (OrdJson.Obj(move qm), move extracted)
+    } else {
+        fail JevError.Config { message: "jev request requires --questions-json or --prompt" }
+    }
+
+    let root_pairs: Vec<OrdPair> = [
+        OrdPair { key: "model", val: OrdJson.Str(model.clone()) },
+        OrdPair { key: "state", val: move state_val },
+        OrdPair { key: "questions", val: move questions_val },
+    ]
+    (OrdJson.Obj(move root_pairs), move specs)
+}
+
+pub fn make_systemone_request_json(
+    model: str,
+    prompt: str,
+    state_json: str,
+    questions_json: str,
+) -> str fails { JevError } {
+    let (root, _specs) = build_systemone_request_ord(model, prompt, state_json, questions_json)?
+    let encoded = ord_json_to_str(root)
+    if has_utf8_bom(encoded) {
+        fail JevError.Config { message: "serialized jev request must not start with UTF-8 BOM" }
+    }
+    if encoded.len() > MAX_REQUEST_BODY_BYTES {
+        fail JevError.Config { message: "serialized jev request exceeds 32 MiB limit" }
+    }
+    encoded
+}
+
+pub struct JevAskRequest {
+    pub prompt: str,
+    pub state_json: str,
+    pub questions_json: str,
+    pub requested_model: str,
+    pub base_url: str,
+    pub api_key: str,
+    pub timeout_secs: u64,
+    pub max_retries: u64,
+}
+
+priv struct ReceiptFields {
+    requested_model: str,
+    answered_model: str,
+    endpoint_url: str,
+    status: str,
+    latency_ms: u64,
+    attempts: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    error_summary: str,
+}
+
+priv fn make_receipt(f: ReceiptFields) -> JevReceipt {
+    JevReceipt {
+        schema_version: JEV_RECEIPT_SCHEMA_VERSION,
+        provider: JEV_PROVIDER,
+        hosted: true,
+        requested_model: f.requested_model.clone(),
+        answered_model: f.answered_model.clone(),
+        endpoint_url: f.endpoint_url.clone(),
+        status: f.status.clone(),
+        latency_ms: f.latency_ms,
+        attempts: f.attempts,
+        input_tokens: f.input_tokens,
+        output_tokens: f.output_tokens,
+        cost_usd_est: estimate_hosted_jev_cost_usd(f.input_tokens, f.output_tokens),
+        pricing_basis: HOSTED_JEV_PRICING_BASIS,
+        error_summary: f.error_summary.clone(),
+    }
+}
+
+priv fn compute_latency_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn compute_retry_delay_ms(attempt_index: u64, retry_after_ms: Option<u64>) -> u64 {
+    let exp_ms = backoff_delay_ms(attempt_index)
+    match retry_after_ms {
+        .Some(ra) => {
+            let bounded = if ra > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ra }
+            if bounded > exp_ms { bounded } else { exp_ms }
+        },
+        .None => exp_ms,
+    }
+}
+
+pub fn ask_jev_detailed(
+    req_in: JevAskRequest,
+) -> Result<JevAskResult, JevFailure> needs { ExternalHttps, std.sys.Clock, std.sys.Random } {
+    let start_ns = std.sys.Clock.now()
+    let eff_model = if req_in.requested_model.trim().is_empty() {
+        DEFAULT_MODEL
+    } else {
+        req_in.requested_model.trim()
+    }
+    let endpoint = normalize_jev_endpoint(req_in.base_url)
+
+    let url_res: Result<(), JevError> = try validate_jev_endpoint_url(endpoint)
+    if url_res is .Err(ue) {
+        let safe_msg = redact_secrets(jev_error_message(ue), req_in.api_key)
+        let lat = compute_latency_ms(start_ns, std.sys.Clock.now())
+        let r = make_receipt(ReceiptFields {
+            requested_model: eff_model.clone(),
+            answered_model: "",
+            endpoint_url: endpoint.clone(),
+            status: "error",
+            latency_ms: lat,
+            attempts: 0u64,
+            input_tokens: 0u64,
+            output_tokens: 0u64,
+            error_summary: safe_msg.clone(),
+        })
+        return .Err(JevFailure { error: JevError.Config { message: move safe_msg }, receipt: move r })
+    }
+    if has_ctrl_bytes(req_in.api_key) {
+        let msg = "API key must not contain control characters"
+        let lat = compute_latency_ms(start_ns, std.sys.Clock.now())
+        let r = make_receipt(ReceiptFields {
+            requested_model: eff_model.clone(),
+            answered_model: "",
+            endpoint_url: endpoint.clone(),
+            status: "error",
+            latency_ms: lat,
+            attempts: 0u64,
+            input_tokens: 0u64,
+            output_tokens: 0u64,
+            error_summary: msg.clone(),
+        })
+        return .Err(JevFailure { error: JevError.Config { message: move msg }, receipt: move r })
+    }
+
+    let req_ord_res: Result<(OrdJson, Vec<QuestionSpec>), JevError> = try build_systemone_request_ord(
+        eff_model,
+        req_in.prompt,
+        req_in.state_json,
+        req_in.questions_json,
+    )
+    let (req_ord, expected_questions) = match req_ord_res {
+        .Ok(pair) => move pair,
+        .Err(pe) => {
+            let safe_msg = redact_secrets(jev_error_message(pe), req_in.api_key)
+            let lat = compute_latency_ms(start_ns, std.sys.Clock.now())
+            let r = make_receipt(ReceiptFields {
+                requested_model: eff_model.clone(),
+                answered_model: "",
+                endpoint_url: endpoint.clone(),
+                status: "error",
+                latency_ms: lat,
+                attempts: 0u64,
+                input_tokens: 0u64,
+                output_tokens: 0u64,
+                error_summary: safe_msg.clone(),
+            })
+            return .Err(JevFailure { error: JevError.Config { message: move safe_msg }, receipt: move r })
+        },
+    }
+    let req_json = ord_json_to_str(req_ord)
+    if has_utf8_bom(req_json) || req_json.len() > MAX_REQUEST_BODY_BYTES {
+        let msg = "serialized jev request violates hygiene or 32 MiB size limit"
+        let lat = compute_latency_ms(start_ns, std.sys.Clock.now())
+        let r = make_receipt(ReceiptFields {
+            requested_model: eff_model.clone(),
+            answered_model: "",
+            endpoint_url: endpoint.clone(),
+            status: "error",
+            latency_ms: lat,
+            attempts: 0u64,
+            input_tokens: 0u64,
+            output_tokens: 0u64,
+            error_summary: msg.clone(),
+        })
+        return .Err(JevFailure { error: JevError.Config { message: move msg }, receipt: move r })
+    }
+
+    let eff_timeout = clamp_timeout_secs(req_in.timeout_secs)
+    let total_attempts = req_in.max_retries + 1u64
+    let executed_attempts: u64 = 0u64
+
+    let attempt: u64 = 0u64
+    while attempt < total_attempts {
+        executed_attempts += 1u64
+        let req = HttpsPostRequest {
+            endpoint_url: endpoint.clone(),
+            json_body: req_json.clone(),
+            api_key: req_in.api_key.clone(),
+            timeout_secs: eff_timeout,
+        }
+        let resp_res: Result<HttpsPostResponse, JevError> = try ExternalHttps.post_json(req)
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status_code >= 200u16 && resp.status_code < 300u16 {
+                    let parsed_res: Result<(str, str, u64, u64), JevError> =
+                        try parse_and_validate_systemone_response_for_questions(resp.body, expected_questions)
+                    match parsed_res {
+                        .Ok((answered_model, answer, in_toks, out_toks)) => {
+                            let latency_ms = compute_latency_ms(start_ns, std.sys.Clock.now())
+                            let receipt = make_receipt(ReceiptFields {
+                                requested_model: eff_model.clone(),
+                                answered_model: move answered_model,
+                                endpoint_url: endpoint.clone(),
+                                status: "ok",
+                                latency_ms: latency_ms,
+                                attempts: executed_attempts,
+                                input_tokens: in_toks,
+                                output_tokens: out_toks,
+                                error_summary: "",
+                            })
+                            return .Ok(JevAskResult {
+                                answer: move answer,
+                                raw_body: resp.body.clone(),
+                                receipt: move receipt,
+                            })
+                        },
+                        .Err(pe) => {
+                            let safe_msg = redact_secrets(jev_error_message(pe), req_in.api_key)
+                            let latency_ms = compute_latency_ms(start_ns, std.sys.Clock.now())
+                            let receipt = make_receipt(ReceiptFields {
+                                requested_model: eff_model.clone(),
+                                answered_model: "",
+                                endpoint_url: endpoint.clone(),
+                                status: "error",
+                                latency_ms: latency_ms,
+                                attempts: executed_attempts,
+                                input_tokens: 0u64,
+                                output_tokens: 0u64,
+                                error_summary: safe_msg.clone(),
+                            })
+                            return .Err(JevFailure {
+                                error: JevError.Parse { message: move safe_msg },
+                                receipt: move receipt,
+                            })
+                        },
+                    }
+                }
+                let raw_err = if !resp.stderr_summary.is_empty() {
+                    resp.stderr_summary.clone()
+                } else {
+                    "HTTP ${std.text.show(resp.status_code)}"
+                }
+                let safe_err = redact_secrets(raw_err, req_in.api_key)
+                if is_retryable_status(resp.status_code) && attempt + 1u64 < total_attempts {
+                    let delay_ms = compute_retry_delay_ms(attempt, resp.retry_after_ms)
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+                    attempt += 1u64
+                    continue
+                }
+                let latency_ms = compute_latency_ms(start_ns, std.sys.Clock.now())
+                let receipt = make_receipt(ReceiptFields {
+                    requested_model: eff_model.clone(),
+                    answered_model: "",
+                    endpoint_url: endpoint.clone(),
+                    status: "error",
+                    latency_ms: latency_ms,
+                    attempts: executed_attempts,
+                    input_tokens: 0u64,
+                    output_tokens: 0u64,
+                    error_summary: safe_err.clone(),
+                })
+                return .Err(JevFailure {
+                    error: JevError.Http {
+                        status_code: resp.status_code,
+                        message: move safe_err,
+                    },
+                    receipt: move receipt,
+                })
+            },
+            .Err(err) => {
+                let safe_msg = redact_secrets(jev_error_message(err), req_in.api_key)
+                let code = match err {
+                    JevError.Transport { status_code, message: _ } => status_code,
+                    JevError.Http { status_code, message: _ } => status_code,
+                    _ => 0u16,
+                }
+                let is_retryable_err = match err {
+                    JevError.Transport { status_code: _, message: _ } => code == 0u16 || is_retryable_status(code),
+                    JevError.Http { status_code, message: _ } => is_retryable_status(status_code),
+                    _ => false,
+                }
+                if is_retryable_err && attempt + 1u64 < total_attempts {
+                    let delay_ms = backoff_delay_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+                    attempt += 1u64
+                    continue
+                }
+                let latency_ms = compute_latency_ms(start_ns, std.sys.Clock.now())
+                let receipt = make_receipt(ReceiptFields {
+                    requested_model: eff_model.clone(),
+                    answered_model: "",
+                    endpoint_url: endpoint.clone(),
+                    status: "error",
+                    latency_ms: latency_ms,
+                    attempts: executed_attempts,
+                    input_tokens: 0u64,
+                    output_tokens: 0u64,
+                    error_summary: safe_msg.clone(),
+                })
+                let mapped_err = match err {
+                    JevError.Config { message: _ } => JevError.Config { message: move safe_msg },
+                    JevError.Parse { message: _ } => JevError.Parse { message: move safe_msg },
+                    JevError.Io { message: _ } => JevError.Io { message: move safe_msg },
+                    JevError.Http { status_code, message: _ } => JevError.Http { status_code: status_code, message: move safe_msg },
+                    JevError.Transport { status_code, message: _ } => JevError.Transport { status_code: status_code, message: move safe_msg },
+                }
+                return .Err(JevFailure { error: move mapped_err, receipt: move receipt })
+            },
+        }
+    }
+
+    let latency_ms = compute_latency_ms(start_ns, std.sys.Clock.now())
+    let msg = "jev request exhausted retries"
+    let receipt = make_receipt(ReceiptFields {
+        requested_model: eff_model.clone(),
+        answered_model: "",
+        endpoint_url: endpoint.clone(),
+        status: "error",
+        latency_ms: latency_ms,
+        attempts: executed_attempts,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        error_summary: msg.clone(),
+    })
+    .Err(JevFailure {
+        error: JevError.Transport { status_code: 0u16, message: move msg },
+        receipt: move receipt,
+    })
+}
+
+pub fn ask_jev(
+    req_in: JevAskRequest,
+) -> JevAskResult needs { ExternalHttps, std.sys.Clock, std.sys.Random } fails { JevError } {
+    match ask_jev_detailed(req_in) {
+        .Ok(res) => move res,
+        .Err(failure) => fail failure.error,
+    }
+}
+
+// ============================================================================
+// 7. CLI Subcommand Handler (`jev status|ask|health`)
+// ============================================================================
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn build_status_json(
+    endpoint_url: str,
+    model: str,
+    api_key_configured: bool,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(JEV_PROVIDER))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("model", bus_comms.envelope.JsonVal.Str(model.clone()))
+    m.insert("endpoint_url", bus_comms.envelope.JsonVal.Str(endpoint_url.clone()))
+    m.insert("api_key_configured", bus_comms.envelope.JsonVal.Bool(api_key_configured))
+    m.insert("pricing_basis", bus_comms.envelope.JsonVal.Str(HOSTED_JEV_PRICING_BASIS))
+    m.insert("input_usd_per_1m", bus_comms.envelope.JsonVal.Float(TYPESAFE_STD_2027_INPUT_USD_PER_1M))
+    m.insert("output_usd_per_1m", bus_comms.envelope.JsonVal.Float(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M))
+    m.insert("transport", bus_comms.envelope.JsonVal.Str("os_curl_stdin_config"))
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move m))
+}
+
+priv fn build_dry_run_json(
+    receipt: JevReceipt,
+    argv: Vec<str>,
+    api_key_configured: bool,
+    planned_payload_json: str,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"api_key_configured\":")
+    if api_key_configured { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"curl_argv\":")
+    let argv_vals: Vec<bus_comms.envelope.JsonVal> = []
+    for a in argv {
+        argv_vals.push(bus_comms.envelope.JsonVal.Str(a.clone()))
+    }
+    out.push_str(bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Arr(move argv_vals)))
+    out.push_str(",\"dry_run\":true,\"endpoint_url\":")
+    ord_write_json_str(mut out, receipt.endpoint_url)
+    out.push_str(",\"hosted\":true,\"ok\":true,\"planned_headers\":")
+    let hdrs: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    hdrs.insert("Content-Type", bus_comms.envelope.JsonVal.Str("application/json"))
+    if api_key_configured {
+        hdrs.insert("Authorization", bus_comms.envelope.JsonVal.Str("Bearer [REDACTED]"))
+    }
+    out.push_str(bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move hdrs)))
+    out.push_str(",\"planned_payload\":")
+    out.push_str(planned_payload_json)
+    out.push_str(",\"provider\":")
+    ord_write_json_str(mut out, JEV_PROVIDER)
+    out.push_str(",\"receipt\":")
+    out.push_str(jev_receipt_to_json(receipt)?)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+priv fn build_live_result_json(
+    res: JevAskResult,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(JEV_PROVIDER))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(true))
+    let parsed_ans: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(res.answer)
+    match parsed_ans {
+        .Some(av) => m.insert("answers", move av),
+        .None => m.insert("answers", bus_comms.envelope.JsonVal.Str(res.answer.clone())),
+    }
+    let rv = jev_receipt_to_json_val(res.receipt)?
+    m.insert("receipt", move rv)
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move m))
+}
+
+pub fn cmd_jev_with_https(
+    args: Vec<str>,
+) -> u8 needs { ExternalHttps, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let idx: u64 = 0u64
+    if !args.is_empty() && args[0u64] == "jev" {
+        idx = 1u64
+    }
+    if idx >= args.len() {
+        std.sys.Stdio.eprintln("usage: jev <status|ask|health> [options]")
+        return 2u8
+    }
+    let sub = args[idx]
+
+    if sub == "status" || sub == "health" {
+        let base_override: str = ""
+        let model: str = DEFAULT_MODEL
+        let as_json: bool = sub == "health"
+        let i = idx + 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" {
+                as_json = true
+                i += 1u64
+            } else if a == "--base-url" && i + 1u64 < args.len() {
+                base_override = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--model" && i + 1u64 < args.len() {
+                model = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let endpoint = normalize_jev_endpoint(resolve_base_url(base_override))
+        let key_configured = !resolve_api_key().is_empty()
+        if as_json {
+            let out_opt: Option<str> = try build_status_json(endpoint, model, key_configured)
+            match out_opt {
+                .Some(out) => {
+                    write_stdout_line(out)
+                    return 0u8
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("failed to encode jev status json")
+                    return 1u8
+                },
+            }
+        }
+        let configured_str = if key_configured { "true" } else { "false" }
+        write_stdout_line("provider=$JEV_PROVIDER hosted=true model=$model endpoint=$endpoint api_key_configured=$configured_str")
+        return 0u8
+    }
+
+    if sub == "ask" {
+        let prompt: str = ""
+        let state_json: str = ""
+        let questions_json: str = ""
+        let model: str = DEFAULT_MODEL
+        let base_override: str = ""
+        let ops_dir: str = ".ops"
+        let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
+        let dry_run: bool = true
+        let as_json: bool = false
+
+        let i = idx + 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--prompt" && i + 1u64 < args.len() {
+                prompt = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--state-json" && i + 1u64 < args.len() {
+                state_json = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--questions-json" && i + 1u64 < args.len() {
+                questions_json = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--model" && i + 1u64 < args.len() {
+                model = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--base-url" && i + 1u64 < args.len() {
+                base_override = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--ops-dir" && i + 1u64 < args.len() {
+                ops_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--timeout" && i + 1u64 < args.len() {
+                let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+                if parsed is .Some(v) {
+                    timeout_secs = clamp_timeout_secs(v)
+                }
+                i += 2u64
+            } else if a == "--dry-run" {
+                dry_run = true
+                i += 1u64
+            } else if a == "--live" || a == "--no-dry-run" {
+                dry_run = false
+                i += 1u64
+            } else if a == "--json" {
+                as_json = true
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+
+        if prompt.trim().is_empty() && state_json.trim().is_empty() && questions_json.trim().is_empty() {
+            std.sys.Stdio.eprintln("usage: jev ask (--prompt <TEXT> | --state-json <JSON> --questions-json <JSON>) [--model jev-1.16.0] [--base-url URL] [--ops-dir DIR] [--timeout SEC] [--dry-run|--live] [--json]")
+            return 2u8
+        }
+
+        let endpoint = normalize_jev_endpoint(resolve_base_url(base_override))
+        let url_check: Result<(), JevError> = try validate_jev_endpoint_url(endpoint)
+        if url_check is .Err(ue) {
+            std.sys.Stdio.eprintln("invalid jev endpoint: ${jev_error_message(ue)}")
+            return 2u8
+        }
+
+        let api_key = resolve_api_key()
+        let key_configured = !api_key.is_empty()
+
+        let planned_res: Result<(OrdJson, Vec<QuestionSpec>), JevError> =
+            try build_systemone_request_ord(model, prompt, state_json, questions_json)
+        let (planned_ord, _planned_specs) = match planned_res {
+            .Ok(pair) => move pair,
+            .Err(pe) => {
+                let safe_msg = redact_secrets(jev_error_message(pe), api_key)
+                std.sys.Stdio.eprintln("invalid jev payload: $safe_msg")
+                return 2u8
+            },
+        }
+        let encoded_check = ord_json_to_str(planned_ord)
+        if encoded_check.len() > MAX_REQUEST_BODY_BYTES {
+            std.sys.Stdio.eprintln("invalid jev payload: serialized request exceeds 32 MiB limit")
+            return 2u8
+        }
+
+        if dry_run {
+            let receipt = make_receipt(ReceiptFields {
+                requested_model: model.clone(),
+                answered_model: "",
+                endpoint_url: endpoint.clone(),
+                status: "dry_run",
+                latency_ms: 0u64,
+                attempts: 0u64,
+                input_tokens: 0u64,
+                output_tokens: 0u64,
+                error_summary: "",
+            })
+            let argv = build_curl_argv(timeout_secs)
+            let out_opt: Option<str> = try build_dry_run_json(receipt, argv, key_configured, encoded_check)
+            match out_opt {
+                .Some(out) => {
+                    write_stdout_line(out)
+                    return 0u8
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("failed to encode jev dry-run json")
+                    return 1u8
+                },
+            }
+        }
+
+        if !key_configured {
+            std.sys.Stdio.eprintln("missing JEV_API_KEY for live hosted jev-1.16.0 call")
+            return 1u8
+        }
+
+        let ask_req = JevAskRequest {
+            prompt: prompt.clone(),
+            state_json: state_json.clone(),
+            questions_json: questions_json.clone(),
+            requested_model: model.clone(),
+            base_url: endpoint.clone(),
+            api_key: api_key.clone(),
+            timeout_secs: timeout_secs,
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+        let ask_res = ask_jev_detailed(ask_req)
+        match ask_res {
+            .Ok(res) => {
+                let append_res: Result<(), JevError> = try append_jev_receipt(ops_dir, res.receipt)
+                if append_res is .Err(ae) {
+                    std.sys.Stdio.eprintln("warning: ${jev_error_message(ae)}")
+                }
+                if as_json {
+                    let r_opt: Option<str> = try build_live_result_json(res)
+                    match r_opt {
+                        .Some(rjson) => write_stdout_line(rjson),
+                        .None => write_stdout_line(res.answer),
+                    }
+                } else {
+                    write_stdout_line(res.answer)
+                }
+                return 0u8
+            },
+            .Err(failure) => {
+                let safe_msg = redact_secrets(jev_error_message(failure.error), api_key)
+                let append_res: Result<(), JevError> = try append_jev_receipt(ops_dir, failure.receipt)
+                if append_res is .Err(ae) {
+                    std.sys.Stdio.eprintln("warning: ${jev_error_message(ae)}")
+                }
+                std.sys.Stdio.eprintln("jev ask failed: $safe_msg")
+                return 1u8
+            },
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown jev subcommand: $sub")
+    2u8
+}
+
+pub fn cmd_jev(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    provide { ExternalHttps.OsCurl } {
+        cmd_jev_with_https(args)
+    }
+}
+
+// ============================================================================
+// 8. Inline Unit Tests (Contract-Validating ExternalHttps & Env Layers)
+// ============================================================================
+
+priv layer ContractValidatingHttps(
+    expected_api_key: str,
+    codes: Vec<u16>,
+    bodies: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        // 1. Assert exact /v1/systemone endpoint contract (NEVER /v1/ask)
+        if !req.endpoint_url.ends_with("/v1/systemone") || req.endpoint_url.contains("/v1/ask") {
+            fail JevError.Config { message: "contract violation: endpoint must end with /v1/systemone" }
+        }
+        // 2. Assert Authorization key matches expected JEV_API_KEY
+        if req.api_key != expected_api_key || req.api_key.is_empty() {
+            fail JevError.Config { message: "contract violation: missing or mismatched JEV_API_KEY" }
+        }
+        // 3. Parse actual outbound JSON body and assert System-1 wire keys (model, state, questions)
+        if has_utf8_bom(req.json_body) {
+            fail JevError.Config { message: "contract violation: outbound body has UTF-8 BOM" }
+        }
+        let parsed = bus_comms.envelope.parse_json(req.json_body) catch {
+            _ => fail JevError.Config { message: "contract violation: outbound body is not valid JSON" }
+        }
+        match parsed {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                let model_s = bus_comms.envelope.json_get_str(m, "model")
+                if model_s.trim().is_empty() {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing model" }
+                }
+                let .Some(st) = m.get_view_str("state") else {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing state" }
+                }
+                match st {
+                    bus_comms.envelope.JsonVal.Obj(_) => (),
+                    _ => fail JevError.Config { message: "contract violation: outbound state must be object" },
+                }
+                let .Some(qs) = m.get_view_str("questions") else {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing questions" }
+                }
+                match qs {
+                    bus_comms.envelope.JsonVal.Obj(qm) => {
+                        if qm.len() == 0u64 {
+                            fail JevError.Config { message: "contract violation: outbound questions must be non-empty" }
+                        }
+                    },
+                    _ => fail JevError.Config { message: "contract violation: outbound questions must be object" },
+                }
+            },
+            _ => fail JevError.Config { message: "contract violation: outbound body must be JSON object" },
+        }
+
+        // 4. Advance call counter and return configured status/body
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let next = std.text.show(idx + 1u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(next)
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < codes.len() { codes[idx] } else { 500u16 }
+        let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+        HttpsPostResponse {
+            status_code: code,
+            body: move body,
+            stderr_summary: "",
+            retry_after_ms: .None,
+        }
+    }
+}
+
+priv layer ContractValidatingHttpsWithRetryAfter(
+    expected_api_key: str,
+    codes: Vec<u16>,
+    bodies: Vec<str>,
+    retry_after_ms_list: Vec<Option<u64>>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        if !req.endpoint_url.ends_with("/v1/systemone") || req.endpoint_url.contains("/v1/ask") {
+            fail JevError.Config { message: "contract violation: endpoint must end with /v1/systemone" }
+        }
+        if req.api_key != expected_api_key || req.api_key.is_empty() {
+            fail JevError.Config { message: "contract violation: missing or mismatched JEV_API_KEY" }
+        }
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let next = std.text.show(idx + 1u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(next)
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < codes.len() { codes[idx] } else { 500u16 }
+        let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+        let ra: Option<u64> = if idx < retry_after_ms_list.len() { retry_after_ms_list[idx] } else { .None }
+        HttpsPostResponse {
+            status_code: code,
+            body: move body,
+            stderr_summary: "",
+            retry_after_ms: ra,
+        }
+    }
+}
+
+priv layer SteppingClock(clock_path: str, step_ns: u64): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 {
+        let cur: u64 = 1_000_000_000u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(clock_path)
+        if raw_opt is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed is .Some(n) {
+                cur = n
+            }
+        }
+        let next = cur + step_ns
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(next))
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(clock_path, buf.view_of())
+        match wres {
+            .Ok(_) => next,
+            .Err(_) => cur,
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        provide { std.sys.Clock.Fixed } {
+            std.sys.Clock.wall()
+        }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+    fn sleep(d: std.time.Duration) {
+        if d.ns <= 0i64 {
+            return
+        }
+        let cur: u64 = 1_000_000_000u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(clock_path)
+        if raw_opt is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed is .Some(n) {
+                cur = n
+            }
+        }
+        let next = cur + d.ns.to_u64()
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(next))
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(clock_path, buf.view_of())
+        if wres is .Err(e) {
+            let _ = dbg(e.path)
+        }
+    }
+}
+
+priv layer ForbidTransportHttps: ExternalHttps {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let _ = req
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: "transport must NOT be invoked in dry-run or missing-key mode",
+        }
+    }
+}
+
+priv layer MockJevEnv(jev_key: str, sys1_key: str, base_url: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "JEV_API_KEY" && !jev_key.is_empty() {
+            return .Some(jev_key.clone())
+        }
+        if name == "SYSTEMONE_API_KEY" && !sys1_key.is_empty() {
+            return .Some(sys1_key.clone())
+        }
+        if name == "JEV_BASE_URL" && !base_url.is_empty() {
+            return .Some(base_url.clone())
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "JEV_API_KEY" && !jev_key.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(jev_key)))
+        }
+        if name == "SYSTEMONE_API_KEY" && !sys1_key.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(sys1_key)))
+        }
+        if name == "JEV_BASE_URL" && !base_url.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(base_url)))
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        []
+    }
+    fn arg(i: u64) -> Option<str> {
+        let _ = i
+        .None
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let _ = i
+        .None
+    }
+    fn hostname() -> str {
+        "localhost"
+    }
+}
+
+test "normalize_jev_endpoint always targets /v1/systemone" {
+    assert(normalize_jev_endpoint("") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1/ask") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1/systemone") == "https://api.typesafe.ai/v1/systemone")
+}
+
+test "curl argv has no secret and uses stdin config" {
+    let argv = build_curl_argv(45u64)
+    let has_config_stdin: bool = false
+    let has_write_out: bool = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        assert(!a.contains("Bearer"))
+        assert(!a.contains("Authorization"))
+        assert(!a.contains("sk-"))
+        assert(!a.contains("JEV_API_KEY"))
+        if a == "--config" && i + 1u64 < argv.len() && argv[i + 1u64] == "-" {
+            has_config_stdin = true
+        }
+        if a == "--write-out" && i + 1u64 < argv.len() && argv[i + 1u64] == "\n%{http_code}" {
+            has_write_out = true
+        }
+        i += 1u64
+    }
+    assert(has_config_stdin)
+    assert(has_write_out)
+}
+
+test "curl stdin config uses /v1/systemone and escapes headers and payload" {
+    let secret = "test-secret-xyz-123"
+    let body = "{\"model\":\"jev-1.16.0\",\"state\":{\"prompt\":\"line1\\nline2\t\\\"q\\\"\r\nend\"},\"questions\":{\"q_0\":{\"type\":\"noul\",\"criteria\":\"ok\"}}}"
+    let cfg = build_curl_stdin_config("https://api.typesafe.ai/v1/systemone", secret, body)
+    assert(cfg.contains("url = \"https://api.typesafe.ai/v1/systemone\""))
+    assert(cfg.contains("header = \"Content-Type: application/json\""))
+    assert(cfg.contains("header = \"Authorization: Bearer test-secret-xyz-123\""))
+    assert(cfg.contains("data-raw = \""))
+    assert(cfg.contains("\\\"questions\\\""))
+    assert(cfg.contains("\\r\\n"))
+    assert(cfg.contains("\\t"))
+}
+
+test "redact_secrets strips key bearer auth and kv" {
+    let active = "jev_live_super_secret_token_987654"
+    let raw = "err key=jev_live_super_secret_token_987654 Authorization: Bearer abcdef123456\nBearer tok_99999999 api_key=my_other_secret"
+    let cleaned = redact_secrets(raw, active)
+    assert(!cleaned.contains(active))
+    assert(!cleaned.contains("abcdef123456"))
+    assert(!cleaned.contains("tok_99999999"))
+    assert(!cleaned.contains("my_other_secret"))
+    assert(cleaned.contains("[REDACTED"))
+}
+
+test "cost math and receipt jsonl append" {
+    let cost = estimate_hosted_jev_cost_usd(1_000_000u64, 500_000u64)
+    assert(cost > 0.0419 && cost < 0.0421)
+    assert(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M == 0.0)
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = make_receipt(ReceiptFields {
+            requested_model: DEFAULT_MODEL,
+            answered_model: DEFAULT_MODEL,
+            endpoint_url: "https://api.typesafe.ai/v1/systemone",
+            status: "ok",
+            latency_ms: 12u64,
+            attempts: 1u64,
+            input_tokens: 1000u64,
+            output_tokens: 0u64,
+            error_summary: "",
+        })
+        assert(r.hosted)
+        assert(r.provider == "typesafe")
+        let _ = try append_jev_receipt("/tmp/jev_test_ops", r)
+        let _ = try append_jev_receipt("/tmp/jev_test_ops", r)
+        let content = std.sys.Fs.read_text("/tmp/jev_test_ops/jev_receipts.jsonl")?
+        let lines = content.trim().lines()
+        assert(lines.len() == 2u64)
+        assert(lines[0u64].contains("\"hosted\":true"))
+        assert(lines[0u64].contains("\"provider\":\"typesafe\""))
+        assert(lines[0u64].contains("/v1/systemone"))
+    }
+}
+
+test "retry on 429 and 503 then succeed with contract-validated /v1/systemone request and response" {
+    let codes: Vec<u16> = [429u16, 503u16, 200u16]
+    let bodies: Vec<str> = [
+        "{\"error\":\"rate_limited\"}",
+        "{\"error\":\"unavailable\"}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.91}},\"usage\":{\"input_tokens\":1000,\"output_tokens\":10}}",
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_retry_count.txt"
+        let req = JevAskRequest {
+            prompt: "Is this diff safe?",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-test-live-1",
+            timeout_secs: 10u64,
+            max_retries: 2u64,
+        }
+        let res = provide { ContractValidatingHttps("k-test-live-1", codes, bodies, counter_path) } {
+            ask_jev(req)?
+        }
+        assert(res.answer.contains("\"noul\":0.91"))
+        assert(res.receipt.hosted)
+        assert(res.receipt.provider == "typesafe")
+        assert(res.receipt.answered_model == "jev-1.16.0")
+        assert(res.receipt.endpoint_url == "https://api.typesafe.ai/v1/systemone")
+        assert(res.receipt.attempts == 3u64)
+        assert(res.receipt.input_tokens == 1000u64)
+        assert(res.receipt.output_tokens == 10u64)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "3")
+    }
+}
+
+test "reject empty object, empty answers, missing requested qid, and malformed or out-of-range 200 responses" {
+    let bad_bodies: Vec<str> = [
+        "{}",
+        "{\"model\":\"jev-1.16.0\"}",
+        "{\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        "{\"model\":\"\",\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":\"not-obj-or-arr\"}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"other_q\":{\"noul\":0.9}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":null}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":1.5}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":-0.1}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"probabilities\":{\"a\":1.2}}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"score\":-0.01}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"box\":{\"top\":0.8,\"left\":0.1,\"bottom\":0.2,\"right\":0.9}}}}",
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for idx in 0u64..bad_bodies.len() {
+            let counter_path = "/tmp/jev_bad_resp_${std.text.show(idx)}.txt"
+            let req = JevAskRequest {
+                prompt: "check response validation",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-test-val",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            }
+            let res: Result<JevAskResult, JevError> =
+                provide { ContractValidatingHttps("k-test-val", [200u16], [bad_bodies[idx].clone()], counter_path) } {
+                    try ask_jev(req)
+                }
+            let is_parse_err = match res {
+                .Err(JevError.Parse { message: _ }) => true,
+                _ => false,
+            }
+            assert(is_parse_err)
+        }
+
+        // Multi-question request missing one of the requested question IDs MUST fail
+        let req_multi = JevAskRequest {
+            prompt: "",
+            state_json: "{\"diff\":\"+x\"}",
+            questions_json: "{\"q_a\":{\"type\":\"noul\",\"criteria\":\"ok\"},\"q_b\":{\"type\":\"noul\",\"criteria\":\"safe\"}}",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-test-val",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let partial_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_a\":{\"noul\":0.85}}}"
+        let res_multi: Result<JevAskResult, JevError> =
+            provide { ContractValidatingHttps("k-test-val", [200u16], [partial_body], "/tmp/jev_multi_partial.txt") } {
+                try ask_jev(req_multi)
+            }
+        let is_multi_parse_err = match res_multi {
+            .Err(JevError.Parse { message: _ }) => true,
+            _ => false,
+        }
+        assert(is_multi_parse_err)
+    }
+}
+
+test "request hygiene rejects BOM, excessive nesting depth, and invalid question type" {
+    provide { std.sys.Random.Fixed } {
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(0xEFu8)
+        bom_bytes.push_byte(0xBBu8)
+        bom_bytes.push_byte(0xBFu8)
+        bom_bytes.push_str("{\"a\":1}")
+        let bom_str = bom_bytes.to_str()?
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", bom_str, "{\"q\":{\"type\":\"noul\"}}")).is_err())
+
+        let deep = std.bytes.Bytes.new()
+        for _ in 0u64..70u64 {
+            deep.push_str("{\"a\":")
+        }
+        deep.push_str("1")
+        for _ in 0u64..70u64 {
+            deep.push_str("}")
+        }
+        let deep_str = deep.to_str()?
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", deep_str, "{\"q\":{\"type\":\"noul\"}}")).is_err())
+
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", "{\"ok\":true}", "{\"q\":{\"type\":\"bogus\"}}")).is_err())
+    }
+}
+
+test "non-retryable statuses do not retry" {
+    let non_retry: Vec<u16> = [400u16, 401u16, 403u16, 422u16]
+    for code in non_retry {
+        assert(!is_retryable_status(code))
+        let codes: Vec<u16> = [code, 200u16]
+        let bodies: Vec<str> = [
+            "{\"error\":\"bad\"}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        ]
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            let counter_path = "/tmp/jev_nonretry_${std.text.show(code)}.txt"
+            let req = JevAskRequest {
+                prompt: "ping",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-test",
+                timeout_secs: 10u64,
+                max_retries: 2u64,
+            }
+            let res: Result<JevAskResult, JevError> =
+                provide { ContractValidatingHttps("k-test", codes, bodies, counter_path) } {
+                    try ask_jev(req)
+                }
+            assert(res.is_err())
+            let count_raw = std.sys.Fs.read_text(counter_path)?
+            assert(count_raw.trim() == "1")
+        }
+    }
+}
+
+test "parse curl write-out splits status and body" {
+    let (code, body) = parse_curl_write_out("{\"ok\":true}\n200")
+    assert(code == 200u16)
+    assert(body == "{\"ok\":true}")
+
+    let (code2, body2) = parse_curl_write_out("{\"err\":1}\n429\n")
+    assert(code2 == 429u16)
+    assert(body2 == "{\"err\":1}")
+}
+
+test "reject non-https and control-char endpoint or api_key before transport" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bad_urls: Vec<str> = [
+            "http://example.com/v1/systemone",
+            "file:///etc/passwd",
+            "https://api.typesafe.ai/v1/systemone\r\nX-Inject: 1",
+        ]
+        for u in bad_urls {
+            assert((try validate_jev_endpoint_url(u)).is_err())
+        }
+        let req_bad_key = JevAskRequest {
+            prompt: "ping",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "tok\r\nX-Evil: 1",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let res: Result<JevAskResult, JevError> = provide { ForbidTransportHttps } {
+            try ask_jev(req_bad_key)
+        }
+        assert(res.is_err())
+    }
+}
+
+test "resolve_api_key uses JEV_API_KEY only and ignores SYSTEMONE_API_KEY" {
+    provide { MockJevEnv("", "sys1-only-should-be-ignored", "") } {
+        assert(resolve_api_key().is_empty())
+    }
+    provide { MockJevEnv("jev-only-key-42", "sys1-ignored", "") } {
+        assert(resolve_api_key() == "jev-only-key-42")
+    }
+}
+
+test "cmd_jev defaults to dry-run with zero transport calls even when JEV_API_KEY is set, and rejects --live without JEV_API_KEY" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.SystemStdio } {
+        // 1. Default invocation WITHOUT --live stays in dry-run even with JEV_API_KEY set
+        let rc_default = provide { MockJevEnv("jev_secret_never_echo", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask", "--prompt", "triage this", "--json"])
+        }
+        assert(rc_default == 0u8)
+
+        // 2. --live with only SYSTEMONE_API_KEY fails closed with zero transport calls
+        let rc_sys1_only = provide { MockJevEnv("", "sys1_ignored_key", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask", "--prompt", "triage this", "--live"])
+        }
+        assert(rc_sys1_only == 1u8)
+
+        // 3. status / health / missing args
+        let rc_status = provide { MockJevEnv("", "sys1_ignored_key", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "status", "--json"])
+        }
+        assert(rc_status == 0u8)
+
+        let rc_health = provide { MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "health"])
+        }
+        assert(rc_health == 0u8)
+
+        let rc_missing = provide { MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask"])
+        }
+        assert(rc_missing == 2u8)
+    }
+}
+
+priv layer RecordingHttps(capture_path: str, resp_body: str): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(req.json_body)
+        std.sys.Fs.write_atomic(capture_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "capture write failed: ${e.path}" }
+        }
+        HttpsPostResponse {
+            status_code: 200u16,
+            body: resp_body.clone(),
+            stderr_summary: "",
+            retry_after_ms: .None,
+        }
+    }
+}
+
+priv layer CapturingStdio(out_path: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let _ = into
+        0u64
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(out_path)
+        let prev = prev_opt ?? ""
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(prev)
+        buf.push_bytes(bytes)
+        std.sys.Fs.write_atomic(out_path, buf.view_of())?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+    }
+    fn eprintln(s: str) {
+        let _ = s
+    }
+    fn is_tty(fd: i32) -> bool {
+        let _ = fd
+        false
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let _ = into
+        let _ = max_bytes
+        0u64
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(out_path)
+        let prev = prev_opt ?? ""
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(prev)
+        buf.push_bytes(bytes)
+        std.sys.Fs.write_atomic(out_path, buf.view_of())?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+    }
+}
+
+test "cmd_jev --live with JEV_API_KEY hits /v1/systemone, validates response, outputs answers+receipt JSON, and writes honest redacted receipt" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp/jev_live_ops")?
+        let counter_path = "/tmp/jev_live_count.txt"
+        let stdout_path = "/tmp/jev_live_stdout.txt"
+        let live_secret = "jev_live_key_super_secret_888"
+        let resp_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"risk\":{\"probabilities\":{\"low\":0.88,\"high\":0.12}}},\"usage\":{\"input_tokens\":2500,\"output_tokens\":0}}"
+
+        let rc_live = provide {
+            CapturingStdio(stdout_path),
+            MockJevEnv(live_secret, "", ""),
+            ContractValidatingHttps(live_secret, [200u16], [resp_body], counter_path),
+        } {
+            cmd_jev_with_https([
+                "jev", "ask",
+                "--state-json", "{\"diff\":\"+fn ok()\"}",
+                "--questions-json", "{\"risk\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                "--ops-dir", "/tmp/jev_live_ops",
+                "--live",
+                "--json",
+            ])
+        }
+        assert(rc_live == 0u8)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "1")
+
+        let stdout_raw = std.sys.Fs.read_text(stdout_path)?
+        assert(stdout_raw.contains("\"ok\":true"))
+        assert(stdout_raw.contains("\"answers\":{\"risk\":{\"probabilities\":{\"high\":0.12,\"low\":0.88}}}"))
+        assert(stdout_raw.contains("\"receipt\":{"))
+        assert(stdout_raw.contains("\"answered_model\":\"jev-1.16.0\""))
+        assert(stdout_raw.contains("\"status\":\"ok\""))
+        assert(!stdout_raw.contains(live_secret))
+        let parsed_stdout = bus_comms.envelope.parse_json(stdout_raw.trim())?
+        match parsed_stdout {
+            bus_comms.envelope.JsonVal.Obj(sm) => {
+                assert(sm.contains("answers"))
+                assert(sm.contains("receipt"))
+            },
+            _ => assert(false),
+        }
+
+        let ledger = std.sys.Fs.read_text("/tmp/jev_live_ops/jev_receipts.jsonl")?
+        assert(ledger.contains("\"provider\":\"typesafe\""))
+        assert(ledger.contains("\"hosted\":true"))
+        assert(ledger.contains("\"answered_model\":\"jev-1.16.0\""))
+        assert(ledger.contains("\"endpoint_url\":\"https://api.typesafe.ai/v1/systemone\""))
+        assert(ledger.contains("\"status\":\"ok\""))
+        assert(!ledger.contains(live_secret))
+    }
+}
+
+test "P1-10 reject id-only, wrong-type, and invalid choice/score/box answers with failed receipt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        // Exact Astra repro: {"model":"jev-1.16.0","answers":[{"id":"q_0"}]} for a noul question
+        let req_noul = JevAskRequest {
+            prompt: "is this safe?",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-p10-test",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let noul_bad: Vec<str> = [
+            "{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"q_0\"}]}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"id\":\"q_0\"}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"score\":0.8}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":\"yes\"}}",
+        ]
+        for i in 0u64..noul_bad.len() {
+            let cnt = "/tmp/jev_p10_noul_${std.text.show(i)}.txt"
+            let req_i = JevAskRequest {
+                prompt: req_noul.prompt.clone(),
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            }
+            let r = provide { ContractValidatingHttps("k-p10-test", [200u16], [noul_bad[i].clone()], cnt) } {
+                ask_jev_detailed(req_i)
+            }
+            match r {
+                .Err(failure) => {
+                    assert(failure.receipt.status == "error")
+                    assert(failure.receipt.answered_model.is_empty())
+                    let is_parse = match failure.error {
+                        JevError.Parse { message: _ } => true,
+                        _ => false,
+                    }
+                    assert(is_parse)
+                },
+                .Ok(_) => assert(false),
+            }
+        }
+
+        // Valid array-form noul answer MUST succeed
+        let ok_arr_noul = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"q_0\",\"noul\":0.88}]}"], "/tmp/jev_p10_ok_arr.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "is this safe?",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(ok_arr_noul.is_ok())
+
+        // Invalid choice answers (id-only, empty probabilities, unknown option)
+        let choice_bad: Vec<str> = [
+            "{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"pick\"}]}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{}}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"choice\":\"bogus\"}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{\"bogus\":1.0}}}}",
+        ]
+        for i in 0u64..choice_bad.len() {
+            let cnt = "/tmp/jev_p10_choice_${std.text.show(i)}.txt"
+            let r = provide { ContractValidatingHttps("k-p10-test", [200u16], [choice_bad[i].clone()], cnt) } {
+                ask_jev_detailed(JevAskRequest {
+                    prompt: "",
+                    state_json: "{\"x\":1}",
+                    questions_json: "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                    requested_model: DEFAULT_MODEL,
+                    base_url: DEFAULT_BASE_URL,
+                    api_key: "k-p10-test",
+                    timeout_secs: 10u64,
+                    max_retries: 0u64,
+                })
+            }
+            match r {
+                .Err(failure) => assert(failure.receipt.status == "error"),
+                .Ok(_) => assert(false),
+            }
+        }
+
+        // Valid choice answer with matching option string succeeds
+        let ok_choice = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"choice\":\"low\",\"probability\":0.9}}}"], "/tmp/jev_p10_choice_ok.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(ok_choice.is_ok())
+
+        // Invalid score and box answers
+        let score_bad = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":{\"s\":{\"noul\":0.5}}}"], "/tmp/jev_p10_score_bad.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"s\":{\"type\":\"score\",\"criteria\":\"quality\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(score_bad.is_err())
+
+        let box_bad = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"b\"}]}"], "/tmp/jev_p10_box_bad.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"b\":{\"type\":\"box\",\"criteria\":\"target\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(box_bad.is_err())
+    }
+}
+
+test "P1-11 outbound request wire bytes preserve exact caller choice insertion order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let q_za = "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"z_opt\":\"last\",\"m_opt\":\"mid\",\"a_opt\":\"first\"}}}"
+        let q_az = "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"a_opt\":\"first\",\"m_opt\":\"mid\",\"z_opt\":\"last\"}}}"
+
+        // Direct serializer preserves exact choice order
+        let wire_direct_za = make_systemone_request_json(DEFAULT_MODEL, "", "{\"x\":1}", q_za)?
+        let wire_direct_az = make_systemone_request_json(DEFAULT_MODEL, "", "{\"x\":1}", q_az)?
+        assert(wire_direct_za != wire_direct_az)
+        assert(wire_direct_za.find("\"z_opt\"")? < wire_direct_za.find("\"m_opt\"")?)
+        assert(wire_direct_za.find("\"m_opt\"")? < wire_direct_za.find("\"a_opt\"")?)
+        assert(wire_direct_az.find("\"a_opt\"")? < wire_direct_az.find("\"m_opt\"")?)
+        assert(wire_direct_az.find("\"m_opt\"")? < wire_direct_az.find("\"z_opt\"")?)
+
+        // Live wire transport captures exact caller choice order for both orders
+        let cap_za = "/tmp/jev_order_za.json"
+        let cap_az = "/tmp/jev_order_az.json"
+        let resp_ok = "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{\"z_opt\":0.6,\"m_opt\":0.3,\"a_opt\":0.1}}}}"
+
+        let r1: Result<JevAskResult, JevError> = provide { RecordingHttps(cap_za, resp_ok) } {
+            try ask_jev(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: q_za.clone(),
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-order-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r1.is_ok())
+        let r2: Result<JevAskResult, JevError> = provide { RecordingHttps(cap_az, resp_ok) } {
+            try ask_jev(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: q_az.clone(),
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-order-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r2.is_ok())
+
+        let got_za = std.sys.Fs.read_text(cap_za)?
+        let got_az = std.sys.Fs.read_text(cap_az)?
+        assert(got_za != got_az)
+        assert(got_za.find("\"z_opt\"")? < got_za.find("\"m_opt\"")?)
+        assert(got_za.find("\"m_opt\"")? < got_za.find("\"a_opt\"")?)
+        assert(got_az.find("\"a_opt\"")? < got_az.find("\"m_opt\"")?)
+        assert(got_az.find("\"m_opt\"")? < got_az.find("\"z_opt\"")?)
+
+        // Dry-run stdout JSON also preserves exact choice order
+        let dry_out_za = "/tmp/jev_dry_za.json"
+        let rc_dry = provide { CapturingStdio(dry_out_za), MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https([
+                "jev", "ask",
+                "--state-json", "{\"x\":1}",
+                "--questions-json", q_za,
+                "--json",
+            ])
+        }
+        assert(rc_dry == 0u8)
+        let dry_json = std.sys.Fs.read_text(dry_out_za)?
+        assert(dry_json.find("\"z_opt\"")? < dry_json.find("\"m_opt\"")?)
+        assert(dry_json.find("\"m_opt\"")? < dry_json.find("\"a_opt\"")?)
+    }
+}
+
+test "immediate 401 and 403 auth failure records attempts == 1 and actual nonzero latency without retrying" {
+    let auth_codes: Vec<u16> = [401u16, 403u16]
+    for code in auth_codes {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.SystemStdio } {
+            let ops_dir = "/tmp/jev_auth_ops_${std.text.show(code)}"
+            std.sys.Fs.make_dir_all(ops_dir)?
+            let counter_path = "/tmp/jev_auth_cnt_${std.text.show(code)}.txt"
+            let clock_path = "/tmp/jev_auth_clk_${std.text.show(code)}.txt"
+            let secret = "jev_auth_fail_secret_777"
+
+            let rc = provide {
+                SteppingClock(clock_path, 25_000_000u64),
+                MockJevEnv(secret, "", ""),
+                ContractValidatingHttps(secret, [code, 200u16], ["{\"error\":\"unauthorized\"}", "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.9}}}"], counter_path),
+            } {
+                cmd_jev_with_https([
+                    "jev", "ask",
+                    "--prompt", "auth fail test",
+                    "--ops-dir", ops_dir.clone(),
+                    "--live",
+                ])
+            }
+            assert(rc == 1u8)
+            let count_raw = std.sys.Fs.read_text(counter_path)?
+            assert(count_raw.trim() == "1")
+
+            let ledger = std.sys.Fs.read_text(std.path.join(ops_dir, "jev_receipts.jsonl"))?
+            assert(ledger.contains("\"status\":\"error\""))
+            assert(ledger.contains("\"attempts\":1"))
+            assert(!ledger.contains("\"attempts\":3"))
+            assert(ledger.contains("\"latency_ms\":25"))
+            assert(!ledger.contains(secret))
+        }
+    }
+}
+
+priv layer SimulatedCurlHttps(
+    exit_codes: Vec<u8>,
+    stdouts: Vec<str>,
+    stderrs: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(idx + 1u64))
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < exit_codes.len() { exit_codes[idx] } else { 28u8 }
+        let out = if idx < stdouts.len() { stdouts[idx].clone() } else { "" }
+        let err = if idx < stderrs.len() { stderrs[idx].clone() } else { "" }
+        process_curl_output(std.sys.Exit.Code { code: code }, false, out, err, req.api_key, req.timeout_secs)?
+    }
+}
+
+test "P2-11 curl exit 28 after HTTP 200 headers triggers transport retry while exit 22 preserves HTTP error handling" {
+    let secret = "k-p211-secret-999"
+    let truncated_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0\n200"
+    let err_429 = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\n\r\n{\"error\":\"rate_limited\"}\n429"
+    let err_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"boom\"}\n500"
+    let ok_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.92}}}\n200"
+
+    // Direct exit 28 after HTTP 200 MUST return JevError.Transport (NOT Ok / Parse)
+    let r28: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 28 },
+        false,
+        truncated_200,
+        "curl: (28) Operation timed out with secret=$secret",
+        secret,
+        10u64,
+    )
+    match r28 {
+        .Err(JevError.Transport { status_code, message }) => {
+            assert(status_code == 0u16)
+            assert(message.contains("exit 28"))
+            assert(!message.contains(secret))
+        },
+        _ => assert(false),
+    }
+
+    // Exit 22 with HTTP 429 MUST preserve status_code 429 and Retry-After
+    let r429 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_429, "curl: (22) HTTP error 429", secret, 10u64)?
+    assert(r429.status_code == 429u16)
+    assert(r429.retry_after_ms == .Some(3000u64))
+    assert(r429.body == "{\"error\":\"rate_limited\"}")
+
+    // Exit 22 with HTTP 500 MUST preserve status_code 500
+    let r500 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_500, "curl: (22) HTTP error 500", secret, 10u64)?
+    assert(r500.status_code == 500u16)
+
+    // Exit 22 with HTTP 200 MUST fail as transport error (inconsistent status)
+    let r22_200: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 22 },
+        false,
+        ok_200,
+        "curl: (22) unexpected",
+        secret,
+        10u64,
+    )
+    assert(r22_200.is_err())
+
+    // End-to-end retry: exit 28 with HTTP 200 headers retries and succeeds on attempt 2
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_p211_cnt.txt"
+        let res = provide {
+            SimulatedCurlHttps(
+                [28u8, 0u8],
+                [truncated_200, ok_200],
+                ["curl: (28) timeout", ""],
+                counter_path,
+            ),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "p211 retry test",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: secret,
+                timeout_secs: 10u64,
+                max_retries: 1u64,
+            })
+        }
+        match res {
+            .Ok(ok_res) => {
+                assert(ok_res.receipt.status == "ok")
+                assert(ok_res.receipt.attempts == 2u64)
+                assert(ok_res.answer.contains("\"noul\":0.92"))
+            },
+            .Err(_) => assert(false),
+        }
+    }
+}
+
+test "P2-12 valid question IDs matching answer field names pass validation independently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let questions = "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"},\"noul\":{\"type\":\"noul\",\"criteria\":\"ok\"},\"choice\":{\"type\":\"choice\",\"criteria\":{\"alpha\":\"a\",\"beta\":\"b\"}},\"box\":{\"type\":\"box\",\"criteria\":\"region\"}}"
+        let resp_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":0.8},\"noul\":{\"noul\":0.9},\"choice\":{\"choice\":\"alpha\",\"probability\":0.75},\"box\":{\"box\":{\"top\":0.1,\"left\":0.1,\"bottom\":0.5,\"right\":0.5}}}}"
+
+        let r_ok = provide { RecordingHttps("/tmp/jev_p212_req.json", resp_body) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: questions,
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        match r_ok {
+            .Ok(res) => {
+                assert(res.receipt.status == "ok")
+                assert(res.answer.contains("\"score\":{\"score\":0.8}"))
+                assert(res.answer.contains("\"noul\":{\"noul\":0.9}"))
+            },
+            .Err(_) => assert(false),
+        }
+
+        // Inner out-of-range score under question id "score" MUST still be rejected
+        let resp_bad = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":1.5}}}"
+        let r_bad = provide { RecordingHttps("/tmp/jev_p212_bad.json", resp_bad) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r_bad.is_err())
+    }
+}
+
+test "429 Retry-After header parsing and retry honors Retry-After delay with accurate attempts and latency" {
+    assert(parse_retry_after_ms("3") == .Some(3000u64))
+    assert(parse_retry_after_ms(" 1.5 ") == .Some(1500u64))
+    assert(parse_retry_after_ms("999") == .Some(MAX_RETRY_AFTER_MS))
+    assert(parse_retry_after_ms("invalid") == .None)
+
+    let raw_http = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\n\r\n{\"error\":\"rate_limited\"}\n429"
+    let (sc, body, ra) = parse_curl_response_with_headers(raw_http)
+    assert(sc == 429u16)
+    assert(body == "{\"error\":\"rate_limited\"}")
+    assert(ra == .Some(3000u64))
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_ra_count.txt"
+        let clock_path = "/tmp/jev_ra_clock.txt"
+        let req = JevAskRequest {
+            prompt: "retry after test",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-ra-secret",
+            timeout_secs: 10u64,
+            max_retries: 2u64,
+        }
+        let codes: Vec<u16> = [429u16, 200u16]
+        let bodies: Vec<str> = [
+            "{\"error\":\"rate_limited\"}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.95}},\"usage\":{\"input_tokens\":500,\"output_tokens\":0}}",
+        ]
+        let ra_list: Vec<Option<u64>> = [.Some(3000u64), .None]
+        let res = provide {
+            SteppingClock(clock_path, 10_000_000u64),
+            ContractValidatingHttpsWithRetryAfter("k-ra-secret", codes, bodies, ra_list, counter_path),
+        } {
+            ask_jev(req)?
+        }
+        assert(res.receipt.attempts == 2u64)
+        assert(res.receipt.latency_ms >= 3000u64)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "2")
+    }
+}

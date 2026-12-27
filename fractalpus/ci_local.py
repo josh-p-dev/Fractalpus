@@ -388,8 +388,13 @@ def compute_dynamic_pytest_workers(repo_root: Path) -> int:
     return max(2, cpu_count // max(1, active_worktree_count))
 
 
-def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[dict[str, Any]]:
-    """Build the 7-step Fast gate command sequence."""
+def build_fast_gate_steps(
+    repo_root: Path,
+    pytest_targets: list[str],
+    *,
+    base_ref: str = "origin/main",
+) -> list[dict[str, Any]]:
+    """Build the 8-step Fast gate command sequence."""
     py = sys.executable
     targets = _filter_existing_targets(repo_root, pytest_targets) or ["tests"]
     if len(targets) == 1 and (repo_root / targets[0]).is_file():
@@ -411,6 +416,21 @@ def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[di
         {
             "name": "borax_stub_audit",
             "command": [py, "-I", "scripts/borax_stub_audit.py", "--strict", "--fail-on-p0"],
+        },
+        {
+            "name": "organ_wiring_gate",
+            "command": [
+                py,
+                "-B",
+                "scripts/check_organ_wiring.py",
+                "--repo-root",
+                str(repo_root),
+                "--diff-base",
+                base_ref,
+                "--strict",
+                "--json",
+                "--no-ledger",
+            ],
         },
         {
             "name": "null_work_probe",
@@ -516,10 +536,26 @@ def build_pre_pr_parity_steps(
                 "--repo-root",
                 str(repo_root),
                 "--strict",
+                "--skip-organ-wiring",
                 "--format",
                 "json",
             ],
             "env": {"PYTHONPATH": ""},
+        },
+        {
+            "name": "organ_wiring_gate",
+            "command": [
+                py,
+                "-B",
+                "scripts/check_organ_wiring.py",
+                "--repo-root",
+                str(repo_root),
+                "--diff-base",
+                base_ref,
+                "--strict",
+                "--json",
+                "--no-ledger",
+            ],
         },
         {
             "name": "immutable_rails",
@@ -1178,7 +1214,7 @@ def run_fast_gate(
     else:
         selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
         pytest_targets = list(selection.get("pytest_targets") or ["tests"])
-        steps = build_fast_gate_steps(repo_root, pytest_targets)
+        steps = build_fast_gate_steps(repo_root, pytest_targets, base_ref=resolved_base)
 
     total_start = time.monotonic()
     step_results: list[dict[str, Any]] = []
@@ -1343,7 +1379,66 @@ def run_fast_gate(
             )
             receipt["head_sha"] = head_sha
             receipt["pre_pr_receipt_path"] = str(receipt_path)
+    if not dry_run:
+        _emit_ci_local_ledger_receipts(
+            repo_root,
+            passed=all_passed,
+            total_duration_seconds=total_duration,
+            step_results=step_results,
+            pre_pr_parity=pre_pr_parity,
+        )
     return receipt
+
+
+def _emit_ci_local_ledger_receipts(
+    repo_root: Path,
+    *,
+    passed: bool,
+    total_duration_seconds: float,
+    step_results: list[dict[str, Any]],
+    pre_pr_parity: bool,
+) -> None:
+    """Emit honest live_execution capability_ledger.jsonl receipts for ci_local & wiring gate."""
+    ops_dir = Path(repo_root) / ".ops"
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        record_organ_activation(
+            "organ:ci_local",
+            phase="pre_pr" if pre_pr_parity else "ci_local",
+            invoked=True,
+            effective=bool(passed),
+            latency_ms=round(total_duration_seconds * 1000.0, 3),
+            detail={
+                "mode": "pre_pr_parity" if pre_pr_parity else "fast_gate",
+                "steps_executed": len(step_results),
+                "passed": bool(passed),
+            },
+            ops_dir=ops_dir,
+            kind="ci_gate",
+        )
+        wiring_step = next(
+            (s for s in step_results if s.get("name") == "organ_wiring_gate"),
+            None,
+        )
+        if wiring_step is not None:
+            exit_code = int(wiring_step.get("exit_code", 1))
+            record_organ_activation(
+                "organ:must_be_wired_gate",
+                phase="pre_pr" if pre_pr_parity else "ci_local",
+                invoked=True,
+                effective=exit_code in (0, 1),
+                latency_ms=round(float(wiring_step.get("duration_seconds", 0.0)) * 1000.0, 3),
+                detail={
+                    "source": "ci_local",
+                    "passed": bool(wiring_step.get("passed", False)),
+                    "exit_code": exit_code,
+                },
+                ops_dir=ops_dir,
+                kind="ci_gate",
+            )
+    except Exception:
+        return
 
 
 def run_pre_pr_parity(
@@ -1521,12 +1616,14 @@ def run_self_test() -> int:
             assert pcp_test in sel["pytest_targets"], f"Missing PCP test {pcp_test}"
 
         steps = build_fast_gate_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(steps) == 7, f"Expected 7 steps, got {len(steps)}"
+        assert len(steps) == 8, f"Expected 8 steps, got {len(steps)}"
+        assert any(s["name"] == "organ_wiring_gate" for s in steps), "Missing organ_wiring_gate step"
 
         pre_pr_steps = build_pre_pr_parity_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(pre_pr_steps) == 9, f"Expected 9 pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert len(pre_pr_steps) == 10, f"Expected 10 pre-PR parity steps, got {len(pre_pr_steps)}"
         assert pre_pr_steps[-1]["name"] == "pytest", "Expected pytest to run last after fast static gates"
         assert any(s["name"] == "tdd_slop_guard" for s in pre_pr_steps), "Missing tdd_slop_guard step"
+        assert any(s["name"] == "organ_wiring_gate" for s in pre_pr_steps), "Missing organ_wiring_gate step"
 
         fallback_steps = build_fast_gate_steps(tmp_root, ["tests/test_nonexistent_deleted.py"])
         assert fallback_steps[-1]["command"][-1] == "tests", (

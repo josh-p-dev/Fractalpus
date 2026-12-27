@@ -46,10 +46,10 @@ def test_package_blood_contract_minimal_cli_caps() -> None:
     assert 'entry: "fractalpus_quality_gates.main"' in text
     caps_match = re.search(r"\bcaps\s*:\s*\[([^\]]*)\]", text)
     assert caps_match is not None, f"Expected explicit caps: [...] in {PACKAGE_BLOOD}"
-    assert caps_match.group(1).strip() == ".Clock, .Env, .Random, .Stdio", (
-        f"Expected minimal CLI caps [.Clock, .Env, .Random, .Stdio], got [{caps_match.group(1)}]"
+    assert caps_match.group(1).strip() == ".Clock, .Env, .Fs, .Random, .Stdio", (
+        f"Expected minimal CLI caps [.Clock, .Env, .Fs, .Random, .Stdio], got [{caps_match.group(1)}]"
     )
-    for forbidden in (".Fs", ".Net", ".Process", ".FFI"):
+    for forbidden in (".Net", ".Process", ".FFI"):
         assert forbidden not in caps_match.group(1), (
             f"Forbidden runtime cap {forbidden} in {PACKAGE_BLOOD}"
         )

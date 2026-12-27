@@ -10,16 +10,16 @@ priv fn write_route_result(res: RouteResult) -> u8 needs { std.sys.Stdio } fails
     res.exit_code
 }
 
-priv fn smoke_hooks() -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn smoke_hooks() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = fractalpus_hooks.run_cli_args(["--version"])
         code == 0u8
     }
 }
 
-priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
-        let code = bus_comms.run_cli_args(["--version"])
+        let code = bus_comms.run_cli_full_args(["--version"])
         code == 0u8
     }
 }
@@ -202,7 +202,8 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.E
             for i in 1u64..args.len() { fwd.push(args[i].clone()) }
             fractalpus_hooks.run_cli_args(fwd.view_of())
         }
-        "bus-comms" | "bus" | "comms" => bus_comms.run_cli_args(tail.view_of()),
+        "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),
+        "jev" | "astra" => bus_comms.run_cli_full_args(args),
         "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),
         "smartscripts" => smartscripts.run_cli_args(tail.view_of()),
         "architect" => architect.run_cli_args(tail.view_of()),
@@ -228,5 +229,104 @@ pub fn main() -> u8 {
                 1
             }
         }
+    }
+}
+
+priv fn write_cli_test_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par)?
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(content.len())
+    buf.push_str(content)
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+test "unified run_cli dispatches bus lifecycle, jev, and astra without bypassing unified dispatch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("cli-unified-bus-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ops_dir = std.path.join(root, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        let deliv_path = std.path.join(root, "deliverable.md")
+        write_cli_test_file(deliv_path, "# Deliverable\nVerified unified dispatch.\n")?
+        let deliv_json_path = deliv_path.replace("\\", "/")
+
+        let valid_done = std.path.join(root, "DONE.json")
+        write_cli_test_file(
+            valid_done,
+            "{\"slot\":\"sniper-5\",\"role\":\"blood_worker\",\"level\":\"L2\",\"model\":\"gemini-helium-high\",\"conversation_id\":\"cid-cli-valid\",\"status\":\"done\",\"summary\":\"Verified\",\"deliverable_path\":\"$deliv_json_path\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true}",
+        )?
+        let running_done = std.path.join(root, "DONE_running.json")
+        write_cli_test_file(running_done, "{\"status\":\"running\",\"gh_issue_updated\":true}")?
+
+        let dry_card = std.path.join(shifts_dir, "cid-cli-dry.json")
+        write_cli_test_file(
+            dry_card,
+            "{\"conversation_id\":\"cid-cli-dry\",\"title\":\"Dry Target\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false}",
+        )?
+
+        let fake_exe = std.path.join(root, "fake_codex.exe")
+        write_cli_test_file(fake_exe, "bin")?
+
+        provide { std.sys.Stdio.Capture } {
+            let c_val_ok = run_cli(["bus", "validate", "--kind", "done", "--file", valid_done.clone()])?
+            assert c_val_ok == 0u8
+
+            let c_val_bad = run_cli(["bus", "validate", "--kind", "done", "--file", running_done.clone()])?
+            assert c_val_bad != 0u8
+
+            let c_retire_dry = run_cli([
+                "bus",
+                "retire",
+                "--dry-run",
+                "--cid", "cid-cli-dry",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", root.clone(),
+            ])?
+            assert c_retire_dry == 0u8
+
+            let c_bus_jev = run_cli(["bus", "jev", "status", "--json"])?
+            assert c_bus_jev == 0u8
+
+            let c_jev_default_dry = run_cli(["jev", "ask", "--prompt", "triage check", "--json"])?
+            assert c_jev_default_dry == 0u8
+
+            let c_astra_forb = run_cli([
+                "bus",
+                "astra",
+                "--mode", "audit",
+                "--cwd", root.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--codex-exe", fake_exe.clone(),
+                "--image", "report.key",
+                "--prompt", "check",
+            ])?
+            assert c_astra_forb != 0u8
+
+            let c_astra_dry = run_cli([
+                "astra",
+                "--mode", "audit",
+                "--cwd", root.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--codex-exe", fake_exe.clone(),
+                "--prompt", "check",
+                "--dry-run",
+                "--json",
+            ])?
+            assert c_astra_dry == 0u8
+
+            let c_bad = run_cli(["bus", "definitely-not-a-bus-verb"])?
+            assert c_bad != 0u8
+        }
+
+        let card_after = std.sys.Fs.read_text(dry_card)?
+        assert card_after.contains("\"active\"")
+        assert !card_after.contains("\"retired\"")
     }
 }

@@ -1,0 +1,1601 @@
+namespace fractalpus_hooks
+
+// Native SessionStart hook evaluator (Blood v0.0.23).
+// Effect row bounded to Fs, Clock, and Random (zero Net, Process, Stdio, or Unsafe).
+// Uses std.SecureMap for all untrusted JSON payloads, canonical root-bound non-symlink paths,
+// bounded O_NOFOLLOW file reads, and quote-aware secret redaction with UTF-8-safe clamping.
+
+priv const SS_MAX_FILE_BYTES: u64 = 65536
+priv const SS_MAX_MESSAGE_BYTES: u64 = 16384
+priv const SS_READ_CHUNK_BYTES: u64 = 16384
+
+priv struct TrustedRoot {
+    trusted_root: str,
+    valid_workspaces: Vec<str>,
+}
+
+priv fn ss_has_nul(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if s.byte(i) == 0 { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn ss_is_win_drive_prefix(s: str) -> bool {
+    s.len() >= 2 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 58
+}
+
+priv fn ss_is_abs_input(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b0 = s.byte(0)
+    b0 == 47 || b0 == 92 || ss_is_win_drive_prefix(s)
+}
+
+priv fn ss_clamp_utf8(s: str, max_bytes: u64, suffix: str) -> str {
+    if max_bytes == 0 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let suf_len = suffix.len()
+    if suf_len > 0 && max_bytes > suf_len {
+        let budget = max_bytes - suf_len
+        let cut = std.text.floor_char_boundary(s, budget)
+        let head: view str = s[0..cut]
+        let out = std.bytes.Bytes.with_capacity(cut + suf_len)
+        out.push_str(head)
+        out.push_str(suffix)
+        return out.to_str() ?? head.to_owned()
+    }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    let head: view str = s[0..cut]
+    head.to_owned()
+}
+
+priv fn ss_match_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen { break true }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ss_skip_hws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = pos) {
+        if i >= n { break i }
+        let b = s.byte(i)
+        if b == 32 || b == 9 {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+@derive(Copy)
+priv struct QuotedKvMatch {
+    prefix_end: u64,
+    next_i: u64,
+}
+
+priv fn ss_try_match_quoted_kv_secret(s: str, pos: u64) -> Option<QuotedKvMatch> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) && s.byte(pos - 1) != 95 {
+        return .None
+    }
+    let n = s.len()
+    let prev_q: u8 = if pos > 0 && (s.byte(pos - 1) == 34 || s.byte(pos - 1) == 39) {
+        s.byte(pos - 1)
+    } else {
+        0u8
+    }
+    let keys = ["password", "api_key", "secret", "token"]
+    for k in keys {
+        if ss_match_at_ci(s, pos, k) {
+            let after_key = pos + k.len()
+            let sep_start: u64 = if prev_q != 0u8 && after_key < n && s.byte(after_key) == prev_q {
+                after_key + 1
+            } else {
+                after_key
+            }
+            let sep_pos = ss_skip_hws(s, sep_start)
+            if sep_pos >= n {
+                continue
+            }
+            let sep = s.byte(sep_pos)
+            if sep != 61 && sep != 58 {
+                continue
+            }
+            let q_pos = ss_skip_hws(s, sep_pos + 1)
+            if q_pos >= n {
+                continue
+            }
+            let b0 = s.byte(q_pos)
+            if b0 == 92 && q_pos + 1 < n {
+                let q_esc = s.byte(q_pos + 1)
+                if q_esc == 34 || q_esc == 39 {
+                    let end_esc: u64 = loop (j: u64 = q_pos + 2) {
+                        if j >= n {
+                            break n
+                        }
+                        if s.byte(j) == 92 {
+                            if j + 1 < n && s.byte(j + 1) == q_esc {
+                                break j + 2
+                            }
+                            if j + 1 < n {
+                                continue(j + 2)
+                            }
+                            break n
+                        }
+                        continue(j + 1)
+                    }
+                    return .Some(QuotedKvMatch {
+                        prefix_end: q_pos,
+                        next_i: end_esc,
+                    })
+                }
+            }
+            if b0 != 34 && b0 != 39 {
+                continue
+            }
+            let q = b0
+            let end_i: u64 = loop (j: u64 = q_pos + 1) {
+                if j >= n {
+                    break n
+                }
+                let b = s.byte(j)
+                if b == 92 {
+                    if j + 1 < n {
+                        continue(j + 2)
+                    }
+                    break n
+                }
+                if b == q {
+                    break j + 1
+                }
+                continue(j + 1)
+            }
+            return .Some(QuotedKvMatch {
+                prefix_end: q_pos,
+                next_i: end_i,
+            })
+        }
+    }
+    .None
+}
+
+priv fn ss_redact_quoted_kv_secrets(raw: str) -> str {
+    let n = raw.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if ss_try_match_quoted_kv_secret(raw, i) is .Some(m) {
+            let prefix: view str = raw[i..m.prefix_end]
+            out.push_str(prefix)
+            out.push_str("[REDACTED]")
+            continue(m.next_i)
+        }
+        out.push_byte(raw.byte(i))
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ss_redact_secrets(raw: str) -> str {
+    let step1 = ss_redact_quoted_kv_secrets(raw)
+    redact_secrets(step1, 0)
+}
+
+priv fn ss_redact_and_clamp(raw: str, max_bytes: u64, suffix: str) -> str {
+    let redacted = ss_redact_secrets(raw)
+    ss_clamp_utf8(redacted, max_bytes, suffix)
+}
+
+priv fn ss_normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 92 {
+            out.push_byte(47)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ss_build_canon_from_parts(root: str, parts: Vec<str>) -> Option<str> {
+    if parts.is_empty() {
+        return .Some(root.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(root.len() + parts.len() * 16)
+    out.push_str(root)
+    let n = parts.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(47)
+        }
+        out.push_str(parts[i])
+        continue(i + 1)
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn ss_pop_str(mut parts: Vec<str>) -> bool {
+    if parts.is_empty() {
+        return false
+    }
+    try {
+        let _ignored = parts.pop()?
+        true
+    } catch {
+        NotFound { .. } => false
+    }
+}
+
+priv fn ss_canonicalize_path(raw: str) -> Option<str> {
+    if ss_has_nul(raw) {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let s = ss_normalize_slashes(trimmed)
+    // Reject UNC, double-slash, and Windows device paths (//evil/..., \\?\C:\..., \\.\pipe\...).
+    if s.starts_with("//") {
+        return .None
+    }
+    let n = s.len()
+    let root = ""
+    let start_idx: u64 = 0
+    if ss_is_win_drive_prefix(s) {
+        if n < 3 || s.byte(2) != 47 {
+            return .None
+        }
+        let d_buf = std.bytes.Bytes.with_capacity(3)
+        d_buf.push_byte(s.byte(0))
+        d_buf.push_byte(58)
+        d_buf.push_byte(47)
+        root = d_buf.to_str() ?? ""
+        if root.is_empty() {
+            return .None
+        }
+        start_idx = 3
+    } else if s.byte(0) == 47 {
+        root = "/"
+        start_idx = 1
+    } else {
+        return .None
+    }
+
+    let rem_v: view str = s[start_idx..]
+    let rem = rem_v.to_owned()
+    let parts: Vec<str> = []
+    let segs = rem.split("/")
+    for seg in segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !ss_pop_str(mut parts) {
+                return .None
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    ss_build_canon_from_parts(root, parts)
+}
+
+priv fn ss_canonicalize_against_root(root_canon: str, rel_raw: str) -> Option<str> {
+    if ss_has_nul(rel_raw) {
+        return .None
+    }
+    let .Some(base) = ss_canonicalize_path(root_canon) else {
+        return .None
+    }
+    let root = ""
+    let start_idx: u64 = 0
+    if ss_is_win_drive_prefix(base) && base.len() >= 3 && base.byte(2) == 47 {
+        let r_view: view str = base[0..3]
+        root = r_view.to_owned()
+        start_idx = 3
+    } else if base.starts_with("/") {
+        root = "/"
+        start_idx = 1
+    } else {
+        return .None
+    }
+
+    let parts: Vec<str> = []
+    let base_rem_v: view str = base[start_idx..]
+    let base_rem = base_rem_v.to_owned()
+    let base_segs = base_rem.split("/")
+    for bseg in base_segs {
+        if !bseg.is_empty() {
+            parts.push(bseg.clone())
+        }
+    }
+
+    let norm_rel = ss_normalize_slashes(rel_raw.trim())
+    let rel_segs = norm_rel.split("/")
+    for seg in rel_segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !ss_pop_str(mut parts) {
+                return .None
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    ss_build_canon_from_parts(root, parts)
+}
+
+priv fn ss_canon_key(canon_path: str) -> str {
+    if ss_is_win_drive_prefix(canon_path) {
+        return ascii_lower(canon_path)
+    }
+    canon_path.clone()
+}
+
+priv fn ss_path_is_within(cand_canon: str, root_canon: str) -> bool {
+    let c = ss_canon_key(cand_canon)
+    let r = ss_canon_key(root_canon)
+    if r == "/" {
+        return c.starts_with("/")
+    }
+    if r.len() == 3 && r.byte(1) == 58 && r.byte(2) == 47 {
+        return c.starts_with(r)
+    }
+    c == r || c.starts_with("$r/")
+}
+
+priv fn ss_resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LstatState {
+    Safe,
+    NotFound,
+    Unsafe,
+}
+
+priv fn ss_lstat_state(path: str) -> LstatState needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind is .Symlink {
+            .Unsafe
+        } else {
+            .Safe
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .NotFound,
+            _ => .Unsafe,
+        }
+    }
+}
+
+priv fn ss_lstat_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    ss_lstat_state(path) == .Unsafe
+}
+
+priv fn ss_is_cwd_within_workspace(cand_cwd: str, ws: str) -> bool needs { std.sys.Fs } {
+    if !ss_path_is_within(cand_cwd, ws) {
+        return false
+    }
+    let ws_state = ss_lstat_state(ws)
+    if ws_state == .Unsafe {
+        return false
+    }
+    let last_state = ws_state
+    let c_len = cand_cwd.len()
+    let w_len = ws.len()
+    if c_len > w_len {
+        let rem_start: u64 = if ws == "/" || (w_len == 3 && ws.byte(1) == 58 && ws.byte(2) == 47) {
+            w_len
+        } else {
+            w_len + 1
+        }
+        if rem_start < c_len {
+            let rem_v: view str = cand_cwd[rem_start..]
+            let rem = rem_v.to_owned()
+            let step = ws.clone()
+            let segs = rem.split("/")
+            for seg in segs {
+                if seg.is_empty() || seg == "." {
+                    continue
+                }
+                step = ss_join_canon_step(step, seg)
+                let st = ss_lstat_state(step)
+                if st == .Unsafe {
+                    return false
+                }
+                last_state = st
+            }
+        }
+    }
+
+    if last_state == .Safe {
+        let .Some(res_cwd_raw) = ss_resolve_opt(cand_cwd) else {
+            return false
+        }
+        let .Some(res_ws_raw) = ss_resolve_opt(ws) else {
+            return false
+        }
+        let .Some(res_cwd) = ss_canonicalize_path(res_cwd_raw) else {
+            return false
+        }
+        let .Some(res_ws) = ss_canonicalize_path(res_ws_raw) else {
+            return false
+        }
+        return ss_path_is_within(res_cwd, res_ws)
+    }
+    true
+}
+
+// Match pcp_engine's nearest repository marker. An explicit workspace is
+// also a trust boundary: never drain an inbox above it or across a worktree.
+priv fn ss_repo_root(start: str, boundary: str) -> str needs { std.sys.Fs } {
+    let cur = start.clone()
+    let root_len: u64 = if ss_is_win_drive_prefix(start) { 3 } else { 1 }
+    loop {
+        if cur.len() <= boundary.len() { return cur }
+        let ops = ss_join_canon_step(cur, ".ops")
+        let has_ops = try {
+            let st = std.sys.Fs.lstat(ops)?
+            (st.kind is .Dir) || (st.kind is .Symlink)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if has_ops || ss_lstat_state(ss_join_canon_step(cur, ".git")) == .Safe {
+            return cur
+        }
+        if cur.len() <= root_len { return start.clone() }
+        let parent = parent_dir(cur)
+        if parent.len() < root_len {
+            let root: view str = start[0..root_len]
+            cur = root.to_owned()
+        } else {
+            cur = parent
+        }
+    }
+}
+
+priv fn ss_resolve_trusted_root(event: HookEvent) -> Option<TrustedRoot> needs { std.sys.Fs } {
+    if !event.workspace_paths.is_empty() {
+        let valid_workspaces: Vec<str> = []
+        for wp in event.workspace_paths {
+            if ss_canonicalize_path(wp) is .Some(canon_wp) {
+                valid_workspaces.push(canon_wp)
+            }
+        }
+        if valid_workspaces.is_empty() {
+            return .None
+        }
+        let primary_ws = valid_workspaces[0].clone()
+        let chosen = primary_ws
+        if !event.cwd.is_empty() {
+            if ss_canonicalize_path(event.cwd) is .Some(cand_cwd) {
+                for ws in valid_workspaces {
+                    if ss_is_cwd_within_workspace(cand_cwd, ws) {
+                        chosen = ss_repo_root(cand_cwd, ws)
+                        break
+                    }
+                }
+            }
+        }
+        return .Some(TrustedRoot {
+            trusted_root: chosen,
+            valid_workspaces: valid_workspaces,
+        })
+    }
+
+    if event.cwd.is_empty() {
+        return .None
+    }
+    let .Some(canon_cwd) = ss_canonicalize_path(event.cwd) else {
+        return .None
+    }
+    let repo = ss_repo_root(canon_cwd, "")
+    let valid_workspaces: Vec<str> = []
+    valid_workspaces.push(repo.clone())
+    .Some(TrustedRoot {
+        trusted_root: repo,
+        valid_workspaces: valid_workspaces,
+    })
+}
+
+priv fn ss_join_canon_step(cur: str, seg: str) -> str {
+    if cur == "/" || (cur.len() == 3 && cur.byte(1) == 58 && cur.byte(2) == 47) {
+        return "$cur$seg"
+    }
+    "$cur/$seg"
+}
+
+priv fn ss_safe_join_under_root(root_canon: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(root) = ss_canonicalize_path(root_canon) else {
+        return .None
+    }
+    if rel.is_empty() || ss_has_nul(rel) {
+        return .None
+    }
+    if rel.byte(0) == 47 || rel.byte(0) == 92 || ss_is_win_drive_prefix(rel) {
+        return .None
+    }
+    let norm_rel = ss_normalize_slashes(rel)
+    let raw_segs = norm_rel.split("/")
+    let segs: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .None
+        }
+        segs.push(seg.clone())
+    }
+    if segs.is_empty() {
+        return .None
+    }
+
+    let step = root.clone()
+    let final_state: LstatState = .NotFound
+    for seg in segs {
+        step = ss_join_canon_step(step, seg)
+        let st = ss_lstat_state(step)
+        if st == .Unsafe {
+            return .None
+        }
+        final_state = st
+    }
+
+    if !ss_path_is_within(step, root) {
+        return .None
+    }
+    if ss_resolve_opt(root) is .Some(res_root_raw) {
+        let .Some(res_root) = ss_canonicalize_path(res_root_raw) else {
+            return .None
+        }
+        if final_state == .Safe {
+            let .Some(res_joined_raw) = ss_resolve_opt(step) else {
+                return .None
+            }
+            let .Some(res_joined) = ss_canonicalize_path(res_joined_raw) else {
+                return .None
+            }
+            if !ss_path_is_within(res_joined, res_root) {
+                return .None
+            }
+        } else if ss_resolve_opt(step) is .Some(res_joined_raw) {
+            let .Some(res_joined) = ss_canonicalize_path(res_joined_raw) else {
+                return .None
+            }
+            if !ss_path_is_within(res_joined, res_root) {
+                return .None
+            }
+        }
+    }
+    .Some(step)
+}
+
+priv fn ss_trim_utf8_tail_end(bytes: [u8], truncated: bool) -> u64 {
+    let n = bytes.len()
+    if !truncated || n == 0 {
+        return n
+    }
+    let max_back: u64 = if n < 4 { n } else { 4 }
+    let back: u64 = loop (k: u64 = 0) {
+        if k >= max_back { break k }
+        let b = bytes[n - 1 - k]
+        if (b & 0xC0) == 0x80 {
+            continue(k + 1)
+        }
+        break k
+    }
+    if back >= n {
+        return 0
+    }
+    if back == 4 {
+        return n - 4
+    }
+    let lead_pos = n - 1 - back
+    let lead = bytes[lead_pos]
+    if lead < 0x80 {
+        return n
+    }
+    let expected: u64 = if lead >= 0xC2 && lead <= 0xDF {
+        2
+    } else if lead >= 0xE0 && lead <= 0xEF {
+        3
+    } else if lead >= 0xF0 && lead <= 0xF4 {
+        4
+    } else {
+        0
+    }
+    if expected == 0 || (n - lead_pos) < expected {
+        return lead_pos
+    }
+    n
+}
+
+priv fn ss_trim_utf8_head_start(bytes: [u8], truncated_head: bool) -> u64 {
+    let n = bytes.len()
+    if !truncated_head || n == 0 {
+        return 0
+    }
+    let max_fwd: u64 = if n < 3 { n } else { 3 }
+    loop (i: u64 = 0) {
+        if i >= max_fwd { break i }
+        if (bytes[i] & 0xC0) == 0x80 {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+priv fn ss_read_fd_bounded(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    from_tail: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return .None }
+    if !(st.kind is .File) {
+        return .None
+    }
+    let start_off: u64 = if from_tail && st.len > max_bytes {
+        st.len - max_bytes
+    } else {
+        0
+    }
+    let want: u64 = if st.len < max_bytes { st.len } else { max_bytes }
+    let truncated_head = from_tail && st.len > max_bytes
+    let truncated_tail = !from_tail && st.len > max_bytes
+
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let read_ok = loop (off: u64 = 0) {
+        if off >= want {
+            break true
+        }
+        let rem = want - off
+        let chunk: u64 = if rem < SS_READ_CHUNK_BYTES { rem } else { SS_READ_CHUNK_BYTES }
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Fs.read_at(fd, start_off + off, chunk, mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(got) = n_opt else {
+            break false
+        }
+        if got == 0 {
+            break true
+        }
+        continue(off + got)
+    }
+    if !read_ok {
+        return .None
+    }
+
+    let raw_bytes: [u8] = buf.view_of()
+    let start_idx: u64 = ss_trim_utf8_head_start(raw_bytes, truncated_head)
+    let end_idx: u64 = ss_trim_utf8_tail_end(raw_bytes, truncated_tail)
+    let final_start: u64 = if truncated_head {
+        loop (i: u64 = start_idx) {
+            if i >= end_idx {
+                break end_idx
+            }
+            if raw_bytes[i] == 10 {
+                break i + 1
+            }
+            continue(i + 1)
+        }
+    } else {
+        start_idx
+    }
+    if final_start >= end_idx {
+        return .Some("")
+    }
+    let sub: [u8] = buf.slice_mut(final_start, end_idx)
+    try {
+        .Some(std.text.from_utf8_slice(sub)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn ss_read_text_complete_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd_res: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = move fd_res else { return .None }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let res: Option<str> = match st_opt {
+        .Some(st) => {
+            if !(st.kind is .File) || st.len > max_bytes {
+                .None
+            } else {
+                ss_read_fd_bounded(fd, max_bytes, false)
+            }
+        }
+        .None => .None,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn ss_read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd_res: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = move fd_res else { return .None }
+    let res = ss_read_fd_bounded(fd, max_bytes, false)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn ss_read_tail_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd_res: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = move fd_res else { return .None }
+    let res = ss_read_fd_bounded(fd, max_bytes, true)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn ss_normalize_repo(raw: str) -> str {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() {
+        return ""
+    }
+    let after_prefix: str = if s.starts_with("https://github.com/") {
+        let tail: view str = s[19..]
+        tail.to_owned()
+    } else if s.starts_with("http://github.com/") {
+        let tail: view str = s[18..]
+        tail.to_owned()
+    } else {
+        s
+    }
+    let slashed = ss_normalize_slashes(after_prefix)
+    let end1: u64 = loop (j: u64 = slashed.len()) {
+        if j == 0 { break 0 }
+        let b = slashed.byte(j - 1)
+        if b == 47 { continue(j - 1) }
+        break j
+    }
+    let trimmed_slash: view str = slashed[0..end1]
+    let clean = trimmed_slash.to_owned()
+    if clean.ends_with(".git") && clean.len() > 4 {
+        let no_git: view str = clean[0..(clean.len() - 4)]
+        let end2: u64 = loop (k: u64 = no_git.len()) {
+            if k == 0 { break 0 }
+            let b = no_git.byte(k - 1)
+            if b == 47 { continue(k - 1) }
+            break k
+        }
+        let final_view: view str = no_git[0..end2]
+        return final_view.to_owned()
+    }
+    clean
+}
+
+priv fn ss_is_superseded_value(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return false
+    }
+    match v.as_str_view() {
+        .Some(sv) => !sv.trim().is_empty(),
+        .None => true,
+    }
+}
+
+priv fn ss_extract_config_repo(cfg_opt: Option<std.SecureMap<str, std.json.Value>>) -> str {
+    let .Some(cfg) = cfg_opt else { return "" }
+    if cfg.get_view_str("github") is .Some(gh) {
+        if gh.is_object() {
+            return ss_normalize_repo(val_get_str(gh, "repo"))
+        }
+    }
+    ""
+}
+
+priv fn ss_extract_federation_consent(cfg_opt: Option<std.SecureMap<str, std.json.Value>>) -> str {
+    let .Some(cfg) = cfg_opt else { return "unasked" }
+    if cfg.get_view_str("federation") is .Some(fed) {
+        if fed.is_object() {
+            let st = ascii_lower(val_get_str(fed, "consent_state").trim())
+            if st == "granted" || st == "declined" || st == "unasked" {
+                return st
+            }
+        }
+    }
+    "unasked"
+}
+
+priv fn ss_resolve_canon_path(canon_path: str) -> str needs { std.sys.Fs } {
+    if ss_resolve_opt(canon_path) is .Some(resolved) {
+        if ss_canonicalize_path(resolved) is .Some(rc) {
+            return rc
+        }
+    }
+    canon_path.clone()
+}
+
+priv fn ss_valid_mission_revision(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return true
+    }
+    if v.as_bool() is .Some(_) {
+        return false
+    }
+    if v.as_i64() is .Some(iv) {
+        if iv < 1 {
+            return false
+        }
+        if v.as_f64() is .Some(fv) {
+            return fv == iv.to_f64()
+        }
+        return true
+    }
+    false
+}
+
+priv fn ss_validate_mission(
+    mission_path: str,
+    _config_repo: str,
+    workspace_path: str,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(raw) = ss_read_text_complete_bounded(mission_path, SS_MAX_FILE_BYTES) else {
+        return "[MISSION-AUTHORITY-SKIPPED] unreadable or oversized MISSION.json"
+    }
+    let .Some(m) = parse_json_opt(raw) else {
+        return "[MISSION-AUTHORITY-SKIPPED] malformed MISSION.json"
+    }
+
+    // status MUST be a string equal to "active" (case-insensitive trimmed).
+    let status_ok: bool = match m.get_view_str("status") {
+        .Some(sv) => match sv.as_str_view() {
+            .Some(s) => ascii_lower(s.trim()) == "active",
+            .None => false,
+        },
+        .None => false,
+    }
+    if !status_ok {
+        return "[MISSION-AUTHORITY-SKIPPED] status is not active"
+    }
+
+    // superseded_by MUST be absent or explicit JSON null; any other value fails closed.
+    if m.get_view_str("superseded_by") is .Some(sup_v) {
+        if !sup_v.is_null() {
+            return "[MISSION-AUTHORITY-SKIPPED] superseded"
+        }
+    }
+
+    // revision (when present and non-null) MUST be a positive integer >= 1.
+    if m.get_view_str("revision") is .Some(rev_v) {
+        if !ss_valid_mission_revision(rev_v) {
+            return "[MISSION-AUTHORITY-SKIPPED] invalid revision"
+        }
+    }
+
+    // scope_repo MUST be a non-empty string.
+    let raw_scope = ""
+    let has_scope_key = false
+    if m.get_view_str("scope_repo") is .Some(sc_v) {
+        has_scope_key = true
+        if sc_v.is_null() {
+            return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+        }
+        match sc_v.as_str_view() {
+            .Some(sv) => {
+                let trimmed = sv.trim()
+                if trimmed.is_empty() {
+                    return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+                }
+                raw_scope = trimmed.clone()
+            },
+            .None => {
+                return "[MISSION-AUTHORITY-SKIPPED] invalid scope_repo type"
+            },
+        }
+    }
+    if !has_scope_key {
+        return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+    }
+
+    let .Some(canon_ws) = ss_canonicalize_path(workspace_path) else {
+        return "[MISSION-AUTHORITY-SKIPPED] invalid workspace path"
+    }
+    let resolved_ws = ss_resolve_canon_path(canon_ws)
+    let canon_ws_key = ss_canon_key(resolved_ws)
+
+    let matches_workspace = false
+    let display_scope = raw_scope.clone()
+
+    if raw_scope.contains("://") {
+        matches_workspace = false
+    } else if raw_scope == "." {
+        matches_workspace = true
+        display_scope = resolved_ws.clone()
+    } else if ss_is_abs_input(raw_scope) {
+        if ss_canonicalize_path(raw_scope) is .Some(canon_scope_path) {
+            let resolved_scope = ss_resolve_canon_path(canon_scope_path)
+            if ss_canon_key(resolved_scope) == canon_ws_key {
+                matches_workspace = true
+                display_scope = resolved_scope
+            }
+        }
+    } else {
+        if ss_canonicalize_against_root(resolved_ws, raw_scope) is .Some(resolved_rel) {
+            let resolved_scope = ss_resolve_canon_path(resolved_rel)
+            if ss_canon_key(resolved_scope) == canon_ws_key {
+                matches_workspace = true
+                display_scope = resolved_scope
+            }
+        }
+    }
+
+    let safe_scope = ss_redact_and_clamp(display_scope, 160, "...")
+    if !matches_workspace {
+        return "[MISSION-AUTHORITY-SKIPPED] scope_repo mismatch ($safe_scope)"
+    }
+
+    let title = ss_redact_and_clamp(map_get_str(m, "title").trim(), 160, "...")
+    let objective = ss_redact_and_clamp(map_get_str(m, "objective").trim(), 240, "...")
+    let out = std.bytes.Bytes.with_capacity(128 + safe_scope.len() + title.len() + objective.len())
+    out.push_str("[MISSION-ACTIVE] repo=")
+    out.push_str(safe_scope)
+    if !title.is_empty() {
+        out.push_str(" | title=")
+        out.push_str(title)
+    }
+    if !objective.is_empty() {
+        out.push_str(" | objective=")
+        out.push_str(objective)
+    }
+    out.to_str() ?? "[MISSION-ACTIVE]"
+}
+
+priv fn ss_extract_configured_board_rel(cfg_opt: Option<std.SecureMap<str, std.json.Value>>) -> str {
+    let .Some(cfg) = cfg_opt else { return "" }
+    if cfg.get_view_str("paths") is .Some(pv) {
+        if pv.is_object() {
+            let p1 = val_get_str(pv, "current_state_path").trim()
+            if !p1.is_empty() {
+                return p1
+            }
+        }
+    }
+    map_get_str(cfg, "current_state_path").trim()
+}
+
+priv fn ss_resolve_validated_board_path(
+    trusted_root: str,
+    cfg_opt: Option<std.SecureMap<str, std.json.Value>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let custom_raw = ""
+    if ss_safe_join_under_root(trusted_root, ".ops/ORG_CONFIG.json") is .Some(org_cfg_path) {
+        if fs_exists(org_cfg_path) {
+            let .Some(org_raw) = ss_read_text_complete_bounded(org_cfg_path, SS_MAX_FILE_BYTES) else {
+                return .None
+            }
+            let .Some(org_cfg) = parse_json_opt(org_raw) else {
+                return .None
+            }
+            custom_raw = ss_extract_configured_board_rel(.Some(org_cfg))
+        }
+    }
+    if custom_raw.is_empty() {
+        custom_raw = ss_extract_configured_board_rel(cfg_opt)
+    }
+    if custom_raw.is_empty() {
+        return ss_safe_join_under_root(trusted_root, ".ops/CURRENT.md")
+    }
+    if ss_has_nul(custom_raw) {
+        return .None
+    }
+    if ss_is_abs_input(custom_raw) {
+        let .Some(canon_abs) = ss_canonicalize_path(custom_raw) else { return .None }
+        let .Some(canon_root) = ss_canonicalize_path(trusted_root) else { return .None }
+        if !ss_is_cwd_within_workspace(canon_abs, canon_root) {
+            return .None
+        }
+        return .Some(canon_abs)
+    }
+    ss_safe_join_under_root(trusted_root, custom_raw)
+}
+
+priv fn ss_last_non_empty_lines(raw: str, max_lines: u64) -> Vec<str> {
+    let all = raw.lines()
+    let kept: Vec<str> = []
+    for line in all {
+        let t = line.trim()
+        if !t.is_empty() {
+            kept.push(t.clone())
+        }
+    }
+    let total = kept.len()
+    if total <= max_lines {
+        return kept
+    }
+    kept.slice(total - max_lines, total)
+}
+
+priv fn ss_extract_owned_globs(root: std.SecureMap<str, std.json.Value>) -> Vec<str> {
+    if root.get_view_str("owned_globs") is .Some(v) {
+        return extract_str_list_from_val(v)
+    }
+    []
+}
+
+priv fn ss_glob_core(glob: str) -> str {
+    let low = ascii_lower(glob.trim())
+    let n = low.len()
+    let cut: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        let b = low.byte(i)
+        if b == 42 || b == 63 || b == 91 { break i }
+        continue(i + 1)
+    }
+    let sub: view str = low[0..cut]
+    sub.trim()
+}
+
+priv fn ss_scar_matches_globs(haystack_lower: str, globs: Vec<str>) -> bool {
+    if globs.is_empty() {
+        return true
+    }
+    for g in globs {
+        let core = ss_glob_core(g)
+        if !core.is_empty() && haystack_lower.contains(core) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ss_build_workspace_root_binding(
+    event: HookEvent,
+    has_ops_file: bool,
+) -> str {
+    let safe_cwd = ss_redact_and_clamp(event.cwd, 260, "...")
+    let out = std.bytes.Bytes.with_capacity(128 + safe_cwd.len())
+    out.push_str("- workspace_root_binding: cwd=")
+    out.push_str(safe_cwd)
+    if !event.workspace_paths.is_empty() {
+        let wp0 = event.workspace_paths[0].clone()
+        if !wp0.is_empty() && wp0 != event.cwd {
+            let safe_wp0 = ss_redact_and_clamp(wp0, 260, "...")
+            out.push_str(" | primary_workspace=")
+            out.push_str(safe_wp0)
+        }
+    }
+    if has_ops_file {
+        out.push_str(" | ops=active")
+    } else {
+        out.push_str(" | ops=inactive")
+    }
+    out.to_str() ?? "- workspace_root_binding: unknown"
+}
+
+priv fn ss_build_native_blood_health(
+    trusted_root: str,
+    cfg_opt: Option<std.SecureMap<str, std.json.Value>>,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let has_ws = match ss_safe_join_under_root(trusted_root, "fractalpus-native/workspace.blood") {
+        .Some(ws_path) => fs_exists(ws_path),
+        .None => false,
+    }
+    let status_path_opt = ss_safe_join_under_root(trusted_root, ".ops/native_blood_status.json")
+    let has_status = match status_path_opt {
+        .Some(p) => fs_exists(p),
+        .None => false,
+    }
+    let status_is_ok = false
+    let status_label: str = match status_path_opt {
+        .Some(status_path) => if has_status {
+            match ss_read_text_bounded(status_path, SS_MAX_FILE_BYTES) {
+                .Some(raw) => match parse_json_opt(raw) {
+                    .Some(sm) => {
+                        let st = map_get_str(sm, "status").trim()
+                        if !st.is_empty() {
+                            let st_low = ascii_lower(st)
+                            status_is_ok = st_low == "healthy" || st_low == "ok"
+                            ss_redact_and_clamp(st, 80, "...")
+                        } else {
+                            "present"
+                        }
+                    },
+                    .None => "malformed",
+                },
+                .None => "unreadable",
+            }
+        } else {
+            "absent"
+        },
+        .None => "absent",
+    }
+    let cfg_enabled = false
+    if cfg_opt is .Some(cfg) {
+        if cfg.get_view_str("native_blood") is .Some(nb) {
+            if nb.is_object() {
+                cfg_enabled = val_get_bool_or(nb, "enabled", false)
+            }
+        }
+    }
+    let state: str = if has_ws || status_is_ok || cfg_enabled {
+        "ready"
+    } else {
+        "unavailable"
+    }
+    "- native_blood_health: state=$state workspace_blood=$has_ws status_file=$status_label config_enabled=$cfg_enabled"
+}
+
+priv fn ss_scar_inactive(obj: std.json.Value, now_ns: i64) -> bool {
+    if !val_get_bool_or(obj, "active", true) || val_get_bool_or(obj, "quarantined", false) {
+        return true
+    }
+    for key in ["state", "status", "antibody_state"] {
+        let st = ascii_lower(val_get_str(obj, key).trim())
+        if st == "expired" || st == "superseded" || st == "retired" || st == "inactive"
+            || st == "archived" || st == "quarantined" || st == "closed" {
+            return true
+        }
+    }
+    if obj.get_view("superseded_by") is .Some(sup) {
+        if ss_is_superseded_value(sup) { return true }
+    }
+    if !val_get_str(obj, "invalid_at").trim().is_empty() { return true }
+    if obj.get_view("ttl_waves") is .Some(ttl) {
+        if ttl.as_i64() is .Some(waves) {
+            if waves <= 0 { return true }
+        }
+    }
+    let expiry = first_non_empty(val_get_str(obj, "expires_utc"), val_get_str(obj, "valid_to"))
+    if expiry.trim().is_empty() { return false }
+    try {
+        let ts = std.time.parse_rfc3339(expiry.trim())?
+        ts.ns <= now_ns
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn ss_build_owned_glob_active_scars(
+    trusted_root: str,
+    owned_globs: Vec<str>,
+    now_ns: i64,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(gy_path) = ss_safe_join_under_root(trusted_root, ".ops/graveyard.jsonl") else {
+        return "- owned_glob_active_scars: 0 active (no graveyard.jsonl)"
+    }
+    if !fs_exists(gy_path) {
+        return "- owned_glob_active_scars: 0 active (no graveyard.jsonl)"
+    }
+    let .Some(raw) = ss_read_tail_text_bounded(gy_path, SS_MAX_FILE_BYTES) else {
+        return "- owned_glob_active_scars: unreadable graveyard.jsonl"
+    }
+    let lines = ss_last_non_empty_lines(raw, 200)
+    // Like reflex_harvester, keep the last definition in first-seen order
+    // and apply terminal events even when they precede the definition.
+    let scars = try {
+        std.SecureMap.new<str, std.json.Value>()?
+    } catch {
+        std.sys.IoError { .. } => { return "- owned_glob_active_scars: unavailable" }
+    }
+    let .Some(removed) = sc_new_secure_str_bool() else { return "- owned_glob_active_scars: unavailable" }
+    let order: Vec<str> = []
+    let active_total: u64 = 0
+    let matched_bullets: Vec<str> = []
+    let fallback_bullets: Vec<str> = []
+
+    for line in lines {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(obj) = parsed_opt else { continue }
+        if !obj.is_object() {
+            continue
+        }
+        let event = ascii_lower(val_get_str(obj, "event").trim())
+        let id = first_non_empty(val_get_str(obj, "scar_id"), val_get_str(obj, "id")).trim()
+        if event == "expire" || event == "retire" || event == "supersede" || event == "quarantine" {
+            let target = first_non_empty(val_get_str(obj, "target_id"), id).trim()
+            if !target.is_empty() { removed.insert(target, true) }
+            continue
+        }
+        if id.is_empty() || !(event.is_empty() || event == "scar" || event == "create") { continue }
+        let prior = val_get_str(obj, "supersedes").trim()
+        if !prior.is_empty() { removed.insert(prior, true) }
+        if !scars.contains_str(id) { order.push(id.clone()) }
+        scars.insert(id, obj)
+    }
+
+    for id in order {
+        if removed.contains_str(id) { continue }
+        let .Some(obj) = scars.get_view_str(id) else { continue }
+        if ss_scar_inactive(obj, now_ns) { continue }
+        active_total += 1
+
+        let title = val_get_str(obj, "title").trim()
+        let summary = val_get_str(obj, "summary").trim()
+        let reason = val_get_str(obj, "reason").trim()
+        let path = val_get_str(obj, "path").trim()
+        let file = val_get_str(obj, "file").trim()
+        let glob = val_get_str(obj, "glob").trim()
+        let scope = val_get_str(obj, "scope").trim()
+        let pattern = val_get_str(obj, "pattern").trim()
+
+        let label_raw: str = if !title.is_empty() {
+            title.clone()
+        } else if !summary.is_empty() {
+            summary.clone()
+        } else if !reason.is_empty() {
+            reason.clone()
+        } else {
+            id.clone()
+        }
+        let safe_id = ss_redact_and_clamp(id, 64, "...")
+        let safe_label = ss_redact_and_clamp(label_raw, 140, "...")
+        let bullet = if !safe_id.is_empty() && !title.is_empty() {
+            "  * [$safe_id] $safe_label"
+        } else {
+            "  * $safe_label"
+        }
+
+        let hay = ascii_lower("$id $title $summary $path $file $glob $scope $pattern")
+        if ss_scar_matches_globs(hay, owned_globs) {
+            if matched_bullets.len() < 5 {
+                matched_bullets.push(bullet.clone())
+            }
+        }
+        if fallback_bullets.len() < 3 {
+            fallback_bullets.push(move bullet)
+        }
+    }
+
+    if active_total == 0 {
+        return "- owned_glob_active_scars: 0 active"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("- owned_glob_active_scars: active=")
+    out.push_u64(active_total)
+    if !owned_globs.is_empty() {
+        out.push_str(" matched=")
+        out.push_u64(matched_bullets.len())
+    }
+    let chosen: Vec<str> = if !matched_bullets.is_empty() {
+        matched_bullets
+    } else {
+        fallback_bullets
+    }
+    for b in chosen {
+        out.push_byte(10)
+        out.push_str(b)
+    }
+    out.to_str() ?? "- owned_glob_active_scars: active"
+}
+
+// One health state per script. Ignore invocations, queued candidates and
+// aggregate Stop receipts, which carry no per-script activation evidence.
+priv fn ss_note_script_health(
+    mut health: std.SecureMap<str, bool>,
+    raw: str,
+    artifact: bool,
+) needs { std.sys.Random } {
+    let .Some(obj) = parse_json_opt(raw) else { return }
+    let distilled = map_get_str(obj, "event") == "jit_smartscript_distilled" && map_get_bool(obj, "effective")
+    if !artifact && !distilled && map_get_str(obj, "kind") != "smartscript" { return }
+    let id = first_non_empty(map_get_str(obj, "slug"), first_non_empty(map_get_str(obj, "capability_id"), map_get_str(obj, "name")))
+    if id.trim().is_empty() || map_get_bool(obj, "queued") { return }
+    let st = ascii_lower(first_non_empty(map_get_str(obj, "status"), map_get_str(obj, "state")).trim())
+    let degraded = map_get_bool(obj, "degraded")
+        || st == "degraded" || st == "failing" || st == "quarantined"
+        || st == "disabled" || st == "retired"
+    // Respect the latest ledger transition, but a disabled artifact always wins.
+    if artifact && !degraded && health.contains_str(id) { return }
+    if degraded || st == "active" || st == "enabled" || st == "promoted" || distilled {
+        health.insert(id, degraded)
+    }
+}
+
+priv fn ss_build_smartscript_vitals(trusted_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(health) = sc_new_secure_str_bool() else { return "- smartscript_vitals: unavailable" }
+    if ss_safe_join_under_root(trusted_root, ".ops/capability_ledger.jsonl") is .Some(ledger_path) {
+        if fs_exists(ledger_path) {
+            if ss_read_tail_text_bounded(ledger_path, SS_MAX_FILE_BYTES) is .Some(raw) {
+                let lines = ss_last_non_empty_lines(raw, 200)
+                for line in lines {
+                    ss_note_script_health(mut health, line, false)
+                }
+            }
+        }
+    }
+
+    let dir_count: u64 = 0
+    let remaining = SS_MAX_FILE_BYTES
+    if ss_safe_join_under_root(trusted_root, ".ops/smartscripts") is .Some(dir_path) {
+        if fs_exists(dir_path) {
+            let entries = try {
+                std.sys.Fs.list(dir_path)?
+            } catch {
+                std.sys.IoError { .. } => []
+            }
+            for e in entries {
+                if e.hidden || e.name.starts_with(".") { continue }
+                dir_count += 1
+                // Stop publishes the active artifact and only a summary in the ledger.
+                if dir_count > 200 || remaining == 0 || !e.name.ends_with(".json") { continue }
+                let .Some(path) = ss_safe_join_under_root(dir_path, e.name) else { continue }
+                let .Some(raw) = ss_read_text_complete_bounded(path, remaining) else { continue }
+                remaining -= raw.len()
+                ss_note_script_health(mut health, raw, true)
+            }
+        }
+    }
+
+    let active_count: u64 = 0
+    let degraded_count: u64 = 0
+    for id in health.keys_view() {
+        if health.get_view_str(id) is .Some(degraded) {
+            if degraded.to_owned() { degraded_count += 1 } else { active_count += 1 }
+        }
+    }
+    "- smartscript_vitals: files=$dir_count active=$active_count degraded=$degraded_count"
+}
+
+priv fn ss_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn ss_clone_event_with_root(event: HookEvent, trusted: TrustedRoot) -> HookEvent {
+    HookEvent {
+        harness: event.harness,
+        tool_name: event.tool_name.clone(),
+        command_line: event.command_line.clone(),
+        file_paths: ss_clone_str_vec(event.file_paths),
+        write_contents: ss_clone_str_vec(event.write_contents),
+        cwd: trusted.trusted_root.clone(),
+        workspace_paths: ss_clone_str_vec(trusted.valid_workspaces),
+        conversation_id: event.conversation_id.clone(),
+        session_id: event.session_id.clone(),
+        artifact_dir: event.artifact_dir.clone(),
+        level_hint: event.level_hint.clone(),
+        invocation_num: event.invocation_num,
+        post_compact: event.post_compact,
+        swarm_action: event.swarm_action.clone(),
+        subagent_type: event.subagent_type.clone(),
+        args_is_null: event.args_is_null,
+        has_tool: event.has_tool,
+        has_conflicting_command_aliases: event.has_conflicting_command_aliases,
+    }
+}
+
+priv fn ss_format_session_start_response(msg: str, harness: Harness) -> str {
+    if msg.is_empty() {
+        return "{}"
+    }
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 160)
+    out.push_byte(123)
+    if harness == .Antigravity {
+        out.push_str("\"injectSteps\":[{\"systemMessage\":{")
+        push_json_str_field(mut out, true, "systemMessage", msg)
+        out.push_str("}}],\"terminationBehavior\":\"\"")
+    } else if is_codex_or_claude(harness) {
+        out.push_str("\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "SessionStart")
+        push_json_str_field(mut out, false, "additionalContext", msg)
+        out.push_byte(125)
+        push_json_str_field(mut out, false, "systemMessage", msg)
+        push_json_str_field(mut out, false, "additionalContext", msg)
+    } else {
+        push_json_str_field(mut out, true, "additionalContext", msg)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn evaluate_session_start(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(trusted) = ss_resolve_trusted_root(event) else {
+        return "{}"
+    }
+    let trusted_root = trusted.trusted_root.clone()
+    let trusted_event = ss_clone_event_with_root(event, trusted)
+
+    let mission_path_opt = ss_safe_join_under_root(trusted_root, ".ops/MISSION.json")
+    let current_path_opt = ss_safe_join_under_root(trusted_root, ".ops/CURRENT.md")
+    let config_path_opt = ss_safe_join_under_root(trusted_root, ".ops/fractalpus.json")
+
+    let has_mission = match mission_path_opt {
+        .Some(p) => fs_exists(p),
+        .None => false,
+    }
+    let has_current = match current_path_opt {
+        .Some(p) => fs_exists(p),
+        .None => false,
+    }
+    let has_config = match config_path_opt {
+        .Some(p) => fs_exists(p),
+        .None => false,
+    }
+    if !has_mission && !has_current && !has_config {
+        // A rotated shift may have queued messages before its board is set up.
+        // The stdio path passes an anonymous board event and stages its own drain.
+        let inbox = finish_delivery(prepare_inbox(trusted_event, true), true)
+        return ss_format_session_start_response(inbox, trusted_event.harness)
+    }
+
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let epoch_s: i64 = if wall_ns >= 0 { wall_ns / 1_000_000_000 } else { 0 }
+
+    let cfg_opt: Option<std.SecureMap<str, std.json.Value>> = if has_config {
+        match config_path_opt {
+            .Some(config_path) => match ss_read_text_complete_bounded(config_path, SS_MAX_FILE_BYTES) {
+                .Some(raw) => parse_json_opt(raw),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let config_repo = ss_extract_config_repo(cfg_opt)
+    let consent_state = ss_extract_federation_consent(cfg_opt)
+    let owned_globs = ss_extract_owned_globs(root)
+    let board_path_opt = ss_resolve_validated_board_path(trusted_root, cfg_opt)
+    let has_board = match board_path_opt {
+        .Some(p) => fs_exists(p),
+        .None => false,
+    }
+
+    let sections: Vec<str> = []
+    sections.push("[SESSION-START epoch=$epoch_s]")
+    sections.push("[FEDERATION-CONSENT] state=$consent_state")
+
+    let mission_ok = false
+    if has_mission {
+        match mission_path_opt {
+            .Some(mission_path) => {
+                let mission_banner = ss_validate_mission(mission_path, config_repo, trusted_root)
+                mission_ok = mission_banner.starts_with("[MISSION-ACTIVE]")
+                sections.push(mission_banner)
+            },
+            .None => {
+                sections.push("[MISSION-AUTHORITY-SKIPPED] missing MISSION.json")
+            },
+        }
+    } else {
+        sections.push("[MISSION-AUTHORITY-SKIPPED] missing MISSION.json")
+    }
+
+    sections.push(ss_build_workspace_root_binding(trusted_event, true))
+    sections.push(ss_build_native_blood_health(trusted_root, cfg_opt))
+    sections.push(ss_build_owned_glob_active_scars(trusted_root, owned_globs, wall_ns))
+    sections.push(ss_build_smartscript_vitals(trusted_root))
+
+    if has_board && mission_ok {
+        if board_path_opt is .Some(board_path) {
+            if ss_read_text_bounded(board_path, SS_MAX_FILE_BYTES) is .Some(raw_current) {
+                let cleaned_current = strip_utf8_bom(raw_current)
+                let clamped = ss_redact_and_clamp(cleaned_current, 4096, "... [truncated]")
+                if !clamped.trim().is_empty() {
+                    sections.push("[CURRENT-BOARD]\n$clamped")
+                }
+            }
+        }
+    }
+
+    let inbox_cid: str = if !trusted_event.conversation_id.is_empty() {
+        trusted_event.conversation_id.clone()
+    } else {
+        trusted_event.session_id.clone()
+    }
+    let inbox_safe = if inbox_cid.is_empty() {
+        false
+    } else {
+        let safe = safe_cid(inbox_cid)
+        if safe.is_empty() {
+            false
+        } else {
+            match ss_safe_join_under_root(trusted_root, ".ops/bus_inbox") {
+                .Some(inbox_dir) => {
+                    let jsonl_ok = ss_safe_join_under_root(trusted_root, ".ops/bus_inbox/$safe.jsonl") is .Some(_)
+                    let lock_ok = ss_safe_join_under_root(trusted_root, ".ops/bus_inbox/.$safe.jsonl.lock") is .Some(_)
+                    let cursor_ok = ss_safe_join_under_root(trusted_root, ".ops/bus_inbox/$safe.cursor.json") is .Some(_)
+                    let json_ok = ss_safe_join_under_root(trusted_root, ".ops/bus_inbox/$safe.json") is .Some(_)
+                    if jsonl_ok && lock_ok && cursor_ok && json_ok && fs_exists(inbox_dir) {
+                        let prefix = "${safe}_"
+                        let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+                            .Some(std.sys.Fs.list(inbox_dir)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        match listed_opt {
+                            .Some(entries) => for e in entries {
+                                if e.name.starts_with(prefix) && e.name.ends_with(".json") {
+                                    if ss_safe_join_under_root(trusted_root, ".ops/bus_inbox/${e.name}") is .None {
+                                        break false
+                                    }
+                                }
+                            } else {
+                                true
+                            },
+                            .None => false,
+                        }
+                    } else {
+                        jsonl_ok && lock_ok && cursor_ok && json_ok
+                    }
+                },
+                .None => false,
+            }
+        }
+    }
+
+    if inbox_safe {
+        let pending = prepare_inbox(trusted_event, true)
+        let fits = join_lines(sections, false).len() + 1 + pending.output.len() <= SS_MAX_MESSAGE_BYTES
+        let inbox_ctx = finish_delivery(move pending, fits)
+        if fits && !inbox_ctx.is_empty() {
+            sections.push(move inbox_ctx)
+        }
+    }
+
+    let raw_full_msg = join_lines(sections, false)
+    let full_msg = ss_redact_and_clamp(raw_full_msg, SS_MAX_MESSAGE_BYTES, "\n... [session-start truncated]")
+    ss_format_session_start_response(full_msg, trusted_event.harness)
+}

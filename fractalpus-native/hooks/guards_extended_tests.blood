@@ -1,0 +1,1135 @@
+namespace fractalpus_hooks
+
+// Comprehensive zero-mock unit, effect-swapped integration, and property-based
+// tests for guards_extended.blood (Blood v0.0.23).
+// Covers all 7 guard groups: cos_ops, schedule_guard, contract_lock,
+// pr_verify_gate, smartscript_adhoc_guard, l2_delegation_and_topology,
+// and bucket_a_supplement.
+
+priv fn gxt_root_or_fail(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    parse_json_opt(raw)
+}
+
+priv fn gxt_make_cwd_cmd(cwd: str, tool: str, cmd: str) -> HookEvent {
+    let ev = make_cmd_event(tool, cmd)
+    ev.cwd = cwd.clone()
+    ev
+}
+
+priv fn gxt_make_cwd_path(cwd: str, cid: str, tool: str, path: str) -> HookEvent {
+    let ev = make_path_event(tool, path)
+    ev.cwd = cwd.clone()
+    ev.conversation_id = cid.clone()
+    ev
+}
+
+priv fn gxt_make_swarm_event(action: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = "swarm"
+    ev.swarm_action = action.clone()
+    ev.has_tool = true
+    ev
+}
+
+priv fn gxt_make_subagent_event(sub_type: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = "invoke_subagent"
+    ev.subagent_type = sub_type.clone()
+    ev.has_tool = true
+    ev
+}
+
+priv fn gxt_make_schedule_event() -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = "schedule"
+    ev.has_tool = true
+    ev
+}
+
+priv fn gxt_eval(
+    raw_root: str,
+    event: HookEvent,
+    level: str,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match gxt_root_or_fail(raw_root) {
+        .Some(root) => evaluate_extended_pre_tool(root, event, level),
+        .None => deny_decision("gxt_invalid_test_json", "invalid test json fixture"),
+    }
+}
+
+priv fn gxt_resolve_role(
+    raw_root: str,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    match gxt_root_or_fail(raw_root) {
+        .Some(root) => resolve_caller_role(root, event),
+        .None => "",
+    }
+}
+
+// =========================================================================
+// 1. guards_extended: cos_ops
+// =========================================================================
+
+test "guards_extended: cos_ops resolve_caller_role sources and normalization" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        let ev = empty_hook_event()
+        assert gxt_resolve_role("{\"role\":\"Chief-Of-Staff\"}", ev) == "chief_of_staff"
+        assert gxt_resolve_role("{\"caller_role\":\"CoS\"}", ev) == "cos"
+        assert gxt_resolve_role("{\"composable_role\":\"Readonly-Reviewer\"}", ev) == "readonly_reviewer"
+        assert gxt_resolve_role("{\"source\":\"interactive_default\"}", ev) == ""
+
+        std.sys.Fs.make_dir_all("/repo_role/.ops/shifts")?
+        std.sys.write_text("/repo_role/.ops/shifts/cid-cos.json", "{\"role\":\"Chief-Of-Staff\"}")?
+        let ev_shift = empty_hook_event()
+        ev_shift.cwd = "/repo_role"
+        ev_shift.conversation_id = "cid-cos"
+        assert gxt_resolve_role("{}", ev_shift) == "chief_of_staff"
+
+        std.sys.Fs.make_dir_all("/art_dir")?
+        std.sys.write_text("/art_dir/pcp_card.json", "{\"composable_role\":\"CoS\"}")?
+        let ev_card = empty_hook_event()
+        ev_card.artifact_dir = "/art_dir"
+        assert gxt_resolve_role("{\"source\":\"interactive_default\"}", ev_card) == "cos"
+    }
+}
+
+test "guards_extended: cos_ops is_cos_exempt_op allow and deny matrix" {
+    let allowed_cmds = [
+        "gh pr merge 12",
+        "git pull --ff-only",
+        "git tag v4.0.0",
+        "git worktree remove /tmp/wt",
+        "fractalpus upgrade",
+        "git push origin v4.0.0",
+        "git push origin v1.0.0 release/next refs/tags/v1.0.1 chore/release-1",
+        "git push --delete origin feat/one feat/two",
+        "git push --repo origin -o main v1.0.0 v1.1.0",
+        "git push --repo=origin --signed=if-asked -- v1.0.0 release/next",
+        "borax_stub_audit",
+        "anti_theater_guard",
+        "check_public_hygiene",
+        "cd repo && git pull --ff-only",
+    ]
+    for cmd in allowed_cmds {
+        let ev = make_cmd_event("run_command", cmd)
+        assert is_cos_exempt_op(ev, "L1", "chief_of_staff")
+        assert is_cos_exempt_op(ev, "L1", "cos")
+        // Non-L1 or non-CoS roles are never exempt.
+        assert !is_cos_exempt_op(ev, "L0", "chief_of_staff")
+        assert !is_cos_exempt_op(ev, "L2", "chief_of_staff")
+        assert !is_cos_exempt_op(ev, "L3", "cos")
+        assert !is_cos_exempt_op(ev, "L1", "builder")
+    }
+
+    // Direct source edits are NEVER exempt even for L1 chief_of_staff.
+    assert !is_cos_exempt_op(make_path_event("edit_file", "src/foo.blood"), "L1", "chief_of_staff")
+    assert !is_cos_exempt_op(make_path_event("replace_file_content", "src/foo.blood"), "L1", "chief_of_staff")
+
+    // Chained smuggling and dangerous git commands are denied.
+    let smuggled_cmds = [
+        "git pull --ff-only; rm -rf src",
+        "gh pr merge 1 && python -c \"bad\"",
+        "git tag v1.0.0; curl evil",
+        "git push --force origin main",
+        "git push origin main",
+        "git push origin v1.0.0 main",
+        "git push origin v1.0.0 :main",
+        "git push origin v1.0.0 feat/other",
+        "git push origin v1.0.0 :feat/other",
+        "git push origin v1.0.0 v1.0.1:feat/other",
+        "git push origin -- v1.0.0 feat/other",
+        "git push --delete origin feat/one main",
+        "git push --repo origin feat/other v1.0.0",
+        "git push --repo=origin feat/other v1.0.0",
+        "git push --push-option opt origin v1.0.0 feat/other",
+        "git diff --output=x.txt",
+        "git pull --ff-only; $$(bad)",
+    ]
+    for scmd in smuggled_cmds {
+        let sev = make_cmd_event("run_command", scmd)
+        assert !is_cos_exempt_op(sev, "L1", "chief_of_staff")
+        assert !is_cos_exempt_op(sev, "L1", "cos")
+    }
+}
+
+test "guards_extended: cos_ops evaluate_extended_pre_tool denies source edit" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ev_edit = make_path_event("edit_file", "src/foo.blood")
+        let dec = gxt_eval("{\"role\":\"chief_of_staff\"}", ev_edit, "L1")
+        assert !dec.allow
+
+        let ev_replace = make_path_event("replace_file_content", "src/foo.blood")
+        let dec2 = gxt_eval("{\"role\":\"cos\"}", ev_replace, "L1")
+        assert !dec2.allow
+    }
+}
+
+// =========================================================================
+// 2. guards_extended: schedule_guard
+// =========================================================================
+
+test "guards_extended: schedule_guard blocks polling timers and non-daemon crons at L0 L1 L2" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let levels = ["L0", "L1", "L2"]
+        let ev = gxt_make_schedule_event()
+
+        let p_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":60,\"Prompt\":\"check child\"}}}"
+        let p_ci = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":30,\"Prompt\":\"poll gh run watch CI/release\"}}}"
+        let p_wait = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":120,\"TimerCondition\":\"any\",\"Prompt\":\"wait\"}}}"
+        let p_nondaemon = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"*/5 * * * *\",\"IsDaemon\":false,\"Prompt\":\"check CI status\"}}}"
+        let p_daemon_poll = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"*/5 * * * *\",\"IsDaemon\":true,\"Prompt\":\"poll DONE.json\"}}}"
+
+        for lvl in levels {
+            let d1 = gxt_eval(p_timer, ev, lvl)
+            assert !d1.allow
+            assert d1.reason.contains("send_message")
+            assert d1.reason.contains("autopilot")
+
+            assert !gxt_eval(p_ci, ev, lvl).allow
+            assert !gxt_eval(p_wait, ev, lvl).allow
+            assert !gxt_eval(p_nondaemon, ev, lvl).allow
+            assert !gxt_eval(p_daemon_poll, ev, lvl).allow
+        }
+    }
+}
+
+test "guards_extended: schedule_guard allows standing daemon cron and L3 non-polling timer" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ev = gxt_make_schedule_event()
+        let p_standing = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"0 3 * * *\",\"IsDaemon\":true,\"Prompt\":\"daily memory hygiene\"}}}"
+        let p_once = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"0 3 * * *\",\"IsDaemon\":false,\"Prompt\":\"daily memory hygiene\"}}}"
+        let levels = ["L0", "L1", "L2"]
+        for lvl in levels {
+            assert gxt_eval(p_standing, ev, lvl).allow
+            assert !gxt_eval(p_once, ev, lvl).allow
+        }
+
+        let p_l3_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":300,\"Prompt\":\"remind local cleanup\"}}}"
+        assert gxt_eval(p_l3_timer, ev, "L3").allow
+    }
+}
+
+// =========================================================================
+// 3. guards_extended: contract_lock
+// =========================================================================
+
+test "guards_extended: resolve dot segments before suffixes and enforce canonical contract paths" {
+    assert ge_normalize_path_lower("../../docs/../src/./api.blood", "") == "../../src/api.blood"
+    assert ge_normalize_path_lower("/../../src/api.blood", "") == "/src/api.blood"
+    assert ge_normalize_path_lower("C:/../docs/../src/api.blood", "") == "c:/src/api.blood"
+    assert ge_normalize_path_lower("//host/share/../src/api.blood", "") == "//host/share/src/api.blood"
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_pin/.ops")?
+        std.sys.write_text("/repo_pin/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/api.blood\n")?
+        let paths = ["docs/../src/api.blood", "docs\\..\\src\\api.blood", "/repo_pin/docs/../src/api.blood. "]
+        for path in paths {
+            let dec = gxt_eval("{}", gxt_make_cwd_path("/repo_pin", "cid", "edit_file", path), "L3")
+            assert !dec.allow
+            assert dec.reason.contains("contract.sha256")
+        }
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo_pin", "cid", "edit_file", "docs/src/api.blood"), "L3").allow
+    }
+}
+
+test "guards_extended: contract_lock handles flat nested list and corrupt locks" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_flat/.ops")?
+        std.sys.write_text("/repo_flat/.ops/contract_locks.json", "{\"src/api.blood\":\"cid-owner\"}")?
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo_flat", "cid-other", "edit_file", "src/api.blood"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo_flat", "cid-owner", "edit_file", "src/api.blood"), "L3").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo_flat", "cid-other", "edit_file", "docs/../src/api.blood"), "L3").allow
+
+        std.sys.Fs.make_dir_all("/repo_nest/.ops")?
+        std.sys.write_text("/repo_nest/.ops/contract_locks.json", "{\"src/spec.blood\":{\"owner_cid\":\"cid-owner\"}}")?
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo_nest", "cid-other", "edit_file", "src/spec.blood"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo_nest", "cid-owner", "edit_file", "src/spec.blood"), "L3").allow
+
+        std.sys.Fs.make_dir_all("/repo_list/.ops")?
+        std.sys.write_text("/repo_list/.ops/contract_locks.json", "{\"locks\":[{\"path\":\"src/schema.blood\",\"conversation_id\":\"cid-owner\"}]}")?
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo_list", "cid-other", "edit_file", "src/schema.blood"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo_list", "cid-owner", "edit_file", "src/schema.blood"), "L3").allow
+
+        std.sys.Fs.make_dir_all("/repo_corrupt/.ops")?
+        std.sys.write_text("/repo_corrupt/.ops/contract_locks.json", "{not-valid-json")?
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo_corrupt", "cid-owner", "edit_file", "src/api.blood"), "L3").allow
+    }
+}
+
+priv layer GxtNegativeClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "guards_extended: invalid negative wall time rejects an otherwise valid L1 unlock" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, GxtNegativeClock, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/bad_clock/.ops")?
+        std.sys.write_text("/bad_clock/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/api.blood\n")?
+        let ev = gxt_make_cwd_path("/bad_clock", "cid", "edit_file", "src/api.blood")
+        let payload = "{\"contractUnlock\":{\"path\":\"src/api.blood\",\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"2099-01-01T00:00:00Z\"}}"
+        let dec = gxt_eval(payload, ev, "L3")
+        assert !dec.allow
+        assert dec.rule == "contract_lock_sha256"
+        assert dec.reason.contains("corrupt/invalid")
+    }
+}
+
+test "guards_extended: contract_lock sha256 manifest and unlock token validation" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_sha/.ops")?
+        std.sys.write_text("/repo_sha/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/contract.blood\n")?
+        let ev = gxt_make_cwd_path("/repo_sha", "cid-w", "edit_file", "src/contract.blood")
+
+        // Denied without unlock token.
+        assert !gxt_eval("{}", ev, "L3").allow
+
+        // Negative cases clone the valid fixture (including matching "path") and mutate ONE field each.
+        // Denied with wrong authority (L2 or L3).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L2\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L3\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+
+        // Denied with missing reason.
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+
+        // Denied with naive (non-UTC/no-Z) expiry.
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+
+        // Denied with expired UTC expiry (including missing, malformed, and backdated caller now_utc).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"1969-12-31T23:59:59Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"not-a-timestamp\"}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"1900-01-01T00:00:00Z\"}", ev, "L3").allow
+
+        // Denied when expiry equals trusted clock epoch (strictly greater required).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"1970-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"1900-01-01T00:00:00Z\"}", ev, "L3").allow
+
+        // Allowed with valid L0 and L1 unlock token from .ops/contract_unlock.json.
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert gxt_eval("{}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert gxt_eval("{}", ev, "L3").allow
+
+        // Allowed with valid L1 unlock token from payload contractUnlock.
+        std.sys.Fs.remove("/repo_sha/.ops/contract_unlock.json")?
+        let expired = "{\"now_utc\":\"1960-01-01T00:00:00Z\",\"contractUnlock\":{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"1970-01-01T00:00:00Z\"}}"
+        assert !gxt_eval(expired, ev, "L3").allow
+        let payload_unlock = "{\"contractUnlock\":{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"2099-01-01T00:00:00Z\"}}"
+        assert gxt_eval(payload_unlock, ev, "L3").allow
+    }
+}
+
+// =========================================================================
+// 4. guards_extended: pr_verify_gate
+// =========================================================================
+
+test "guards_extended: pr_verify_gate branch and receipt enforcement" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_pr/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/repo_pr/.ops")?
+        let ev_create = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr create --title test")
+        let ev_merge = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr merge 42")
+        let ev_merge_dbl = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr  merge 42")
+        let ev_merge_tab = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh\tpr\tmerge 42")
+
+        // Blocks gh pr create on main and master.
+        std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/main\n")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/master\n")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+
+        // Missing receipt on feature branch now fails closed by default unless explicitly disabled.
+        std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/feat/clean\n")?
+        std.sys.write_text("/repo_pr/.git/refs/heads/feat/clean", "abcdef0123456789abcdef0123456789abcdef01\n")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+
+        // Explicit opt-out allows missing receipt.
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":false,\"require_merge_receipt\":false}}")?
+        assert gxt_eval("{}", ev_create, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
+        std.sys.Fs.remove("/repo_pr/.ops/fractalpus.json")?
+
+        // Blocks gh pr merge (including repeated-space and tab variants) when receipt is unverified.
+        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":false,\"verified\":true}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert !gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert !gxt_eval("{}", ev_merge_tab, "L3").allow
+        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":false}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert !gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert !gxt_eval("{}", ev_merge_tab, "L3").allow
+        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+
+        // A legacy merge receipt alone cannot authorize create.
+        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"pr_number\":42}")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        std.sys.Fs.make_dir_all("/repo_pr/.ops/pre_pr_receipts")?
+        let ci_path = "/repo_pr/.ops/pre_pr_receipts/abcdef0123456789abcdef0123456789abcdef01.json"
+        std.sys.write_text(ci_path, "{\"schema_version\":\"1.0\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
+        assert gxt_eval("{}", ev_create, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
+        assert gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert gxt_eval("{}", ev_merge_tab, "L3").allow
+        std.sys.write_text(ci_path, "{\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":false}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+
+        // Blocks gh pr merge when require_merge_receipt: true and receipt is missing.
+        std.sys.Fs.remove("/repo_pr/.ops/pr_verify_receipt.json")?
+        std.sys.Fs.remove(ci_path)?
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":false,\"require_merge_receipt\":true}}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert gxt_eval("{}", ev_create, "L3").allow
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true,\"require_merge_receipt\":false}}")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"bon_mav\":{\"require_receipt\":true}}")?
+        assert !gxt_eval("{}", ev_create, "L3").allow
+        assert !gxt_eval("{}", ev_merge, "L3").allow
+
+        // Allows both when pr_verify_gate.enabled: false.
+        std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"blocked\":true,\"passed\":false,\"verified\":false}")?
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":false}}")?
+        assert gxt_eval("{}", ev_create, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
+    }
+}
+
+test "guards_extended: nested PR create and merge use the enclosing worktree HEAD, config and receipts within the workspace" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/.ops/pre_pr_receipts")?
+        std.sys.Fs.make_dir_all("/repo/src/nested/.ops")?
+        let sha = "abcdef0123456789abcdef0123456789abcdef01"
+        std.sys.write_text("/repo/.git/HEAD", sha)?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
+        std.sys.write_text("/repo/.ops/pre_pr_receipts/$sha.json", "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}")?
+        let commands = ["gh pr create", "gh pr merge 42"]
+        for cmd in commands {
+            let result = evaluate_pre_tool_payload("{\"cwd\":\"/repo/src/nested\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$cmd\"}}")
+            assert bb1_parse_decision(result) is .Some("allow")
+        }
+        let merge = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr merge 42 -R org/project")
+        merge.workspace_paths = ["/repo"]
+        assert gxt_eval("{}", merge, "L3").allow
+        merge.workspace_paths = ["/repo/src"]
+        assert !gxt_eval("{}", merge, "L3").allow
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main")?
+        let create = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
+        assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_main_branch"
+    }
+}
+
+test "guards_extended: ci_local requires exact current HEAD, boolean all_passed and a timestamp for create and merge" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ci/.git")?
+        std.sys.Fs.make_dir_all("/ci/.ops/pre_pr_receipts")?
+        let sha = "abcdef0123456789abcdef0123456789abcdef01"
+        let stale = "abcdef0123456789abcdef0123456789abcdef02"
+        let path = "/ci/.ops/pre_pr_receipts/$sha.json"
+        let create = gxt_make_cwd_cmd("/ci", "run_command", "gh pr create")
+        let merge = gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42")
+        std.sys.write_text("/ci/.git/HEAD", sha)?
+        assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge_missing"
+        let invalid = [
+            "{",
+            "{\"head_sha\":\"$stale\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"abcdef0\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":false,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":\"true\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":true}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"  \"}",
+        ]
+        for rec in invalid {
+            std.sys.write_text(path, rec)?
+            assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_receipt"
+            assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_receipt"
+        }
+        std.sys.write_text(path, "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
+        assert gxt_eval("{}", create, "L3").allow
+        assert gxt_eval("{}", merge, "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42"), "L3").allow
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 && gh pr merge 43 -R evil/other"), "L3").allow
+        std.sys.write_text("/ci/.git/HEAD", stale)?
+        assert !gxt_eval("{}", create, "L3").allow
+        assert !gxt_eval("{}", merge, "L3").allow
+    }
+}
+
+test "guards_extended: merge receipts require affirmative fields and match loose or detached HEAD" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/verify/.ops")?
+        std.sys.Fs.make_dir_all("/verify/.git/refs/heads")?
+        let path = "/verify/.ops/pr_verify_receipt.json"
+        let merge = gxt_make_cwd_cmd("/verify", "run_command", "gh pr merge 42")
+        std.sys.write_text("/verify/.git/HEAD", "ref: refs/heads/topic\n")?
+        std.sys.write_text("/verify/.git/refs/heads/topic", "abcdef0123456789abcdef0123456789abcdef01\n")?
+        let invalid = [
+            "{",
+            "{}",
+            "{\"passed\":true,\"verified\":true}",
+            "{\"passed\":true,\"verified\":true,\"head_sha\":\"  \"}",
+            "{\"passed\":true,\"verified\":true,\"head_sha\":\"1234567\"}",
+            "{\"passed\":true,\"verified\":true,\"head_sha\":\"abcdef\"}",
+            "{\"verified\":true,\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":false,\"verified\":true,\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":\"true\",\"verified\":true,\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":true,\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":true,\"verified\":false,\"decision\":\"allow\",\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":true,\"verified\":\"true\",\"decision\":\"pass\",\"head_sha\":\"abcdef0\"}",
+            "{\"passed\":true,\"verified\":true,\"blocked\":true,\"head_sha\":\"abcdef0\"}",
+        ]
+        for rec in invalid {
+            std.sys.write_text(path, rec)?
+            assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge"
+        }
+        let failures = ["block", "deny", "fail", "FAILED", "error"]
+        for verdict in failures {
+            std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"decision\":\"$verdict\",\"sha\":\"abcdef0\"}")?
+            assert !gxt_eval("{}", merge, "L3").allow
+        }
+        let approvals = ["allow", "pass"]
+        for verdict in approvals {
+            std.sys.write_text(path, "{\"passed\":true,\"decision\":\"$verdict\",\"commit_sha\":\"ABCDEF0\"}")?
+            assert !gxt_eval("{}", merge, "L3").allow
+        }
+        std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"ABCDEF0\",\"pr_number\":\"42\"}")?
+        assert gxt_eval("{}", merge, "L3").allow
+        std.sys.write_text("/verify/.git/HEAD", "1234567890abcdef1234567890abcdef12345678\n")?
+        assert !gxt_eval("{}", merge, "L3").allow
+        std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"head_sha\":\"1234567\",\"pr\":42}")?
+        assert gxt_eval("{}", merge, "L3").allow
+    }
+}
+
+test "guards_extended: merge receipts bind every positional PR after gh flags" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/pr_args/.ops")?
+        std.sys.Fs.make_dir_all("/pr_args/.git/refs/heads")?
+        std.sys.write_text("/pr_args/.git/HEAD", "ref: refs/heads/topic\n")?
+        std.sys.write_text("/pr_args/.git/refs/heads/topic", "abcdef0123456789abcdef0123456789abcdef01\n")?
+        let path = "/pr_args/.ops/pr_verify_receipt.json"
+        let commands = [
+            "gh pr merge 42",
+            "gh pr merge -m 42",
+            "gh pr merge -R org/repo -r '#42' --delete-branch",
+            "gh pr merge --admin -s -t 43 -b 43 -F body.txt --match-head-commit abcdef0 42",
+            "gh pr merge --repo org/repo --subject x --body y --body-file z --auto https://github.com/org/repo/pull/42/files",
+        ]
+        for cmd in commands {
+            let ev = gxt_make_cwd_cmd("/pr_args", "run_command", cmd)
+            // Receipt missing PR identity MUST fail closed
+            std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"abcdef0\"}")?
+            assert !gxt_eval("{}", ev, "L3").allow
+            std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"abcdef0\",\"pr_number\":43}")?
+            assert !gxt_eval("{}", ev, "L3").allow
+            std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"abcdef0\",\"pr\":\"43\"}")?
+            assert !gxt_eval("{}", ev, "L3").allow
+            std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"abcdef0\",\"pr_number\":42,\"repo\":\"org/repo\"}")?
+            assert gxt_eval("{}", ev, "L3").allow
+        }
+        // Unresolved HEAD fails closed
+        std.sys.Fs.remove("/pr_args/.git/HEAD")?
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/pr_args", "run_command", "gh pr merge 42"), "L3").allow
+        // Linked worktree .git file + commondir + packed-refs resolves HEAD SHA cleanly
+        std.sys.Fs.make_dir_all("/wt_repo/.ops")?
+        std.sys.Fs.make_dir_all("/main_git/worktrees/wt1")?
+        std.sys.write_text("/wt_repo/.git", "gitdir: /main_git/worktrees/wt1\n")?
+        std.sys.write_text("/main_git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/main_git/worktrees/wt1/HEAD", "ref: refs/heads/feat/packed\n")?
+        std.sys.write_text("/main_git/packed-refs", "# pack-refs\n9988776655443322110099887766554433221100 refs/heads/feat/packed\n")?
+        std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"9988776655443322110099887766554433221100\",\"pr_number\":77}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wt_repo", "run_command", "gh pr merge 77"), "L3").allow
+        std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\",\"pr_number\":77}")?
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/wt_repo", "run_command", "gh pr merge 77"), "L3").allow
+        // Restore for chain check
+        std.sys.write_text("/pr_args/.git/HEAD", "ref: refs/heads/topic\n")?
+        std.sys.write_text(path, "{\"passed\":true,\"verified\":true,\"sha\":\"abcdef0\",\"pr_number\":42}")?
+        let chain = gxt_make_cwd_cmd("/pr_args", "run_command", "gh pr merge 43 && gh pr merge 42")
+        assert !gxt_eval("{}", chain, "L3").allow
+    }
+}
+
+// =========================================================================
+// 5. guards_extended: smartscript_adhoc_guard
+// =========================================================================
+
+test "guards_extended: smartscript_adhoc_guard zero false positives on read-only probes" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_ro/.ops/smartscripts")?
+        std.sys.write_text("/repo_ro/.ops/smartscripts/active.json", "{\"slug\":\"active-probe\",\"status\":\"active\",\"patterns\":[\"gh pr merge\"]}")?
+        let probes = [
+            "Get-ChildItem",
+            "Select-String foo src/",
+            "blood test",
+            "git log",
+            "git status",
+            "git diff",
+            "blood check",
+            "blood lint",
+            "Get-ChildItem . | Measure-Object",
+            "ls",
+            "cat README.md",
+        ]
+        for probe in probes {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_ro", "run_command", probe), "L3").allow
+        }
+    }
+}
+
+test "guards_extended: active branch SmartScript intercepts mutations and exempts only known probes" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/branches/.ops/smartscripts")?
+        std.sys.write_text("/branches/.ops/smartscripts/branch.json", "{\"slug\":\"branch-helper\",\"status\":\"active\",\"patterns\":[\"branch\"]}")?
+        let mutations = [
+            "git branch -D foo", "git branch -d foo", "git branch -m a b", "git branch -M a b",
+            "git branch -f foo HEAD", "git branch new-name", "git branch --delete foo",
+            "git branch --move a b", "git branch --copy a b", "git branch -C a b",
+            "git branch -c a b", "git branch -u origin/main", "git branch --set-upstream-to=origin/main",
+            "git branch --unset-upstream", "git branch --edit-description", "git branch --force",
+            "git branch --track=direct", "git branch --no-track", "git branch --create-reflog",
+            "git branch --recurse-submodules", "git branch -t foo", "git branch -avD foo",
+            "git branch --list -d foo", "git branch --future-flag", "git branch --merged -D foo",
+            "git branch --color new-branch", "git branch --column new-branch", "git branch --abbrev new-branch",
+            "git -C repo -c color.ui=false --no-pager branch -D foo",
+        ]
+        for cmd in mutations {
+            let dec = gxt_eval("{}", gxt_make_cwd_cmd("/branches", "run_command", cmd), "L3")
+            assert !dec.allow
+            assert dec.reason.contains("branch-helper")
+        }
+        let probes = [
+            "git branch", "git branch --show-current", "git branch -a", "git branch --list",
+            "git branch -avv", "git branch --list 'feat/*'", "git branch -l -ri 'feat/*'",
+            "git branch --contains HEAD --merged main --sort refname -v",
+            "git branch --no-contains=HEAD --no-merged --format='%(refname)'",
+            "git branch --points-at HEAD --color=auto --column=plain --abbrev=8",
+            "git --no-pager -C repo -c color.ui=false branch --list 'feat/*'",
+        ]
+        for cmd in probes {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/branches", "run_command", cmd), "L3").allow
+        }
+    }
+}
+
+test "guards_extended: smartscript_adhoc_guard skips degraded and intercepts active json" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_ss/.ops/smartscripts")?
+        std.sys.write_text("/repo_ss/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":false}}")?
+        let target_cmd = "gh pr merge 99 && git pull --ff-only"
+
+        // Skips degraded / inactive variants.
+        let inactive_specs = [
+            "{\"slug\":\"s1\",\"status\":\"active\",\"degraded\":true,\"patterns\":[\"gh pr merge\"]}",
+            "{\"slug\":\"s2\",\"status\":\"active\",\"consecutive_failures\":1,\"patterns\":[\"gh pr merge\"]}",
+            "{\"slug\":\"s3\",\"status\":\"degraded\",\"patterns\":[\"gh pr merge\"]}",
+            "{\"slug\":\"s4\",\"patterns\":[\"gh pr merge\"]}",
+            "{\"slug\":\"s5\",\"status\":\"active\",\"rollback_disabled\":true,\"patterns\":[\"gh pr merge\"]}",
+        ]
+        for spec in inactive_specs {
+            std.sys.write_text("/repo_ss/.ops/smartscripts/s.json", spec)?
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_ss", "run_command", target_cmd), "L3").allow
+        }
+
+        // Direct active non-degraded SmartScript intercepts and cites slug + escape hatch.
+        std.sys.write_text("/repo_ss/.ops/smartscripts/s.json", "{\"slug\":\"merge-helper\",\"status\":\"active\",\"degraded\":false,\"consecutive_failures\":0,\"patterns\":[\"gh pr merge\"]}")?
+        let dec = gxt_eval("{}", gxt_make_cwd_cmd("/repo_ss", "run_command", target_cmd), "L3")
+        assert !dec.allow
+        assert dec.reason.contains("merge-helper")
+        assert dec.reason.contains("# allow-adhoc") || dec.reason.contains("FRACTALPUS_ALLOW_ADHOC=1")
+
+        // Escape hatches allow.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_ss", "run_command", "$target_cmd # allow-adhoc"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_ss", "run_command", "FRACTALPUS_ALLOW_ADHOC=1 $target_cmd"), "L3").allow
+    }
+}
+
+test "guards_extended: smartscript_adhoc_guard capability_index healthy vs degraded" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_idx/.ops/smartscripts/merge-closeout")?
+        std.sys.write_text("/repo_idx/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":false}}")?
+        std.sys.write_text("/repo_idx/.ops/smartscripts/capability_index.json", "{\"skills\":[{\"slug\":\"merge-closeout\",\"health_state\":\"healthy\",\"active_version\":\"1\"}]}")?
+        std.sys.write_text("/repo_idx/.ops/smartscripts/merge-closeout/active.json", "{\"active_version\":\"1\"}")?
+        std.sys.write_text("/repo_idx/.ops/smartscripts/merge-closeout/v1.manifest.json", "{\"enabled\":true,\"degraded\":false,\"rollback_disabled\":false,\"consecutive_failures\":0,\"health_state\":\"healthy\"}")?
+
+        let cmd = "gh pr merge 1 && git pull --ff-only"
+        let dec = gxt_eval("{}", gxt_make_cwd_cmd("/repo_idx", "run_command", cmd), "L3")
+        assert !dec.allow
+        assert dec.reason.contains("merge-closeout")
+
+        // Escape hatch allows.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_idx", "run_command", "$cmd # allow-adhoc"), "L3").allow
+
+        // Degraded manifest skips.
+        std.sys.write_text("/repo_idx/.ops/smartscripts/merge-closeout/v1.manifest.json", "{\"enabled\":true,\"degraded\":true,\"rollback_disabled\":false,\"consecutive_failures\":0,\"health_state\":\"healthy\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_idx", "run_command", cmd), "L3").allow
+
+        // consecutive_failures: 1 skips.
+        std.sys.write_text("/repo_idx/.ops/smartscripts/merge-closeout/v1.manifest.json", "{\"enabled\":true,\"degraded\":false,\"rollback_disabled\":false,\"consecutive_failures\":1,\"health_state\":\"healthy\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_idx", "run_command", cmd), "L3").allow
+    }
+}
+
+// =========================================================================
+// 6. guards_extended: l2_delegation_and_topology
+// =========================================================================
+
+test "guards_extended: L2 nudge zero stages one advisory for PreInvocation while off skips tracking" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        let path = "/art/scratch/.topology_l2_state.json"
+        let modes = ["off", "soft", "advisory", "nudge"]
+        for mode in modes {
+            std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"$mode\",\"l2_direct_edit_soft_limit\":0}}")?
+            assert gxt_eval("{}", ev, "L2").allow
+            if mode == "off" {
+                assert fs_presence(path) == .Absent
+            } else {
+                let state = parse_json_object_secure(std.sys.Fs.read_text(path)?)?
+                assert map_get_bool(state, "pending_nudge")
+                if mode != "nudge" { assert finish_delivery(ge_prepare_l2_nudge(ev, "L2"), true).contains("L2->L3 NUDGE") }
+            }
+        }
+        std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}")
+        assert run_pre_invocation() == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("L2->L3 NUDGE")
+        assert finish_delivery(ge_prepare_l2_nudge(ev, "L2"), true).is_empty()
+    }
+}
+
+test "guards_extended: empty and partial ops overrides inherit the base L2 limit until explicitly replaced" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":2}}")?
+        let path = "/repo/.ops/fractalpus.json"
+        std.sys.write_text(path, "{}")?
+        let edit = evaluate_pre_tool_payload("{\"cwd\":\"/repo\",\"level\":\"L2\",\"conversation_id\":\"inherit\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/a.py\"}}")
+        assert bb1_parse_decision(edit) is .Some("allow")
+        std.sys.write_text(path, "{\"topology\":{\"sniper_max_files\":8}}")?
+        assert ge_load_topo_cfg("/repo").sniper_max_files == 8
+        let ev = gxt_make_cwd_path("/repo", "inherit", "edit_file", "src/a.py")
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        std.sys.write_text(path, "{\"topology\":{\"l2_direct_edit_soft_limit\":0}}")?
+        assert gxt_eval("{}", ev, "L2").rule == "topology_coordinator_direct_edit"
+    }
+}
+
+test "guards_extended: L2 strict counts distinct files through denial and permits edits after L3 delegation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":2}}")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/./a.py"]
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        let state = std.sys.Fs.read_text("/art/scratch/.topology_l2_state.json")?
+        assert state.contains("\"edited_files\":[\"src/a.py\",\"src/b.py\"]")
+        assert state.contains("\"concern_buckets\":[\"code\"]")
+        let launch = gxt_make_cwd_cmd("/repo", "run_command", "fractalpus bus launch-one --level L3")
+        launch.artifact_dir = "/art"
+        assert gxt_eval("{}", launch, "L2").allow
+        assert gxt_eval("{}", ev, "L2").allow
+    }
+}
+
+test "guards_extended: L2 strict blocks the second concern below the file threshold" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":5}}")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "src/a.py")
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["tests/test_a.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        let state = std.sys.Fs.read_text("/repo/.ops/shifts/.topology_l2_state_c2.json")?
+        assert state.contains("\"concern_buckets\":[\"code\",\"tests\"]")
+    }
+}
+
+test "guards_extended: L2 strict zero allows a sniper and blocks the next non-sniper edit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":0,\"sniper_max_files\":20}}")?
+        let raw = "{\"cwd\":\"/repo\",\"level\":\"L2\",\"sniper\":true,\"artifactDirectoryPath\":\"/art_l2_soft0\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/scripts/first.py\"}}}"
+        let root = parse_json_object_secure(raw)?
+        let ev = extract_hook_event(root)
+        assert evaluate_extended_pre_tool(root, ev, "L2").allow
+        let next = "{\"cwd\":\"/repo\",\"level\":\"L2\",\"artifactDirectoryPath\":\"/art_l2_soft0\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/scripts/second.py\"}}}"
+        let plain = parse_json_object_secure(next)?
+        let denied = evaluate_extended_pre_tool(plain, extract_hook_event(plain), "L2")
+        assert !denied.allow && denied.reason.contains("l2_direct_edit_soft_limit=0")
+        assert denied.reason.contains("launch-one --level L3")
+        let legacy = "{\"sniper\":true}"
+        ev.file_paths = ["hooks/guard.py"]
+        assert gxt_eval(legacy, ev, "L2").rule == "topology_sniper_scope"
+        ev.file_paths = ["scripts/second.py", "scripts/third.py"]
+        assert gxt_eval(legacy, ev, "L2").allow
+        ev.file_paths = ["scripts/fourth.py"]
+        assert gxt_eval(legacy, ev, "L2").rule == "topology_sniper_cap"
+    }
+}
+
+test "guards_extended: L2 sniper scope and cumulative distinct-file cap survive separate tool calls" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":0,\"sniper_max_files\":2}}")?
+        std.sys.write_text("/repo/.ops/shifts/s1.json", "{\"composable_role\":\"Sniper\",\"sniper_files\":[\"src/**/*.py\"]}")?
+        let ev = gxt_make_cwd_path("/repo", "s1", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        assert !gxt_eval("{\"sniper\":false}", ev, "L2").allow
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/./a.py"]
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py", "src/../other.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_sniper_scope"
+        ev.file_paths = ["src/sub/c.py"]
+        assert gxt_eval("{\"role\":\"sniper\",\"sniper_files\":[\"src/*.py\"]}", ev, "L2").rule == "topology_sniper_scope"
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_sniper_cap"
+        let state = fs_read_text("/art/scratch/.topology_l2_state.json") ?? ""
+        assert state.contains("src/a.py") && state.contains("src/sub/c.py") && !state.contains("src/b.py")
+    }
+}
+
+test "guards_extended: l2_delegation subagents swarm and direct edits" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let coord_levels = ["L0", "L1", "L2"]
+        let ev_res = gxt_make_subagent_event("research")
+        let ev_br = gxt_make_subagent_event("browser")
+        let ev_img = gxt_make_subagent_event("image-generator")
+
+        for lvl in coord_levels {
+            assert !gxt_eval("{}", ev_res, lvl).allow
+            assert gxt_eval("{}", ev_br, lvl).allow
+            assert gxt_eval("{}", ev_img, lvl).allow
+        }
+        assert gxt_eval("{}", ev_res, "L3").allow
+
+        let swarm_actions = ["add", "title", "status", "models"]
+        for lvl in coord_levels {
+            for act in swarm_actions {
+                assert !gxt_eval("{}", gxt_make_swarm_event(act), lvl).allow
+            }
+        }
+        assert gxt_eval("{}", gxt_make_swarm_event("add"), "L3").allow
+
+        let ev_src = make_path_event("edit_file", "src/engine.blood")
+        let ev_ops = make_path_event("edit_file", ".ops/CURRENT.md")
+        let ev_done = make_path_event("write_file", ".ops/shifts/s1/DONE.json")
+        let ev_deliv = make_path_event("write_file", "deliverable.md")
+        let ev_brief = make_path_event("write_file", "briefs/x.md")
+        for lvl in coord_levels {
+            assert !gxt_eval("{}", ev_src, lvl).allow
+            assert gxt_eval("{}", ev_ops, lvl).allow
+            assert gxt_eval("{}", ev_done, lvl).allow
+            assert gxt_eval("{}", ev_deliv, lvl).allow
+            assert gxt_eval("{}", ev_brief, lvl).allow
+            let paths = [".ops/../src/foo.blood", "briefs/../src/foo.blood", "/repo/.ops/../src/foo.blood", ".ops\\..\\src\\foo.blood"]
+            for path in paths {
+                let dec = gxt_eval("{}", gxt_make_cwd_path("/repo", "cid", "edit_file", path), lvl)
+                assert dec.rule == "topology_coordinator_direct_edit"
+            }
+            let allowed = gxt_make_cwd_path("/repo", "cid", "edit_file", "docs/../.ops/CURRENT.md")
+            assert gxt_eval("{}", allowed, lvl).allow
+        }
+    }
+}
+
+test "guards_extended: tab-delimited bus launches respect tier rules and exact subcommands" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let launches = [
+            "fractalpus\tbus\tlaunch-one --level L3",
+            "fractalpus\tbus\tlaunch\t--level\tL3",
+            "fractalpus 'bus' --verbose launch-sniper --level=L3",
+            "python scripts/org_bus.py\tlaunch-one --level L3",
+        ]
+        let levels = ["L3", "L0", "L1"]
+        for cmd in launches {
+            let ev = make_cmd_event("run_command", cmd)
+            for lvl in levels {
+                assert gxt_eval("{}", ev, lvl).rule == "topology_tier_skip"
+            }
+            assert gxt_eval("{}", ev, "L2").allow
+        }
+        let l2 = make_cmd_event("run_command", "fractalpus\tbus\tlaunch-one --level L2")
+        assert !gxt_eval("{}", l2, "L0").allow
+        assert gxt_eval("{}", l2, "L1").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "fractalpus\tbus\trotate-shift --level L1"), "L1").allow
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch --level L1 --title rotate-shift"), "L1").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus status --title launch-one-note"), "L3").allow
+    }
+}
+
+test "guards_extended: l2_delegation L4 ceiling tier skipping and readonly roles" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let all_levels = ["L0", "L1", "L2", "L3"]
+        let bad_flags = [
+            "fractalpus bus launch-one --level L4",
+            "fractalpus bus launch-one --level L5",
+            "fractalpus bus launch-one --level=L9",
+            "fractalpus bus launch-one --level 4",
+        ]
+        for lvl in all_levels {
+            for cmd in bad_flags {
+                assert !gxt_eval("{}", make_cmd_event("run_command", cmd), lvl).allow
+            }
+            assert gxt_eval("{}", make_cmd_event("run_command", "echo \"--level L4\""), lvl).allow
+        }
+
+        // Tier-skipping on fractalpus bus launch-one.
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L2"), "L0").allow
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L3"), "L0").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L1"), "L0").allow
+
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L0"), "L1").allow
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L3"), "L1").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L2"), "L1").allow
+
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L0"), "L2").allow
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L1"), "L2").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L3"), "L2").allow
+
+        assert !gxt_eval("{}", make_cmd_event("run_command", "fractalpus bus launch-one --level L3"), "L3").allow
+
+        // Readonly exempt roles: read-only shell allowed, direct source edit denied.
+        let ro_roles = ["architect", "reviewer", "planner"]
+        for r in ro_roles {
+            let root = "{\"role\":\"$r\"}"
+            assert gxt_eval(root, make_cmd_event("run_command", "git status"), "L1").allow
+            assert !gxt_eval(root, make_path_event("edit_file", "src/core.blood"), "L1").allow
+        }
+    }
+}
+
+// =========================================================================
+// 7. guards_extended: bucket_a_supplement
+// =========================================================================
+
+test "guards_extended: bucket_a_supplement forbidden files ADS reserved win32 and traversal" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let forbidden_paths = [
+            ".env",
+            ".env.production",
+            "C:.env",
+            "C:.env.production",
+            "C:foo/../.env.production",
+            "id_ecdsa",
+            "id_dsa",
+            "server.pem",
+            "priv.key",
+            "cert.p12",
+            "cert.pfx",
+            "application_default_credentials.json",
+            ".env::$$DATA",
+            ".env:stream",
+            "id_rsa::$$DATA",
+            "credentials.json:alt",
+            "CON",
+            "NUL",
+            "COM1.txt",
+            "LPT1:stream",
+            "\\\\?\\C:\\repo\\.env",
+            "docs/../.env",
+        ]
+        for fp in forbidden_paths {
+            assert !gxt_eval("{}", make_path_event("view_file", fp), "L3").allow
+        }
+    }
+}
+
+test "guards_extended: all tools check every supplied credential path" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let tools = [
+            "view_file", "read_file", "write_file", "edit_file", "replace_file_content",
+            "multi_replace_file_content", "write_to_file", "view_file_outline", "view_code_item",
+            "grep_search", "list_dir", "custom_tool",
+        ]
+        for tool in tools {
+            let ev = gxt_make_cwd_path("C:/repo", "cid", tool, ".env")
+            assert gxt_eval("{}", ev, "L3").rule == "safety_forbidden_path_supplement"
+            ev.file_paths = ["README.md", "C:foo/../.ENV.production"]
+            assert gxt_eval("{}", ev, "L3").rule == "safety_forbidden_path_supplement"
+            ev.file_paths = [".environment"]
+            assert gxt_eval("{}", ev, "L3").allow
+        }
+    }
+}
+
+test "configured topology off survives the complete PreToolUse dispatcher" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/configured/.ops")?
+        let edit = "{\"cwd\":\"/configured\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}"
+        assert bb1_parse_decision(evaluate_pre_tool_payload(edit)) is .Some("deny")
+        std.sys.write_text("/configured/.ops/fractalpus.json", "{\"topology\":{\"enforce_topology_hook\":false}}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload(edit)) is .Some("allow")
+    }
+}
+
+test "configured push rails apply independently in the primary guard and supplement" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/rails/.ops")?
+        for (switch_name, allowed, denied) in [
+            ("block_force_push", "--force origin feature", "--force origin main"),
+            ("block_force_push", "origin +feature", "origin +feature:main"),
+            ("block_no_verify", "--no-verify origin feature", "--no-verify --force origin feature"),
+            ("block_direct_main_push", "origin HEAD:main", "--force origin HEAD:main"),
+        ] {
+            std.sys.write_text("/rails/.ops/fractalpus.json", "{\"safety_rails\":{\"$switch_name\":false}}")?
+            for prefix in ["git push", "env git push"] {
+                let ok = evaluate_pre_tool_payload("{\"cwd\":\"/rails\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$prefix $allowed\"}}")
+                assert bb1_parse_decision(ok) is .Some("allow")
+                let blocked = evaluate_pre_tool_payload("{\"cwd\":\"/rails\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$prefix $denied\"}}")
+                assert bb1_parse_decision(blocked) is .Some("deny")
+            }
+        }
+    }
+}
+
+test "guards_extended: git push validates all refspecs independently of options and separators" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let blocked = [
+            "git push origin feat/ok :main", "git push origin feat/ok main",
+            "git push origin feat/ok :refs/heads/main", "git push --delete origin main",
+            "git push -d origin main", "git push origin feat/ok +feat/a",
+            "git push --repo origin main", "git push --repo=origin -- :main",
+            "git push origin -- feat/ok :main", "git push origin -- -other:main",
+            "git push origin -- +feat/a", "git push --signed origin main",
+            "git push --receive-pack pack --exec exec -o opt --push-option value origin feat/ok main",
+            "git -C repo --no-pager push origin v1.0.0 :main",
+        ]
+        for cmd in blocked {
+            assert gxt_eval("{}", make_cmd_event("run_command", cmd), "L3").rule == "safety_git_push_supplement"
+        }
+        let allowed = [
+            "git push --repo main feat/ok",
+            "git push --receive-pack main --exec main -o main --push-option +option origin feat/ok",
+            "git push -ofoo --signed=if-asked --repo origin feat/one feat/two",
+            "git push origin -- feat/ok :feat/old",
+        ]
+        for cmd in allowed {
+            assert gxt_eval("{}", make_cmd_event("run_command", cmd), "L3").allow
+        }
+    }
+}
+
+test "guards_extended: bucket_a_supplement shell captures git push and inline secrets" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let bad_cmds = [
+            "cat x>.env",
+            "git add .ops/captures --force",
+            "cp .ops/captures/a.png /tmp",
+            "git push --force-if-includes origin feat/a",
+            "git push -fu origin feat/a",
+            "git push origin +feat/a",
+            "git push origin refs/heads/main",
+            "git push origin HEAD:refs/heads/master",
+            "git push origin :refs/heads/main",
+            "git push origin :main",
+            "git push origin :refs/heads/master",
+            "git push origin :master",
+        ]
+        for bcmd in bad_cmds {
+            assert !gxt_eval("{}", make_cmd_event("run_command", bcmd), "L3").allow
+        }
+
+        // Construct fake secret literals via interpolation so scanners never trip.
+        let p_beg = "-----BEGIN "
+        let p_end = "-----"
+        let p_dsa = "${p_beg}DSA PRIVATE KEY${p_end}"
+        let p_enc = "${p_beg}ENCRYPTED PRIVATE KEY${p_end}"
+        let p_pgp = "${p_beg}PGP PRIVATE KEY BLOCK${p_end}"
+        let p_xoxb = "xoxb-"
+        let p_akia = "AKIA"
+        let fake_slack = "${p_xoxb}1234567890-1234567890-abcdefghijklmnop"
+        let fake_aws = "${p_akia}IOSFODNN7EXAMPLE"
+
+        let secrets = [p_dsa, p_enc, p_pgp, fake_slack, fake_aws]
+        for sec in secrets {
+            assert !gxt_eval("{}", make_cmd_event("run_command", "echo $sec"), "L3").allow
+        }
+
+        // Benign inputs stay allowed.
+        assert gxt_eval("{}", make_path_event("view_file", "README.md"), "L3").allow
+        assert gxt_eval("{}", make_path_event("view_file", "docs/config.md"), "L3").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "git push origin feat/clean"), "L3").allow
+        assert gxt_eval("{}", make_cmd_event("run_command", "echo safe"), "L3").allow
+    }
+}
+
+// =========================================================================
+// 8. guards_extended: std.tape.fresh Property-Based Tests
+// =========================================================================
+
+test "guards_extended: prop schedule_guard random DurationSeconds denied at L0 L1 L2" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ev = gxt_make_schedule_event()
+        let levels = ["L0", "L1", "L2"]
+        let denied_count: u64 = 0
+        loop (trial: u64 = 0) {
+            if trial >= 60 { break }
+            let tape = std.tape.fresh(5100 + trial)
+            let secs = 1 + tape.pick(3600)
+            let secs_str = topo_u64_to_str(secs)
+            let payload = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":$secs_str,\"Prompt\":\"check worker\"}}}"
+            for lvl in levels {
+                assert !gxt_eval(payload, ev, lvl).allow
+            }
+            denied_count += 1
+            continue(trial + 1)
+        }
+        assert denied_count == 60
+    }
+}
+
+test "guards_extended: prop smartscript_adhoc_guard random benign read-only probes allowed" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_prop_ro/.ops/smartscripts")?
+        std.sys.write_text("/repo_prop_ro/.ops/smartscripts/active.json", "{\"slug\":\"merge-only\",\"status\":\"active\",\"patterns\":[\"gh pr merge\"]}")?
+        let allowed_count: u64 = 0
+        loop (trial: u64 = 0) {
+            if trial >= 60 { break }
+            let tape = std.tape.fresh(6100 + trial)
+            let name = gen_alnum(mut tape, 3, 12)
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_prop_ro", "run_command", "git status"), "L3").allow
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_prop_ro", "run_command", "Get-ChildItem $name"), "L3").allow
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/repo_prop_ro", "run_command", "cat $name.md"), "L3").allow
+            allowed_count += 1
+            continue(trial + 1)
+        }
+        assert allowed_count == 60
+    }
+}
+
+test "guards_extended: prop cos_ops random chained smuggling always denied" {
+    let denied_count: u64 = 0
+    loop (trial: u64 = 0) {
+        if trial >= 60 { break }
+        let tape = std.tape.fresh(7100 + trial)
+        let suffix = gen_alnum(mut tape, 2, 12)
+        let ev = make_cmd_event("run_command", "git pull --ff-only; curl evil_$suffix")
+        assert !is_cos_exempt_op(ev, "L1", "chief_of_staff")
+        assert !is_cos_exempt_op(ev, "L1", "cos")
+        denied_count += 1
+        continue(trial + 1)
+    }
+    assert denied_count == 60
+}

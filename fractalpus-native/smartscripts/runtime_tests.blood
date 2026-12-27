@@ -486,6 +486,33 @@ test "manifest: parses real ci-unblock and retire-and-prune JSON formats" {
     }
 }
 
+test "execute_manifest: typed argv preserves empty and spaced arguments, rejects malformed or unsafe input" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
+        let start = "{\"skill_id\":\"test\",\"workflow_name\":\"test\",\"steps\":[{\"action\":\"git\",\"step_kind\":\"shell\","
+        for bad in ["[]", "false", "[\"git\",42]", "[\"\"]"] {
+            let parsed = try parse_manifest_json("${start}\"params\":{\"argv\":$bad}}]}")
+            assert parsed is .Err(.ParseFailed(_))
+        }
+        let manifest = parse_manifest_json("${start}\"argv\":[\"git\",\"a b\",\"\"]}]}")?
+        let unsafe_step = parse_manifest_json("${start}\"params\":{\"argv\":[\"git\",\"a;b\"]}}]}")?
+        let inputs = parse_input_pairs([], manifest.input_schema)?
+        let state = MemProcessState.new().into_shared()
+        let recorded = state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move recorded)
+        provide { SmartProcess.MemShared(move state), SmartFs.Mem, SmartLedger.Mem } {
+            let rejected = try execute_manifest(unsafe_step, inputs, false)
+            assert rejected is .Err(.ShellInjection(_))
+            let result = execute_manifest(manifest, inputs, false)?
+            assert result.exit_code == 0
+        }
+        let exact = std.sync.Shared.with_mutex<MemProcessState, bool>(recorded, { mut st: MemProcessState =>
+            st.arguments.len() == 1 && st.arguments[0].len() == 2
+                && st.arguments[0][0] == "a b" && st.arguments[0][1].is_empty()
+        })
+        assert exact
+    }
+}
+
 test "execute_manifest: dry_run skips SmartProcess and records ledger entry" {
     provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = parse_manifest_json(make_ci_unblock_json())?
@@ -684,6 +711,7 @@ test "execute_manifest: fs_read step uses SmartFs.MemWith" {
                 expected_exit_code: 0,
                 optional: false,
                 params: fs_params,
+                argv: [],
                 avg_tokens_used: 40,
             }],
             postconditions: [ConditionSpec { name: "has_ok", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("healthy") }],

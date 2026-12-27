@@ -53,6 +53,44 @@ def _sample_child_model(cfg: dict[str, Any], tier: str) -> str:
     return str(cfg.get("models", {}).get(tier, ""))
 
 
+def _append_verified_routing_outcome(
+    ledger_path: Path,
+    *,
+    gear: str,
+    level: str,
+    role: str,
+    passed: bool,
+    selected_model: str = "",
+    actual_usd: float | None = None,
+    latency_ms: float | None = None,
+    complexity_bucket: str | None = None,
+    pr_number: int = 1,
+) -> dict[str, Any]:
+    rec = {
+        "schema": "routing_outcome_v1",
+        "gear": gear,
+        "selected_gear": gear,
+        "level": level,
+        "role": role,
+        "selected_model": selected_model,
+        "outcome_verified": True,
+        "pr_number": pr_number,
+        "candidate_sha": f"sha-{pr_number}",
+        "passed": passed,
+        "verified_pass": passed,
+        "merged": passed,
+        "first_pass_ci": passed,
+        "reward_scalar": 1.0 if passed else 0.0,
+        "actual_usd": actual_usd,
+        "latency_ms": latency_ms,
+        "complexity_bucket": complexity_bucket,
+    }
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return rec
+
+
 def test_routing_ledger_ingestion_skips_decision_only_and_malformed(tmp_path: Path) -> None:
     cfg = _load_cfg()
     ops_dir = tmp_path / ".ops"
@@ -105,13 +143,19 @@ def test_routing_ledger_ingestion_skips_decision_only_and_malformed(tmp_path: Pa
     assert rec_pass["passed"] is True
     assert rec_fail["passed"] is False
 
-    bandit_direct = ContextualThompsonBandit()
-    count = bandit_direct.ingest_routing_ledger(ledger_path)
+    # Strict default (require_verified=True) quarantines legacy unverified routing_outcome_v1 rows.
+    bandit_strict = ContextualThompsonBandit()
+    assert bandit_strict.ingest_routing_ledger(ledger_path) == 0
+    assert bandit_strict.quarantined_unverified_rows >= 2
+
+    # Explicit opt-in (require_verified=False) ingests legacy routing_outcome_v1 rows.
+    bandit_legacy = ContextualThompsonBandit()
+    count = bandit_legacy.ingest_routing_ledger(ledger_path, require_verified=False)
     assert count == 2
-    assert bandit_direct.routing_ledger_samples == 2
+    assert bandit_legacy.routing_ledger_samples == 2
 
     bandit_ops = ContextualThompsonBandit()
-    ops_count = bandit_ops.ingest_ops_dir(ops_dir)
+    ops_count = bandit_ops.ingest_ops_dir(ops_dir, require_verified=False)
     assert ops_count >= 2
     assert bandit_ops.routing_ledger_samples == 2
 
@@ -129,8 +173,8 @@ def test_routing_ledger_feedback_shifts_up_on_failures(tmp_path: Path) -> None:
     ledger_path = ops_dir / "routing_ledger.jsonl"
     sample_model = _sample_child_model(cfg, "worker")
 
-    for _ in range(18):
-        at.record_routing_outcome(
+    for idx in range(18):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="eco",
             level="worker",
@@ -140,8 +184,9 @@ def test_routing_ledger_feedback_shifts_up_on_failures(tmp_path: Path) -> None:
             actual_usd=0.02,
             latency_ms=3000.0,
             complexity_bucket="medium",
+            pr_number=100 + idx,
         )
-        at.record_routing_outcome(
+        _append_verified_routing_outcome(
             ledger_path,
             gear="cruise",
             level="worker",
@@ -151,9 +196,10 @@ def test_routing_ledger_feedback_shifts_up_on_failures(tmp_path: Path) -> None:
             actual_usd=0.03,
             latency_ms=3500.0,
             complexity_bucket="medium",
+            pr_number=200 + idx,
         )
-    for _ in range(18):
-        at.record_routing_outcome(
+    for idx in range(18):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="high",
             level="worker",
@@ -163,6 +209,7 @@ def test_routing_ledger_feedback_shifts_up_on_failures(tmp_path: Path) -> None:
             actual_usd=0.025,
             latency_ms=1200.0,
             complexity_bucket="medium",
+            pr_number=300 + idx,
         )
 
     decision = at.select_transmission_gear_and_model(
@@ -195,8 +242,8 @@ def test_routing_ledger_feedback_shifts_down_on_passing_eco(tmp_path: Path) -> N
     ledger_path = ops_dir / "routing_ledger.jsonl"
     sample_model = _sample_child_model(cfg, "worker")
 
-    for _ in range(25):
-        at.record_routing_outcome(
+    for idx in range(25):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="eco",
             level="worker",
@@ -206,9 +253,10 @@ def test_routing_ledger_feedback_shifts_down_on_passing_eco(tmp_path: Path) -> N
             actual_usd=0.001,
             latency_ms=250.0,
             complexity_bucket="low",
+            pr_number=400 + idx,
         )
-    for _ in range(12):
-        at.record_routing_outcome(
+    for idx in range(12):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="high",
             level="worker",
@@ -218,6 +266,7 @@ def test_routing_ledger_feedback_shifts_down_on_passing_eco(tmp_path: Path) -> N
             actual_usd=0.12,
             latency_ms=4500.0,
             complexity_bucket="low",
+            pr_number=500 + idx,
         )
 
     decision = at.select_transmission_gear_and_model(
@@ -758,8 +807,8 @@ def test_resolve_gear_with_bandit_dedup_and_shifted_sample_consistency(
     ledger_path = ops_dir / "routing_ledger.jsonl"
     sample_model = _sample_child_model(cfg, "worker")
 
-    for _ in range(5):
-        at.record_routing_outcome(
+    for idx in range(5):
+        _append_verified_routing_outcome(
             ledger_path,
             gear="eco",
             level="worker",
@@ -769,6 +818,7 @@ def test_resolve_gear_with_bandit_dedup_and_shifted_sample_consistency(
             actual_usd=0.002,
             latency_ms=300.0,
             complexity_bucket="medium",
+            pr_number=700 + idx,
         )
 
     res_both = gs.resolve_gear_with_bandit(

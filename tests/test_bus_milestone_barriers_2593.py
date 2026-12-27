@@ -14,9 +14,9 @@ def command(tmp_path):
     milestones.register_subcommands(parser.add_subparsers())
     ops = tmp_path / ".ops"
 
-    def run(action, *options):
+    def run(action, *options, ops_dir=ops):
         args = parser.parse_args(
-            ["milestone", action, "release", "--ops-dir", str(ops), *options]
+            ["milestone", action, "release", "--ops-dir", str(ops_dir), *options]
         )
         return milestones._run(args)
 
@@ -76,11 +76,11 @@ def test_invalid_evidence_and_conflicts(command, tmp_path):
 def test_concurrent_replays(command, tmp_path, monkeypatch):
     calls = []
 
-    def send(**kwargs):
-        calls.append(kwargs["to"])
-        return dict(ok=True, envelope_id=kwargs["idempotency_key"])
+    def send(envelope, *, ops_dir):
+        calls.append(envelope.to)
+        return dict(ok=True, envelope_id=envelope.envelope_id)
 
-    monkeypatch.setattr(milestones, "send_comms_message", send)
+    monkeypatch.setattr(milestones, "route_envelope", send)
     command("create", "--required", "a,b")
     inputs = [arrival(tmp_path, lane) for lane in "ab"] * 4
     with ThreadPoolExecutor(8) as pool:
@@ -92,11 +92,11 @@ def test_concurrent_replays(command, tmp_path, monkeypatch):
 def test_resume_partial_delivery(command, tmp_path, monkeypatch):
     calls = []
 
-    def send(**kwargs):
-        calls.append(kwargs["idempotency_key"])
-        return dict(ok=len(calls) != 2, envelope_id=calls[-1])
+    def send(envelope, *, ops_dir):
+        calls.append(envelope.idempotency_key)
+        return dict(ok=len(calls) != 2, envelope_id=envelope.envelope_id)
 
-    monkeypatch.setattr(milestones, "send_comms_message", send)
+    monkeypatch.setattr(milestones, "route_envelope", send)
     command("create", "--required", "a")
     args = arrival(tmp_path, "a")
     with pytest.raises(ValueError, match="Wake failed"):
@@ -120,10 +120,66 @@ def test_connected_lane_push(command, tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         milestones,
-        "send_comms_message",
-        partial(milestones.send_comms_message, transport=transport),
+        "route_envelope",
+        partial(milestones.route_envelope, transport=transport),
     )
     command("create", "--required", "a", "--subscribe", "@qa")
     command("arrive", *arrival(tmp_path, "a"))
     assert pushed == [("qa-session", "URGENT")]
     assert not list_inbox("@qa", ops_dir=ops)
+
+
+def test_replay_after_router_acceptance(command, tmp_path, monkeypatch):
+    from functools import partial
+
+    from fractalpus.comms.directory import register_entry
+
+    ops = tmp_path / ".ops"
+    register_entry("@qa", "qa-session", ops_dir=ops)
+    delivered = []
+
+    def transport(cid, text, envelope):
+        delivered.append(envelope.envelope_id)
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        milestones,
+        "route_envelope",
+        partial(milestones.route_envelope, transport=transport),
+    )
+    command("create", "--required", "a", "--subscribe", "@qa")
+    args = arrival(tmp_path, "a")
+    save = milestones._save
+
+    def interrupt(db, state):
+        save(db, state)
+        if state["deliveries"]:
+            raise RuntimeError("checkpoint interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(milestones, "_save", interrupt)
+        with pytest.raises(RuntimeError, match="checkpoint interrupted"):
+            command("arrive", *args)
+
+    (wake_id,) = delivered
+    pending = command("status")
+    assert pending["deliveries"] == {}
+    assert pending["wake_ids"]["@qa"] == wake_id
+    assert command("arrive", *args)["complete"]
+    assert delivered == [wake_id]
+    (line,) = (ops / "capability_ledger.jsonl").read_text().splitlines()
+    wakes = json.loads(line)["detail"]["decision_effect"]["wake_envelopes"]
+    assert wakes == command("status")["deliveries"] == {"@qa": wake_id}
+
+
+def test_custom_ops_dir_isolated(command, tmp_path):
+    ops = tmp_path / "custom"
+    command("create", "--required", "a", "--subscribe", "@qa", ops_dir=ops)
+    command("arrive", *arrival(tmp_path, "a"), ops_dir=ops)
+    assert (ops / "milestones.sqlite3").is_file()
+    state = command("status", ops_dir=ops)
+    (item,) = list_inbox("@qa", ops_dir=ops)
+    assert item["envelope"]["envelope_id"] == state["deliveries"]["@qa"]
+    (line,) = (ops / "capability_ledger.jsonl").read_text().splitlines()
+    assert json.loads(line)["event_id"] == state["ledger_event"]
+    assert not (tmp_path / ".ops").exists()

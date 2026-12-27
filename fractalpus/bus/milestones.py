@@ -8,12 +8,18 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fractalpus.bus import register_bus_command
-from fractalpus.capability_discovery import record_capability_event
+from fractalpus.capability_discovery import (
+    PROVENANCE_LIVE,
+    normalize_ledger_record,
+    record_capability_event,
+)
 from fractalpus.comms.directory import resolve_comms_ops_dir
-from fractalpus.comms.router import send_comms_message
+from fractalpus.comms.envelope import make_envelope
+from fractalpus.comms.router import route_envelope
 
 
 def _key(value):
@@ -60,6 +66,49 @@ def _save(db, state):
     )
 
 
+def _record_invocation(ops, execution, detail):
+    fields = dict(
+        stage="invoked",
+        execution_id=execution,
+        capability_id="bus.milestone",
+        detail=detail,
+    )
+    # The shared writer always appends ".ops" to its repository root.
+    if ops.name == ".ops":
+        return record_capability_event(ops.parent, **fields)
+
+    # SQLite serializes milestone writers. Recover a custom ledger append
+    # that succeeded before the corresponding SQLite checkpoint.
+    path = ops / "capability_ledger.jsonl"
+    with path.open("a+", encoding="utf-8") as ledger:
+        ledger.seek(0)
+        for line in ledger:
+            if execution not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(row, dict)
+                and row.get("execution_id") == execution
+                and row.get("stage") == "invoked"
+            ):
+                return row
+        event = normalize_ledger_record(
+            {
+                **fields,
+                "schema_version": "1.0",
+                "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+                "parent_event_id": None,
+                "provenance": PROVENANCE_LIVE,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        ledger.write(json.dumps(event, sort_keys=True) + "\n")
+        return event
+
+
 def _release(db, ops, name, target):
     # Serialize competing final arrivals and checkpoint each external effect.
     # Stable keys cover a crash between router acceptance and SQLite commit.
@@ -70,7 +119,8 @@ def _release(db, ops, name, target):
         if target:
             if target in state["deliveries"]:
                 return
-            result = send_comms_message(
+            envelope = make_envelope(
+                envelope_id=state["wake_ids"][target],
                 to=target,
                 kind="HANDOFF",
                 priority="URGENT",
@@ -83,18 +133,19 @@ def _release(db, ops, name, target):
                 },
                 correlation_id=execution,
                 idempotency_key=f"{execution}:{target}",
-                ops_dir=ops,
             )
-            if not result.get("ok"):
+            result = route_envelope(envelope, ops_dir=ops)
+            if (
+                not result.get("ok")
+                or result.get("envelope_id") != envelope.envelope_id
+            ):
                 raise ValueError(f"Wake failed for {target}")
             state["deliveries"][target] = result["envelope_id"]
         elif not state["ledger_event"]:
             # Router acceptance does not establish downstream consumption.
-            event = record_capability_event(
-                ops.parent,
-                stage="invoked",
-                execution_id=execution,
-                capability_id="bus.milestone",
+            event = _record_invocation(
+                ops,
+                execution,
                 detail={
                     "milestone": name,
                     "arrivals": state["arrivals"],
@@ -150,8 +201,15 @@ def _run(args):
                     raise ValueError("Lane is not required")
                 if state["arrivals"].setdefault(args.lane, proof) != proof:
                     raise ValueError("Conflicting arrival")
+                ready = len(state["arrivals"]) == len(state["required"])
+                # Commit identities with the final arrival, before any router call.
+                if ready and "wake_ids" not in state:
+                    state["wake_ids"] = {
+                        target: state["deliveries"].get(target) or uuid.uuid4().hex
+                        for target in state["subscribers"]
+                    }
                 _save(db, state)
-            if len(state["arrivals"]) == len(state["required"]):
+            if ready:
                 for target in state["subscribers"]:
                     _release(db, ops, name, target)
                 _release(db, ops, name, None)

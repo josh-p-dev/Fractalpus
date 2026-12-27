@@ -208,6 +208,50 @@ def test_scan_pr_ci_bottlenecks_alert_and_deduped_issue_filing(tmp_path: Path) -
         assert mock_run.call_count == 1
 
 
+def test_ship_sharded_verify_invokes_ci_bottleneck_sensor(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+    from types import SimpleNamespace
+    from fractalpus.commands import ship_sharded_cell
+
+    ops_dir = tmp_path / ".ops"
+    fake_pool = SimpleNamespace(
+        lease_registry=SimpleNamespace(inspect_lease=lambda _pr: None),
+        run_shard_precheck_and_ops=lambda *a, **kw: SimpleNamespace(
+            ok=True,
+            reason="verified",
+            to_dict=lambda: {"ok": True, "reason": "verified"},
+        ),
+    )
+    args = argparse.Namespace(
+        pr=2671,
+        shard="@cos-1",
+        execute=True,
+        dry_run=False,
+        smartscripts=None,
+        token="tok-1",
+        route_id=None,
+        lane_id="",
+        done_json_path="",
+        cid="",
+        repo=str(tmp_path),
+        ops_dir=str(ops_dir),
+        leases_dir=None,
+        json=True,
+        json_global=False,
+    )
+    with patch.object(ship_sharded_cell, "_make_pool", return_value=fake_pool), patch(
+        "fractalpus.ci_bottleneck_sensor._fetch_pr_workflow_jobs",
+        return_value=_pr2671_jobs_payload()["jobs"],
+    ):
+        rc = ship_sharded_cell._cmd_verify(args)
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["ci_bottleneck_scan"]["ok"] is False
+    assert out["ci_bottleneck_scan"]["alert"].startswith("[METAFRICTION_CI_BOTTLENECK] PR #2671:")
+    assert (ops_dir / "metafriction_events.jsonl").is_file()
+
+
 def test_workflow_deserialization_contracts() -> None:
     blood_ci = BLOOD_CI_YML.read_text(encoding="utf-8")
     assert "quarantine-hazard-scan:" in blood_ci

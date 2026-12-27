@@ -139,13 +139,20 @@ def emit_io_helpers_ready(
     return result
 
 
-def _maybe_emit_io_ready_once(target: Path, *, via: str) -> None:
+def _maybe_emit_io_ready_once(
+    target: Path,
+    *,
+    via: str,
+    ops_dir: Path | str | None = None,
+) -> None:
     if _IO_READY_EMITTED or getattr(_EMIT_LOCAL, "active", False):
         return
     if _is_ledger_path(target):
         return
+    if ops_dir is None:
+        return
     emit_io_helpers_ready(
-        ops_dir=None,
+        ops_dir=ops_dir,
         detail={"via": via, "target_name": target.name},
     )
 

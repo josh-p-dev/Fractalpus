@@ -1176,5 +1176,96 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         let r_sib = ap_loo_score_ledger_jsonl(sym_inv_b, 0.001, 3u64)?
         assert r_sib.contains("\"ok\":true")
         assert r_sib.contains("\"invoked\":2")
+
+        // Shift-Left Pass-7 P1 #1: Shared-file deletions evaluate combined MDL delta per canonical path.
+        // Two organs sharing co_mdl.py each with loo_loss_delta=0.75, tokens=1000, lambda=0.001 have
+        // combined loss 1.5 > 1.0 token benefit (net MDL reduction would be -0.5) -> NEITHER may delete!
+        let shared_mdl_inc: [str] = [
+            "{\"organ_id\":\"mdl_a\",\"path\":\"fractalpus/experimental/co_mdl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}",
+            "{\"organ_id\":\"mdl_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}"
+        ]
+        let r_smi = ap_loo_score_ledger_jsonl(shared_mdl_inc, 0.001, 3u64)?
+        assert r_smi.contains("\"ok\":true")
+        assert r_smi.contains("\"deletion_count\":0")
+        assert r_smi.contains("\"kept_count\":2")
+        assert r_smi.contains("\"total_tokens_reclaimed\":0")
+        assert r_smi.contains("\"net_mdl_reduction\":0")
+        assert !r_smi.contains("\"action\":\"DELETE\"")
+
+        // Positive control: shared file with combined loss 0.6 < 1.0 token benefit still deletes both (net reduction +0.4).
+        let shared_mdl_ok: [str] = [
+            "{\"organ_id\":\"mdl_ok_a\",\"path\":\"fractalpus/experimental/co_mdl_ok.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}",
+            "{\"organ_id\":\"mdl_ok_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl_ok.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}"
+        ]
+        let r_smok = ap_loo_score_ledger_jsonl(shared_mdl_ok, 0.001, 3u64)?
+        assert r_smok.contains("\"ok\":true")
+        assert r_smok.contains("\"deletion_count\":2")
+        assert r_smok.contains("\"total_tokens_reclaimed\":1000")
+
+        // Shift-Left Pass-7 P1 #4: Replayed lifecycle evidence under the same execution_id cannot
+        // rehabilitate fake zero-finding work in EITHER row order.
+        let replay_fake_a: [str] = [
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_rfa = ap_loo_score_ledger_jsonl(replay_fake_a, 0.001, 3u64)?
+        assert r_rfa.contains("\"ok\":true")
+        assert r_rfa.contains("\"genuine_effective\":0")
+        assert r_rfa.contains("\"fake_effective_rejected\":1")
+        assert r_rfa.contains("\"action\":\"DELETE\"")
+
+        let replay_fake_b: [str] = [
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_rfb = ap_loo_score_ledger_jsonl(replay_fake_b, 0.001, 3u64)?
+        assert r_rfb.contains("\"ok\":true")
+        assert r_rfb.contains("\"genuine_effective\":0")
+        assert r_rfb.contains("\"fake_effective_rejected\":1")
+        assert r_rfb.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left Pass-7 P1 #5: Failed executions (detail.success:false) cannot qualify as genuinely effective,
+        // even when scan metrics are absent or replayed under the same execution_id.
+        let failed_eff: [str] = [
+            "{\"organ_id\":\"fail_org\",\"path\":\"fractalpus/experimental/fo.py\",\"state\":\"effective\",\"detail\":{\"success\":false,\"saved_ms\":250},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_fe = ap_loo_score_ledger_jsonl(failed_eff, 0.001, 3u64)?
+        assert r_fe.contains("\"ok\":true")
+        assert r_fe.contains("\"genuine_effective\":0")
+        assert r_fe.contains("\"fake_effective_rejected\":1")
+        assert r_fe.contains("\"net_saved_ms\":0")
+        assert r_fe.contains("\"action\":\"DELETE\"")
+
+        let failed_split: [str] = [
+            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"state\":\"executed\",\"detail\":{\"success\":false},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_fsp = ap_loo_score_ledger_jsonl(failed_split, 0.001, 3u64)?
+        assert r_fsp.contains("\"ok\":true")
+        assert r_fsp.contains("\"genuine_effective\":0")
+        assert r_fsp.contains("\"fake_effective_rejected\":1")
+        assert r_fsp.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left Pass-7 P2 #6: Per-organ synthetic rejection counts are 100% input-order independent.
+        let ord_syn_first: [str] = [
+            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"effective\",\"provenance\":\"synthetic\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"executed\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let ord_live_first: [str] = [
+            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"executed\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"effective\",\"provenance\":\"synthetic\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_osf = ap_loo_score_ledger_jsonl(ord_syn_first, 0.001, 3u64)?
+        let r_olf = ap_loo_score_ledger_jsonl(ord_live_first, 0.001, 3u64)?
+        assert r_osf == r_olf
+        assert r_osf.contains("\"fake_effective_rejected\":1")
+
+        // Pass-7 parity: dogfood empty measured_benefit preserves outer signed losses in autophagy_loo too.
+        let df_empty_mb_loss: [str] = [
+            "{\"organ_id\":\"df_loss\",\"path\":\"fractalpus/experimental/dfl.py\",\"state\":\"executed\",\"dogfood\":true,\"saved_ms\":-100,\"measured_benefit\":{},\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_dfl = ap_loo_score_ledger_jsonl(df_empty_mb_loss, 0.001, 3u64)?
+        assert r_dfl.contains("\"ok\":true")
+        assert r_dfl.contains("\"net_saved_ms\":-100")
     }
 }

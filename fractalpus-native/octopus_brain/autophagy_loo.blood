@@ -373,7 +373,23 @@ priv struct ApLooParsedRow {
     has_mb_tokens_saved: bool,
     mb_tokens_saved: i64,
     has_mb_positive: bool,
+    success_false: bool,
     error_msg: str,
+}
+
+@derive(Copy)
+priv struct ApLooExecEvidence {
+    files_checked: u64,
+    findings: u64,
+    findings_count: u64,
+    verified_actions: u64,
+    remediations: u64,
+    prevented_defects: u64,
+    violations_caught: u64,
+    blocked: bool,
+    is_dogfood: bool,
+    has_mb_positive: bool,
+    success_false: bool,
 }
 
 @derive(Copy)
@@ -383,6 +399,8 @@ priv struct ApLooExecSeen {
     invoked_explicit: bool,
     counted_effective: bool,
     effective_val: u64,
+    counted_fake_effective: bool,
+    fake_effective_val: u64,
     has_saved_ms: bool,
     saved_ms: f64,
     has_tokens_saved: bool,
@@ -1299,6 +1317,17 @@ priv fn ap_loo_parse_fields(
                     row.blocked = true
                 }
             }
+        } else if key == "success" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_bool_strict(mut sc) else {
+                    return false
+                }
+                if !v {
+                    row.success_false = true
+                }
+            }
         } else if key == "saved_ms" || key == "ms_saved" {
             if ap_loo_scan_match_lit(mut sc, "null") {
                 // ignore null
@@ -1585,6 +1614,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         has_mb_tokens_saved: false,
         mb_tokens_saved: 0i64,
         has_mb_positive: false,
+        success_false: false,
         error_msg: "",
     }
     if !trimmed.starts_with("{") {
@@ -1603,36 +1633,44 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         row.error_msg = "malformed ledger line: trailing garbage after JSON object"
         return row
     }
-    // Reconcile measured_benefit vs outer savings (dogfood requires measured_benefit per effective_work.py).
-    if row.has_measured_benefit_obj {
-        if row.is_dogfood {
-            row.has_saved_ms = row.has_mb_saved_ms
-            row.saved_ms = row.mb_saved_ms
-            row.has_tokens_saved = row.has_mb_tokens_saved
-            row.tokens_saved = row.mb_tokens_saved
-        } else {
-            if row.has_mb_saved_ms {
-                if row.has_saved_ms && row.saved_ms != row.mb_saved_ms {
-                    row.error_msg = "malformed ledger line: conflicting saved_ms alias"
-                    return row
-                }
+    // Reconcile measured_benefit vs outer savings (dogfood requires measured_benefit for positive credit,
+    // while always preserving uncovered or worse signed outer losses).
+    if row.is_dogfood {
+        if row.has_measured_benefit_obj && row.has_mb_saved_ms {
+            if !(row.has_saved_ms && row.saved_ms < 0.0 && row.saved_ms < row.mb_saved_ms) {
                 row.has_saved_ms = true
                 row.saved_ms = row.mb_saved_ms
             }
-            if row.has_mb_tokens_saved {
-                if row.has_tokens_saved && row.tokens_saved != row.mb_tokens_saved {
-                    row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
-                    return row
-                }
+        } else if !(row.has_saved_ms && row.saved_ms < 0.0) {
+            row.has_saved_ms = false
+            row.saved_ms = 0.0
+        }
+        if row.has_measured_benefit_obj && row.has_mb_tokens_saved {
+            if !(row.has_tokens_saved && row.tokens_saved < 0i64 && row.tokens_saved < row.mb_tokens_saved) {
                 row.has_tokens_saved = true
                 row.tokens_saved = row.mb_tokens_saved
             }
+        } else if !(row.has_tokens_saved && row.tokens_saved < 0i64) {
+            row.has_tokens_saved = false
+            row.tokens_saved = 0i64
         }
-    } else if row.is_dogfood {
-        row.has_saved_ms = false
-        row.saved_ms = 0.0
-        row.has_tokens_saved = false
-        row.tokens_saved = 0i64
+    } else if row.has_measured_benefit_obj {
+        if row.has_mb_saved_ms {
+            if row.has_saved_ms && row.saved_ms != row.mb_saved_ms {
+                row.error_msg = "malformed ledger line: conflicting saved_ms alias"
+                return row
+            }
+            row.has_saved_ms = true
+            row.saved_ms = row.mb_saved_ms
+        }
+        if row.has_mb_tokens_saved {
+            if row.has_tokens_saved && row.tokens_saved != row.mb_tokens_saved {
+                row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
+                return row
+            }
+            row.has_tokens_saved = true
+            row.tokens_saved = row.mb_tokens_saved
+        }
     }
     if row.organ_id.is_empty() {
         row.error_msg = "malformed ledger line: missing organ_id"
@@ -1739,6 +1777,8 @@ pub fn ap_loo_score_ledger_jsonl(
     let kind_keys: Vec<str> = Vec.new()
     let waves_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let execs_seen: std.SecureMap<str, ApLooExecSeen> = std.SecureMap.new<str, ApLooExecSeen>()?
+    let exec_evidence: std.SecureMap<str, ApLooExecEvidence> = std.SecureMap.new<str, ApLooExecEvidence>()?
+    let non_live_rejected_by_organ: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let receipt_to_exec: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
     let exec_to_wave: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
 
@@ -1811,7 +1851,63 @@ pub fn ap_loo_score_ledger_jsonl(
         }
     }
 
+    // Pass 1c: merge execution evidence per canonical (organ_id, dedup_id) BEFORE classifying
+    // effectiveness so replayed or split lifecycle rows cannot launder fake/failed/unmeasured work.
+    for i: u64 in 0u64..parsed_rows.len() {
+        let rec: view ApLooParsedRow = parsed_rows[i]
+        if rec.is_non_live {
+            continue
+        }
+        let dedup_id: str = if !rec.execution_id.is_empty() {
+            "exec:${rec.execution_id}"
+        } else if !rec.receipt_id.is_empty() {
+            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped_exec) => "exec:${mapped_exec}",
+                .None => "receipt:${rec.receipt_id}",
+            }
+        } else {
+            ""
+        }
+        if !dedup_id.is_empty() {
+            let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
+            match exec_evidence.index_of_str_opt(ek) {
+                .None => {
+                    let ev: ApLooExecEvidence = ApLooExecEvidence {
+                        files_checked: rec.files_checked,
+                        findings: rec.findings,
+                        findings_count: rec.findings_count,
+                        verified_actions: rec.verified_actions,
+                        remediations: rec.remediations,
+                        prevented_defects: rec.prevented_defects,
+                        violations_caught: rec.violations_caught,
+                        blocked: rec.blocked,
+                        is_dogfood: rec.is_dogfood,
+                        has_mb_positive: rec.has_mb_positive,
+                        success_false: rec.success_false,
+                    }
+                    exec_evidence.insert(move ek, move ev)
+                },
+                .Some(ev_idx) => {
+                    let evs: [ApLooExecEvidence] = exec_evidence.values_view_mut()
+                    evs[ev_idx].files_checked = ap_loo_max_u64(evs[ev_idx].files_checked, rec.files_checked)
+                    evs[ev_idx].findings = ap_loo_max_u64(evs[ev_idx].findings, rec.findings)
+                    evs[ev_idx].findings_count = ap_loo_max_u64(evs[ev_idx].findings_count, rec.findings_count)
+                    evs[ev_idx].verified_actions = ap_loo_max_u64(evs[ev_idx].verified_actions, rec.verified_actions)
+                    evs[ev_idx].remediations = ap_loo_max_u64(evs[ev_idx].remediations, rec.remediations)
+                    evs[ev_idx].prevented_defects = ap_loo_max_u64(evs[ev_idx].prevented_defects, rec.prevented_defects)
+                    evs[ev_idx].violations_caught = ap_loo_max_u64(evs[ev_idx].violations_caught, rec.violations_caught)
+                    evs[ev_idx].blocked = evs[ev_idx].blocked || rec.blocked
+                    evs[ev_idx].is_dogfood = evs[ev_idx].is_dogfood || rec.is_dogfood
+                    evs[ev_idx].has_mb_positive = evs[ev_idx].has_mb_positive || rec.has_mb_positive
+                    evs[ev_idx].success_false = evs[ev_idx].success_false || rec.success_false
+                },
+            }
+        }
+    }
+
     // Pass 2: aggregate kinds, deduplicated lifecycle executions, resolved waves, and LOO+MDL state.
+    let exec_ev_ro: [ApLooExecEvidence] = exec_evidence.values_view()
     for i: u64 in 0u64..parsed_rows.len() {
         let rec: view ApLooParsedRow = parsed_rows[i]
 
@@ -1827,15 +1923,61 @@ pub fn ap_loo_score_ledger_jsonl(
             },
         }
 
+        let dedup_id: str = if !rec.execution_id.is_empty() {
+            "exec:${rec.execution_id}"
+        } else if !rec.receipt_id.is_empty() {
+            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped_exec) => "exec:${mapped_exec}",
+                .None => "receipt:${rec.receipt_id}",
+            }
+        } else {
+            ""
+        }
+
+        // Resolve merged execution evidence (for live rows with execution/receipt identity) before
+        // classifying effectiveness so lifecycle replays cannot rehabilitate rejected or failed runs.
+        let eff_files_checked: u64 = rec.files_checked
+        let eff_findings: u64 = rec.findings
+        let eff_findings_count: u64 = rec.findings_count
+        let eff_verified_actions: u64 = rec.verified_actions
+        let eff_remediations: u64 = rec.remediations
+        let eff_prevented_defects: u64 = rec.prevented_defects
+        let eff_violations_caught: u64 = rec.violations_caught
+        let eff_blocked: bool = rec.blocked
+        let eff_is_dogfood: bool = rec.is_dogfood
+        let eff_has_mb_positive: bool = rec.has_mb_positive
+        let eff_success_false: bool = rec.success_false
+        if !rec.is_non_live && !dedup_id.is_empty() {
+            let ek_ev: str = ap_loo_wave_key(rec.organ_id, dedup_id)
+            match exec_evidence.index_of_str_opt(ek_ev) {
+                .Some(ev_idx) => {
+                    let mv: ApLooExecEvidence = exec_ev_ro[ev_idx]
+                    eff_files_checked = mv.files_checked
+                    eff_findings = mv.findings
+                    eff_findings_count = mv.findings_count
+                    eff_verified_actions = mv.verified_actions
+                    eff_remediations = mv.remediations
+                    eff_prevented_defects = mv.prevented_defects
+                    eff_violations_caught = mv.violations_caught
+                    eff_blocked = mv.blocked
+                    eff_is_dogfood = mv.is_dogfood
+                    eff_has_mb_positive = mv.has_mb_positive
+                    eff_success_false = mv.success_false
+                },
+                .None => {},
+            }
+        }
+
         // Compute per-row event increments with honest anti-inflation matching oracle & fast_reflex.
-        let is_fake_eff: bool = rec.files_checked > 0u64
-            && rec.findings == 0u64
-            && rec.findings_count == 0u64
-            && rec.verified_actions == 0u64
-            && rec.remediations == 0u64
-            && rec.prevented_defects == 0u64
-            && rec.violations_caught == 0u64
-            && !rec.blocked
+        let is_fake_eff: bool = eff_files_checked > 0u64
+            && eff_findings == 0u64
+            && eff_findings_count == 0u64
+            && eff_verified_actions == 0u64
+            && eff_remediations == 0u64
+            && eff_prevented_defects == 0u64
+            && eff_violations_caught == 0u64
+            && !eff_blocked
 
         let state_lower: str = ap_loo_ascii_lower(rec.state)
         let invoked_inc: u64 = if rec.has_invoked {
@@ -1858,59 +2000,56 @@ pub fn ap_loo_score_ledger_jsonl(
             0u64
         }
 
-        let is_unmeasured_dogfood: bool = rec.is_dogfood && !rec.has_mb_positive
+        let is_unmeasured_dogfood: bool = eff_is_dogfood && !eff_has_mb_positive
 
         let genuine_eff_inc: u64 = 0u64
         let fake_eff_inc: u64 = 0u64
         if claimed_eff > 0u64 {
-            if is_fake_eff || is_unmeasured_dogfood || rec.is_non_live {
+            if is_fake_eff || is_unmeasured_dogfood || eff_success_false || rec.is_non_live {
                 fake_eff_inc = claimed_eff
-                total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
             } else {
                 genuine_eff_inc = claimed_eff
             }
         }
 
         // Exclude synthetic / non-live rows from wave horizons, invocations, savings, and deletion eligibility.
+        // Accumulate per-organ synthetic rejections independently of organ initialization order.
         if rec.is_non_live {
             if fake_eff_inc > 0u64 {
-                match organs.index_of_str_opt(rec.organ_id) {
-                    .Some(oidx) => {
-                        let vals: [ApLooOrgan] = organs.values_view_mut()
-                        vals[oidx].fake_effective_rejected = ap_loo_sat_add_u64(vals[oidx].fake_effective_rejected, fake_eff_inc)
+                total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
+                match non_live_rejected_by_organ.index_of_str_opt(rec.organ_id) {
+                    .None => {
+                        non_live_rejected_by_organ.insert(rec.organ_id.clone(), fake_eff_inc)
                     },
-                    .None => {},
+                    .Some(ridx) => {
+                        let rvals: [u64] = non_live_rejected_by_organ.values_view_mut()
+                        rvals[ridx] = ap_loo_sat_add_u64(rvals[ridx], fake_eff_inc)
+                    },
                 }
             }
             continue
         }
 
         // Deduplicate lifecycle events (invoked/executed/effective) sharing canonical (organ_id, execution_id/receipt_id).
-        let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
-        let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
-        let dedup_id: str = if !rec.execution_id.is_empty() {
-            "exec:${rec.execution_id}"
-        } else if !rec.receipt_id.is_empty() {
-            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
-            match receipt_to_exec.get_view_str(rk) {
-                .Some(mapped_exec) => "exec:${mapped_exec}",
-                .None => "receipt:${rec.receipt_id}",
-            }
-        } else {
-            ""
-        }
+        let raw_saved_ms: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
+        let raw_tokens_saved: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
+        let saved_ms_inc: f64 = if eff_success_false && raw_saved_ms > 0.0 { 0.0 } else { raw_saved_ms }
+        let tokens_saved_inc: i64 = if eff_success_false && raw_tokens_saved > 0i64 { 0i64 } else { raw_tokens_saved }
         if !dedup_id.is_empty() {
             let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match execs_seen.index_of_str_opt(ek) {
                 .None => {
                     let counted_inv: bool = invoked_inc > 0u64
                     let counted_eff: bool = genuine_eff_inc > 0u64
+                    let counted_fake: bool = fake_eff_inc > 0u64
                     let es: ApLooExecSeen = ApLooExecSeen {
                         counted_invoked: counted_inv,
                         invoked_val: invoked_inc,
                         invoked_explicit: rec.has_invoked && counted_inv,
                         counted_effective: counted_eff,
                         effective_val: genuine_eff_inc,
+                        counted_fake_effective: counted_fake,
+                        fake_effective_val: fake_eff_inc,
                         has_saved_ms: rec.has_saved_ms,
                         saved_ms: saved_ms_inc,
                         has_tokens_saved: rec.has_tokens_saved,
@@ -1952,6 +2091,16 @@ pub fn ap_loo_score_ledger_jsonl(
                             return ap_loo_error_json("conflicting effective count for same execution_id")
                         }
                     }
+                    if fake_eff_inc > 0u64 {
+                        if !evals[eidx].counted_fake_effective {
+                            evals[eidx].counted_fake_effective = true
+                            evals[eidx].fake_effective_val = fake_eff_inc
+                        } else if evals[eidx].fake_effective_val == fake_eff_inc {
+                            fake_eff_inc = 0u64
+                        } else {
+                            return ap_loo_error_json("conflicting effective count for same execution_id")
+                        }
+                    }
                     if rec.has_saved_ms {
                         if !evals[eidx].has_saved_ms {
                             evals[eidx].has_saved_ms = true
@@ -1982,6 +2131,9 @@ pub fn ap_loo_score_ledger_jsonl(
                     }
                 },
             }
+        }
+        if fake_eff_inc > 0u64 {
+            total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
         }
 
         // Track distinct wave ID per organ using Pass-1b resolved (organ_id, execution_id/receipt_id) -> wave_id mapping.
@@ -2135,6 +2287,25 @@ pub fn ap_loo_score_ledger_jsonl(
     organ_keys.sort()
     kind_keys.sort()
 
+    // Merge order-independent per-organ non-live rejection counts into live organs.
+    let nl_rej_ro: [u64] = non_live_rejected_by_organ.values_view()
+    for ok_i: u64 in 0u64..organ_keys.len() {
+        let oid_m: str = organ_keys[ok_i].clone()
+        match non_live_rejected_by_organ.index_of_str_opt(oid_m) {
+            .None => {},
+            .Some(nl_idx) => {
+                let extra_rej: u64 = nl_rej_ro[nl_idx]
+                match organs.index_of_str_opt(oid_m) {
+                    .None => {},
+                    .Some(oidx) => {
+                        let vals: [ApLooOrgan] = organs.values_view_mut()
+                        vals[oidx].fake_effective_rejected = ap_loo_sat_add_u64(vals[oidx].fake_effective_rejected, extra_rej)
+                    },
+                }
+            },
+        }
+    }
+
     let deletions: Vec<ApLooEntry> = Vec.new()
     let kept: Vec<ApLooEntry> = Vec.new()
     let observe_more: Vec<ApLooEntry> = Vec.new()
@@ -2285,6 +2456,79 @@ pub fn ap_loo_score_ledger_jsonl(
         }
     }
 
+    // Stage 1b: evaluate combined MDL delta per canonical file path so shared-file deletions
+    // cannot authorize net-MDL-increasing deletions (shared token reclamation counted once, losses summed).
+    let path_del_loss: std.SecureMap<str, f64> = std.SecureMap.new<str, f64>()?
+    let path_del_tokens: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let path_del_keys: Vec<str> = Vec.new()
+    let retained_shared_mdl_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    for p_idx: u64 in 0u64..prelim_entries.len() {
+        let e: view ApLooEntry = prelim_entries[p_idx]
+        if !e.delete_allowed || e.path.is_empty() {
+            continue
+        }
+        match ap_loo_canonicalize_path(e.path) {
+            .None => {},
+            .Some(cp) => {
+                if protected_paths.index_of_str_opt(cp).is_some()
+                    || retained_eff_paths.index_of_str_opt(cp).is_some()
+                    || retained_obs_paths.index_of_str_opt(cp).is_some()
+                    || retained_neutral_paths.index_of_str_opt(cp).is_some()
+                {
+                    continue
+                }
+                match path_del_loss.index_of_str_opt(cp) {
+                    .None => {
+                        path_del_keys.push(cp.clone())
+                        path_del_loss.insert(cp.clone(), ap_loo_norm_f64(e.loo_loss_delta))
+                        path_del_tokens.insert(move cp, e.tokens)
+                    },
+                    .Some(lidx) => {
+                        let lvals: [f64] = path_del_loss.values_view_mut()
+                        let next_l: f64 = lvals[lidx] + e.loo_loss_delta
+                        if !std.f64.is_finite(next_l) {
+                            return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                        }
+                        lvals[lidx] = ap_loo_norm_f64(next_l)
+                        match path_del_tokens.index_of_str_opt(cp) {
+                            .Some(tidx) => {
+                                let tvals: [u64] = path_del_tokens.values_view_mut()
+                                tvals[tidx] = ap_loo_max_u64(tvals[tidx], e.tokens)
+                            },
+                            .None => {},
+                        }
+                    },
+                }
+            },
+        }
+    }
+    let pdl_ro: [f64] = path_del_loss.values_view()
+    let pdt_ro: [u64] = path_del_tokens.values_view()
+    for k_i: u64 in 0u64..path_del_keys.len() {
+        let cp_k: str = path_del_keys[k_i].clone()
+        match path_del_loss.index_of_str_opt(cp_k) {
+            .None => {},
+            .Some(lidx) => {
+                let sum_loss: f64 = pdl_ro[lidx]
+                let max_tok: u64 = match path_del_tokens.index_of_str_opt(cp_k) {
+                    .Some(tidx) => pdt_ro[tidx],
+                    .None => 0u64,
+                }
+                let combined_tok_pen: f64 = lam * max_tok.to_f64()
+                if !std.f64.is_finite(combined_tok_pen) {
+                    return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                }
+                let combined_mdl: f64 = sum_loss - combined_tok_pen
+                if !std.f64.is_finite(combined_mdl) {
+                    return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                }
+                if combined_mdl >= 0.0 {
+                    retained_shared_mdl_paths.insert(move cp_k, 1u64)
+                }
+            },
+        }
+    }
+
     // Stage 2: reconcile decisions and deduplicate reclaimed tokens per canonical file path.
     let reclaimed_by_path: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let reclaimed_path_keys: Vec<str> = Vec.new()
@@ -2322,6 +2566,10 @@ pub fn ap_loo_score_ledger_jsonl(
                         final_action = "KEEP_MDL_NEUTRAL"
                         final_delete = false
                         final_reason = "shared_path_retained_by_co_resident_organ"
+                    } else if retained_shared_mdl_paths.index_of_str_opt(cp).is_some() {
+                        final_action = "KEEP_MDL_NEUTRAL"
+                        final_delete = false
+                        final_reason = "shared_path_non_negative_combined_mdl_delta"
                     }
                 },
                 .None => {

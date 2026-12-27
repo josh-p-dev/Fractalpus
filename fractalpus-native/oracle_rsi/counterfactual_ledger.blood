@@ -205,8 +205,17 @@ priv fn ascii_lower_str(s: str) -> str {
 priv enum DiffCommentSyntax {
     HashOnly,
     SlashOnly,
+    Go,
     Rust,
     Both,
+}
+
+priv fn syntax_allows_bquote(syntax: DiffCommentSyntax) -> bool {
+    (syntax is .SlashOnly) || (syntax is .Go) || (syntax is .Both)
+}
+
+priv fn syntax_bquote_escapes(syntax: DiffCommentSyntax) -> bool {
+    !(syntax is .Go)
 }
 
 priv fn detect_diff_comment_syntax_from_path(raw_path: str) -> Option<DiffCommentSyntax> {
@@ -242,6 +251,9 @@ priv fn detect_diff_comment_syntax_from_path(raw_path: str) -> Option<DiffCommen
     if str_ends_with(p, ".rs") {
         return .Some(.Rust)
     }
+    if str_ends_with(p, ".go") {
+        return .Some(.Go)
+    }
     if str_ends_with(p, ".blood")
         || str_ends_with(p, ".c")
         || str_ends_with(p, ".h")
@@ -258,7 +270,6 @@ priv fn detect_diff_comment_syntax_from_path(raw_path: str) -> Option<DiffCommen
         || str_ends_with(p, ".tsx")
         || str_ends_with(p, ".mts")
         || str_ends_with(p, ".cts")
-        || str_ends_with(p, ".go")
         || str_ends_with(p, ".java")
         || str_ends_with(p, ".kt")
         || str_ends_with(p, ".kts")
@@ -317,6 +328,7 @@ priv fn is_comment_only_trimmed(t: str, syntax: DiffCommentSyntax) -> bool {
     match syntax {
         .HashOnly => str_starts_with(t, "#"),
         .SlashOnly => str_starts_with(t, "//"),
+        .Go => str_starts_with(t, "//"),
         .Rust => str_starts_with(t, "//"),
         .Both => str_starts_with(t, "#") || str_starts_with(t, "//"),
     }
@@ -436,11 +448,14 @@ priv fn normalize_code_horizontal_ws(
     s: str,
     preserve_indent: bool,
     syntax: DiffCommentSyntax,
+    start_in_bquote: bool,
 ) -> str {
+    let allow_bquote = syntax_allows_bquote(syntax)
+    let bquote_escapes = syntax_bquote_escapes(syntax)
     let n = s.len()
     let start = 0u64
     let buf = std.bytes.Bytes.with_capacity(n)
-    if preserve_indent {
+    if preserve_indent && !start_in_bquote {
         loop (i: u64 = 0u64) {
             if i >= n {
                 start = i
@@ -457,6 +472,7 @@ priv fn normalize_code_horizontal_ws(
     }
     let in_dquote = false
     let in_squote = false
+    let in_bquote = allow_bquote && start_in_bquote
     let escaped = false
     let pending_space = false
     let emitted_code = false
@@ -497,6 +513,23 @@ priv fn normalize_code_horizontal_ws(
             }
             continue(i + 1u64)
         }
+        if in_bquote {
+            if pending_space && emitted_code {
+                buf.push_byte(32u8)
+                pending_space = false
+            }
+            buf.push_byte(b)
+            emitted_code = true
+            if bquote_escapes && escaped {
+                escaped = false
+            } else if bquote_escapes && b == 92u8 {
+                escaped = true
+            } else if b == 96u8 {
+                in_bquote = false
+                escaped = false
+            }
+            continue(i + 1u64)
+        }
         if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
             if emitted_code {
                 pending_space = true
@@ -511,6 +544,8 @@ priv fn normalize_code_horizontal_ws(
             in_dquote = true
         } else if b == 39u8 && starts_squote_literal_at(s, i, syntax) {
             in_squote = true
+        } else if allow_bquote && b == 96u8 {
+            in_bquote = true
         }
         buf.push_byte(b)
         emitted_code = true
@@ -520,7 +555,9 @@ priv fn normalize_code_horizontal_ws(
         return ""
     }
     let out = buf.to_str() ?? ""
-    if preserve_indent {
+    if start_in_bquote {
+        out
+    } else if preserve_indent {
         trim_right_ws(out)
     } else {
         out.trim()
@@ -531,6 +568,10 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
     if syntax is .HashOnly {
         return false
     }
+    let allow_bquote = syntax_allows_bquote(syntax)
+    let bquote_escapes = syntax_bquote_escapes(syntax)
+    let in_bq = false
+    let bq_escaped = false
     let n = raw_lines.len()
     loop (li: u64 = 0u64) {
         if li >= n {
@@ -546,6 +587,17 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
                 break 0u8
             }
             let b = line.byte(i)
+            if in_bq {
+                if bquote_escapes && bq_escaped {
+                    bq_escaped = false
+                } else if bquote_escapes && b == 92u8 {
+                    bq_escaped = true
+                } else if b == 96u8 {
+                    in_bq = false
+                    bq_escaped = false
+                }
+                continue(i + 1u64)
+            }
             if in_dq {
                 if escaped {
                     escaped = false
@@ -572,6 +624,11 @@ priv fn hunk_starts_inside_block_comment(raw_lines: Vec<str>, syntax: DiffCommen
             }
             if b == 39u8 && starts_squote_literal_at(line, i, syntax) {
                 in_sq = true
+                continue(i + 1u64)
+            }
+            if allow_bquote && b == 96u8 {
+                in_bq = true
+                bq_escaped = false
                 continue(i + 1u64)
             }
             if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
@@ -689,10 +746,14 @@ priv fn strip_line_comments(
     s: str,
     syntax: DiffCommentSyntax,
     mut in_block_comment: bool,
+    mut in_bquote: bool,
     preserve_indent: bool,
 ) -> str {
     let allow_hash = (syntax is .HashOnly) || (syntax is .Both)
     let allow_slash = !(syntax is .HashOnly)
+    let allow_bquote = syntax_allows_bquote(syntax)
+    let bquote_escapes = syntax_bquote_escapes(syntax)
+    let started_in_bquote = allow_bquote && in_bquote
     let n = s.len()
     let buf = std.bytes.Bytes.with_capacity(n)
     let in_dquote = false
@@ -742,6 +803,20 @@ priv fn strip_line_comments(
             }
             continue(i + 1u64)
         }
+        if allow_bquote && in_bquote {
+            buf.push_byte(b)
+            has_last_byte = true
+            last_byte = b
+            if bquote_escapes && escaped {
+                escaped = false
+            } else if bquote_escapes && b == 92u8 {
+                escaped = true
+            } else if b == 96u8 {
+                in_bquote = false
+                escaped = false
+            }
+            continue(i + 1u64)
+        }
         if allow_hash && b == 35u8 {
             break
         }
@@ -762,6 +837,9 @@ priv fn strip_line_comments(
             in_dquote = true
         } else if b == 39u8 && starts_squote_literal_at(s, i, syntax) {
             in_squote = true
+        } else if allow_bquote && b == 96u8 {
+            in_bquote = true
+            escaped = false
         }
         buf.push_byte(b)
         has_last_byte = true
@@ -769,10 +847,10 @@ priv fn strip_line_comments(
         continue(i + 1u64)
     }
     let out = buf.to_str() ?? ""
-    if out.trim().is_empty() {
+    if !started_in_bquote && out.trim().is_empty() {
         return ""
     }
-    normalize_code_horizontal_ws(out, preserve_indent, syntax)
+    normalize_code_horizontal_ws(out, preserve_indent, syntax, started_in_bquote)
 }
 
 priv fn docstring_open_offset(trimmed: str, delim: str) -> Option<u64> {
@@ -801,6 +879,7 @@ priv fn extract_executable_lines(
     let exec: Vec<str> = []
     let in_dq = false
     let in_sq = false
+    let in_bquote = false
     if !in_block_comment && hunk_starts_inside_block_comment(raw_lines, syntax) {
         in_block_comment = true
     }
@@ -816,8 +895,8 @@ priv fn extract_executable_lines(
         }
         let cur = raw_lines[i].clone()
         loop () {
-            if in_block_comment {
-                let code_after = strip_line_comments(cur, syntax, mut in_block_comment, preserve_indent)
+            if in_block_comment || in_bquote {
+                let code_after = strip_line_comments(cur, syntax, mut in_block_comment, mut in_bquote, preserve_indent)
                 if !code_after.is_empty() {
                     exec.push(code_after)
                 }
@@ -868,7 +947,7 @@ priv fn extract_executable_lines(
                     break
                 }
             }
-            let code_only = strip_line_comments(cur, syntax, mut in_block_comment, preserve_indent)
+            let code_only = strip_line_comments(cur, syntax, mut in_block_comment, mut in_bquote, preserve_indent)
             if !code_only.is_empty() {
                 exec.push(code_only)
             }
@@ -2245,7 +2324,20 @@ priv fn collect_savings_from_value(
                     acc.has_usd = true
                     acc.usd_saved = parsed
                 } else if is_allowed_savings_subtree_key(k) {
-                    collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                    if k == "measured_benefit" {
+                        match val {
+                            .Null => {}
+                            .Object { .. } => {
+                                collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                            }
+                            _ => {
+                                acc.error_reason = "malformed_measured_benefit"
+                                return
+                            }
+                        }
+                    } else {
+                        collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                    }
                 }
                 continue(i + 1u64)
             }
@@ -2287,11 +2379,168 @@ priv fn value_has_dogfood_flag(v: std.json.Value, depth: u64, skip_containers: b
     }
 }
 
+priv fn collect_outer_savings_from_value(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                if is_ms_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_ms && acc.saved_ms != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_ms = true
+                    acc.saved_ms = parsed
+                } else if is_tokens_savings_key(k) {
+                    let .Some(parsed) = strict_parse_i64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_tokens && acc.tokens_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_tokens = true
+                    acc.tokens_saved = parsed
+                } else if is_usd_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_usd && acc.usd_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_usd = true
+                    acc.usd_saved = parsed
+                } else if k == "detail" || k == "provenance" {
+                    collect_outer_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_dogfood_mb_savings_obj(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if is_ms_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_ms && acc.saved_ms != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_ms = true
+                    acc.saved_ms = parsed
+                } else if is_tokens_savings_key(k) {
+                    let .Some(parsed) = strict_parse_i64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if k == "tokens_saved_est" {
+                        // Estimated alias cannot qualify dogfood measured_benefit; preserve negative losses only.
+                        if parsed < 0i64 {
+                            if acc.has_tokens && acc.tokens_saved != parsed {
+                                acc.error_reason = "conflicting_savings_alias"
+                                return
+                            }
+                            acc.has_tokens = true
+                            acc.tokens_saved = parsed
+                        }
+                    } else {
+                        if acc.has_tokens && acc.tokens_saved != parsed {
+                            acc.error_reason = "conflicting_savings_alias"
+                            return
+                        }
+                        acc.has_tokens = true
+                        acc.tokens_saved = parsed
+                    }
+                } else if is_usd_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_usd && acc.usd_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_usd = true
+                    acc.usd_saved = parsed
+                } else if is_allowed_savings_subtree_key(k) {
+                    if k == "measured_benefit" {
+                        match val {
+                            .Null => {}
+                            .Object { .. } => {
+                                collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                            }
+                            _ => {
+                                acc.error_reason = "malformed_measured_benefit"
+                                return
+                            }
+                        }
+                    } else {
+                        collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn collect_measured_benefit_savings(
     v: std.json.Value,
     depth: u64,
     skip_containers: bool,
-    mut found_mb: bool,
     mut acc: CollectedSavings,
 ) {
     if !acc.error_reason.is_empty() || depth > MAX_JSON_RECURSION_DEPTH {
@@ -2310,10 +2559,18 @@ priv fn collect_measured_benefit_savings(
                 }
                 let val = values.get(i)
                 if k == "measured_benefit" {
-                    found_mb = true
-                    collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                    match val {
+                        .Null => {}
+                        .Object { .. } => {
+                            collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_measured_benefit"
+                            return
+                        }
+                    }
                 } else if k == "detail" || k == "provenance" {
-                    collect_measured_benefit_savings(val, depth + 1u64, skip_containers, mut found_mb, mut acc)
+                    collect_measured_benefit_savings(val, depth + 1u64, skip_containers, mut acc)
                 }
                 continue(i + 1u64)
             }
@@ -2354,7 +2611,13 @@ priv fn value_is_explicitly_ineffective(v: std.json.Value, depth: u64, skip_cont
                             return true
                         }
                     }
-                } else if k == "detail" || k == "provenance" {
+                } else if k == "success" {
+                    if val is .Bool { value } {
+                        if !value {
+                            return true
+                        }
+                    }
+                } else if is_allowed_savings_subtree_key(k) {
                     if value_is_explicitly_ineffective(val, depth + 1u64, skip_containers) {
                         return true
                     }
@@ -2367,6 +2630,71 @@ priv fn value_is_explicitly_ineffective(v: std.json.Value, depth: u64, skip_cont
 }
 
 priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_containers: bool) {
+    let is_ineffective = value_is_explicitly_ineffective(v, 0u64, skip_containers)
+    let is_dogfood = value_has_dogfood_flag(v, 0u64, skip_containers)
+    if is_dogfood {
+        let outer_acc = CollectedSavings {
+            has_ms: false,
+            saved_ms: 0.0,
+            has_tokens: false,
+            tokens_saved: 0i64,
+            has_usd: false,
+            usd_saved: 0.0,
+            error_reason: "",
+        }
+        let mb_acc = CollectedSavings {
+            has_ms: false,
+            saved_ms: 0.0,
+            has_tokens: false,
+            tokens_saved: 0i64,
+            has_usd: false,
+            usd_saved: 0.0,
+            error_reason: "",
+        }
+        collect_outer_savings_from_value(v, 0u64, skip_containers, mut outer_acc)
+        if !outer_acc.error_reason.is_empty() {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = outer_acc.error_reason
+            return
+        }
+        collect_measured_benefit_savings(v, 0u64, skip_containers, mut mb_acc)
+        if !mb_acc.error_reason.is_empty() {
+            s.non_finite_rejected = s.non_finite_rejected + 1u64
+            s.net_positive = false
+            s.reject_reason = mb_acc.error_reason
+            return
+        }
+        // Positive dogfood credit comes strictly from measured_benefit; uncovered or worse signed
+        // outer losses are always preserved (empty/partial measured_benefit can never erase losses).
+        let raw_ms = if mb_acc.has_ms { mb_acc.saved_ms } else { 0.0 }
+        let merged_ms = if outer_acc.has_ms && outer_acc.saved_ms < 0.0 && outer_acc.saved_ms < raw_ms {
+            outer_acc.saved_ms
+        } else {
+            raw_ms
+        }
+        let raw_tok = if mb_acc.has_tokens { mb_acc.tokens_saved } else { 0i64 }
+        let merged_tok = if outer_acc.has_tokens && outer_acc.tokens_saved < 0i64 && outer_acc.tokens_saved < raw_tok {
+            outer_acc.tokens_saved
+        } else {
+            raw_tok
+        }
+        let raw_usd = if mb_acc.has_usd { mb_acc.usd_saved } else { 0.0 }
+        let merged_usd = if outer_acc.has_usd && outer_acc.usd_saved < 0.0 && outer_acc.usd_saved < raw_usd {
+            outer_acc.usd_saved
+        } else {
+            raw_usd
+        }
+        let final_ms = if is_ineffective && merged_ms > 0.0 { 0.0 } else { merged_ms }
+        let final_tok = if is_ineffective && merged_tok > 0i64 { 0i64 } else { merged_tok }
+        let final_usd = if is_ineffective && merged_usd > 0.0 { 0.0 } else { merged_usd }
+        s.record(SavingsObservation {
+            saved_ms: final_ms,
+            tokens_saved: final_tok,
+            usd_saved: final_usd,
+        })
+        return
+    }
     let acc = CollectedSavings {
         has_ms: false,
         saved_ms: 0.0,
@@ -2376,30 +2704,7 @@ priv fn record_savings_value(mut s: SignedSavings, v: std.json.Value, skip_conta
         usd_saved: 0.0,
         error_reason: "",
     }
-    let is_ineffective = value_is_explicitly_ineffective(v, 0u64, skip_containers)
-    let is_dogfood = value_has_dogfood_flag(v, 0u64, skip_containers)
-    if is_dogfood {
-        let found_mb = false
-        collect_measured_benefit_savings(v, 0u64, skip_containers, mut found_mb, mut acc)
-        if !found_mb {
-            // Unmeasured dogfood cannot earn positive credit, but signed losses must still be preserved.
-            collect_savings_from_value(v, 0u64, skip_containers, mut acc)
-            if !acc.error_reason.is_empty() {
-                s.non_finite_rejected = s.non_finite_rejected + 1u64
-                s.net_positive = false
-                s.reject_reason = acc.error_reason
-                return
-            }
-            s.record(SavingsObservation {
-                saved_ms: if acc.saved_ms < 0.0 { acc.saved_ms } else { 0.0 },
-                tokens_saved: if acc.tokens_saved < 0i64 { acc.tokens_saved } else { 0i64 },
-                usd_saved: if acc.usd_saved < 0.0 { acc.usd_saved } else { 0.0 },
-            })
-            return
-        }
-    } else {
-        collect_savings_from_value(v, 0u64, skip_containers, mut acc)
-    }
+    collect_savings_from_value(v, 0u64, skip_containers, mut acc)
     if !acc.error_reason.is_empty() {
         s.non_finite_rejected = s.non_finite_rejected + 1u64
         s.net_positive = false
@@ -2827,7 +3132,60 @@ priv fn validate_effectiveness_metrics_map(m: std.SecureMap<str, std.json.Value>
         }
         continue(i + 1u64)
     }
-    validate_metric_bool_key(m, "blocked")
+    if validate_metric_bool_key(m, "blocked") is .Some(reason) {
+        return .Some(reason)
+    }
+    validate_metric_bool_key(m, "success")
+}
+
+priv fn map_has_success_false(m: std.SecureMap<str, std.json.Value>) -> bool {
+    match smap_get_bool(m, "success") {
+        .Some(v) => !v,
+        .None => false,
+    }
+}
+
+priv fn is_failed_execution_in_map(m: std.SecureMap<str, std.json.Value>) -> bool needs { std.sys.Random } {
+    if map_has_success_false(m) {
+        return true
+    }
+    if m.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return true,
+        }
+        if dm_opt is .Some(dm) {
+            if map_has_success_false(dm) {
+                return true
+            }
+        }
+    }
+    if m.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return true,
+        }
+        if pm_opt is .Some(pm) {
+            if map_has_success_false(pm) {
+                return true
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => return true,
+                }
+                if pdm_opt is .Some(pdm) {
+                    if map_has_success_false(pdm) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn validate_effectiveness_metrics(
@@ -3400,6 +3758,7 @@ priv fn audit_capability_ledger_jsonl_scoped(
         } else if eff_dec.claims_effective {
             if metrics_err.is_some()
                 || is_zero_finding_inflation(ev)
+                || is_failed_execution_in_map(ev)
                 || provenance_non_live_in_map(ev)
                 || carryover_err.is_some()
                 || prov_err.is_some()

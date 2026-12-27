@@ -1134,9 +1134,10 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser = _build_parser(prog=prog)
     args = parser.parse_args(argv)
 
+    dry_run = True if args.dry_run or not args.apply else False
     target_file = args.target_file
     if not target_file:
-        radar = scan_contention(repo_path=args.repo, top_n=1)
+        radar = scan_contention(repo_path=args.repo, top_n=1, emit_ledger=False)
         top_locks = radar.get("top_locks", []) if isinstance(radar, dict) else []
         if not top_locks or not isinstance(top_locks[0], dict) or not top_locks[0].get("path"):
             err = {"ok": False, "error": "No contention targets found in repository."}
@@ -1147,7 +1148,6 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             return 2
         target_file = str(top_locks[0]["path"])
 
-    dry_run = True if args.dry_run or not args.apply else False
     try:
         result = apply_strangler_split(
             target_file,
@@ -1156,6 +1156,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             dry_run=dry_run,
             verify_cmd=args.verify_cmd,
             backup_dir=args.backup_dir,
+            emit_ledger=(not dry_run),
         )
     except (FileNotFoundError, ValueError) as exc:
         err = {"ok": False, "error": str(exc)}

@@ -168,6 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    repo_ops_dir = Path(args.repo_root).expanduser().resolve() / ".ops"
+
     manager = NativeCutoverManager(
         args.repo_root,
         install_root=args.install_root,
@@ -249,7 +251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         eff_ops = (
             None
             if os.environ.get("FRACTALPUS_OPS_DIR")
-            else (Path(args.ledger_path).parent if args.ledger_path else None)
+            else (
+                Path(args.ledger_path).expanduser().resolve().parent
+                if args.ledger_path
+                else repo_ops_dir
+            )
         )
         _emit_cli_decision_effect(
             command=str(args.command),

@@ -376,7 +376,7 @@ class NativeCircuitBreaker:
         reason: str = "",
         *,
         immediate_open: bool = False,
-    ) -> TargetBreakerState:
+    ) -> tuple[TargetBreakerState, dict[str, Any]]:
         targets, _ = self._load_targets()
         now = self._now()
         state = targets.get(target, TargetBreakerState(target=target))
@@ -398,22 +398,24 @@ class NativeCircuitBreaker:
 
         targets[target] = state
         self._persist(targets)
-        _emit_circuit_breaker_decision_effect(
-            action="record_failure",
-            before=f"{previous_state.value}:failures={prev_failures}",
-            after=f"{state.state.value}:failures={state.failure_count}",
-            receipt_id=f"cb_failure:{target}:{state.failure_count}",
-            effective=True,
-            ops_dir=self.state_path.parent,
-            detail={
+        before = f"{previous_state.value}:failures={prev_failures}"
+        after = f"{state.state.value}:failures={state.failure_count}"
+        emit_kwargs: dict[str, Any] = {
+            "action": "record_failure",
+            "before": before,
+            "after": after,
+            "receipt_id": f"cb_failure:{target}:{state.failure_count}",
+            "effective": bool(before != after),
+            "ops_dir": self.state_path.parent,
+            "detail": {
                 "subject": target,
                 "previous_state": previous_state.value,
                 "new_state": state.state.value,
                 "immediate_open": bool(immediate_open),
                 "reason": str(reason),
             },
-        )
-        return state
+        }
+        return state, emit_kwargs
 
     def allow_native(self, target: str) -> bool:
         lock_path = _acquire_breaker_lock(self.state_path)
@@ -428,82 +430,83 @@ class NativeCircuitBreaker:
                 detail={"subject": target, "reason": "breaker_lock_timeout"},
             )
             return False
+        pending_emit: dict[str, Any] | None = None
+        allowed = False
         try:
             targets, corrupt = self._load_targets()
             if corrupt:
-                _emit_circuit_breaker_decision_effect(
-                    action="allow_native_corrupt_state",
-                    before="allow_check",
-                    after="blocked:corrupt_state_file",
-                    receipt_id=f"cb_allow_corrupt:{target}",
-                    effective=False,
-                    ops_dir=self.state_path.parent,
-                    detail={"subject": target, "reason": "corrupt_state_file"},
-                )
-                return False
-
-            state = targets.get(target)
-            if state is None or state.state == CircuitState.CLOSED:
-                return True
-
-            now = self._now()
-            if state.state == CircuitState.OPEN:
-                if (
-                    state.opened_at_epoch is not None
-                    and (now - state.opened_at_epoch) >= self.cooldown_seconds
-                    and not state.probe_in_flight
-                ):
-                    state.state = CircuitState.HALF_OPEN
-                    state.probe_in_flight = True
-                    targets[target] = state
-                    self._persist(targets)
-                    _emit_circuit_breaker_decision_effect(
-                        action="open_to_half_open",
-                        before="OPEN",
-                        after="HALF_OPEN:probe_in_flight=True",
-                        receipt_id=f"cb_half_open:{target}:{int(now)}",
-                        effective=True,
-                        ops_dir=self.state_path.parent,
-                        detail={
-                            "subject": target,
-                            "previous_state": "OPEN",
-                            "new_state": "HALF_OPEN",
-                            "probe_in_flight": True,
-                        },
-                    )
-                    return True
-                return False
-
-            if state.state == CircuitState.HALF_OPEN:
-                if not state.probe_in_flight:
-                    state.probe_in_flight = True
-                    targets[target] = state
-                    self._persist(targets)
-                    _emit_circuit_breaker_decision_effect(
-                        action="half_open_probe_acquired",
-                        before="HALF_OPEN:probe_in_flight=False",
-                        after="HALF_OPEN:probe_in_flight=True",
-                        receipt_id=f"cb_probe:{target}:{int(now)}",
-                        effective=True,
-                        ops_dir=self.state_path.parent,
-                        detail={
-                            "subject": target,
-                            "previous_state": "HALF_OPEN",
-                            "new_state": "HALF_OPEN",
-                            "probe_in_flight": True,
-                        },
-                    )
-                    return True
-                return False
-
-            return False
+                pending_emit = {
+                    "action": "allow_native_corrupt_state",
+                    "before": "allow_check",
+                    "after": "blocked:corrupt_state_file",
+                    "receipt_id": f"cb_allow_corrupt:{target}",
+                    "effective": False,
+                    "ops_dir": self.state_path.parent,
+                    "detail": {"subject": target, "reason": "corrupt_state_file"},
+                }
+                allowed = False
+            else:
+                state = targets.get(target)
+                if state is None or state.state == CircuitState.CLOSED:
+                    allowed = True
+                else:
+                    now = self._now()
+                    if state.state == CircuitState.OPEN:
+                        if (
+                            state.opened_at_epoch is not None
+                            and (now - state.opened_at_epoch) >= self.cooldown_seconds
+                            and not state.probe_in_flight
+                        ):
+                            state.state = CircuitState.HALF_OPEN
+                            state.probe_in_flight = True
+                            targets[target] = state
+                            self._persist(targets)
+                            pending_emit = {
+                                "action": "open_to_half_open",
+                                "before": "OPEN",
+                                "after": "HALF_OPEN:probe_in_flight=True",
+                                "receipt_id": f"cb_half_open:{target}:{int(now)}",
+                                "effective": True,
+                                "ops_dir": self.state_path.parent,
+                                "detail": {
+                                    "subject": target,
+                                    "previous_state": "OPEN",
+                                    "new_state": "HALF_OPEN",
+                                    "probe_in_flight": True,
+                                },
+                            }
+                            allowed = True
+                    elif state.state == CircuitState.HALF_OPEN:
+                        if not state.probe_in_flight:
+                            state.probe_in_flight = True
+                            targets[target] = state
+                            self._persist(targets)
+                            pending_emit = {
+                                "action": "half_open_probe_acquired",
+                                "before": "HALF_OPEN:probe_in_flight=False",
+                                "after": "HALF_OPEN:probe_in_flight=True",
+                                "receipt_id": f"cb_probe:{target}:{int(now)}",
+                                "effective": True,
+                                "ops_dir": self.state_path.parent,
+                                "detail": {
+                                    "subject": target,
+                                    "previous_state": "HALF_OPEN",
+                                    "new_state": "HALF_OPEN",
+                                    "probe_in_flight": True,
+                                },
+                            }
+                            allowed = True
         finally:
             _release_breaker_lock(lock_path)
+        if pending_emit is not None:
+            _emit_circuit_breaker_decision_effect(**pending_emit)
+        return allowed
 
     def record_success(self, target: str) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             return self.get_state(target)
+        pending_emit: dict[str, Any] | None = None
         try:
             targets, _ = self._load_targets()
             now = self._now()
@@ -518,22 +521,26 @@ class NativeCircuitBreaker:
             state.last_success_epoch = now
             targets[target] = state
             self._persist(targets)
-            _emit_circuit_breaker_decision_effect(
-                action="record_success",
-                before=f"{prev_state.value}:failures={prev_failures}",
-                after="CLOSED:failures=0",
-                receipt_id=f"cb_success:{target}:{int(now)}",
-                effective=True,
-                ops_dir=self.state_path.parent,
-                detail={
+            before = f"{prev_state.value}:failures={prev_failures}"
+            after = "CLOSED:failures=0"
+            pending_emit = {
+                "action": "record_success",
+                "before": before,
+                "after": after,
+                "receipt_id": f"cb_success:{target}:{int(now)}",
+                "effective": bool(before != after),
+                "ops_dir": self.state_path.parent,
+                "detail": {
                     "subject": target,
                     "previous_state": prev_state.value,
                     "new_state": "CLOSED",
                 },
-            )
-            return state
+            }
         finally:
             _release_breaker_lock(lock_path)
+        if pending_emit is not None:
+            _emit_circuit_breaker_decision_effect(**pending_emit)
+        return state
 
     def record_failure(
         self,
@@ -564,12 +571,16 @@ class NativeCircuitBreaker:
                 last_failure_reason="breaker_lock_timeout",
                 immediate_open=True,
             )
+        pending_emit: dict[str, Any] | None = None
         try:
-            return self._record_failure_unlocked(
+            state, pending_emit = self._record_failure_unlocked(
                 target, reason, immediate_open=immediate_open
             )
         finally:
             _release_breaker_lock(lock_path)
+        if pending_emit is not None:
+            _emit_circuit_breaker_decision_effect(**pending_emit)
+        return state
 
     def trip_open(self, target: str, reason: str) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
@@ -594,45 +605,53 @@ class NativeCircuitBreaker:
                 last_failure_reason="breaker_lock_timeout",
                 immediate_open=True,
             )
+        pending_emit: dict[str, Any] | None = None
         try:
-            return self._record_failure_unlocked(target, reason, immediate_open=True)
+            state, pending_emit = self._record_failure_unlocked(
+                target, reason, immediate_open=True
+            )
         finally:
             _release_breaker_lock(lock_path)
+        if pending_emit is not None:
+            _emit_circuit_breaker_decision_effect(**pending_emit)
+        return state
 
     def reset(self, target: str | None = None) -> None:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             return
+        pending_emit: dict[str, Any] | None = None
         try:
             if target is None:
                 self._persist({})
-                _emit_circuit_breaker_decision_effect(
-                    action="reset",
-                    before="breaker_state",
-                    after="reset:all",
-                    receipt_id="cb_reset:all",
-                    effective=True,
-                    ops_dir=self.state_path.parent,
-                    detail={"subject": "all"},
-                )
-                return
-
-            targets, corrupt = self._load_targets()
-            if corrupt:
-                targets = {}
-            targets[target] = TargetBreakerState(target=target)
-            self._persist(targets)
-            _emit_circuit_breaker_decision_effect(
-                action="reset",
-                before="breaker_state",
-                after=f"reset:{target}",
-                receipt_id=f"cb_reset:{target}",
-                effective=True,
-                ops_dir=self.state_path.parent,
-                detail={"subject": target},
-            )
+                pending_emit = {
+                    "action": "reset",
+                    "before": "breaker_state",
+                    "after": "reset:all",
+                    "receipt_id": "cb_reset:all",
+                    "effective": True,
+                    "ops_dir": self.state_path.parent,
+                    "detail": {"subject": "all"},
+                }
+            else:
+                targets, corrupt = self._load_targets()
+                if corrupt:
+                    targets = {}
+                targets[target] = TargetBreakerState(target=target)
+                self._persist(targets)
+                pending_emit = {
+                    "action": "reset",
+                    "before": "breaker_state",
+                    "after": f"reset:{target}",
+                    "receipt_id": f"cb_reset:{target}",
+                    "effective": True,
+                    "ops_dir": self.state_path.parent,
+                    "detail": {"subject": target},
+                }
         finally:
             _release_breaker_lock(lock_path)
+        if pending_emit is not None:
+            _emit_circuit_breaker_decision_effect(**pending_emit)
 
     def get_state(self, target: str) -> TargetBreakerState:
         targets, corrupt = self._load_targets()

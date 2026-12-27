@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -30,6 +31,7 @@ from fractalpus.architect import (
     modularize_repo,
     plan_strangler_split,
     scan_contention,
+    strangler_applier,
 )
 from fractalpus.architect import __main__ as architect_cli
 from fractalpus.architect.ast_conflict_cones import (
@@ -38,6 +40,7 @@ from fractalpus.architect.ast_conflict_cones import (
 )
 from fractalpus.architect.wave_compiler import compile_parallel_wave
 from fractalpus.architect.wave_partitioner import partition_epic_wave
+from fractalpus.octopus_ledger import emitter as ledger_emitter
 from fractalpus.native_cutover import (
     NATIVE_CUTOVER_SURFACE_EVENTS,
     NativeBinaryInstaller,
@@ -200,6 +203,70 @@ def _assert_invoked_and_effective_contract(
     )
 
 
+def _install_probe_binary(install_root: Path) -> Path:
+    """Install a real SHA-256-verified probe executable inside ``install_root``."""
+    install_root.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        native_exe = install_root / "fractalpus-native.cmd"
+        native_exe.write_text(
+            '@echo off\r\necho {"ok": true, "domain": "status", "source": "tmp_probe"}\r\n',
+            encoding="utf-8",
+        )
+    else:
+        native_exe = install_root / "fractalpus-native"
+        native_exe.write_text(
+            '#!/bin/sh\necho \'{"ok": true, "domain": "status", "source": "tmp_probe"}\'\n',
+            encoding="utf-8",
+        )
+        native_exe.chmod(0o755)
+    digest = sha256_file(native_exe)
+    (install_root / SHA256SUMS_FILENAME).write_text(
+        f"{digest}  {native_exe.name}\n",
+        encoding="utf-8",
+    )
+    return native_exe
+
+
+def _init_clean_git_repo(tmp_path: Path, name: str = "git_mini_repo") -> Path:
+    repo = _create_mini_repo(tmp_path / name)
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Fractalpus Test"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (repo / ".gitignore").exists() is False
+    return repo
+
+
+def _git_status_porcelain(repo: Path) -> str:
+    proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
 def _create_mini_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "mini_repo"
     pkg = repo / "pkg"
@@ -300,29 +367,9 @@ def test_dispatcher_emits_invoked_and_effective(
     repo = tmp_path / "disp_repo"
     repo.mkdir()
     install_root = tmp_path / "native_bin"
-    install_root.mkdir()
-
     # Build a real SHA-256-verified executable script inside tmp_path so
     # NativeHotPathDispatcher executes a genuine subprocess without mocks.
-    if os.name == "nt":
-        native_exe = install_root / "fractalpus-native.cmd"
-        native_exe.write_text(
-            '@echo off\r\necho {"ok": true, "domain": "status", "source": "tmp_probe"}\r\n',
-            encoding="utf-8",
-        )
-    else:
-        native_exe = install_root / "fractalpus-native"
-        native_exe.write_text(
-            '#!/bin/sh\necho \'{"ok": true, "domain": "status", "source": "tmp_probe"}\'\n',
-            encoding="utf-8",
-        )
-        native_exe.chmod(0o755)
-
-    digest = sha256_file(native_exe)
-    (install_root / SHA256SUMS_FILENAME).write_text(
-        f"{digest}  {native_exe.name}\n",
-        encoding="utf-8",
-    )
+    _install_probe_binary(install_root)
 
     dispatcher = NativeHotPathDispatcher(
         repo,
@@ -471,29 +518,80 @@ def test_ledger_emits_invoked_and_effective(tmp_path: Path, isolated_ops: Path) 
     )
 
 
-def test_manager_emits_invoked_and_effective(tmp_path: Path, isolated_ops: Path) -> None:
-    mgr = NativeCutoverManager(
+def test_manager_emits_invoked_and_effective(
+    tmp_path: Path,
+    isolated_ops: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    empty_mgr = NativeCutoverManager(
         tmp_path,
-        install_root=tmp_path / "mgr_bin",
-        breaker_path=isolated_ops / "mgr_cb.json",
-        verdict_path=isolated_ops / "mgr_verdict.json",
+        install_root=tmp_path / "mgr_bin_empty",
+        breaker_path=isolated_ops / "mgr_cb_empty.json",
+        verdict_path=isolated_ops / "mgr_verdict_empty.json",
         ledger_path=isolated_ops / "capability_ledger.jsonl",
         search_path=False,
     )
-    status = mgr.status()
-    assert status["repo_root"] == str(tmp_path.resolve())
-    assert "default_on_dispatch" in status
-    assert "ledger" in status
+    empty_status = empty_mgr.status()
+    assert empty_status["repo_root"] == str(tmp_path.resolve())
+    assert empty_status["default_on_dispatch"]["verified_binary_ready"] is False
+    assert "ledger" in empty_status
 
-    events = _read_ledger_events(isolated_ops)
     surface, event = _EXPECTED_BLUEPRINT_SURFACES["manager"]
+    empty_events = _events_for_organ(
+        _read_ledger_events(isolated_ops),
+        "fractalpus.native_cutover.manager",
+    )
+    empty_status_events = [
+        e for e in empty_events if (e.get("detail") or {}).get("action") == "status"
+    ]
+    assert empty_status_events
+    assert any(
+        str(e.get("stage") or e.get("state") or "").lower() == "invoked"
+        and (e.get("detail") or {}).get("decision_effect", {}).get("claimed_state") == "INVOKED"
+        and (e.get("detail") or {}).get("decision_effect", {}).get("behavioral_delta", {}).get("changed") is False
+        for e in empty_status_events
+    )
+    assert not any(
+        str(e.get("stage") or e.get("state") or "").lower() == "effective"
+        for e in empty_status_events
+    )
+
+    ready_bin = tmp_path / "mgr_bin_ready"
+    _install_probe_binary(ready_bin)
+    ready_ops = tmp_path / "ready_ops"
+    ready_ops.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ready_ops))
+
+    ready_mgr = NativeCutoverManager(
+        tmp_path,
+        install_root=ready_bin,
+        breaker_path=ready_ops / "mgr_cb_ready.json",
+        verdict_path=ready_ops / "mgr_verdict_ready.json",
+        ledger_path=ready_ops / "capability_ledger.jsonl",
+        search_path=False,
+    )
+    ready_status = ready_mgr.status()
+    assert ready_status["default_on_dispatch"]["verified_binary_ready"] is True
+
+    ready_events = _read_ledger_events(ready_ops)
     _assert_invoked_and_effective_contract(
-        events,
+        ready_events,
         "fractalpus.native_cutover.manager",
         expected_surface=surface,
         expected_event=event,
         require_effective=True,
     )
+    ready_status_events = [
+        e
+        for e in _events_for_organ(ready_events, "fractalpus.native_cutover.manager")
+        if (e.get("detail") or {}).get("action") == "status"
+        and str(e.get("stage") or e.get("state") or "").lower() == "effective"
+    ]
+    assert ready_status_events
+    ready_effect = ready_status_events[0]["detail"]["decision_effect"]
+    assert ready_effect["claimed_state"] == "EFFECTIVE"
+    assert ready_effect["behavioral_delta"]["changed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -827,3 +925,242 @@ def test_pillar4_wave_partitioner_preserves_all_disjoint_files(
         f"Unassigned disjoint files: {sorted(set(file_rels) - assigned_files)}"
     )
     assert sys.version_info >= (3, 10)
+
+
+# ---------------------------------------------------------------------------
+# Focused behavioral regressions (lock-release, honesty, clean git, routing)
+# ---------------------------------------------------------------------------
+
+
+def test_breaker_releases_lock_before_emit_and_reports_honest_effectiveness(
+    isolated_ops: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [2000.0]
+    cb = NativeCircuitBreaker(
+        isolated_ops / "cb_lock_check.json",
+        failure_threshold=2,
+        cooldown_seconds=10.0,
+        clock=lambda: now[0],
+    )
+    lock_path = Path(f"{cb.state_path}.lock")
+    observed: list[dict[str, Any]] = []
+    real_record = ledger_emitter.record_organ_activation
+
+    def _spy_record(organ_id: str, *args: Any, **kwargs: Any) -> Any:
+        if organ_id == "fractalpus.native_cutover.circuit_breaker":
+            assert not lock_path.exists(), (
+                f"Breaker lock still held during emit: {kwargs.get('detail')}"
+            )
+            observed.append(
+                {
+                    "invoked": bool(kwargs.get("invoked")),
+                    "effective": bool(kwargs.get("effective")),
+                    "detail": dict(kwargs.get("detail") or {}),
+                    "decision_effect": dict(kwargs.get("decision_effect") or {}),
+                }
+            )
+        return real_record(organ_id, *args, **kwargs)
+
+    monkeypatch.setattr(ledger_emitter, "record_organ_activation", _spy_record)
+
+    cb.record_success("clean_target")
+    cb.record_failure("svc", "err_1")
+    cb.record_failure("svc", "err_2")
+    now[0] += 15.0
+    assert cb.allow_native("svc") is True
+    cb.record_success("svc")
+    cb.trip_open("svc", "manual_trip")
+    cb.reset("svc")
+    cb.reset(None)
+
+    actions_seen = {item["detail"].get("action") for item in observed}
+    assert {
+        "record_failure",
+        "open_to_half_open",
+        "record_success",
+        "reset",
+    }.issubset(actions_seen)
+
+    reset_subjects = {
+        item["detail"].get("subject")
+        for item in observed
+        if item["detail"].get("action") == "reset"
+    }
+    assert {"svc", "all"}.issubset(reset_subjects)
+
+    clean_success = [
+        item
+        for item in observed
+        if item["detail"].get("action") == "record_success"
+        and item["detail"].get("subject") == "clean_target"
+    ]
+    assert clean_success
+    assert all(item["invoked"] is True and item["effective"] is False for item in clean_success)
+    assert all(
+        item["decision_effect"].get("claimed_state") == "INVOKED"
+        and item["decision_effect"].get("behavioral_delta", {}).get("changed") is False
+        for item in clean_success
+    )
+
+    real_transitions = [
+        item
+        for item in observed
+        if (
+            item["detail"].get("action") == "record_failure"
+            and item["detail"].get("subject") == "svc"
+        )
+        or (
+            item["detail"].get("action") == "record_success"
+            and item["detail"].get("subject") == "svc"
+        )
+    ]
+    assert real_transitions
+    assert all(item["invoked"] is True and item["effective"] is True for item in real_transitions)
+    assert all(
+        item["decision_effect"].get("claimed_state") == "EFFECTIVE"
+        and item["decision_effect"].get("behavioral_delta", {}).get("changed") is True
+        for item in real_transitions
+    )
+
+
+def test_strangler_clean_git_preflight_and_dry_run_do_not_dirty_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+
+    dry_repo = _init_clean_git_repo(tmp_path, name="dry_git_repo")
+    mod_dry = modularize_repo(dry_repo, dry_run=True)
+    assert mod_dry["git_clean"] is True
+    assert _git_status_porcelain(dry_repo) == ""
+    assert not (dry_repo / ".ops" / "capability_ledger.jsonl").exists()
+
+    apply_dry = apply_strangler_split("pkg/monolith.py", repo_path=dry_repo, dry_run=True)
+    assert apply_dry["dry_run"] is True
+    assert _git_status_porcelain(dry_repo) == ""
+    assert not (dry_repo / ".ops" / "capability_ledger.jsonl").exists()
+
+    rc = strangler_applier.main(["--repo", str(dry_repo), "--dry-run", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert json.loads(out)["dry_run"] is True
+    assert _git_status_porcelain(dry_repo) == ""
+    assert not (dry_repo / ".ops" / "capability_ledger.jsonl").exists()
+
+    apply_repo = _init_clean_git_repo(tmp_path, name="apply_git_repo")
+    mod_live = modularize_repo(apply_repo, dry_run=False)
+    assert mod_live["blocked_reason"] != "dirty_worktree"
+    assert mod_live["git_clean"] is True
+
+
+def test_native_cutover_cli_routes_ledger_to_repo_root_without_caller_cwd_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    caller_cwd = tmp_path / "caller_cwd"
+    caller_cwd.mkdir()
+    target = tmp_path / "target_repo"
+    target.mkdir()
+    monkeypatch.chdir(caller_cwd)
+
+    rc = native_cutover_cli.main(
+        [
+            "status",
+            "--repo-root",
+            str(target),
+            "--install-root",
+            str(target / "bin"),
+            "--breaker-path",
+            str(target / ".ops" / "cb.json"),
+            "--verdict-path",
+            str(target / ".ops" / "verdict.json"),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["repo_root"] == str(target.resolve())
+
+    target_ledger = target / ".ops" / "capability_ledger.jsonl"
+    assert target_ledger.is_file()
+    target_cli_events = _events_for_organ(
+        _read_ledger_events(target / ".ops"),
+        "fractalpus.native_cutover.cli",
+    )
+    assert target_cli_events
+
+    caller_cli_events = _events_for_organ(
+        _read_ledger_events(caller_cwd / ".ops"),
+        "fractalpus.native_cutover.cli",
+    )
+    assert not caller_cli_events
+
+
+def test_oracle_gate_distinguishes_receipt_written_from_verdict_verified(
+    tmp_path: Path,
+    isolated_ops: Path,
+) -> None:
+    gate = OracleCutoverGate(tmp_path)
+    report = TargetGateReport(
+        target="hooks",
+        candidate_path=str(tmp_path / "fractalpus-native"),
+        binary_sha256="d" * 64,
+        verdict="PROMOTE",
+        promoted=True,
+        pareto_dominates=True,
+        parity_passed=128,
+        parity_total=128,
+        parity_rate=1.0,
+        parity_exact_match=True,
+        python_p50_ms=20.0,
+        native_p50_ms=10.0,
+        speedup_p50=2.0,
+        e_value=24.0,
+        e_value_threshold=20.0,
+        gate_decision="PROMOTE",
+        receipt_sha256="e" * 64,
+        reasons=(),
+        verdict_dict={"promoted": True, "e_value": 24.0},
+        expected_vectors=128,
+        partial_coverage=False,
+        passed_vectors=128,
+        parity_mismatches=0,
+    )
+    summary = CutoverGateSummary(
+        schema_version="1.0",
+        release_tag="v0.0.1-test",
+        commit_sha="deadbeef",
+        evaluated_utc="2026-12-27T00:00:00Z",
+        promoted=True,
+        e_value_threshold=20.0,
+        reasons=(),
+        targets={"hooks": report},
+        binary_hashes={"hooks": "d" * 64},
+    )
+    receipt_path = tmp_path / "verdict_sep.json"
+    gate.write_verdict_receipt(summary, receipt_path)
+
+    after_write = _events_for_organ(
+        _read_ledger_events(isolated_ops),
+        "fractalpus.native_cutover.oracle_gate",
+    )
+    after_write_names = {(e.get("detail") or {}).get("event") for e in after_write}
+    assert "native_cutover.oracle_gate.receipt_written" in after_write_names
+    assert "native_cutover.oracle_gate.verdict_verified" not in after_write_names
+
+    verified = gate.load_and_verify_verdict_receipt(
+        receipt_path,
+        expected_binary_hashes={"hooks": "d" * 64},
+    )
+    assert verified["ok"] is True
+
+    after_verify = _events_for_organ(
+        _read_ledger_events(isolated_ops),
+        "fractalpus.native_cutover.oracle_gate",
+    )
+    after_verify_names = {(e.get("detail") or {}).get("event") for e in after_verify}
+    assert "native_cutover.oracle_gate.verdict_verified" in after_verify_names

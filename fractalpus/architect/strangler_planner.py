@@ -718,11 +718,11 @@ def modularize_repo(
     from .contention_radar import scan_contention
 
     repo_root = Path(repo_path).resolve()
-    radar = scan_contention(repo_root, top_n=max(1, top_n), emit_ledger=(emit_ledger and not dry_run))
+    is_git_repo, git_clean = _check_git_status(repo_root)
+
+    radar = scan_contention(repo_root, top_n=max(1, top_n), emit_ledger=False)
     top_locks = radar.get("top_locks", []) if isinstance(radar, dict) else []
     swarm_score = radar.get("swarm_parallelism_score", 0.0) if isinstance(radar, dict) else 0.0
-
-    is_git_repo, git_clean = _check_git_status(repo_root)
 
     if targets is not None:
         candidate_targets = [str(t) for t in targets]

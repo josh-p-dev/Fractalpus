@@ -1595,7 +1595,9 @@ _ORACLE_GATE_ACTIVATION_MECHANISM = (
     "fractalpus/native_cutover/manager.py:NativeCutoverManager.evaluate_oracle"
 )
 _ORACLE_GATE_SURFACE = "session_start"
-_ORACLE_GATE_EVENT = "native_cutover.oracle_gate.verdict_verified"
+_ORACLE_GATE_EVENT_VERIFIED = "native_cutover.oracle_gate.verdict_verified"
+_ORACLE_GATE_EVENT_RECEIPT_WRITTEN = "native_cutover.oracle_gate.receipt_written"
+_ORACLE_GATE_EVENT = _ORACLE_GATE_EVENT_VERIFIED
 
 
 def _emit_oracle_gate_decision_effect(
@@ -1607,18 +1609,19 @@ def _emit_oracle_gate_decision_effect(
     phase: str = "session_start",
     detail: Mapping[str, Any] | None = None,
     crashed: bool = False,
+    event: str = _ORACLE_GATE_EVENT_VERIFIED,
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
         merged_detail: dict[str, Any] = {
             "surface": _ORACLE_GATE_SURFACE,
-            "event": _ORACLE_GATE_EVENT,
         }
         if detail:
             for key, value in detail.items():
                 if key != "target":
                     merged_detail[key] = value
+        merged_detail["event"] = str(event)
         return record_organ_activation(
             _ORACLE_GATE_ORGAN_ID,
             phase=phase,
@@ -1909,6 +1912,7 @@ class OracleCutoverGate:
             before="receipt_unwritten",
             after=f"receipt_written:{dest.name}",
             receipt_id=summary.receipt_sha256,
+            event=_ORACLE_GATE_EVENT_RECEIPT_WRITTEN,
             detail={
                 "receipt_file": dest.name,
                 "promoted": bool(summary.promoted),
@@ -1934,6 +1938,7 @@ class OracleCutoverGate:
                 before="receipt_unverified",
                 after=f"receipt:{'ok' if ok else reason}",
                 receipt_id=claimed or f"receipt_check:{reason}",
+                event=_ORACLE_GATE_EVENT_VERIFIED,
                 detail={
                     "receipt_file": receipt_path.name,
                     "ok": ok,

@@ -1419,7 +1419,7 @@ class NativeCutoverManager:
         self._emit_manager_decision_effect(
             action="status",
             subject=platform_name,
-            effective=True,
+            effective=bool(dispatch_status["verified_binary_ready"]),
             before="status_requested",
             after=(
                 f"status_collected:mode={installed_info['binary_mode']}"

@@ -1382,3 +1382,48 @@ def test_mind3_fleet_reseed_overwrite_resets_degraded_health_and_capability_inde
     cap_index = json.loads((store_dir / "capability_index.json").read_text(encoding="utf-8"))
     indexed_ids = {entry["skill_id"] for entry in cap_index.get("skills", [])}
     assert "merge-closeout" in indexed_ids
+
+
+def test_ci_posix_preserves_windows_backslashes_and_runtime_canary_wiring(
+    tmp_path: Path,
+) -> None:
+    """POSIX tokenizer mode preserves Windows paths for scrubbing/rejection; runtime wires canary."""
+    from fractalpus.smartscripts.autonomic_jit_distiller import (
+        _tokenize_command,
+        normalize_user_home_in_argv,
+    )
+
+    repo = _init_git_repo(tmp_path / "posix_jit_repo")
+
+    # 1. POSIX escape mode must preserve Windows backslashes in C:\Users\... paths.
+    toks_victim = _tokenize_command(
+        r"type C:\Users\victim\secret.txt",
+        posix_escapes=True,
+    )
+    assert toks_victim == ["type", r"C:\Users\victim\secret.txt"]
+    _, err_victim = normalize_user_home_in_argv(toks_victim, repo)
+    assert err_victim == "host_user_path_outside_repo"
+
+    toks_allow = _tokenize_command(
+        r"git -C C:\Users\alice\work\demo status --short",
+        posix_escapes=True,
+    )
+    assert toks_allow == ["git", "-C", r"C:\Users\alice\work\demo", "status", "--short"]
+    scrubbed_allow, err_allow = normalize_user_home_in_argv(toks_allow, repo)
+    assert err_allow is None
+    assert scrubbed_allow == ["git", "-C", r"<USER_HOME>\work\demo", "status", "--short"]
+
+    # Escaped space in POSIX mode still works cleanly.
+    assert _tokenize_command(r"git status my\ file.txt", posix_escapes=True) == [
+        "git",
+        "status",
+        "my file.txt",
+    ]
+
+    # 2. SmartScriptRuntime.run_canary_recovery is wired live to SmartScriptCanary.
+    store_dir = repo / ".ops" / "smartscripts"
+    fleet_ops.materialize_fleet_scripts(store_dir)
+    rt = SmartScriptRuntime(store_dir=store_dir)
+    canary_res = rt.run_canary_recovery(repo_root=repo, heal=False)
+    assert canary_res["scanned"] == 0
+    assert canary_res["capability_index_refreshed"] is True

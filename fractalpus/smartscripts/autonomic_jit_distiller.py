@@ -251,6 +251,11 @@ def _atomic_append_jsonl_fast(path: Path, payload: dict[str, Any]) -> bool:
     return True
 
 
+_POSIX_UNQUOTED_ESCAPES: frozenset[str] = frozenset(
+    {" ", "\t", '"', "'", ";", "&", "|", "<", ">", "$", "`"}
+)
+
+
 def _split_shell_chain(command: str) -> tuple[list[str], str | None]:
     """Quote-aware splitter for ``;`` and ``&&`` chains; rejects pipes, redirects, subshells."""
     segments: list[str] = []
@@ -294,7 +299,7 @@ def _split_shell_chain(command: str) -> tuple[list[str], str | None]:
             buf.append(ch)
             i += 1
             continue
-        if ch == "\\" and os.name != "nt" and i + 1 < n:
+        if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             buf.append(command[i : i + 2])
             i += 2
             continue
@@ -450,7 +455,7 @@ def _has_unconditional_semicolon(command: str) -> bool:
             in_single = True
         elif ch == '"':
             in_double = True
-        elif ch == "\\" and os.name != "nt" and i + 1 < n:
+        elif ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             i += 2
             continue
         elif ch == ";":
@@ -529,7 +534,7 @@ def _has_unquoted_shell_metacharacters(command: str) -> str | None:
             in_double = True
             i += 1
             continue
-        if ch == "\\" and os.name != "nt" and i + 1 < n:
+        if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             i += 2
             continue
         if ch == "|":
@@ -554,8 +559,13 @@ def _has_unquoted_shell_metacharacters(command: str) -> str | None:
     return None
 
 
-def _tokenize_command(command: str) -> list[str] | None:
+def _tokenize_command(
+    command: str,
+    *,
+    posix_escapes: bool | None = None,
+) -> list[str] | None:
     """Quote-aware tokenizer preserving Windows backslashes while stripping quotes."""
+    use_posix = (os.name != "nt") if posix_escapes is None else bool(posix_escapes)
     tokens: list[str] = []
     buf: list[str] = []
     in_token = False
@@ -577,7 +587,7 @@ def _tokenize_command(command: str) -> list[str] | None:
                 buf.append('"')
                 i += 2
                 continue
-            if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in ("\\", "$", "`"):
+            if ch == "\\" and use_posix and i + 1 < n and command[i + 1] in ("\\", "$", "`"):
                 buf.append(command[i + 1])
                 i += 2
                 continue
@@ -604,7 +614,7 @@ def _tokenize_command(command: str) -> list[str] | None:
             in_token = True
             i += 1
             continue
-        if ch == "\\" and os.name != "nt" and i + 1 < n:
+        if ch == "\\" and use_posix and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             buf.append(command[i + 1])
             in_token = True
             i += 2

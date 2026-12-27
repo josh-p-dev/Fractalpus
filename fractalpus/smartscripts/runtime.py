@@ -573,7 +573,7 @@ class SmartScriptStore:
                     "enabled": False,
                     "rollback_disabled": False,
                     "degraded": False,
-                    "provenance": "",
+                    "provenance": "live_execution",
                     "step_count": 0,
                     "store_path": str(entry),
                     "builtin": skill_id in builtin_ids,
@@ -2536,6 +2536,24 @@ class SmartScriptRuntime:
             parent_event_id=executed_event_id,
             provenance=effective_provenance,
             ledger_path=target_ledger,
+        )
+
+    def run_canary_recovery(
+        self,
+        *,
+        repo_root: Path | str | None = None,
+        heal: bool = True,
+        skill_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run deterministic SmartScriptCanary recovery against this runtime's store."""
+        from fractalpus.smartscripts.canary import run_smartscript_canary
+
+        root = _resolve_repo_root(self.store.store_dir, repo_root)
+        return run_smartscript_canary(
+            root,
+            store_dir=self.store.store_dir,
+            heal=heal,
+            skill_ids=skill_ids,
         )
 
     def get_stats(self) -> dict[str, Any]:

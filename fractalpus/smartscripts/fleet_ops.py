@@ -67,6 +67,7 @@ __all__ = [
     "materialize_fleet_scripts",
     "get_fleet_callable_registry",
     "build_fleet_repair_callback",
+    "heal_fleet_scripts",
     "run_fleet_script",
 ]
 
@@ -2640,6 +2641,23 @@ def build_fleet_repair_callback(
 # ---------------------------------------------------------------------------
 # Guarded execution entrypoint
 # ---------------------------------------------------------------------------
+
+
+def heal_fleet_scripts(
+    repo_root: Path | str,
+    *,
+    store_dir: Path | str | None = None,
+    heal: bool = True,
+) -> dict[str, Any]:
+    """Run deterministic SmartScriptCanary recovery across the 6 built-in fleet skills."""
+    from fractalpus.smartscripts.canary import run_smartscript_canary
+
+    return run_smartscript_canary(
+        repo_root,
+        store_dir=store_dir,
+        heal=heal,
+        skill_ids=FLEET_SKILL_IDS,
+    )
 
 
 def run_fleet_script(

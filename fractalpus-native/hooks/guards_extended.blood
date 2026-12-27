@@ -2164,17 +2164,35 @@ priv fn ge_resolve_git_head_sha(cwd: str) -> Option<str> needs { std.sys.Fs } {
     if ge_is_hex_sha(ht) { .Some(ascii_lower(ht)) } else { .None }
 }
 
-priv fn ge_resolve_git_branch_sha(cwd: str, branch_name: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(dirs) = ge_resolve_git_dirs(cwd) else { return .None }
-    let refs = ["refs/heads/$branch_name", "refs/remotes/origin/$branch_name"]
-    for ref_path in refs {
-        if ge_resolve_git_ref_path_sha(dirs, ref_path, 0) is .Some(sha) {
-            if sha.len() == 40 {
-                return .Some(sha)
-            }
-        }
+priv enum GeBranchRef {
+    Resolved(str),
+    Divergent,
+    Missing,
+}
+
+priv fn ge_resolve_git_branch_ref(cwd: str, branch_name: str) -> GeBranchRef needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(cwd) else { return .Missing }
+    let local_sha = match ge_resolve_git_ref_path_sha(dirs, "refs/heads/$branch_name", 0) {
+        .Some(s) if s.len() == 40 => s,
+        _ => "",
     }
-    .None
+    let remote_sha = match ge_resolve_git_ref_path_sha(dirs, "refs/remotes/origin/$branch_name", 0) {
+        .Some(s) if s.len() == 40 => s,
+        _ => "",
+    }
+    if !local_sha.is_empty() && !remote_sha.is_empty() {
+        if local_sha != remote_sha {
+            return .Divergent
+        }
+        return .Resolved(remote_sha)
+    }
+    if !remote_sha.is_empty() {
+        return .Resolved(remote_sha)
+    }
+    if !local_sha.is_empty() {
+        return .Resolved(local_sha)
+    }
+    .Missing
 }
 
 priv fn ge_parse_remote_url_slug(url_raw: str) -> Option<str> {
@@ -2730,12 +2748,20 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             i += 1
             continue
         }
+        // Line continuation (`\` or `` ` `` immediately before LF/CRLF): keep accumulating
+        // without flushing or overwriting pending control operators.
         if (ch == 92 || ch == 96) && i + 1 < n {
             let nxt = command.byte(i + 1)
-            if nxt == 39 || nxt == 34 || nxt == 92 || nxt == 96 || nxt == 59 || nxt == 124 || nxt == 38 || nxt == 40 || nxt == 41 || nxt == 123 || nxt == 125 {
-                cur.push_byte(ch)
-                cur.push_byte(nxt)
+            if nxt == 10 {
                 i += 2
+                continue
+            }
+            if nxt == 13 {
+                if i + 2 < n && command.byte(i + 2) == 10 {
+                    i += 3
+                } else {
+                    i += 2
+                }
                 continue
             }
         }
@@ -2767,7 +2793,7 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             i += 1
             continue
         }
-        if ch == 59 || ch == 10 || ch == 13 {
+        if ch == 59 {
             let s = ge_trim(cur.to_str() ?? "")
             if !s.is_empty() {
                 segs.push(GeCmdSeg {
@@ -2780,6 +2806,26 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             cur.clear()
             cur_prev_op = .Seq
             seg_had_group = paren_depth > 0 || brace_depth > 0
+            i += 1
+            continue
+        }
+        if ch == 10 || ch == 13 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(GeCmdSeg {
+                    text: move s,
+                    prev_op: cur_prev_op,
+                    next_op: .Seq,
+                    in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                })
+                cur.clear()
+                cur_prev_op = .Seq
+                seg_had_group = paren_depth > 0 || brace_depth > 0
+            } else {
+                // Continuation newline immediately after `&&`, `||`, `|`, `;`, `&`:
+                // preserve `cur_prev_op` so multiline conditional chains stay tracked.
+                cur.clear()
+            }
             if ch == 13 && i + 1 < n && command.byte(i + 1) == 10 {
                 i += 2
             } else {
@@ -2978,6 +3024,19 @@ priv enum GeCwdSim {
     Ambiguous,
 }
 
+priv fn ge_tokenize_pr_segment(seg: str) -> TokenizedSegment {
+    let tk = tokenize_shell_segment(seg)
+    if tk.ok { return tk }
+    // Handle Windows/PowerShell directory paths ending in a trailing backslash
+    // (e.g. `Set-Location ..\wt1\; gh pr create`).
+    if seg.ends_with("\\") && !seg.ends_with("\\\\") {
+        let trimmed = ge_slice(seg, 0, seg.len() - 1)
+        let retry = tokenize_shell_segment(trimmed)
+        if retry.ok { return retry }
+    }
+    tk
+}
+
 priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str) -> GeCwdSim needs { std.sys.Fs } {
     let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
     let old_pwd: Option<str> = .None
@@ -3003,7 +3062,7 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
             }
             .Start | .And | .Pipe => {}
         }
-        let tk = tokenize_shell_segment(seg.text)
+        let tk = ge_tokenize_pr_segment(seg.text)
         if !tk.ok {
             return .Ambiguous
         }
@@ -3232,6 +3291,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
 priv fn ge_eval_pr_invocation(
     base_root: str,
     event_cwd: str,
+    command_line: str,
     segs: Vec<GeCmdSeg>,
     inv: GePrInvocation,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
@@ -3255,6 +3315,11 @@ priv fn ge_eval_pr_invocation(
         require_merge_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_merge_receipt)
         if ge_cfg_bool(cfg, section, "block_unverified_merge", false) { require_merge_receipt = true }
     }
+    // Require a resolved Git repository root before applying optional merge defaults
+    // so scoped workspace fallbacks cannot silently skip an enclosing repo's policy.
+    if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
+        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve Git repository root within workspace.")
+    }
     match inv {
         .Create(_, target) => {
             if target.invalid_reason is .Some(why) {
@@ -3275,19 +3340,17 @@ priv fn ge_eval_pr_invocation(
                         return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Malformed explicit --head '$raw_head'.")
                     }
                     let owner_lo = ascii_lower(owner)
-                    if ge_read_git_origin_slug(cwd) is .Some(origin_slug) {
-                        let oparts = ge_split_slashes(origin_slug)
-                        if oparts.len() != 2 || owner_lo != oparts[0] {
-                            return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head owner '$owner' does not match origin.")
-                        }
-                        if !target.repo.is_empty() && target.repo != origin_slug {
-                            return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --repo does not match --head origin.")
-                        }
-                    } else {
-                        let cparts = ge_split_slashes(configured_repo)
-                        if cparts.len() != 2 || owner_lo != cparts[0] {
-                            return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head owner '$owner' could not be verified against origin.")
-                        }
+                    // Fail closed whenever origin identity cannot be verified (including local
+                    // filesystem remotes); never substitute configured github.repo for origin.
+                    let .Some(origin_slug) = ge_read_git_origin_slug(cwd) else {
+                        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head owner '$owner' could not be verified against origin.")
+                    }
+                    let oparts = ge_split_slashes(origin_slug)
+                    if oparts.len() != 2 || owner_lo != oparts[0] {
+                        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head owner '$owner' does not match origin.")
+                    }
+                    if !target.repo.is_empty() && target.repo != origin_slug {
+                        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --repo does not match --head origin.")
                     }
                     br
                 } else {
@@ -3310,8 +3373,17 @@ priv fn ge_eval_pr_invocation(
                         "[PR-VERIFY-GATE] Cannot run `gh pr create` targeting main/master branch.",
                     )
                 }
-                let .Some(resolved_sha) = ge_resolve_git_branch_sha(cwd, branch_name) else {
-                    return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head '$raw_head' could not be resolved.")
+                let resolved_sha = match ge_resolve_git_branch_ref(cwd, branch_name) {
+                    .Resolved(sha) => sha,
+                    .Divergent => {
+                        return deny_decision(
+                            "pr_verify_gate_head",
+                            "[PR-VERIFY-GATE] Explicit --head '$raw_head' diverges between local branch and origin/$branch_name.",
+                        )
+                    }
+                    .Missing => {
+                        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit --head '$raw_head' could not be resolved.")
+                    }
                 }
                 target_sha = resolved_sha
                 if ge_find_worktree_for_branch(cwd, branch_name) is .Some(wt_for_branch) {
@@ -3328,8 +3400,10 @@ priv fn ge_eval_pr_invocation(
                 }
                 target_sha = ge_resolve_git_head_sha(cwd) ?? ""
             }
-            let seg_lo = ascii_lower(segs[seg_idx].text)
-            if seg_lo.contains("forbidden_script_tag") || seg_lo.contains("unexpected_script_tag_added") {
+            // Inspect the complete command line so piped stdin bodies (`echo ... | gh pr create --body-file -`)
+            // cannot bypass prohibited P0 marker enforcement.
+            let cmd_lo = ascii_lower(command_line)
+            if cmd_lo.contains("forbidden_script_tag") || cmd_lo.contains("unexpected_script_tag_added") {
                 return deny_decision(
                     "pr_verify_gate_p0_violation",
                     "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
@@ -3377,7 +3451,7 @@ priv fn ge_check_pr_verify_gate(
     let invocations: Vec<GePrInvocation> = []
     loop (si: u64 = 0) {
         if si >= segs.len() { break }
-        let tk = tokenize_shell_segment(segs[si].text)
+        let tk = ge_tokenize_pr_segment(segs[si].text)
         if !tk.ok || tk.tokens.is_empty() {
             continue(si + 1)
         }
@@ -3395,7 +3469,7 @@ priv fn ge_check_pr_verify_gate(
     // Resolve and validate EACH PR invocation independently against its own working
     // directory, control-flow state, target repository, explicit --head, and receipts.
     for inv in invocations {
-        let decision = ge_eval_pr_invocation(base_root, event.cwd, segs, inv)
+        let decision = ge_eval_pr_invocation(base_root, event.cwd, event.command_line, segs, inv)
         if !decision.allow {
             return decision
         }

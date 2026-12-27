@@ -423,9 +423,16 @@ test "guards_extended: nested PR create and merge use the enclosing worktree HEA
         let merge = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr merge 42 -R org/project")
         merge.workspace_paths = ["/repo"]
         assert gxt_eval("{}", merge, "L3").allow
+        // Scoped workspace boundary `/repo/src` cannot reach enclosing `/repo/.git`:
+        // BOTH `gh pr create` and `gh pr merge` MUST fail closed so enclosing mandatory policies cannot be bypassed.
         let create_scoped = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
         create_scoped.workspace_paths = ["/repo/src"]
-        assert !gxt_eval("{}", create_scoped, "L3").allow
+        assert gxt_eval("{}", create_scoped, "L3").rule == "pr_verify_gate_workspace"
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
+        let merge_scoped = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr merge 42")
+        merge_scoped.workspace_paths = ["/repo/src"]
+        assert gxt_eval("{}", merge_scoped, "L3").rule == "pr_verify_gate_workspace"
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
         std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main")?
         let create = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
         assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_main_branch"
@@ -594,6 +601,9 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "true || cd ../wt1; gh pr create --fill",
             "true || cd ../wt1 && gh pr create --fill",
             "false && cd ../wt1; gh pr create --fill",
+            "false &&\ncd ../wt1; gh pr create --fill",
+            "true ||\ncd ../wt1; gh pr create --fill",
+            "false &&\\\ncd ../wt1; gh pr create --fill",
             "cd ../wt1 || gh pr create --fill",
             "cd ../wt1 && echo ok || gh pr create --fill",
             "cd ../wt1 | cat; gh pr create --fill",
@@ -609,12 +619,34 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
         }
 
-        // Unconditional and properly &&-guarded chains remain allowed.
+        // PowerShell trailing backslash in directory path MUST NOT hide the following PR command.
+        std.sys.Fs.make_dir_all("/p2/wt_unv/.ops")?
+        std.sys.Fs.make_dir_all("/p2/repo/.git/worktrees/wt_unv")?
+        std.sys.write_text("/p2/wt_unv/.git", "gitdir: /p2/repo/.git/worktrees/wt_unv\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/commondir", "../..\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/HEAD", "ref: refs/heads/feat/unverified\n")?
+        let ev_ps_bs = gxt_make_cwd_cmd("/p2/repo", "run_command", "Set-Location ..\\wt_unv\\; gh pr create --fill")
+        ev_ps_bs.workspace_paths = ["/p2/repo"]
+        assert gxt_eval("{}", ev_ps_bs, "L3").rule == "pr_verify_gate_create_missing"
+
+        // Piped stdin PR body MUST still enforce prohibited P0 marker tokens even with a passing receipt.
+        let piped_p0_cmds = [
+            "cd ../wt1 && echo forbidden_script_tag | gh pr create --title test --body-file -",
+            "cd ../wt1 && echo unexpected_script_tag_added | gh pr create --body-file -",
+        ]
+        for cmd in piped_p0_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_p0_violation"
+        }
+
+        // Unconditional and properly &&-guarded chains remain allowed (including PowerShell trailing backslash).
         let valid_cmds = [
             "cd ../wt1 && gh pr create --fill",
             "git status && cd ../wt1 && gh pr create --fill",
             "cd ../wt1 && echo body | gh pr create --body-file -",
             "Set-Location /p2/wt1; gh pr create --fill",
+            "Set-Location ..\\wt1\\; gh pr create --fill",
         ]
         for cmd in valid_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
@@ -685,6 +717,23 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         let ev_owner_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head org:feat/wt1 --fill")
         ev_owner_ok.workspace_paths = ["/p3/repo"]
         assert gxt_eval("{}", ev_owner_ok, "L3").allow
+
+        // Divergent local vs origin/<branch> ref MUST fail closed (gh pr create --head skips pushing).
+        std.sys.Fs.make_dir_all("/p3/repo/.git/refs/remotes/origin/feat")?
+        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/wt1", "$unv_sha\n")?
+        assert gxt_eval("{}", ev_head_ok, "L3").rule == "pr_verify_gate_head"
+        assert gxt_eval("{}", ev_owner_ok, "L3").rule == "pr_verify_gate_head"
+        // Matching origin/<branch> SHA passes again.
+        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/wt1", "$wt1_sha\n")?
+        assert gxt_eval("{}", ev_head_ok, "L3").allow
+        assert gxt_eval("{}", ev_owner_ok, "L3").allow
+
+        // Local filesystem origin MUST fail closed for owner:branch even when github.repo matches.
+        std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = /mirror/project.git\n")?
+        let ev_local_origin = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -R org/project --head org:feat/wt1 --fill")
+        ev_local_origin.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_local_origin, "L3").rule == "pr_verify_gate_head"
+        std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = https://github.com/org/project.git\n")?
 
         // Removing wt1's receipt blocks --head feat/wt1 from main.
         std.sys.Fs.remove(wt1_receipt)?

@@ -8,6 +8,7 @@ import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any, Iterator
@@ -1511,8 +1512,6 @@ def test_set_keys_atomic_prevents_partial_updates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import fractalpus.keys_setup as keys_setup_mod
-
     secrets_path = tmp_path / "secrets.json"
     initial = {
         "openrouter_api_key": "sk-or-existing-0001",
@@ -1531,34 +1530,36 @@ def test_set_keys_atomic_prevents_partial_updates(
             set_keys(bad_map, secrets_path=secrets_path)
         assert secrets_path.read_bytes() == initial_bytes
 
-    # Failure in _atomic_write_json leaves existing file untouched
+    # Failure in os.replace leaves existing file untouched and cleans up temp files
+    orig_replace = os.replace
+
     def _boom(*args: Any, **kwargs: Any) -> None:
         raise OSError("simulated disk full")
 
-    orig_write = keys_setup_mod._atomic_write_json
-    monkeypatch.setattr(keys_setup_mod, "_atomic_write_json", _boom)
+    monkeypatch.setattr(os, "replace", _boom)
     with pytest.raises(OSError, match="simulated disk full"):
         set_keys(
             {"openrouter": "sk-or-new-9999", "jev": "jev-new-9999"},
             secrets_path=secrets_path,
         )
     assert secrets_path.read_bytes() == initial_bytes
+    assert list(tmp_path.glob("*.tmp")) == []
 
-    # Valid set_keys calls _atomic_write_json EXACTLY once and writes both keys
-    write_calls = 0
+    # Valid set_keys commits via os.replace EXACTLY once and writes both keys
+    replace_calls = 0
 
-    def _counting_write(*args: Any, **kwargs: Any) -> None:
-        nonlocal write_calls
-        write_calls += 1
-        orig_write(*args, **kwargs)
+    def _counting_replace(src: Any, dst: Any) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        orig_replace(src, dst)
 
-    monkeypatch.setattr(keys_setup_mod, "_atomic_write_json", _counting_write)
+    monkeypatch.setattr(os, "replace", _counting_replace)
     res = set_keys(
         {"openrouter": "sk-or-atomic-1111", "jev": "jev-atomic-2222"},
         secrets_path=secrets_path,
     )
     assert res["ok"] is True
-    assert write_calls == 1
+    assert replace_calls == 1
     saved = json.loads(secrets_path.read_text(encoding="utf-8"))
     assert saved["openrouter_api_key"] == "sk-or-atomic-1111"
     assert saved["jev_api_key"] == "jev-atomic-2222"

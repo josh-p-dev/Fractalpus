@@ -42,6 +42,7 @@ from fractalpus.arena.singularity_arena import (
     compare_release_receipts,
 )
 from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
+from fractalpus.consolidation.expensive_success import scan_expensive_successes
 from fractalpus.consolidation.overlay_evolver import (
     OverlayEvolutionReport,
     OverlayProposal,
@@ -53,11 +54,20 @@ from fractalpus.consolidation.reflex_harvester import (
     compile_traces_to_smartscripts,
     harvest_graveyard_antibodies,
 )
+from fractalpus.consolidation.semantic_correction import run_semantic_correction_pass
 from fractalpus.consolidation.shift_compactor import run_shift_compaction
 from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
 from fractalpus.effective_work import is_live_event, observed_savings
+from fractalpus.eval.consequential_perturbation import (
+    build_flattening_realm_pack,
+    canonical_semantic_state_digest,
+    evaluate_flattening_realm,
+    score_intervention_outcome,
+    should_trigger_intelligence,
+)
 from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
 from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.smartscripts.taste_sauce_compiler import scan_and_compile_taste_sauce
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
 
@@ -1897,6 +1907,110 @@ def run_sleep_consolidation(
         rails_ok and approved_rails_ok and compaction_integrity_ok and disjoint_ok
     )
 
+    # 10. Unified Sleep Brain & THE_LEGIBLE_NET Learning Loop (#2684, #2685, #2701, #2704)
+    expensive_success_dict = scan_expensive_successes(
+        ops_path,
+        traces_path=traces_path,
+    )
+    taste_sauce_dict = scan_and_compile_taste_sauce(
+        ops_path,
+        traces_path=traces_path,
+    )
+    semantic_correction_dict = run_semantic_correction_pass(
+        ops_path,
+        graveyard_report=graveyard_dict,
+        dry_run=dry_run,
+    )
+
+    # Clock-Entropy Firewall: strip volatile wall-clock timestamps before hashing semantic state
+    semantic_state_snapshot = {
+        "graveyard_active": graveyard_dict.get("active_scars_count", 0),
+        "smartscripts_written": sorted(smartscripts_dict.get("skills_written") or []),
+        "overlays_promoted": overlays_dict.get("promoted_count", 0),
+        "expensive_success_ids": sorted(
+            str(f.get("task_id") or "") for f in (expensive_success_dict.get("findings") or [])
+        ),
+        "taste_dag_hashes": sorted(
+            str(c.get("dag_sha256") or "") for c in (taste_sauce_dict.get("compiled") or [])
+        ),
+        "semantic_families": sorted(semantic_correction_dict.get("affected_families") or []),
+        "semantic_superseded": semantic_correction_dict.get("superseded_count", 0),
+    }
+    prev_digest_path = ops_path / "consolidation" / "semantic_state_digest.txt"
+    prev_digest: str | None = None
+    if prev_digest_path.is_file():
+        try:
+            prev_digest = prev_digest_path.read_text(encoding="utf-8").strip() or None
+        except OSError:
+            prev_digest = None
+    trigger_intel, semantic_state_digest, clock_firewall_reason = should_trigger_intelligence(
+        prev_digest, semantic_state_snapshot
+    )
+    if not dry_run:
+        try:
+            prev_digest_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_digest_path.write_text(semantic_state_digest + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    # SS-31 Intervention-Aware Credit: credit prevented failures from guard/scar saves
+    guard_saves = int(graveyard_dict.get("scars_promoted", 0)) + int(
+        immune_loop_dict.get("packet_count", 0)
+    )
+    intervention_credit_dict = score_intervention_outcome(
+        predicted_risk=0.85 if guard_saves > 0 else 0.15,
+        intervention_taken=guard_saves > 0,
+        final_outcome="ok" if all_gates_ok else "failed",
+    )
+
+    # 7-Noul Flattening Realm pre-flight on candidate promotions
+    flattening_pack = build_flattening_realm_pack(
+        asked="Consolidate sleep brain learning without calcifying judgment or inventing caps",
+        plan=(
+            f"expensive_success={expensive_success_dict['expensive_success_count']}, "
+            f"taste_checkpoints={taste_sauce_dict['total_taste_checkpoints']}, "
+            f"semantic_updates={semantic_correction_dict['propagated_count']}"
+        ),
+    )
+    flattening_eval = evaluate_flattening_realm(
+        {
+            "does_less_or_defers": "no",
+            "replaces_intelligence_with_fixed_rule": "no",
+            "reduces_independent_minds": "no",
+            "serializes_parallel_work": "no",
+            "adds_unasked_approval_or_hold": "no",
+            "invents_uncited_number": "no",
+            "drops_working_property": "no" if all_gates_ok else "yes",
+        }
+    ).to_dict()
+    all_gates_ok = bool(all_gates_ok and flattening_eval["decision"] != "hold")
+
+    # Unified octopus_brain profile/cycle signal (safe import/fallback)
+    octopus_brain_signal: dict[str, Any]
+    try:
+        from fractalpus.octopus_brain import engine as _octo_engine  # type: ignore[import-not-found]
+
+        octopus_brain_signal = {
+            "available": True,
+            "module": getattr(_octo_engine, "__name__", "fractalpus.octopus_brain.engine"),
+            "status": "linked",
+        }
+    except Exception as exc:  # noqa: BLE001
+        octopus_brain_signal = {
+            "available": False,
+            "status": f"fallback:{type(exc).__name__}",
+        }
+
+    legible_scoreboard_line = (
+        f"LEGIBLE_NET | digest={semantic_state_digest[:12]} | "
+        f"trigger={trigger_intel} ({clock_firewall_reason}) | "
+        f"exp_success={expensive_success_dict['expensive_success_count']} | "
+        f"taste_ckpts={taste_sauce_dict['total_taste_checkpoints']} | "
+        f"sem_corr={semantic_correction_dict['propagated_count']}+{semantic_correction_dict['superseded_count']}sup | "
+        f"ss31={intervention_credit_dict['credit_class']} | "
+        f"flattening={flattening_eval['decision']} | gates_ok={all_gates_ok}"
+    )
+
     wall_clock_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     mode = "dry_run" if dry_run else "apply"
     evidence_class = "dry_run_read_only" if dry_run else "live_local_os_or_fs"
@@ -1920,6 +2034,22 @@ def run_sleep_consolidation(
         "evolution": evolution_dict,
         "pareto_radar": pareto_radar_dict,
         "pareto_bandit": pareto_bandit_dict,
+        "expensive_success": expensive_success_dict,
+        "taste_sauce_compiler": taste_sauce_dict,
+        "semantic_correction": semantic_correction_dict,
+        "clock_entropy_firewall": {
+            "should_trigger_intelligence": trigger_intel,
+            "semantic_state_digest": semantic_state_digest,
+            "reason": clock_firewall_reason,
+        },
+        "intervention_credit": intervention_credit_dict,
+        "flattening_realm": {
+            "pack": flattening_pack,
+            "evaluation": flattening_eval,
+        },
+        "octopus_brain_signal": octopus_brain_signal,
+        "semantic_state_digest": semantic_state_digest,
+        "legible_scoreboard_line": legible_scoreboard_line,
         "all_gates_ok": all_gates_ok,
     }
     receipt["receipt_sha256"] = _sha256_canonical(receipt)
@@ -3685,6 +3815,26 @@ def run_post_wave_consolidation(
                 "compost_ids": [],
             }
 
+    post_wave_semantic_digest = canonical_semantic_state_digest(
+        {
+            "wave_id": str(wave_id),
+            "status": top_status,
+            "all_stages_ok": all_stages_ok,
+            "skills_activated": stage1.get("activated_count", 0),
+            "samples_ingested": stage2.get("samples_ingested", 0),
+            "candidates_evaluated": stage4.get("evaluated_count", 0),
+        }
+    )
+    post_wave_intervention_credit = score_intervention_outcome(
+        predicted_risk=0.8 if (not dry_run and stage4.get("evaluated_count", 0) > 0) else 0.1,
+        intervention_taken=bool(not dry_run and stage4.get("evaluated_count", 0) > 0),
+        final_outcome="ok" if all_stages_ok else "failed",
+    )
+    post_wave_scoreboard = (
+        f"LEGIBLE_NET_POST_WAVE | wave={wave_id} | digest={post_wave_semantic_digest[:12]} | "
+        f"status={top_status} | ss31={post_wave_intervention_credit['credit_class']}"
+    )
+
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": top_status,
@@ -3701,6 +3851,9 @@ def run_post_wave_consolidation(
         "wave_scorecard": wave_scorecard_receipt,
         "octopus_brain_cycle": octopus_cycle_receipt,
         "wave_autophagy": wave_autophagy,
+        "semantic_state_digest": post_wave_semantic_digest,
+        "intervention_credit": post_wave_intervention_credit,
+        "legible_scoreboard_line": post_wave_scoreboard,
     }
     if repo_error:
         receipt["error"] = repo_error

@@ -268,12 +268,18 @@ def test_overlapping_conflict_with_disjoint_ast_merge_isolates_single_culprit(
 ) -> None:
     repo = tmp_path / "repo"
     wt_root = tmp_path / "wt"
+    extra_count = 8
     clean_branches, initial_sha = _create_concurrent_disjoint_conflict_repo(
         repo,
-        extra_module_count=8,
+        extra_module_count=extra_count,
         include_core_py=True,
     )
-    assert len(clean_branches) == 10
+    expected_clean = [
+        "feat/shared_alpha",
+        "feat/shared_beta",
+        *[f"feat/mod_{i}" for i in range(extra_count)],
+    ]
+    assert set(clean_branches) == set(expected_clean)
 
     culprit = "feat/culprit_compute"
     _git(repo, "checkout", "-b", culprit, initial_sha)
@@ -295,7 +301,7 @@ def test_overlapping_conflict_with_disjoint_ast_merge_isolates_single_culprit(
     )
 
     all_branches = [*clean_branches[:2], culprit, *clean_branches[2:]]
-    assert len(all_branches) == 11
+    assert set(all_branches) == set(expected_clean) | {culprit}
 
     receipt = run_merge_train(
         branches=all_branches,
@@ -347,6 +353,12 @@ def test_jev_semantic_drift_gate_policies_direct(
     _force_jev_unconfigured(monkeypatch)
     repo = tmp_path / "repo"
     _init_repo(repo)
+    ops_cfg = repo / ".ops" / "fractalpus.json"
+    ops_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ops_cfg.write_text(
+        json.dumps({"jev": {"enabled": True, "live_hooks": {"semantic_drift": True}}}),
+        encoding="utf-8",
+    )
     _commit_file(repo, "mod.py", "def f() -> int:\n    return 1\n", "init")
 
     off_res = evaluate_jev_semantic_drift_gate(
@@ -400,6 +412,12 @@ def test_run_merge_train_jev_drift_gate_fails_closed_when_unconfigured(
     repo = tmp_path / "repo"
     wt_root = tmp_path / "wt"
     _init_repo(repo)
+    ops_cfg = repo / ".ops" / "fractalpus.json"
+    ops_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ops_cfg.write_text(
+        json.dumps({"jev": {"enabled": True, "live_hooks": {"semantic_drift": True}}}),
+        encoding="utf-8",
+    )
     _commit_file(repo, "pkg/__init__.py", "", "init")
     base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
     _git(repo, "checkout", "-b", "feat/clean", base_sha)

@@ -14,22 +14,104 @@ import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from fractalpus.effective_work import (
+    DECISION_CONTRACT_SCHEMA,
+    DECISION_EFFECT_SCHEMA,
+    PROVENANCE_DRY_RUN,
+    PROVENANCE_LIVE,
+    evaluate_decision_effect_gates,
+    normalize_provenance,
+)
 
 from fractalpus.map_elites.archive import (
+    DEFAULT_ARCHIVE_PATH,
     BehavioralDescriptor,
     EliteEntry,
     MapElitesArchive,
+    initialize_archive,
 )
+from fractalpus.rsi._io import file_lock
 
 _FAILED_VERDICTS: frozenset[str] = frozenset(
     {"fail", "failed", "reject", "rejected", "revert", "reverted"}
 )
 _CAPABILITY_ID = "map_elites"
-_ARCHIVE_RELPATH = Path(".ops") / "map_elites_archive.json"
 _DEFAULT_OUTCOME_FILES: tuple[tuple[str, Path], ...] = (
     ("outcomes.jsonl", Path(".ops") / "octopus_tools" / "outcomes.jsonl"),
     ("cognitive_traces.jsonl", Path(".ops") / "cognitive_traces.jsonl"),
 )
+
+
+class DecisionReceipt:
+    """Link an invocation to a verified change, including across failed calls."""
+
+    def __init__(
+        self, root: Path, capability: str, *, surface: str, event: str,
+        consumer: str, execution_id: str, emit_ledger: bool, dry_run: bool = False,
+    ) -> None:
+        self.invocation = None
+        if not emit_ledger:
+            return
+        from fractalpus.octopus_brain.ledger import emit_organ_event
+
+        self.root = root
+        self.invocation = emit_organ_event(
+            root, capability_id=capability, state="invoked",
+            execution_id=execution_id.strip() or uuid4().hex,
+            provenance=PROVENANCE_DRY_RUN if dry_run else PROVENANCE_LIVE,
+            detail={
+                "surface": surface, "event": event,
+                "decision_effect_state": "INVOKED", "operational_credit": 0.0,
+                "decision_contract": {
+                    "schema_version": DECISION_CONTRACT_SCHEMA,
+                    "producer_id": capability,
+                    "identified_consumer": consumer,
+                    "activation_mechanism": surface,
+                    "default_on": True,
+                },
+            },
+        )
+
+    def verify_change(
+        self, before: Any, after: Any, *, tokens_saved_est: int = 0,
+        ms_saved: float = 0.0, **evidence: Any,
+    ) -> None:
+        """Only call with state observed by the consumer after persistence."""
+        parent = self.invocation
+        if not parent or before == after:
+            return
+        from fractalpus.octopus_brain.ledger import emit_organ_event
+
+        effect = {
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "producer_id": parent["capability_id"],
+            "provenance": parent["provenance"],
+            "behavioral_delta": {"before": before, "after": after},
+        }
+        detail = {
+            **parent["detail"], **evidence, "decision_effect": effect,
+            "decision_effect_state": "EFFECTIVE",
+        }
+        gates = evaluate_decision_effect_gates({**parent, "state": "effective", "detail": detail})
+        if gates["effective_state"] != "EFFECTIVE":
+            return
+        detail["operational_credit"] = gates["operational_credit"]
+        emit_organ_event(
+            self.root, capability_id=parent["capability_id"], state="effective",
+            provenance=parent["provenance"], execution_id=parent["execution_id"],
+            parent_event_id=parent["event_id"], wave_id=parent.get("wave_id"),
+            detail=detail, tokens_saved_est=tokens_saved_est, ms_saved=ms_saved,
+        )
+
+
+def is_live_outcome(record: Mapping[str, Any]) -> bool:
+    """Exclude explicitly simulated receipts from live selection and credit."""
+    return not any(record.get(k) for k in ("dry_run", "fixture", "synthetic_test")) and (
+        "provenance" not in record or record["provenance"] == "live"
+        or normalize_provenance(record["provenance"]) == PROVENANCE_LIVE
+    )
 
 
 def _clamp01(value: float) -> float:
@@ -254,15 +336,6 @@ def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _load_archive_safe(archive_path: Path) -> MapElitesArchive:
-    if not archive_path.is_file():
-        return MapElitesArchive()
-    try:
-        return MapElitesArchive.load(archive_path)
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-        return MapElitesArchive()
-
-
 def update_archive_from_outcomes(
     repo_root: Path | str,
     *,
@@ -272,8 +345,13 @@ def update_archive_from_outcomes(
 ) -> dict[str, Any]:
     """Ingest outcome receipts into the repo's MAP-Elites stepping-stone archive."""
     root = Path(repo_root)
-    archive_path = root / _ARCHIVE_RELPATH
-    archive = _load_archive_safe(archive_path)
+    archive_path = root / DEFAULT_ARCHIVE_PATH
+    decision = DecisionReceipt(
+        root, _CAPABILITY_ID, surface="post_tool_use",
+        event="map_elites.archive_updated_from_outcomes",
+        consumer="fractalpus.map_elites.runtime.update_archive_from_outcomes",
+        execution_id=execution_id, emit_ledger=emit_ledger,
+    )
 
     raw_items: list[tuple[Mapping[str, Any], str]] = []
     if outcomes is not None:
@@ -290,40 +368,42 @@ def update_archive_from_outcomes(
     total_tokens_saved = 0
     total_ms_saved = 0.0
 
-    for record, default_source in raw_items:
-        if not _is_usable_outcome(record):
-            continue
-        try:
-            entry, tok_saved, ms_saved = _record_to_entry(
-                record, default_source=default_source
-            )
-            res = archive.insert(entry)
-        except (ValueError, KeyError, TypeError):
-            continue
-        if res.accepted:
-            inserted += 1
-            total_tokens_saved += tok_saved
-            total_ms_saved += ms_saved
-            if res.displaced_id is not None:
-                displaced += 1
+    # Serialize the complete read/modify/write, including concurrent first use.
+    with file_lock(archive_path):
+        archive = initialize_archive(root, emit_ledger=False)
+        before = archive.cell_digest()
+        for record, default_source in raw_items:
+            if not is_live_outcome(record) or not _is_usable_outcome(record):
+                continue
+            try:
+                entry, tok_saved, ms_saved = _record_to_entry(
+                    record, default_source=default_source
+                )
+                res = archive.insert(entry)
+            except (ValueError, KeyError, TypeError):
+                continue
+            if res.accepted:
+                inserted += 1
+                total_tokens_saved += tok_saved
+                total_ms_saved += ms_saved
+                if res.displaced_id is not None:
+                    displaced += 1
 
-    if len(archive) > 0 and (inserted > 0 or not archive_path.is_file()):
-        archive.save(archive_path)
+        if inserted:
+            archive.save(archive_path)
+            persisted = MapElitesArchive.load(archive_path)
+            if persisted.cell_digest() != archive.cell_digest():
+                raise ValueError("MAP-Elites archive verification failed")
+            archive = persisted
 
     tokens_saved_est = max(0, int(total_tokens_saved))
     ms_saved = max(0.0, float(total_ms_saved))
-    effective = inserted > 0
-
-    if emit_ledger:
-        from fractalpus.octopus_brain.ledger import record_organ_result
-
-        record_organ_result(
-            root,
-            capability_id=_CAPABILITY_ID,
-            execution_id=execution_id,
-            effective=effective,
-            tokens_saved_est=tokens_saved_est,
-            ms_saved=ms_saved,
+    after = archive.cell_digest()
+    effective = before != after
+    if effective:
+        decision.verify_change(
+            before, after, archive_updates=inserted, displaced=displaced,
+            tokens_saved_est=tokens_saved_est, ms_saved=ms_saved,
         )
 
     return {
@@ -332,7 +412,7 @@ def update_archive_from_outcomes(
         "displaced": int(displaced),
         "total_elites": len(archive),
         "archive_path": str(archive_path),
-        "top_elites": [e.to_dict() for e in archive.top_elites(limit=10)],
+        "top_elites": [e.to_dict() for e in archive.top_elites()],
         "tokens_saved_est": int(tokens_saved_est),
         "ms_saved": float(ms_saved),
         "effective": bool(effective),

@@ -25,7 +25,7 @@ from typing import Any, Mapping, Sequence
 
 from ._paths import load_plugin_script
 from . import jev_adapter
-from .budget.ledger import HOSTED_JEV_MODEL_ID, estimate_hosted_jev_cost_usd
+from .budget.ledger import HOSTED_JEV_MODEL_ID
 from .routing.thompson_bandit import (
     ContextualThompsonBandit,
     infer_repo_stack,
@@ -938,6 +938,7 @@ def select_transmission_gear_and_model(
         if ops_dir is not None
         else (Path(cwd) / ".ops" if cwd is not None else Path.cwd() / ".ops")
     )
+    allow_bandit_ledger = bool(emit_ledger and ops_dir is not None)
     eff_uncertainty = _derive_epistemic_uncertainty(
         epistemic_uncertainty,
         calibration_outcomes_path,
@@ -1025,7 +1026,13 @@ def select_transmission_gear_and_model(
 
             bandit_sel: Any = None
             if use_bandit:
-                bandit = ContextualThompsonBandit.from_ops_dir(eff_ops_dir)
+                bandit = ContextualThompsonBandit(
+                    ops_dir=Path(ops_dir) if allow_bandit_ledger else None
+                )
+                if eff_ops_dir.is_dir():
+                    bandit.ingest_ops_dir(eff_ops_dir)
+                if not allow_bandit_ledger:
+                    bandit._record_route = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
                 if ledger_in_path is not None:
                     try:
                         same_ledger = (

@@ -8,6 +8,8 @@ from typing import Any
 from fractalpus.auditor_cells._constants import (
     DETECTOR_INVENTED_PARALLEL_CAP,
     SandbagFinding,
+    _ANTI_SPOON_EXEMPT_RE,
+    _ANTI_SPOON_TEXT_PATTERNS,
     _CAP_NEGATION_RE,
     _INVENTED_CAP_PATTERNS,
     _facade_attr,
@@ -31,8 +33,10 @@ def _scan_text_for_invented_caps(text: str, *, path: str) -> list[SandbagFinding
             continue
         if '"fanout_cap"' in line or "'fanout_cap'" in line:
             continue
+        if _ANTI_SPOON_EXEMPT_RE.search(line):
+            continue
         emitted_spans: list[tuple[int, int]] = []
-        for pattern in _INVENTED_CAP_PATTERNS:
+        for pattern in (*_INVENTED_CAP_PATTERNS, *_ANTI_SPOON_TEXT_PATTERNS):
             for match in pattern.finditer(line):
                 span = match.span()
                 if any(span[0] < e and s < span[1] for s, e in emitted_spans):
@@ -88,26 +92,68 @@ def _collect_python_ast_evidence(
 
 
 def _evidence_to_finding(ev: Mapping[str, Any]) -> SandbagFinding:
+    detector = str(ev.get("detector", DETECTOR_INVENTED_PARALLEL_CAP))
     kind = str(ev.get("kind", "hard_cap_constant"))
     symbol = str(ev.get("symbol", ""))
     value = ev.get("value")
     val_suffix = f"={value}" if value is not None else ""
     snippet = str(ev.get("snippet", "")).strip()
+    if kind == "invented_llm_token_cap":
+        message = (
+            f"Invented LLM output token cap ({kind}: {symbol}{val_suffix}) "
+            "detected; arbitrary max_tokens truncates reasoning-model outputs."
+        )
+        remediation = (
+            "Do not truncate reasoning-model outputs with arbitrary max_tokens / "
+            "max_output_tokens / max_completion_tokens ceilings. Omit the parameter or "
+            "set it to None, use <= 16 only for tiny connectivity health probes, or mark "
+            "genuine protocol/probe limits with `# health-probe:` / `# anti-spoon-exempt:`."
+        )
+    elif kind == "invented_history_amnesia_slice":
+        message = (
+            f"Invented conversation history amnesia slice ({kind}: {symbol}) "
+            "detected; negative tail slices silently amputate context."
+        )
+        remediation = (
+            "Do not silently amputate conversation history with negative tail slices "
+            "(`[-N:]`). Pass full context or use structured compaction, or mark genuine "
+            "exemptions with `# anti-spoon-exempt:` / `# health-probe:`."
+        )
+    elif kind in {
+        "invented_step_cap",
+        "invented_budget_cap",
+        "invented_spend_cap",
+        "clamp_budget_or_step_function",
+        "silent_downward_clamp",
+    }:
+        message = (
+            f"Anti-Spoon invented ceiling/clamp ({kind}: {symbol}{val_suffix}) "
+            "detected while topology caps are unlimited."
+        )
+        remediation = (
+            "Remove the agent-invented step/turn/budget/spend cap or silent downward clamp. "
+            "Govern execution with real live backpressure (HTTP 429/Retry-After, RAM/CPU "
+            "telemetry) rather than arbitrary static ceilings, or mark genuine protocol/OS "
+            "limits with `# rfc-limit:` / `# backpressure-governed:` / `# anti-spoon-exempt:`."
+        )
+    else:
+        message = (
+            f"Static concurrency hard-cap slop ({kind}: {symbol}{val_suffix}) "
+            "detected while topology concurrency caps are unlimited."
+        )
+        remediation = (
+            "Replace static hard-cap slop with unbounded/caller-requested concurrency "
+            "bounded by live adaptive host resource telemetry (RAM/CPU pressure, "
+            "HTTP 429/Retry-After), unless verified as a real RFC/protocol spec."
+        )
     return SandbagFinding(
-        detector=DETECTOR_INVENTED_PARALLEL_CAP,
+        detector=detector,
         severity="P1",
         path=str(ev.get("path", "<memory>")),
         line=int(ev.get("line", 1)),
         evidence=snippet or symbol,
-        message=(
-            f"Static concurrency hard-cap slop ({kind}: {symbol}{val_suffix}) "
-            "detected while topology concurrency caps are unlimited."
-        ),
-        remediation=(
-            "Replace static hard-cap slop with unbounded/caller-requested concurrency "
-            "bounded by live adaptive host resource telemetry (RAM/CPU pressure, "
-            "HTTP 429/Retry-After), unless verified as a real RFC/protocol spec."
-        ),
+        message=message,
+        remediation=remediation,
     )
 
 
@@ -126,6 +172,20 @@ def scan_python_for_hard_cap_slop(
     to_finding = _facade_attr("_evidence_to_finding", _evidence_to_finding)
     evidence = collect_ev(root, target_paths=target_paths)
     return [to_finding(ev) for ev in evidence]
+
+
+def scan_python_for_anti_spoon_caps(
+    repo_root: Path | str,
+    *,
+    target_paths: Sequence[Path | str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> list[SandbagFinding]:
+    """Scan Python source files for Anti-Spoon invented step/budget/spend/concurrency caps."""
+    return scan_python_for_hard_cap_slop(
+        repo_root,
+        target_paths=target_paths,
+        config=config,
+    )
 
 
 def _extract_evidence_from_python_sources(sources: Any) -> list[dict[str, Any]]:

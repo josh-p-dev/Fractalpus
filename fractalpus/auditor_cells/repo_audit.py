@@ -7,6 +7,7 @@ from typing import Any
 from fractalpus.auditor_cells._constants import (
     ALL_DETECTORS,
     CHECK_KIND,
+    DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP,
     EVALUATION_SOURCE,
     SCHEMA_VERSION,
     _facade_attr,
@@ -18,6 +19,9 @@ from fractalpus.auditor_cells.cellular_taste import (
 from fractalpus.auditor_cells.config_and_io import (
     _collect_python_target_files,
     is_topology_unlimited,
+)
+from fractalpus.auditor_cells.consequential_gate import (
+    evaluate_consequential_gate,
 )
 from fractalpus.auditor_cells.hard_cap_scan import (
     _collect_python_ast_evidence,
@@ -51,6 +55,7 @@ def audit_repo(
     unlimited = _facade_attr("is_topology_unlimited", is_topology_unlimited)(root)
     collected: list[dict[str, Any]] = []
     ast_hard_cap_evidence: list[dict[str, Any]] = []
+    ast_llm_cap_evidence: list[dict[str, Any]] = []
     ast_tdd_theater_evidence: list[dict[str, Any]] = []
     skipped_checks: list[str] = []
 
@@ -80,9 +85,22 @@ def audit_repo(
             )
         )
         if scan_python or explicit_python_targets:
-            ast_hard_cap_evidence = _facade_attr(
+            raw_ast_evidence = _facade_attr(
                 "_collect_python_ast_evidence", _collect_python_ast_evidence
             )(root, target_paths=target_paths)
+            ast_llm_cap_evidence = [
+                ev
+                for ev in raw_ast_evidence
+                if ev.get("detector") == DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP
+            ]
+            if target_paths is None and diff_base is None:
+                ast_hard_cap_evidence = [
+                    ev
+                    for ev in raw_ast_evidence
+                    if ev.get("detector") != DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP
+                ]
+            else:
+                ast_hard_cap_evidence = raw_ast_evidence
             if unlimited:
                 ev_to_finding = _facade_attr("_evidence_to_finding", _evidence_to_finding)
                 collected.extend(ev_to_finding(ev).to_dict() for ev in ast_hard_cap_evidence)
@@ -128,6 +146,31 @@ def audit_repo(
             "audit_cellular_taste_diff", audit_cellular_taste_diff
         )(root, diff_base=diff_base, target_paths=target_paths)
 
+    cells_invoked: list[str] = ["config_and_io", "intent_expansion", "repo_audit"]
+    if not pcp_only:
+        cells_invoked.extend(["hard_cap_scan", "helplessness"])
+        if scan_python or (bool(target_paths) and bool(ast_hard_cap_evidence)):
+            cells_invoked.append("hard_cap_ast")
+        if ast_tdd_theater_evidence:
+            cells_invoked.append("tdd_theater")
+    if diff_base is not None:
+        cells_invoked.append("cellular_taste")
+
+    ct_findings = (
+        cellular_taste.get("findings", [])
+        if isinstance(cellular_taste, dict)
+        else ()
+    )
+    consequential_gate = evaluate_consequential_gate(
+        findings=findings,
+        ast_hard_cap_evidence=ast_hard_cap_evidence,
+        ast_tdd_theater_evidence=ast_tdd_theater_evidence,
+        cellular_taste_findings=ct_findings,
+        diff_base=diff_base or "origin/main",
+        live_jev=False,
+        cells_invoked=cells_invoked,
+    )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
@@ -139,8 +182,10 @@ def audit_repo(
         "check_kind": CHECK_KIND,
         "pcp_contracts": pcp_contracts,
         "cellular_taste": cellular_taste,
+        "consequential_gate": consequential_gate,
         "skipped_checks": skipped_checks,
         "ast_hard_cap_evidence": ast_hard_cap_evidence,
+        "ast_llm_cap_evidence": ast_llm_cap_evidence,
         "ast_tdd_theater_evidence": ast_tdd_theater_evidence,
         "findings": findings,
         "summary": {

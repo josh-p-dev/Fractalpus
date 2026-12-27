@@ -795,7 +795,19 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
     without a resolvable base remain strictly fail-closed (return ``None``).
     """
     if requested_diff_base and requested_diff_base.strip():
-        return requested_diff_base.strip()
+        req = requested_diff_base.strip()
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", req],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return req if proc.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
     candidates: list[str] = []
     gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
     if gh_base:

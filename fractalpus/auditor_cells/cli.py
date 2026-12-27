@@ -4,8 +4,10 @@ import argparse
 from collections.abc import Sequence
 import json
 
+from fractalpus.anti_theater_guard import run_pre_pr_quality_gate
 from fractalpus.auditor_cells._constants import _facade_attr
 from fractalpus.auditor_cells.cellular_taste import audit_cellular_taste_diff
+from fractalpus.auditor_cells.consequential_gate import run_auditor_cells_gate
 from fractalpus.auditor_cells.repo_audit import audit_repo
 from fractalpus.auditor_cells.tdd_slop_guard import scan_tdd_slop_guard
 
@@ -43,6 +45,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run the advisory Amdahl / Cellular-Taste PR Physics Check vs --diff-base.",
     )
     parser.add_argument(
+        "--consequential-gate",
+        "--legible-net",
+        action="store_true",
+        dest="consequential_gate",
+        help="Run the 13-cell THE_LEGIBLE_NET consequential gate (act | escalate | hold).",
+    )
+    parser.add_argument(
+        "--with-anti-theater",
+        action="store_true",
+        dest="with_anti_theater",
+        help="Include anti_theater_guard findings in --consequential-gate.",
+    )
+    parser.add_argument(
         "--diff-base",
         default=None,
         metavar="REF",
@@ -65,9 +80,47 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_consequential_gate_cli(args: argparse.Namespace) -> dict[str, object]:
+    if args.with_anti_theater:
+        return run_pre_pr_quality_gate(
+            args.repo,
+            diff_base=args.diff_base,
+            target_paths=args.targets,
+            strict=args.strict,
+        )
+    return _facade_attr("run_auditor_cells_gate", run_auditor_cells_gate)(
+        args.repo,
+        diff_base=args.diff_base,
+        target_paths=args.targets,
+        strict=args.strict,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _facade_attr("_build_parser", _build_parser)()
     args = parser.parse_args(argv)
+    if args.consequential_gate:
+        result = _run_consequential_gate_cli(args)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            decision_upper = str(result.get("decision", "hold")).upper()
+            counts = result.get("counts", {})
+            reasons = ", ".join(str(r) for r in result.get("reasons", ()))
+            print(
+                f"[consequential_gate] {decision_upper} | "
+                f"blocking={counts.get('blocking_p0_p1', 0)} "
+                f"anti_spoon={counts.get('anti_spoon_ast', 0)} "
+                f"tdd_slop={counts.get('tdd_slop', 0)} "
+                f"advisory_p2={counts.get('advisory_p2', 0)} | "
+                f"reasons={reasons}"
+            )
+        decision = str(result.get("decision", "hold"))
+        if decision == "act":
+            return 0
+        if decision == "escalate":
+            return 1 if args.strict else 0
+        return 1
     if args.tdd_slop_guard:
         result = _facade_attr("scan_tdd_slop_guard", scan_tdd_slop_guard)(
             args.repo,

@@ -8,7 +8,8 @@ import sys
 
 import pytest
 
-from fractalpus.smartscripts.dag import DagNode
+from fractalpus.smartscripts.dag import DagNode, compile_dag
+from fractalpus.smartscripts.dag_executor import HybridDagExecutor
 from fractalpus.smartscripts.native_portal_bridge import (
     ParityReceipt,
     PortalStepReceipt,
@@ -162,3 +163,58 @@ def test_differential_parity_dry_run_and_live() -> None:
     assert parity.python.coerced_inputs == {"count": 7}
     d = parity.to_dict()
     assert d["differential_match"] is True
+
+
+def test_dag_executor_routes_native_portal_det_node_end_to_end() -> None:
+    plan = compile_dag(
+        "wn6-02-portal-e2e",
+        [
+            DagNode(
+                id="portal_step",
+                kind="det",
+                spec={
+                    "use_native_portal": True,
+                    "command": [sys.executable, "-c", "print('dag-portal-ok')"],
+                    "command_argv": [sys.executable, "-c", "print('dag-portal-ok')"],
+                    "input_schema": [
+                        {"name": "count", "param_type": "int", "required": True},
+                    ],
+                    "native_bin": "/nonexistent/fractalpus-native-missing",
+                },
+            )
+        ],
+    )
+    receipt = HybridDagExecutor().execute(plan, context={"inputs": {"count": "12"}})
+    assert receipt.status == "ok"
+    assert len(receipt.node_receipts) == 1
+    node_receipt = receipt.node_receipts[0]
+    assert node_receipt.status == "ok"
+    assert isinstance(node_receipt.output, dict)
+    assert node_receipt.output["returncode"] == 0
+    assert "dag-portal-ok" in node_receipt.output["stdout"]
+    assert node_receipt.output["coerced_inputs"] == {"count": 12}
+
+
+def test_dag_executor_native_portal_bucket_a_fails_closed() -> None:
+    plan = compile_dag(
+        "wn6-02-portal-bucket-a",
+        [
+            DagNode(
+                id="blocked_step",
+                kind="det",
+                spec={
+                    "use_native_portal": True,
+                    "command": ["rm", "-rf", "/tmp/worktree"],
+                    "command_argv": ["rm", "-rf", "/tmp/worktree"],
+                    "native_bin": "/nonexistent/fractalpus-native-missing",
+                },
+            )
+        ],
+    )
+    receipt = HybridDagExecutor().execute(plan)
+    assert receipt.status != "ok"
+    assert len(receipt.node_receipts) == 1
+    node_receipt = receipt.node_receipts[0]
+    assert node_receipt.status == "error"
+    assert node_receipt.error is not None
+    assert "bucket_a_blocked" in node_receipt.error

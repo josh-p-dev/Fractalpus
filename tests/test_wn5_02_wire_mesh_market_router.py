@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -76,6 +77,9 @@ _UNIVERSAL_BANNED = (
 _ALL_TIERS = ("L0", "L1", "L2", "L3", "L4")
 _CHILD_TIERS = ("L1", "L2", "L3", "L4")
 _ALL_GEARS = ("eco", "cruise", "high", "overdrive")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_U64_OVERFLOW = 1 << 64
+_HUGE_401_DIGIT = "1" + ("0" * 400)
 
 
 _SHIM_PY_TEMPLATE = r'''from __future__ import annotations
@@ -140,6 +144,9 @@ def main(argv: list[str]) -> int:
         return 0
     if MODE == "generic_error":
         sys.stderr.write("route: transient failure\n")
+        return 3
+    if MODE == "transient_error_with_banned_word":
+        sys.stderr.write("route: transient failure for model banned-x\n")
         return 3
 
     tier = ""
@@ -217,6 +224,17 @@ def main(argv: list[str]) -> int:
 
     if MODE == "mismatch":
         topology = "FlatPeerGuild"
+    if MODE == "return_banned_model_flash_lite":
+        selected = "gemini-flash-lite"
+    elif MODE == "return_banned_model_claude_opus":
+        selected = "claude-opus-4"
+
+    resp_tier = tier
+    resp_gear = gear
+    if MODE == "mismatched_tier":
+        resp_tier = "L0" if tier != "L0" else "L1"
+    elif MODE == "mismatched_gear":
+        resp_gear = "overdrive" if gear != "overdrive" else "eco"
 
     payload = {{
         "topology": topology,
@@ -224,8 +242,8 @@ def main(argv: list[str]) -> int:
         "next_modality_tier": "BrowserDomUia",
         "selected_model": selected,
         "use_sniper_fast_lane": use_sniper,
-        "tier": tier,
-        "gear": gear,
+        "tier": resp_tier,
+        "gear": resp_gear,
         "modality_budget_ms": 5.0,
         "modality_budget_cost": 1.0,
         "reason": reason,
@@ -293,6 +311,32 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     register_all_commands(subparsers)
     return parser
+
+
+def _run_cli_subprocess(
+    cli_args: list[str],
+    *,
+    env_overrides: dict[str, str | None] | None = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["FRACTALPUS_DISABLE_NATIVE_BLOOD"] = "1"
+    env.pop("FRACTALPUS_OPS_DIR", None)
+    if env_overrides:
+        for key, value in env_overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    return subprocess.run(
+        [sys.executable, "-m", "fractalpus", *cli_args],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -811,11 +855,13 @@ def test_run_parity_check_python_only_and_live_native_shim(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Python-only
+    # Python-only: honest parity requires native Blood to be available
     monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
     py_only = run_parity_check(repo_root=tmp_path)
     assert py_only["native_available"] is False
-    assert py_only["parity_ok"] is True
+    assert py_only["parity_ok"] is False
+    assert py_only["status"] == "native_unavailable"
+    assert py_only["python_self_check_ok"] is True
     assert py_only["cases_checked"] >= 20
     assert py_only["mismatches"] == []
 
@@ -826,6 +872,8 @@ def test_run_parity_check_python_only_and_live_native_shim(
     live_ok = run_parity_check(repo_root=tmp_path / "ok")
     assert live_ok["native_available"] is True
     assert live_ok["parity_ok"] is True
+    assert live_ok["status"] == "ok"
+    assert live_ok["python_self_check_ok"] is True
     assert live_ok["binary_sha256"] == sha_ok
     assert live_ok["mismatches"] == []
 
@@ -835,6 +883,8 @@ def test_run_parity_check_python_only_and_live_native_shim(
     live_bad = run_parity_check(repo_root=tmp_path / "bad")
     assert live_bad["native_available"] is True
     assert live_bad["parity_ok"] is False
+    assert live_bad["status"] == "parity_mismatch"
+    assert live_bad["python_self_check_ok"] is True
     assert len(live_bad["mismatches"]) >= 1
 
 
@@ -960,11 +1010,14 @@ def test_cli_parity_check_and_bench_commands(
     p_args = parser.parse_args([
         "wire-mesh", "parity-check", "--repo-root", str(tmp_path), "--ops-dir", str(ops_dir), "--json",
     ])
-    assert p_args.func(p_args) == 0
+    assert p_args.func(p_args) == 1
     p_out = json.loads(capsys.readouterr().out)
-    assert p_out["ok"] is True
+    assert p_out["ok"] is False
     assert p_out["command"] == "parity-check"
-    assert p_out["parity_ok"] is True
+    assert p_out["parity_ok"] is False
+    assert p_out["native_available"] is False
+    assert p_out["status"] == "native_unavailable"
+    assert p_out["python_self_check_ok"] is True
     assert p_out["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert p_out["decision_effect"]["schema_version"] == "DecisionEffectV1"
 
@@ -1064,3 +1117,342 @@ def test_emit_wire_mesh_telemetry_direct_ledger_write(
     records = _read_ledger_records(ops_dir)
     assert len(records) >= 1
     assert any(r["event_type"] == "effective" for r in records)
+
+
+# ---------------------------------------------------------------------------
+# 18. Real CLI subprocess regressions (Astra audit counterexamples)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_subprocess_approval_must_be_typed_bool(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+
+    # String "false" for human_approved must fail closed as INVALID_REQUEST
+    proc_human_str = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{"task_id": "del-1", "action": "delete", "human_approved": "false"}]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_human_str.returncode == 1
+    out_human_str = json.loads(proc_human_str.stdout)
+    assert out_human_str["ok"] is False
+    assert out_human_str["reason_code"] == "INVALID_REQUEST"
+
+    # String "false" for tier_b_approved must also fail closed as INVALID_REQUEST
+    proc_tb_str = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{"task_id": "del-2", "action": "delete", "tier_b_approved": "false"}]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_tb_str.returncode == 1
+    out_tb_str = json.loads(proc_tb_str.stdout)
+    assert out_tb_str["ok"] is False
+    assert out_tb_str["reason_code"] == "INVALID_REQUEST"
+
+    # Literal JSON true succeeds as approved_tier_b
+    proc_ok = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{"task_id": "del-3", "action": "delete", "human_approved": True}]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_ok.returncode == 0
+    out_ok = json.loads(proc_ok.stdout)
+    assert out_ok["ok"] is True
+    assert out_ok["market_route"]["assignments"][0]["safety_status"] == "approved_tier_b"
+
+
+def test_cli_subprocess_caller_bound_child_tier_isolation(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+
+    # L3 caller trying to smuggle L0 + gemini-4-neon-xhigh in market task JSON -> BANNED_MODEL
+    proc_ban = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{"task_id": "esc-1", "tier": "L0", "model": "gemini-4-neon-xhigh"}]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_ban.returncode == 1
+    out_ban = json.loads(proc_ban.stdout)
+    assert out_ban["ok"] is False
+    assert out_ban["reason_code"] == "BANNED_MODEL"
+
+    # L3 caller trying to smuggle L0 without explicit model -> OUT_OF_TIER_RANGE
+    proc_oor = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{"task_id": "esc-2", "tier": "L0"}]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_oor.returncode == 1
+    out_oor = json.loads(proc_oor.stdout)
+    assert out_oor["ok"] is False
+    assert out_oor["reason_code"] == "OUT_OF_TIER_RANGE"
+
+
+def test_cli_subprocess_combines_all_modality_requirements(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+
+    # min_modality + required_modality takes the stricter (VisualVla)
+    proc_mod = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{
+            "task_id": "mod-combo",
+            "min_modality": "CliApi",
+            "required_modality": "VisualVla",
+        }]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_mod.returncode == 0
+    out_mod = json.loads(proc_mod.stdout)
+    assert out_mod["ok"] is True
+    assert out_mod["market_route"]["assignments"][0]["modality"] == "VisualVla"
+
+    # Empty capabilities list must not shadow required_capabilities
+    proc_caps = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json",
+        json.dumps([{
+            "task_id": "caps-combo",
+            "capabilities": [],
+            "required_capabilities": ["vision"],
+        }]),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_caps.returncode == 0
+    out_caps = json.loads(proc_caps.stdout)
+    assert out_caps["ok"] is True
+    assert out_caps["market_route"]["assignments"][0]["modality"] == "VisualVla"
+
+
+def test_cli_subprocess_huge_max_usd_returns_clean_invalid_request(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+
+    # 401-digit integer inside market task JSON
+    raw_json_task = f'[{{"task_id": "huge-usd", "max_usd": {_HUGE_401_DIGIT}}}]'
+    proc_json = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json", raw_json_task,
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_json.returncode == 1
+    assert "Traceback" not in proc_json.stderr
+    assert "OverflowError" not in proc_json.stderr
+    out_json = json.loads(proc_json.stdout)
+    assert out_json["ok"] is False
+    assert out_json["reason_code"] == "INVALID_REQUEST"
+
+    # 401-digit value on --max-usd CLI flag
+    proc_flag = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", "1",
+        "--subsystems", "1",
+        "--market-tasks-json", json.dumps([{"task_id": "ok-cli"}]),
+        "--max-usd", _HUGE_401_DIGIT,
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc_flag.returncode == 1
+    assert "Traceback" not in proc_flag.stderr
+    assert "OverflowError" not in proc_flag.stderr
+    out_flag = json.loads(proc_flag.stdout)
+    assert out_flag["ok"] is False
+    assert out_flag["reason_code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--files", str(_U64_OVERFLOW)),
+        ("--subsystems", str(_U64_OVERFLOW)),
+        ("--sniper-max-files", str(_U64_OVERFLOW)),
+    ],
+)
+def test_cli_subprocess_u64_overflow_counts_rejected(
+    tmp_path: Path,
+    flag: str,
+    value: str,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    base_args = {
+        "--files": "1",
+        "--subsystems": "1",
+        "--sniper-max-files": "0",
+    }
+    base_args[flag] = value
+    proc = _run_cli_subprocess([
+        "wire-mesh", "route",
+        "--tier", "L3",
+        "--gear", "cruise",
+        "--files", base_args["--files"],
+        "--subsystems", base_args["--subsystems"],
+        "--sniper-max-files", base_args["--sniper-max-files"],
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc.returncode == 1
+    out = json.loads(proc.stdout)
+    assert out["ok"] is False
+    assert out["reason_code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"files": _U64_OVERFLOW, "subsystems": 1},
+        {"files": 1, "subsystems": _U64_OVERFLOW},
+        {"files": 1, "subsystems": 1, "sniper_max_files": _U64_OVERFLOW},
+    ],
+)
+def test_route_task_python_rejects_u64_overflow(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(WireMeshPortalError) as exc_info:
+        route_task_python(tier="L3", gear="cruise", **kwargs)
+    assert exc_info.value.reason_code == "INVALID_REQUEST"
+
+
+def test_cli_subprocess_parity_check_native_disabled_honest_failure(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    proc = _run_cli_subprocess([
+        "wire-mesh", "parity-check",
+        "--repo-root", str(tmp_path),
+        "--ops-dir", str(ops_dir),
+        "--json",
+    ])
+    assert proc.returncode == 1
+    out = json.loads(proc.stdout)
+    assert out["ok"] is False
+    assert out["parity_ok"] is False
+    assert out["native_available"] is False
+    assert out["status"] == "native_unavailable"
+    assert out["python_self_check_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 19. Native parity honesty & diagnostic/payload validation (Findings 4 & 5)
+# ---------------------------------------------------------------------------
+
+
+def test_run_parity_check_generic_native_error_fails_without_python_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exe, _sha, log_path = _write_native_shim(tmp_path, mode="generic_error", sums_mode="match")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    report = run_parity_check(repo_root=tmp_path)
+    assert log_path.is_file()
+    assert report["native_available"] is True
+    assert report["parity_ok"] is False
+    assert report["status"] == "parity_mismatch"
+    assert report["python_self_check_ok"] is True
+    assert len(report["mismatches"]) >= 1
+
+
+def test_native_transient_stderr_containing_banned_substring_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exe, sha, log_path = _write_native_shim(
+        tmp_path,
+        mode="transient_error_with_banned_word",
+        sums_mode="match",
+    )
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    res = route_task(tier="L3", gear="cruise", files=1, subsystems=1, repo_root=tmp_path)
+    assert log_path.is_file()
+    assert res["engine"] == "python_fallback"
+    assert res["fallback_reason"] == "native_exit_3"
+    assert res["binary_sha256"] == sha
+    assert res["selected_model"] == "gemini-helium-medium"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["return_banned_model_flash_lite", "return_banned_model_claude_opus"],
+)
+def test_native_returning_banned_model_on_exit_0_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    exe, _sha, log_path = _write_native_shim(tmp_path, mode=mode, sums_mode="match")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    with pytest.raises(WireMeshPortalError) as exc_info:
+        route_task(tier="L3", gear="cruise", files=1, subsystems=1, repo_root=tmp_path)
+    assert log_path.is_file()
+    assert exc_info.value.reason_code == "BANNED_MODEL"
+
+
+@pytest.mark.parametrize("mode", ["mismatched_tier", "mismatched_gear"])
+def test_native_mismatched_tier_or_gear_falls_back_and_fails_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    exe, sha, log_path = _write_native_shim(tmp_path, mode=mode, sums_mode="match")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    res = route_task(tier="L3", gear="cruise", files=1, subsystems=1, repo_root=tmp_path)
+    assert log_path.is_file()
+    assert res["engine"] == "python_fallback"
+    assert res["fallback_reason"] == "native_policy_mismatch"
+    assert res["binary_sha256"] == sha
+    assert res["tier"] == "L3"
+    assert res["gear"] == "cruise"
+
+    report = run_parity_check(repo_root=tmp_path)
+    assert report["native_available"] is True
+    assert report["parity_ok"] is False
+    assert report["status"] == "parity_mismatch"
+    assert len(report["mismatches"]) >= 1

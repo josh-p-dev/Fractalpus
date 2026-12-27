@@ -65,6 +65,11 @@ def _load_market_tasks(raw: str) -> list[dict[str, Any]]:
             reason_code="INVALID_REQUEST",
             detail={"line": exc.lineno, "column": exc.colno},
         ) from exc
+    except (ValueError, OverflowError) as exc:
+        raise WireMeshPortalError(
+            f"Invalid value in --market-tasks-json: {exc}",
+            reason_code="INVALID_REQUEST",
+        ) from exc
 
     if not isinstance(parsed, list):
         raise WireMeshPortalError(
@@ -120,7 +125,7 @@ def cmd_wire_mesh(args: argparse.Namespace) -> int:
                 allow_system2_fallback=bool(getattr(args, "allow_system2_fallback", False)),
                 shared_contracts=bool(getattr(args, "shared_contracts", False)),
                 risk_high=bool(getattr(args, "risk_high", False)),
-                sniper_max_files=int(getattr(args, "sniper_max_files", 0)),
+                sniper_max_files=getattr(args, "sniper_max_files", 0),
                 repo_root=repo_root,
             )
             body: dict[str, Any] = {
@@ -148,6 +153,7 @@ def cmd_wire_mesh(args: argparse.Namespace) -> int:
                     bucket_a_strict=bool(getattr(args, "bucket_a_strict", True)),
                     default_tier=route_result["tier"],
                     default_gear=route_result["gear"],
+                    caller_tier=route_result["tier"],
                 )
                 body["market_route"] = market_result
                 detail["market_task_count"] = len(market_tasks)

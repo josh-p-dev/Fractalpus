@@ -28,6 +28,7 @@ ORGAN_ID = "fractalpus.wire_mesh_portal"
 SCHEMA_VERSION = "WireMeshRouteV1"
 MARKET_SCHEMA_VERSION = "WireMeshMarketRouteV1"
 DEFAULT_SNIPER_MAX_FILES = 20
+U64_MAX = (1 << 64) - 1
 
 VALID_TIERS: tuple[str, ...] = ("L0", "L1", "L2", "L3", "L4")
 VALID_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -249,29 +250,56 @@ class WireMeshPortalError(ValueError):
 # ---------------------------------------------------------------------------
 
 
-def _require_non_neg_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+def _safe_value_repr(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        return f"<int:{value.bit_length()}b>"
+    return repr(value)
+
+
+def _require_optional_bool(value: Any, field_name: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
         raise WireMeshPortalError(
-            f"{field_name} must be a non-negative integer, got {value!r}.",
+            f"{field_name} must be a boolean, got {value!r}.",
             reason_code="INVALID_REQUEST",
             detail={"field": field_name, "value": repr(value)},
         )
     return value
 
 
+def _require_non_neg_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > U64_MAX:
+        safe_val = _safe_value_repr(value)
+        raise WireMeshPortalError(
+            f"{field_name} must be a non-negative integer <= {U64_MAX}, got {safe_val}.",
+            reason_code="INVALID_REQUEST",
+            detail={"field": field_name, "value": safe_val},
+        )
+    return value
+
+
 def _require_finite_non_neg_float(value: Any, field_name: str) -> float:
+    safe_val = _safe_value_repr(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise WireMeshPortalError(
-            f"{field_name} must be a finite non-negative number, got {value!r}.",
+            f"{field_name} must be a finite non-negative number, got {safe_val}.",
             reason_code="INVALID_REQUEST",
-            detail={"field": field_name, "value": repr(value)},
+            detail={"field": field_name, "value": safe_val},
         )
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise WireMeshPortalError(
+            f"{field_name} must be a finite non-negative number, got {safe_val}.",
+            reason_code="INVALID_REQUEST",
+            detail={"field": field_name, "value": safe_val},
+        ) from exc
     if not math.isfinite(num) or num < 0.0:
         raise WireMeshPortalError(
-            f"{field_name} must be a finite non-negative number, got {value!r}.",
+            f"{field_name} must be a finite non-negative number, got {safe_val}.",
             reason_code="INVALID_REQUEST",
-            detail={"field": field_name, "value": repr(value)},
+            detail={"field": field_name, "value": safe_val},
         )
     return num
 
@@ -279,10 +307,11 @@ def _require_finite_non_neg_float(value: Any, field_name: str) -> float:
 def _require_finite_pos_float(value: Any, field_name: str) -> float:
     num = _require_finite_non_neg_float(value, field_name)
     if num <= 0.0:
+        safe_val = _safe_value_repr(value)
         raise WireMeshPortalError(
-            f"{field_name} must be > 0, got {value!r}.",
+            f"{field_name} must be > 0, got {safe_val}.",
             reason_code="INVALID_REQUEST",
-            detail={"field": field_name, "value": repr(value)},
+            detail={"field": field_name, "value": safe_val},
         )
     return num
 
@@ -507,6 +536,154 @@ def route_task_python(
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_native_route(
+    *,
+    exe: Path,
+    norm_tier: str,
+    norm_gear: str,
+    file_count: int,
+    subsystem_count: int,
+    trimmed_model: str | None = None,
+    allow_system2_fallback: bool = False,
+    shared_contracts: bool = False,
+    risk_high: bool = False,
+    sniper_cap: int = 0,
+    timeout: float = 5.0,
+) -> tuple[dict[str, Any] | None, str]:
+    cmd = [
+        str(exe),
+        "wire-mesh",
+        "route",
+        "--tier",
+        norm_tier,
+        "--gear",
+        norm_gear,
+        "--files",
+        str(file_count),
+        "--subsystems",
+        str(subsystem_count),
+    ]
+    if trimmed_model is not None:
+        cmd.extend(["--model", trimmed_model])
+    if allow_system2_fallback:
+        cmd.append("--allow-system2-fallback")
+    if shared_contracts:
+        cmd.append("--shared-contracts")
+    if risk_high:
+        cmd.append("--risk-high")
+    if sniper_cap != 0:
+        cmd.extend(["--sniper-max-files", str(sniper_cap)])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, "native_timeout"
+    except OSError:
+        return None, "native_os_error"
+
+    if proc.returncode == 0:
+        raw_out = (proc.stdout or "").strip()
+        if not raw_out:
+            return None, "native_empty_output"
+        try:
+            payload = json.loads(raw_out)
+        except json.JSONDecodeError:
+            return None, "invalid_native_json"
+        if not isinstance(payload, dict):
+            return None, "native_non_object_json"
+        if any(key not in payload for key in _REQUIRED_ROUTE_KEYS):
+            return None, "native_missing_keys"
+        if (
+            payload["topology"] not in VALID_TOPOLOGIES
+            or payload["modality"] not in VALID_MODALITIES
+            or not isinstance(payload["use_sniper_fast_lane"], bool)
+        ):
+            return None, "native_policy_mismatch"
+        try:
+            payload_tier = normalize_tier(payload["tier"])
+            payload_gear = normalize_gear(payload["gear"])
+        except WireMeshPortalError:
+            return None, "native_policy_mismatch"
+        if payload_tier != norm_tier or payload_gear != norm_gear:
+            return None, "native_policy_mismatch"
+        sel = payload["selected_model"]
+        if not isinstance(sel, str) or not sel.strip():
+            return None, "native_policy_mismatch"
+        sel_trimmed = sel.strip()
+        if is_model_banned(sel_trimmed, norm_tier):
+            raise WireMeshPortalError(
+                f"Native binary returned banned model for tier {norm_tier}: {sel_trimmed}",
+                reason_code="BANNED_MODEL",
+                detail={"model": sel_trimmed, "tier": norm_tier, "source": "native_payload"},
+            )
+        if not is_model_allowed_for_tier(sel_trimmed, norm_tier):
+            raise WireMeshPortalError(
+                f"Native binary returned out-of-tier-range model for tier {norm_tier}: {sel_trimmed}",
+                reason_code="OUT_OF_TIER_RANGE",
+                detail={"model": sel_trimmed, "tier": norm_tier, "source": "native_payload"},
+            )
+        if trimmed_model is not None and sel_trimmed.lower() != trimmed_model.lower():
+            raise WireMeshPortalError(
+                f"Native binary returned unexpected model for tier {norm_tier}: {sel_trimmed} (requested {trimmed_model})",
+                reason_code="OUT_OF_TIER_RANGE",
+                detail={
+                    "model": sel_trimmed,
+                    "requested_model": trimmed_model,
+                    "tier": norm_tier,
+                    "source": "native_payload",
+                },
+            )
+        return payload, ""
+
+    stderr_text = (proc.stderr or "").strip()
+    for raw_line in stderr_text.splitlines():
+        line = raw_line.strip().lower()
+        if line.startswith("route: model banned"):
+            raise WireMeshPortalError(
+                stderr_text or f"Model banned for tier {norm_tier}: {trimmed_model}",
+                reason_code="BANNED_MODEL",
+                detail={
+                    "model": trimmed_model,
+                    "tier": norm_tier,
+                    "returncode": proc.returncode,
+                    "stderr": stderr_text,
+                },
+            )
+        if line.startswith("route: model out of tier range") or line.startswith(
+            "route: model out of range"
+        ):
+            raise WireMeshPortalError(
+                stderr_text
+                or f"Model out of tier range for tier {norm_tier}: {trimmed_model}",
+                reason_code="OUT_OF_TIER_RANGE",
+                detail={
+                    "model": trimmed_model,
+                    "tier": norm_tier,
+                    "returncode": proc.returncode,
+                    "stderr": stderr_text,
+                },
+            )
+        if line.startswith("route: invalid request"):
+            raise WireMeshPortalError(
+                stderr_text or f"Invalid route request for tier {norm_tier}.",
+                reason_code="INVALID_REQUEST",
+                detail={
+                    "model": trimmed_model,
+                    "tier": norm_tier,
+                    "returncode": proc.returncode,
+                    "stderr": stderr_text,
+                },
+            )
+    return None, f"native_exit_{proc.returncode}"
+
+
 def route_task(
     *,
     tier: str,
@@ -544,93 +721,26 @@ def route_task(
 
     fallback_reason = ""
     if exe is not None:
-        cmd = [
-            str(exe),
-            "wire-mesh",
-            "route",
-            "--tier",
-            norm_tier,
-            "--gear",
-            norm_gear,
-            "--files",
-            str(file_count),
-            "--subsystems",
-            str(subsystem_count),
-        ]
-        if trimmed_model is not None:
-            cmd.extend(["--model", trimmed_model])
-        if allow_system2_fallback:
-            cmd.append("--allow-system2-fallback")
-        if shared_contracts:
-            cmd.append("--shared-contracts")
-        if risk_high:
-            cmd.append("--risk-high")
-        if sniper_cap != 0:
-            cmd.extend(["--sniper-max-files", str(sniper_cap)])
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                **windows_silent_subprocess_kwargs(),
-            )
-        except subprocess.TimeoutExpired:
-            fallback_reason = "native_timeout"
-        except OSError:
-            fallback_reason = "native_os_error"
-        else:
-            if proc.returncode == 0:
-                raw_out = (proc.stdout or "").strip()
-                if not raw_out:
-                    fallback_reason = "native_empty_output"
-                else:
-                    try:
-                        payload = json.loads(raw_out)
-                    except json.JSONDecodeError:
-                        fallback_reason = "invalid_native_json"
-                    else:
-                        if not isinstance(payload, dict):
-                            fallback_reason = "native_non_object_json"
-                        elif any(key not in payload for key in _REQUIRED_ROUTE_KEYS):
-                            fallback_reason = "native_missing_keys"
-                        else:
-                            return {
-                                **payload,
-                                "engine": "native_blood",
-                                "binary_sha256": sha,
-                                "fallback_reason": "",
-                            }
-            else:
-                stderr_text = (proc.stderr or "").strip()
-                stdout_text = (proc.stdout or "").strip()
-                combined = f"{stderr_text}\n{stdout_text}".lower()
-                if "banned" in combined:
-                    raise WireMeshPortalError(
-                        stderr_text or f"Model banned for tier {norm_tier}: {trimmed_model}",
-                        reason_code="BANNED_MODEL",
-                        detail={
-                            "model": trimmed_model,
-                            "tier": norm_tier,
-                            "returncode": proc.returncode,
-                            "stderr": stderr_text,
-                        },
-                    )
-                if "out of tier range" in combined or "out of range" in combined:
-                    raise WireMeshPortalError(
-                        stderr_text
-                        or f"Model out of tier range for tier {norm_tier}: {trimmed_model}",
-                        reason_code="OUT_OF_TIER_RANGE",
-                        detail={
-                            "model": trimmed_model,
-                            "tier": norm_tier,
-                            "returncode": proc.returncode,
-                            "stderr": stderr_text,
-                        },
-                    )
-                fallback_reason = f"native_exit_{proc.returncode}"
+        payload, fallback_reason = _dispatch_native_route(
+            exe=exe,
+            norm_tier=norm_tier,
+            norm_gear=norm_gear,
+            file_count=file_count,
+            subsystem_count=subsystem_count,
+            trimmed_model=trimmed_model,
+            allow_system2_fallback=allow_system2_fallback,
+            shared_contracts=shared_contracts,
+            risk_high=risk_high,
+            sniper_cap=sniper_cap,
+            timeout=timeout,
+        )
+        if payload is not None:
+            return {
+                **payload,
+                "engine": "native_blood",
+                "binary_sha256": sha,
+                "fallback_reason": "",
+            }
     else:
         fallback_reason = resolve_reason or "binary_not_found"
 
@@ -660,31 +770,31 @@ def route_task(
 
 def _resolve_min_market_modality_index(task: dict[str, Any]) -> int:
     min_index = 0
-    raw_min = task.get("min_modality")
-    if raw_min is None:
-        raw_min = task.get("required_modality")
-    if raw_min is not None:
+    for field_name in ("min_modality", "required_modality"):
+        raw_min = task.get(field_name)
+        if raw_min is None:
+            continue
         if not isinstance(raw_min, str) or raw_min.strip().lower() not in _MARKET_MODALITY_LOOKUP:
             raise WireMeshPortalError(
-                f"Unknown min_modality {raw_min!r}; expected one of {MARKET_MODALITY_LADDER}.",
+                f"Unknown {field_name} {raw_min!r}; expected one of {MARKET_MODALITY_LADDER}.",
                 reason_code="INVALID_REQUEST",
-                detail={"field": "min_modality", "value": repr(raw_min)},
+                detail={"field": field_name, "value": repr(raw_min)},
             )
         min_index = max(min_index, _MARKET_MODALITY_LOOKUP[raw_min.strip().lower()])
 
-    raw_caps = task.get("capabilities")
-    if raw_caps is None:
-        raw_caps = task.get("required_capabilities")
-    if raw_caps is not None:
+    for field_name in ("capabilities", "required_capabilities"):
+        raw_caps = task.get(field_name)
+        if raw_caps is None:
+            continue
         if isinstance(raw_caps, str):
             cap_items = [raw_caps]
         elif isinstance(raw_caps, (list, tuple, set, frozenset)):
             cap_items = list(raw_caps)
         else:
             raise WireMeshPortalError(
-                f"capabilities must be a string or sequence, got {type(raw_caps).__name__}.",
+                f"{field_name} must be a string or sequence, got {type(raw_caps).__name__}.",
                 reason_code="INVALID_REQUEST",
-                detail={"field": "capabilities", "value": repr(raw_caps)},
+                detail={"field": field_name, "value": repr(raw_caps)},
             )
         for item in cap_items:
             if not isinstance(item, str):
@@ -705,6 +815,7 @@ def assign_task_modality(
     bucket_a_strict: bool = True,
     default_tier: str = "L3",
     default_gear: str = "cruise",
+    caller_tier: str | None = None,
 ) -> dict[str, Any]:
     """Assign the lowest-cost safe modality on ``MARKET_MODALITY_LADDER`` for one task."""
     if not isinstance(task, dict):
@@ -716,11 +827,51 @@ def assign_task_modality(
     task_id = str(task.get("task_id") if task.get("task_id") is not None else task.get("id", ""))
     tier = normalize_tier(task["tier"] if task.get("tier") is not None else default_tier)
     gear = normalize_gear(task["gear"] if task.get("gear") is not None else default_gear)
+    norm_caller_tier = normalize_tier(caller_tier) if caller_tier is not None else None
 
-    if task.get("model") is not None:
-        selected_model = _validate_requested_model(task["model"], tier)
+    raw_model = task.get("model")
+    if norm_caller_tier is not None and norm_caller_tier != "L0":
+        if raw_model is not None:
+            if not isinstance(raw_model, str):
+                raise WireMeshPortalError(
+                    f"model must be a string, got {type(raw_model).__name__}.",
+                    reason_code="INVALID_REQUEST",
+                    detail={"field": "model", "value": repr(raw_model)},
+                )
+            trimmed_raw = raw_model.strip()
+            if is_model_banned(trimmed_raw, norm_caller_tier):
+                raise WireMeshPortalError(
+                    f"Model banned for caller tier {norm_caller_tier} (requested tier {tier}): {trimmed_raw}",
+                    reason_code="BANNED_MODEL",
+                    detail={
+                        "model": trimmed_raw,
+                        "tier": tier,
+                        "caller_tier": norm_caller_tier,
+                    },
+                )
+        if VALID_TIERS.index(tier) < VALID_TIERS.index(norm_caller_tier):
+            raise WireMeshPortalError(
+                f"Tier {tier} exceeds caller tier ceiling {norm_caller_tier}.",
+                reason_code="OUT_OF_TIER_RANGE",
+                detail={"tier": tier, "caller_tier": norm_caller_tier},
+            )
+
+    if raw_model is not None:
+        selected_model = _validate_requested_model(raw_model, tier)
     else:
         selected_model = select_model_for_tier(tier, gear)
+
+    if norm_caller_tier is not None and norm_caller_tier != "L0":
+        if is_model_banned(selected_model, norm_caller_tier):
+            raise WireMeshPortalError(
+                f"Model banned for caller tier {norm_caller_tier} (requested tier {tier}): {selected_model}",
+                reason_code="BANNED_MODEL",
+                detail={
+                    "model": selected_model,
+                    "tier": tier,
+                    "caller_tier": norm_caller_tier,
+                },
+            )
 
     explicit_flags = [flag for flag in _BUCKET_A_EXPLICIT_FLAGS if bool(task.get(flag))]
     matched_actions: set[str] = set()
@@ -729,7 +880,9 @@ def assign_task_modality(
         if isinstance(val, str) and val.strip():
             matched_actions.update(_extract_bucket_a_tokens(val) & BUCKET_A_UNSAFE_ACTIONS)
 
-    approved = bool(task.get("tier_b_approved")) or bool(task.get("human_approved"))
+    tier_b_approved = _require_optional_bool(task.get("tier_b_approved"), "tier_b_approved")
+    human_approved = _require_optional_bool(task.get("human_approved"), "human_approved")
+    approved = tier_b_approved or human_approved
     bucket_a_triggered = bool(explicit_flags or matched_actions)
 
     if bucket_a_triggered and not approved:
@@ -812,6 +965,7 @@ def route_market_tasks(
     bucket_a_strict: bool = True,
     default_tier: str = "L3",
     default_gear: str = "cruise",
+    caller_tier: str | None = None,
 ) -> dict[str, Any]:
     """Assign modalities to a batch of market tasks and enforce aggregate budgets."""
     if not isinstance(tasks, list):
@@ -819,6 +973,7 @@ def route_market_tasks(
             f"tasks must be a list of dicts, got {type(tasks).__name__}.",
             reason_code="INVALID_REQUEST",
         )
+    norm_caller_tier = normalize_tier(caller_tier) if caller_tier is not None else None
     usd_budget = (
         _require_finite_non_neg_float(max_total_usd, "max_total_usd")
         if max_total_usd is not None
@@ -842,6 +997,7 @@ def route_market_tasks(
             bucket_a_strict=bucket_a_strict,
             default_tier=default_tier,
             default_gear=default_gear,
+            caller_tier=norm_caller_tier,
         )
         assignments.append(assigned)
         modality_counts[assigned["modality"]] += 1
@@ -1026,25 +1182,63 @@ def run_parity_check(repo_root: str | Path | None = None) -> dict[str, Any]:
     positive_cases, rejection_cases = _build_canonical_parity_vectors()
     mismatches: list[dict[str, Any]] = []
     cases_checked = 0
+    python_self_check_ok = True
 
     for case in positive_cases:
         cases_checked += 1
-        py_res = route_task_python(**case)
-        if native_available:
-            nat_res = route_task(**case, repo_root=root_path)
-            if nat_res.get("engine") != "native_blood":
+        try:
+            py_res = route_task_python(**case)
+        except Exception as exc:
+            python_self_check_ok = False
+            mismatches.append(
+                {
+                    "case": case,
+                    "engine": "python",
+                    "reason": "python_unexpected_error",
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        if native_available and exe is not None:
+            norm_model = case["model"].strip() if isinstance(case.get("model"), str) else None
+            try:
+                nat_payload, fallback_reason = _dispatch_native_route(
+                    exe=exe,
+                    norm_tier=normalize_tier(case["tier"]),
+                    norm_gear=normalize_gear(case["gear"]),
+                    file_count=case["files"],
+                    subsystem_count=case["subsystems"],
+                    trimmed_model=norm_model,
+                    allow_system2_fallback=bool(case.get("allow_system2_fallback", False)),
+                    shared_contracts=bool(case.get("shared_contracts", False)),
+                    risk_high=bool(case.get("risk_high", False)),
+                    sniper_cap=int(case.get("sniper_max_files", 0)),
+                )
+            except WireMeshPortalError as exc:
                 mismatches.append(
                     {
                         "case": case,
-                        "reason": "native_fell_back",
-                        "fallback_reason": nat_res.get("fallback_reason", ""),
+                        "engine": "native_blood",
+                        "reason": "native_unexpected_error",
+                        "reason_code": exc.reason_code,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            if nat_payload is None:
+                mismatches.append(
+                    {
+                        "case": case,
+                        "reason": "native_unavailable_or_invalid",
+                        "fallback_reason": fallback_reason,
                     }
                 )
                 continue
             diffs = {
-                key: {"python": py_res.get(key), "native": nat_res.get(key)}
+                key: {"python": py_res.get(key), "native": nat_payload.get(key)}
                 for key in _REQUIRED_ROUTE_KEYS
-                if py_res.get(key) != nat_res.get(key)
+                if py_res.get(key) != nat_payload.get(key)
             }
             if diffs:
                 mismatches.append({"case": case, "diffs": diffs})
@@ -1059,6 +1253,7 @@ def run_parity_check(repo_root: str | Path | None = None) -> dict[str, Any]:
         except WireMeshPortalError as exc:
             py_code = exc.reason_code
         if py_code != expected_code:
+            python_self_check_ok = False
             mismatches.append(
                 {
                     "case": rej,
@@ -1068,25 +1263,51 @@ def run_parity_check(repo_root: str | Path | None = None) -> dict[str, Any]:
                 }
             )
 
-        if native_available:
+        if native_available and exe is not None:
             nat_code: str | None = None
+            nat_fallback = ""
+            nat_payload: dict[str, Any] | None = None
+            norm_model = kwargs["model"].strip() if isinstance(kwargs.get("model"), str) else None
             try:
-                route_task(**kwargs, repo_root=root_path)
+                nat_payload, nat_fallback = _dispatch_native_route(
+                    exe=exe,
+                    norm_tier=normalize_tier(kwargs["tier"]),
+                    norm_gear=normalize_gear(kwargs["gear"]),
+                    file_count=kwargs["files"],
+                    subsystem_count=kwargs["subsystems"],
+                    trimmed_model=norm_model,
+                    allow_system2_fallback=bool(kwargs.get("allow_system2_fallback", False)),
+                    shared_contracts=bool(kwargs.get("shared_contracts", False)),
+                    risk_high=bool(kwargs.get("risk_high", False)),
+                    sniper_cap=int(kwargs.get("sniper_max_files", 0)),
+                )
             except WireMeshPortalError as exc:
                 nat_code = exc.reason_code
             if nat_code != expected_code:
-                mismatches.append(
-                    {
-                        "case": rej,
-                        "engine": "native_blood",
-                        "expected_reason_code": expected_code,
-                        "actual_reason_code": nat_code,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "case": rej,
+                    "engine": "native_blood",
+                    "expected_reason_code": expected_code,
+                    "actual_reason_code": nat_code,
+                }
+                if nat_code is None and nat_fallback:
+                    entry["fallback_reason"] = nat_fallback
+                elif nat_code is None and nat_payload is not None:
+                    entry["reason"] = "native_unexpected_accept"
+                mismatches.append(entry)
+
+    if not native_available:
+        parity_ok = False
+        status = "native_unavailable"
+    else:
+        parity_ok = len(mismatches) == 0
+        status = "ok" if parity_ok else "parity_mismatch"
 
     return {
+        "status": status,
         "native_available": native_available,
-        "parity_ok": len(mismatches) == 0,
+        "parity_ok": parity_ok,
+        "python_self_check_ok": python_self_check_ok,
         "cases_checked": cases_checked,
         "mismatches": mismatches,
         "binary_sha256": sha,
@@ -1219,6 +1440,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "TIER_ALLOWED_MODELS",
     "TIER_GEAR_MODEL",
+    "U64_MAX",
     "UNIVERSAL_BANNED_SUBSTRINGS",
     "VALID_GEARS",
     "VALID_MODALITIES",

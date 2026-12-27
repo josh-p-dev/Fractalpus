@@ -18,8 +18,8 @@ E_VALUE_DOMINANCE_THRESHOLD = 20.0
 DEFAULT_EPSILON = 1e-9
 
 _EXP_LOG_CEILING = 700.0
-_BET_FRACTION_UPPER = 0.5
-_BET_VARIANCE_FLOOR = 0.25
+_BET_FRACTION_UPPER = 0.85
+_BET_VARIANCE_FLOOR = 0.05
 
 
 def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
@@ -340,6 +340,8 @@ class LeaderboardEntry:
 def compute_sharpe_ratio(values: Sequence[float]) -> tuple[float, float, float]:
     """Compute ``(mean, std, sharpe)`` using sample std (``ddof=1``) when ``len >= 2``.
 
+    Values are normalized by ``max(abs(v))`` before squaring so extreme finite
+    inputs (e.g. ``1e200``) cannot trigger ``OverflowError`` or NaN/Inf.
     Returns ``(0.0, 0.0, 0.0)`` for empty inputs and ``sharpe = 0.0`` when
     sample standard deviation is at or below ``DEFAULT_EPSILON``.
     """
@@ -347,13 +349,23 @@ def compute_sharpe_ratio(values: Sequence[float]) -> tuple[float, float, float]:
     if n == 0:
         return (0.0, 0.0, 0.0)
     numeric = [_require_finite_float(v, f"values[{idx}]") for idx, v in enumerate(values)]
-    mean = sum(numeric) / n
+    scale = max(abs(x) for x in numeric)
+    if scale == 0.0:
+        return (0.0, 0.0, 0.0)
+    scaled = [x / scale for x in numeric]
+    mean_scaled = sum(scaled) / n
+    mean = _safe_finite(mean_scaled * scale, 0.0)
     if n < 2:
-        return (_safe_finite(mean, 0.0), 0.0, 0.0)
-    variance = sum((x - mean) ** 2 for x in numeric) / (n - 1)
-    std = math.sqrt(max(variance, 0.0))
-    sharpe = mean / std if std > DEFAULT_EPSILON else 0.0
-    return (_safe_finite(mean, 0.0), _safe_finite(std, 0.0), _safe_finite(sharpe, 0.0))
+        return (mean, 0.0, 0.0)
+    variance_scaled = sum((x - mean_scaled) ** 2 for x in scaled) / (n - 1)
+    std_scaled = math.sqrt(max(variance_scaled, 0.0))
+    std = _safe_finite(std_scaled * scale, 0.0)
+    sharpe = (
+        _safe_finite(mean_scaled / std_scaled, 0.0)
+        if std_scaled > 0.0 and std > DEFAULT_EPSILON
+        else 0.0
+    )
+    return (mean, std, sharpe)
 
 
 def compute_profit_factor(
@@ -377,13 +389,16 @@ def compute_anytime_e_value(
     baseline_net_usd: Sequence[float],
     *,
     threshold: float = E_VALUE_DOMINANCE_THRESHOLD,
+    loss_bound_usd: float | None = None,
+    loss_bounds_usd: Sequence[float] | None = None,
 ) -> AnytimeEValueResult:
-    """Compute a strictly predictable (``F_{i-1}``-measurable) betting e-process.
+    """Compute a strictly predictable (``F_{i-1}``-measurable) linear betting e-process.
 
     Tests paired economic deltas ``d_i = candidate_i - baseline_i`` against the
-    null hypothesis of non-positive expected delta using a scale-invariant
-    self-normalized transform ``z_i = d_i / sqrt(s_{i-1}^2 + d_i^2)`` in ``(-1, 1)``.
-    All betting parameters at step ``i`` depend strictly on observations ``1..i-1``.
+    null hypothesis ``E[d_i | F_{i-1}] <= 0`` under a predeclared downside bound
+    ``d_i >= -B_i`` (``B_i > 0``). Uses the exact linear wealth multiplier
+    ``1 + lam_{i-1} * (d_i / B_i)`` with ``lam_{i-1} in [0, 0.85]``, guaranteeing
+    a valid non-negative supermartingale.
     """
     if len(candidate_net_usd) != len(baseline_net_usd):
         raise ValueError(
@@ -402,49 +417,89 @@ def compute_anytime_e_value(
             log_e_value=0.0,
             threshold=safe_threshold,
             alpha=alpha,
-            dominant=1.0 >= safe_threshold,
+            dominant=False,
             n_pairs=0,
             mean_delta_usd=0.0,
             wealth_trajectory=[],
         )
 
+    if loss_bound_usd is not None and loss_bounds_usd is not None:
+        raise ValueError("Specify only one of loss_bound_usd or loss_bounds_usd")
+    if loss_bound_usd is None and loss_bounds_usd is None:
+        raise ValueError(
+            "loss_bound_usd (or loss_bounds_usd) is required as a positive "
+            "predeclared downside bound for anytime-valid e-value testing"
+        )
+
+    if loss_bound_usd is not None:
+        scalar_bound = _require_finite_float(
+            loss_bound_usd,
+            "loss_bound_usd",
+            allow_negative=False,
+        )
+        if scalar_bound <= 0.0:
+            raise ValueError(f"loss_bound_usd must be positive, got {loss_bound_usd}")
+        bounds = [scalar_bound] * n_pairs
+    else:
+        assert loss_bounds_usd is not None
+        if len(loss_bounds_usd) != n_pairs:
+            raise ValueError(
+                "loss_bounds_usd must have same length as candidate_net_usd "
+                f"({len(loss_bounds_usd)} != {n_pairs})"
+            )
+        bounds = []
+        for idx, raw_b in enumerate(loss_bounds_usd):
+            b_val = _require_finite_float(
+                raw_b,
+                f"loss_bounds_usd[{idx}]",
+                allow_negative=False,
+            )
+            if b_val <= 0.0:
+                raise ValueError(f"loss_bounds_usd[{idx}] must be positive, got {raw_b}")
+            bounds.append(b_val)
+
     log_e = 0.0
     wealth_trajectory: list[float] = []
-    running_abs_sum = 0.0
-    running_mean_z = 0.0
-    m2_z = 0.0
-    running_var_z = 0.0
+    running_mean_r = 0.0
+    m2_r = 0.0
+    running_var_r = 0.0
     sum_deltas = 0.0
 
-    for i, (cand_raw, base_raw) in enumerate(zip(candidate_net_usd, baseline_net_usd), start=1):
+    for i, (cand_raw, base_raw, bound) in enumerate(
+        zip(candidate_net_usd, baseline_net_usd, bounds),
+        start=1,
+    ):
         cand = _require_finite_float(cand_raw, f"candidate_net_usd[{i - 1}]")
         base = _require_finite_float(base_raw, f"baseline_net_usd[{i - 1}]")
         delta = cand - base
+        if delta < -bound:
+            raise ValueError(
+                f"Observation delta {delta} at index {i - 1} violates "
+                f"predeclared downside bound -{bound}"
+            )
         sum_deltas += delta
+        r_i = delta / bound
 
-        # Predictable (F_{i-1}-measurable) scale and betting fraction
-        s_prev = 1.0 if i == 1 else max(1.0, running_abs_sum / (i - 1))
-        z_i = delta / math.sqrt(s_prev * s_prev + delta * delta)
+        # Predictable (F_{i-1}-measurable) Kelly betting fraction in [0.0, 0.85]
         lam_prev = (
             0.0
             if i == 1
-            else max(
-                0.0,
-                min(_BET_FRACTION_UPPER, running_mean_z / max(running_var_z, _BET_VARIANCE_FLOOR)),
+            else min(
+                _BET_FRACTION_UPPER,
+                max(0.0, running_mean_r / max(running_var_r, _BET_VARIANCE_FLOOR)),
             )
         )
 
-        # Update wealth martingale
-        log_e += math.log1p(lam_prev * z_i)
+        # Exact linear supermartingale wealth update: 1 + lam * (d_i / B_i) >= 0.15 > 0
+        log_e += math.log1p(lam_prev * r_i)
         wealth_trajectory.append(_safe_finite(math.exp(min(log_e, _EXP_LOG_CEILING)), 1.0))
 
         # Update running statistics strictly after observing step i
-        running_abs_sum += abs(delta)
-        delta_z = z_i - running_mean_z
-        running_mean_z += delta_z / i
-        delta2_z = z_i - running_mean_z
-        m2_z += delta_z * delta2_z
-        running_var_z = (m2_z / (i - 1)) if i >= 2 else 0.0
+        delta_r = r_i - running_mean_r
+        running_mean_r += delta_r / i
+        delta2_r = r_i - running_mean_r
+        m2_r += delta_r * delta2_r
+        running_var_r = (m2_r / (i - 1)) if i >= 2 else 0.0
 
     e_value = _safe_finite(math.exp(min(log_e, _EXP_LOG_CEILING)), 1.0)
     mean_delta = _safe_finite(sum_deltas / n_pairs, 0.0)
@@ -505,8 +560,25 @@ def score_economic_records(
     baseline_records: Sequence[EconomicTaskRecord] | None = None,
     system_id: str | None = None,
     dominance_threshold: float = E_VALUE_DOMINANCE_THRESHOLD,
+    loss_bound_usd: float | None = None,
 ) -> EconomicScoreReport:
     """Score a system's task records across all difficulty tiers and optional baseline."""
+    distinct_systems = {r.system_id for r in records}
+    if len(distinct_systems) > 1:
+        raise ValueError(f"Mixed system_id values in records: {sorted(distinct_systems)}")
+    if system_id is not None and system_id.strip() and records:
+        actual_system = next(iter(distinct_systems))
+        if actual_system != system_id:
+            raise ValueError(
+                f"system_id mismatch: expected {system_id!r}, got {actual_system!r}"
+            )
+
+    cand_by_task: dict[str, EconomicTaskRecord] = {}
+    for rec in records:
+        if rec.task_id in cand_by_task:
+            raise ValueError(f"Duplicate task_id detected: {rec.task_id!r}")
+        cand_by_task[rec.task_id] = rec
+
     resolved_system_id = (
         system_id
         if system_id is not None
@@ -522,14 +594,48 @@ def score_economic_records(
 
     dominance: AnytimeEValueResult | None = None
     if baseline_records is not None:
-        cand_by_task = {r.task_id: r.net_economic_roi_usd for r in records}
-        base_by_task = {r.task_id: r.net_economic_roi_usd for r in baseline_records}
+        distinct_base = {r.system_id for r in baseline_records}
+        if len(distinct_base) > 1:
+            raise ValueError(
+                f"Mixed system_id values in baseline_records: {sorted(distinct_base)}"
+            )
+        base_by_task: dict[str, EconomicTaskRecord] = {}
+        for rec in baseline_records:
+            if rec.task_id in base_by_task:
+                raise ValueError(
+                    f"Duplicate task_id detected in baseline_records: {rec.task_id!r}"
+                )
+            base_by_task[rec.task_id] = rec
+
         common_task_ids = sorted(set(cand_by_task) & set(base_by_task))
-        dominance = compute_anytime_e_value(
-            [cand_by_task[tid] for tid in common_task_ids],
-            [base_by_task[tid] for tid in common_task_ids],
-            threshold=dominance_threshold,
-        )
+        cand_net = [cand_by_task[tid].net_economic_roi_usd for tid in common_task_ids]
+        base_net = [base_by_task[tid].net_economic_roi_usd for tid in common_task_ids]
+        if loss_bound_usd is not None:
+            dominance = compute_anytime_e_value(
+                cand_net,
+                base_net,
+                threshold=dominance_threshold,
+                loss_bound_usd=loss_bound_usd,
+            )
+        else:
+            # Strictly pre-outcome per-task bounds derived only from deliverable values
+            pre_outcome_bounds = [
+                max(
+                    2.0
+                    * max(
+                        cand_by_task[tid].verified_deliverable_value_usd,
+                        base_by_task[tid].verified_deliverable_value_usd,
+                    ),
+                    100.0,
+                )
+                for tid in common_task_ids
+            ]
+            dominance = compute_anytime_e_value(
+                cand_net,
+                base_net,
+                threshold=dominance_threshold,
+                loss_bounds_usd=pre_outcome_bounds if common_task_ids else None,
+            )
 
     return EconomicScoreReport(
         schema_version=SCHEMA_VERSION,
@@ -558,6 +664,7 @@ def build_leaderboard(
     baseline_system_id: str | None = None,
     baseline_records: Sequence[EconomicTaskRecord] | None = None,
     dominance_threshold: float = E_VALUE_DOMINANCE_THRESHOLD,
+    loss_bound_usd: float | None = None,
 ) -> list[LeaderboardEntry]:
     """Build a ranked economic-value leaderboard across candidate systems."""
     grouped: dict[str, list[EconomicTaskRecord]]
@@ -579,6 +686,7 @@ def build_leaderboard(
             baseline_records=resolved_baseline,
             system_id=sys_id,
             dominance_threshold=dominance_threshold,
+            loss_bound_usd=loss_bound_usd,
         )
         for sys_id, recs in grouped.items()
     ]

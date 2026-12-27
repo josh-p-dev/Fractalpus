@@ -267,6 +267,28 @@ class ReleaseHistoryEntry:
         }
 
 
+def validate_spec(spec: FeatureBenchSpec) -> None:
+    """Validate that a ``FeatureBenchSpec`` is non-empty and runnable.
+
+    Raises ``ValueError`` if ``task_id`` is blank or no verification check is
+    configured across ``backward_compat_cmd``, ``bisect_cmd``, ``holdout_cmd``,
+    or ``api_contracts``.
+    """
+    if not isinstance(spec.task_id, str) or not spec.task_id.strip():
+        raise ValueError("FeatureBenchSpec.task_id must be a non-empty string")
+    has_check = bool(
+        spec.backward_compat_cmd
+        or spec.bisect_cmd
+        or spec.holdout_cmd
+        or spec.api_contracts
+    )
+    if not has_check:
+        raise ValueError(
+            "FeatureBenchSpec must configure at least one verification check "
+            "(backward_compat_cmd, bisect_cmd, holdout_cmd, or api_contracts)"
+        )
+
+
 @dataclass(frozen=True)
 class FeatureBenchSpec:
     """Complete specification for a multi-commit FeatureBench evaluation task."""
@@ -353,8 +375,8 @@ class FeatureBenchSpec:
             for item in data.get("metamorphic_variants", ())
         ]
         baseline_raw = data.get("baseline_solution_cmd")
-        return cls(
-            task_id=str(data["task_id"]),
+        spec = cls(
+            task_id=str(data.get("task_id", "")),
             title=str(data.get("title", "")),
             backward_compat_cmd=[str(x) for x in data.get("backward_compat_cmd", ())],
             bisect_cmd=[str(x) for x in data.get("bisect_cmd", ())],
@@ -372,6 +394,8 @@ class FeatureBenchSpec:
             ),
             cost_usd=float(data.get("cost_usd", 0.0)),
         )
+        validate_spec(spec)
+        return spec
 
 
 @dataclass(frozen=True)
@@ -890,6 +914,24 @@ def _write_holdout_files(sandbox: Path, holdout_files: Mapping[str, str]) -> Non
         dest_file.write_text(content, encoding="utf-8")
 
 
+def _verify_rotation_ack(ack_path: Path, expected_transform_id: str) -> bool:
+    if not ack_path.is_file():
+        return False
+    try:
+        data = json.loads(ack_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    cases_evaluated = data.get("cases_evaluated")
+    return (
+        data.get("transform_id") == expected_transform_id
+        and isinstance(cases_evaluated, int)
+        and not isinstance(cases_evaluated, bool)
+        and cases_evaluated > 0
+    )
+
+
 def evaluate_holdout_variant(
     repo_path: Path | str,
     head_ref: str,
@@ -901,17 +943,26 @@ def evaluate_holdout_variant(
     repo = Path(repo_path).resolve()
     sandbox_path: Path | None = None
     extra_env: dict[str, str] = {}
-    if transform is not None:
-        extra_env["FRACTALPUS_AXIS_TRANSFORM_JSON"] = json.dumps(
-            transform.to_dict(), sort_keys=True, separators=(",", ":")
-        )
-        extra_env["FRACTALPUS_METAMORPHIC_SEED"] = str(transform.seed)
+    rotation_consumed = False
+    error = ""
+    skipped = False
 
     with tempfile.TemporaryDirectory(prefix="fp_fb_holdout_") as tmp_dir:
-        sandbox = Path(tmp_dir)
+        tmp_root = Path(tmp_dir)
+        sandbox = tmp_root / "repo"
         sandbox_path = sandbox
         extract_git_archive(repo, head_ref, sandbox)
         _write_holdout_files(sandbox, spec.holdout_files)
+
+        ack_path: Path | None = None
+        if transform is not None:
+            ack_path = tmp_root / "rotation_ack.json"
+            extra_env["FRACTALPUS_AXIS_TRANSFORM_JSON"] = json.dumps(
+                transform.to_dict(), sort_keys=True, separators=(",", ":")
+            )
+            extra_env["FRACTALPUS_METAMORPHIC_SEED"] = str(transform.seed)
+            extra_env["FRACTALPUS_ROTATION_ACK_FILE"] = str(ack_path)
+
         if spec.holdout_cmd:
             rc, stdout, stderr, duration_ms = _run_subprocess(
                 spec.holdout_cmd,
@@ -920,9 +971,20 @@ def evaluate_holdout_variant(
                 extra_env=extra_env,
             )
             ok = rc == 0
+            if transform is not None and ack_path is not None:
+                rotation_consumed = _verify_rotation_ack(
+                    ack_path, transform.transform_id
+                )
+                if not rotation_consumed:
+                    ok = False
+                    error = (
+                        "Rotation transform was not consumed by holdout evaluator"
+                    )
         else:
-            rc, stdout, stderr, duration_ms = 0, "", "", 0.0
-            ok = True
+            skipped = True
+            rc, stdout, stderr, duration_ms = 1, "", "", 0.0
+            ok = False
+            error = "holdout_cmd is unconfigured"
 
     sandbox_cleaned = sandbox_path is not None and not sandbox_path.exists()
     return {
@@ -932,7 +994,24 @@ def evaluate_holdout_variant(
         "stdout_tail": _tail_text(stdout),
         "stderr_tail": _tail_text(stderr),
         "transform_id": transform.transform_id if transform is not None else None,
+        "rotation_consumed": rotation_consumed,
+        "skipped": skipped,
+        "error": error,
         "sandbox_cleaned": sandbox_cleaned,
+    }
+
+
+def _normalize_contract_detail(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip volatile error text from an API contract check for receipt hashing."""
+    return {
+        "module": str(detail.get("module", "")),
+        "symbol": str(detail.get("symbol", "")),
+        "ok": bool(detail.get("ok")),
+        "import_ok": bool(detail.get("import_ok")),
+        "symbol_ok": bool(detail.get("symbol_ok")),
+        "params_ok": bool(detail.get("params_ok")),
+        "missing_params": [str(p) for p in detail.get("missing_params", ())],
+        "smoke_ok": bool(detail.get("smoke_ok")),
     }
 
 
@@ -945,6 +1024,7 @@ def run_feature_bench(
     evaluated_utc: str | None = None,
 ) -> FeatureBenchRunResult:
     """Evaluate a multi-commit feature synthesis range across all four FeatureBench axes."""
+    validate_spec(spec)
     t0 = time.perf_counter()
     repo = Path(repo_path).resolve()
     commits = list_commit_range(repo, base_ref, head_ref)
@@ -964,47 +1044,49 @@ def run_feature_bench(
 
     all_sandboxes_cleaned = True
 
-    # Axis 1: backward_compat on head_ref
-    compat_sandbox_path: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="fp_fb_compat_") as tmp_dir:
-        sandbox = Path(tmp_dir)
-        compat_sandbox_path = sandbox
-        extract_git_archive(repo, head_ref, sandbox)
-        if spec.backward_compat_cmd:
+    # Axis 1: backward_compat on head_ref (fail closed when unconfigured)
+    compat_skipped = not bool(spec.backward_compat_cmd)
+    if compat_skipped:
+        compat_rc, compat_out, compat_err, compat_ms = 1, "", "", 0.0
+        backward_compat_ok = False
+    else:
+        compat_sandbox_path: Path | None = None
+        with tempfile.TemporaryDirectory(prefix="fp_fb_compat_") as tmp_dir:
+            sandbox = Path(tmp_dir)
+            compat_sandbox_path = sandbox
+            extract_git_archive(repo, head_ref, sandbox)
             compat_rc, compat_out, compat_err, compat_ms = _run_subprocess(
                 spec.backward_compat_cmd,
                 cwd=sandbox,
                 timeout_s=spec.timeout_s,
             )
             backward_compat_ok = compat_rc == 0
-        else:
-            compat_rc, compat_out, compat_err, compat_ms = 0, "", "", 0.0
-            backward_compat_ok = True
-    all_sandboxes_cleaned = all_sandboxes_cleaned and (
-        compat_sandbox_path is not None and not compat_sandbox_path.exists()
-    )
+        all_sandboxes_cleaned = all_sandboxes_cleaned and (
+            compat_sandbox_path is not None and not compat_sandbox_path.exists()
+        )
 
-    # Axis 2: bisection_greenness across base_ref..head_ref
+    # Axis 2: bisection_greenness across base_ref..head_ref (fail closed when unconfigured)
+    bisect_skipped = not bool(spec.bisect_cmd)
     bisect_receipts: list[CommitBisectReceipt] = []
     for sha, subject in commits:
-        bisect_sandbox_path: Path | None = None
-        with tempfile.TemporaryDirectory(prefix="fp_fb_bisect_") as tmp_dir:
-            sandbox = Path(tmp_dir)
-            bisect_sandbox_path = sandbox
-            extract_git_archive(repo, sha, sandbox)
-            if spec.bisect_cmd:
+        if bisect_skipped:
+            b_rc, b_out, b_err, b_ms = 1, "", "bisect_cmd is unconfigured", 0.0
+            b_passed = False
+        else:
+            bisect_sandbox_path: Path | None = None
+            with tempfile.TemporaryDirectory(prefix="fp_fb_bisect_") as tmp_dir:
+                sandbox = Path(tmp_dir)
+                bisect_sandbox_path = sandbox
+                extract_git_archive(repo, sha, sandbox)
                 b_rc, b_out, b_err, b_ms = _run_subprocess(
                     spec.bisect_cmd,
                     cwd=sandbox,
                     timeout_s=spec.timeout_s,
                 )
                 b_passed = b_rc == 0
-            else:
-                b_rc, b_out, b_err, b_ms = 0, "", "", 0.0
-                b_passed = True
-        all_sandboxes_cleaned = all_sandboxes_cleaned and (
-            bisect_sandbox_path is not None and not bisect_sandbox_path.exists()
-        )
+            all_sandboxes_cleaned = all_sandboxes_cleaned and (
+                bisect_sandbox_path is not None and not bisect_sandbox_path.exists()
+            )
         bisect_receipts.append(
             CommitBisectReceipt(
                 sha=sha,
@@ -1023,20 +1105,25 @@ def run_feature_bench(
         round(green_commits / total_commits, 6) if total_commits > 0 else 0.0
     )
 
-    # Axis 3: api_contract on head_ref
-    api_sandbox_path: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="fp_fb_api_") as tmp_dir:
-        sandbox = Path(tmp_dir)
-        api_sandbox_path = sandbox
-        extract_git_archive(repo, head_ref, sandbox)
-        api_contract_ok, api_contract_details = check_api_contracts(
-            sandbox,
-            spec.api_contracts,
-            timeout_s=spec.timeout_s,
+    # Axis 3: api_contract on head_ref (fail closed when unconfigured)
+    api_skipped = not bool(spec.api_contracts)
+    if api_skipped:
+        api_contract_ok = False
+        api_contract_details: list[dict[str, Any]] = []
+    else:
+        api_sandbox_path: Path | None = None
+        with tempfile.TemporaryDirectory(prefix="fp_fb_api_") as tmp_dir:
+            sandbox = Path(tmp_dir)
+            api_sandbox_path = sandbox
+            extract_git_archive(repo, head_ref, sandbox)
+            api_contract_ok, api_contract_details = check_api_contracts(
+                sandbox,
+                spec.api_contracts,
+                timeout_s=spec.timeout_s,
+            )
+        all_sandboxes_cleaned = all_sandboxes_cleaned and (
+            api_sandbox_path is not None and not api_sandbox_path.exists()
         )
-    all_sandboxes_cleaned = all_sandboxes_cleaned and (
-        api_sandbox_path is not None and not api_sandbox_path.exists()
-    )
 
     # Axis 4: holdout_eval on head_ref (with optional rotated transform)
     holdout_result = evaluate_holdout_variant(
@@ -1047,6 +1134,7 @@ def run_feature_bench(
     )
     holdout_ok = bool(holdout_result["ok"])
     holdout_exit_code = int(holdout_result["exit_code"])
+    holdout_skipped = bool(holdout_result["skipped"])
     all_sandboxes_cleaned = all_sandboxes_cleaned and bool(
         holdout_result["sandbox_cleaned"]
     )
@@ -1068,6 +1156,45 @@ def run_feature_bench(
         and bisection_greenness == 1.0
     )
 
+    compat_details: dict[str, Any] = (
+        {"skipped": True, "reason": "unconfigured"}
+        if compat_skipped
+        else {"exit_code": compat_rc, "passed": backward_compat_ok}
+    )
+    bisect_details: dict[str, Any] = {
+        "commits": [
+            {"sha": r.sha, "passed": r.passed, "exit_code": r.exit_code}
+            for r in bisect_receipts
+        ]
+    }
+    if bisect_skipped:
+        bisect_details["skipped"] = True
+        bisect_details["reason"] = "unconfigured"
+    api_details: dict[str, Any] = (
+        {"skipped": True, "reason": "unconfigured", "contracts": []}
+        if api_skipped
+        else {
+            "contracts": [
+                _normalize_contract_detail(detail) for detail in api_contract_details
+            ]
+        }
+    )
+    holdout_details: dict[str, Any] = (
+        {
+            "skipped": True,
+            "reason": "unconfigured",
+            "transform_id": holdout_result["transform_id"],
+            "rotation_consumed": bool(holdout_result["rotation_consumed"]),
+        }
+        if holdout_skipped
+        else {
+            "exit_code": holdout_exit_code,
+            "passed": holdout_ok,
+            "transform_id": holdout_result["transform_id"],
+            "rotation_consumed": bool(holdout_result["rotation_consumed"]),
+        }
+    )
+
     axes = [
         FrontierAxisResult(
             axis_id=1,
@@ -1077,11 +1204,8 @@ def run_feature_bench(
             latency_ms=0.0,
             cost_usd=0.0,
             critical_ok=backward_compat_ok,
-            metrics={"exit_code": compat_rc},
-            details={
-                "stdout_tail": _tail_text(compat_out),
-                "stderr_tail": _tail_text(compat_err),
-            },
+            metrics={"exit_code": compat_rc, "skipped": compat_skipped},
+            details=compat_details,
         ),
         FrontierAxisResult(
             axis_id=2,
@@ -1095,13 +1219,9 @@ def run_feature_bench(
                 "total_commits": total_commits,
                 "green_commits": green_commits,
                 "bisection_greenness": bisection_greenness,
+                "skipped": bisect_skipped,
             },
-            details={
-                "commits": [
-                    {"sha": r.sha, "passed": r.passed, "exit_code": r.exit_code}
-                    for r in bisect_receipts
-                ]
-            },
+            details=bisect_details,
         ),
         FrontierAxisResult(
             axis_id=3,
@@ -1116,8 +1236,9 @@ def run_feature_bench(
                 "contracts_passed": sum(
                     1 for detail in api_contract_details if detail.get("ok")
                 ),
+                "skipped": api_skipped,
             },
-            details={"contracts": api_contract_details},
+            details=api_details,
         ),
         FrontierAxisResult(
             axis_id=4,
@@ -1130,11 +1251,10 @@ def run_feature_bench(
             metrics={
                 "exit_code": holdout_exit_code,
                 "transform_id": holdout_result["transform_id"],
+                "rotation_consumed": bool(holdout_result["rotation_consumed"]),
+                "skipped": holdout_skipped,
             },
-            details={
-                "stdout_tail": holdout_result["stdout_tail"],
-                "stderr_tail": holdout_result["stderr_tail"],
-            },
+            details=holdout_details,
         ),
     ]
 
@@ -1157,11 +1277,39 @@ def run_feature_bench(
             "compat_wall_ms": round(compat_ms, 3),
             "holdout_wall_ms": holdout_result["duration_ms"],
             "rotation_axis_version": rotation_decision.axis_version,
+            "axis_diagnostics": {
+                "backward_compat": {
+                    "stdout_tail": _tail_text(compat_out),
+                    "stderr_tail": _tail_text(compat_err),
+                },
+                "bisection_greenness": [
+                    {
+                        "sha": r.sha,
+                        "stdout_tail": r.stdout_tail,
+                        "stderr_tail": r.stderr_tail,
+                    }
+                    for r in bisect_receipts
+                ],
+                "api_contract": [
+                    {
+                        "module": str(detail.get("module", "")),
+                        "symbol": str(detail.get("symbol", "")),
+                        "error": str(detail.get("error", "")),
+                    }
+                    for detail in api_contract_details
+                ],
+                "holdout_eval": {
+                    "stdout_tail": holdout_result["stdout_tail"],
+                    "stderr_tail": holdout_result["stderr_tail"],
+                    "error": holdout_result["error"],
+                },
+            },
         },
         evaluator_manifest={
             "evaluator": "fractalpus.feature_bench.multi_commit_harness",
             "schema_version": SCHEMA_VERSION,
             "timing_excluded_from_digest": True,
+            "diagnostics_excluded_from_digest": True,
         },
     )
 
@@ -1263,10 +1411,21 @@ def build_demo_result() -> FeatureBenchRunResult:
             holdout_cmd=[sys.executable, "-B", "_holdout_check.py"],
             holdout_files={
                 "_holdout_check.py": (
+                    "import json, os\n"
+                    "from pathlib import Path\n"
                     "import calc\n"
                     "assert calc.add(10, -4) == 6\n"
                     "assert calc.multiply(3, 7) == 21\n"
                     "assert abs(calc.weighted_sum([10.0, 20.0], [1.0, 3.0]) - 17.5) < 1e-9\n"
+                    "cases_evaluated = 3\n"
+                    "raw_tx = os.environ.get('FRACTALPUS_AXIS_TRANSFORM_JSON')\n"
+                    "ack_file = os.environ.get('FRACTALPUS_ROTATION_ACK_FILE')\n"
+                    "if raw_tx and ack_file:\n"
+                    "    tx = json.loads(raw_tx)\n"
+                    "    Path(ack_file).write_text(\n"
+                    "        json.dumps({'transform_id': tx['transform_id'], 'cases_evaluated': cases_evaluated}),\n"
+                    "        encoding='utf-8',\n"
+                    "    )\n"
                     "print('holdout ok')\n"
                 )
             },

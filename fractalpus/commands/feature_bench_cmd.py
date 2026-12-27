@@ -31,12 +31,14 @@ def _emit_feature_bench_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    provenance: str = "live_execution",
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return None
+    is_live_effective = bool(effective and provenance == "live_execution")
     organ_id = "fractalpus.feature_bench.cli"
     contract = {
         "schema_version": "DecisionContractV1",
@@ -48,11 +50,11 @@ def _emit_feature_bench_decision_effect(
     effect = {
         "schema_version": "DecisionEffectV1",
         "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
+        "claimed_state": "EFFECTIVE" if is_live_effective else "INVOKED",
+        "provenance": provenance,
         "crash_count": 0 if effective else 1,
         "behavioral_delta": {
-            "changed": bool(effective),
+            "changed": is_live_effective,
             "before": str(before),
             "after": str(after),
             "receipt_id": str(receipt_id),
@@ -63,8 +65,8 @@ def _emit_feature_bench_decision_effect(
             organ_id,
             phase=f"feature_bench:{action}",
             invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
+            effective=is_live_effective,
+            provenance=provenance,
             decision_contract=contract,
             decision_effect=effect,
             detail={"action": action, **(detail or {})},
@@ -158,6 +160,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         after=result.receipt_sha256[:12],
         receipt_id=result.receipt_sha256,
         effective=bool(result.overall_passed),
+        provenance="synthetic_test" if is_demo else "live_execution",
         detail={
             "task_id": result.task_id,
             "demo": is_demo,
@@ -236,6 +239,7 @@ def _cmd_score_roi(args: argparse.Namespace) -> int:
         after=f"net_roi={report.net_economic_roi_usd:.2f}",
         receipt_id=f"score-roi:{report.system_id}:{report.task_count}",
         effective=True,
+        provenance="synthetic_test" if is_demo else "live_execution",
         detail={
             "system_id": report.system_id,
             "demo": is_demo,
@@ -309,6 +313,7 @@ def _cmd_leaderboard(args: argparse.Namespace) -> int:
         after=f"leader={leader.system_id}" if leader else "leader=none",
         receipt_id=f"leaderboard:{len(entries)}:{leader.system_id if leader else 'none'}",
         effective=True,
+        provenance="synthetic_test" if is_demo else "live_execution",
         detail={
             "demo": is_demo,
             "system_count": len(entries),

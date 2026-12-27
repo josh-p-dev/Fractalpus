@@ -415,6 +415,82 @@ def test_harness_git_archive_rejects_traversal_and_cleans_sandbox(tmp_path: Path
     assert clean_res.sandbox_cleaned is True
 
 
+def test_harness_incomplete_spec_and_unconfigured_axes_fail_closed(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        FeatureBenchSpec.from_dict({"task_id": "empty"})
+
+    repo, base_sha, head_sha, _ = _build_valid_3commit_repo(tmp_path)
+    partial_spec = FeatureBenchSpec(
+        task_id="wn3-06-partial",
+        holdout_cmd=[sys.executable, "-c", "import calc; assert calc.mul(2, 3) == 6"],
+    )
+    res = run_feature_bench(repo, base_sha, head_sha, partial_spec)
+    assert res.holdout_ok is True
+    assert res.backward_compat_ok is False
+    assert res.api_contract_ok is False
+    assert res.overall_passed is False
+    assert res.overall_score < 1.0
+
+
+def test_harness_rotation_ack_enforced_fail_closed_and_pass(tmp_path: Path) -> None:
+    repo, base_sha, head_sha, _ = _build_valid_3commit_repo(tmp_path)
+    base = _base_spec()
+    history = [
+        ReleaseHistoryEntry(release_id="r1", pass_rate=0.95, axis_version=1),
+        ReleaseHistoryEntry(release_id="r2", pass_rate=0.96, axis_version=1),
+    ]
+
+    ignoring_spec = FeatureBenchSpec(
+        task_id="wn3-06-rot-ignore",
+        backward_compat_cmd=base.backward_compat_cmd,
+        bisect_cmd=base.bisect_cmd,
+        holdout_cmd=[sys.executable, "-c", "import calc; assert calc.mul(2, 4) == 8"],
+        api_contracts=base.api_contracts,
+        release_history=history,
+    )
+    ignored = run_feature_bench(repo, base_sha, head_sha, ignoring_spec)
+    assert ignored.rotation_decision.should_rotate is True
+    assert ignored.holdout_ok is False
+    assert ignored.overall_passed is False
+
+    ack_script = (
+        "import json, os, pathlib, calc\n"
+        "t = json.loads(os.environ['FRACTALPUS_AXIS_TRANSFORM_JSON'])\n"
+        "assert calc.mul(2, 4) == 8\n"
+        "ack = pathlib.Path(os.environ['FRACTALPUS_ROTATION_ACK_FILE'])\n"
+        "ack.write_text(json.dumps({'transform_id': t['transform_id'], 'cases_evaluated': 2}), encoding='utf-8')\n"
+    )
+    consuming_spec = FeatureBenchSpec(
+        task_id="wn3-06-rot-ack",
+        backward_compat_cmd=base.backward_compat_cmd,
+        bisect_cmd=base.bisect_cmd,
+        holdout_cmd=[sys.executable, "-c", ack_script],
+        api_contracts=base.api_contracts,
+        release_history=history,
+    )
+    consumed = run_feature_bench(repo, base_sha, head_sha, consuming_spec)
+    assert consumed.rotation_decision.should_rotate is True
+    assert consumed.holdout_ok is True
+    assert consumed.overall_passed is True
+
+
+def test_harness_receipt_sha256_ignores_volatile_cwd_stdout(tmp_path: Path) -> None:
+    repo, base_sha, head_sha, _ = _build_valid_3commit_repo(tmp_path)
+    base = _base_spec()
+    noisy_spec = FeatureBenchSpec(
+        task_id="wn3-06-volatile-cwd",
+        backward_compat_cmd=base.backward_compat_cmd,
+        bisect_cmd=base.bisect_cmd,
+        holdout_cmd=[sys.executable, "-c", "import os, calc; print(os.getcwd()); assert calc.mul(3, 4) == 12"],
+        api_contracts=base.api_contracts,
+    )
+    r1 = run_feature_bench(repo, base_sha, head_sha, noisy_spec)
+    r2 = run_feature_bench(repo, base_sha, head_sha, noisy_spec)
+    assert r1.overall_passed is True
+    assert r2.overall_passed is True
+    assert r1.receipt_sha256 == r2.receipt_sha256
+
+
 def test_harness_deterministic_frontier_suite_receipt_sha256(tmp_path: Path) -> None:
     repo, base_sha, head_sha, _ = _build_valid_3commit_repo(tmp_path)
     spec = _base_spec()
@@ -597,7 +673,12 @@ def test_sharpe_ratio_and_profit_factor_edge_cases() -> None:
 def test_anytime_e_value_strong_positive_dominance() -> None:
     baseline = [10.0] * 25
     candidate = [60.0 if i % 3 == 0 else (500.0 if i % 3 == 1 else 5000.0) for i in range(25)]
-    res = compute_anytime_e_value(candidate, baseline, threshold=E_VALUE_DOMINANCE_THRESHOLD)
+    res = compute_anytime_e_value(
+        candidate,
+        baseline,
+        threshold=E_VALUE_DOMINANCE_THRESHOLD,
+        loss_bound_usd=500.0,
+    )
 
     assert res.n_pairs == 25
     assert res.e_value >= E_VALUE_DOMINANCE_THRESHOLD
@@ -610,15 +691,98 @@ def test_anytime_e_value_strong_positive_dominance() -> None:
 def test_anytime_e_value_null_and_negative_stay_below_threshold() -> None:
     base_null = [100.0] * 20
     cand_null = [150.0 if i % 2 == 0 else 50.0 for i in range(20)]
-    null_res = compute_anytime_e_value(cand_null, base_null)
+    null_res = compute_anytime_e_value(cand_null, base_null, loss_bound_usd=200.0)
     assert null_res.e_value < E_VALUE_DOMINANCE_THRESHOLD
     assert null_res.dominant is False
 
     base_neg = [200.0] * 16
     cand_neg = [50.0] * 16
-    neg_res = compute_anytime_e_value(cand_neg, base_neg)
+    neg_res = compute_anytime_e_value(cand_neg, base_neg, loss_bound_usd=200.0)
     assert neg_res.e_value == pytest.approx(1.0)
     assert neg_res.dominant is False
+
+
+def test_anytime_e_value_asymmetric_null_and_bounds_enforced() -> None:
+    # Astra P1 #1 regression: under asymmetric zero-mean null (+1 w.p. 0.99, -99 w.p. 0.01),
+    # 11 consecutive +1 wins with predeclared loss_bound_usd=99.0 must stay far below 20.0.
+    wins_11 = compute_anytime_e_value([1.0] * 11, [0.0] * 11, loss_bound_usd=99.0)
+    assert wins_11.e_value < 2.0
+    assert wins_11.dominant is False
+
+    with pytest.raises(ValueError):
+        compute_anytime_e_value([10.0, 20.0], [0.0, 0.0])
+
+    with pytest.raises(ValueError):
+        compute_anytime_e_value([0.0], [150.0], loss_bound_usd=100.0)
+
+
+def test_sharpe_ratio_extreme_finite_overflow_safe() -> None:
+    mean_v, std_v, sharpe_v = compute_sharpe_ratio([1e200, -1e200])
+    assert all(math.isfinite(x) for x in (mean_v, std_v, sharpe_v))
+    assert mean_v == pytest.approx(0.0)
+    assert std_v > 0.0
+    assert sharpe_v == pytest.approx(0.0)
+
+
+def test_score_economic_records_rejects_duplicate_task_ids() -> None:
+    r1 = EconomicTaskRecord(
+        task_id="dup-1",
+        system_id="sys-a",
+        verified_deliverable_value_usd=100.0,
+        compute_api_cost_usd=5.0,
+    )
+    r2 = EconomicTaskRecord(
+        task_id="dup-1",
+        system_id="sys-a",
+        verified_deliverable_value_usd=200.0,
+        compute_api_cost_usd=10.0,
+    )
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        score_economic_records([r1, r2])
+
+    b1 = EconomicTaskRecord(
+        task_id="base-dup",
+        system_id="base",
+        verified_deliverable_value_usd=100.0,
+        compute_api_cost_usd=5.0,
+    )
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        score_economic_records([r1], baseline_records=[b1, b1])
+
+
+def test_score_economic_records_rejects_mixed_systems() -> None:
+    a1 = EconomicTaskRecord(
+        task_id="t-1",
+        system_id="sys-a",
+        verified_deliverable_value_usd=100.0,
+        compute_api_cost_usd=5.0,
+    )
+    b1 = EconomicTaskRecord(
+        task_id="t-2",
+        system_id="sys-b",
+        verified_deliverable_value_usd=100.0,
+        compute_api_cost_usd=5.0,
+    )
+    with pytest.raises(ValueError):
+        score_economic_records([a1, b1])
+
+    with pytest.raises(ValueError):
+        score_economic_records([a1], system_id="wrong-sys")
+
+    base_x = EconomicTaskRecord(
+        task_id="t-1",
+        system_id="base-x",
+        verified_deliverable_value_usd=80.0,
+        compute_api_cost_usd=5.0,
+    )
+    base_y = EconomicTaskRecord(
+        task_id="t-2",
+        system_id="base-y",
+        verified_deliverable_value_usd=80.0,
+        compute_api_cost_usd=5.0,
+    )
+    with pytest.raises(ValueError):
+        score_economic_records([a1], baseline_records=[base_x, base_y])
 
 
 def test_score_economic_records_multi_tier_report() -> None:
@@ -693,9 +857,60 @@ def test_cli_emits_decision_contract_and_effect_to_temp_ops(tmp_path: Path) -> N
 
     ledger_path = ops_dir / "capability_ledger.jsonl"
     assert ledger_path.is_file()
-    raw = ledger_path.read_text(encoding="utf-8")
-    assert "DecisionContractV1" in raw
-    assert "DecisionEffectV1" in raw
+    demo_records = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    demo_fb = [r for r in demo_records if r.get("organ_id") == "fractalpus.feature_bench.cli"]
+    assert demo_fb
+    for rec in demo_fb:
+        detail = rec.get("detail", {})
+        assert rec.get("provenance") == "synthetic_test"
+        contract = detail.get("decision_contract", rec.get("decision_contract", {}))
+        assert contract.get("schema_version") == "DecisionContractV1"
+        effect = detail.get("decision_effect", rec.get("decision_effect", {}))
+        assert effect.get("schema_version") == "DecisionEffectV1"
+        assert effect.get("provenance") == "synthetic_test"
+        assert effect.get("claimed_state") == "INVOKED"
+        assert detail.get("decision_effect_state", "INVOKED") == "INVOKED"
+        assert detail.get("operational_credit", rec.get("operational_credit", 0.0)) == 0.0
+
+    # Real non-demo CLI run emits live_execution with EFFECTIVE state and operational credit 1.0.
+    live_ops = tmp_path / "ops_live_cli"
+    live_ops.mkdir(parents=True, exist_ok=True)
+    repo, base_sha, head_sha, _ = _build_valid_3commit_repo(tmp_path)
+    spec_path = tmp_path / "live_spec.json"
+    spec_path.write_text(json.dumps(_base_spec().to_dict()), encoding="utf-8")
+    p_live = _run_cli(
+        "run",
+        "--repo",
+        str(repo),
+        "--base-ref",
+        base_sha,
+        "--head-ref",
+        head_sha,
+        "--spec-json",
+        str(spec_path),
+        "--json",
+        env_override={"FRACTALPUS_OPS_DIR": str(live_ops)},
+    )
+    assert p_live.returncode == 0, p_live.stderr
+    live_ledger = live_ops / "capability_ledger.jsonl"
+    assert live_ledger.is_file()
+    live_records = [
+        json.loads(line)
+        for line in live_ledger.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    live_fb = [r for r in live_records if r.get("organ_id") == "fractalpus.feature_bench.cli"]
+    assert live_fb
+    last_live = live_fb[-1]
+    last_detail = last_live.get("detail", {})
+    last_effect = last_detail.get("decision_effect", last_live.get("decision_effect", {}))
+    assert last_live.get("provenance") == "live_execution"
+    assert last_effect.get("claimed_state") == "EFFECTIVE"
+    assert last_detail.get("operational_credit", last_live.get("operational_credit", 0.0)) == 1.0
 
 
 def test_cli_real_repo_run_and_missing_file_errors(tmp_path: Path) -> None:
@@ -719,6 +934,10 @@ def test_cli_real_repo_run_and_missing_file_errors(tmp_path: Path) -> None:
     payload = json.loads(ok_proc.stdout)
     assert payload["overall_passed"] is True
     assert len(payload["receipt_sha256"]) == 64
+
+    empty_spec_path = tmp_path / "empty_spec.json"
+    empty_spec_path.write_text(json.dumps({"task_id": "empty"}), encoding="utf-8")
+    assert _run_cli("run", "--repo", str(repo), "--spec-json", str(empty_spec_path)).returncode == 2
 
     missing = tmp_path / "does_not_exist.json"
     assert _run_cli("run", "--spec-json", str(missing)).returncode == 2

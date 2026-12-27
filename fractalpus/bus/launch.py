@@ -413,9 +413,27 @@ def _bind_pre_dispatch_context(
 
     bound_prompt = prompt_text
     if sections:
+        raw_sections_text = "\n\n".join(sections)
+        try:
+            from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
+
+            synth = synthesize_lane_briefing(raw_sections_text)
+            meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
+            if (
+                synth.get("compressed")
+                and synth.get("engine") == "embedded_s2_deepseek_v4_1_1214"
+                and isinstance(synth.get("briefing"), str)
+                and synth["briefing"].strip()
+            ):
+                meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
+                sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
+        except Exception:
+            meta.setdefault("triad_briefing_engine", "s0_compact")
         block = "## Pre-Dispatch Binding\n\n" + "\n\n".join(sections)
         bound_prompt = prepend_preserving_leading_slash_command(block, bound_prompt)
         bound_prompt = preserve_leading_slash_command_across(prompt_text, bound_prompt)
+    else:
+        meta["triad_briefing_engine"] = "s0_compact"
 
     meta["prompt_sha256_pre_dispatch"] = hashlib.sha256(bound_prompt.encode("utf-8")).hexdigest()
     meta["goal_at_char_zero"] = bound_prompt.startswith("/goal ") if norm_bus_lvl == "l0" else False

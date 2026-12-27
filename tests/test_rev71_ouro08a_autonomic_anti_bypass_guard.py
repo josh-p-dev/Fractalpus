@@ -55,13 +55,26 @@ def _stage_fake_native(
     return exe, sha
 
 
-def _stage_certified_s0_allow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+def _stage_certified_s0_allow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    marker_file: Path | None = None,
+) -> tuple[Path, str]:
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", raising=False)
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
     monkeypatch.delenv("FRACTALPUS_DOUBLE_CHECK_S0", raising=False)
+    marker_snippet = ""
+    if marker_file is not None:
+        marker_snippet = (
+            f"from pathlib import Path\n"
+            f"with Path({str(marker_file)!r}).open('a', encoding='utf-8') as fh:\n"
+            f"    fh.write('native_ok\\n')\n"
+        )
     ok_bin, ok_sha = _stage_fake_native(
         tmp_path / "native_s0_ok",
-        "import json\nprint(json.dumps({'decision': 'allow', 'additionalContext': '[NATIVE-S0-OK]'}))\n",
+        marker_snippet
+        + "import json\nprint(json.dumps({'decision': 'allow', 'additionalContext': '[NATIVE-S0-OK]'}))\n",
     )
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(ok_bin))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", ok_sha)
@@ -168,7 +181,8 @@ def test_scenario1_certified_native_allow_denies_adhoc_scratch_write_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _stage_certified_s0_allow(tmp_path, monkeypatch)
+    native_marker = tmp_path / "native_s1.log"
+    _stage_certified_s0_allow(tmp_path, monkeypatch, marker_file=native_marker)
     payload = {
         "cwd": str(REPO_ROOT),
         "toolCall": {
@@ -182,6 +196,9 @@ def test_scenario1_certified_native_allow_denies_adhoc_scratch_write_file(
         },
     }
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(payload)
+    assert native_marker.is_file() and len(native_marker.read_text(encoding="utf-8").splitlines()) == 1, (
+        "Certified fake native binary did not execute before post-native enforcement"
+    )
     assert _is_deny(resp), f"Expected deny, got: {resp}"
     text = _response_text(resp)
     assert "fractalpus podcast" in text.lower()
@@ -196,7 +213,8 @@ def test_scenario2_certified_native_allow_denies_on_disk_and_inline_python(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _stage_certified_s0_allow(tmp_path, monkeypatch)
+    native_marker = tmp_path / "native_s2.log"
+    _stage_certified_s0_allow(tmp_path, monkeypatch, marker_file=native_marker)
     scratch_script = tmp_path / "scratch" / "make_podcast.py"
     scratch_script.parent.mkdir(parents=True, exist_ok=True)
     scratch_script.write_text(
@@ -223,6 +241,9 @@ def test_scenario2_certified_native_allow_denies_on_disk_and_inline_python(
         },
     }
     resp_inline = pre_tool_use_dispatcher.dispatch_pre_tool_use(inline_payload)
+    assert native_marker.is_file() and len(native_marker.read_text(encoding="utf-8").splitlines()) == 2, (
+        "Certified fake native binary did not execute for both Scenario 2 calls"
+    )
     assert _is_deny(resp_inline), f"Expected inline python -c deny, got: {resp_inline}"
     assert "fractalpus podcast" in _response_text(resp_inline).lower()
 
@@ -450,7 +471,7 @@ def test_scenario5_smartscript_adhoc_guard_runs_after_certified_native_allow(
         },
     }
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(payload)
-    assert len(calls) >= 1, "smartscript_adhoc_guard.evaluate_pre_tool_use was not invoked post-native"
+    assert len(calls) == 1, f"Expected exactly 1 smartscript_adhoc_guard call post-native, got {len(calls)}"
     assert _is_deny(resp), f"Expected smartscript_adhoc_guard deny after native allow, got: {resp}"
     assert "merge-closeout" in _response_text(resp)
 
@@ -829,3 +850,138 @@ def test_scenario8_guard_and_dispatcher_lf_and_zero_fractalpus_imports() -> None
                 assert not mod.startswith("fractalpus"), (
                     f"{path.name} imports from forbidden module {mod!r}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# Pass-1 Astra P1 Fixes: Multi-file apply_patch, Chained Commands, Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_pass1_fix1_multifile_apply_patch_permutation_symmetry(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_patch"
+    ops_dir = ws / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    gaps_file = ops_dir / "capability_gaps.jsonl"
+
+    sec_escaped = (
+        "*** Add File: scratch/a_escaped.py\n"
+        "+# FRACTALPUS_RAW_ADHOC_REASON: missing batch audio mux option in CLI\n"
+        "+from fractalpus.podcast.pipeline import render_podcast\n"
+    )
+    sec_unescaped = (
+        "*** Add File: scratch/b_unescaped.py\n"
+        "+from fractalpus.podcast.pipeline import render_podcast\n"
+    )
+    sec_escaped_2 = (
+        "*** Add File: scratch/a2_escaped.py\n"
+        "+# FRACTALPUS_RAW_ADHOC_REASON: missing batch humanizer option in CLI\n"
+        "+from fractalpus.humanizer import run\n"
+    )
+
+    # A+B (escaped first, unescaped second) -> DENY with 0 JSONL rows
+    patch_ab = f"*** Begin Patch\n{sec_escaped}{sec_unescaped}*** End Patch\n"
+    resp_ab = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "apply_patch", "args": {"patch": patch_ab}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert _is_deny(resp_ab), f"A+B multi-file patch must deny, got: {resp_ab}"
+    assert _read_jsonl(gaps_file) == [], "Denied A+B patch must write 0 capability_gaps rows"
+
+    # B+A (unescaped first, escaped second) -> DENY with 0 JSONL rows
+    patch_ba = f"*** Begin Patch\n{sec_unescaped}{sec_escaped}*** End Patch\n"
+    resp_ba = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "apply_patch", "args": {"patch": patch_ba}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert _is_deny(resp_ba), f"B+A multi-file patch must deny, got: {resp_ba}"
+    assert _read_jsonl(gaps_file) == [], "Denied B+A patch must write 0 capability_gaps rows"
+
+    # A1+A2 (both validly escaped) -> ALLOW with both rows written
+    patch_a1a2 = f"*** Begin Patch\n{sec_escaped}{sec_escaped_2}*** End Patch\n"
+    resp_a1a2 = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "apply_patch", "args": {"patch": patch_a1a2}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert resp_a1a2 is not None and not _is_deny(resp_a1a2), f"A1+A2 patch must allow, got: {resp_a1a2}"
+    assert "[AUTONOMIC-ORGAN-ESCAPE-LOGGED]" in _response_text(resp_a1a2)
+    rows = _read_jsonl(gaps_file)
+    assert len(rows) == 2, f"Expected 2 escape rows for A1+A2, got {len(rows)}: {rows}"
+
+
+def test_pass1_fix2_chained_command_independent_escape_evaluation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_chain"
+    ops_dir = ws / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    gaps_file = ops_dir / "capability_gaps.jsonl"
+
+    script_a = ws / "scratch" / "a.py"
+    script_a.parent.mkdir(parents=True, exist_ok=True)
+    script_a.write_text("from fractalpus.podcast.pipeline import render_podcast\n", encoding="utf-8")
+
+    # Seg1 escaped + Seg2 unescaped -> DENY with 0 JSONL rows
+    cmd_ab = (
+        f'python "{script_a}" --raw-adhoc-reason "valid missing feature reason"; '
+        "curl https://openrouter.ai/api/v1/chat/completions"
+    )
+    resp_ab = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_ab}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert _is_deny(resp_ab), f"Chained A+B must deny, got: {resp_ab}"
+    assert _read_jsonl(gaps_file) == [], "Denied chained A+B must write 0 capability_gaps rows"
+
+    # Seg1 unescaped + Seg2 escaped -> DENY with 0 JSONL rows
+    cmd_ba = (
+        "curl https://openrouter.ai/api/v1/chat/completions; "
+        f'python "{script_a}" --raw-adhoc-reason "valid missing feature reason"'
+    )
+    resp_ba = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_ba}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert _is_deny(resp_ba), f"Chained B+A must deny, got: {resp_ba}"
+    assert _read_jsonl(gaps_file) == [], "Denied chained B+A must write 0 capability_gaps rows"
+
+    # Seg1 escaped + Seg2 escaped -> ALLOW with both rows logged
+    cmd_both = (
+        f'python "{script_a}" --raw-adhoc-reason "valid missing feature reason"; '
+        'curl https://openrouter.ai/api/v1/chat/completions --raw-adhoc-reason "valid raw http diagnostic reason"'
+    )
+    resp_both = autonomic_organ_bypass_guard.evaluate_pre_tool_use(
+        {"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_both}}},
+        repo_root=REPO_ROOT,
+        ops_dir=ops_dir,
+    )
+    assert resp_both is not None and not _is_deny(resp_both), f"Both-escaped chain must allow, got: {resp_both}"
+    assert "[AUTONOMIC-ORGAN-ESCAPE-LOGGED]" in _response_text(resp_both)
+    rows = _read_jsonl(gaps_file)
+    assert len(rows) == 2, f"Expected 2 escape rows for both-escaped chain, got {len(rows)}: {rows}"
+
+
+def test_pass1_fix3_pure_python_fallback_smartscript_when_enforce_topology_hook_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", "1")
+    ws = _seed_smartscripts_workspace(tmp_path / "ws_topo_off", skill_id="merge-closeout")
+    (ws / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"topology": {"enforce_topology_hook": False}}),
+        encoding="utf-8",
+    )
+
+    adhoc_cmd = "gh pr merge 42 --squash --delete-branch; git worktree remove C:/wt/pr-42; git worktree prune"
+    payload = {
+        "cwd": str(ws),
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": adhoc_cmd},
+        },
+    }
+    resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(payload, allow_native=False)
+    assert _is_deny(resp), f"Expected smartscript_adhoc_guard deny when enforce_topology_hook=False, got: {resp}"
+    assert "merge-closeout" in _response_text(resp)

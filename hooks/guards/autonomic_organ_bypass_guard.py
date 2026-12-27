@@ -1337,6 +1337,7 @@ def _decide_on_findings(
     tool_name: str,
     target: str,
     conversation_id: str,
+    pending_escapes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if not matched_organs and not http_hits:
         return None
@@ -1349,6 +1350,24 @@ def _decide_on_findings(
 
     if escape_reason is not None and len(escape_reason.strip()) >= _MIN_ESCAPE_REASON_LEN:
         clean_reason = escape_reason.strip()
+        msg = (
+            f"{_ESCAPE_MARKER_TAG} Allowed audited ad-hoc bypass ({matched_kind}) "
+            f"for `{target}`: {clean_reason}"
+        )
+        if pending_escapes is not None:
+            pending_escapes.append(
+                {
+                    "surface": surface,
+                    "tool_name": tool_name,
+                    "target": target,
+                    "matched_kind": matched_kind,
+                    "matched_organs": matched_organs,
+                    "reason": clean_reason,
+                    "conversation_id": conversation_id,
+                    "msg": msg,
+                }
+            )
+            return None
         _append_capability_gap_log(
             ops_dir,
             surface=surface,
@@ -1358,10 +1377,6 @@ def _decide_on_findings(
             matched_organs=matched_organs,
             reason=clean_reason,
             conversation_id=conversation_id,
-        )
-        msg = (
-            f"{_ESCAPE_MARKER_TAG} Allowed audited ad-hoc bypass ({matched_kind}) "
-            f"for `{target}`: {clean_reason}"
         )
         return _format_escape_allow(msg, harness_str)
 
@@ -1380,6 +1395,29 @@ def _decide_on_findings(
             short_reason=short_reason,
         )
     return _format_deny(deny_msg, harness_str)
+
+
+def _flush_pending_escapes(
+    pending_escapes: list[dict[str, Any]],
+    *,
+    ops_dir: Path | None,
+    harness_str: str,
+) -> dict[str, Any] | None:
+    if not pending_escapes:
+        return None
+    for rec in pending_escapes:
+        _append_capability_gap_log(
+            ops_dir,
+            surface=rec["surface"],
+            tool_name=rec["tool_name"],
+            target=rec["target"],
+            matched_kind=rec["matched_kind"],
+            matched_organs=rec["matched_organs"],
+            reason=rec["reason"],
+            conversation_id=rec["conversation_id"],
+        )
+    combined_msg = "\n".join(rec["msg"] for rec in pending_escapes)
+    return _format_escape_allow(combined_msg, harness_str)
 
 
 # ---------------------------------------------------------------------------
@@ -1407,6 +1445,7 @@ def _evaluate_write_tool(
         for k, v in tool_args.items():
             if isinstance(k, str) and k.lower() in ("patch", "input", "content", "text") and isinstance(v, str) and v:
                 patch_texts.append(v)
+        pending_escapes: list[dict[str, Any]] = []
         for patch_text in patch_texts:
             sections = _extract_patch_sections(patch_text)
             for path_str, added_text in sections:
@@ -1427,10 +1466,15 @@ def _evaluate_write_tool(
                     tool_name=tool_name,
                     target=path_str,
                     conversation_id=conversation_id,
+                    pending_escapes=pending_escapes,
                 )
                 if decision is not None:
                     return decision
-        return None
+        return _flush_pending_escapes(
+            pending_escapes,
+            ops_dir=effective_ops_dir,
+            harness_str=harness_str,
+        )
 
     target_paths = _extract_target_paths_from_args(tool_args)
     adhoc_paths = [p for p in target_paths if _is_adhoc_py_path(p, resolved_repo_root, ws_root)]
@@ -1500,13 +1544,14 @@ def _evaluate_command_tool(
 
     organs_set = set(caps["organs"])
     organ_commands = caps["organ_commands"]
-    cli_escape_reason = _extract_cli_escape_reason(cmd_text)
     cwd = ws_root if ws_root is not None else Path.cwd()
+    pending_escapes: list[dict[str, Any]] = []
 
     for segment in _split_chained_commands(cmd_text):
         tokens = _tokenize_segment(segment)
         if not tokens:
             continue
+        seg_cli_escape = _extract_cli_escape_reason(segment)
 
         # Raw shell HTTP bypasses (curl, wget, irm, iwr, Invoke-RestMethod, Invoke-WebRequest)
         if _is_shell_http_tool(tokens):
@@ -1516,7 +1561,7 @@ def _evaluate_command_tool(
                 decision = _decide_on_findings(
                     matched_organs=[],
                     http_hits=hits,
-                    escape_reason=cli_escape_reason,
+                    escape_reason=seg_cli_escape,
                     organ_commands=organ_commands,
                     harness_str=harness_str,
                     ops_dir=effective_ops_dir,
@@ -1524,6 +1569,7 @@ def _evaluate_command_tool(
                     tool_name=tool_name,
                     target=tokens[0],
                     conversation_id=conversation_id,
+                    pending_escapes=pending_escapes,
                 )
                 if decision is not None:
                     return decision
@@ -1533,7 +1579,7 @@ def _evaluate_command_tool(
         if inline_code is not None:
             matched_organs, http_hits = _inspect_python_code(inline_code, organs_set)
             if matched_organs or http_hits:
-                escape_reason = cli_escape_reason
+                escape_reason = seg_cli_escape
                 if escape_reason is None:
                     escape_reason = _extract_file_escape_reason(inline_code)
                 decision = _decide_on_findings(
@@ -1547,6 +1593,7 @@ def _evaluate_command_tool(
                     tool_name=tool_name,
                     target="python -c",
                     conversation_id=conversation_id,
+                    pending_escapes=pending_escapes,
                 )
                 if decision is not None:
                     return decision
@@ -1565,7 +1612,7 @@ def _evaluate_command_tool(
                 continue
             matched_organs, http_hits = _inspect_python_code(code, organs_set)
             if matched_organs or http_hits:
-                escape_reason = cli_escape_reason
+                escape_reason = seg_cli_escape
                 if escape_reason is None:
                     escape_reason = _extract_file_escape_reason(code)
                 decision = _decide_on_findings(
@@ -1579,11 +1626,16 @@ def _evaluate_command_tool(
                     tool_name=tool_name,
                     target=script_path,
                     conversation_id=conversation_id,
+                    pending_escapes=pending_escapes,
                 )
                 if decision is not None:
                     return decision
 
-    return None
+    return _flush_pending_escapes(
+        pending_escapes,
+        ops_dir=effective_ops_dir,
+        harness_str=harness_str,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 """Shared constants, path/module loaders, facade binding, and GitHub CLI helpers."""
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import pathlib
@@ -8,7 +9,11 @@ import subprocess
 import sys
 from typing import Any
 
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:
+    def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+        return {}
 
 
 def _resolve_scripts_dir() -> pathlib.Path:
@@ -92,6 +97,11 @@ def get_facade_module() -> Any | None:
     if _FACADE_MOD is not None:
         return _FACADE_MOD
     pkg = sys.modules.get("fractalpus.board_cells")
+    if pkg is None:
+        try:
+            pkg = importlib.import_module("fractalpus.board_cells")
+        except ImportError:
+            pkg = None
     if pkg is not None and hasattr(pkg, "get_facade_module"):
         mod = pkg.get_facade_module()
         if mod is not None:
@@ -256,3 +266,131 @@ def _parse_paginated_json_list(raw: str) -> list[dict[str, Any]]:
             items.append(obj)
         idx = next_idx
     return items
+
+
+_VALID_DECISION_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})
+
+
+def emit_board_decision_receipt(
+    *,
+    producer_id: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    behavioral_delta: dict[str, Any],
+    provenance: str = "live_execution",
+    phase: str = "runtime",
+    detail: dict[str, Any] | None = None,
+    ops_dir: str | pathlib.Path | None = None,
+    default_on: bool = True,
+    flag_gated: bool = False,
+    event_type: str | None = None,
+    crashed: bool = False,
+) -> dict[str, Any] | None:
+    """Evaluate 4-Gate DecisionContractV1/DecisionEffectV1 credit and emit a ledger receipt."""
+    if not isinstance(provenance, str) or provenance.strip() not in _VALID_DECISION_PROVENANCES:
+        raise ValueError(
+            f"Invalid provenance {provenance!r}; expected one of {sorted(_VALID_DECISION_PROVENANCES)}"
+        )
+    canonical_prov = provenance.strip()
+    is_flag_gated = bool(flag_gated) or not bool(default_on)
+    activation_mode = "flag_gated" if is_flag_gated else "default_on"
+    effective_default_on = bool(default_on) and not is_flag_gated
+    norm_event_type = str(event_type or "").strip().lower() or None
+    try:
+        from fractalpus.effective_work import (
+            DECISION_CONTRACT_SCHEMA,
+            DECISION_EFFECT_SCHEMA,
+            evaluate_decision_effect_gates,
+        )
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except ImportError:
+        return None
+    try:
+        contract: dict[str, Any] = {
+            "schema_version": DECISION_CONTRACT_SCHEMA,
+            "producer_id": producer_id,
+            "consumer_id": consumer_id,
+            "identified_consumer": consumer_id,
+            "default_on": effective_default_on,
+            "activation_mode": activation_mode,
+            "activation_mechanism": activation_mechanism,
+            "provenance": canonical_prov,
+        }
+        effect: dict[str, Any] = {
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "producer_id": producer_id,
+            "consumer_id": consumer_id,
+            "identified_consumer": consumer_id,
+            "default_on": effective_default_on,
+            "activation_mode": activation_mode,
+            "activation_mechanism": activation_mechanism,
+            "provenance": canonical_prov,
+            "behavioral_delta": (
+                dict(behavioral_delta) if isinstance(behavioral_delta, dict) else behavioral_delta
+            ),
+            "crashed": bool(crashed),
+            "invoked": True,
+        }
+        if is_flag_gated:
+            contract["flag_gated"] = True
+            effect["flag_gated"] = True
+        clean_detail = dict(detail) if isinstance(detail, dict) else {}
+        is_invoked_only = norm_event_type == "invoked"
+        probe_record: dict[str, Any] = {
+            "organ_id": producer_id,
+            "capability_id": producer_id,
+            "event_type": "invoked" if is_invoked_only else "effective",
+            "state": "invoked" if is_invoked_only else "effective",
+            "claimed_state": "INVOKED" if is_invoked_only else "EFFECTIVE",
+            "provenance": canonical_prov,
+            "invoked": True,
+            "detail": clean_detail,
+        }
+        gate_result = evaluate_decision_effect_gates(
+            probe_record,
+            contract=contract,
+            effect=effect,
+        )
+        if is_invoked_only:
+            ledger_record = record_organ_activation(
+                producer_id,
+                phase=phase,
+                event_type="invoked",
+                invoked=True,
+                effective=False,
+                detail=clean_detail,
+                ops_dir=ops_dir,
+                kind="board_cell",
+                provenance=canonical_prov,
+                decision_contract=contract,
+                decision_effect=effect,
+            )
+        else:
+            ledger_record = record_organ_activation(
+                producer_id,
+                phase=phase,
+                invoked=True,
+                effective=(gate_result.get("effective_state") == "EFFECTIVE"),
+                detail=clean_detail,
+                ops_dir=ops_dir,
+                kind="board_cell",
+                provenance=canonical_prov,
+                decision_contract=contract,
+                decision_effect=effect,
+            )
+        return {
+            "decision_contract": contract,
+            "decision_effect": effect,
+            "gate_result": {
+                "effective_state": gate_result.get("effective_state"),
+                "operational_credit": gate_result.get("operational_credit"),
+                "gates": gate_result.get("gates"),
+                "gate_failures": gate_result.get("gate_failures"),
+                "downgraded": gate_result.get("downgraded"),
+            },
+            "provenance": canonical_prov,
+            "emitted": ledger_record is not None,
+            "ledger_record": ledger_record,
+        }
+    except (OSError, RuntimeError, ValueError):
+        return None

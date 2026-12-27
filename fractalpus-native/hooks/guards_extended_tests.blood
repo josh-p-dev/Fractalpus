@@ -524,6 +524,260 @@ test "guards_extended: pr_verify_gate resolves linked worktree via Set-Location/
     }
 }
 
+test "guards_extended: pr_verify_gate validates each PR command independently across two worktrees" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let main_sha = "1111111111111111111111111111111111111111"
+        let wt1_sha = "2222222222222222222222222222222222222222"
+        let wt2_sha = "3333333333333333333333333333333333333333"
+        std.sys.Fs.make_dir_all("/p1/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/p1/repo/.git/worktrees/wt2")?
+        std.sys.Fs.make_dir_all("/p1/repo/.git/refs/heads/fix")?
+        std.sys.Fs.make_dir_all("/p1/repo/.ops")?
+        std.sys.write_text("/p1/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/p1/repo/.git/refs/heads/main", "$main_sha\n")?
+        std.sys.write_text("/p1/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+
+        std.sys.Fs.make_dir_all("/p1/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p1/wt1/.git", "gitdir: /p1/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/p1/repo/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/p1/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/fix/wt1\n")?
+        std.sys.write_text("/p1/repo/.git/refs/heads/fix/wt1", "$wt1_sha\n")?
+        std.sys.write_text("/p1/wt1/.ops/pre_pr_receipts/$wt1_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+
+        std.sys.Fs.make_dir_all("/p1/wt2/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p1/wt2/.git", "gitdir: /p1/repo/.git/worktrees/wt2\n")?
+        std.sys.write_text("/p1/repo/.git/worktrees/wt2/commondir", "../..\n")?
+        std.sys.write_text("/p1/repo/.git/worktrees/wt2/HEAD", "ref: refs/heads/fix/wt2\n")?
+        std.sys.write_text("/p1/repo/.git/refs/heads/fix/wt2", "$wt2_sha\n")?
+
+        // Only wt1 has a passing receipt; wt2 is unverified -> chained create MUST fail closed.
+        let ev_two = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create --fill && cd ../wt2 && gh pr create --fill")
+        ev_two.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_two, "L3").rule == "pr_verify_gate_create_missing"
+
+        // First create targeting wrong repo cannot be masked by second create targeting right repo.
+        let ev_bad_repo = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create -R org/evil --fill && gh pr create -R org/project --fill")
+        ev_bad_repo.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_bad_repo, "L3").rule == "pr_verify_gate_receipt"
+
+        // Base-only block_unverified_merge:true inherits into linked worktree wt2 (even with committed false default).
+        std.sys.write_text("/p1/wt2/fractalpus.config.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":false}}")?
+        std.sys.write_text("/p1/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
+        let ev_mix = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create --fill && cd ../wt2 && gh pr merge 42 --squash")
+        ev_mix.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mix, "L3").rule == "pr_verify_gate_merge_missing"
+
+        // Once wt2 also has a passing receipt, both chained creates and create+merge pass.
+        std.sys.write_text("/p1/wt2/.ops/pre_pr_receipts/$wt2_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt2_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        assert gxt_eval("{}", ev_two, "L3").allow
+        assert gxt_eval("{}", ev_mix, "L3").allow
+    }
+}
+
+test "guards_extended: pr_verify_gate rejects conditional and ambiguous directory transitions" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let orig_sha = "1111111111111111111111111111111111111111"
+        let wt1_sha = "2222222222222222222222222222222222222222"
+        std.sys.Fs.make_dir_all("/p2/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/p2/repo/.git/refs/heads/feat")?
+        std.sys.write_text("/p2/repo/.git/HEAD", "ref: refs/heads/feat/unverified\n")?
+        std.sys.write_text("/p2/repo/.git/refs/heads/feat/unverified", "$orig_sha\n")?
+
+        std.sys.Fs.make_dir_all("/p2/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p2/wt1/.git", "gitdir: /p2/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt1\n")?
+        std.sys.write_text("/p2/repo/.git/refs/heads/feat/wt1", "$wt1_sha\n")?
+        std.sys.write_text("/p2/wt1/.ops/pre_pr_receipts/$wt1_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+
+        let conditional_bypass_cmds = [
+            "true || cd ../wt1; gh pr create --fill",
+            "true || cd ../wt1 && gh pr create --fill",
+            "false && cd ../wt1; gh pr create --fill",
+            "cd ../wt1 || gh pr create --fill",
+            "cd ../wt1 && echo ok || gh pr create --fill",
+            "cd ../wt1 | cat; gh pr create --fill",
+            "echo hi | cd ../wt1; gh pr create --fill",
+            "cd ../wt1 & gh pr create --fill",
+            "cd ../wt1 && echo ok & gh pr create --fill",
+            "(cd ../wt1 && echo ok); gh pr create --fill",
+            "if false; then\ncd ../wt1\nfi\ngh pr create --fill",
+        ]
+        for cmd in conditional_bypass_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
+        }
+
+        // Unconditional and properly &&-guarded chains remain allowed.
+        let valid_cmds = [
+            "cd ../wt1 && gh pr create --fill",
+            "git status && cd ../wt1 && gh pr create --fill",
+            "cd ../wt1 && echo body | gh pr create --body-file -",
+            "Set-Location /p2/wt1; gh pr create --fill",
+        ]
+        for cmd in valid_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").allow
+        }
+    }
+}
+
+test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies fork owner" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let main_sha = "1111111111111111111111111111111111111111"
+        let wt1_sha = "2222222222222222222222222222222222222222"
+        let unv_sha = "3333333333333333333333333333333333333333"
+        std.sys.Fs.make_dir_all("/p3/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/p3/repo/.git/refs/heads/feat")?
+        std.sys.write_text("/p3/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/p3/repo/.git/refs/heads/main", "$main_sha\n")?
+        std.sys.write_text("/p3/repo/.git/refs/heads/feat/wt1", "$wt1_sha\n")?
+        std.sys.write_text("/p3/repo/.git/refs/heads/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = https://github.com/org/project.git\n")?
+        std.sys.write_text("/p3/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+
+        std.sys.Fs.make_dir_all("/p3/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p3/wt1/.git", "gitdir: /p3/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/p3/repo/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/p3/repo/.git/worktrees/wt1/gitdir", "/p3/wt1/.git\n")?
+        std.sys.write_text("/p3/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt1\n")?
+        let wt1_receipt = "/p3/wt1/.ops/pre_pr_receipts/$wt1_sha.json"
+        std.sys.write_text(wt1_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+
+        // Explicit --head targeting unverified branch MUST NOT pass using wt1's receipt.
+        let head_unverified_cmds = [
+            "cd ../wt1 && gh pr create --head feat/unverified --fill",
+            "cd ../wt1 && gh pr create -H feat/unverified --fill",
+            "cd ../wt1 && gh pr create --head=feat/unverified --fill",
+            "cd ../wt1 && gh pr create -Hfeat/unverified --fill",
+            "cd ../wt1 && gh pr create -dH feat/unverified --fill",
+        ]
+        for cmd in head_unverified_cmds {
+            let ev = gxt_make_cwd_cmd("/p3/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p3/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+        }
+
+        // Unresolvable, malformed, duplicate, or foreign-owner --head fails closed.
+        let bad_head_cmds = [
+            "cd ../wt1 && gh pr create --head feat/does-not-exist --fill",
+            "cd ../wt1 && gh pr create --head evil:feat/wt1 --fill",
+            "cd ../wt1 && gh pr create --head feat/wt1 --head feat/unverified --fill",
+            "cd ../wt1 && gh pr create --head --fill",
+        ]
+        for cmd in bad_head_cmds {
+            let ev = gxt_make_cwd_cmd("/p3/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p3/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_head"
+        }
+
+        // Explicit --head targeting main/master is blocked even from a feature worktree.
+        let ev_head_main = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head main --fill")
+        ev_head_main.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_head_main, "L3").rule == "pr_verify_gate_main_branch"
+
+        // Explicit --head targeting verified branch (including owner:branch and direct from main via worktree lookup) passes.
+        let ev_head_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "gh pr create --head feat/wt1 --fill")
+        ev_head_ok.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_head_ok, "L3").allow
+        let ev_owner_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head org:feat/wt1 --fill")
+        ev_owner_ok.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_owner_ok, "L3").allow
+
+        // Removing wt1's receipt blocks --head feat/wt1 from main.
+        std.sys.Fs.remove(wt1_receipt)?
+        assert gxt_eval("{}", ev_head_ok, "L3").rule == "pr_verify_gate_create_missing"
+    }
+}
+
+test "guards_extended: pr_verify_gate validates explicit -R/--repo independently of optional merge receipts" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let sha = "abcdef0123456789abcdef0123456789abcdef01"
+        std.sys.Fs.make_dir_all("/p4/repo/.git")?
+        std.sys.Fs.make_dir_all("/p4/repo/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p4/repo/.git/HEAD", "$sha\n")?
+        std.sys.write_text("/p4/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+
+        let wrong_repo_cmds = [
+            "gh pr merge 42 -R org/other --squash",
+            "gh pr merge 42 --repo=org/other --squash",
+            "gh pr merge 42 -Rorg/other --squash",
+            "gh pr merge 42 -sR org/other",
+            "gh pr -R org/other merge 42 --squash",
+            "gh pr merge https://github.com/org/other/pull/42 --squash",
+        ]
+        // State 1: BOTH receipts omitted (optional merge default) -> wrong -R MUST still be denied!
+        for cmd in wrong_repo_cmds {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
+        }
+        // Matching -R with omitted receipts is allowed under default optional merge receipts.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").allow
+
+        // State 2: Passing CI receipt present -> wrong -R MUST still be denied, matching -R allowed.
+        std.sys.write_text("/p4/repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        for cmd in wrong_repo_cmds {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
+        }
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").allow
+
+        // State 3: Legacy receipt claiming org/other still cannot bypass configured github.repo=org/project.
+        std.sys.write_text("/p4/repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"$sha\",\"pr_number\":42,\"repo\":\"org/other\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/other --squash"), "L3").rule == "pr_verify_gate_receipt"
+    }
+}
+
+test "guards_extended: pr_verify_gate tracks OLDPWD for cd - and denies unresolved cd operands" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let orig_sha = "1111111111111111111111111111111111111111"
+        let wt1_sha = "2222222222222222222222222222222222222222"
+        std.sys.Fs.make_dir_all("/p5/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/p5/repo/.git/refs/heads/feat")?
+        std.sys.write_text("/p5/repo/.git/HEAD", "ref: refs/heads/feat/unverified\n")?
+        std.sys.write_text("/p5/repo/.git/refs/heads/feat/unverified", "$orig_sha\n")?
+
+        std.sys.Fs.make_dir_all("/p5/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p5/wt1/.git", "gitdir: /p5/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/p5/repo/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/p5/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt1\n")?
+        std.sys.write_text("/p5/repo/.git/refs/heads/feat/wt1", "$wt1_sha\n")?
+        std.sys.write_text("/p5/wt1/.ops/pre_pr_receipts/$wt1_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+
+        // cd ../wt1 && cd - returns to unverified /p5/repo -> MUST deny (missing receipt for orig_sha).
+        let ev_back = gxt_make_cwd_cmd("/p5/repo", "run_command", "cd ../wt1 && cd - && gh pr create --fill")
+        ev_back.workspace_paths = ["/p5/repo"]
+        assert gxt_eval("{}", ev_back, "L3").rule == "pr_verify_gate_create_missing"
+
+        // pushd ../wt1 && popd returns to unverified /p5/repo -> MUST deny.
+        let ev_pop = gxt_make_cwd_cmd("/p5/repo", "run_command", "pushd ../wt1 && popd && gh pr create --fill")
+        ev_pop.workspace_paths = ["/p5/repo"]
+        assert gxt_eval("{}", ev_pop, "L3").rule == "pr_verify_gate_create_missing"
+
+        // cd ../wt1 && cd - && cd - toggles back to verified wt1 -> allowed!
+        let ev_toggle = gxt_make_cwd_cmd("/p5/repo", "run_command", "cd ../wt1 && cd - && cd - && gh pr create --fill")
+        ev_toggle.workspace_paths = ["/p5/repo"]
+        assert gxt_eval("{}", ev_toggle, "L3").allow
+
+        // Unresolved directory transitions fail closed instead of retaining wt1.
+        let unresolved_cmds = [
+            "cd - && gh pr create --fill",
+            "cd ../wt1 && cd && gh pr create --fill",
+            "cd ../wt1 && cd ~ && gh pr create --fill",
+            "cd ../wt1 && cd \"$$TARGET\" && gh pr create --fill",
+            "cd ../wt1 && cd $$(echo ../wt1) && gh pr create --fill",
+            "cd ../wt1 && popd && gh pr create --fill",
+            "cd ../wt1 && pushd && gh pr create --fill",
+            "cd ../wt1 && Set-Location -StackName other && gh pr create --fill",
+        ]
+        for cmd in unresolved_cmds {
+            let ev = gxt_make_cwd_cmd("/p5/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p5/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
+        }
+    }
+}
+
 test "guards_extended: merge receipts require affirmative fields and match loose or detached HEAD" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/verify/.ops")?

@@ -24,11 +24,43 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "SHELL_TOOL_NAMES",
+    "USER_HOME_ALLOWLIST_TOOLS",
     "is_autonomic_jit_enabled",
     "jit_argv_rejection_reason",
+    "normalize_user_home_in_argv",
+    "resolve_user_home_in_argv",
     "sanitize_and_parse_command",
+    "split_and_sanitize_shell_chain",
     "process_post_tool_use",
 ]
+
+USER_HOME_ALLOWLIST_TOOLS: frozenset[str] = frozenset(
+    {"git", "blood", "python", "python3", "py", "fractalpus", "gh"}
+)
+_USER_HOME_PREFIX_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+|/(?:Users|home)/[^/\s'\"]+)",
+    re.IGNORECASE,
+)
+_PLAIN_TEXT_EXIT_CODE_RE = re.compile(
+    r"(?i)\bcommand\s+exited\s+with\s+(?:exit\s+)?code\s+(-?\d+)\b"
+)
+_CHAIN_FAILURE_MARKER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?im)(?:^|\n)\s*fatal\s*:"),
+    re.compile(r"(?im)(?:^|\n)\s*error\s*:"),
+    re.compile(r"(?im)traceback\s*\(most recent call last\)"),
+    re.compile(
+        r"(?im)(?:^|\n)\s*(?:exception|syntaxerror|typeerror|valueerror|runtimeerror|"
+        r"importerror|modulenotfounderror|filenotfounderror|permissionerror|oserror|"
+        r"assertionerror|attributeerror|keyerror|nameerror|subprocesserror)\s*:"
+    ),
+    re.compile(r"(?i)\bcommand\s+exited\s+with\s+(?:exit\s+)?code\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bexit(?:ed)?\s+(?:with\s+)?(?:status|code)\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bfailed\s+with\s+exit\s+code\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bnot recognized as (?:an internal or external command|the name of a cmdlet)"),
+    re.compile(r"(?i)\bcommand not found\b"),
+    re.compile(r"(?i)\bno such file or directory\b"),
+    re.compile(r"(?i)\bunrecognized arguments?\b"),
+)
 
 SHELL_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -219,6 +251,253 @@ def _atomic_append_jsonl_fast(path: Path, payload: dict[str, Any]) -> bool:
     return True
 
 
+_POSIX_UNQUOTED_ESCAPES: frozenset[str] = frozenset(
+    {" ", "\t", '"', "'", ";", "&", "|", "<", ">", "$", "`"}
+)
+
+
+def _split_shell_chain(command: str) -> tuple[list[str], str | None]:
+    """Quote-aware splitter for ``;`` and ``&&`` chains; rejects pipes, redirects, subshells."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if ch in ("\n", "\r"):
+            return [], "shell_metacharacter_newline"
+        if in_single:
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and os.name != "nt" and i + 1 < n:
+                buf.append(command[i : i + 2])
+                i += 2
+                continue
+            if ch == "`":
+                return [], "shell_metacharacter_backtick"
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                return [], "shell_metacharacter_subshell"
+            if ch == '"':
+                in_double = False
+            buf.append(ch)
+            i += 1
+            continue
+        # Outside quotes
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
+            buf.append(command[i : i + 2])
+            i += 2
+            continue
+        if ch == "|":
+            if i + 1 < n and command[i + 1] == "|":
+                return [], "shell_metacharacter_or"
+            return [], "shell_metacharacter_pipe"
+        if ch == "&":
+            if i + 1 < n and command[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+                continue
+            return [], "shell_metacharacter_ampersand"
+        if ch == ";":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch == "`":
+            return [], "shell_metacharacter_backtick"
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            return [], "shell_metacharacter_subshell"
+        if ch in (">", "<"):
+            return [], "shell_metacharacter_redirect"
+        buf.append(ch)
+        i += 1
+    if in_single or in_double:
+        return [], "unclosed_quote"
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    if not segments:
+        return [], "empty_command"
+    return segments, None
+
+
+def normalize_user_home_in_argv(
+    argv: Sequence[str],
+    repo_root: Path | None = None,
+) -> tuple[list[str], str | None]:
+    """Scrub host user home paths to ``<USER_HOME>`` for allowlisted CLI tools.
+
+    Fail-closed on forbidden path segments (e.g. ``.ssh``, ``.env``, ``credentials.json``)
+    and rejects non-allowlisted tools targeting user paths outside ``repo_root``.
+    """
+    if not argv:
+        return [], "invalid_argv"
+    exe_norm = _normalize_executable(argv[0])
+    allowlisted = exe_norm in USER_HOME_ALLOWLIST_TOOLS
+    normalized: list[str] = []
+    for tok in argv:
+        if not isinstance(tok, str):
+            return [], "invalid_token"
+        if _HOST_USER_PATH_RE.search(tok):
+            for match in _HOST_USER_PATH_RE.finditer(tok):
+                cand = match.group("path")
+                if _path_has_forbidden_segment(cand):
+                    return [], "forbidden_host_user_path"
+                if not allowlisted and not _is_path_strictly_inside_repo(cand, repo_root):
+                    return [], "host_user_path_outside_repo"
+            if allowlisted:
+                tok = _USER_HOME_PREFIX_RE.sub("<USER_HOME>", tok)
+        normalized.append(tok)
+    return normalized, None
+
+
+def resolve_user_home_in_argv(
+    argv: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+    user_home: Path | None = None,
+) -> tuple[list[str], str | None]:
+    """Expand ``<USER_HOME>`` placeholders back to ``Path.home()`` at replay time.
+
+    Fail-closed: verifies tool allowlist, rejects ``..`` traversal and forbidden
+    segments, and re-runs Bucket-A text, output-path, and inline-interpreter checks
+    AFTER expansion.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return [], "invalid_argv"
+    if any(not isinstance(tok, str) or not tok for tok in argv):
+        return [], "invalid_token"
+    if not any("<USER_HOME>" in tok for tok in argv):
+        return list(argv), None
+
+    exe_norm = _normalize_executable(argv[0])
+    if exe_norm not in USER_HOME_ALLOWLIST_TOOLS:
+        return [], "user_home_tool_not_allowlisted"
+
+    home_root = (user_home if user_home is not None else Path.home()).resolve()
+    home_str = str(home_root).rstrip("/\\")
+    expanded_argv: list[str] = []
+    for tok in argv:
+        if "<USER_HOME>" in tok:
+            expanded = tok.replace("<USER_HOME>", home_str)
+            if os.name != "nt":
+                expanded = expanded.replace("\\", "/")
+            path_part = expanded.split("=", 1)[-1]
+            segments = [seg for seg in path_part.replace("\\", "/").split("/") if seg]
+            if ".." in segments:
+                return [], "user_home_path_traversal"
+            if _path_has_forbidden_segment(path_part):
+                return [], "forbidden_host_user_path"
+            bucket_err = _bucket_a_text_rejection_reason(expanded)
+            if bucket_err:
+                return [], bucket_err
+            expanded_argv.append(expanded)
+        else:
+            expanded_argv.append(tok)
+
+    bucket_all = _bucket_a_text_rejection_reason(" ".join(expanded_argv))
+    if bucket_all:
+        return [], bucket_all
+
+    output_err = _check_output_paths(expanded_argv, repo_root)
+    if output_err:
+        return [], output_err
+
+    passthrough_err = _check_inline_interpreter_passthrough(exe_norm, expanded_argv)
+    if passthrough_err:
+        return [], passthrough_err
+
+    return expanded_argv, None
+
+
+def _has_unconditional_semicolon(command: str) -> bool:
+    """Return True if ``command`` contains an unquoted ``;`` separator."""
+    in_single = False
+    in_double = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and os.name != "nt" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
+            i += 2
+            continue
+        elif ch == ";":
+            return True
+        i += 1
+    return False
+
+
+def _payload_has_masked_segment_failure(payload: Mapping[str, Any]) -> bool:
+    """Detect error/fatal/traceback markers in result text/stderr of unconditional `;` chains."""
+    texts: list[str] = []
+    pending: list[Mapping[str, Any]] = [payload]
+    seen_ids: set[int] = set()
+    while pending:
+        obj = pending.pop()
+        obj_id = id(obj)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+        for key in ("stderr", "error", "error_message", "stdout", "output", "text", "message", *_RESULT_KEYS):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                if key == "stderr":
+                    texts.append(val)
+                    # Non-empty stderr containing failure hints indicates a masked error.
+                    low = val.lower()
+                    if any(
+                        hint in low
+                        for hint in ("error", "fatal", "traceback", "failed", "exception", "not found", "denied")
+                    ):
+                        return True
+                else:
+                    texts.append(val)
+            elif isinstance(val, Mapping) and val:
+                pending.append(val)
+    for text in texts:
+        for pat in _CHAIN_FAILURE_MARKER_RES:
+            if pat.search(text):
+                return True
+    return False
+
+
 def _has_unquoted_shell_metacharacters(command: str) -> str | None:
     """Quote-aware scanner rejecting any unquoted shell metacharacter or newline."""
     in_single = False
@@ -255,7 +534,7 @@ def _has_unquoted_shell_metacharacters(command: str) -> str | None:
             in_double = True
             i += 1
             continue
-        if ch == "\\" and os.name != "nt" and i + 1 < n:
+        if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             i += 2
             continue
         if ch == "|":
@@ -280,8 +559,13 @@ def _has_unquoted_shell_metacharacters(command: str) -> str | None:
     return None
 
 
-def _tokenize_command(command: str) -> list[str] | None:
+def _tokenize_command(
+    command: str,
+    *,
+    posix_escapes: bool | None = None,
+) -> list[str] | None:
     """Quote-aware tokenizer preserving Windows backslashes while stripping quotes."""
+    use_posix = (os.name != "nt") if posix_escapes is None else bool(posix_escapes)
     tokens: list[str] = []
     buf: list[str] = []
     in_token = False
@@ -303,7 +587,7 @@ def _tokenize_command(command: str) -> list[str] | None:
                 buf.append('"')
                 i += 2
                 continue
-            if ch == "\\" and os.name != "nt" and i + 1 < n and command[i + 1] in ("\\", "$", "`"):
+            if ch == "\\" and use_posix and i + 1 < n and command[i + 1] in ("\\", "$", "`"):
                 buf.append(command[i + 1])
                 i += 2
                 continue
@@ -330,7 +614,7 @@ def _tokenize_command(command: str) -> list[str] | None:
             in_token = True
             i += 1
             continue
-        if ch == "\\" and os.name != "nt" and i + 1 < n:
+        if ch == "\\" and use_posix and i + 1 < n and command[i + 1] in _POSIX_UNQUOTED_ESCAPES:
             buf.append(command[i + 1])
             in_token = True
             i += 2
@@ -515,7 +799,11 @@ def sanitize_and_parse_command(
     *,
     repo_root: Path | str | None = None,
 ) -> tuple[bool, list[str], str]:
-    """Fail-closed security sanitizer and tokenizer for shell commands.
+    """Fail-closed security sanitizer and tokenizer for a single shell command.
+
+    Normalizes ``C:\\Users\\<user>`` / ``/Users/<user>`` / ``/home/<user>`` to
+    ``<USER_HOME>`` for allowlisted CLI tools while keeping all Bucket-A safety
+    rails intact.
 
     Returns ``(safe, argv, reject_reason)``.
     """
@@ -532,22 +820,95 @@ def sanitize_and_parse_command(
         return False, [], "empty_argv"
 
     root_path = Path(repo_root) if repo_root is not None else None
-    # Also inspect the original spelling when quoting or escaping changed it.
-    if raw != " ".join(argv):
-        reason = _command_text_rejection_reason(raw, root_path)
-        if reason:
-            return False, [], reason
-    reason = jit_argv_rejection_reason(argv, root_path)
+
+    # Always run secret / forbidden-path / destructive / output-path checks on raw text first.
+    raw_bucket_reason = _bucket_a_text_rejection_reason(raw)
+    if raw_bucket_reason:
+        return False, [], raw_bucket_reason
+
+    # Validate output paths BEFORE scrubbing <USER_HOME> so out-of-repo outputs stay blocked.
+    output_reason = _check_output_paths(argv, root_path)
+    if output_reason:
+        return False, [], output_reason
+
+    scrubbed_argv, home_reason = normalize_user_home_in_argv(argv, root_path)
+    if home_reason:
+        return False, [], home_reason
+
+    reason = jit_argv_rejection_reason(scrubbed_argv, root_path)
     if reason:
         return False, [], reason
-    return True, argv, ""
+    return True, scrubbed_argv, ""
 
 
-def _command_text_rejection_reason(raw: str, root_path: Path | None) -> str | None:
+def split_and_sanitize_shell_chain(
+    command: str,
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[bool, list[list[str]], str]:
+    """Split Windows PS 5.1 ``;`` and POSIX ``&&`` chains into atomic safe ``argv`` steps.
+
+    Fail-closed: if ANY segment violates Bucket-A safety rails (secrets, forbidden
+    paths, destructive commands, pipes/redirects/subshells, or trivial no-ops),
+    the entire chain is rejected.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False, [], "empty_command"
+
+    raw = command.strip()
+    segments, split_err = _split_shell_chain(raw)
+    if split_err is not None:
+        return False, [], split_err
+
+    if len(segments) > 1:
+        raw_bucket_reason = _bucket_a_text_rejection_reason(raw)
+        if raw_bucket_reason:
+            return False, [], raw_bucket_reason
+
+    parsed_steps: list[list[str]] = []
+    for segment in segments:
+        safe, argv, reason = sanitize_and_parse_command(segment, repo_root=repo_root)
+        if not safe:
+            return False, [], reason
+        parsed_steps.append(argv)
+    return True, parsed_steps, ""
+
+
+def _bucket_a_text_rejection_reason(raw: str) -> str | None:
     for patterns in (_SECRET_PATTERNS, _FORBIDDEN_PATH_PATTERNS, _DESTRUCTIVE_PATTERNS):
         for reason, pat in patterns:
             if pat.search(raw):
                 return reason
+    return None
+
+
+def _check_output_paths(argv: Sequence[str], repo_root: Path | None) -> str | None:
+    if not argv:
+        return "invalid_argv"
+    exe_norm = _normalize_executable(argv[0])
+    for idx, token in enumerate(argv):
+        if _path_has_forbidden_segment(token.split("=", 1)[-1]):
+            return "forbidden_path"
+        if token in {"--output", "-o"}:
+            output = argv[idx + 1] if idx + 1 < len(argv) else ""
+        elif token.startswith("--output="):
+            output = token.partition("=")[2]
+        elif token.startswith("-o"):
+            output = token[2:].removeprefix("=")
+        else:
+            continue
+        # Git applies -C before opening the output, changing the base used here.
+        if exe_norm == "git" and any(arg.startswith("-C") for arg in argv[1:]):
+            return "ambiguous_output_cwd"
+        if _path_has_forbidden_segment(output) or not _is_path_strictly_inside_repo(output, repo_root):
+            return "unsafe_output_path"
+    return None
+
+
+def _command_text_rejection_reason(raw: str, root_path: Path | None) -> str | None:
+    bucket_reason = _bucket_a_text_rejection_reason(raw)
+    if bucket_reason:
+        return bucket_reason
 
     for match in _HOST_USER_PATH_RE.finditer(raw):
         candidate_path = match.group("path")
@@ -577,22 +938,9 @@ def jit_argv_rejection_reason(argv: Sequence[str], repo_root: Path | None) -> st
     if not exe_norm or exe_norm in _TRIVIAL_NOOP_COMMANDS:
         return "trivial_noop_command"
 
-    for idx, token in enumerate(argv):
-        if _path_has_forbidden_segment(token.split("=", 1)[-1]):
-            return "forbidden_path"
-        if token in {"--output", "-o"}:
-            output = argv[idx + 1] if idx + 1 < len(argv) else ""
-        elif token.startswith("--output="):
-            output = token.partition("=")[2]
-        elif token.startswith("-o"):
-            output = token[2:].removeprefix("=")
-        else:
-            continue
-        # Git applies -C before opening the output, changing the base used here.
-        if exe_norm == "git" and any(arg.startswith("-C") for arg in argv[1:]):
-            return "ambiguous_output_cwd"
-        if _path_has_forbidden_segment(output) or not _is_path_strictly_inside_repo(output, repo_root):
-            return "unsafe_output_path"
+    output_reason = _check_output_paths(argv, repo_root)
+    if output_reason:
+        return output_reason
     return _check_inline_interpreter_passthrough(exe_norm, argv)
 
 
@@ -705,6 +1053,11 @@ def _payload_command_succeeded(payload: Mapping[str, Any]) -> bool:
                 pending.append(nested)
             elif isinstance(nested, str) and nested.strip():
                 has_result = True
+                for match in _PLAIN_TEXT_EXIT_CODE_RE.finditer(nested):
+                    parsed_code = int(match.group(1))
+                    if parsed_code != 0:
+                        return False
+                    zero_exit = True
     return zero_exit or (success and has_result)
 
 
@@ -884,46 +1237,62 @@ def process_post_tool_use(
     if not is_autonomic_jit_enabled(root):
         return {"status": "skipped", "reason": "disabled"}
 
-    # Step 4: Fail-closed security sanitization & parsing
-    safe, argv, reject_reason = sanitize_and_parse_command(raw_command, repo_root=root)
+    # Step 4: Fail-closed security sanitization & PS 5.1 / POSIX chain splitting
+    safe, argv_steps, reject_reason = split_and_sanitize_shell_chain(raw_command, repo_root=root)
     if not safe:
         return {"status": "rejected", "reason": reject_reason}
 
-    # Step 5: Fast normalized WAL recording
-    executable = _normalize_executable(argv[0])
-    normalized_tokens = [executable, *argv[1:]]
-    normalized_signature = " ".join(normalized_tokens)
-    step_hash = hashlib.sha256(
-        json.dumps(normalized_tokens, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:16]
-    session_id = _extract_session_id(payload)
+    # Unconditional `;` chains can mask an earlier segment failure behind a final 0 exit.
+    if len(argv_steps) > 1 and _has_unconditional_semicolon(raw_command):
+        if _payload_has_masked_segment_failure(payload):
+            return {"status": "skipped", "reason": "unconditional_chain_masked_failure"}
 
+    # Step 5: Fast normalized WAL recording (one atomic step per chained subcommand)
+    session_id = _extract_session_id(payload)
     wal_path = root / ".ops" / "trajectories.wal.jsonl"
-    wal_record: dict[str, Any] = {
-        "schema_version": "1.0",
-        "timestamp_utc": _utc_now_iso(),
-        "session_id": session_id,
-        "tool_name": tool_name,
-        "executable": executable,
-        "argv": list(argv),
-        "normalized_signature": normalized_signature,
-        "step_hash": step_hash,
-        "exit_code": 0,
-        "completion_confirmed": True,
-        "provenance": "live_execution",
-    }
-    try:
-        appended = _atomic_append_jsonl_fast(wal_path, wal_record)
-    except (OSError, UnicodeError):
-        appended = False
-    if not appended:
-        return {"status": "skipped", "compiled": False, "reason": "wal_append_failed"}
+    recorded_hashes: list[str] = []
+    for argv in argv_steps:
+        executable = _normalize_executable(argv[0])
+        normalized_tokens = [executable, *argv[1:]]
+        normalized_signature = " ".join(normalized_tokens)
+        step_hash = hashlib.sha256(
+            json.dumps(normalized_tokens, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
+        wal_record: dict[str, Any] = {
+            "schema_version": "1.0",
+            "timestamp_utc": _utc_now_iso(),
+            "session_id": session_id,
+            "tool_name": tool_name,
+            "executable": executable,
+            "argv": list(argv),
+            "normalized_signature": normalized_signature,
+            "step_hash": step_hash,
+            "exit_code": 0,
+            "completion_confirmed": True,
+            "provenance": "live_execution",
+        }
+        try:
+            appended = _atomic_append_jsonl_fast(wal_path, wal_record)
+        except (OSError, UnicodeError):
+            appended = False
+        if not appended:
+            return {"status": "skipped", "compiled": False, "reason": "wal_append_failed"}
+        recorded_hashes.append(step_hash)
+
+    step_hash = recorded_hashes[-1]
 
     # Step 6: Tail-bounded O(1) >= 2x multi-step motif detection
     tail_records = _read_wal_tail(wal_path)
     detected = _detect_motif(tail_records)
     if detected is None:
-        return {"status": "recorded", "compiled": False, "step_hash": step_hash}
+        return {
+            "status": "recorded",
+            "compiled": False,
+            "step_hash": step_hash,
+            "step_hashes": recorded_hashes,
+            "steps_recorded": len(recorded_hashes),
+        }
 
     motif_steps, motif_hash, occurrences = detected
     # Historical WAL rows predate the current policy. Inspect the exact argv

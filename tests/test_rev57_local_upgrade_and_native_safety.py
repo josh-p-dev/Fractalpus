@@ -525,7 +525,7 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
     # Live plugin upgraded, previous known-good preserved, staging cleaned up.
     assert json.loads((live_plugin / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.9.9"
     assert not (live_plugin / "GOOD_MARKER.txt").exists()
-    backup = plugins_dir / ".fractalpus.prev_known_good"
+    backup = lsu.backup_path(live_plugin)
     assert backup.is_dir()
     assert (backup / "GOOD_MARKER.txt").read_text(encoding="utf-8") == "OLD_KNOWN_GOOD"
     assert not any(p.name.startswith(".fractalpus.staging") for p in plugins_dir.iterdir())
@@ -609,7 +609,7 @@ def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
     # 1. Fresh install (no prior live plugin, even with orphaned backup): downstream failure removes live_plugin.
     fresh_plugins = tmp_path / "fresh_plugins"
     fresh_live = fresh_plugins / "fractalpus"
-    orphaned_backup = fresh_plugins / ".fractalpus.prev_known_good"
+    orphaned_backup = lsu.backup_path(fresh_live)
     orphaned_backup.mkdir(parents=True)
     (orphaned_backup / "ORPHAN.txt").write_text("stale-orphan", encoding="utf-8")
     assert not fresh_live.exists()
@@ -658,8 +658,8 @@ def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
     coll_plugins.mkdir(parents=True)
     monkeypatch.setattr(lsu.os, "urandom", lambda _n: bytes.fromhex("11223344"))
     sha_short = lsu.verify_local_main(repo_dir, require_main=True)["short_sha"]
-    colliding = coll_plugins / f".fractalpus.staging.{sha_short}.11223344"
-    colliding.mkdir()
+    colliding = lsu.staging_path(coll_plugins / "fractalpus", f"{sha_short}.11223344")
+    colliding.mkdir(parents=True)
     coll_sentinel = colliding / "KEEP_ME.txt"
     coll_sentinel.write_text("other-process", encoding="utf-8")
 
@@ -728,7 +728,7 @@ def test_local_self_upgrade_recycles_mcp_before_swap_and_recovers_from_winerror3
     assert (live_plugin / "pcp" / "NEW_FILE.txt").read_text(encoding="utf-8") == "NEW_CONTENT_V399"
     assert not (live_plugin / "GOOD_MARKER.txt").exists()
     assert not (live_plugin / "stale_subdir" / "obsolete.txt").exists()
-    backup = plugins_dir / ".fractalpus.prev_known_good"
+    backup = lsu.backup_path(live_plugin)
     assert backup.is_dir()
     assert (backup / "GOOD_MARKER.txt").read_text(encoding="utf-8") == "OLD_LOCKED_LIVE"
     assert not any(p.name.startswith(".fractalpus.staging") for p in plugins_dir.iterdir())

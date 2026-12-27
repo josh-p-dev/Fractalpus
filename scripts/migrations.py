@@ -1079,11 +1079,8 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
         return []
 
     for entry in entries:
-        # Recovery copies are inactive. Never recommend removing a rollback target.
         name = entry.name.lower()
-        if name in ("fractalpus", ".fractalpus.prev_known_good") or name.startswith(
-            (".fractalpus.quarantined.", ".fractalpus.staging-")
-        ):
+        if name == "fractalpus":
             continue
 
         kind = _detect_path_kind(entry)
@@ -1091,11 +1088,24 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
             is_dir_like = kind in ("junction", "symlink") or entry.is_dir()
         except OSError:
             is_dir_like = False
-        if not is_dir_like:
+
+        is_dot_or_staging_shadow = (
+            name.startswith("..fractalpus")
+            or name.startswith(".fractalpus")
+            or "staging" in name
+        )
+        if not is_dir_like and not is_dot_or_staging_shadow:
             continue
 
         reasons: list[str] = []
         detected_name = entry.name
+        shadow_conflict = False
+
+        if is_dot_or_staging_shadow:
+            shadow_conflict = True
+            reasons.append(
+                f"shadow/staging entry {entry.name!r} inside plugins_dir alphabetically shadows Fractalpus"
+            )
 
         if entry.name.lower() in LEGACY_PLUGIN_NAMES:
             reasons.append(
@@ -1103,7 +1113,7 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
             )
 
         pj_path = entry / "plugin.json"
-        if pj_path.is_file():
+        if is_dir_like and pj_path.is_file():
             pj_data, _pj_err = _read_json_dict(pj_path)
             if pj_data:
                 pj_name_raw = str(pj_data.get("name") or "").strip()
@@ -1111,6 +1121,8 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
                 if pj_name_raw:
                     detected_name = pj_name_raw
                 if pj_name in CONFLICTING_PLUGIN_NAMES:
+                    if pj_name == "fractalpus":
+                        shadow_conflict = True
                     reasons.append(
                         f"plugin.json declares conflicting name {pj_name_raw!r}"
                     )
@@ -1126,14 +1138,17 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
             continue
 
         target = _resolve_link_target(entry, kind)
-        findings.append({
+        item_dict: dict[str, Any] = {
             "name": detected_name,
             "path": str(entry),
             "kind": kind,
             "target": target,
             "reason": "; ".join(reasons),
             "cutover_steps": _build_cutover_steps(entry, detected_name, kind, target),
-        })
+        }
+        if shadow_conflict:
+            item_dict["shadow_conflict"] = True
+        findings.append(item_dict)
 
     return findings
 

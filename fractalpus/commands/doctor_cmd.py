@@ -77,6 +77,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             v3_report = f_v3.result()
             result = f_leg.result()
     else:
+        if resolved_plugins_dir.is_dir():
+            from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+
+            evict_shadow_plugin_dirs(resolved_plugins_dir)
         v3_report = doctor_mod.run_doctor(
             repo_dir,
             fix=True,

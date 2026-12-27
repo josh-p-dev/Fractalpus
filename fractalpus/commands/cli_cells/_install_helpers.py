@@ -396,6 +396,10 @@ def _install_plugin_target(
             )
 
     dst_abs.parent.mkdir(parents=True, exist_ok=True)
+    if dst_abs.name.lower() == "fractalpus":
+        from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+
+        evict_shadow_plugin_dirs(dst_abs.parent)
 
     chosen = mode
     if chosen in ("link", "symlink"):
@@ -437,9 +441,14 @@ def _install_plugin_target(
             return False, "error", f"failed to create symlink fallback for junction ({exc})"
 
     # P1-A1 + #2204: Durable atomic sibling staging & swap for copy mode (with Windows sharing-error fallback).
+    # Stage and back up OUTSIDE plugins_dir (in sibling .fractalpus-plugin-state/) so Antigravity never scans them.
+    from fractalpus.plugin_recovery import plugin_state_dir
+
+    state_dir = plugin_state_dir(dst_abs.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
     ignore = shutil.ignore_patterns(*_COPY_IGNORE_PATTERNS)
     staged_dir = Path(
-        tempfile.mkdtemp(prefix=f".{dst_abs.name}.staging-", dir=str(dst_abs.parent))
+        tempfile.mkdtemp(prefix=f"staging-{dst_abs.name}-", dir=str(state_dir))
     )
     backup_dir: Path | None = None
     try:
@@ -483,7 +492,7 @@ def _install_plugin_target(
             _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
-        backup_dir = dst_abs.parent / f".{dst_abs.name}.backup-{os.getpid()}-{os.urandom(4).hex()}"
+        backup_dir = state_dir / f"backup-{dst_abs.name}-{os.getpid()}-{os.urandom(4).hex()}"
         try:
             os.rename(dst_abs, backup_dir)
         except OSError as exc:

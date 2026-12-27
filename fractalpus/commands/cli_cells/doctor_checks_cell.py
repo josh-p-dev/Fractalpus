@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import re
 import shutil
 import subprocess
@@ -65,6 +67,95 @@ def _lazy_caps_fn(name: str) -> Any:
         return getattr(doctor_caps_cell, name)(*args, **kwargs)
 
     return _cli_attr(name, _fallback)
+
+
+def _read_latest_trace_epoch(traces_path: Path) -> float | None:
+    """Fast tail-read of the newest timestamp in `.ops/cognitive_traces.jsonl`."""
+    try:
+        size = traces_path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    try:
+        with traces_path.open("rb") as fh:
+            if size > 8192:
+                fh.seek(size - 8192)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(row, dict):
+            for key in ("ts_utc", "ts", "timestamp", "utc", "created_at", "time"):
+                val = row.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    return float(val)
+                if isinstance(val, str) and val.strip():
+                    try:
+                        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        return dt.timestamp()
+                    except ValueError:
+                        continue
+            break
+    try:
+        return traces_path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _check_hook_liveness(
+    repo_dir: Path,
+    plugins_dir: Path,
+    plugin_conflicts: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Verify hooks are not shadowed by sibling plugin entries and trace heartbeat is not silent."""
+    shadow_items = [
+        item for item in plugin_conflicts if isinstance(item, dict) and item.get("shadow_conflict")
+    ]
+    if shadow_items:
+        names = ", ".join(str(item.get("name") or item.get("path") or "?") for item in shadow_items)
+        return (
+            "FAIL",
+            f"HOOKS_SHADOWED_OR_SILENT: shadow plugin conflict(s) in {plugins_dir} ({names}); "
+            "run 'fractalpus doctor --fix' to evict",
+        )
+
+    traces_path = repo_dir / ".ops" / "cognitive_traces.jsonl"
+    if not traces_path.is_file():
+        return ("PASS", "no .ops/cognitive_traces.jsonl yet (fresh repo or hooks not yet exercised)")
+
+    newest_trace = _read_latest_trace_epoch(traces_path)
+    if newest_trace is None:
+        return ("PASS", "cognitive_traces.jsonl empty (fresh repo)")
+
+    activity_mtimes: list[float] = []
+    for rel in (".ops/CURRENT.md", ".ops/bus_directory.json"):
+        act_path = repo_dir / rel
+        if act_path.is_file():
+            try:
+                activity_mtimes.append(act_path.stat().st_mtime)
+            except OSError:
+                pass
+    if activity_mtimes:
+        newest_activity = max(activity_mtimes)
+        lag_s = newest_activity - newest_trace
+        if lag_s > 900.0:
+            lag_min = int(lag_s // 60)
+            return (
+                "FAIL",
+                f"HOOKS_SHADOWED_OR_SILENT: .ops/cognitive_traces.jsonl is {lag_min}m behind active "
+                ".ops state (>15m); run 'fractalpus doctor --fix' and restart session",
+            )
+    return ("PASS", "hook heartbeat active and no shadow plugin conflicts")
 
 
 def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
@@ -188,6 +279,10 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             plugin_conflicts.append(citem)
             seen_conflict_keys.add(key)
     if plugin_conflicts:
+        has_shadow = any(
+            isinstance(item, dict) and item.get("shadow_conflict")
+            for item in plugin_conflicts
+        )
         parts = [
             f"{item.get('name')} ({item.get('manifest_path')}: {item.get('reason')})"
             if item.get("corrupt") and item.get("manifest_path")
@@ -196,12 +291,20 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         ]
         add_check(
             "plugin_conflicts",
-            "WARN",
+            "FAIL" if has_shadow else "WARN",
             f"conflicting/legacy/corrupt plugin(s) detected: {', '.join(parts)}; "
-            "run 'fractalpus upgrade --migrate-legacy' or follow manual cutover steps",
+            + (
+                "run 'fractalpus doctor --fix' to evict shadow plugin entries"
+                if has_shadow
+                else "run 'fractalpus upgrade --migrate-legacy' or follow manual cutover steps"
+            ),
         )
     else:
         add_check("plugin_conflicts", "PASS", "no conflicting/legacy plugins detected")
+
+    # 2d. Hook-heartbeat liveness & shadow canary
+    hl_status, hl_detail = _check_hook_liveness(repo_dir, plugins_dir, plugin_conflicts)
+    add_check("hook_liveness", hl_status, hl_detail)
 
     # 3. git
     ok_git, git_info = run_tool(["git", "--version"])
@@ -356,12 +459,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if fix_mode:
         plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
         if (repo_dir / ".ops").is_dir():
-            lock_path, lockfile_written = _lazy_install_helper("_sync_repo_lockfile")(repo_dir, plugin_root)
+            lock_path, lockfile_written = _lazy_plugin_detect_fn("_sync_repo_lockfile")(repo_dir, plugin_root)
             if lockfile_written:
                 fixed_actions.append(
                     f"synced {lock_path} installed_version={_read_json(lock_path).get('installed_version', '')}"
                 )
         if plugins_dir.is_dir():
+            from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+
+            for evicted in evict_shadow_plugin_dirs(plugins_dir):
+                fixed_actions.append(
+                    f"evicted shadow plugin entry {evicted['source']} -> {evicted['destination']}"
+                )
             for entry in sorted(plugins_dir.iterdir()):
                 if not entry.is_dir() or entry.name == "fractalpus":
                     continue

@@ -69,7 +69,7 @@ def _stage_plugin_upgrade(
         _is_managed_install_target, _remove_install_target, _rmtree_safe,
     )
     from fractalpus.hook_isolation_canary import run_hook_isolation_canary
-    from fractalpus.plugin_recovery import activate_staged_plugin, backup_path, is_link
+    from fractalpus.plugin_recovery import activate_staged_plugin, backup_path, is_link, staging_path
 
     # The installer's own overlap check now sees only the staging destination.
     source = plugin_root.resolve()
@@ -86,7 +86,7 @@ def _stage_plugin_upgrade(
         except Exception as exc:
             raise OSError(f"isolated hook canary failed at {path}: {type(exc).__name__}") from exc
 
-    staged = live.with_name(f".fractalpus.staging-{os.urandom(8).hex()}")
+    staged = staging_path(live)
     if staged.exists() or is_link(staged):
         raise FileExistsError(f"refusing to reuse staging path: {staged}")
     try:
@@ -122,8 +122,12 @@ def _refresh_plugin_install(
     get_ver_fn = _cli_attr("get_plugin_version", get_plugin_version)
     read_ver_fn = _cli_attr("_read_version_from_plugin_json", _read_version_from_plugin_json)
 
-    if not dry_run and callable(cleanup_fn):
-        cleanup_fn(plugins_dir)
+    if not dry_run:
+        from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+
+        evict_shadow_plugin_dirs(plugins_dir)
+        if callable(cleanup_fn):
+            cleanup_fn(plugins_dir)
     installed_path = plugins_dir / "fractalpus"
     mode_before = detect_mode_fn(installed_path) if callable(detect_mode_fn) else "not_installed"
     target_before = (

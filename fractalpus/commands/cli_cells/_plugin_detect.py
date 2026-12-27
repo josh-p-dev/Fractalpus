@@ -22,6 +22,7 @@ from fractalpus.commands.cli_cells._shared import (
     _read_plugin_meta,
     get_plugin_version,
 )
+from fractalpus.plugin_recovery import evict_shadow_plugin_dirs, is_shadow_plugin_entry
 
 
 def _cleanup_stale_staging_dirs(
@@ -75,19 +76,8 @@ def _is_temp_plugin_dir(name: str) -> bool:
 
 
 def _filter_legacy_plugins(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop dot-prefixed staging/backup temp dirs from legacy-plugin conflict reports."""
-    out: list[dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        raw_name = str(item.get("name") or "").strip()
-        if not raw_name:
-            raw_path = str(item.get("path") or "").strip()
-            raw_name = Path(raw_path).name if raw_path else ""
-        if _is_temp_plugin_dir(raw_name):
-            continue
-        out.append(item)
-    return out
+    """Return valid conflict entries; never drop dot-prefixed/staging shadow conflicts."""
+    return [item for item in items if isinstance(item, dict)]
 
 
 _PLUGIN_MANIFEST_RELPATHS: tuple[tuple[str, ...], ...] = (
@@ -154,37 +144,44 @@ def _detect_corrupt_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
 
 
 def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
-    """Detect conflicting, legacy, or corrupt sibling plugins (e.g. megaultraswarm or duplicate fractalpus)."""
+    """Detect conflicting, legacy, shadow, or corrupt sibling plugins."""
     found: list[dict[str, Any]] = []
     if not plugins_dir.is_dir():
         return found
     for entry in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
-        if entry.name.lower() == "fractalpus" or _is_temp_plugin_dir(entry.name):
+        if entry.name.lower() == "fractalpus":
             continue
-        if not (entry.is_dir() or entry.is_symlink() or _is_junction(entry)):
+        is_shadow, shadow_reason = is_shadow_plugin_entry(entry)
+        is_dir_like = entry.is_dir() or entry.is_symlink() or _is_junction(entry)
+        if not is_dir_like and not is_shadow:
             continue
-        meta = _cli_attr("_read_plugin_meta", _read_plugin_meta)(entry)
+        meta = _cli_attr("_read_plugin_meta", _read_plugin_meta)(entry) if is_dir_like else None
         plugin_name = str(meta.get("name") or "").strip() if meta else ""
         display_name = str(meta.get("displayName") or "").strip() if meta else ""
         plugin_version = str(meta.get("version") or "").strip() if meta and meta.get("version") is not None else None
         reasons: list[str] = []
+        if is_shadow and shadow_reason:
+            reasons.append(shadow_reason)
         if "megaultraswarm" in entry.name.lower():
             reasons.append("legacy directory name matches 'megaultraswarm'")
         if "megaultraswarm" in plugin_name.lower():
             reasons.append("plugin.json name mentions 'megaultraswarm'")
         if "megaultraswarm" in display_name.lower():
             reasons.append("plugin.json displayName mentions 'megaultraswarm'")
-        if plugin_name.lower() == "fractalpus":
+        if plugin_name.lower() == "fractalpus" and not is_shadow:
             reasons.append("duplicates plugin.json name 'fractalpus'")
         if reasons:
-            found.append({
+            entry_dict: dict[str, Any] = {
                 "name": entry.name,
                 "path": str(entry),
                 "plugin_name": plugin_name or None,
                 "version": plugin_version,
                 "install_mode": _detect_install_mode(entry),
                 "reason": "; ".join(reasons),
-            })
+            }
+            if is_shadow or plugin_name.lower() == "fractalpus":
+                entry_dict["shadow_conflict"] = True
+            found.append(entry_dict)
     found.extend(_detect_corrupt_plugins(plugins_dir))
     return found
 
@@ -357,4 +354,5 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_sync_repo_lockfile",
     "_check_unborn_head",
     "_run_init_contention_scan",
+    "evict_shadow_plugin_dirs",
 )

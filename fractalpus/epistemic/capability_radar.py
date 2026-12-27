@@ -8,7 +8,7 @@ tracking.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
@@ -687,6 +687,78 @@ class CapabilityRadar:
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return pings, elapsed_ms
+
+    def build_capability_context_packet(
+        self,
+        lane: ActiveLaneContext,
+        *,
+        decision_boundary: str = "",
+        reopen_registry: ReopenTriggerRegistry | None = None,
+        health_map: dict[str, str] | None = None,
+        now_utc: str | datetime | None = None,
+        max_chars: int = 800,
+    ) -> dict[str, Any]:
+        """Build a compact <=800-char ``CapabilityContextPacket.v1`` of healthy lane pings."""
+        cap_chars = min(max(1, int(max_chars)), 800)
+        unhealthy = {
+            "degraded",
+            "disabled",
+            "quarantined",
+            "retired",
+            "unavailable",
+            "error",
+            "cooling",
+            "rollback_disabled",
+        }
+        pings, elapsed_ms = self.match_lane(
+            lane, reopen_registry=reopen_registry, now_utc=now_utc
+        )
+        excluded_unhealthy = 0
+        kept: list[RadarPing] = []
+        for ping in pings:
+            status = str((health_map or {}).get(ping.capability_id, "healthy")).strip().lower()
+            if status in unhealthy:
+                excluded_unhealthy += 1
+                continue
+            kept.append(ping)
+        if not kept:
+            return {
+                "schema": "CapabilityContextPacket.v1",
+                "decision_boundary": decision_boundary,
+                "lane_id": lane.lane_id,
+                "items": [],
+                "excluded_unhealthy": excluded_unhealthy,
+                "text": "",
+                "chars": 0,
+                "elapsed_ms": elapsed_ms,
+            }
+        header = f"[CapCtx:{decision_boundary}]" if decision_boundary else "[CapCtx]"
+        lines = [header]
+        items: list[dict[str, Any]] = []
+        for ping in kept:
+            line = f"- {ping.one_line_ping}"
+            if len("\n".join((*lines, line))) > cap_chars:
+                break
+            lines.append(line)
+            items.append(
+                {
+                    "id": ping.capability_id,
+                    "kind": "radar",
+                    "hint": ping.runnable_command,
+                    "reasons": list(ping.matched_reasons),
+                }
+            )
+        text = "\n".join(lines)[:cap_chars]
+        return {
+            "schema": "CapabilityContextPacket.v1",
+            "decision_boundary": decision_boundary,
+            "lane_id": lane.lane_id,
+            "items": items,
+            "excluded_unhealthy": excluded_unhealthy,
+            "text": text,
+            "chars": len(text),
+            "elapsed_ms": elapsed_ms,
+        }
 
     def record_consequence(self, **kwargs: Any) -> ConsequenceChainRecord:
         return self.consequence_ledger.record_chain(**kwargs)

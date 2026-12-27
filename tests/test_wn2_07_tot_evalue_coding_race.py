@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from email.message import Message
 import io
 import json
@@ -11,6 +12,7 @@ from urllib.error import HTTPError
 
 import pytest
 
+from fractalpus import jev_adapter
 from fractalpus.bon_mav import run_tot_evalue_coding_race
 from fractalpus.bon_mav import tot_evalue_coding_race as race_mod
 from fractalpus.bon_mav.tot_evalue_coding_race import (
@@ -26,7 +28,7 @@ from fractalpus.bon_mav.tot_evalue_coding_race import (
     build_strategy_specs,
     evaluate_checkpoint,
 )
-from fractalpus.budget.ledger import BudgetLedger
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID, BudgetLedger
 
 
 def _make_429_error(
@@ -772,3 +774,369 @@ def test_input_validation_rejects_invalid_arguments() -> None:
 
     with pytest.raises(ValueError):
         RaceConfig(max_steps=0)
+
+
+@pytest.mark.parametrize(
+    "provider_response",
+    [
+        {
+            "error": {"message": "upstream failure"},
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 1000},
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({"error": "failed"}),
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 1000},
+        },
+    ],
+    ids=["missing_choices_error", "choices_json_error"],
+)
+def test_failed_provider_responses_commit_incurred_budget_and_exclude_from_savings(
+    tmp_path: Path,
+    provider_response: dict[str, Any],
+) -> None:
+    scope_key = "race_failed_provider_scope"
+    ledger = BudgetLedger(tmp_path / "budget.db", seed_default_caps=False)
+    try:
+        ledger.set_cap(scope_key, 10.0)
+        specs = build_strategy_specs(num_branches=2, max_steps=4, estimated_step_cost_usd=0.01)
+
+        def squad_client_fn(_payload: dict[str, Any]) -> dict[str, Any]:
+            return provider_response
+
+        result = run_tot_evalue_coding_race(
+            "Implement f(x)",
+            branch_specs=specs,
+            config=RaceConfig(
+                max_steps=4,
+                estimated_step_cost_usd=0.01,
+                budget_scope_key=scope_key,
+                use_ruff=False,
+                use_jev=False,
+                provenance="synthetic_test",
+            ),
+            branch_runner=None,
+            squad_client_fn=squad_client_fn,
+            budget_ledger=ledger,
+            available_ram_mb=8192,
+            os_cpu_count=4,
+        )
+
+        snap = ledger.snapshot(scope_key)
+        assert result.total_cost_usd > 0.0
+        assert snap.spent_usd > 0.0
+        assert result.steps_saved == max(
+            0, result.total_steps_budgeted - result.total_steps_executed
+        )
+        assert result.steps_saved < result.total_steps_budgeted
+        assert result.winner_branch_id is None
+        assert result.decision_effect["claimed_state"] == "INVOKED"
+        assert result.decision_effect["behavioral_delta"]["changed"] is False
+
+        for branch in result.branches:
+            assert branch.steps_executed >= 1
+            assert branch.steps_failed >= 1
+            assert branch.failed_cost_usd > 0.0
+            assert branch.tokens_in > 0
+    finally:
+        ledger.close()
+
+
+def test_empty_error_and_invalid_python_candidates_are_ineligible(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    specs = [
+        BranchStrategySpec(
+            branch_id="branch_empty",
+            strategy_name="empty_output",
+            system_prompt="Return empty code.",
+            max_steps=2,
+            estimated_step_cost_usd=0.01,
+        ),
+        BranchStrategySpec(
+            branch_id="branch_error",
+            strategy_name="explicit_error",
+            system_prompt="Return explicit error.",
+            max_steps=2,
+            estimated_step_cost_usd=0.01,
+        ),
+        BranchStrategySpec(
+            branch_id="branch_invalid_py",
+            strategy_name="invalid_python",
+            system_prompt="Return invalid Python.",
+            max_steps=2,
+            estimated_step_cost_usd=0.01,
+        ),
+    ]
+
+    def branch_runner(
+        spec: BranchStrategySpec,
+        step_index: int,
+        history: Sequence[VerificationCheckpoint],
+    ) -> BranchStepOutput:
+        if spec.branch_id == "branch_empty":
+            return BranchStepOutput(
+                branch_id=spec.branch_id,
+                step_index=step_index,
+                code="",
+                cost_usd=0.01,
+            )
+        if spec.branch_id == "branch_error":
+            return BranchStepOutput(
+                branch_id=spec.branch_id,
+                step_index=step_index,
+                code="def ok(): return 1",
+                error="explicit branch error",
+                cost_usd=0.01,
+            )
+        return BranchStepOutput(
+            branch_id=spec.branch_id,
+            step_index=step_index,
+            code="def broken(:\n",
+            cost_usd=0.01,
+        )
+
+    result = run_tot_evalue_coding_race(
+        "Ineligible candidates race",
+        branch_specs=specs,
+        config=RaceConfig(
+            max_steps=2,
+            use_ruff=False,
+            use_jev=False,
+            provenance="live_execution",
+            ops_dir=str(ops_dir),
+            repo_root=str(tmp_path),
+        ),
+        branch_runner=branch_runner,
+    )
+
+    assert result.winner_branch_id is None
+    assert result.winning_checkpoint is None
+    assert result.winning_code == ""
+    assert result.winning_score == 0.0
+    assert result.decision_effect["claimed_state"] == "INVOKED"
+    assert result.decision_effect["behavioral_delta"]["changed"] is False
+
+    # Also verify HyperSquad `{}` empty output is ineligible.
+    hs_ops_dir = tmp_path / "hs_repo" / ".ops"
+    hs_specs = build_strategy_specs(num_branches=1, max_steps=2)
+    hs_result = run_tot_evalue_coding_race(
+        "HyperSquad empty output race",
+        branch_specs=hs_specs,
+        config=RaceConfig(
+            max_steps=2,
+            use_ruff=False,
+            use_jev=False,
+            provenance="live_execution",
+            ops_dir=str(hs_ops_dir),
+            repo_root=str(hs_ops_dir.parent),
+        ),
+        branch_runner=None,
+        squad_client_fn=lambda _payload: {
+            "choices": [{"message": {"role": "assistant", "content": "{}"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        },
+        available_ram_mb=8192,
+        os_cpu_count=4,
+    )
+    assert hs_result.winner_branch_id is None
+    assert hs_result.winning_checkpoint is None
+    assert hs_result.winning_code == ""
+    assert hs_result.winning_score == 0.0
+    assert hs_result.decision_effect["claimed_state"] == "INVOKED"
+    assert hs_result.decision_effect["behavioral_delta"]["changed"] is False
+
+    for ledger_dir in (ops_dir, hs_ops_dir):
+        rows = _read_jsonl(ledger_dir / "capability_ledger.jsonl")
+        assert rows
+        for row in rows:
+            assert row.get("event_type") != "effective"
+            assert row.get("stage") != "effective"
+            assert row.get("operational_credit") != pytest.approx(1.0)
+            detail = row.get("detail")
+            if isinstance(detail, Mapping):
+                assert detail.get("operational_credit") != pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("raw_answer", "expected_score"),
+    [
+        ({"candidate_quality": {"expected_score": 1.6}}, 0.8),
+        (
+            {"candidate_quality": {"probabilities": {"0": 0.0, "1": 0.5, "2": 0.5}}},
+            0.75,
+        ),
+    ],
+    ids=["expected_score", "probabilities_distribution"],
+)
+def test_hosted_jev_ask_pack_contract_yields_jev_live(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_answer: dict[str, Any],
+    expected_score: float,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_ask_pack(
+        state: Any,
+        questions: Any,
+        *,
+        model: str | None = None,
+    ) -> jev_adapter.JevDecision:
+        assert isinstance(state, Mapping)
+        assert "candidate_code" in state
+        assert isinstance(questions, Sequence)
+        assert any(
+            isinstance(q, Mapping)
+            and q.get("id") == "candidate_quality"
+            and q.get("type") == "score"
+            for q in questions
+        )
+        assert model == HOSTED_JEV_MODEL_ID
+        calls.append({"state": dict(state), "model": model})
+        return jev_adapter.JevDecision(
+            status="ok",
+            answer=raw_answer,
+            requested_model=HOSTED_JEV_MODEL_ID,
+            answered_model=HOSTED_JEV_MODEL_ID,
+            state_digest="abc",
+            latency_ms=12,
+            attempts=1,
+            input_tokens=120,
+            output_tokens=10,
+            fallback_reason=None,
+            call_id="call-jev-test",
+            cost_usd_est=0.00001,
+        )
+
+    monkeypatch.setattr(jev_adapter, "ask_pack", fake_ask_pack)
+
+    spec = BranchStrategySpec(
+        branch_id="b_jev",
+        strategy_name="jev_live_contract",
+        system_prompt="Produce clean Python code.",
+    )
+    cp = evaluate_checkpoint(
+        "def solve(x):\n    return x + 1\n",
+        spec=spec,
+        step_index=1,
+        step_output=BranchStepOutput(
+            branch_id="b_jev",
+            step_index=1,
+            code="def solve(x):\n    return x + 1\n",
+        ),
+        config=RaceConfig(use_ruff=False, use_jev=True, provenance="synthetic_test"),
+        task_prompt="Return x + 1",
+    )
+
+    assert len(calls) == 1
+    assert cp.jev_backend == "jev_live"
+    assert cp.jev_s1_score == pytest.approx(expected_score)
+    assert cp.details["jev_model"] == HOSTED_JEV_MODEL_ID
+    assert cp.details["jev_call_id"] == "call-jev-test"
+
+
+def test_pruning_stops_future_execution_while_preserving_best_historical_checkpoint() -> None:
+    max_steps = 8
+    peak_code = "def solve(x):\n    return x * x  # peak\n"
+    steady_code = "def solve(x):\n    return x + 1  # steady\n"
+    degraded_code = "def solve(x)\n    degraded\n"
+    specs = [
+        BranchStrategySpec(
+            branch_id="branch_steady",
+            strategy_name="steady_good",
+            system_prompt="Steady strategy.",
+            max_steps=max_steps,
+            estimated_step_cost_usd=0.01,
+        ),
+        BranchStrategySpec(
+            branch_id="branch_peak",
+            strategy_name="peak_then_degrade",
+            system_prompt="Peak on step 1 then degrade.",
+            max_steps=max_steps,
+            estimated_step_cost_usd=0.01,
+        ),
+    ]
+
+    def branch_runner(
+        spec: BranchStrategySpec,
+        step_index: int,
+        history: Sequence[VerificationCheckpoint],
+    ) -> BranchStepOutput:
+        if spec.branch_id == "branch_steady":
+            return BranchStepOutput(
+                branch_id=spec.branch_id,
+                step_index=step_index,
+                code=steady_code,
+                patch_diff="steady diff",
+                cost_usd=0.01,
+            )
+        if step_index == 1:
+            return BranchStepOutput(
+                branch_id=spec.branch_id,
+                step_index=step_index,
+                code=peak_code,
+                patch_diff="peak diff",
+                cost_usd=0.01,
+            )
+        return BranchStepOutput(
+            branch_id=spec.branch_id,
+            step_index=step_index,
+            code=degraded_code,
+            patch_diff="",
+            cost_usd=0.01,
+        )
+
+    def unit_eval(code: str, _spec: BranchStrategySpec, _step_index: int) -> float:
+        if "# peak" in code:
+            return 1.0
+        if "# steady" in code:
+            return 0.6
+        return 0.0
+
+    def ruff_check(code: str) -> bool:
+        return "# peak" in code or "# steady" in code
+
+    def jev_score(code: str, _task_prompt: str, _ctx: dict[str, Any]) -> float:
+        if "# peak" in code:
+            return 1.0
+        if "# steady" in code:
+            return 0.7
+        return 0.0
+
+    result = run_tot_evalue_coding_race(
+        "Preserve best eligible checkpoint across pruning",
+        branch_specs=specs,
+        config=RaceConfig(
+            max_steps=max_steps,
+            prune_threshold=20.0,
+            bet_fraction=0.95,
+            min_steps_before_prune=1,
+            use_ruff=True,
+            use_jev=True,
+            provenance="synthetic_test",
+        ),
+        branch_runner=branch_runner,
+        unit_test_evaluator=unit_eval,
+        ruff_checker=ruff_check,
+        jev_scorer=jev_score,
+    )
+
+    by_id = {b.branch_id: b for b in result.branches}
+    branch_steady = by_id["branch_steady"]
+    branch_peak = by_id["branch_peak"]
+
+    assert branch_peak.status == "pruned"
+    assert branch_peak.steps_executed < max_steps
+    assert branch_peak.best_checkpoint is not None
+    assert branch_steady.best_checkpoint is not None
+    assert branch_peak.best_checkpoint.step_index == 1
+    assert branch_peak.best_checkpoint.composite_score > branch_steady.best_checkpoint.composite_score
+    assert result.winner_branch_id == "branch_peak"
+    assert result.winning_checkpoint is not None
+    assert result.winning_checkpoint.step_index == 1
+    assert result.winning_code == peak_code

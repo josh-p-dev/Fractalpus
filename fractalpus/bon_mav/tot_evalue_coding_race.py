@@ -354,6 +354,8 @@ class BranchRaceState:
     prune_e_value: float | None = None
     retries_429: int = 0
     error: str | None = None
+    steps_failed: int = 0
+    failed_cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -361,12 +363,14 @@ class BranchRaceState:
             "strategy_name": self.strategy_name,
             "status": self.status,
             "steps_executed": self.steps_executed,
+            "steps_failed": self.steps_failed,
             "max_steps": self.max_steps,
             "latest_score": self.latest_score,
             "mean_score": self.mean_score,
             "best_checkpoint": self.best_checkpoint.to_dict() if self.best_checkpoint else None,
             "checkpoints": [cp.to_dict() for cp in self.checkpoints],
             "cost_usd": self.cost_usd,
+            "failed_cost_usd": self.failed_cost_usd,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "pruned_at_step": self.pruned_at_step,
@@ -520,11 +524,21 @@ class CodingRaceResult:
 class SequentialEValueTracker:
     """Pairwise anytime-valid betting supermartingale tracker for branch pruning.
 
-    Under the null hypothesis ``H_0: E[score_a - score_b] <= 0``, each round
-    updates ``log_e[(a, b)] += log(1 + bet_fraction * (score_a - score_b))``
-    with scores clamped to ``[0.0, 1.0]``. Because ``0 < bet_fraction < 1``,
-    every multiplicative factor is strictly positive. By Ville's inequality,
-    ``P_{H_0}(exists t : exp(log_e[(a, b)]) >= prune_threshold) <= 1 / prune_threshold``.
+    Under the conditional null hypothesis given the prior filtration
+    ``F_{t-1}``, ``H_0: E[d_t | F_{t-1}] <= 0`` for all ``t >= 1`` (where
+    ``d_t = score_{a,t} - score_{b,t} in [-1, 1]`` and ``bet_fraction in (0, 1)``
+    is fixed/predictable), which is strictly stronger than a mere marginal
+    equal-means null. Each round updates
+    ``log_e[(a, b)] += log(1 + bet_fraction * d_t)`` with scores clamped to
+    ``[0.0, 1.0]``. Because ``0 < bet_fraction < 1``, every multiplicative
+    factor is strictly positive.
+
+    By Ville's inequality, for a **single fixed ordered pair ``(a, b)``**,
+    ``P_{H_0}(exists t >= 1 : E_t(a, b) >= prune_threshold) <= 1 / prune_threshold``.
+    Race-wide family-wise error control across all ``K * (K - 1)`` ordered pairs
+    and adaptive leader selection requires multiplicity adjustment (e.g.,
+    Bonferroni or alpha-spending) and is not automatically bounded by
+    ``1 / prune_threshold``.
     """
 
     def __init__(
@@ -605,7 +619,14 @@ class SequentialEValueTracker:
         return self._safe_exp(self.log_e_value(leader_id, challenger_id))
 
     def should_prune(self, leader_id: str, challenger_id: str) -> tuple[bool, float]:
-        """Return ``(prune, e_value)`` testing whether ``leader_id`` dominates ``challenger_id``."""
+        """Return ``(prune, e_value)`` testing whether ``leader_id`` dominates ``challenger_id``.
+
+        The ``1 / prune_threshold`` Ville bound applies to this single fixed
+        ordered pair ``(leader_id, challenger_id)`` under the conditional null
+        ``H_0: E[d_t | F_{t-1}] <= 0``. Adaptive leader selection and multiple
+        comparisons across ``K * (K - 1)`` pairs require multiplicity
+        adjustment for a race-wide family-wise error guarantee.
+        """
         e_val = self.e_value(leader_id, challenger_id)
         return (e_val >= self.prune_threshold, e_val)
 
@@ -699,6 +720,71 @@ def _deterministic_jev_fallback(
     return _clamp_unit(score)
 
 
+def _extract_jev_normalized_score(target: Any) -> float | None:
+    """Normalize a hosted Jev ``candidate_quality`` answer into ``[0.0, 1.0]``."""
+    if isinstance(target, (int, float)) and not isinstance(target, bool):
+        fval = float(target)
+        if not math.isfinite(fval):
+            return None
+        return _clamp_unit(fval / 2.0 if fval > 1.0 else fval)
+
+    if isinstance(target, Mapping):
+        for key in ("expected_score", "score"):
+            val = target.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if math.isfinite(fval):
+                    return _clamp_unit(fval / 2.0 if fval > 1.0 else fval)
+
+        probs = target.get("probabilities")
+        if isinstance(probs, Mapping):
+            parsed: list[tuple[float, float]] = []
+            for raw_k, raw_p in probs.items():
+                if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+                    continue
+                p_val = float(raw_p)
+                if not math.isfinite(p_val):
+                    continue
+                try:
+                    k_val = float(raw_k)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(k_val):
+                    parsed.append((k_val, p_val))
+            if parsed:
+                max_k = max(k for k, _ in parsed)
+                total_p = sum(p for _, p in parsed)
+                expected = sum(k * p for k, p in parsed)
+                if total_p > 0.0:
+                    expected /= total_p
+                denom = max_k if max_k > 0.0 else 1.0
+                return _clamp_unit(expected / denom)
+        elif isinstance(probs, Sequence) and not isinstance(probs, (str, bytes)):
+            seq_probs: list[float] = []
+            for raw_p in probs:
+                if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+                    continue
+                p_val = float(raw_p)
+                if math.isfinite(p_val):
+                    seq_probs.append(p_val)
+            if seq_probs:
+                total_p = sum(seq_probs)
+                expected = sum(idx * p for idx, p in enumerate(seq_probs))
+                if total_p > 0.0:
+                    expected /= total_p
+                denom = float(len(seq_probs) - 1) if len(seq_probs) > 1 else 1.0
+                return _clamp_unit(expected / denom)
+
+        for key in ("probability", "confidence", "noul"):
+            val = target.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if math.isfinite(fval):
+                    return _clamp_unit(fval)
+
+    return None
+
+
 def _score_jev(
     code: str,
     *,
@@ -722,23 +808,68 @@ def _score_jev(
 
             ask_pack = getattr(jev_adapter, "ask_pack", None)
             if callable(ask_pack):
-                prompt_text = (
-                    f"Task:\n{task_prompt}\n\n"
-                    f"Candidate code:\n{code}\n\n"
-                    "Score correctness and quality on [0, 1]."
-                )
-                est_tokens = max(1, len(prompt_text) // 4)
-                est_cost = estimate_hosted_jev_cost_usd(est_tokens, 0)
-                resp = ask_pack(
-                    [{"prompt": prompt_text}],
+                state: dict[str, Any] = {
+                    "task": "tot_evalue_coding_race_checkpoint",
+                    "task_prompt": task_prompt[:1200],
+                    "candidate_code": code[:2400],
+                    "ast_valid": ast_valid,
+                    "ruff_clean": ruff_clean,
+                    "unit_pass_fraction": unit_pass_fraction,
+                }
+                questions: list[dict[str, Any]] = [
+                    {
+                        "id": "candidate_quality",
+                        "type": "score",
+                        "instructions": (
+                            "Rate how completely and correctly this candidate code solves the task."
+                        ),
+                        "criteria": {
+                            "0": "Incorrect or broken.",
+                            "1": "Partially correct with gaps.",
+                            "2": "Correct, clean, and complete.",
+                        },
+                    }
+                ]
+                decision = ask_pack(
+                    state,
+                    questions,
                     model=HOSTED_JEV_MODEL_ID,
                 )
-                if isinstance(resp, Mapping):
-                    raw_score = resp.get("score", resp.get("confidence"))
-                    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
-                        meta["jev_model"] = HOSTED_JEV_MODEL_ID
+                if getattr(decision, "status", None) == "ok":
+                    raw_answer = getattr(decision, "answer", None)
+                    if isinstance(raw_answer, Mapping):
+                        if "candidate_quality" in raw_answer:
+                            target = raw_answer["candidate_quality"]
+                        elif (
+                            isinstance(raw_answer.get("answers"), Mapping)
+                            and "candidate_quality" in raw_answer["answers"]
+                        ):
+                            target = raw_answer["answers"]["candidate_quality"]
+                        else:
+                            target = raw_answer
+                    else:
+                        target = raw_answer
+                    normalized_score = _extract_jev_normalized_score(target)
+                    if normalized_score is not None:
+                        in_tok = int(getattr(decision, "input_tokens", 0) or 0)
+                        out_tok = int(getattr(decision, "output_tokens", 0) or 0)
+                        cost_est = getattr(decision, "cost_usd_est", None)
+                        if (
+                            isinstance(cost_est, (int, float))
+                            and not isinstance(cost_est, bool)
+                            and math.isfinite(float(cost_est))
+                        ):
+                            est_cost = float(cost_est)
+                        else:
+                            est_cost = estimate_hosted_jev_cost_usd(in_tok, out_tok)
+                        meta["jev_model"] = str(
+                            getattr(decision, "answered_model", None) or HOSTED_JEV_MODEL_ID
+                        )
+                        call_id = getattr(decision, "call_id", None)
+                        if call_id is not None:
+                            meta["jev_call_id"] = str(call_id)
                         meta["jev_estimated_cost_usd"] = est_cost
-                        return _clamp_unit(raw_score), "jev_live", meta
+                        return normalized_score, "jev_live", meta
         except Exception as exc:
             meta["jev_live_error"] = f"{type(exc).__name__}: {exc}"
     return (
@@ -750,6 +881,16 @@ def _score_jev(
         ),
         "deterministic_fallback",
         meta,
+    )
+
+
+def _is_eligible_checkpoint(cp: VerificationCheckpoint) -> bool:
+    """Return True only when a checkpoint has non-empty, AST-valid, non-error code."""
+    return (
+        isinstance(cp.code, str)
+        and bool(cp.code.strip())
+        and cp.ast_valid is True
+        and not cp.details.get("step_error")
     )
 
 
@@ -825,6 +966,14 @@ def evaluate_checkpoint(
         "components": components,
         "weights": dict(weights),
     }
+    if step_output.error:
+        details["step_error"] = str(step_output.error)
+    details["eligible"] = (
+        isinstance(code, str)
+        and bool(code.strip())
+        and ast_valid is True
+        and not details.get("step_error")
+    )
     if jev_meta:
         details.update(jev_meta)
 
@@ -924,8 +1073,10 @@ class _MutableBranchState:
         "spec",
         "status",
         "steps_executed",
+        "steps_failed",
         "checkpoints",
         "cost_usd",
+        "failed_cost_usd",
         "tokens_in",
         "tokens_out",
         "pruned_at_step",
@@ -939,8 +1090,10 @@ class _MutableBranchState:
         self.spec = spec
         self.status = "active"
         self.steps_executed = 0
+        self.steps_failed = 0
         self.checkpoints: list[VerificationCheckpoint] = []
         self.cost_usd = 0.0
+        self.failed_cost_usd = 0.0
         self.tokens_in = 0
         self.tokens_out = 0
         self.pruned_at_step: int | None = None
@@ -961,13 +1114,13 @@ class _MutableBranchState:
 
     @property
     def best_checkpoint(self) -> VerificationCheckpoint | None:
-        if not self.checkpoints:
+        eligible = [cp for cp in self.checkpoints if _is_eligible_checkpoint(cp)]
+        if not eligible:
             return None
         return max(
-            self.checkpoints,
+            eligible,
             key=lambda cp: (
                 cp.composite_score,
-                1 if cp.ast_valid else 0,
                 1 if cp.ruff_clean else 0,
                 cp.step_index,
             ),
@@ -992,6 +1145,8 @@ class _MutableBranchState:
             prune_e_value=self.prune_e_value,
             retries_429=self.retries_429,
             error=self.error,
+            steps_failed=self.steps_failed,
+            failed_cost_usd=round(self.failed_cost_usd, 10),
         )
 
 
@@ -1050,9 +1205,11 @@ def _execute_branch_step_with_runner(
 
         if budget_ledger is not None and handle is not None:
             budget_ledger.commit(handle.reservation_id, actual_usd=step_out.cost_usd)
+        if step_out.error:
+            return step_out, "failed", retries, step_out.error
         with ctrl_lock:
             controller.on_success()
-        return step_out, None, retries, step_out.error
+        return step_out, None, retries, None
 
 
 def _execute_step_with_hyper_squad(
@@ -1121,19 +1278,48 @@ def _execute_step_with_hyper_squad(
         bid = state.spec.branch_id
         handle = reserved.get(bid)
         if not receipt.ok:
-            if budget_ledger is not None and handle is not None:
-                budget_ledger.rollback(
-                    handle.reservation_id,
-                    reason=receipt.error or "hyper_squad_receipt_failed",
+            incurred = (
+                receipt.estimated_cost_usd > 0.0
+                or receipt.tokens_in > 0
+                or receipt.tokens_out > 0
+            )
+            err_msg = receipt.error or "hyper_squad_receipt_failed"
+            if incurred:
+                if budget_ledger is not None and handle is not None:
+                    budget_ledger.commit(
+                        handle.reservation_id,
+                        actual_usd=receipt.estimated_cost_usd,
+                    )
+                failed_out = BranchStepOutput(
+                    branch_id=bid,
+                    step_index=step_index,
+                    code="",
+                    patch_diff="",
+                    tokens_in=receipt.tokens_in,
+                    tokens_out=receipt.tokens_out,
+                    cost_usd=receipt.estimated_cost_usd,
+                    error=err_msg,
+                    metadata={"mind_id": receipt.mind_id, "cartridge_id": receipt.cartridge_id},
                 )
-            results[bid] = (None, "failed", receipt.retries_used, receipt.error)
+                results[bid] = (failed_out, "failed", receipt.retries_used, err_msg)
+            else:
+                if budget_ledger is not None and handle is not None:
+                    budget_ledger.rollback(
+                        handle.reservation_id,
+                        reason=err_msg,
+                    )
+                results[bid] = (None, "failed", receipt.retries_used, receipt.error)
             continue
 
         code = ""
         patch_diff = ""
+        output_error: str | None = None
         if isinstance(receipt.output, Mapping):
             code = str(receipt.output.get("code") or "")
             patch_diff = str(receipt.output.get("patch_diff") or "")
+            raw_out_err = receipt.output.get("error")
+            if raw_out_err:
+                output_error = str(raw_out_err)
         elif isinstance(receipt.output, str):
             code = receipt.output
 
@@ -1145,10 +1331,14 @@ def _execute_step_with_hyper_squad(
             tokens_in=receipt.tokens_in,
             tokens_out=receipt.tokens_out,
             cost_usd=receipt.estimated_cost_usd,
+            error=output_error,
             metadata={"mind_id": receipt.mind_id, "cartridge_id": receipt.cartridge_id},
         )
         if budget_ledger is not None and handle is not None:
             budget_ledger.commit(handle.reservation_id, actual_usd=step_out.cost_usd)
+        if output_error is not None:
+            results[bid] = (step_out, "failed", receipt.retries_used, output_error)
+            continue
         controller.on_success()
         results[bid] = (step_out, None, receipt.retries_used, None)
 
@@ -1156,7 +1346,7 @@ def _execute_step_with_hyper_squad(
 
 
 def _select_leader(states: Sequence[_MutableBranchState]) -> _MutableBranchState | None:
-    candidates = [s for s in states if s.checkpoints]
+    candidates = [s for s in states if s.best_checkpoint is not None]
     if not candidates:
         return None
     non_pruned = [s for s in candidates if s.status != "pruned"]
@@ -1168,24 +1358,21 @@ def _select_leader(states: Sequence[_MutableBranchState]) -> _MutableBranchState
 
 
 def _select_final_winner(states: Sequence[_MutableBranchState]) -> _MutableBranchState | None:
-    candidates = [s for s in states if s.checkpoints]
+    candidates = [s for s in states if s.best_checkpoint is not None]
     if not candidates:
         return None
-    non_pruned = [s for s in candidates if s.status != "pruned"]
-    pool = non_pruned if non_pruned else candidates
 
-    def _rank(s: _MutableBranchState) -> tuple[float, int, int, float, str]:
+    def _rank(s: _MutableBranchState) -> tuple[float, int, float, str]:
         best = s.best_checkpoint
         assert best is not None
         return (
             -best.composite_score,
-            0 if best.ast_valid else 1,
             0 if best.ruff_clean else 1,
             -s.mean_score,
             s.spec.branch_id,
         )
 
-    return min(pool, key=_rank)
+    return min(candidates, key=_rank)
 
 
 def run_tot_evalue_coding_race(
@@ -1316,17 +1503,23 @@ def run_tot_evalue_coding_race(
             total_retries_429 += retries
             state.retries_429 += retries
 
-            if failure_status is not None or step_out is None:
+            if step_out is None:
                 state.status = failure_status or "failed"
                 state.error = err
                 continue
 
+            step_cost = float(step_out.cost_usd)
             state.steps_executed += 1
-            state.cost_usd += float(step_out.cost_usd)
+            state.cost_usd += step_cost
             state.tokens_in += int(step_out.tokens_in)
             state.tokens_out += int(step_out.tokens_out)
-            if step_out.error is not None:
-                state.error = step_out.error
+
+            if step_out.error or failure_status == "failed":
+                state.steps_failed += 1
+                state.failed_cost_usd += step_cost
+                state.status = failure_status or "failed"
+                state.error = step_out.error or err
+                continue
 
             cp = evaluate_checkpoint(
                 step_out.code,
@@ -1362,6 +1555,11 @@ def run_tot_evalue_coding_race(
                 }
             )
             if step_index >= cfg.min_steps_before_prune:
+                # Note: each pairwise e-value threshold guarantees P(exists t >= 1:
+                # E_t(a, b) >= prune_threshold) <= 1 / prune_threshold only for a
+                # single fixed ordered pair (a, b) under the conditional null
+                # H_0: E[d_t | F_{t-1}] <= 0. Race-wide FWER across K*(K-1) pairs
+                # and adaptive leader selection requires multiplicity adjustment.
                 for state in states:
                     if state.spec.branch_id == leader.spec.branch_id:
                         continue

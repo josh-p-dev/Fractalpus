@@ -3,7 +3,7 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-neon-xhigh",
+    "l0": "gemini-4-carbon-high",
     "l1": "gemini-4-neon-high",
     "l2": "gemini-4-neon-medium",
     "l3": "gemini-helium-high",
@@ -66,12 +66,12 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 75,
-    "red_steps": 100,
-    "yellow_turns": 15,
-    "red_turns": 20,
-    "yellow_context_pct": 0.25,
-    "red_context_pct": 0.4,
+    "yellow_steps": 450,
+    "red_steps": 600,
+    "yellow_turns": 60,
+    "red_turns": 75,
+    "yellow_context_pct": 0.45,
+    "red_context_pct": 0.65,
     "context_window_tokens": 1000000,
     "yellow_transcript_mb": 1.0,
     "red_transcript_mb": 2.5,
@@ -83,20 +83,22 @@
     "max_current_chars": 4096,
     "by_level": {
       "L0": {
-        "yellow_turns": 50,
-        "red_turns": 60
+        "yellow_turns": 120,
+        "red_turns": 150,
+        "yellow_steps": 700,
+        "red_steps": 900
       },
       "L1": {
-        "yellow_turns": 15,
-        "red_turns": 20
+        "yellow_turns": 60,
+        "red_turns": 75
       },
       "L2": {
-        "yellow_turns": 15,
-        "red_turns": 20
+        "yellow_turns": 60,
+        "red_turns": 75
       },
       "L3": {
-        "yellow_turns": 15,
-        "red_turns": 20
+        "yellow_turns": 60,
+        "red_turns": 75
       }
     }
   },
@@ -146,7 +148,7 @@
     },
     "enforce_topology_hook": true,
     "forbid_direct_code_edits_at": ["L0", "L1"],
-    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"],
+    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md", "**/implementation_plan.md", "**/walkthrough.md"],
     "max_parallel_l1": null,
     "max_parallel_l2_per_l1": null,
     "max_workers_per_l2": null,

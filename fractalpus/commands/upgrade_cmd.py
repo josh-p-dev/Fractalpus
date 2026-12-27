@@ -578,8 +578,8 @@ def _should_check_monotonic_guard(
     repo_dir: Path,
     plugins_dir: Path,
 ) -> bool:
-    _ = (args, repo_dir, plugins_dir)
-    return True
+    _ = (args, plugins_dir)
+    return (repo_dir / ".git").exists()
 
 
 def _run_monotonic_guard(
@@ -896,6 +896,27 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         effective_args.from_github = True
         effective_args.latest = False
 
+    if (
+        should_refresh
+        and not (repo_dir / ".git").exists()
+        and not bool(getattr(effective_args, "exact_tag", False))
+        and not resolved_latest_sha
+    ):
+        resolve_ref_fn = getattr(cli, "_resolve_github_ref", None)
+        if callable(resolve_ref_fn):
+            repo_slug = str(
+                getattr(effective_args, "github_repo", None)
+                or getattr(cli, "DEFAULT_GITHUB_REPO", "josh-p-dev/Fractalpus")
+            ).strip()
+            try:
+                ref_info = resolve_ref_fn(repo_slug, target_ref)
+                if isinstance(ref_info, dict) and ref_info.get("ok"):
+                    cand_sha = str(ref_info.get("commit_sha") or "").strip()
+                    if _is_valid_commit_sha(cand_sha):
+                        resolved_latest_sha = cand_sha
+            except Exception:
+                pass
+
     guard: dict[str, Any] | None = None
     if should_refresh and _should_check_monotonic_guard(effective_args, repo_dir, plugins_dir):
         guard = _run_monotonic_guard(
@@ -905,6 +926,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             exact_tag=bool(getattr(effective_args, "exact_tag", False)),
             target_sha=resolved_latest_sha,
         )
+        is_downgrade_blocked = False
         if not guard.get("allow_github_overwrite", True) and guard.get("recommended_action") == "chain_local_main":
             activated_sha = str(guard.get("activated_commit_sha") or "").strip()
             if _is_local_head_at_or_ahead(repo_dir, activated_sha):
@@ -941,6 +963,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     resolved_home=resolved_home,
                     guard=guard,
                 )
+            is_downgrade_blocked = True
             guard = dict(guard)
             guard["recommended_action"] = "metadata_sync_only"
             guard["reason"] = (
@@ -948,7 +971,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 f"activated commit {activated_sha or '<missing>'}; metadata sync only."
             )
 
-        if not guard.get("allow_github_overwrite", True) and guard.get("recommended_action") == "metadata_sync_only":
+        force_equal_sha = (
+            guard.get("recommended_action") == "metadata_sync_only"
+            and bool(getattr(effective_args, "force", False))
+            and not is_downgrade_blocked
+        )
+        if (
+            not guard.get("allow_github_overwrite", True)
+            and guard.get("recommended_action") == "metadata_sync_only"
+            and not force_equal_sha
+        ):
             sync_result: dict[str, Any] = {
                 "ok": True,
                 "rc": 0,
@@ -978,7 +1010,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     print(_format_live_release_gate_line(sync_result["live_release_gate"]))
             return rc
 
-        if not guard.get("allow_github_overwrite", True):
+        if not guard.get("allow_github_overwrite", True) and not force_equal_sha:
             action = str(guard.get("recommended_action") or "block_unverified")
             reason = str(guard.get("reason") or "blocked by monotonic guard")
             blocked_result: dict[str, Any] = {

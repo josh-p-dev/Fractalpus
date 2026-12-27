@@ -2291,3 +2291,114 @@ def test_text_mode_github_activation_does_not_leak_local_main_sha_without_lockfi
     assert receipt["activated_commit_sha"] == ""
     assert receipt["activated_commit_sha"] != local_main_sha
 
+
+def test_non_git_downstream_from_github_sequence_and_force_reinstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Non-git downstream repos skip local-git monotonic guard across initial, equal-SHA, --force, and new-SHA runs."""
+    import fractalpus.upgrade_cells as upgrade_cells
+    from fractalpus.commands import upgrade_cmd
+
+    repo = tmp_path / "downstream_non_git"
+    repo.mkdir(parents=True)
+    plugins_dir = tmp_path / "plugins"
+    home_dir = tmp_path / "home"
+    _write_plugin_manifest(plugins_dir, "4.1.0")
+    assert not (repo / ".git").exists()
+
+    monkeypatch.setattr(
+        upgrade_cells,
+        "probe_all_local_pythons",
+        lambda **_kw: {
+            sys.executable: {
+                "interpreter": sys.executable,
+                "ok": True,
+                "version": "4.1.0",
+                "package_location": "/fake/site-packages/fractalpus/__init__.py",
+                "is_site_packages": True,
+                "error": "",
+            }
+        },
+    )
+
+    current_sha = {"value": "a" * 40}
+    seen_force: list[bool] = []
+    seen_shas: list[str] = []
+
+    class _FakeCli:
+        DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+
+        @staticmethod
+        def _resolve_github_ref(_repo_slug: str, _ref: str, timeout: int = 10) -> dict[str, Any]:
+            _ = timeout
+            return {"ok": True, "commit_sha": current_sha["value"]}
+
+        @staticmethod
+        def cmd_upgrade(ns: argparse.Namespace) -> int:
+            sha = current_sha["value"]
+            force_flag = bool(getattr(ns, "force", False))
+            force_reinstall = force_flag or (sha not in seen_shas)
+            seen_shas.append(sha)
+            seen_force.append(force_reinstall)
+            print(
+                json.dumps(
+                    {
+                        "status": "upgraded",
+                        "installed_version": "4.1.0",
+                        "pip": {"force_reinstall": force_reinstall},
+                        "plugin_refresh": {"ok": True},
+                    }
+                )
+            )
+            return 0
+
+        @staticmethod
+        def get_plugin_version() -> str:
+            return "4.1.0"
+
+    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
+
+    def _run_step(*, force: bool = False) -> dict[str, Any]:
+        ns = argparse.Namespace(
+            repo=str(repo),
+            repo_root=str(repo),
+            plugins_dir=str(plugins_dir),
+            home_dir=str(home_dir),
+            from_github=True,
+            auto_upgrade=False,
+            latest=False,
+            local_main=False,
+            ref="main",
+            force=force,
+            exact_tag=False,
+            verify_live_release=False,
+            dry_run=False,
+            check=False,
+            json=True,
+            skip_cul_binaries=True,
+            skip_native_binaries=True,
+            no_smartscripts=True,
+        )
+        rc = upgrade_cmd.cmd_upgrade(ns)
+        out = capsys.readouterr().out
+        assert rc == 0, out
+        return json.loads(out)
+
+    p1 = _run_step(force=False)
+    assert p1["pip"]["force_reinstall"] is True
+    receipt1 = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
+    assert receipt1 is not None and receipt1["activated_commit_sha"] == "a" * 40
+
+    p2 = _run_step(force=False)
+    assert p2["pip"]["force_reinstall"] is False
+
+    p3 = _run_step(force=True)
+    assert p3["pip"]["force_reinstall"] is True
+
+    current_sha["value"] = "b" * 40
+    p4 = _run_step(force=False)
+    assert p4["pip"]["force_reinstall"] is True
+    receipt4 = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
+    assert receipt4 is not None and receipt4["activated_commit_sha"] == "b" * 40
+    assert seen_force == [True, False, True, True]
+

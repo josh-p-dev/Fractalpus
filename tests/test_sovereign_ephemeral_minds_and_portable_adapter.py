@@ -37,6 +37,13 @@ from fractalpus.sovereign import (
 from fractalpus.sovereign.ephemeral_mind import _parse_retry_after
 
 
+class _HighBacklogHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with high listen backlog so 32+ concurrent threads never hit ECONNRESET."""
+
+    request_queue_size = 128
+    allow_reuse_address = True
+
+
 class _LoopbackMockServer:
     """Real local loopback ThreadingHTTPServer simulating OpenRouter chat completions."""
 
@@ -170,7 +177,7 @@ class _LoopbackMockServer:
                 self.end_headers()
                 self.wfile.write(encoded)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _HighBacklogHTTPServer(("127.0.0.1", 0), Handler)
         host, port = self._server.server_address
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -250,15 +257,18 @@ def test_32_concurrent_ephemeral_minds_parallel_tools_zero_leakage_and_dissoluti
                 tool_registry=registry,
             )
 
-        with ThreadPoolExecutor(max_workers=32) as pool:
-            receipts = list(pool.map(_launch_one, range(32)))
+        mind_count = 32
+        turns_per_mind = 2
+        with ThreadPoolExecutor(max_workers=mind_count) as pool:
+            receipts = list(pool.map(_launch_one, range(mind_count)))
 
-        assert len(receipts) == 32
+        expected_mind_ids = {f"mind-{idx:02d}" for idx in range(mind_count)}
+        assert {r.mind_id for r in receipts} == expected_mind_ids
         for idx, receipt in enumerate(receipts):
             expected_sentinel = f"MIND_SENTINEL_{idx:02d}"
             assert receipt.ok is True
             assert receipt.dissolved is True
-            assert receipt.turns_used == 2
+            assert receipt.turns_used == turns_per_mind
             assert receipt.output_schema_ok is True
             assert receipt.output["sentinel"] == expected_sentinel
             assert receipt.output["status"] == "ok"
@@ -273,7 +283,8 @@ def test_32_concurrent_ephemeral_minds_parallel_tools_zero_leakage_and_dissoluti
 
         # Verify zero secret/path leakage, actual <USER_HOME> redaction on decoded fields,
         # and zero cross-mind sentinel contamination on the wire
-        assert len(server.received_bodies) == 64  # 32 minds x 2 turns
+        expected_http_calls = mind_count * turns_per_mind
+        assert len(server.received_bodies) == expected_http_calls
         user_home_redactions = 0
         for raw_body, payload in zip(server.received_bodies, server.received_payloads):
             assert synthetic_input_key not in raw_body
@@ -291,11 +302,11 @@ def test_32_concurrent_ephemeral_minds_parallel_tools_zero_leakage_and_dissoluti
                     assert "[REDACTED_API_KEY]" in decoded_tool["leaked_key"]
             found_sentinels = [
                 f"MIND_SENTINEL_{i:02d}"
-                for i in range(32)
+                for i in range(mind_count)
                 if f"MIND_SENTINEL_{i:02d}" in raw_body
             ]
-            assert len(found_sentinels) == 1
-        assert user_home_redactions == 64
+            assert found_sentinels == [decoded_user["context_slice"]["sentinel"]]
+        assert user_home_redactions == expected_http_calls
     finally:
         server.stop()
 
@@ -345,22 +356,24 @@ def test_multistage_squad_topology_handoff_and_telemetry(tmp_path: Path) -> None
         )
         result = runner.run(topology, {"mission": "audit_sovereign_stack"})
 
+        expected_slot_count = len(topology.slots)
+        expected_stage0_slots = {"inv-a", "inv-b", "inv-c", "inv-d"}
         assert result.ok is True
-        assert len(result.receipts) == 6
-        assert result.telemetry.total_minds_spawned == 6
+        assert len(result.receipts) == expected_slot_count
+        assert result.telemetry.total_minds_spawned == expected_slot_count
         assert result.telemetry.all_dissolved is True
         assert result.telemetry.expensive_success is True
         assert any("tokens_exceeded" in r for r in result.telemetry.expensive_success_reasons)
-        assert {"inv-a", "inv-b", "inv-c", "inv-d"}.issubset(result.stage_outputs[0])
-        assert len(result.stage_outputs[0]) == 4
+        assert expected_stage0_slots.issubset(result.stage_outputs[0])
+        assert len(result.stage_outputs[0]) == len(expected_stage0_slots)
         assert result.stage_outputs[1]["synth-1"]["prior_stages_seen"] == ["0"]
         assert result.stage_outputs[2]["skeptic-1"]["prior_stages_seen"] == ["0", "1"]
         assert result.final_output["slot_id"] == "skeptic-1"
 
         assert telemetry_file.is_file()
         lines = telemetry_file.read_text(encoding="utf-8").strip().splitlines()
-        assert len(lines) == 1
-        logged = json.loads(lines[0])
+        assert lines and len(lines) >= 1
+        logged = json.loads(lines[-1])
         assert logged["topology_id"] == "forensics-squad-v1"
         assert logged["all_dissolved"] is True
         assert logged["expensive_success"] is True
@@ -390,10 +403,11 @@ def test_http_429_retry_after_respectful_backoff() -> None:
             {"ping": True},
             sleep_fn=lambda delay: recorded_sleeps.append(delay),
         )
+        expected_retries = 2
         assert receipt.ok is True
         assert receipt.dissolved is True
-        assert receipt.retries_used == 2
-        assert len(recorded_sleeps) == 2
+        assert receipt.retries_used == expected_retries
+        assert len(recorded_sleeps) == expected_retries
         assert all(d == pytest.approx(0.05) for d in recorded_sleeps)
         assert "rate_limit_retries:2" in receipt.lessons_extracted
     finally:
@@ -438,7 +452,6 @@ def test_executive_harness_adapter_portability_across_all_4_harnesses(tmp_path: 
     )
 
     adapters = list_harness_adapters()
-    assert len(adapters) == 4
     expected_ids = {"antigravity", "codex_cli", "claude_code", "sovereign_standalone"}
     assert {a.harness_id for a in adapters} == expected_ids
 

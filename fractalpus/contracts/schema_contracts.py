@@ -29,6 +29,10 @@ class ContractMismatch(ValueError):
         self.receipt = receipt
 
 
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def _wire_type(t: Any, stack: tuple = ()) -> Any:
     if t in (str, int, float, bool, bytes, type(None)):
         return t.__name__
@@ -47,8 +51,11 @@ def _wire_type(t: Any, stack: tuple = ()) -> Any:
     origin = get_origin(t)
     args = get_args(t)
     if origin in (list, dict, tuple, Union, types.UnionType) and args:
-        tag = "union" if origin in (Union, types.UnionType) else origin.__name__
-        return {tag: ["..." if a is Ellipsis else _wire_type(a, stack) for a in args]}
+        members = ["..." if a is Ellipsis else _wire_type(a, stack) for a in args]
+        if origin in (Union, types.UnionType):
+            # The typing cache can reorder union arguments across processes.
+            return {"union": sorted(members, key=_canonical_json)}
+        return {origin.__name__: members}
     raise ValueError(f"unsupported wire type {t!r}")
 
 
@@ -87,9 +94,7 @@ def _snapshot(name: str, producer: str, kind: Kind, schema: Any) -> bytes:
     else:
         raise ValueError("invalid contract kind or empty schema")
     envelope = dict(version=1, name=name, producer=producer, kind=kind, schema=schema)
-    return json.dumps(
-        envelope, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode()
+    return _canonical_json(envelope).encode()
 
 
 def freeze_contract(name: str, producer: str, kind: Kind, schema: Any) -> str:

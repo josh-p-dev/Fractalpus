@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -82,6 +85,43 @@ def test_preflight(tmp_path, kind, schema, matching, drift):
     assert detail["decision_effect"]["schema_version"] == "DecisionEffectV1"
     assert detail["decision_effect"]["consumer_id"] == "ui"
     assert evaluate_decision_effect_gates(event)["operational_credit"] == 1
+
+
+def test_union_pin_is_independent_of_typing_cache_order():
+    def pin_after_warmup(members):
+        script = f"""
+from typing import List, Union
+List[Union[{members}]]
+
+from dataclasses import dataclass
+from fractalpus.contracts import freeze_contract
+
+@dataclass
+class Payload:
+    values: List[Union[str, int]]
+
+print(freeze_contract("reply.v1", "api", "dataclass", Payload))
+"""
+        return subprocess.check_output(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            text=True,
+        ).strip()
+
+    assert pin_after_warmup("str, int") == pin_after_warmup("int, str")
+
+
+def test_only_union_members_are_unordered():
+    def pin(*fields):
+        schema = make_dataclass("Payload", fields)
+        return freeze_contract("reply.v1", "api", "dataclass", schema)
+
+    pair = ("pair", tuple[str, int])
+    values = ("values", list[str | int] | bytes)
+    expected = pin(pair, values)
+    assert pin(pair, ("values", bytes | list[int | str])) == expected
+    assert pin(("pair", tuple[int, str]), values) != expected
+    assert pin(values, pair) != expected
 
 
 def test_independent_pin(tmp_path):

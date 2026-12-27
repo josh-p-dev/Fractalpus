@@ -202,10 +202,23 @@ def tool_git_diff(repo_dir: Path) -> str:
 def run_blood_s0_gate(repo_dir: Path) -> tuple[str, bool, list[str]]:
     """Run Blood S0 syntax/safety gate.
 
-    Probes ``fractalpus-native`` binary if present on PATH; otherwise runs an honest
-    deterministic Python S0 AST + secret-hygiene fallback and records the exact mode.
+    Resolves verified ``fractalpus-native`` binary via ``NativeHotPathDispatcher``
+    (fallback to ``shutil.which("fractalpus-native")``, then honest ``python_s0_fallback``).
     """
-    native_bin = shutil.which("fractalpus-native")
+    native_bin: str | None = None
+    try:
+        from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+
+        repo_root = Path(__file__).resolve().parents[2]
+        resolved = NativeHotPathDispatcher(repo_root).resolve_verified_unified_binary()
+        if resolved is not None and Path(resolved).exists():
+            native_bin = str(resolved)
+    except Exception:
+        native_bin = None
+
+    if not native_bin:
+        native_bin = shutil.which("fractalpus-native")
+
     mode = "fractalpus-native" if native_bin else "python_s0_fallback"
     issues: list[str] = []
     for py_file in sorted(repo_dir.rglob("*.py")):
@@ -363,7 +376,7 @@ def run_agent_arm(
     live: bool,
     budget_ledger: BudgetLedger,
     budget_scope: str = "stage5_crucible",
-    max_turns: int = 20,
+    max_turns: int = 25,
     inherited_tablet_path: Path | None = None,
     inherited_smartscript_name: str | None = None,
     client: OpenRouterClient | None = None,
@@ -456,14 +469,19 @@ def run_agent_arm(
 
     for step in range(1, max_turns + 1):
         tel.steps = step
-        prompt_blob = "\n\n---\n\n".join(transcript[-8:])
+        # ALWAYS pin transcript[0] (the original TASK prompt!) so the LLM never forgets the task
+        if len(transcript) > 11:
+            pinned = [transcript[0]] + transcript[-10:]
+        else:
+            pinned = list(transcript)
+        prompt_blob = "\n\n---\n\n".join(pinned)
         try:
             res = or_client.ask_text(
                 prompt_blob,
                 system=system_prompt,
                 model=DEFAULT_MODEL,
                 temperature=0.0,
-                max_tokens=2400,
+                max_tokens=4096,
                 use_cache=False,
             )
         except InsufficientBudgetError as exc:
@@ -589,6 +607,8 @@ def run_agent_arm(
         except Exception as exc:
             obs = f"ERROR executing {action}: {exc}"
 
+        if len(obs) > 3000:
+            obs = obs[:3000] + "\n... [truncated]"
         transcript.append(f"STEP {step} ACTION={action} ARGS={sorted(args.keys())}\nRESULT:\n{obs}")
 
     # If Fractalpus arm exited max_turns without calling done, still run post-turn gates once

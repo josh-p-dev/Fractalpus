@@ -216,12 +216,24 @@ def run_blind_astra_judge(
     if skip:
         return {"status": "skipped_by_flag", "winner": None, "summary": "Skipped via --skip-astra-judge"}
 
-    codex_bin = shutil.which("codex")
+    codex_bin: str | None = None
+    try:
+        from scripts.invoke_astra_portable import discover_codex_exe
+
+        discovered = discover_codex_exe()
+        if discovered:
+            codex_bin = str(discovered)
+    except Exception:
+        codex_bin = None
+
+    if not codex_bin:
+        codex_bin = shutil.which("codex")
+
     if not codex_bin:
         return {
             "status": "skipped_unavailable",
             "winner": None,
-            "summary": "codex CLI binary not available on PATH; honest skip recorded.",
+            "summary": "codex CLI binary not available; honest skip recorded.",
         }
 
     # Anonymize arm labels before sending to blind judge
@@ -248,11 +260,25 @@ def run_blind_astra_judge(
     )
     try:
         proc = subprocess.run(
-            [sys.executable, "-B", str(astra_script), "--prompt", prompt, "--timeout", "45"],
+            [
+                sys.executable,
+                "-B",
+                str(astra_script),
+                "--mode",
+                "audit",
+                "--effort",
+                "low",
+                "--codex-exe",
+                codex_bin,
+                "--prompt",
+                prompt,
+                "--timeout",
+                "90",
+            ],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=110,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
@@ -294,12 +320,16 @@ def evaluate_criteria_and_thresholds(result: dict[str, Any]) -> dict[str, Any]:
     delta_vs_bare = round(arm3_rate - arm1_rate, 4)
     delta_vs_wiped = round(arm3_rate - arm4_rate, 4)
 
-    # Composite dominance: strictly higher pass rate OR equal pass rate with <= steps/cost
+    # Composite dominance: arm3 must be non-zero (>0.0) and strictly higher pass rate OR equal pass rate with <= steps
     arm3_steps = int(arm3_w2["telemetry"]["steps"])
     arm1_steps = int(arm1_w2["telemetry"]["steps"])
     arm4_steps = int(arm4_w2["telemetry"]["steps"])
-    dominates_bare = (arm3_rate > arm1_rate) or (arm3_rate == arm1_rate and arm3_steps <= arm1_steps)
-    dominates_wiped = (arm3_rate > arm4_rate) or (arm3_rate == arm4_rate and arm3_steps <= arm4_steps)
+    dominates_bare = (arm3_rate > 0.0) and (
+        (arm3_rate > arm1_rate) or (arm3_rate == arm1_rate and arm3_steps <= arm1_steps)
+    )
+    dominates_wiped = (arm3_rate > 0.0) and (
+        (arm3_rate > arm4_rate) or (arm3_rate == arm4_rate and arm3_steps <= arm4_steps)
+    )
 
     jev_calls = int(arm2_w1["telemetry"]["jev_s1_calls"]) + int(arm3_w2["telemetry"]["jev_s1_calls"])
     jev_probs = list(arm2_w1["telemetry"]["jev_s1_probabilities"]) + list(
@@ -531,7 +561,7 @@ def run_stage5_crucible(
     *,
     live: bool = False,
     budget_usd: float = DEFAULT_BUDGET_USD,
-    max_turns: int = 20,
+    max_turns: int = 25,
     skip_astra_judge: bool = False,
 ) -> dict[str, Any]:
     """Execute the full 2-Wave, 4-Arm Stage 5 Blind Pottery Crucible."""

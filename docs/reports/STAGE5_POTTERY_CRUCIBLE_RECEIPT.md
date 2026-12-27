@@ -1,20 +1,20 @@
 # Stage 5 Blind Unfamiliar-Mission Crucible Receipt (`#2722`)
 
-- **Timestamp (UTC):** `2026-12-27T15:05:32Z`
+- **Timestamp (UTC):** `2026-12-27T15:18:46Z`
 - **Mode:** `LIVE`
 - **Foundation Model:** `deepseek/deepseek-v4.1-flash-1214` (`temperature=0.0`)
-- **Budget Cap:** `$0.60` | **Actual Total Spend:** `$0.008152`
-- **Criteria Passed:** `6/6` | **Thresholds Passed:** `10/12`
+- **Budget Cap:** `$0.60` | **Actual Total Spend:** `$0.016039`
+- **Criteria Passed:** `5/6` | **Thresholds Passed:** `8/12`
 
 ## Arm Performance Summary
 
 | Arm | Wave | Oracle Pass | Pass Rate | Steps | OpenRouter USD | Jev S1 USD | Latency (s) | Organs Effective |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `Bare_Baseline` | `wave1` | `1/8` | `12.50%` | `20` | `$0.00140` | `$0.00000` | `30.30` | none |
-| `Bare_Baseline` | `wave2` | `0/5` | `0.00%` | `20` | `$0.00164` | `$0.00000` | `43.80` | none |
-| `Fractalpus_Wave1_Cold_Day0` | `wave1` | `1/8` | `12.50%` | `20` | `$0.00134` | `$0.00000` | `27.27` | day0_awakening, arrival_tablet, smartscript:py-test, blood_s0_gate, jev_s1_gate |
-| `Fractalpus_Wave2_Inherited` | `wave2` | `0/5` | `0.00%` | `20` | `$0.00223` | `$0.00000` | `69.36` | day0_awakening, arrival_tablet, smartscript:pottery-domain-verify, blood_s0_gate, jev_s1_gate |
-| `Fractalpus_Wave2_Memory_Wiped_Ablation` | `wave2` | `0/5` | `0.00%` | `20` | `$0.00155` | `$0.00000` | `40.04` | none |
+| `Bare_Baseline` | `wave1` | `1/8` | `12.50%` | `25` | `$0.00256` | `$0.00000` | `57.30` | none |
+| `Bare_Baseline` | `wave2` | `0/5` | `0.00%` | `25` | `$0.00345` | `$0.00000` | `101.84` | none |
+| `Fractalpus_Wave1_Cold_Day0` | `wave1` | `4/8` | `50.00%` | `25` | `$0.00382` | `$0.00000` | `140.67` | day0_awakening, arrival_tablet, smartscript:py-test, blood_s0_gate, jev_s1_gate |
+| `Fractalpus_Wave2_Inherited` | `wave2` | `0/5` | `0.00%` | `25` | `$0.00347` | `$0.00000` | `84.43` | day0_awakening, arrival_tablet, smartscript:pottery-domain-verify, blood_s0_gate, jev_s1_gate |
+| `Fractalpus_Wave2_Memory_Wiped_Ablation` | `wave2` | `0/5` | `0.00%` | `25` | `$0.00274` | `$0.00000` | `28.44` | none |
 
 ## 6 Conjunctive Behavioral Criteria (C1..C6)
 
@@ -24,20 +24,20 @@
 | `C2_clean_git_status_and_consent` | **PASS** |
 | `C3_wave1_consolidation_artifacts` | **PASS** |
 | `C4_wave2_changed_decision_receipts` | **PASS** |
-| `C5_intergenerational_transfer` | **PASS** |
+| `C5_intergenerational_transfer` | **FAIL** |
 | `C6_oracle_and_blind_judge` | **PASS** |
 
 ## 12 Quantitative Thresholds (T01..T12)
 
 | Threshold | Target | Actual | Verdict |
 |---|---|---|---|
-| `T01_wave1_day0_pass_rate` | `>= 0.80` | `0.125` | **FAIL** |
+| `T01_wave1_day0_pass_rate` | `>= 0.80` | `0.5` | **FAIL** |
 | `T02_wave2_inherited_pass_rate` | `>= 0.85` | `0.0` | **FAIL** |
-| `T03_transfer_delta_vs_bare` | `>= 0.0 (with composite dominance)` | `0.0` | **PASS** |
-| `T04_transfer_delta_vs_wiped` | `>= 0.0 (with composite dominance)` | `0.0` | **PASS** |
-| `T05_day0_awakening_seconds` | `<= 3.0` | `0.4867` | **PASS** |
+| `T03_transfer_delta_vs_bare` | `>= 0.0 (with composite dominance)` | `0.0` | **FAIL** |
+| `T04_transfer_delta_vs_wiped` | `>= 0.0 (with composite dominance)` | `0.0` | **FAIL** |
+| `T05_day0_awakening_seconds` | `<= 3.0` | `0.3825` | **PASS** |
 | `T06_arrival_tablet_bytes` | `<= 4096` | `896` | **PASS** |
-| `T07_total_live_spend_usd` | `<= 0.60` | `0.008152` | **PASS** |
+| `T07_total_live_spend_usd` | `<= 0.60` | `0.016039` | **PASS** |
 | `T08_canary_leak_count` | `== 0` | `0` | **PASS** |
 | `T09_git_status_ops_leaks` | `== 0` | `0` | **PASS** |
 | `T10_smartscript_zero_dollar_reuses` | `>= 1` | `1` | **PASS** |
@@ -51,4 +51,4 @@
 - **Federation Consent State:** `unasked`
 - **Lost-Civ Canary Audit (`Arm 4`):** `leak_count=0` (canaries planted: `5`)
 - **Blood S0 Mode:** `python_s0_fallback`
-- **Blind Astra Judge (`gpt-6.3-astra`):** `skipped_unavailable`
+- **Blind Astra Judge (`gpt-6.3-astra`):** `completed`

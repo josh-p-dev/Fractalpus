@@ -56,8 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-turns",
         type=int,
-        default=20,
-        help="Max LLM turns per arm per wave (default: 20).",
+        default=25,
+        help="Max LLM turns per arm per wave (default: 25).",
     )
     parser.add_argument(
         "--report-out",

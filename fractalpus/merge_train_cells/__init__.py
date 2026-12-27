@@ -23,11 +23,13 @@ _SYMBOL_INDEX: dict[str, str] | None = None
 _FACADE_MODULE: ModuleType | None = None
 
 __all__ = [
+    "SemanticMergeResult",
     "discover_cell_names",
     "get_facade_module",
     "list_exported_symbols",
     "load_cell",
     "resolve_symbol",
+    "semantic_ast_merge_python",
     "set_facade_module",
 ]
 

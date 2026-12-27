@@ -5,12 +5,17 @@ from typing import Any, Sequence
 
 
 def _format_human_summary(receipt: dict[str, Any]) -> str:
+    sem_res_count = len(receipt.get("semantic_resolutions") or [])
+    jev_drift = receipt.get("jev_drift_result")
+    jev_drift_verdict = jev_drift.get("verdict") if isinstance(jev_drift, dict) else None
+    jev_drift_label = jev_drift_verdict if jev_drift_verdict is not None else "none"
     lines = [
         f"merge_train status={receipt['status']} base={receipt['base']} branches={receipt['branches']}",
         f"  clean={receipt['clean_branches']} culprits={receipt['culprit_branches']}",
         f"  failure_stage={receipt['failure_stage']} risk_score={receipt['risk_score']} high_risk_files={receipt['high_risk_files']}",
         f"  ast_findings={len(receipt['ast_findings'])} test_returncode={receipt['test_returncode']} bisect_steps={receipt['bisect_steps']}",
         f"  leaked_worktrees={receipt['leaked_worktrees']} leaked_refs={receipt['leaked_refs']}",
+        f"  semantic_resolutions={sem_res_count} jev_drift_verdict={jev_drift_label}",
     ]
     if receipt.get("immutable_rail_violations"):
         lines.append(f"  immutable_rail_violations={len(receipt['immutable_rail_violations'])}")
@@ -31,6 +36,12 @@ def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
         "risk_score": receipt.get("risk_score", 0),
         "high_risk_count": len(receipt.get("high_risk_files") or []),
         "ast_findings_count": len(receipt.get("ast_findings") or []),
+        "semantic_resolutions_count": len(receipt.get("semantic_resolutions") or []),
+        "jev_drift_verdict": (
+            receipt["jev_drift_result"].get("verdict")
+            if isinstance(receipt.get("jev_drift_result"), dict)
+            else None
+        ),
         "test_returncode": receipt.get("test_returncode"),
         "bisect_steps": receipt.get("bisect_steps", 0),
         "leaked_worktrees": receipt.get("leaked_worktrees", 0),

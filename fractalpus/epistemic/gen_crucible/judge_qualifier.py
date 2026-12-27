@@ -13,6 +13,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
+from pathlib import Path
 import secrets
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -82,6 +84,62 @@ def _is_real_int(value: Any) -> bool:
 
 def _is_real_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -557,6 +615,7 @@ class JudgeQualifier:
         specimens: Sequence[CalibrationSpecimen] | None = None,
         *,
         fail_closed: bool = True,
+        ops_dir: Path | str | None = None,
     ) -> QualificationReport:
         """Qualify ``judge`` against all mandatory specimens without short-circuiting."""
         if not isinstance(judge_id, str) or not judge_id.strip():
@@ -668,6 +727,27 @@ class JudgeQualifier:
             verdicts=verdicts,
             suite_digest=suite_digest,
             evaluated_utc=evaluated_utc,
+        )
+
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.gen_crucible.judge_qualifier",
+            action="qualify",
+            consumer_id="fractalpus.epistemic.gen_crucible.five_arm_runner",
+            activation_mechanism="JudgeQualifier.qualify",
+            effective=bool(report.qualified),
+            before=f"judge={judge_id}:unqualified",
+            after=f"qualified={report.qualified}:passed={report.passed_count}/{report.total_count}",
+            receipt_id=f"judge_qualify:{judge_id}:{report.suite_digest[:16]}",
+            ops_dir=ops_dir,
+            detail={
+                "judge_id": judge_id,
+                "qualified": report.qualified,
+                "passed_count": report.passed_count,
+                "total_count": report.total_count,
+                "failure_count": len(report.failures),
+                "missing_category_count": len(report.missing_categories),
+                "fail_closed": bool(fail_closed),
+            },
         )
 
         if not qualified and fail_closed:

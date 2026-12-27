@@ -119,7 +119,7 @@ Files stamped by `fractalpus init`:
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `95` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `72` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `96` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v4.1.0` from `CHANGELOG.md`):**
 >   - **`20/20` Native Blood Crates Across Windows, Linux & macOS:** Ships a prebuilt, SHA-256-verified unified `fractalpus-native` binary backed by 100% zero-Python 3-OS Blood Native CI (`PR #2560`, `#2716`)…
 >   - **Yin-Yang 4-System Cognitive Stack (`Blood S0` + `Jev 1.16 S1` + `DeepSeek V4.1-1214 S2` + `Agentic L0–L4`):** Composes deterministic Blood S0 verification, calibrated Jev `1.16.0` S1 probability gates…
@@ -132,13 +132,13 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 95 Top-Level Commands — v4.1.0)
+## 4. Native CLI Reference (All 96 Top-Level Commands — v4.1.0)
 
-Fractalpus `v4.1.0` exposes **95 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v4.1.0` exposes **96 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 95 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 96 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -256,6 +256,7 @@ Key nested v3 surfaces:
 | `fractalpus mcp` | `[args...]` | Zero-dependency Living-Organism MCP server and bridge |
 | `fractalpus memory` | `[args...]` | HippoRAG-2 bi-temporal provenance hypergraph and PPR recall |
 | `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
+| `fractalpus metabolic` | `scout\|hunt\|audit\|queue\|dossier\|ledger` | Operation Ouroboros MetabolicLedger, Jev-calibrated OpportunityEV VoI, and autopoiesis ratio CLI |
 | `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
 | `fractalpus podcast` | `probe-tts\|plan\|compile-cues\|render\|verify` | Composable Kokoro-82M GPU podcast cue compiler, renderer, and fail-closed verifier |
 | `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |

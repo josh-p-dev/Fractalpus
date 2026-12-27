@@ -166,27 +166,34 @@ def _extract_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
 
 def _scan_bucket_a_secrets(text: str, source: str) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
-    # Every match requires its literal prefix. Skip line splitting and regex
-    # work for absent families, without truncating or sampling the input.
-    rules = [rule for rule in _BUCKET_A_SECRET_RULES if rule[1] in text]
-    if not rules:
-        return []
-    for idx, line in enumerate(text.splitlines(), start=1):
-        for rule_id, prefix, pattern, msg in rules:
-            if prefix not in line:
-                continue
-            if pattern.search(line):
-                hits.append(
-                    {
-                        "category": "bucket_a_secret",
-                        "rule_id": rule_id,
-                        "severity": "BLOCK",
-                        "source": source,
-                        "line": idx,
-                        "excerpt": "[REDACTED_SECRET_MATCH]",
-                        "message": msg,
-                    }
-                )
+    seen_rule_lines: set[tuple[str, int]] | None = None
+    for rule_id, prefix, pattern, msg in _BUCKET_A_SECRET_RULES:
+        pos = text.find(prefix)
+        if pos == -1:
+            continue
+        plen = len(prefix)
+        while pos != -1:
+            if pattern.match(text, pos):
+                line_no = text.count("\n", 0, pos) + 1
+                if seen_rule_lines is None:
+                    seen_rule_lines = set()
+                key = (rule_id, line_no)
+                if key not in seen_rule_lines:
+                    seen_rule_lines.add(key)
+                    hits.append(
+                        {
+                            "category": "bucket_a_secret",
+                            "rule_id": rule_id,
+                            "severity": "BLOCK",
+                            "source": source,
+                            "line": line_no,
+                            "excerpt": "[REDACTED_SECRET_MATCH]",
+                            "message": msg,
+                        }
+                    )
+            pos = text.find(prefix, pos + plen)
+    if len(hits) > 1:
+        hits.sort(key=lambda h: h["line"])
     return hits
 
 
@@ -556,6 +563,34 @@ def run_fast_edit_reflex(
                 "findings_count": findings_count,
                 "blocked": organ_blocked,
             }
+        consumer_id = f"octopus_reflexes.fast_reflex.{organ}.consumer"
+        activation_mechanism = (
+            f"{'pre_tool_use' if pre_tool_use else 'post_tool_use'}:fractalpus.octopus_reflexes.fast_reflex"
+        )
+        if caught:
+            behavioral_delta: dict[str, Any] = {
+                "changed": True,
+                "receipt_id": f"{exec_id}:{organ}",
+                "violations_caught": violations_caught,
+                "findings_count": findings_count,
+                "blocked": organ_blocked,
+                "provenance": "live_execution",
+            }
+            if organ_blocked:
+                behavioral_delta["decision_changed"] = True
+        else:
+            behavioral_delta = {"changed": False}
+        if organ == "oss_shield":
+            measured_chars = (
+                sum(len(t) for t in contents.values())
+                + len(diff_text or "")
+                + len(command or "")
+                + sum(len(p) for p in paths)
+            )
+        elif organ == "elegance_gate":
+            measured_chars = sum(len(t) for rel, t in contents.items() if rel.endswith(".py"))
+        else:
+            measured_chars = sum(len(t) for t in contents.values()) + len(diff_text or "")
         receipt = emit_organ_receipt(
             target_ledger,
             organ=organ,
@@ -563,6 +598,10 @@ def run_fast_edit_reflex(
             elapsed_ms=report["elapsed_ms"],
             effective=caught,
             detail=detail,
+            tokens_saved_est=max(0, measured_chars // 4),
+            consumer_id=consumer_id,
+            activation_mechanism=activation_mechanism,
+            behavioral_delta=behavioral_delta,
         )
         if receipt["ok"]:
             ledger_events.extend(receipt["events"])

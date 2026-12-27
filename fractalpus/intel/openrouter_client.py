@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 from urllib import error as urllib_error
@@ -32,6 +33,7 @@ from fractalpus.budget.ledger import (
     InsufficientBudgetError,
     estimate_openrouter_cost_usd,
 )
+from fractalpus.intel.provider_router import normalize_budget_policy, select_provider_route
 
 OPENROUTER_REFERER = "https://github.com/josh-p-dev/Fractalpus"
 OPENROUTER_TITLE = "Fractalpus"
@@ -343,6 +345,11 @@ def _strip_json_fences(text: str) -> str:
     return stripped
 
 
+def normalize_daily_budget_usd(value: float | str | None) -> float | None:
+    """Normalize a daily spend budget ceiling using provider_router SSOT semantics."""
+    return normalize_budget_policy(value)["daily_budget_usd"]
+
+
 def _parse_json_response(text: str) -> Any:
     try:
         return json.loads(text)
@@ -375,6 +382,8 @@ class OpenRouterClient:
         budget_ledger: BudgetLedger | None = None,
         budget_scope: str = DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
         agent_id: str = "embedded_intel",
+        daily_budget_usd: float | str | None = None,
+        auto_provider_routing: bool | None = None,
     ) -> None:
         self._explicit_api_key = api_key
         self._secrets_path = secrets_path
@@ -393,6 +402,18 @@ class OpenRouterClient:
         self.budget_ledger = budget_ledger
         self.budget_scope = budget_scope
         self.agent_id = agent_id
+        self.daily_budget_usd: float | None = normalize_daily_budget_usd(daily_budget_usd)
+        self._auto_provider_routing_explicit: bool = auto_provider_routing is not None
+        self.auto_provider_routing: bool = (
+            bool(auto_provider_routing) if auto_provider_routing is not None else False
+        )
+        self._accounting_lock = threading.Lock()
+        self._reserved_usd: float = 0.0
+        self.total_input_tokens: int = 0
+        self.total_output_tokens: int = 0
+        self.total_spent_usd: float = 0.0
+        self.total_requests: int = 0
+        self.cache_hits: int = 0
         self._cache: IntelCache | None = (
             IntelCache(cache_path) if (self.cache_enabled and cache_path is not None) else None
         )
@@ -414,6 +435,20 @@ class OpenRouterClient:
         if self._cache is None:
             return {"enabled": False, "entries": 0, "total_hits": 0}
         return {"enabled": True, **self._cache.stats()}
+
+    def usage_summary(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of cumulative client usage and budget mode."""
+        with self._accounting_lock:
+            return {
+                "daily_budget_usd": self.daily_budget_usd,
+                "uncapped": self.daily_budget_usd is None,
+                "budget_mode": "unlimited" if self.daily_budget_usd is None else "capped",
+                "total_input_tokens": self.total_input_tokens,
+                "total_output_tokens": self.total_output_tokens,
+                "total_spent_usd": self.total_spent_usd,
+                "total_requests": self.total_requests,
+                "cache_hits": self.cache_hits,
+            }
 
     def _resolve_model(self, *, model: str | None, fast: bool, batch: bool) -> str:
         if model:
@@ -456,6 +491,129 @@ class OpenRouterClient:
         est = estimate_openrouter_cost_usd(est_in, est_out, model=model, cache_hit=False)
         return float(est or 0.0)
 
+    def _reserve_budget(
+        self,
+        est_usd: float,
+        *,
+        daily_budget_override: float | None = None,
+        use_override: bool = False,
+    ) -> tuple[float, str | None]:
+        """Atomically reserve against daily_budget_usd (if numeric) and budget_ledger."""
+        daily_limit = daily_budget_override if use_override else self.daily_budget_usd
+        reserved_daily = 0.0
+        if daily_limit is not None:
+            with self._accounting_lock:
+                spent = self.total_spent_usd
+                reserved = self._reserved_usd
+                if spent + reserved + est_usd > daily_limit:
+                    raise InsufficientBudgetError(
+                        f"daily_budget_exceeded: spent={spent:.6f} "
+                        f"reserved={reserved:.6f} "
+                        f"est={est_usd:.6f} limit={daily_limit:.6f}"
+                    )
+                self._reserved_usd += est_usd
+                reserved_daily = est_usd
+
+        reservation_id: str | None = None
+        if self.budget_ledger is not None:
+            try:
+                handle = self.budget_ledger.reserve(
+                    self.agent_id,
+                    self.budget_scope,
+                    est_usd,
+                    lease_ttl_s=max(30.0, self.timeout_seconds + 15.0),
+                )
+                reservation_id = handle.reservation_id
+            except BaseException:
+                if reserved_daily > 0.0:
+                    with self._accounting_lock:
+                        self._reserved_usd = max(0.0, self._reserved_usd - reserved_daily)
+                raise
+
+        return reserved_daily, reservation_id
+
+    def _rollback_budget(
+        self,
+        reserved_daily: float,
+        reservation_id: str | None,
+        *,
+        reason: str = "http_error",
+    ) -> None:
+        """Release a daily budget reservation and rollback any ledger lease."""
+        if reserved_daily > 0.0:
+            with self._accounting_lock:
+                self._reserved_usd = max(0.0, self._reserved_usd - reserved_daily)
+        if self.budget_ledger is not None and reservation_id is not None:
+            try:
+                self.budget_ledger.rollback(reservation_id, reason=reason)
+            except Exception:
+                pass
+
+    def _settle_budget(
+        self,
+        reserved_daily: float,
+        reservation_id: str | None,
+        *,
+        actual_usd: float,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> None:
+        """Settle a completed call into cumulative client accounting and budget_ledger."""
+        with self._accounting_lock:
+            if reserved_daily > 0.0:
+                self._reserved_usd = max(0.0, self._reserved_usd - reserved_daily)
+            self.total_requests += 1
+            self.total_input_tokens += int(input_tokens)
+            self.total_output_tokens += int(output_tokens)
+            self.total_spent_usd += float(actual_usd)
+        if self.budget_ledger is not None and reservation_id is not None:
+            self.budget_ledger.commit(reservation_id, float(actual_usd))
+
+    def _make_squad_budget_hook(
+        self,
+        *,
+        daily_budget_override: float | None = None,
+        use_override: bool = False,
+    ) -> Any:
+        """Create a shared accounting/budget bridge for HyperSquadRunner."""
+        client = self
+
+        class _SquadBudgetHook:
+            def reserve(self, est_usd: float) -> tuple[float, str | None]:
+                return client._reserve_budget(
+                    est_usd,
+                    daily_budget_override=daily_budget_override,
+                    use_override=use_override,
+                )
+
+            def rollback(
+                self,
+                token: tuple[float, str | None],
+                *,
+                reason: str = "transport_error",
+            ) -> None:
+                reserved_daily, reservation_id = token
+                client._rollback_budget(reserved_daily, reservation_id, reason=reason)
+
+            def settle(
+                self,
+                token: tuple[float, str | None],
+                *,
+                actual_usd: float,
+                input_tokens: int,
+                output_tokens: int,
+            ) -> None:
+                reserved_daily, reservation_id = token
+                client._settle_budget(
+                    reserved_daily,
+                    reservation_id,
+                    actual_usd=actual_usd,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+
+        return _SquadBudgetHook()
+
     def _execute_completion(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -482,6 +640,11 @@ class OpenRouterClient:
             payload["response_format"] = dict(response_format)
         if tools is not None:
             payload["tools"] = [dict(t) for t in tools]
+        if provider is None and self.auto_provider_routing:
+            provider = select_provider_route(
+                daily_budget_usd=self.daily_budget_usd,
+                auto_provider_routing=True,
+            )["provider"]
         if provider is not None:
             payload["provider"] = dict(provider)
         if reasoning is not None:
@@ -493,6 +656,9 @@ class OpenRouterClient:
             cache_key = self._cache.make_key(payload)
             cached = self._cache.get(cache_key)
             if cached is not None:
+                with self._accounting_lock:
+                    self.total_requests += 1
+                    self.cache_hits += 1
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 return (
                     IntelResult(
@@ -524,27 +690,25 @@ class OpenRouterClient:
                 )
             raise RuntimeError("openrouter_key_missing")
 
+        reserved_daily = 0.0
         reservation_id: str | None = None
-        if self.budget_ledger is not None:
+        if self.daily_budget_usd is not None or self.budget_ledger is not None:
             est_usd = self._estimate_preflight_usd(outbound_messages, model)
             try:
-                handle = self.budget_ledger.reserve(
-                    self.agent_id,
-                    self.budget_scope,
-                    est_usd,
-                    lease_ttl_s=max(30.0, self.timeout_seconds + 15.0),
-                )
-                reservation_id = handle.reservation_id
+                reserved_daily, reservation_id = self._reserve_budget(est_usd)
             except InsufficientBudgetError as exc:
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 if self.fail_open:
+                    err_text = str(exc)
+                    if not err_text.startswith("daily_budget_exceeded:"):
+                        err_text = f"budget_exceeded: {err_text}"
                     return (
                         IntelResult(
                             ok=False,
                             model=model,
                             latency_ms=latency_ms,
                             fallback_used=True,
-                            error=f"budget_exceeded: {exc}",
+                            error=err_text,
                         ),
                         None,
                     )
@@ -553,11 +717,7 @@ class OpenRouterClient:
         try:
             raw_resp = self._post_chat_completions(payload, api_key=api_key)
         except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError, OSError) as exc:
-            if self.budget_ledger is not None and reservation_id is not None:
-                try:
-                    self.budget_ledger.rollback(reservation_id, reason="http_error")
-                except Exception:
-                    pass
+            self._rollback_budget(reserved_daily, reservation_id, reason="http_error")
             latency_ms = (time.perf_counter() - t0) * 1000.0
             if self.fail_open:
                 return (
@@ -571,6 +731,9 @@ class OpenRouterClient:
                     None,
                 )
             raise
+        except BaseException:
+            self._rollback_budget(reserved_daily, reservation_id, reason="unexpected_error")
+            raise
 
         choices = raw_resp.get("choices") or []
         first_msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
@@ -583,8 +746,13 @@ class OpenRouterClient:
             estimate_openrouter_cost_usd(in_tok, out_tok, model=model, cache_hit=False) or 0.0
         )
 
-        if self.budget_ledger is not None and reservation_id is not None:
-            self.budget_ledger.commit(reservation_id, actual_usd)
+        self._settle_budget(
+            reserved_daily,
+            reservation_id,
+            actual_usd=actual_usd,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+        )
 
         if cache_key is not None and self._cache is not None and text:
             self._cache.put(
@@ -832,6 +1000,60 @@ class OpenRouterClient:
             error="micro_agent_max_steps_exceeded",
             tool_trace=tuple(trace),
         )
+
+    def create_hyper_squad_runner(self, **kwargs: Any) -> Any:
+        """Instantiate a HyperSquadRunner wired to this client's configuration."""
+        from fractalpus.sovereign.hyper_squad_runner import HyperSquadRunner
+
+        use_budget_override = "daily_budget_usd" in kwargs
+        budget_override = (
+            normalize_daily_budget_usd(kwargs["daily_budget_usd"])
+            if use_budget_override
+            else None
+        )
+        default_auto_routing = (
+            self.auto_provider_routing if self._auto_provider_routing_explicit else True
+        )
+        defaults: dict[str, Any] = {
+            "api_key": self._get_api_key(),
+            "endpoint": self.endpoint,
+            "model": self.default_model,
+            "daily_budget_usd": self.daily_budget_usd,
+            "auto_provider_routing": default_auto_routing,
+            "redact_egress": self.redact_egress,
+            "timeout_seconds": self.timeout_seconds,
+            "budget_hook": self._make_squad_budget_hook(
+                daily_budget_override=budget_override,
+                use_override=use_budget_override,
+            ),
+        }
+        defaults.update(kwargs)
+        return HyperSquadRunner(**defaults)
+
+    def run_hyper_squad(self, tasks: Sequence[Any], **kwargs: Any) -> Any:
+        """Run a HyperSquad sweep using a runner wired to this client's configuration."""
+        init_keys = {
+            "api_key",
+            "endpoint",
+            "model",
+            "daily_budget_usd",
+            "auto_provider_routing",
+            "redact_egress",
+            "timeout_seconds",
+            "max_retries",
+            "jev_aggregator_fn",
+            "budget_hook",
+        }
+        init_kwargs: dict[str, Any] = {}
+        run_kwargs: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if key in init_keys:
+                init_kwargs[key] = value
+            else:
+                run_kwargs[key] = value
+        runner = self.create_hyper_squad_runner(**init_kwargs)
+        result = runner.run(tasks, **run_kwargs)
+        return result
 
 
 def openrouter_pricing_info() -> dict[str, Any]:

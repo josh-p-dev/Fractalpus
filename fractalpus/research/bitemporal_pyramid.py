@@ -349,6 +349,38 @@ def refresh_pyramid(
     Returns a summary dictionary with counts, hosted Jev call receipts,
     estimated cost, and antibody links.
     """
+    from fractalpus.research import _research_decision
+
+    with _research_decision(
+        __name__, "bus_pre_dispatch", "bitemporal_pyramid.refresh_prior_art_claims",
+        write_pyramid_records_atomic,
+    ) as delta:
+        summary = _refresh_prior_art_claims(
+            sources, pyramid_path=pyramid_path, topic=topic, no_jev=no_jev,
+            budget_usd=budget_usd, graveyard_path=graveyard_path,
+            blackboard_path=blackboard_path, ledger_db_path=ledger_db_path,
+        )
+        total = summary["total_records"]
+        delta.update(
+            before=total - summary["added"] - summary["superseded"],
+            after=total,
+            added=summary["added"],
+            superseded=summary["superseded"],
+        )
+        return summary
+
+
+def _refresh_prior_art_claims(
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    pyramid_path: str | Path,
+    topic: str,
+    no_jev: bool,
+    budget_usd: float,
+    graveyard_path: str | Path | None,
+    blackboard_path: str | Path | None,
+    ledger_db_path: str | Path | None,
+) -> dict[str, Any]:
     target = Path(pyramid_path)
     records = load_pyramid_records(target)
     active_by_url: dict[str, dict[str, Any]] = {}

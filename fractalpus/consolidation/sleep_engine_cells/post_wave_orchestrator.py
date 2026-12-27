@@ -56,7 +56,7 @@ def _emit_post_wave_scorecard(
     try:
         if persist:
             scorecard, hist_path, latest_path = ws_mod.record_wave_scorecard(
-                repo_path, wave_id=wave_id, ops_dir=ops_path
+                repo_path, wave_id=wave_id, ops_dir=ops_path, emit_ledger=False
             )
             return {
                 "status": "ok",

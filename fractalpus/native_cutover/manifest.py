@@ -144,6 +144,75 @@ def _canonical_target_identity(name: str) -> str:
     return key.replace("_", "-")
 
 
+_MANIFEST_ORGAN_ID = "fractalpus.native_cutover.manifest"
+_MANIFEST_CONSUMER_ID = "native_cutover.installer_and_dispatcher_consumer"
+_MANIFEST_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/installer.py:NativeBinaryInstaller.install_from_dist"
+)
+_MANIFEST_SURFACE = "session_start"
+_MANIFEST_EVENT = "native_cutover.manifest.verified"
+
+
+def _emit_manifest_decision_effect(
+    *,
+    effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    phase: str = "session_start",
+    detail: Mapping[str, Any] | None = None,
+    crashed: bool = False,
+) -> dict[str, Any] | None:
+    if not os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
+    try:
+        from fractalpus.native_cutover.circuit_breaker import _is_ledger_suppressed
+
+        if _is_ledger_suppressed():
+            return None
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        merged_detail: dict[str, Any] = {
+            "surface": _MANIFEST_SURFACE,
+            "event": _MANIFEST_EVENT,
+        }
+        if detail:
+            for key, value in detail.items():
+                if key != "target":
+                    merged_detail[key] = value
+        return record_organ_activation(
+            _MANIFEST_ORGAN_ID,
+            phase=phase,
+            invoked=True,
+            effective=bool(effective),
+            detail=merged_detail,
+            ops_dir=None,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": _MANIFEST_ORGAN_ID,
+                "identified_consumer": _MANIFEST_CONSUMER_ID,
+                "activation_mechanism": _MANIFEST_ACTIVATION_MECHANISM,
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": _MANIFEST_ORGAN_ID,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 1 if crashed else 0,
+                "behavioral_delta": {
+                    "changed": bool(effective),
+                    "before": str(before),
+                    "after": str(after),
+                    "receipt_id": str(receipt_id),
+                },
+            },
+        )
+    except Exception:
+        return None
+
+
 def validate_oracle_target_report(
     targets_map: Mapping[str, Any],
     *,
@@ -152,8 +221,19 @@ def validate_oracle_target_report(
     e_value_threshold: float,
     resolved_target: str | None = None,
 ) -> tuple[bool, str, bool]:
+    def _finish(ok: bool, reason: str, flag: bool) -> tuple[bool, str, bool]:
+        status = "ok" if ok else reason
+        _emit_manifest_decision_effect(
+            effective=ok,
+            before=f"oracle_report_unchecked:{domain}",
+            after=f"oracle_report:{status}",
+            receipt_id=f"oracle_report:{domain}:{status}",
+            detail={"domain": domain, "ok": ok, "reason": reason},
+        )
+        return (ok, reason, flag)
+
     if not isinstance(targets_map, Mapping):
-        return (False, f"oracle_target_missing:{domain}", False)
+        return _finish(False, f"oracle_target_missing:{domain}", False)
 
     candidate_keys: list[str] = []
     for key in (domain, domain.replace("-", "_"), domain.replace("_", "-")):
@@ -172,33 +252,33 @@ def validate_oracle_target_report(
             break
 
     if raw_report is None:
-        return (False, f"oracle_target_missing:{domain}", False)
+        return _finish(False, f"oracle_target_missing:{domain}", False)
 
     if hasattr(raw_report, "to_dict") and callable(raw_report.to_dict):
         report = raw_report.to_dict()
     elif isinstance(raw_report, Mapping):
         report = raw_report
     else:
-        return (False, f"oracle_report_invalid:{domain}", False)
+        return _finish(False, f"oracle_report_invalid:{domain}", False)
 
     if not isinstance(report, Mapping):
-        return (False, f"oracle_report_invalid:{domain}", False)
+        return _finish(False, f"oracle_report_invalid:{domain}", False)
 
     # Enforce embedded target/domain identity matches the requested domain.
     raw_embedded_target = report.get("target")
     if raw_embedded_target is None:
         raw_embedded_target = report.get("domain")
     if not isinstance(raw_embedded_target, str) or not raw_embedded_target.strip():
-        return (False, f"missing_embedded_target_identity:{domain}", False)
+        return _finish(False, f"missing_embedded_target_identity:{domain}", False)
     if _canonical_target_identity(raw_embedded_target) != _canonical_target_identity(domain):
-        return (
+        return _finish(
             False,
             f"target_identity_mismatch:{domain}:{raw_embedded_target.strip()}",
             False,
         )
 
     if report.get("promoted") is not True:
-        return (False, f"oracle_not_promoted:{domain}", False)
+        return _finish(False, f"oracle_not_promoted:{domain}", False)
 
     raw_e_value = report.get("e_value")
     if (
@@ -206,9 +286,9 @@ def validate_oracle_target_report(
         or not isinstance(raw_e_value, (int, float))
         or not math.isfinite(float(raw_e_value))
     ):
-        return (False, f"oracle_invalid_e_value:{domain}", False)
+        return _finish(False, f"oracle_invalid_e_value:{domain}", False)
     if float(raw_e_value) < float(e_value_threshold):
-        return (False, f"oracle_e_value_below_threshold:{domain}", False)
+        return _finish(False, f"oracle_e_value_below_threshold:{domain}", False)
 
     raw_parity_rate = report.get("parity_rate")
     if (
@@ -216,32 +296,32 @@ def validate_oracle_target_report(
         or not isinstance(raw_parity_rate, (int, float))
         or not math.isfinite(float(raw_parity_rate))
     ):
-        return (False, f"oracle_invalid_parity_rate:{domain}", False)
+        return _finish(False, f"oracle_invalid_parity_rate:{domain}", False)
     if float(raw_parity_rate) != 1.0:
-        return (False, f"oracle_parity_below_100pct:{domain}", False)
+        return _finish(False, f"oracle_parity_below_100pct:{domain}", False)
 
     if "parity_exact_match" in report and report["parity_exact_match"] is not True:
-        return (False, f"oracle_parity_not_exact:{domain}", False)
+        return _finish(False, f"oracle_parity_not_exact:{domain}", False)
 
     has_vectors = "vectors_evaluated" in report and report["vectors_evaluated"] is not None
     has_parity_total = "parity_total" in report and report["parity_total"] is not None
     if not has_vectors and not has_parity_total:
-        return (False, f"oracle_invalid_vectors:{domain}", False)
+        return _finish(False, f"oracle_invalid_vectors:{domain}", False)
 
     raw_vectors = report.get("vectors_evaluated") if has_vectors else None
     raw_parity_total = report.get("parity_total") if has_parity_total else None
     if has_vectors and (
         isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0
     ):
-        return (False, f"oracle_invalid_vectors:{domain}", False)
+        return _finish(False, f"oracle_invalid_vectors:{domain}", False)
     if has_parity_total and (
         isinstance(raw_parity_total, bool)
         or not isinstance(raw_parity_total, int)
         or raw_parity_total <= 0
     ):
-        return (False, f"oracle_invalid_parity_total:{domain}", False)
+        return _finish(False, f"oracle_invalid_parity_total:{domain}", False)
     if has_vectors and has_parity_total and raw_vectors != raw_parity_total:
-        return (
+        return _finish(
             False,
             f"oracle_parity_count_mismatch:{domain}:vectors_vs_parity_total",
             False,
@@ -254,7 +334,7 @@ def validate_oracle_target_report(
         ("partial_coverage" in report and report["partial_coverage"] is not False)
         or report.get("limit") is not None
     ):
-        return (False, f"oracle_partial_coverage:{domain}:flagged", False)
+        return _finish(False, f"oracle_partial_coverage:{domain}:flagged", False)
 
     dom_lower = domain.strip().lower()
     min_required = MIN_EXPECTED_VECTORS.get(
@@ -271,10 +351,10 @@ def validate_oracle_target_report(
         expected = report.get(exp_key)
         if expected is not None:
             if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
-                return (False, f"oracle_invalid_{exp_key}:{domain}", False)
+                return _finish(False, f"oracle_invalid_{exp_key}:{domain}", False)
             min_required = max(min_required, expected)
     if vectors_evaluated < min_required:
-        return (
+        return _finish(
             False,
             f"oracle_partial_coverage:{domain}:{vectors_evaluated}<{min_required}",
             False,
@@ -283,7 +363,7 @@ def validate_oracle_target_report(
     has_passed_vectors = "passed_vectors" in report and report["passed_vectors"] is not None
     has_parity_passed = "parity_passed" in report and report["parity_passed"] is not None
     if not has_passed_vectors and not has_parity_passed:
-        return (False, f"oracle_missing_passed_count:{domain}", False)
+        return _finish(False, f"oracle_missing_passed_count:{domain}", False)
 
     if has_passed_vectors:
         pv = report["passed_vectors"]
@@ -293,7 +373,7 @@ def validate_oracle_target_report(
             or pv != vectors_evaluated
             or pv != parity_total
         ):
-            return (False, f"oracle_parity_count_mismatch:{domain}:passed_vectors", False)
+            return _finish(False, f"oracle_parity_count_mismatch:{domain}:passed_vectors", False)
     if has_parity_passed:
         pp = report["parity_passed"]
         if (
@@ -302,23 +382,23 @@ def validate_oracle_target_report(
             or pp != vectors_evaluated
             or pp != parity_total
         ):
-            return (False, f"oracle_parity_count_mismatch:{domain}:parity_passed", False)
+            return _finish(False, f"oracle_parity_count_mismatch:{domain}:parity_passed", False)
     if "parity_mismatches" in report and report["parity_mismatches"] is not None:
         pm = report["parity_mismatches"]
         if isinstance(pm, bool) or not isinstance(pm, int) or pm != 0:
-            return (False, f"oracle_parity_mismatches:{domain}:{pm}", False)
+            return _finish(False, f"oracle_parity_mismatches:{domain}:{pm}", False)
 
     raw_bin_sha = report.get("binary_sha256")
     if not isinstance(raw_bin_sha, str) or not raw_bin_sha.strip():
-        return (False, f"oracle_missing_binary_sha256:{domain}", True)
+        return _finish(False, f"oracle_missing_binary_sha256:{domain}", True)
     expected_sha = raw_bin_sha.strip().lower()
     actual_norm = (
         actual_sha256.strip().lower() if isinstance(actual_sha256, str) else ""
     )
     if not actual_norm or not hmac.compare_digest(expected_sha, actual_norm):
-        return (False, f"oracle_binary_sha256_mismatch:{domain}", True)
+        return _finish(False, f"oracle_binary_sha256_mismatch:{domain}", True)
 
-    return (True, "ok", False)
+    return _finish(True, "ok", False)
 
 PINNED_BLOOD_TOOLCHAIN_SHA256: dict[str, dict[str, str]] = {
     "windows-x86_64": {
@@ -847,6 +927,38 @@ def verify_binary_sha256(
     target: str | None = None,
     platform_name: str | None = None,
 ) -> BinaryVerificationResult:
+    def _finish(res: BinaryVerificationResult) -> BinaryVerificationResult:
+        if res.verified:
+            actual_prefix = (res.actual_sha256 or "")[:12]
+            _emit_manifest_decision_effect(
+                effective=True,
+                before="binary_unverified",
+                after=f"verified:{res.asset_name}",
+                receipt_id=f"sha256:{actual_prefix}",
+                detail={
+                    "subject": res.target or "",
+                    "asset_name": res.asset_name or "",
+                    "verified": True,
+                    "tampered": False,
+                    "reason": res.reason,
+                },
+            )
+        elif res.tampered:
+            _emit_manifest_decision_effect(
+                effective=False,
+                before="binary_unverified",
+                after=f"tampered:{res.reason}",
+                receipt_id=f"sha256_tamper:{res.asset_name}",
+                detail={
+                    "subject": res.target or "",
+                    "asset_name": res.asset_name or "",
+                    "verified": False,
+                    "tampered": True,
+                    "reason": res.reason,
+                },
+            )
+        return res
+
     path = Path(binary_path)
     lookup_name = asset_name if asset_name is not None else path.name
 
@@ -855,16 +967,18 @@ def verify_binary_sha256(
         try:
             lookup_name = _validate_safe_filename(asset_name)
         except ValueError as exc:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=target,
-                platform=platform_name,
-                asset_name=asset_name,
-                binary_path=str(path),
-                expected_sha256=expected_sha256,
-                actual_sha256=None,
-                reason=f"unsafe_filename: {exc}",
+            return _finish(
+                BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=target,
+                    platform=platform_name,
+                    asset_name=asset_name,
+                    binary_path=str(path),
+                    expected_sha256=expected_sha256,
+                    actual_sha256=None,
+                    reason=f"unsafe_filename: {exc}",
+                )
             )
 
     if not path.is_file():
@@ -911,16 +1025,18 @@ def verify_binary_sha256(
             try:
                 sums = parse_sha256sums(primary_path)
             except Exception as exc:
-                return BinaryVerificationResult(
-                    verified=False,
-                    tampered=True,
-                    target=resolved_target,
-                    platform=resolved_platform,
-                    asset_name=resolved_asset,
-                    binary_path=str(path),
-                    expected_sha256=None,
-                    actual_sha256=None,
-                    reason=f"invalid_sha256sums: {exc}",
+                return _finish(
+                    BinaryVerificationResult(
+                        verified=False,
+                        tampered=True,
+                        target=resolved_target,
+                        platform=resolved_platform,
+                        asset_name=resolved_asset,
+                        binary_path=str(path),
+                        expected_sha256=None,
+                        actual_sha256=None,
+                        reason=f"invalid_sha256sums: {exc}",
+                    )
                 )
             for key in candidate_keys:
                 if key in sums:
@@ -933,16 +1049,18 @@ def verify_binary_sha256(
             try:
                 fb_sums = parse_sha256sums(fb_path)
             except Exception as exc:
-                return BinaryVerificationResult(
-                    verified=False,
-                    tampered=True,
-                    target=resolved_target,
-                    platform=resolved_platform,
-                    asset_name=resolved_asset,
-                    binary_path=str(path),
-                    expected_sha256=None,
-                    actual_sha256=None,
-                    reason=f"invalid_sha256sums: {exc}",
+                return _finish(
+                    BinaryVerificationResult(
+                        verified=False,
+                        tampered=True,
+                        target=resolved_target,
+                        platform=resolved_platform,
+                        asset_name=resolved_asset,
+                        binary_path=str(path),
+                        expected_sha256=None,
+                        actual_sha256=None,
+                        reason=f"invalid_sha256sums: {exc}",
+                    )
                 )
             for key in candidate_keys:
                 if key in fb_sums:
@@ -954,7 +1072,23 @@ def verify_binary_sha256(
             try:
                 parse_sha256sums(primary_path)
             except Exception as exc:
-                return BinaryVerificationResult(
+                return _finish(
+                    BinaryVerificationResult(
+                        verified=False,
+                        tampered=True,
+                        target=resolved_target,
+                        platform=resolved_platform,
+                        asset_name=resolved_asset,
+                        binary_path=str(path),
+                        expected_sha256=None,
+                        actual_sha256=None,
+                        reason=f"invalid_sha256sums: {exc}",
+                    )
+                )
+
+        if checked_any and sums_expected is None:
+            return _finish(
+                BinaryVerificationResult(
                     verified=False,
                     tampered=True,
                     target=resolved_target,
@@ -963,36 +1097,26 @@ def verify_binary_sha256(
                     binary_path=str(path),
                     expected_sha256=None,
                     actual_sha256=None,
-                    reason=f"invalid_sha256sums: {exc}",
+                    reason=f"missing_from_sha256sums: {lookup_name}",
                 )
-
-        if checked_any and sums_expected is None:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=None,
-                actual_sha256=None,
-                reason=f"missing_from_sha256sums: {lookup_name}",
             )
 
     if manifest_path is not None:
         try:
             manifest = NativeReleaseManifest.load_json(Path(manifest_path))
         except Exception as exc:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=sums_expected,
-                actual_sha256=None,
-                reason=f"invalid_manifest: {exc}",
+            return _finish(
+                BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=sums_expected,
+                    actual_sha256=None,
+                    reason=f"invalid_manifest: {exc}",
+                )
             )
         entry = _resolve_manifest_entry(
             manifest,
@@ -1002,16 +1126,18 @@ def verify_binary_sha256(
             platform_name=resolved_platform,
         )
         if entry is None:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=sums_expected,
-                actual_sha256=None,
-                reason=f"missing_from_manifest: {lookup_name}",
+            return _finish(
+                BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=sums_expected,
+                    actual_sha256=None,
+                    reason=f"missing_from_manifest: {lookup_name}",
+                )
             )
         manifest_expected = entry.sha256
         resolved_target = resolved_target or entry.target
@@ -1021,16 +1147,18 @@ def verify_binary_sha256(
 
     if sums_expected is not None and manifest_expected is not None:
         if not hmac.compare_digest(sums_expected, manifest_expected):
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=manifest_expected,
-                actual_sha256=None,
-                reason="sums_manifest_mismatch",
+            return _finish(
+                BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=manifest_expected,
+                    actual_sha256=None,
+                    reason="sums_manifest_mismatch",
+                )
             )
 
     explicit_expected: str | None = None
@@ -1038,30 +1166,34 @@ def verify_binary_sha256(
         try:
             explicit_expected = _validate_sha256_hex(expected_sha256, context="expected_sha256")
         except ValueError as exc:
-            return BinaryVerificationResult(
+            return _finish(
+                BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=expected_sha256,
+                    actual_sha256=None,
+                    reason=f"invalid_expected_sha256: {exc}",
+                )
+            )
+
+    final_expected = explicit_expected or sums_expected or manifest_expected
+    if final_expected is None:
+        return _finish(
+            BinaryVerificationResult(
                 verified=False,
                 tampered=True,
                 target=resolved_target,
                 platform=resolved_platform,
                 asset_name=resolved_asset,
                 binary_path=str(path),
-                expected_sha256=expected_sha256,
+                expected_sha256=None,
                 actual_sha256=None,
-                reason=f"invalid_expected_sha256: {exc}",
+                reason="no_expected_sha256",
             )
-
-    final_expected = explicit_expected or sums_expected or manifest_expected
-    if final_expected is None:
-        return BinaryVerificationResult(
-            verified=False,
-            tampered=True,
-            target=resolved_target,
-            platform=resolved_platform,
-            asset_name=resolved_asset,
-            binary_path=str(path),
-            expected_sha256=None,
-            actual_sha256=None,
-            reason="no_expected_sha256",
         )
 
     if explicit_expected is not None:
@@ -1070,42 +1202,48 @@ def verify_binary_sha256(
             ("manifest", manifest_expected),
         ):
             if other is not None and not hmac.compare_digest(explicit_expected, other):
-                return BinaryVerificationResult(
-                    verified=False,
-                    tampered=True,
-                    target=resolved_target,
-                    platform=resolved_platform,
-                    asset_name=resolved_asset,
-                    binary_path=str(path),
-                    expected_sha256=explicit_expected,
-                    actual_sha256=None,
-                    reason=f"expected_{source_name}_mismatch",
+                return _finish(
+                    BinaryVerificationResult(
+                        verified=False,
+                        tampered=True,
+                        target=resolved_target,
+                        platform=resolved_platform,
+                        asset_name=resolved_asset,
+                        binary_path=str(path),
+                        expected_sha256=explicit_expected,
+                        actual_sha256=None,
+                        reason=f"expected_{source_name}_mismatch",
+                    )
                 )
 
     actual = sha256_file(path)
     if not hmac.compare_digest(actual, final_expected):
-        return BinaryVerificationResult(
-            verified=False,
-            tampered=True,
+        return _finish(
+            BinaryVerificationResult(
+                verified=False,
+                tampered=True,
+                target=resolved_target,
+                platform=resolved_platform,
+                asset_name=resolved_asset,
+                binary_path=str(path),
+                expected_sha256=final_expected,
+                actual_sha256=actual,
+                reason="sha256_mismatch",
+            )
+        )
+
+    return _finish(
+        BinaryVerificationResult(
+            verified=True,
+            tampered=False,
             target=resolved_target,
             platform=resolved_platform,
             asset_name=resolved_asset,
             binary_path=str(path),
             expected_sha256=final_expected,
             actual_sha256=actual,
-            reason="sha256_mismatch",
+            reason="ok",
         )
-
-    return BinaryVerificationResult(
-        verified=True,
-        tampered=False,
-        target=resolved_target,
-        platform=resolved_platform,
-        asset_name=resolved_asset,
-        binary_path=str(path),
-        expected_sha256=final_expected,
-        actual_sha256=actual,
-        reason="ok",
     )
 
 
@@ -1121,6 +1259,21 @@ def verify_manifest_directory(
     manifest_path = root / manifest_filename
     results: dict[str, BinaryVerificationResult] = {}
 
+    def _finish(res: dict[str, BinaryVerificationResult]) -> dict[str, BinaryVerificationResult]:
+        all_verified = bool(res) and all(item.verified for item in res.values())
+        _emit_manifest_decision_effect(
+            effective=all_verified,
+            before="manifest_dir_unverified",
+            after=f"verified:{all_verified}:entries={len(res)}",
+            receipt_id=f"manifest_dir:{len(res)}:{all_verified}",
+            detail={
+                "entry_count": len(res),
+                "all_verified": all_verified,
+                "dist_dir": root.name,
+            },
+        )
+        return res
+
     if not sums_path.is_file():
         results[sums_filename] = BinaryVerificationResult(
             verified=False,
@@ -1133,7 +1286,7 @@ def verify_manifest_directory(
             actual_sha256=None,
             reason="sha256sums_absent",
         )
-        return results
+        return _finish(results)
 
     try:
         sums = parse_sha256sums(sums_path)
@@ -1149,7 +1302,7 @@ def verify_manifest_directory(
             actual_sha256=None,
             reason=f"invalid_sha256sums: {exc}",
         )
-        return results
+        return _finish(results)
 
     manifest: NativeReleaseManifest | None = None
     if manifest_path.is_file():
@@ -1167,7 +1320,7 @@ def verify_manifest_directory(
                 actual_sha256=None,
                 reason=f"invalid_manifest: {exc}",
             )
-            return results
+            return _finish(results)
     elif require_manifest:
         results[manifest_filename] = BinaryVerificationResult(
             verified=False,
@@ -1180,7 +1333,7 @@ def verify_manifest_directory(
             actual_sha256=None,
             reason="manifest_absent",
         )
-        return results
+        return _finish(results)
 
     manifest_by_name: dict[str, PlatformBinaryEntry] = {}
     if manifest is not None:
@@ -1234,7 +1387,7 @@ def verify_manifest_directory(
             platform_name=plat,
         )
 
-    return results
+    return _finish(results)
 
 
 def check_host_abi_preflight(

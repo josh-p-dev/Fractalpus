@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .card_hints import (
+    CARD_HINTS_MAX_BYTES_ENV,
     CARD_HINTS_PATH_ENV,
     lookup_card_hint,
     prune_card_hints,
@@ -32,6 +33,7 @@ from .volume_pool import (
 )
 
 __all__ = [
+    "CARD_HINTS_MAX_BYTES_ENV",
     "CARD_HINTS_PATH_ENV",
     "CallPermit",
     "CircuitBreaker",

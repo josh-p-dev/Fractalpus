@@ -1003,6 +1003,62 @@ def verify_cul_binary(
     )
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.desktop_matrix"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _degraded_capabilities(
     plat: str,
     note: str,
@@ -1032,10 +1088,24 @@ def detect_desktop_capabilities(
     plat = sys.platform if platform_name is None else platform_name
     _require_non_empty_str(plat, "platform_name")
 
+    def _finish(caps: DesktopCapabilities) -> DesktopCapabilities:
+        _emit_cul_decision_effect(
+            action="detect_desktop_capabilities",
+            consumer_id="cul.desktop_matrix.capabilities_consumer",
+            activation_mechanism="fractalpus/cul/desktop_matrix.py:detect_desktop_capabilities",
+            before=f"platform:{plat}",
+            after=f"windows_live:{caps.windows_live},t1:{caps.tier1_isolated_hdesk}",
+            receipt_id=f"caps:{plat}:{caps.windows_live}",
+            effective=bool(caps.windows_live),
+        )
+        return caps
+
     if plat != "win32":
-        return _degraded_capabilities(
-            plat,
-            f"Non-Windows platform ({plat}): Win32 DesktopMatrix tiers unavailable.",
+        return _finish(
+            _degraded_capabilities(
+                plat,
+                f"Non-Windows platform ({plat}): Win32 DesktopMatrix tiers unavailable.",
+            )
         )
 
     resolved_cli = find_cul_binary("cul_cli", explicit_path=cul_cli_path)
@@ -1052,10 +1122,12 @@ def detect_desktop_capabilities(
             data = transport_runner(cmd)
             parsed = DesktopCapabilities.from_dict(data)
         except (CulError, OSError, ValueError, TypeError, KeyError) as exc:
-            return _degraded_capabilities(
-                plat,
-                f"Failed to probe DesktopMatrix capabilities: {exc}",
-                cul_cli_path=str(resolved_cli) if resolved_cli is not None else None,
+            return _finish(
+                _degraded_capabilities(
+                    plat,
+                    f"Failed to probe DesktopMatrix capabilities: {exc}",
+                    cul_cli_path=str(resolved_cli) if resolved_cli is not None else None,
+                )
             )
         if parsed.cul_cli_path is None:
             preserved = (
@@ -1063,22 +1135,26 @@ def detect_desktop_capabilities(
                 if resolved_cli is not None
                 else (str(cul_cli_path) if cul_cli_path is not None else None)
             )
-            return DesktopCapabilities(
-                os=parsed.os,
-                windows_live=parsed.windows_live,
-                tier1_isolated_hdesk=parsed.tier1_isolated_hdesk,
-                tier2_watchable_os_desktop=parsed.tier2_watchable_os_desktop,
-                tier3_foreground_copilot=parsed.tier3_foreground_copilot,
-                uia_available=parsed.uia_available,
-                notes=parsed.notes,
-                cul_cli_path=preserved,
+            return _finish(
+                DesktopCapabilities(
+                    os=parsed.os,
+                    windows_live=parsed.windows_live,
+                    tier1_isolated_hdesk=parsed.tier1_isolated_hdesk,
+                    tier2_watchable_os_desktop=parsed.tier2_watchable_os_desktop,
+                    tier3_foreground_copilot=parsed.tier3_foreground_copilot,
+                    uia_available=parsed.uia_available,
+                    notes=parsed.notes,
+                    cul_cli_path=preserved,
+                )
             )
-        return parsed
+        return _finish(parsed)
 
     if resolved_cli is None:
-        return _degraded_capabilities(
-            plat,
-            "cul_cli binary not found; Win32 DesktopMatrix capabilities unavailable.",
+        return _finish(
+            _degraded_capabilities(
+                plat,
+                "cul_cli binary not found; Win32 DesktopMatrix capabilities unavailable.",
+            )
         )
 
     cmd = [str(resolved_cli), "desktop-matrix", "capabilities", "--json"]
@@ -1094,43 +1170,51 @@ def detect_desktop_capabilities(
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return _degraded_capabilities(
-            plat,
-            f"Failed to execute cul_cli capability probe: {exc}",
-            cul_cli_path=str(resolved_cli),
+        return _finish(
+            _degraded_capabilities(
+                plat,
+                f"Failed to execute cul_cli capability probe: {exc}",
+                cul_cli_path=str(resolved_cli),
+            )
         )
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         suffix = f": {detail}" if detail else ""
-        return _degraded_capabilities(
-            plat,
-            f"cul_cli capabilities exited with code {proc.returncode}{suffix}",
-            cul_cli_path=str(resolved_cli),
+        return _finish(
+            _degraded_capabilities(
+                plat,
+                f"cul_cli capabilities exited with code {proc.returncode}{suffix}",
+                cul_cli_path=str(resolved_cli),
+            )
         )
 
     try:
         payload = json.loads(proc.stdout)
         parsed = DesktopCapabilities.from_dict(payload)
     except (json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-        return _degraded_capabilities(
-            plat,
-            f"Invalid JSON from cul_cli capabilities probe: {exc}",
-            cul_cli_path=str(resolved_cli),
+        return _finish(
+            _degraded_capabilities(
+                plat,
+                f"Invalid JSON from cul_cli capabilities probe: {exc}",
+                cul_cli_path=str(resolved_cli),
+            )
         )
 
     if parsed.cul_cli_path is None:
-        return DesktopCapabilities(
-            os=parsed.os,
-            windows_live=parsed.windows_live,
-            tier1_isolated_hdesk=parsed.tier1_isolated_hdesk,
-            tier2_watchable_os_desktop=parsed.tier2_watchable_os_desktop,
-            tier3_foreground_copilot=parsed.tier3_foreground_copilot,
-            uia_available=parsed.uia_available,
-            notes=parsed.notes,
-            cul_cli_path=str(resolved_cli),
+        return _finish(
+            DesktopCapabilities(
+                os=parsed.os,
+                windows_live=parsed.windows_live,
+                tier1_isolated_hdesk=parsed.tier1_isolated_hdesk,
+                tier2_watchable_os_desktop=parsed.tier2_watchable_os_desktop,
+                tier3_foreground_copilot=parsed.tier3_foreground_copilot,
+                uia_available=parsed.uia_available,
+                notes=parsed.notes,
+                cul_cli_path=str(resolved_cli),
+            )
         )
-    return parsed
+    return _finish(parsed)
 
 
 def _map_culd_error(op: str, error_text: str) -> CulError:
@@ -1398,6 +1482,15 @@ class DesktopMatrix:
         )
         if lease.desktop_name not in self._tracked_desktops:
             self._tracked_desktops.append(lease.desktop_name)
+        _emit_cul_decision_effect(
+            action="create_isolated_desktop",
+            consumer_id="cul.desktop_matrix.lease_consumer",
+            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.create_isolated_desktop",
+            before="no_desktop",
+            after=f"desktop:{lease.desktop_name}",
+            receipt_id=f"lease:{lease.lease_id or lease.desktop_name}",
+            effective=bool(lease.desktop_name),
+        )
         return lease
 
     def spawn_in_desktop(
@@ -1540,7 +1633,17 @@ class DesktopMatrix:
             path_str = _require_non_empty_str(str(output_png_path), "output_png_path")
             params["output_png_path"] = path_str
         result = self._call_culd("desktop_capture", params)
-        return DesktopCapture.from_dict(result)
+        capture = DesktopCapture.from_dict(result)
+        _emit_cul_decision_effect(
+            action="capture_desktop_window",
+            consumer_id="cul.desktop_matrix.capture_consumer",
+            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.capture_desktop_window",
+            before=f"hwnd:{hwnd}",
+            after=f"captured:{capture.width}x{capture.height}",
+            receipt_id=f"cap:{capture.pixel_hash[:12]}",
+            effective=bool(capture.byte_len > 0),
+        )
+        return capture
 
     def probe_desktop_uia_with_metadata(
         self,
@@ -1639,7 +1742,17 @@ class DesktopMatrix:
             cmd.extend(["--executable", executable])
         for arg in arg_tuple:
             cmd.extend(["--arg", arg])
-        return dict(self._run_cli(cmd))
+        res = dict(self._run_cli(cmd))
+        _emit_cul_decision_effect(
+            action="run_isolated_proof",
+            consumer_id="cul.desktop_matrix.proof_consumer",
+            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.run_isolated_proof",
+            before=f"lease:{lease_id}",
+            after=f"ok:{bool(res.get('ok'))}",
+            receipt_id=f"proof:{lease_id}",
+            effective=bool(res.get("ok")),
+        )
+        return res
 
     def inspect_watchable_desktop(self, hwnd: int) -> WatchableDesktopStatus:
         """Inspect Tier-2 watchable virtual desktop membership for ``hwnd``."""
@@ -1754,7 +1867,17 @@ class DesktopMatrix:
             result = self._call_culd("input_dispatch", params)
             merged = dict(result)
             merged.setdefault("tier", spec.tier.value)
-            return DesktopActionReceipt.from_dict(merged)
+            receipt = DesktopActionReceipt.from_dict(merged)
+            _emit_cul_decision_effect(
+                action="dispatch_input",
+                consumer_id="cul.desktop_matrix.input_receipt_consumer",
+                activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.dispatch_input",
+                before=f"action:{spec.action.value}",
+                after=f"ok:{receipt.ok},dispatched:{receipt.dispatched}",
+                receipt_id=f"input:{spec.action.value}:{spec.hwnd}",
+                effective=bool(receipt.ok and receipt.dispatched),
+            )
+            return receipt
 
         if effective_mode == "isolated_desktop":
             raise CulError("mode='isolated_desktop' requires a persistent culd connection")
@@ -1800,7 +1923,17 @@ class DesktopMatrix:
         data = self._run_cli(cmd)
         merged = dict(data)
         merged.setdefault("tier", spec.tier.value)
-        return DesktopActionReceipt.from_dict(merged)
+        receipt = DesktopActionReceipt.from_dict(merged)
+        _emit_cul_decision_effect(
+            action="dispatch_input",
+            consumer_id="cul.desktop_matrix.input_receipt_consumer",
+            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.dispatch_input",
+            before=f"action:{spec.action.value}",
+            after=f"ok:{receipt.ok},dispatched:{receipt.dispatched}",
+            receipt_id=f"input:{spec.action.value}:{spec.hwnd}",
+            effective=bool(receipt.ok and receipt.dispatched),
+        )
+        return receipt
 
     def move(
         self,

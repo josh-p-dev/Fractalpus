@@ -18,10 +18,10 @@ from .file_lock import (
     DEFAULT_GH_TIMEOUT_S,
     DEFAULT_MAX_MATCHES,
     GhRunner,
+    _non_empty,
     _parse_iso_utc,
     config_loader,
 )
-from .recall import _non_empty
 from .scar_store import _extract_scar_id
 
 

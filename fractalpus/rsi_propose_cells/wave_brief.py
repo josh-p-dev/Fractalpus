@@ -33,7 +33,6 @@ from ._common import (
     load_sibling_module,
 )
 from .borax_tournament import run_borax_tournament
-from .guard_compiler import run_prepush_guards, run_wave_guards
 from .ops_miner import harvest_friction_runs, mine_ops_dir
 from .pathology_detector import _finding_rank_key, classify_findings
 from .scar_triage import (
@@ -599,6 +598,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.run_guards:
+        from .guard_compiler import run_prepush_guards
         _run_prepush_guards = _facade_attr("run_prepush_guards", run_prepush_guards)
         res = _run_prepush_guards(
             args.changed_files,
@@ -627,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
                 "error: --wave-file must contain a non-empty wave object or list of lane records\n"
             )
             return 2
+        from .guard_compiler import run_wave_guards
         _run_wave_guards = _facade_attr("run_wave_guards", run_wave_guards)
         res = _run_wave_guards(wave_data, repo_root=args.repo_root or None)
         print(json.dumps(res, indent=2))

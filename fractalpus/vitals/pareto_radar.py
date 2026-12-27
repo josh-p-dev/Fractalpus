@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from decimal import Decimal, InvalidOperation
 import json
 import math
@@ -22,7 +22,12 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.economics.cage_cal import VoterRecord, debias_communication_graph
-from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
+from fractalpus.economics.pareto_bandit import (
+    ArmSpec,
+    ParetoBandit,
+    TradeoffVector,
+    suppress_economics_telemetry,
+)
 
 SCHEMA_VERSION: str = "pareto_vitals_radar_v1"
 CANONICAL_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -361,6 +366,77 @@ def _scan_shifts(shifts_dir: Path) -> tuple[dict[str, Any], dict[str, Any], int]
     return shift_eff, amdahl, inspected
 
 
+def _emit_pareto_radar_telemetry(
+    *,
+    ops_dir: Path | str | None,
+    resolved_ops: Path,
+    cold_start: bool,
+    within_slo: bool,
+    elapsed_ms: float,
+    rec_gear: str | None,
+    jev_count: int,
+    outcome_rows_total: int,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1 + DecisionEffectV1 telemetry."""
+    if ops_dir is not None:
+        return None
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        eff_ops: Path | None = None
+    elif resolved_ops.is_dir():
+        eff_ops = resolved_ops
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.vitals.pareto_radar"
+        is_effective = not cold_start
+        decision_contract: dict[str, Any] = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": "fractalpus.hooks.session_start",
+            "activation_mechanism": "fractalpus.vitals.pareto_radar:compute_pareto_radar",
+            "default_on": True,
+            "activation_mode": "default_on",
+        }
+        decision_effect: dict[str, Any] = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+            "provenance": "live_execution",
+            "crash_count": 0,
+            "behavioral_delta": {
+                "changed": bool(is_effective),
+                "before": "uncomputed",
+                "after": f"cold_start={cold_start}:recommended={rec_gear}",
+                "receipt_id": f"pareto_radar:{outcome_rows_total}:{jev_count}:{rec_gear}",
+            },
+        }
+        detail: dict[str, Any] = {
+            "surface": "session_start",
+            "event": "vitals.pareto_radar.computed",
+            "cold_start": cold_start,
+            "within_300ms_slo": within_slo,
+            "recommended_gear": rec_gear,
+            "jev_calls": jev_count,
+            "outcome_rows": outcome_rows_total,
+        }
+        return record_organ_activation(
+            organ_id,
+            phase="session_start:vitals.pareto_radar.computed",
+            invoked=True,
+            effective=is_effective,
+            latency_ms=elapsed_ms,
+            detail=detail,
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 def compute_pareto_radar(
     *,
     repo_root: Path | str | None = None,
@@ -667,55 +743,57 @@ def compute_pareto_radar(
         "sycophancy_alert": False,
     }
     if active_gears:
-        bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
-        for g in active_gears:
-            stats = per_gear[g]
-            avg_cost = stats["avg_cost_usd"]
-            avg_wall = stats["avg_wall_seconds"]
-            pass_at_1 = stats["pass_at_1"]
-            bandit.register_arm(
-                ArmSpec(
-                    arm_id=g,
-                    initial_cost_usd=max(0.0, avg_cost or 0.001),
-                    initial_latency_ms=max(1.0, (avg_wall or 1.0) * 1000.0),
+        suppress_econ = (ops_dir is not None) or (not os.environ.get("FRACTALPUS_OPS_DIR"))
+        with suppress_economics_telemetry() if suppress_econ else nullcontext():
+            bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
+            for g in active_gears:
+                stats = per_gear[g]
+                avg_cost = stats["avg_cost_usd"]
+                avg_wall = stats["avg_wall_seconds"]
+                pass_at_1 = stats["pass_at_1"]
+                bandit.register_arm(
+                    ArmSpec(
+                        arm_id=g,
+                        initial_cost_usd=max(0.0, avg_cost or 0.001),
+                        initial_latency_ms=max(1.0, (avg_wall or 1.0) * 1000.0),
+                    )
                 )
-            )
-            bandit.update(
-                g,
-                direct_reward=pass_at_1 if pass_at_1 is not None else 0.5,
-                cost_usd=avg_cost or 0.0,
-                latency_ms=(avg_wall or 1.0) * 1000.0,
-            )
-        decision = bandit.select_arm()
-        frontier = [p.to_dict() for p in bandit.pareto_frontier()]
-        voters = [
-            VoterRecord(
-                voter_id=f"gear:{g}",
-                pre_vote=decision.arm_id,
-                pre_confidence=max(
-                    0.0,
-                    min(
-                        1.0,
-                        float(per_gear[g]["pass_at_1"])
-                        if per_gear[g]["pass_at_1"] is not None
-                        else 0.5,
+                bandit.update(
+                    g,
+                    direct_reward=pass_at_1 if pass_at_1 is not None else 0.5,
+                    cost_usd=avg_cost or 0.0,
+                    latency_ms=(avg_wall or 1.0) * 1000.0,
+                )
+            decision = bandit.select_arm()
+            frontier = [p.to_dict() for p in bandit.pareto_frontier()]
+            voters = [
+                VoterRecord(
+                    voter_id=f"gear:{g}",
+                    pre_vote=decision.arm_id,
+                    pre_confidence=max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(per_gear[g]["pass_at_1"])
+                            if per_gear[g]["pass_at_1"] is not None
+                            else 0.5,
+                        ),
                     ),
-                ),
-                post_vote=decision.arm_id,
-                post_confidence=max(
-                    0.0,
-                    min(
-                        1.0,
-                        float(per_gear[g]["pass_at_1"])
-                        if per_gear[g]["pass_at_1"] is not None
-                        else 0.5,
+                    post_vote=decision.arm_id,
+                    post_confidence=max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(per_gear[g]["pass_at_1"])
+                            if per_gear[g]["pass_at_1"] is not None
+                            else 0.5,
+                        ),
                     ),
-                ),
-                model_family=g,
-            )
-            for g in active_gears
-        ]
-        consensus = debias_communication_graph(voters, use_jev=False)
+                    model_family=g,
+                )
+                for g in active_gears
+            ]
+            consensus = debias_communication_graph(voters, use_jev=False)
         pareto_bandit_summary = {
             "recommended_gear": decision.arm_id,
             "score": round(decision.score, 6),
@@ -738,14 +816,29 @@ def compute_pareto_radar(
         and routing_count == 0
         and not has_budget_receipts
     )
+    pre_emit_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    rec_gear = pareto_bandit_summary.get("recommended_gear")
+
+    _emit_pareto_radar_telemetry(
+        ops_dir=ops_dir,
+        resolved_ops=resolved_ops,
+        cold_start=cold_start,
+        within_slo=pre_emit_ms < 300.0,
+        elapsed_ms=pre_emit_ms,
+        rec_gear=rec_gear,
+        jev_count=jev_count,
+        outcome_rows_total=outcome_rows_total,
+    )
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    within_slo = elapsed_ms < 300.0
 
     return {
         "schema": SCHEMA_VERSION,
         "repo_root": str(resolved_root),
         "cold_start": cold_start,
         "elapsed_ms": elapsed_ms,
-        "within_300ms_slo": elapsed_ms < 300.0,
+        "within_300ms_slo": within_slo,
         "per_gear": per_gear,
         "jev_telemetry": jev_telemetry,
         "budget_summary": budget_summary,

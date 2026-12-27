@@ -3,10 +3,65 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.worktrees"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def classify_worktrees(
@@ -94,11 +149,34 @@ def audit_worktrees(
         try:
             active_branches, active_paths = ob._extract_active_from_manifest(manifest, strict=bool(apply))
         except ValueError as exc:
-            return {"error": str(exc), "manifest": str(manifest), "mode": "apply" if apply else ("prune" if prune else "audit")}, 2
+            mode = "apply" if apply else ("prune" if prune else "audit")
+            _emit_bus_decision_effect(
+                action="audit_worktrees",
+                effective=False,
+                consumer_id="fractalpus.bus.worktrees.audit_caller",
+                activation_mechanism="fractalpus/bus/worktrees.py:audit_worktrees",
+                before="manifest_parse",
+                after=f"error:{type(exc).__name__}",
+                receipt_id=f"wt_audit_err:{resolved_root.name}",
+                ops_dir=resolved_root / ".ops",
+                detail={"mode": mode, "exit_code": 2},
+            )
+            return {"error": str(exc), "manifest": str(manifest), "mode": mode}, 2
     else:
         active_branches, active_paths = set(), set()
     rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
     if rc != 0:
+        _emit_bus_decision_effect(
+            action="audit_worktrees",
+            effective=False,
+            consumer_id="fractalpus.bus.worktrees.audit_caller",
+            activation_mechanism="fractalpus/bus/worktrees.py:audit_worktrees",
+            before="worktree_list",
+            after=f"git_rc={rc}",
+            receipt_id=f"wt_audit_git_err:{resolved_root.name}",
+            ops_dir=resolved_root / ".ops",
+            detail={"git_rc": rc, "exit_code": 1},
+        )
         return {"error": f"git worktree list failed (rc={rc}): {err.strip()}"}, 1
     worktrees = ob.parse_git_worktree_porcelain(out)
     report = classify_worktrees(
@@ -162,6 +240,24 @@ def audit_worktrees(
             })
             exit_code = 1
 
+    _emit_bus_decision_effect(
+        action="audit_worktrees",
+        effective=(exit_code == 0 and (bool(report["removed"]) or bool(report["pruned"]) or bool(worktrees))),
+        consumer_id="fractalpus.bus.worktrees.audit_caller",
+        activation_mechanism="fractalpus/bus/worktrees.py:audit_worktrees",
+        before=f"mode={report['mode']},worktrees={len(worktrees)}",
+        after=f"stale={len(report['stale'])},removed={len(report['removed'])},pruned={report['pruned']},rc={exit_code}",
+        receipt_id=f"wt_audit:{report['mode']}:{len(worktrees)}:{len(report['removed'])}:{int(report['pruned'])}",
+        ops_dir=resolved_root / ".ops",
+        detail={
+            "mode": report["mode"],
+            "worktree_count": len(worktrees),
+            "stale_count": len(report["stale"]),
+            "removed_count": len(report["removed"]),
+            "pruned": bool(report["pruned"]),
+            "exit_code": exit_code,
+        },
+    )
     return report, exit_code
 
 
@@ -175,15 +271,38 @@ def cmd_audit_worktrees(args: argparse.Namespace) -> int:
         manifest=args.manifest,
     )
     print(json.dumps(report, indent=2), flush=True)
+    _emit_bus_decision_effect(
+        action="cmd_audit_worktrees",
+        effective=(rc == 0),
+        consumer_id="fractalpus.bus.worktrees.cli_caller",
+        activation_mechanism="fractalpus/bus/worktrees.py:cmd_audit_worktrees",
+        before=f"apply={bool(args.apply)},prune={bool(args.prune)}",
+        after=f"rc={rc},removed={len(report.get('removed') or ())},pruned={bool(report.get('pruned'))}",
+        receipt_id=f"wt_cmd_audit:{rc}:{len(report.get('removed') or ())}",
+        ops_dir=repo_root / ".ops",
+        detail={"apply": bool(args.apply), "prune": bool(args.prune), "rc": rc},
+    )
     return rc
 
 
 def _cmd_close_wave(args):
     try:
         from fractalpus.bus.close_wave import cmd_close_wave
-        return cmd_close_wave(args)
+        rc = cmd_close_wave(args)
     except ImportError:
-        return resolve_org_bus().cmd_close_wave(args)
+        rc = resolve_org_bus().cmd_close_wave(args)
+    _emit_bus_decision_effect(
+        action="close_wave_delegate",
+        effective=(rc == 0),
+        consumer_id="fractalpus.bus.close_wave",
+        activation_mechanism="fractalpus/bus/worktrees.py:_cmd_close_wave",
+        before="close_wave_dispatch",
+        after=f"rc={rc}",
+        receipt_id=f"wt_close_wave:{rc}",
+        ops_dir=pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())).resolve() / ".ops",
+        detail={"rc": rc},
+    )
+    return rc
 
 
 def register_worktree_commands(subparsers, org_bus_mod=None):

@@ -42,6 +42,10 @@ from fractalpus.rsi.immutable_rails import (
     run_self_check,
 )
 
+_ORGAN_ID = "fractalpus.immune.arena_runner"
+_CONSUMER_ID = "fractalpus.immune.verdict_consumer"
+_TELEMETRY_SURFACE = "immune_arena"
+_TELEMETRY_EVENT = "immune.arena_runner.stage_completed"
 _EXCERPT_LIMIT = 2000
 _INFRA_STDERR_MARKERS: tuple[str, ...] = (
     "command not found",
@@ -335,6 +339,79 @@ def _resolve_repro_argvs(
     return []
 
 
+def _emit_immune_arena_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    phase = f"{_TELEMETRY_SURFACE}:{_TELEMETRY_EVENT}"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": phase,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=phase,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": _TELEMETRY_SURFACE, "event": _TELEMETRY_EVENT, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _finalize_repro_confirmation(res: ReproConfirmation, ops_dir: Path | None) -> ReproConfirmation:
+    crashed = res.status in {"REPRO_INFRA_ERROR", "REPRO_TIMEOUT", "SANDBOX_DIR_NOT_EMPTY"}
+    effective = bool(res.commands_run) and res.status in {"REPRO_CONFIRMED", "REPRO_NOT_CONFIRMED"}
+    _emit_immune_arena_decision_effect(
+        action="confirm_failing_repro",
+        before="unconfirmed_repro",
+        after=res.status,
+        receipt_id=res.repro_sha256,
+        effective=effective,
+        crashed=crashed,
+        ops_dir=ops_dir,
+        detail={
+            "status": res.status,
+            "repro_confirmed": res.repro_confirmed,
+            "repro_exit_code": res.exit_code,
+        },
+    )
+    return res
+
+
 def confirm_failing_repro(
     receipt: FrictionReceipt,
     repo_root: Path,
@@ -344,23 +421,30 @@ def confirm_failing_repro(
     timeout_s: float = 60.0,
 ) -> ReproConfirmation:
     """Confirm that the bug reproduces with a non-zero exit inside an isolated git sandbox."""
+    root = Path(repo_root).resolve()
+    ops_dir = (root / ".ops") if (root / ".ops").is_dir() else None
     argvs = _resolve_repro_argvs(receipt, repro_override)
     if not argvs or not any(argvs):
-        return _build_repro_confirmation(False, "", (), (0, "", "No repro commands supplied.", 0.0))
+        return _finalize_repro_confirmation(
+            _build_repro_confirmation(False, "", (), (0, "", "No repro commands supplied.", 0.0)),
+            ops_dir,
+        )
 
-    root = Path(repo_root).resolve()
     temp_root: Path | None = None
     try:
         if sandbox_dir is not None:
             sandbox = Path(sandbox_dir).resolve()
             if sandbox.exists() and (not sandbox.is_dir() or any(sandbox.iterdir())):
                 msg = f"Sandbox directory is not empty: {sandbox}"
-                return _build_repro_confirmation(
-                    False,
-                    str(sandbox),
-                    (),
-                    (EXIT_ERROR, "", msg, 0.0),
-                    status="SANDBOX_DIR_NOT_EMPTY",
+                return _finalize_repro_confirmation(
+                    _build_repro_confirmation(
+                        False,
+                        str(sandbox),
+                        (),
+                        (EXIT_ERROR, "", msg, 0.0),
+                        status="SANDBOX_DIR_NOT_EMPTY",
+                    ),
+                    ops_dir,
                 )
         else:
             temp_root = Path(tempfile.mkdtemp(prefix="fractalpus_repro_"))
@@ -368,25 +452,34 @@ def confirm_failing_repro(
         try:
             _clone_isolated_sandbox(root, sandbox)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            return _build_repro_confirmation(
-                False,
-                str(sandbox),
-                (),
-                (127, "", str(exc)[-_EXCERPT_LIMIT:], 0.0),
-                status="REPRO_INFRA_ERROR",
+            return _finalize_repro_confirmation(
+                _build_repro_confirmation(
+                    False,
+                    str(sandbox),
+                    (),
+                    (127, "", str(exc)[-_EXCERPT_LIMIT:], 0.0),
+                    status="REPRO_INFRA_ERROR",
+                ),
+                ops_dir,
             )
         code, out, err, total_ms, ran, err_kind = _execute_repro_sequence(sandbox, argvs, timeout_s)
         status_map = {"timeout": "REPRO_TIMEOUT", "infra": "REPRO_INFRA_ERROR"}
         if err_kind in status_map:
             exit_val = 124 if err_kind == "timeout" else code
-            return _build_repro_confirmation(
-                False,
-                str(sandbox),
-                tuple(ran),
-                (exit_val, out, err, total_ms),
-                status=status_map[err_kind],
+            return _finalize_repro_confirmation(
+                _build_repro_confirmation(
+                    False,
+                    str(sandbox),
+                    tuple(ran),
+                    (exit_val, out, err, total_ms),
+                    status=status_map[err_kind],
+                ),
+                ops_dir,
             )
-        return _build_repro_confirmation(code != 0, str(sandbox), tuple(ran), (code, out, err, total_ms))
+        return _finalize_repro_confirmation(
+            _build_repro_confirmation(code != 0, str(sandbox), tuple(ran), (code, out, err, total_ms)),
+            ops_dir,
+        )
     finally:
         if temp_root is not None:
             _rmtree_force(temp_root)
@@ -525,6 +618,15 @@ def generate_challenger_manifest(
     )
     manifest_path = out / "challenger_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _emit_immune_arena_decision_effect(
+        action="generate_challenger_manifest",
+        before="confirmed_repro",
+        after=f"manifest:{receipt.bug_id}",
+        receipt_id=str(manifest_path),
+        effective=True,
+        ops_dir=None,
+        detail={"bug_id": receipt.bug_id, "manifest_path": str(manifest_path)},
+    )
     return {
         "manifest": manifest,
         "manifest_path": str(manifest_path),
@@ -960,6 +1062,20 @@ def evaluate_challenger_arms(
             "decision": decision,
             "scorecard_sha256": scorecard_hash,
         }
+    )
+    eval_ops_dir = (
+        (Path(repo_root) / ".ops")
+        if (repo_root is not None and (Path(repo_root) / ".ops").is_dir())
+        else None
+    )
+    _emit_immune_arena_decision_effect(
+        action="evaluate_challenger_arms",
+        before="challenger_arms",
+        after=decision,
+        receipt_id=verdict_hash,
+        effective=bool(scores),
+        ops_dir=eval_ops_dir,
+        detail={"arm_count": len(scores), "winner_arm": winner_id, "decision": decision},
     )
     return ChallengerVerdict(
         schema_version=SCHEMA_VERSION,

@@ -14,7 +14,9 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 
+from fractalpus.bus_parallel import parallel_retire_tree
 from fractalpus.supervisor.common import (
     _STEPS_REASON_RE,
     _atomic_write_json,
@@ -22,6 +24,7 @@ from fractalpus.supervisor.common import (
     _card_file_lock,
     _default_parse_git_worktree_porcelain,
     _default_run_cmd_capture,
+    _emit_supervisor_decision_effect,
     _extract_normalized_levels,
     _format_level_display,
     _import_config_loader,
@@ -36,7 +39,6 @@ from fractalpus.supervisor.common import (
     _strip_shift_ended_prefix,
     _update_card_locked,
     _utc_now_iso,
-    parallel_retire_tree,
 )
 from fractalpus.supervisor.telemetry import (
     _aggregate_child_telemetry,
@@ -56,6 +58,9 @@ from fractalpus.supervisor.cards import (
     _resolve_shifts_dir_for_manifest,
     _stamp_retired_shift_cards,
 )
+from fractalpus.supervisor.watch import (
+    _normalize_registry_payload,
+)
 
 def collect_live_shift_snapshot(
     *,
@@ -67,6 +72,7 @@ def collect_live_shift_snapshot(
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     parse_worktree_fn: Callable[[str], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     runner = run_cmd or _default_run_cmd_capture
     done_checker = check_done_fn or _default_check_done_minimal
     wt_parser = parse_worktree_fn or _default_parse_git_worktree_porcelain
@@ -108,33 +114,96 @@ def collect_live_shift_snapshot(
     children: list[dict[str, Any]] = []
     if manifest_path is not None and manifest_path.is_file():
         try:
-            mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            mdata: Any = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         except Exception:
-            mdata = {}
-        for entry in mdata.get("conversations", []):
-            if not isinstance(entry, dict):
-                continue
-            cid = str(entry.get("conversation_id") or "").strip()
-            slot = str(entry.get("slot") or "").strip()
-            raw_dp = str(entry.get("done_sentinel") or "").strip()
-            if not raw_dp and entry.get("output_dir"):
-                raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
-            done_ok = False
-            done_state = "missing"
-            if raw_dp:
-                done_ok, done_state = done_checker(
-                    pathlib.Path(raw_dp),
-                    expected_cid=cid,
-                    expected_slot=slot,
-                )
-            children.append({
-                "slot": slot,
-                "conversation_id": cid,
-                "done_sentinel": raw_dp,
-                "done_ok": done_ok,
-                "done_state": done_state,
-            })
+            mdata = None
+        if isinstance(mdata, list) or (
+            isinstance(mdata, dict)
+            and (
+                isinstance(mdata.get("conversations"), list)
+                or isinstance(mdata.get("entries"), list)
+                or isinstance(mdata.get("slots"), dict)
+            )
+        ):
+            for entry in _normalize_registry_payload(mdata)[0]:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("conversation_id") or "").strip()
+                slot = str(entry.get("slot") or "").strip()
+                raw_dp = str(entry.get("done_sentinel") or "").strip()
+                if not raw_dp and entry.get("output_dir"):
+                    raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+                done_ok = False
+                done_state = "missing"
+                if raw_dp:
+                    done_ok, done_state = done_checker(
+                        pathlib.Path(raw_dp),
+                        expected_cid=cid,
+                        expected_slot=slot,
+                    )
+                children.append({
+                    "slot": slot,
+                    "conversation_id": cid,
+                    "done_sentinel": raw_dp,
+                    "done_ok": done_ok,
+                    "done_state": done_state,
+                })
 
+    elapsed_ms = max(round((time.perf_counter() - t0) * 1000.0, 3), 0.001)
+    effective = bool(git_head != "unknown" or worktrees or children or open_prs or open_issues)
+    after = (
+        f"head:{git_head},wt:{len(worktrees)},prs:{len(open_prs)},"
+        f"issues:{len(open_issues)},children:{len(children)}"
+    )
+    measured_benefit = {
+        "git_head_resolved": int(git_head != "unknown"),
+        "worktrees_scanned": len(worktrees),
+        "open_prs_scanned": len(open_prs),
+        "open_issues_scanned": len(open_issues),
+        "children_scanned": len(children),
+    }
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.supervisor.lifecycle"
+        record_organ_activation(
+            organ_id,
+            phase="supervisor:collect_live_shift_snapshot",
+            invoked=True,
+            effective=effective,
+            latency_ms=elapsed_ms,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "supervisor.shift_snapshot_consumer",
+                "activation_mechanism": (
+                    "fractalpus.supervisor.lifecycle:collect_live_shift_snapshot"
+                ),
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective,
+                    "before": f"repo:{resolved_root.name}",
+                    "after": after,
+                    "receipt_id": f"snapshot:{git_head}",
+                },
+            },
+            detail={
+                "action": "collect_live_shift_snapshot",
+                "elapsed_ms": elapsed_ms,
+                "measured_benefit": measured_benefit,
+            },
+            ops_dir=None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir,
+        )
+    except Exception:
+        pass
     return {
         "collected_utc": _utc_now_iso(),
         "repo_root": str(resolved_root),
@@ -736,6 +805,16 @@ def retire_conversation_tree(
             excluded_res["retired_by"] = retired_by
         if str(retire_reason or "").strip():
             excluded_res["retire_reason"] = retire_reason
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="retire_conversation_tree",
+            consumer_id="supervisor.retire_tree_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+            effective=False,
+            before=f"root:{root_cid}",
+            after="skipped:excluded",
+            receipt_id=f"retire:{root_cid}",
+        )
         return excluded_res
 
     if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
@@ -756,6 +835,16 @@ def retire_conversation_tree(
                 drain_custodian_cid=drain_custodian_cid,
                 resolve_shifts_dir_fn=resolve_shifts_dir_fn,
                 atomic_write_json_fn=atomic_write_json_fn,
+            )
+            _emit_supervisor_decision_effect(
+                module_name="lifecycle",
+                action="retire_conversation_tree",
+                consumer_id="supervisor.retire_tree_consumer",
+                activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+                effective=bool(cards_updated),
+                before=f"root:{root_cid},busy:True",
+                after=f"status:draining,cards:{len(cards_updated)}",
+                receipt_id=f"retire:{root_cid}:draining",
             )
             return {
                 "retired": "",
@@ -948,6 +1037,17 @@ def retire_conversation_tree(
             result["descendants_retired"] = descendants_retired
         if descendants_skipped_404:
             result["descendants_skipped_404"] = descendants_skipped_404
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="retire_conversation_tree",
+            consumer_id="supervisor.retire_tree_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+            effective=False,
+            before=f"root:{root_cid}",
+            after=f"root_aborted:True,desc_errors:{len(descendant_errors)}",
+            receipt_id=f"retire:{root_cid}:aborted",
+            crash_count=1 if descendant_errors else 0,
+        )
         return result
 
     # Retire root last (bottom-up) so descendants are cleaned up before their parent.
@@ -988,6 +1088,17 @@ def retire_conversation_tree(
         result["descendants_skipped_404"] = descendants_skipped_404
     if descendant_errors:
         result["descendant_errors"] = descendant_errors
+    _emit_supervisor_decision_effect(
+        module_name="lifecycle",
+        action="retire_conversation_tree",
+        consumer_id="supervisor.retire_tree_consumer",
+        activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+        effective=bool(not descendant_errors),
+        before=f"root:{root_cid},recursive:{bool(recursive)}",
+        after=f"retired:{root_cid},desc:{len(descendants_retired)},cards:{len(cards_updated)},errors:{len(descendant_errors)}",
+        receipt_id=f"retire:{root_cid}",
+        crash_count=1 if descendant_errors else 0,
+    )
     return result
 
 
@@ -1226,6 +1337,17 @@ def rotate_conversation(
             if cleaned_new
             else False
         )
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="rotate_conversation",
+            consumer_id="supervisor.rotation_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:rotate_conversation",
+            effective=False,
+            provenance="dry_run",
+            before=f"from:{cleaned_from},trigger:{cleaned_trigger},dry_run:True",
+            after=f"to:{cleaned_new or 'pending'},ack:{successor_ack_valid}",
+            receipt_id=f"rotate:{cleaned_from}:dry",
+        )
         return {
             "ok": True,
             "action": "rotate",
@@ -1306,6 +1428,17 @@ def rotate_conversation(
     if descendant_errors:
         result["error"] = "descendant_retire_failed"
         result["descendant_errors"] = descendant_errors
+    _emit_supervisor_decision_effect(
+        module_name="lifecycle",
+        action="rotate_conversation",
+        consumer_id="supervisor.rotation_consumer",
+        activation_mechanism="fractalpus.supervisor.lifecycle:rotate_conversation",
+        effective=bool(ok),
+        before=f"from:{cleaned_from},trigger:{cleaned_trigger}",
+        after=f"to:{cleaned_new},ok:{ok},desc_errors:{len(descendant_errors)}",
+        receipt_id=f"rotate:{cleaned_from}:{cleaned_new}",
+        crash_count=1 if descendant_errors else 0,
+    )
     return result
 
 
@@ -1385,12 +1518,10 @@ def _run_lifecycle_action(
     cfg = load_config_fn(repo_root)
     paths = resolve_paths_fn(repo_root, cfg=cfg)
     ops_dir = resolve_lifecycle_ops_dir(repo_root, ops_dir_arg, paths=paths)
-    if str(current_md_arg or "").strip():
-        current_md_path = pathlib.Path(current_md_arg)
-    else:
-        raw_cur = str(paths.get("current_state_path") or ".ops/CURRENT.md").strip()
-        cur_p = pathlib.Path(raw_cur)
-        current_md_path = cur_p if cur_p.is_absolute() else (repo_root / cur_p)
+    canonical_board = repo_root / ".ops" / "CURRENT.md"
+    raw_cur = str(paths.get("current_state_path") or "").strip()
+    configured_board = repo_root / raw_cur if raw_cur else canonical_board
+    current_md_path = pathlib.Path(current_md_arg) if str(current_md_arg or "").strip() else configured_board
 
     if str(handoff_out_arg or "").strip():
         ho_p = pathlib.Path(handoff_out_arg)
@@ -1405,6 +1536,11 @@ def _run_lifecycle_action(
         handoff_md_path = handoff_json_path.with_suffix(".md")
 
     gh_repo = str((cfg.get("github") or {}).get("repo") or cfg.get("github_repo") or "").strip()
+    if action == "rotate-shift":
+        boards = {configured_board.resolve(), current_md_path.resolve(), canonical_board.resolve()}
+        if any(path.resolve() in boards for path in (handoff_json_path, handoff_md_path)):
+            raise ValueError("rotate-shift handoff would overwrite the current board")
+
     manifest_path = pathlib.Path(manifest).resolve() if str(manifest or "").strip() else None
     snap_fn = snapshot_fn or collect_live_shift_snapshot
     snapshot = snap_fn(
@@ -1666,7 +1802,8 @@ def _run_lifecycle_action(
                 pin_error = {"conversation_id": clean_new_cid, "error": str(exc)}
 
     current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
-    if not dry_run:
+    # Rotation publishes SHIFT_HANDOFF.* only. The project owns the live wave board.
+    if action == "close-wave" and not dry_run:
         max_chars = int(resolve_shift_budgets_fn(repo_root, cfg=cfg).get("max_current_chars", 4096))
         summary_lines = [
             "# Live Ops Board (`.ops/CURRENT.md`)",

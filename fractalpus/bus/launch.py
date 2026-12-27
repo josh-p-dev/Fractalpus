@@ -53,6 +53,60 @@ _WORKTREE_POOL_META_KEYS = (
 _ROUTE_LOCK = threading.Lock()
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.launch"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _route_launch_model(
     ob: Any, level: str, role: str, *, explicit: str, **kwargs: Any,
 ) -> tuple[str, dict[str, Any] | None]:
@@ -127,8 +181,41 @@ def _resolve_lane_worktree_pool(
 
 def _dispatch_lane(ob, plan: dict[str, Any] | None, **kwargs):
     """Provision immediately before RPC and transfer the lease to the returned CID."""
+    if isinstance(plan, dict) and plan.get("repo_root"):
+        eff_ops_dir: pathlib.Path | None = pathlib.Path(plan["repo_root"]) / ".ops"
+    elif kwargs.get("cwd"):
+        eff_ops_dir = pathlib.Path(kwargs["cwd"]) / ".ops"
+    else:
+        eff_ops_dir = None
     if not plan:
-        return ob.create_full_conversation(**kwargs)
+        try:
+            conv, model = ob.create_full_conversation(**kwargs)
+        except BaseException as exc:
+            _emit_bus_decision_effect(
+                action="dispatch_lane",
+                consumer_id="org_bus.lane_dispatch_consumer",
+                activation_mechanism="fractalpus.bus.launch:_dispatch_lane",
+                before="pending_dispatch",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id=f"dispatch:failed:{str(getattr(exc, 'conversation_id', '') or 'none')}",
+                effective=False,
+                ops_dir=eff_ops_dir,
+                detail={"pooled": False, "error": str(exc)},
+            )
+            raise
+        cid = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
+        _emit_bus_decision_effect(
+            action="dispatch_lane",
+            consumer_id="org_bus.lane_dispatch_consumer",
+            activation_mechanism="fractalpus.bus.launch:_dispatch_lane",
+            before="pending_dispatch",
+            after=f"dispatched:{cid}",
+            receipt_id=f"dispatch:{cid}",
+            effective=bool(cid),
+            ops_dir=eff_ops_dir,
+            detail={"pooled": False, "model": str(model)},
+        )
+        return conv, model
     from fractalpus.bus.worktree_pool import (
         bind_pool_conversation, cleanup_retired_lanes, provision_ephemeral_worktree,
     )
@@ -150,12 +237,45 @@ def _dispatch_lane(ob, plan: dict[str, Any] | None, **kwargs):
             bind_pool_conversation(root, lease, failed_cid)
         else:
             cleanup_retired_lanes(root, retired_cids=[lease])
+        _emit_bus_decision_effect(
+            action="dispatch_lane",
+            consumer_id="org_bus.lane_dispatch_consumer",
+            activation_mechanism="fractalpus.bus.launch:_dispatch_lane",
+            before="pending_dispatch",
+            after=f"failed:{type(exc).__name__}",
+            receipt_id=f"dispatch:failed:{failed_cid or lease}",
+            effective=False,
+            ops_dir=eff_ops_dir,
+            detail={"pooled": True, "error": str(exc)},
+        )
         raise
     try:
         bind_pool_conversation(root, lease, cid)
     except Exception as exc:
         exc.conversation_id = cid
+        _emit_bus_decision_effect(
+            action="dispatch_lane",
+            consumer_id="org_bus.lane_dispatch_consumer",
+            activation_mechanism="fractalpus.bus.launch:_dispatch_lane",
+            before="pending_dispatch",
+            after=f"bind_failed:{cid}",
+            receipt_id=f"dispatch:bind_failed:{cid}",
+            effective=False,
+            ops_dir=eff_ops_dir,
+            detail={"pooled": True, "error": str(exc)},
+        )
         raise
+    _emit_bus_decision_effect(
+        action="dispatch_lane",
+        consumer_id="org_bus.lane_dispatch_consumer",
+        activation_mechanism="fractalpus.bus.launch:_dispatch_lane",
+        before="pending_dispatch",
+        after=f"dispatched:{cid}",
+        receipt_id=f"dispatch:{cid}",
+        effective=bool(cid),
+        ops_dir=eff_ops_dir,
+        detail={"pooled": True, "model": str(model)},
+    )
     return conv, model
 
 
@@ -828,6 +948,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         org_bus_mod=ob,
     )
     if not _dg_ok:
+        _emit_bus_decision_effect(
+            action="cmd_launch",
+            consumer_id="org_bus.batch_launch_consumer",
+            activation_mechanism="fractalpus.bus.launch:cmd_launch",
+            before=f"manifest:{spec_path.stem}:pending",
+            after="blocked:disk_guard",
+            receipt_id=f"launch:{spec_path.stem}:disk_guard",
+            effective=False,
+            ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+            detail={"reason": "disk_guard_block"},
+        )
         return 2
     sniper_cap = ob.resolve_sniper_max_files(cwd=resolved_cwd)
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
@@ -862,6 +993,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         if _attempt == 0:
             schema_err = ob._validate_launch_manifest_schema(snap_manifest)
             if schema_err is not None:
+                _emit_bus_decision_effect(
+                    action="cmd_launch",
+                    consumer_id="org_bus.batch_launch_consumer",
+                    activation_mechanism="fractalpus.bus.launch:cmd_launch",
+                    before=f"manifest:{spec_path.stem}:pending",
+                    after="blocked:schema_error",
+                    receipt_id=f"launch:{spec_path.stem}:schema_error",
+                    effective=False,
+                    ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+                    detail={"reason": "schema_error"},
+                )
                 print(json.dumps(schema_err), file=sys.stderr, flush=True)
                 return 2
         snap_proj_id = ob.resolve_project_id(args.project_id, manifest=snap_manifest, cwd=resolved_cwd)
@@ -1300,6 +1442,15 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     return 2
 
             if not prepared_lanes:
+                _empty_ops_dir = (
+                    (resolved_cwd / ".ops")
+                    if resolved_cwd
+                    else (
+                        pathlib.Path(str(manifest["repo_root"])) / ".ops"
+                        if str(manifest.get("repo_root") or "").strip()
+                        else pathlib.Path.cwd() / ".ops"
+                    )
+                )
                 if not skipped_slots:
                     err_payload = {
                         "ok": False,
@@ -1309,6 +1460,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         "launched_count": 0,
                         "skipped_count": 0,
                     }
+                    _emit_bus_decision_effect(
+                        action="cmd_launch",
+                        consumer_id="org_bus.batch_launch_consumer",
+                        activation_mechanism="fractalpus.bus.launch:cmd_launch",
+                        before=f"manifest:{spec_path.stem}:pending",
+                        after="launched:0:skipped:0",
+                        receipt_id=f"launch:{spec_path.stem}:empty",
+                        effective=False,
+                        ops_dir=_empty_ops_dir,
+                        detail={"manifest": str(spec_path), "launched_count": 0, "skipped_count": 0},
+                    )
                     print(json.dumps(err_payload), file=sys.stderr, flush=True)
                     return 2
                 skipped_records = [
@@ -1328,6 +1490,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     "skipped": skipped_records,
                     "failed": [],
                 }
+                _emit_bus_decision_effect(
+                    action="cmd_launch",
+                    consumer_id="org_bus.batch_launch_consumer",
+                    activation_mechanism="fractalpus.bus.launch:cmd_launch",
+                    before=f"manifest:{spec_path.stem}:pending",
+                    after=f"launched:0:skipped:{len(skipped_records)}",
+                    receipt_id=f"launch:{spec_path.stem}:skipped",
+                    effective=False,
+                    ops_dir=_empty_ops_dir,
+                    detail={"manifest": str(spec_path), "launched_count": 0, "skipped_count": len(skipped_records)},
+                )
                 print(json.dumps(summary_payload), flush=True)
                 return 0
 
@@ -1580,7 +1753,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     try:
         # Reserve each lane's budget lease inside _run_lane_rpc immediately before dispatch
         # so queued lanes never expire before RPC execution (P1 #3).
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        pool_workers = max(1, min(len(prepared_lanes), max(1, (os.cpu_count() or 1) * 2)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers) as executor:
             futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
             for fut in concurrent.futures.as_completed(futures):
                 lane, conv, used_model, exc = fut.result()
@@ -1949,6 +2123,23 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     print(f"[done] launched={launched} manifest={spec_path}", flush=True)
     print(json.dumps(summary_payload), flush=True)
 
+    _emit_bus_decision_effect(
+        action="cmd_launch",
+        consumer_id="org_bus.batch_launch_consumer",
+        activation_mechanism="fractalpus.bus.launch:cmd_launch",
+        before=f"manifest:{spec_path.stem}:pending",
+        after=f"launched:{launched}:failed:{len(failures)}",
+        receipt_id=f"launch:{_launch_exec_id}",
+        effective=(launched > 0 and not failures),
+        ops_dir=budget_ops_dir,
+        detail={
+            "manifest": str(spec_path),
+            "launched_count": launched,
+            "skipped_count": len(skipped_records),
+            "failed_count": len(failures),
+        },
+    )
+
     if failures:
         if len(failures) == 1:
             raise failures[0][2]
@@ -1980,6 +2171,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         org_bus_mod=ob,
     )
     if not _dg_ok:
+        _emit_bus_decision_effect(
+            action="cmd_launch_one",
+            consumer_id="org_bus.single_launch_consumer",
+            activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+            before=f"slot:{args.slot}:pending",
+            after="blocked:disk_guard",
+            receipt_id=f"launch_one:{args.slot}:disk_guard",
+            effective=False,
+            ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+            detail={"slot": str(args.slot), "reason": "disk_guard_block"},
+        )
         return 2
     if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
         _emit_worktree_pool_spillover_notice(
@@ -2356,6 +2558,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 ob.budget_finalize_launch(budget_ledger, budget_handle, ok=False, reason=str(exc))
                 if reg_path is not None and reservation_token:
                     ob._remove_reservation_by_token_locked(reg_path, reservation_token)
+            _emit_bus_decision_effect(
+                action="cmd_launch_one",
+                consumer_id="org_bus.single_launch_consumer",
+                activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+                before=f"slot:{args.slot}:pending",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id=f"launch_one:{failed_cid or args.slot}:failed",
+                effective=False,
+                ops_dir=budget_ops_dir,
+                detail={"slot": str(args.slot), "level": pcp_level, "role": pcp_role, "error": str(exc)},
+            )
             raise
         b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
         # Leave reservation lease OPEN at launch so cmd_retire can settle (--actual-usd / --rollback-budget).
@@ -2618,6 +2831,18 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= sniper_cap and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
+
+    _emit_bus_decision_effect(
+        action="cmd_launch_one",
+        consumer_id="org_bus.single_launch_consumer",
+        activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+        before=f"slot:{args.slot}:pending",
+        after=f"launched:{cid}",
+        receipt_id=f"launch_one:{cid}",
+        effective=True,
+        ops_dir=budget_ops_dir,
+        detail={"slot": str(args.slot), "level": pcp_level, "role": pcp_role},
+    )
 
     print(json.dumps(rec), flush=True)
     return 0

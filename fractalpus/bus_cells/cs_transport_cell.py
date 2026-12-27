@@ -20,6 +20,60 @@ from ._shared import (
 )
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.cs_transport_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class ConversationServiceError(RuntimeError):
     """HTTP error from ConversationService preserving status_code and retry_after_s."""
 
@@ -63,6 +117,16 @@ def record_cs_backpressure(
     }
     with _manifest_file_lock(bp_path.with_suffix(".lock")):
         _atomic_write_json(bp_path, state)
+    _emit_cell_decision_effect(
+        action="record_cs_backpressure",
+        consumer_id="org_bus.backpressure_consumer",
+        activation_mechanism="scripts/org_bus.py:record_cs_backpressure",
+        before="no_cooldown",
+        after=f"cooldown:{cooldown}s:http_{status_code}",
+        receipt_id=f"bp:{status_code}:{int(now)}",
+        effective=True,
+        ops_dir=bp_path.parent,
+    )
     return state
 
 
@@ -108,6 +172,15 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
         if registry is not None:
             registry.record_success(cs_circuit_name, key=method, permit=permit)
             outcome_recorded = True
+        _emit_cell_decision_effect(
+            action="call_cs",
+            consumer_id="org_bus.cs_rpc_consumer",
+            activation_mechanism="scripts/org_bus.py:call_cs",
+            before=f"rpc_pending:{method}",
+            after=f"rpc_ok:{method}",
+            receipt_id=f"cs:{method}",
+            effective=True,
+        )
         return parsed
     except urllib.error.HTTPError as exc:
         if registry is not None and classify_error is not None:
@@ -135,6 +208,16 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
             if exc.code in (429, 402):
                 ob.record_cs_backpressure(status_code=exc.code, retry_after_s=retry_after_s)
         body = exc.read().decode("utf-8", errors="replace")
+        _emit_cell_decision_effect(
+            action="call_cs",
+            consumer_id="org_bus.cs_rpc_consumer",
+            activation_mechanism="scripts/org_bus.py:call_cs",
+            before=f"rpc_pending:{method}",
+            after=f"rpc_http_{exc.code}:{method}",
+            receipt_id=f"cs:{method}:http_{exc.code}",
+            effective=False,
+            detail={"http_status": int(exc.code)},
+        )
         raise ConversationServiceError(
             f"ConversationService/{method} HTTP {exc.code}: {body}",
             status_code=exc.code,
@@ -142,7 +225,7 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
             method=method,
             body=body,
         ) from exc
-    except (TimeoutError, urllib.error.URLError, OSError):
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
         if registry is not None and ErrorClass is not None:
             registry.record_failure(
                 cs_circuit_name,
@@ -151,6 +234,16 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
                 permit=permit,
             )
             outcome_recorded = True
+        _emit_cell_decision_effect(
+            action="call_cs",
+            consumer_id="org_bus.cs_rpc_consumer",
+            activation_mechanism="scripts/org_bus.py:call_cs",
+            before=f"rpc_pending:{method}",
+            after=f"rpc_error:{type(exc).__name__}:{method}",
+            receipt_id=f"cs:{method}:err",
+            effective=False,
+            detail={"error_type": type(exc).__name__},
+        )
         raise
     finally:
         if registry is not None and permit is not None and not outcome_recorded:
@@ -220,6 +313,15 @@ def send_conversation_message(
                     http_status=404,
                     inbox_dir=inbox_dir,
                 )
+                _emit_cell_decision_effect(
+                    action="send_conversation_message",
+                    consumer_id="org_bus.message_delivery_consumer",
+                    activation_mechanism="scripts/org_bus.py:send_conversation_message",
+                    before="unsent",
+                    after="delivered:durable_inbox",
+                    receipt_id=f"msg:{clean_cid}:durable_inbox",
+                    effective=True,
+                )
                 return {
                     "conversation_id": clean_cid,
                     "sent": False,
@@ -239,6 +341,15 @@ def send_conversation_message(
                     "inbox_path": str(sentinel_path),
                     "response": {},
                 }
+            _emit_cell_decision_effect(
+                action="send_conversation_message",
+                consumer_id="org_bus.message_delivery_consumer",
+                activation_mechanism="scripts/org_bus.py:send_conversation_message",
+                before="unsent",
+                after="failed:http_404",
+                receipt_id=f"msg:{clean_cid}:http_404",
+                effective=False,
+            )
             return {
                 "conversation_id": clean_cid,
                 "sent": False,
@@ -257,6 +368,15 @@ def send_conversation_message(
                 "response": {},
             }
         raise
+    _emit_cell_decision_effect(
+        action="send_conversation_message",
+        consumer_id="org_bus.message_delivery_consumer",
+        activation_mechanism="scripts/org_bus.py:send_conversation_message",
+        before="unsent",
+        after="delivered:rpc:SendMessage",
+        receipt_id=f"msg:{clean_cid}:rpc:SendMessage",
+        effective=True,
+    )
     return {
         "conversation_id": clean_cid,
         "sent": True,

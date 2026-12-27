@@ -20,6 +20,61 @@ from fractalpus.bus import BusCommandSpec
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit canonical 2-event DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.shatter"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _stage_json(target: Path, payload: Any) -> Path:
     """Prepare a complete, durable sibling file before publishing either JSON output."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -114,6 +169,8 @@ def _validate_and_normalize_token(root: Path, raw_token: str) -> str:
 def expand_scope_globs(
     repo_root: Path,
     scope: Sequence[str] | None,
+    *,
+    emit_ledger: bool = True,
 ) -> list[str] | None:
     """Expand repeatable or comma-separated repo-relative paths/globs to existing POSIX paths.
 
@@ -160,7 +217,20 @@ def expand_scope_globs(
                     )
                 matched.add(resolved.relative_to(root).as_posix())
 
-    return sorted(matched)
+    result = sorted(matched)
+    if emit_ledger:
+        _emit_bus_decision_effect(
+            action="expand_scope_globs",
+            effective=bool(result),
+            consumer_id="fractalpus.bus.shatter.wave_compiler",
+            activation_mechanism="fractalpus/bus/shatter.py:expand_scope_globs",
+            before=f"patterns={len(raw_tokens)}",
+            after=f"matched={len(result)}",
+            receipt_id=f"shatter_scope:{len(raw_tokens)}:{len(result)}",
+            ops_dir=root / ".ops",
+            detail={"pattern_count": len(raw_tokens), "matched_count": len(result)},
+        )
+    return result
 
 
 def _has_valid_publishable_lanes(report: Mapping[str, Any]) -> bool:
@@ -309,6 +379,26 @@ def _publish_wave(
         for target, (key, tmp) in staged.items():
             os.replace(tmp, target)
             written[f"{key}_out"] = target.as_posix()
+    repo_root_raw = (
+        (report.get("bus_launch_manifest") or {}).get("repo_root")
+        if isinstance(report.get("bus_launch_manifest"), Mapping)
+        else None
+    )
+    ops_dir = (Path(repo_root_raw).resolve() / ".ops") if repo_root_raw else None
+    _emit_bus_decision_effect(
+        action="publish_wave",
+        effective=bool(written.get("briefs") or staged),
+        consumer_id="fractalpus.bus.shatter.wave_manifest",
+        activation_mechanism="fractalpus/bus/shatter.py:_publish_wave",
+        before=f"staged={len(staged)}",
+        after=f"briefs={len(written.get('briefs') or ())},outputs={len(staged)}",
+        receipt_id=f"shatter_pub:{report.get('wave_id') or 'wave'}:{len(written.get('briefs') or ())}",
+        ops_dir=ops_dir,
+        detail={
+            "brief_count": len(written.get("briefs") or ()),
+            "manifest_out": str(written.get("bus_launch_manifest_out") or ""),
+        },
+    )
 
 
 def _emit_shatter_ledger_receipts(
@@ -481,7 +571,11 @@ def shatter_wave(
 
     root = Path(repo_root).resolve()
     resolved_wave_id = _resolve_wave_id(root, wave_id)
-    target_files = expand_scope_globs(root, scope)
+    target_files = expand_scope_globs(
+        root,
+        scope,
+        emit_ledger=bool(emit_ledger and not dry_run),
+    )
     # Plan paths without letting the compiler write briefs or JSON before validation.
     briefs_dir = None if dry_run else Path(tempfile.gettempdir()) / f"shatter-{uuid.uuid4().hex}"
 
@@ -664,6 +758,17 @@ def cmd_shatter(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        _emit_bus_decision_effect(
+            action="cmd_shatter",
+            effective=False,
+            consumer_id="fractalpus.bus.shatter.cli_caller",
+            activation_mechanism="fractalpus/bus/shatter.py:cmd_shatter",
+            before="shatter_start",
+            after=f"error:{type(exc).__name__}",
+            receipt_id=f"shatter_err:{getattr(args, 'wave_id', '') or 'default'}",
+            ops_dir=Path(args.repo_root).resolve() / ".ops",
+            detail={"dry_run": bool(getattr(args, "dry_run", False))},
+        )
         return 2
 
     if bool(getattr(args, "json_output", False)):
@@ -676,6 +781,23 @@ def cmd_shatter(args: argparse.Namespace) -> int:
         manifest_out = written.get("bus_launch_manifest_out")
         if manifest_out:
             print(f"Manifest: {manifest_out}")
+
+    if not bool(getattr(args, "dry_run", False)):
+        _emit_bus_decision_effect(
+            action="cmd_shatter",
+            effective=bool(report.get("ok")),
+            consumer_id="fractalpus.bus.shatter.cli_caller",
+            activation_mechanism="fractalpus/bus/shatter.py:cmd_shatter",
+            before=f"wave_id={report.get('wave_id') or ''},granularity={args.granularity}",
+            after=f"ok={bool(report.get('ok'))},lanes={int(report.get('lane_count') or 0)}",
+            receipt_id=f"shatter_cmd:{report.get('wave_id') or 'default'}:{int(report.get('lane_count') or 0)}",
+            ops_dir=Path(args.repo_root).resolve() / ".ops",
+            detail={
+                "ok": bool(report.get("ok")),
+                "lane_count": int(report.get("lane_count") or 0),
+                "wave_id": str(report.get("wave_id") or ""),
+            },
+        )
 
     return 0 if report.get("ok") else 1
 

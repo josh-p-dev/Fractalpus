@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -104,6 +105,62 @@ def _canonical_payload_sha256(payload: Mapping[str, Any]) -> str:
     filtered = {k: v for k, v in payload.items() if k != "receipt_sha256"}
     canonical = json.dumps(filtered, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _emit_axis_b_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open telemetry emitter recording Axis B gauntlet DecisionContractV1/DecisionEffectV1."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.axis_b_gauntlet"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _make_loopback_server(chrome_tabs: int) -> tuple[ThreadingHTTPServer, str, threading.Thread]:
@@ -1478,51 +1535,123 @@ def run_axis_b_gauntlet(
     )
 
     started_mono = time.monotonic()
-    server, base_url, server_thread = _make_loopback_server(chrome_tabs)
     try:
-        privacy_rail_gate = _run_privacy_rail_gate(validated_out, effective_repo_root)
-        chrome_gate = _run_chrome_and_hdesk_gate(
+        server, base_url, server_thread = _make_loopback_server(chrome_tabs)
+        try:
+            privacy_rail_gate = _run_privacy_rail_gate(validated_out, effective_repo_root)
+            chrome_gate = _run_chrome_and_hdesk_gate(
+                validated_out,
+                effective_repo_root,
+                base_url,
+                chrome_tabs=chrome_tabs,
+                run_live_chrome=run_live_chrome,
+                culd_bin=culd_bin,
+            )
+            tier_b_gate = _run_tier_b_pause_gate(base_url)
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2.0)
+
+        cerebellum_gate = _run_cerebellum_and_demotion_gate(
             validated_out,
             effective_repo_root,
-            base_url,
-            chrome_tabs=chrome_tabs,
-            run_live_chrome=run_live_chrome,
-            culd_bin=culd_bin,
         )
-        tier_b_gate = _run_tier_b_pause_gate(base_url)
-    finally:
-        server.shutdown()
-        server.server_close()
-        server_thread.join(timeout=2.0)
+        visual_pr_gate = _run_visual_pr_gate_check(validated_out, live_jev=live_jev)
 
-    cerebellum_gate = _run_cerebellum_and_demotion_gate(
-        validated_out,
-        effective_repo_root,
+        gates = {
+            "privacy_rail_gate": privacy_rail_gate,
+            "chrome_6_tabs_and_hdesk_gate": chrome_gate,
+            "tier_b_pause_gate": tier_b_gate,
+            "cerebellum_and_demotion_gate": cerebellum_gate,
+            "visual_pr_gate_check": visual_pr_gate,
+        }
+        all_ok = all(bool(g.get("passed")) for g in gates.values())
+        receipt_path = validated_out / RECEIPT_FILENAME
+
+        receipt: dict[str, Any] = {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "ok": all_ok,
+            "timestamp_utc": _utc_now_iso(),
+            "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            "output_dir": str(validated_out),
+            "receipt_path": str(receipt_path),
+            "gates": gates,
+        }
+        receipt["receipt_sha256"] = _canonical_payload_sha256(receipt)
+
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except Exception as exc:
+        _emit_axis_b_decision_effect(
+            action="run_axis_b_gauntlet",
+            consumer_id="cul.axis_b.gauntlet_receipt_consumer",
+            activation_mechanism="fractalpus.cul.axis_b_gauntlet:run_axis_b_gauntlet",
+            before="gauntlet_pending",
+            after=f"gauntlet_crashed:{type(exc).__name__}",
+            receipt_id=f"axis_b_crash:{type(exc).__name__}",
+            effective=False,
+            crashed=True,
+            ops_dir=None,
+            detail={"error_type": type(exc).__name__},
+        )
+        raise
+
+    receipt_sha = str(receipt["receipt_sha256"])
+    _gate_consumers: tuple[tuple[str, str, str], ...] = (
+        (
+            "privacy_rail_gate",
+            "cul.axis_b.privacy_rail_verifier",
+            "fractalpus.cul.axis_b_gauntlet:_run_privacy_rail_gate",
+        ),
+        (
+            "chrome_6_tabs_and_hdesk_gate",
+            "cul.axis_b.browser_hdesk_verifier",
+            "fractalpus.cul.axis_b_gauntlet:_run_chrome_and_hdesk_gate",
+        ),
+        (
+            "tier_b_pause_gate",
+            "cul.axis_b.tier_b_handoff_verifier",
+            "fractalpus.cul.axis_b_gauntlet:_run_tier_b_pause_gate",
+        ),
+        (
+            "cerebellum_and_demotion_gate",
+            "cul.axis_b.cerebellum_replay_verifier",
+            "fractalpus.cul.axis_b_gauntlet:_run_cerebellum_and_demotion_gate",
+        ),
+        (
+            "visual_pr_gate_check",
+            "cul.axis_b.visual_pr_verifier",
+            "fractalpus.cul.axis_b_gauntlet:_run_visual_pr_gate_check",
+        ),
     )
-    visual_pr_gate = _run_visual_pr_gate_check(validated_out, live_jev=live_jev)
+    for gate_name, consumer_id, mechanism in _gate_consumers:
+        gate_passed = bool(gates[gate_name].get("passed"))
+        _emit_axis_b_decision_effect(
+            action=gate_name,
+            consumer_id=consumer_id,
+            activation_mechanism=mechanism,
+            before=f"{gate_name}_pending",
+            after=f"{gate_name}_passed" if gate_passed else f"{gate_name}_failed",
+            receipt_id=f"{receipt_sha}:{gate_name}",
+            effective=gate_passed,
+            crashed=False,
+            ops_dir=None,
+            detail={"passed": gate_passed},
+        )
 
-    gates = {
-        "privacy_rail_gate": privacy_rail_gate,
-        "chrome_6_tabs_and_hdesk_gate": chrome_gate,
-        "tier_b_pause_gate": tier_b_gate,
-        "cerebellum_and_demotion_gate": cerebellum_gate,
-        "visual_pr_gate_check": visual_pr_gate,
-    }
-    all_ok = all(bool(g.get("passed")) for g in gates.values())
-    receipt_path = validated_out / RECEIPT_FILENAME
-
-    receipt: dict[str, Any] = {
-        "schema_version": RECEIPT_SCHEMA_VERSION,
-        "ok": all_ok,
-        "timestamp_utc": _utc_now_iso(),
-        "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
-        "output_dir": str(validated_out),
-        "receipt_path": str(receipt_path),
-        "gates": gates,
-    }
-    receipt["receipt_sha256"] = _canonical_payload_sha256(receipt)
-
-    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    passed_gates = sum(1 for g in gates.values() if g.get("passed"))
+    _emit_axis_b_decision_effect(
+        action="run_axis_b_gauntlet",
+        consumer_id="cul.axis_b.gauntlet_receipt_consumer",
+        activation_mechanism="fractalpus.cul.axis_b_gauntlet:run_axis_b_gauntlet",
+        before="gauntlet_pending",
+        after="gauntlet_passed" if all_ok else "gauntlet_failed",
+        receipt_id=receipt_sha,
+        effective=bool(all_ok),
+        crashed=False,
+        ops_dir=None,
+        detail={"all_ok": bool(all_ok), "passed_gates": passed_gates, "gate_count": len(gates)},
+    )
     return receipt
 
 

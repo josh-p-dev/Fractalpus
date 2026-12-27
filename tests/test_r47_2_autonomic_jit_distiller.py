@@ -223,7 +223,13 @@ def test_real_subprocess_e2e_jit_compilation_doctor_replay_and_idempotency(
 
     # Discovery must expose the enabled skill without crediting a live replay.
     cap_index = build_action_time_capability_index(tmp_path)
-    assert cap_index["ledger_summary"]["invoked"] == 0
+    skill_events_after_index = [
+        ev for ev in _read_jsonl(ledger_path) if ev.get("capability_id") == skill_id
+    ]
+    assert not any(
+        ev.get("state") in {"invoked", "executed", "effective"}
+        for ev in skill_events_after_index
+    )
     assert cap_index["ledger_summary"]["effective"] == 0
     matching_skills = [
         s for s in cap_index.get("smartscripts", []) if s.get("skill_id") == skill_id

@@ -12,11 +12,70 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 from typing import Any
 
 from fractalpus.epistemic.reopen_triggers import utc_now_iso
+
+ORGAN_ID = "fractalpus.epistemic.p3_trial_harness"
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 ARMS: tuple[str, ...] = (
     "executable_demo",
@@ -237,10 +296,30 @@ class P3TrialHarness:
         opportunity: TrialOpportunity,
         *,
         assigned_utc: str | None = None,
+        provenance: str = "live_execution",
     ) -> TrialAssignment:
         """Idempotently assign an opportunity using stratified permuted-block randomization."""
         existing = self._assignments.get(opportunity.opportunity_id)
         if existing is not None:
+            _emit_epistemic_decision_effect(
+                organ_id=ORGAN_ID,
+                action="assign",
+                consumer_id=f"p3_arm:{existing.arm}",
+                activation_mechanism="direct_call",
+                effective=False,
+                provenance=provenance,
+                before=f"existing:{existing.arm}",
+                after=f"existing:{existing.arm}",
+                receipt_id=existing.opportunity_id,
+                ops_dir=self.ledger_path.parent,
+                detail={
+                    "opportunity_id": existing.opportunity_id,
+                    "opportunity_class": existing.opportunity_class,
+                    "arm": existing.arm,
+                    "block_index": existing.block_index,
+                    "idempotent_replay": True,
+                },
+            )
             return existing
 
         cls_name = opportunity.opportunity_class
@@ -267,6 +346,25 @@ class P3TrialHarness:
         )
         self._append_event("assign", asg.to_dict())
         self._register_assignment_state(asg)
+        _emit_epistemic_decision_effect(
+            organ_id=ORGAN_ID,
+            action="assign",
+            consumer_id=f"p3_arm:{asg.arm}",
+            activation_mechanism="direct_call",
+            effective=(provenance == "live_execution"),
+            provenance=provenance,
+            before="unassigned",
+            after=f"assigned:{asg.arm}:block={asg.block_index}",
+            receipt_id=asg.opportunity_id,
+            ops_dir=self.ledger_path.parent,
+            detail={
+                "opportunity_id": asg.opportunity_id,
+                "opportunity_class": asg.opportunity_class,
+                "arm": asg.arm,
+                "block_index": asg.block_index,
+                "idempotent_replay": False,
+            },
+        )
         return asg
 
     def get_assignment(self, opportunity_id: str) -> TrialAssignment | None:
@@ -348,9 +446,42 @@ class P3TrialHarness:
         )
         self._append_event("outcome", outcome.to_dict())
         self._outcomes[opportunity_id] = outcome
+        provenance = (
+            "dry_run"
+            if outcome.dry_run
+            else ("synthetic_test" if outcome.synthetic else "live_execution")
+        )
+        _emit_epistemic_decision_effect(
+            organ_id=ORGAN_ID,
+            action="record_outcome",
+            consumer_id=f"p3_arm:{outcome.arm}",
+            activation_mechanism="direct_call",
+            effective=bool(outcome.effective),
+            provenance=provenance,
+            before=f"arm:{outcome.arm}:dry_run={outcome.dry_run}",
+            after=(
+                f"effective={outcome.effective}:net={outcome.net_benefit:.4f}:"
+                f"reason={outcome.null_work_rejected_reason}"
+            ),
+            receipt_id=outcome.opportunity_id,
+            ops_dir=self.ledger_path.parent,
+            detail={
+                "opportunity_id": outcome.opportunity_id,
+                "arm": outcome.arm,
+                "effective": outcome.effective,
+                "dry_run": outcome.dry_run,
+                "synthetic": outcome.synthetic,
+                "null_work_rejected_reason": outcome.null_work_rejected_reason,
+            },
+        )
         return outcome
 
-    def evaluate_p3(self, min_n_per_arm: int = 10) -> P3Verdict:
+    def evaluate_p3(
+        self,
+        min_n_per_arm: int = 10,
+        *,
+        provenance: str = "live_execution",
+    ) -> P3Verdict:
         """Require real observations in every arm before either comparison.
 
         Exclude dry runs and synthetic rows entirely. Missing outcomes count as
@@ -402,7 +533,7 @@ class P3TrialHarness:
         ]
         if underpowered_arms:
             detail = f"underpowered_arms={','.join(underpowered_arms)} (min_n={min_n_per_arm})"
-            return P3Verdict(
+            verdict = P3Verdict(
                 verdict="UNDERPOWERED",
                 min_n_per_arm=min_n_per_arm,
                 arm_summaries=summaries,
@@ -412,6 +543,26 @@ class P3TrialHarness:
                 condition_2_detail=detail,
                 effective_total=effective_total,
             )
+            _emit_epistemic_decision_effect(
+                organ_id=ORGAN_ID,
+                action="evaluate_p3",
+                consumer_id="p3_verdict_gate",
+                activation_mechanism="direct_call",
+                effective=(verdict.verdict == "CONFIRMED" and provenance == "live_execution"),
+                provenance=provenance,
+                before=f"min_n={min_n_per_arm}:effective_total={effective_total}",
+                after=f"verdict={verdict.verdict}",
+                receipt_id=f"p3:{verdict.verdict}:{effective_total}",
+                ops_dir=self.ledger_path.parent,
+                detail={
+                    "verdict": verdict.verdict,
+                    "min_n_per_arm": verdict.min_n_per_arm,
+                    "effective_total": verdict.effective_total,
+                    "condition_1_passed": verdict.condition_1_passed,
+                    "condition_2_passed": verdict.condition_2_passed,
+                },
+            )
+            return verdict
 
         demo = summaries["executable_demo"]
         standing = summaries["standing_perception_review"]
@@ -436,9 +587,9 @@ class P3TrialHarness:
             f"silent_mean_net={silent.mean_net_benefit:.4f}"
         )
 
-        verdict = "CONFIRMED" if (cond1_ok and cond2_ok) else "FALSIFIED"
-        return P3Verdict(
-            verdict=verdict,
+        verdict_label = "CONFIRMED" if (cond1_ok and cond2_ok) else "FALSIFIED"
+        verdict = P3Verdict(
+            verdict=verdict_label,
             min_n_per_arm=min_n_per_arm,
             arm_summaries=summaries,
             condition_1_passed=cond1_ok,
@@ -447,6 +598,26 @@ class P3TrialHarness:
             condition_2_detail=cond2_detail,
             effective_total=effective_total,
         )
+        _emit_epistemic_decision_effect(
+            organ_id=ORGAN_ID,
+            action="evaluate_p3",
+            consumer_id="p3_verdict_gate",
+            activation_mechanism="direct_call",
+            effective=(verdict.verdict == "CONFIRMED" and provenance == "live_execution"),
+            provenance=provenance,
+            before=f"min_n={min_n_per_arm}:effective_total={effective_total}",
+            after=f"verdict={verdict.verdict}",
+            receipt_id=f"p3:{verdict.verdict}:{effective_total}",
+            ops_dir=self.ledger_path.parent,
+            detail={
+                "verdict": verdict.verdict,
+                "min_n_per_arm": verdict.min_n_per_arm,
+                "effective_total": verdict.effective_total,
+                "condition_1_passed": verdict.condition_1_passed,
+                "condition_2_passed": verdict.condition_2_passed,
+            },
+        )
+        return verdict
 
 
 def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
@@ -521,7 +692,7 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
             opportunity_class="null_work_probe",
             summary=name,
         )
-        harness.assign(opp)
+        harness.assign(opp, provenance="synthetic_test")
         out = harness.record_outcome(opp.opportunity_id, synthetic=True, **kwargs)
         if out.effective:
             effective_count += 1

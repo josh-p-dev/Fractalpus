@@ -39,6 +39,7 @@ from fractalpus.comms.envelope import (
     make_envelope,
     redact_payload,
 )
+from fractalpus.infra.resilience import ErrorClass, classify_error
 
 __all__ = [
     "default_live_transport",
@@ -99,18 +100,124 @@ def _is_l0_recipient(recipient: dict[str, Any]) -> bool:
     return logical_key == "@l0" or role == "l0" or slot == "l0"
 
 
+_VALID_ERROR_CLASS_VALUES = frozenset(member.value for member in ErrorClass)
+_STATUS_CODE_RE = re.compile(r"\b(?:http[/\s]*|status[\s:=]*)(\d{3})\b", re.IGNORECASE)
+
+
+def _extract_status_code_from_result(result: Any, error_text: str) -> int | None:
+    """Extract an integer HTTP status code from a transport result dict or error text."""
+    if isinstance(result, dict):
+        for key in ("http_status", "status_code", "status", "code"):
+            val = result.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    if error_text:
+        match = _STATUS_CODE_RE.search(error_text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _classify_transport_error(
+    exc: BaseException | None,
+    error_text: str = "",
+    status_code: int | None = None,
+) -> ErrorClass:
+    """Classify a transport failure exception or error text via infra.resilience."""
+    return classify_error(
+        exc if exc is not None else RuntimeError(error_text or "transport_failed"),
+        status_code=status_code,
+    )
+
+
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.comms.router"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"comms:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=ops_dir,
+        )
+    except Exception:
+        return None
+
+
 def default_live_transport(
     cid: str, text: str, envelope: CommsEnvelopeV1
 ) -> dict[str, Any]:
     """Fail-open live delivery via org_bus conversation service; never fakes success."""
     del envelope
     target_cid = str(cid or "").strip()
+
+    def _finish_transport(res: dict[str, Any]) -> dict[str, Any]:
+        detail = {"error_class": str(res["error_class"])} if "error_class" in res else None
+        _emit_comms_decision_effect(
+            action="default_live_transport",
+            consumer_id="fractalpus.bus.conversation_service",
+            activation_mechanism="fractalpus/comms/router.py:default_live_transport",
+            before=f"cid:{target_cid or 'empty'}",
+            after=str(res.get("transport") or "unavailable"),
+            receipt_id=str(res.get("cid") or target_cid or "empty_cid"),
+            effective=bool(res.get("ok")),
+            crashed=False,
+            ops_dir=None,
+            detail=detail,
+        )
+        return res
+
     if not target_cid:
-        return {
-            "ok": False,
-            "transport": "unavailable",
-            "error": "empty_conversation_id",
-        }
+        err_text = "empty_conversation_id"
+        err_class = _classify_transport_error(None, err_text)
+        return _finish_transport(
+            {
+                "ok": False,
+                "transport": "unavailable",
+                "error": err_text,
+                "error_class": err_class.value,
+            }
+        )
 
     env_present = any(bool(os.environ.get(name, "").strip()) for name in _ANTIGRAVITY_ENV_VARS)
     try:
@@ -118,19 +225,28 @@ def default_live_transport(
 
         bus_mod = resolve_org_bus()
     except Exception as exc:
-        return {
-            "ok": False,
-            "transport": "unavailable",
-            "error": redact_secret_text(f"bus_unavailable: {exc}", max_len=240),
-        }
+        err_class = _classify_transport_error(exc)
+        return _finish_transport(
+            {
+                "ok": False,
+                "transport": "unavailable",
+                "error": redact_secret_text(f"bus_unavailable: {exc}", max_len=240),
+                "error_class": err_class.value,
+            }
+        )
 
     send_fn = getattr(bus_mod, "send_conversation_message", None)
     if not callable(send_fn):
-        return {
-            "ok": False,
-            "transport": "unavailable",
-            "error": "send_conversation_message_unavailable",
-        }
+        err_text = "send_conversation_message_unavailable"
+        err_class = _classify_transport_error(None, err_text)
+        return _finish_transport(
+            {
+                "ok": False,
+                "transport": "unavailable",
+                "error": err_text,
+                "error_class": err_class.value,
+            }
+        )
 
     if not env_present and not hasattr(bus_mod, "_force_live_transport_in_tests"):
         # Attempt call only if bus is configured or explicitly mocked; fail-open on error.
@@ -140,29 +256,52 @@ def default_live_transport(
     try:
         result = send_fn(target_cid, safe_text, allow_file_inbox=False)
     except Exception as exc:
-        return {
-            "ok": False,
-            "transport": "unavailable",
-            "error": redact_secret_text(str(exc), max_len=240),
-        }
+        err_class = _classify_transport_error(exc)
+        return _finish_transport(
+            {
+                "ok": False,
+                "transport": "unavailable",
+                "error": redact_secret_text(str(exc), max_len=240),
+                "error_class": err_class.value,
+            }
+        )
 
-    if result is True or (isinstance(result, dict) and result.get("ok") is True):
-        return {
-            "ok": True,
-            "transport": "conversation_service",
-            "cid": target_cid,
-        }
+    if result is True or (
+        isinstance(result, dict)
+        and (
+            result.get("ok") is True
+            or (result.get("sent") is True and result.get("ok") is not False)
+        )
+    ):
+        transport_name = (
+            str(result.get("transport") or "conversation_service")
+            if isinstance(result, dict)
+            else "conversation_service"
+        )
+        return _finish_transport(
+            {
+                "ok": True,
+                "transport": transport_name,
+                "cid": target_cid,
+            }
+        )
 
     err_detail = (
         result.get("error")
         if isinstance(result, dict) and result.get("error")
         else f"delivery_failed:{type(result).__name__}"
     )
-    return {
-        "ok": False,
-        "transport": "unavailable",
-        "error": redact_secret_text(str(err_detail), max_len=240),
-    }
+    err_text = str(err_detail)
+    status_code = _extract_status_code_from_result(result, err_text)
+    err_class = _classify_transport_error(None, err_text, status_code=status_code)
+    return _finish_transport(
+        {
+            "ok": False,
+            "transport": "unavailable",
+            "error": redact_secret_text(err_text, max_len=240),
+            "error_class": err_class.value,
+        }
+    )
 
 
 def _compute_delivery_state(
@@ -253,10 +392,12 @@ def _deliver_to_recipients(
         try:
             transport_res = transport(cid, push_text, envelope)
         except Exception as exc:
+            err_class = _classify_transport_error(exc)
             transport_res = {
                 "ok": False,
                 "transport": "error",
                 "error": redact_secret_text(str(exc), max_len=240),
+                "error_class": err_class.value,
             }
 
         if isinstance(transport_res, dict) and transport_res.get("ok") is True:
@@ -279,6 +420,22 @@ def _deliver_to_recipients(
                 if isinstance(transport_res, dict)
                 else "transport_failed"
             )
+            status_code = _extract_status_code_from_result(transport_res, err_msg)
+            raw_error_class = (
+                transport_res.get("error_class") if isinstance(transport_res, dict) else None
+            )
+            if status_code is not None:
+                err_class_value = _classify_transport_error(
+                    None, err_msg, status_code=status_code
+                ).value
+            elif isinstance(raw_error_class, ErrorClass):
+                err_class_value = raw_error_class.value
+            elif isinstance(raw_error_class, str) and raw_error_class in _VALID_ERROR_CLASS_VALUES:
+                err_class_value = raw_error_class
+            else:
+                err_class_value = _classify_transport_error(
+                    None, err_msg, status_code=None
+                ).value
             spool_res = spool_to_inbox(
                 cid,
                 envelope,
@@ -294,6 +451,7 @@ def _deliver_to_recipients(
                     "state": "spooled_inbox",
                     "reason": "transport_failed",
                     "error": redact_secret_text(err_msg, max_len=240),
+                    "error_class": err_class_value,
                     "spool": redact_payload(spool_res),
                 }
             )
@@ -315,6 +473,20 @@ def route_envelope(
     resolved_ops_dir = resolve_comms_ops_dir(ops_dir)
     active_transport = transport if transport is not None else default_live_transport
 
+    def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        _emit_comms_decision_effect(
+            action="route_envelope",
+            consumer_id="fractalpus.bus.recipient_delivery",
+            activation_mechanism="fractalpus/comms/router.py:route_envelope",
+            before=f"unrouted:{env.priority.value}:{env.kind.value}",
+            after=str(result.get("delivery_state") or "unknown"),
+            receipt_id=str(result.get("flushed_envelope_id") or env.envelope_id),
+            effective=result.get("delivery_state") != "duplicate_suppressed",
+            crashed=False,
+            ops_dir=resolved_ops_dir,
+        )
+        return result
+
     # 1. DIGEST priority (MERGED, PROGRESS, DIGEST): coalesce without waking @l0 on ticks.
     if env.priority == EnvelopePriority.DIGEST:
         coalescer = DigestCoalescer(
@@ -323,21 +495,23 @@ def route_envelope(
         )
         append_res = coalescer.append(env, wave_complete=wave_complete)
         if not append_res["should_flush"]:
-            return {
-                "ok": True,
-                "envelope_id": env.envelope_id,
-                "idempotency_key": env.idempotency_key,
-                "kind": env.kind.value,
-                "priority": env.priority.value,
-                "to": env.to,
-                "delivery_state": "coalesced_digest",
-                "deliveries": [],
-                "woke_l0": False,
-                "fallback_to_l0": False,
-                "spooled_count": 0,
-                "pushed_count": 0,
-                "coalesced": append_res,
-            }
+            return _finish(
+                {
+                    "ok": True,
+                    "envelope_id": env.envelope_id,
+                    "idempotency_key": env.idempotency_key,
+                    "kind": env.kind.value,
+                    "priority": env.priority.value,
+                    "to": env.to,
+                    "delivery_state": "coalesced_digest",
+                    "deliveries": [],
+                    "woke_l0": False,
+                    "fallback_to_l0": False,
+                    "spooled_count": 0,
+                    "pushed_count": 0,
+                    "coalesced": append_res,
+                }
+            )
 
         flush_reason = "wave_complete" if wave_complete else "milestone_batch"
         target = env.to or "@l0"
@@ -347,21 +521,23 @@ def route_envelope(
             target=target,
         )
         if flushed_env is None:
-            return {
-                "ok": True,
-                "envelope_id": env.envelope_id,
-                "idempotency_key": env.idempotency_key,
-                "kind": env.kind.value,
-                "priority": env.priority.value,
-                "to": env.to,
-                "delivery_state": "coalesced_digest",
-                "deliveries": [],
-                "woke_l0": False,
-                "fallback_to_l0": False,
-                "spooled_count": 0,
-                "pushed_count": 0,
-                "coalesced": append_res,
-            }
+            return _finish(
+                {
+                    "ok": True,
+                    "envelope_id": env.envelope_id,
+                    "idempotency_key": env.idempotency_key,
+                    "kind": env.kind.value,
+                    "priority": env.priority.value,
+                    "to": env.to,
+                    "delivery_state": "coalesced_digest",
+                    "deliveries": [],
+                    "woke_l0": False,
+                    "fallback_to_l0": False,
+                    "spooled_count": 0,
+                    "pushed_count": 0,
+                    "coalesced": append_res,
+                }
+            )
 
         recipients = resolve_address(
             target,
@@ -377,22 +553,24 @@ def route_envelope(
             transport=active_transport,
         )
         delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
-        return {
-            "ok": True,
-            "envelope_id": env.envelope_id,
-            "flushed_envelope_id": flushed_env.envelope_id,
-            "idempotency_key": env.idempotency_key,
-            "kind": env.kind.value,
-            "priority": env.priority.value,
-            "to": target,
-            "delivery_state": delivery_state,
-            "deliveries": deliveries,
-            "woke_l0": woke_l0,
-            "fallback_to_l0": False,
-            "spooled_count": spooled_count,
-            "pushed_count": pushed_count,
-            "coalesced": append_res,
-        }
+        return _finish(
+            {
+                "ok": True,
+                "envelope_id": env.envelope_id,
+                "flushed_envelope_id": flushed_env.envelope_id,
+                "idempotency_key": env.idempotency_key,
+                "kind": env.kind.value,
+                "priority": env.priority.value,
+                "to": target,
+                "delivery_state": delivery_state,
+                "deliveries": deliveries,
+                "woke_l0": woke_l0,
+                "fallback_to_l0": False,
+                "spooled_count": spooled_count,
+                "pushed_count": pushed_count,
+                "coalesced": append_res,
+            }
+        )
 
     # 2. NORMAL priority PR_READY: route to #pr-ready subscribers (default @cos)
     #    WITHOUT waking @l0 when at least one non-@l0 subscriber exists.
@@ -427,20 +605,22 @@ def route_envelope(
             transport=active_transport,
         )
         delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
-        return {
-            "ok": True,
-            "envelope_id": env.envelope_id,
-            "idempotency_key": env.idempotency_key,
-            "kind": env.kind.value,
-            "priority": env.priority.value,
-            "to": env.to,
-            "delivery_state": delivery_state,
-            "deliveries": deliveries,
-            "woke_l0": woke_l0,
-            "fallback_to_l0": fallback_to_l0,
-            "spooled_count": spooled_count,
-            "pushed_count": pushed_count,
-        }
+        return _finish(
+            {
+                "ok": True,
+                "envelope_id": env.envelope_id,
+                "idempotency_key": env.idempotency_key,
+                "kind": env.kind.value,
+                "priority": env.priority.value,
+                "to": env.to,
+                "delivery_state": delivery_state,
+                "deliveries": deliveries,
+                "woke_l0": woke_l0,
+                "fallback_to_l0": fallback_to_l0,
+                "spooled_count": spooled_count,
+                "pushed_count": pushed_count,
+            }
+        )
 
     # 3. NORMAL priority DONE (and any other NORMAL kind): route to envelope.to,
     #    falling back to @l0 if unresolved.
@@ -470,20 +650,22 @@ def route_envelope(
             transport=active_transport,
         )
         delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
-        return {
-            "ok": True,
-            "envelope_id": env.envelope_id,
-            "idempotency_key": env.idempotency_key,
-            "kind": env.kind.value,
-            "priority": env.priority.value,
-            "to": env.to,
-            "delivery_state": delivery_state,
-            "deliveries": deliveries,
-            "woke_l0": woke_l0,
-            "fallback_to_l0": fallback_to_l0,
-            "spooled_count": spooled_count,
-            "pushed_count": pushed_count,
-        }
+        return _finish(
+            {
+                "ok": True,
+                "envelope_id": env.envelope_id,
+                "idempotency_key": env.idempotency_key,
+                "kind": env.kind.value,
+                "priority": env.priority.value,
+                "to": env.to,
+                "delivery_state": delivery_state,
+                "deliveries": deliveries,
+                "woke_l0": woke_l0,
+                "fallback_to_l0": fallback_to_l0,
+                "spooled_count": spooled_count,
+                "pushed_count": pushed_count,
+            }
+        )
 
     # 4. URGENT priority: immediate dispatch to ALL resolved recipients, spooling on
     #    any transient failure or unresolved logical role.
@@ -501,20 +683,22 @@ def route_envelope(
         transport=active_transport,
     )
     delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
-    return {
-        "ok": True,
-        "envelope_id": env.envelope_id,
-        "idempotency_key": env.idempotency_key,
-        "kind": env.kind.value,
-        "priority": env.priority.value,
-        "to": env.to,
-        "delivery_state": delivery_state,
-        "deliveries": deliveries,
-        "woke_l0": woke_l0,
-        "fallback_to_l0": False,
-        "spooled_count": spooled_count,
-        "pushed_count": pushed_count,
-    }
+    return _finish(
+        {
+            "ok": True,
+            "envelope_id": env.envelope_id,
+            "idempotency_key": env.idempotency_key,
+            "kind": env.kind.value,
+            "priority": env.priority.value,
+            "to": env.to,
+            "delivery_state": delivery_state,
+            "deliveries": deliveries,
+            "woke_l0": woke_l0,
+            "fallback_to_l0": False,
+            "spooled_count": spooled_count,
+            "pushed_count": pushed_count,
+        }
+    )
 
 
 def send_comms_message(

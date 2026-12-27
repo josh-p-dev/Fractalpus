@@ -70,6 +70,62 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE: tuple[tuple[Any, ...], "BloodBrowserRuntimeProbe"] | None = None
 
 
+def _emit_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.blood_browser_installer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 @dataclass
 class BloodBrowserConfig:
     """Runtime configuration for Blood Browser (default-ON)."""
@@ -594,6 +650,16 @@ def probe_blood_browser_runtime(
 
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE = (cfg_key, result)
+    _emit_decision_effect(
+        action="probe_blood_browser_runtime",
+        consumer_id="cul.blood_browser_runtime_consumer",
+        activation_mechanism="fractalpus/cul/blood_browser_installer.py:probe_blood_browser_runtime",
+        before="unprobed",
+        after=f"{result.backend_kind}:{result.available}:{result.reason}",
+        receipt_id=f"bb_probe:{result.backend_kind}:{result.version or 'none'}",
+        effective=bool(result.available),
+        provenance="live_execution",
+    )
     return result
 
 
@@ -641,6 +707,16 @@ def install_blood_browser_binary(
             machine=machine,
         )
         if resolved_platform_key is None:
+            _emit_decision_effect(
+                action="install_blood_browser_binary",
+                consumer_id="cul.blood_browser_install_consumer",
+                activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+                before="uninstalled",
+                after="unsupported_platform",
+                receipt_id=f"bb_install:{plat}:{arch}:unsupported",
+                effective=False,
+                provenance="live_execution",
+            )
             return {
                 "schema_version": SCHEMA_VERSION,
                 "ok": True,
@@ -675,6 +751,16 @@ def install_blood_browser_binary(
     )
 
     if dry_run:
+        _emit_decision_effect(
+            action="install_blood_browser_binary",
+            consumer_id="cul.blood_browser_install_consumer",
+            activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+            before="uninstalled",
+            after=f"dry_run:{resolved['tag']}",
+            receipt_id=f"bb_install_dry:{resolved_platform_key}:{resolved['tag']}",
+            effective=False,
+            provenance="dry_run",
+        )
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": True,
@@ -703,6 +789,16 @@ def install_blood_browser_binary(
             and _HEX64_RE.fullmatch(recorded_bin_sha.strip()) is not None
             and hmac.compare_digest(_sha256_file(binary_dest), recorded_bin_sha.strip().lower())
         ):
+            _emit_decision_effect(
+                action="install_blood_browser_binary",
+                consumer_id="cul.blood_browser_install_consumer",
+                activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+                before="present",
+                after=f"already_installed:{resolved['tag']}",
+                receipt_id=f"bb_install:{resolved_platform_key}:{resolved['tag']}",
+                effective=True,
+                provenance="live_execution",
+            )
             return {
                 "schema_version": SCHEMA_VERSION,
                 "ok": True,
@@ -804,6 +900,17 @@ def install_blood_browser_binary(
         "installed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     _write_json_atomic(receipt_path, receipt_payload)
+
+    _emit_decision_effect(
+        action="install_blood_browser_binary",
+        consumer_id="cul.blood_browser_install_consumer",
+        activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+        before="uninstalled",
+        after=f"installed:{resolved['tag']}",
+        receipt_id=f"bb_install:{resolved_platform_key}:{resolved['tag']}:{binary_sha256[:12]}",
+        effective=True,
+        provenance="live_execution",
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,

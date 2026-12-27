@@ -45,6 +45,61 @@ __all__ = [
 ]
 
 
+def _emit_hdesk_barrier_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Any = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.hdesk_barrier"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul_hdesk:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class BarrierTimeoutError(CulError, TimeoutError):
     """Raised when a cross-HDESK choreography barrier times out."""
 
@@ -215,64 +270,109 @@ class ChoreographyBarrier:
             (t0 + effective_timeout) if effective_timeout is not None else None
         )
 
+        abort_exc: BarrierPoisonedError | BarrierTimeoutError | None = None
+        abort_kind = ""
+        abort_reason = ""
+        receipt: BarrierReceipt | None = None
+
         with self._cond:
             if self._poisoned:
-                raise BarrierPoisonedError(
+                abort_kind = "poisoned"
+                abort_reason = str(self._poison_reason or "barrier_poisoned")
+                abort_exc = BarrierPoisonedError(
                     f"Barrier {self.phase.phase_id!r} poisoned "
                     f"(source={self._poison_source!r}): {self._poison_reason}"
                 )
-
-            self._arrived[lane_id] = {
-                "surface_kind": surface_kind,
-                "arrived_at": time.time(),
-                "payload": dict(payload or {}),
-            }
-
-            if len(self._arrived) >= self.phase.effective_quorum:
-                self._released = True
-                self._cond.notify_all()
             else:
-                while not self._released and not self._poisoned:
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            if self.phase.poison_on_abort:
-                                self._poisoned = True
-                                self._poison_reason = (
-                                    f"timeout after {effective_timeout}s waiting for "
-                                    f"quorum {self.phase.effective_quorum}"
+                self._arrived[lane_id] = {
+                    "surface_kind": surface_kind,
+                    "arrived_at": time.time(),
+                    "payload": dict(payload or {}),
+                }
+
+                if len(self._arrived) >= self.phase.effective_quorum:
+                    self._released = True
+                    self._cond.notify_all()
+                else:
+                    while not self._released and not self._poisoned:
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                if self.phase.poison_on_abort:
+                                    self._poisoned = True
+                                    self._poison_reason = (
+                                        f"timeout after {effective_timeout}s waiting for "
+                                        f"quorum {self.phase.effective_quorum}"
+                                    )
+                                    self._poison_source = lane_id
+                                    self._cond.notify_all()
+                                abort_kind = "timeout"
+                                abort_reason = f"timeout_after_{effective_timeout}s"
+                                abort_exc = BarrierTimeoutError(
+                                    f"Barrier {self.phase.phase_id!r} timed out for lane "
+                                    f"{lane_id!r} after {effective_timeout}s "
+                                    f"(arrived={sorted(self._arrived.keys())})"
                                 )
-                                self._poison_source = lane_id
-                                self._cond.notify_all()
-                            raise BarrierTimeoutError(
-                                f"Barrier {self.phase.phase_id!r} timed out for lane "
-                                f"{lane_id!r} after {effective_timeout}s "
-                                f"(arrived={sorted(self._arrived.keys())})"
-                            )
-                        self._cond.wait(timeout=remaining)
-                    else:
-                        self._cond.wait()
+                                break
+                            self._cond.wait(timeout=remaining)
+                        else:
+                            self._cond.wait()
 
-                if self._poisoned and not self._released:
-                    raise BarrierPoisonedError(
-                        f"Barrier {self.phase.phase_id!r} poisoned "
-                        f"(source={self._poison_source!r}): {self._poison_reason}"
+                    if abort_exc is None and self._poisoned and not self._released:
+                        abort_kind = "poisoned"
+                        abort_reason = str(self._poison_reason or "barrier_poisoned")
+                        abort_exc = BarrierPoisonedError(
+                            f"Barrier {self.phase.phase_id!r} poisoned "
+                            f"(source={self._poison_source!r}): {self._poison_reason}"
+                        )
+
+                if abort_exc is None:
+                    waited_ms = (time.monotonic() - t0) * 1000.0
+                    receipt = BarrierReceipt(
+                        phase_id=self.phase.phase_id,
+                        lane_id=lane_id,
+                        surface_kind=surface_kind,
+                        arrived_lanes=tuple(sorted(self._arrived.keys())),
+                        quorum=self.phase.effective_quorum,
+                        expected_count=len(self.phase.expected_lanes),
+                        waited_ms=waited_ms,
+                        released_at=time.time(),
+                        poisoned=self._poisoned,
                     )
+                    self._receipts.append(receipt)
 
-            waited_ms = (time.monotonic() - t0) * 1000.0
-            receipt = BarrierReceipt(
-                phase_id=self.phase.phase_id,
-                lane_id=lane_id,
-                surface_kind=surface_kind,
-                arrived_lanes=tuple(sorted(self._arrived.keys())),
-                quorum=self.phase.effective_quorum,
-                expected_count=len(self.phase.expected_lanes),
-                waited_ms=waited_ms,
-                released_at=time.time(),
-                poisoned=self._poisoned,
+        if abort_exc is not None:
+            _emit_hdesk_barrier_decision_effect(
+                action="barrier_arrive",
+                consumer_id="fractalpus.cul.ghost_hands.barrier_consumer",
+                activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+                before=f"waiting:{self.phase.phase_id}",
+                after=f"aborted:{abort_kind}",
+                receipt_id=f"barrier:{self.phase.phase_id}:{lane_id}:abort:{int(time.time() * 1000)}",
+                effective=False,
+                crashed=False,
+                detail={"phase_id": self.phase.phase_id, "lane_id": lane_id, "reason": abort_reason},
             )
-            self._receipts.append(receipt)
-            return receipt
+            raise abort_exc
+
+        assert receipt is not None
+        _emit_hdesk_barrier_decision_effect(
+            action="barrier_arrive",
+            consumer_id="fractalpus.cul.ghost_hands.barrier_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            before=f"waiting:{self.phase.phase_id}",
+            after=f"cleared:{lane_id}:q{receipt.quorum}/{receipt.expected_count}",
+            receipt_id=f"barrier:{self.phase.phase_id}:{lane_id}:{int(receipt.released_at * 1000)}",
+            effective=True,
+            crashed=False,
+            detail={
+                "phase_id": self.phase.phase_id,
+                "lane_id": lane_id,
+                "quorum": receipt.quorum,
+                "expected_count": receipt.expected_count,
+            },
+        )
+        return receipt
 
     def snapshot(self) -> dict[str, Any]:
         with self._cond:
@@ -557,6 +657,23 @@ class ForegroundFocusGuard:
         )
         with self._lock:
             self._receipts.append(receipt)
+
+        _emit_hdesk_barrier_decision_effect(
+            action="focus_verify",
+            consumer_id="fractalpus.cul.ghost_hands.focus_guard_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            before=f"baseline:{baseline.hwnd}:{baseline.desktop_name}",
+            after=f"observed:{observed.hwnd}:{observed.desktop_name}:{'intact' if receipt.intact else ('restored' if receipt.restored else 'violated')}",
+            receipt_id=f"focus:{lane_id or 'global'}:{observed.hwnd}:{int(receipt.checked_at * 1000)}",
+            effective=bool(receipt.intact or receipt.restored),
+            crashed=False,
+            detail={
+                "lane_id": lane_id,
+                "surface_kind": surface_kind,
+                "intact": receipt.intact,
+                "restored": receipt.restored,
+            },
+        )
 
         if not receipt.intact and self.fail_closed:
             raise FocusViolationError(receipt)
@@ -859,6 +976,23 @@ class DeterministicTeardownRegistry:
         )
         with self._lock:
             self._last_report = report
+
+        _emit_hdesk_barrier_decision_effect(
+            action="teardown_all",
+            consumer_id="fractalpus.cul.ghost_hands.teardown_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            before=f"pending:{len(pending)}",
+            after=f"closed:{len(entries) - user_tabs_preserved - errors}:preserved:{user_tabs_preserved}:errors:{errors}",
+            receipt_id=f"teardown:{reason}:{len(entries)}:{int(report.completed_at * 1000)}",
+            effective=bool(pending) and errors == 0,
+            crashed=bool(errors > 0),
+            detail={
+                "reason": reason,
+                "pending": len(pending),
+                "user_tabs_preserved": user_tabs_preserved,
+                "errors": errors,
+            },
+        )
         return report
 
     @property

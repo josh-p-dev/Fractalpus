@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -62,6 +63,61 @@ _EVIDENCE_KEYS: tuple[str, ...] = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _emit_cartridge_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cartridges.composer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cartridges:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _validate_strategy(strategy: str) -> str:
@@ -157,8 +213,11 @@ def _merge_records(
         existing_idx = index_by_key[key]
         existing_rec = merged[existing_idx]
         if strategy == "prefer_imported":
-            merged[existing_idx] = rec
-            updated += 1
+            if rec != existing_rec:
+                merged[existing_idx] = rec
+                updated += 1
+            else:
+                skipped += 1
         elif strategy == "prefer_higher_score":
             if _extract_score(rec) > _extract_score(existing_rec):
                 merged[existing_idx] = rec
@@ -239,6 +298,20 @@ def import_cartridge(
             max_replay_steps=max_replay_steps,
         )
         if not result.ok:
+            _emit_cartridge_decision_effect(
+                action="import_cartridge",
+                consumer_id="fractalpus.specialization.store",
+                activation_mechanism="fractalpus.cartridges.composer:import_cartridge",
+                before="unimported_cartridge",
+                after=f"rejected:violations={len(result.violations)}",
+                receipt_id=result.bundle_sha256 or str(bpath.name),
+                effective=False,
+                crashed=False,
+                detail={
+                    "strategy": norm_strategy,
+                    "violations_count": len(result.violations),
+                },
+            )
             raise ValueError(
                 f"Cartridge verification failed for {bpath}: "
                 f"{_format_violations(result.violations)}"
@@ -312,6 +385,16 @@ def import_cartridge(
         stamp_fn=_stamp,
     )
 
+    total_added = ov_added + sq_added + ss_added + pr_added
+    total_updated = ov_updated + sq_updated + ss_updated + pr_updated
+    did_change = (
+        merged_overlays != existing_overlays
+        or merged_squads != existing_squads
+        or merged_scripts != existing_scripts
+        or merged_probes != existing_probes
+    )
+    effective_change = bool((total_added + total_updated) > 0 and did_change)
+
     # Persist all targets
     store.save_overlays_jsonl(merged_overlays)
     _locked_rewrite_jsonl(store.squads_path, merged_squads)
@@ -348,6 +431,37 @@ def import_cartridge(
         violations=(),
     )
     _locked_append_jsonl(receipt_path, report.to_dict())
+    _emit_cartridge_decision_effect(
+        action="import_cartridge",
+        consumer_id="fractalpus.specialization.store",
+        activation_mechanism="fractalpus.cartridges.composer:import_cartridge",
+        before="unimported_cartridge",
+        after=(
+            f"imported:overlays=+{ov_added}/~{ov_updated},"
+            f"squads=+{sq_added}/~{sq_updated},"
+            f"smartscripts=+{ss_added}/~{ss_updated},"
+            f"probes=+{pr_added}/~{pr_updated}"
+        ),
+        receipt_id=cartridge.bundle_sha256,
+        effective=effective_change,
+        crashed=False,
+        detail={
+            "cartridge_id": cartridge.cartridge_id,
+            "strategy": norm_strategy,
+            "overlays_added": ov_added,
+            "overlays_updated": ov_updated,
+            "overlays_skipped": ov_skipped,
+            "squads_added": sq_added,
+            "squads_updated": sq_updated,
+            "squads_skipped": sq_skipped,
+            "smartscripts_added": ss_added,
+            "smartscripts_updated": ss_updated,
+            "smartscripts_skipped": ss_skipped,
+            "probes_added": pr_added,
+            "probes_updated": pr_updated,
+            "probes_skipped": pr_skipped,
+        },
+    )
     return report
 
 
@@ -386,6 +500,21 @@ def compose_cartridges(
     for p in paths:
         result = verify_cartridge(p, config=config, keyring=keyring)
         if not result.ok:
+            _emit_cartridge_decision_effect(
+                action="compose_cartridges",
+                consumer_id="fractalpus.cartridges.bundle_consumer",
+                activation_mechanism="fractalpus.cartridges.composer:compose_cartridges",
+                before=f"input_bundles:{len(paths)}",
+                after=f"rejected:violations={len(result.violations)}",
+                receipt_id=str(Path(output_path).name),
+                effective=False,
+                crashed=False,
+                detail={
+                    "strategy": norm_strategy,
+                    "input_count": len(paths),
+                    "violations_count": len(result.violations),
+                },
+            )
             raise ValueError(
                 f"Input cartridge verification failed for {p}: "
                 f"{_format_violations(result.violations)}"
@@ -490,11 +619,48 @@ def compose_cartridges(
             out_path.unlink(missing_ok=True)
         except OSError:
             pass
+        _emit_cartridge_decision_effect(
+            action="compose_cartridges",
+            consumer_id="fractalpus.cartridges.bundle_consumer",
+            activation_mechanism="fractalpus.cartridges.composer:compose_cartridges",
+            before=f"input_bundles:{len(paths)}",
+            after=f"rejected:violations={len(self_check.violations)}",
+            receipt_id=str(Path(output_path).name),
+            effective=False,
+            crashed=False,
+            detail={
+                "strategy": norm_strategy,
+                "input_count": len(paths),
+                "violations_count": len(self_check.violations),
+            },
+        )
         raise ValueError(
             f"Composed cartridge failed self-verification: "
             f"{_format_violations(self_check.violations)}"
         )
 
+    _emit_cartridge_decision_effect(
+        action="compose_cartridges",
+        consumer_id="fractalpus.cartridges.bundle_consumer",
+        activation_mechanism="fractalpus.cartridges.composer:compose_cartridges",
+        before=f"input_bundles:{len(paths)}",
+        after=(
+            f"composed:{signed.cartridge_id},"
+            f"overlays={len(signed.overlays)},"
+            f"squads={len(signed.squads)},"
+            f"smartscripts={len(signed.smartscripts)},"
+            f"probes={len(signed.invariant_probes)}"
+        ),
+        receipt_id=signed.bundle_sha256,
+        effective=True,
+        detail={
+            "cartridge_id": signed.cartridge_id,
+            "strategy": norm_strategy,
+            "input_count": len(paths),
+            "signed": bool(signed.signature),
+            "merkle": bool(signed.merkle_root),
+        },
+    )
     return signed
 
 
@@ -545,6 +711,20 @@ def list_cartridges(
                 entry["error"] = str(exc)
             discovered.append(entry)
 
+    _emit_cartridge_decision_effect(
+        action="list_cartridges",
+        consumer_id="fractalpus.cartridges.discovery_consumer",
+        activation_mechanism="fractalpus.cartridges.composer:list_cartridges",
+        before="unlisted_cartridges",
+        after=f"listed:imported={len(imported)},discovered={len(discovered)}",
+        receipt_id=f"list:{len(imported)}:{len(discovered)}",
+        effective=True,
+        crashed=False,
+        detail={
+            "imported_count": len(imported),
+            "discovered_count": len(discovered),
+        },
+    )
     return {
         "imported": imported,
         "discovered": discovered,

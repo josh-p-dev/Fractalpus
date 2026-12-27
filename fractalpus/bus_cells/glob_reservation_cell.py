@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -17,6 +18,60 @@ _RESERVATION_ONLY_KEYS: frozenset[str] = frozenset({
     "reserve_expires_utc",
     "_reserved_previous_entry",
 })
+
+
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.glob_reservation_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def normalize_owned_glob(pattern: str) -> str:
@@ -219,15 +274,27 @@ def _prune_expired_reservations(
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
     kept: list[dict[str, Any]] = []
+    pruned_count = 0
     for e in entries:
         if not isinstance(e, dict):
             continue
         if ob._is_reservation_expired(e, now=ref_now):
+            pruned_count += 1
             prev = e.get("_reserved_previous_entry")
             if isinstance(prev, dict):
                 kept.append(ob._strip_reservation_metadata(copy.deepcopy(prev)))
             continue
         kept.append(e)
+    if pruned_count > 0:
+        _emit_cell_decision_effect(
+            action="prune_expired_reservations",
+            effective=True,
+            consumer_id="org_bus.disjoint_ownership_consumer",
+            activation_mechanism="scripts/org_bus.py:_prune_expired_reservations",
+            before=f"stale_entries:{len(entries)}",
+            after=f"pruned:{pruned_count}",
+            receipt_id=f"prune:{pruned_count}",
+        )
     return kept
 
 
@@ -281,6 +348,15 @@ def _make_reservation_record(
         sv = str(v or "").strip()
         if sv:
             rec[k] = sv
+    _emit_cell_decision_effect(
+        action="make_reservation_record",
+        effective=True,
+        consumer_id="org_bus.disjoint_ownership_consumer",
+        activation_mechanism="scripts/org_bus.py:_make_reservation_record",
+        before="unreserved_slot",
+        after=f"reserving:{slot}",
+        receipt_id=str(rec["reservation_token"]),
+    )
     return rec
 
 
@@ -318,6 +394,15 @@ def _remove_reservation_by_token_locked(reg_path: pathlib.Path, reservation_toke
         if changed:
             loaded["conversations"] = filtered
             ob._atomic_write_json(reg_path, loaded)
+            _emit_cell_decision_effect(
+                action="remove_reservation_by_token_locked",
+                effective=True,
+                consumer_id="org_bus.disjoint_ownership_consumer",
+                activation_mechanism="scripts/org_bus.py:_remove_reservation_by_token_locked",
+                before=f"reserving:{tok}",
+                after="released",
+                receipt_id=tok,
+            )
 
 
 def _entry_has_settled_done(entry: dict[str, Any]) -> bool:

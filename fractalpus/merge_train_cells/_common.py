@@ -432,6 +432,9 @@ class EvalResult:
     astra_audit_result: dict[str, Any] = field(default_factory=dict)
     jev_pr_risk_result: dict[str, Any] | None = None
     immutable_rail_violations: list[dict[str, Any]] = field(default_factory=list)
+    semantic_resolutions: list[dict[str, Any]] = field(default_factory=list)
+    semantic_merge_repair_packet: dict[str, Any] | None = None
+    jev_drift_result: dict[str, Any] | None = None
 
 
 def _utc_now_iso() -> str:

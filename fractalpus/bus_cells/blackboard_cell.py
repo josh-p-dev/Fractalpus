@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 from ._shared import (
@@ -23,6 +24,61 @@ _BLACKBOARD_SEQ = graveyard_graph._BLACKBOARD_SEQ
 _BB_COMPAT_LOCK = threading.Lock()
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.blackboard_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def blackboard_post(*args: Any, **kwargs: Any) -> dict[str, Any]:
     global _BLACKBOARD_LAST_NS, _BLACKBOARD_SEQ
     ob = get_org_bus()
@@ -35,7 +91,7 @@ def blackboard_post(*args: Any, **kwargs: Any) -> dict[str, Any]:
         if patched:
             graveyard_graph.blackboard_supersede = cur_sup
         try:
-            return graveyard_graph.blackboard_post(*args, **kwargs)
+            res = graveyard_graph.blackboard_post(*args, **kwargs)
         finally:
             if patched:
                 graveyard_graph.blackboard_supersede = orig_sup
@@ -45,6 +101,20 @@ def blackboard_post(*args: Any, **kwargs: Any) -> dict[str, Any]:
                 ob._BLACKBOARD_LAST_NS = _BLACKBOARD_LAST_NS
             if hasattr(ob, "_BLACKBOARD_SEQ"):
                 ob._BLACKBOARD_SEQ = _BLACKBOARD_SEQ
+    _emit_cell_decision_effect(
+        action="blackboard_post",
+        consumer_id="org_bus.blackboard_consumer",
+        activation_mechanism="scripts/org_bus.py:blackboard_post",
+        before="unposted",
+        after="posted",
+        receipt_id=str(
+            (res if isinstance(res, dict) else {}).get("id")
+            or (res if isinstance(res, dict) else {}).get("entry_id")
+            or "bb_post"
+        ),
+        effective=True,
+    )
+    return res
 
 
 def _sanitize_rollup_scope_id(scope_id: str) -> str:
@@ -73,6 +143,16 @@ def emit_shift_memory_rollup(
         eff_base = pathlib.Path(base_dir) if (base_dir is not None and str(base_dir).strip()) else (pathlib.Path(".ops") / "memory_rollups")
         append_fn(safe_scope, episode, base_dir=eff_base)
         comp = compact_fn(safe_scope, base_dir=eff_base)
+        _emit_cell_decision_effect(
+            action="emit_shift_memory_rollup",
+            consumer_id="org_bus.shift_memory_consumer",
+            activation_mechanism="scripts/org_bus.py:emit_shift_memory_rollup",
+            before="raw_episode",
+            after=f"compacted:{safe_scope}",
+            receipt_id=f"rollup:{safe_scope}:{comp.get('new_records', 0)}",
+            effective=True,
+            ops_dir=eff_base.parent if eff_base.name == "memory_rollups" else None,
+        )
         return {
             "available": True,
             "scope_id": str(comp.get("scope_id", safe_scope)),
@@ -272,6 +352,22 @@ def recall_shift_memory(
     explicit_base = base_dir is not None and bool(str(base_dir).strip())
     eff_base = pathlib.Path(base_dir) if explicit_base else (pathlib.Path(".ops") / "memory_rollups")
 
+    def _finalize(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        final = items[:limit]
+        if time.monotonic() < deadline:
+            _emit_cell_decision_effect(
+                action="recall_shift_memory",
+                consumer_id="org_bus.shift_memory_consumer",
+                activation_mechanism="scripts/org_bus.py:recall_shift_memory",
+                before="empty_context",
+                after=f"recalled:{len(final)}",
+                receipt_id=f"recall:{safe_scope}:{len(final)}",
+                effective=bool(final),
+                crashed=False,
+                ops_dir=eff_base.parent if eff_base.name == "memory_rollups" else None,
+            )
+        return final
+
     results: list[dict[str, Any]] = []
     if recall_fn is not None:
         try:
@@ -288,16 +384,16 @@ def recall_shift_memory(
             results = []
 
     if len(results) >= limit or time.monotonic() >= deadline:
-        return results[:limit]
+        return _finalize(results)
 
     used_chars = sum(_entry_char_len(r) for r in results if isinstance(r, dict))
     if used_chars >= max_chars:
-        return results[:limit]
+        return _finalize(results)
 
     try:
         ops_dir = _resolve_bitemporal_ops_dir(eff_base, explicit_base=explicit_base)
         if ops_dir is None:
-            return results[:limit]
+            return _finalize(results)
         hippo_entries = _recall_hipporag_shift_entries(
             ops_dir,
             safe_scope,
@@ -306,7 +402,7 @@ def recall_shift_memory(
             deadline=deadline,
         )
     except Exception:
-        return results[:limit]
+        return _finalize(results)
 
     seen_ids = {
         str(r.get("id") or r.get("record_id") or r.get("episode_id") or "")
@@ -333,7 +429,7 @@ def recall_shift_memory(
             seen_ids.add(item_id)
         used_chars += len(str(item.get("summary") or ""))
 
-    return results[:limit]
+    return _finalize(results)
 
 
 def export_blind_excerpt_packet(
@@ -350,7 +446,7 @@ def export_blind_excerpt_packet(
     create_fn = getattr(ob, "_be_create_blind_excerpt", _be_create_blind_excerpt)
     if create_fn is None:
         return {"available": False, "error": "blind_excerpt unavailable"}
-    return create_fn(
+    res = create_fn(
         excerpt_text,
         queue_path=queue_path,
         review_id=review_id,
@@ -358,6 +454,16 @@ def export_blind_excerpt_packet(
         max_chars=max_chars,
         metadata=metadata,
     )
+    _emit_cell_decision_effect(
+        action="export_blind_excerpt_packet",
+        consumer_id="org_bus.blind_excerpt_consumer",
+        activation_mechanism="scripts/org_bus.py:export_blind_excerpt_packet",
+        before="raw_excerpt",
+        after="redacted_enqueued",
+        receipt_id=str((res if isinstance(res, dict) else {}).get("review_id") or "blind_excerpt"),
+        effective=bool(isinstance(res, dict) and res.get("available") is not False),
+    )
+    return res
 
 
 def register_subparser(sub: Any, org_bus_mod: Any) -> None:

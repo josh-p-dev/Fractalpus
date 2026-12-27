@@ -44,6 +44,14 @@ _DEFAULT_OUTCOME_FILES: tuple[tuple[str, Path], ...] = (
 )
 
 
+def decision_gate_record(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate the ledger's live label without changing the stored event."""
+    record = dict(event)
+    if record.get("provenance") == "live":
+        record["provenance"] = PROVENANCE_LIVE
+    return record
+
+
 class DecisionReceipt:
     """Link an invocation to a verified change, including across failed calls."""
 
@@ -60,7 +68,7 @@ class DecisionReceipt:
         self.invocation = emit_organ_event(
             root, capability_id=capability, state="invoked",
             execution_id=execution_id.strip() or uuid4().hex,
-            provenance=PROVENANCE_DRY_RUN if dry_run else PROVENANCE_LIVE,
+            provenance=PROVENANCE_DRY_RUN if dry_run else "live",
             detail={
                 "surface": surface, "event": event,
                 "decision_effect_state": "INVOKED", "operational_credit": 0.0,
@@ -84,17 +92,18 @@ class DecisionReceipt:
             return
         from fractalpus.octopus_brain.ledger import emit_organ_event
 
+        record = decision_gate_record(parent)
         effect = {
             "schema_version": DECISION_EFFECT_SCHEMA,
             "producer_id": parent["capability_id"],
-            "provenance": parent["provenance"],
+            "provenance": record["provenance"],
             "behavioral_delta": {"before": before, "after": after},
         }
         detail = {
             **parent["detail"], **evidence, "decision_effect": effect,
             "decision_effect_state": "EFFECTIVE",
         }
-        gates = evaluate_decision_effect_gates({**parent, "state": "effective", "detail": detail})
+        gates = evaluate_decision_effect_gates({**record, "state": "effective", "detail": detail})
         if gates["effective_state"] != "EFFECTIVE":
             return
         detail["operational_credit"] = gates["operational_credit"]

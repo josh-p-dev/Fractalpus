@@ -26,6 +26,7 @@ from fractalpus.map_elites import (
     initialize_archive,
     update_archive_from_outcomes,
 )
+from fractalpus.map_elites.runtime import decision_gate_record
 from fractalpus.octopus_brain.ledger import read_ledger_events
 
 
@@ -42,10 +43,12 @@ def verified_pair(rows, capability):
     assert invoked["capability_id"] == effective["capability_id"] == capability
     assert invoked["execution_id"] == effective["execution_id"] != ""
     assert invoked["event_id"] == effective["parent_event_id"]
-    assert evaluate_decision_effect_gates(invoked)["effective_state"] == "INVOKED"
+    assert invoked["provenance"] == effective["provenance"] == "live"
+    assert evaluate_decision_effect_gates(decision_gate_record(invoked))["effective_state"] == "INVOKED"
     detail = effective["detail"]
     assert detail["decision_effect"]["schema_version"] == "DecisionEffectV1"
-    gates = evaluate_decision_effect_gates(effective)
+    assert detail["decision_effect"]["provenance"] == "live_execution"
+    gates = evaluate_decision_effect_gates(decision_gate_record(effective))
     assert gates["effective_state"] == "EFFECTIVE", gates
     assert all(gates["gates"].values())
     assert gates["consumer_id"] != gates["producer_id"]

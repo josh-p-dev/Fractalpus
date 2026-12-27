@@ -66,7 +66,128 @@ def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
                     errs.append(
                         f"invalid_capability_accounting[{idx}]:requires_new_home_or_retired_reason"
                     )
+    decision_eval, dec_errs = _evaluate_done_decision_effects(data)
+    errs.extend(dec_errs)
+    if decision_eval is not None and decision_eval.get("downgraded"):
+        errs.append(
+            "decision_effect_self_certified_rejected:"
+            f"claimed={decision_eval.get('claimed_state')},"
+            f"effective={decision_eval.get('effective_state')},"
+            f"failures={','.join(decision_eval.get('gate_failures') or ())}"
+        )
     return errs
+
+
+_DECISION_KEYS = (
+    "decision_contract",
+    "decision_effect",
+    "decision_contracts",
+    "decision_effects",
+    "operational_state",
+    "decision_state",
+    "claimed_state",
+    "decision_effect_state",
+    "operational_credit",
+)
+
+
+def _evaluate_done_decision_effects(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Evaluate DecisionContractV1/DecisionEffectV1 fields if declared in DONE.json."""
+    if not any(k in data and data[k] is not None for k in _DECISION_KEYS):
+        return None, []
+    errs: list[str] = []
+    contract = data.get("decision_contract")
+    effect = data.get("decision_effect")
+    if contract is not None and not isinstance(contract, dict):
+        errs.append("invalid_decision_contract:must_be_object")
+        contract = None
+    if effect is not None and not isinstance(effect, dict):
+        errs.append("invalid_decision_effect:must_be_object")
+        effect = None
+    from fractalpus.effective_work import evaluate_decision_effect_gates
+
+    raw_credit = data.get("operational_credit")
+    claimed_credit = (
+        float(raw_credit)
+        if not isinstance(raw_credit, bool) and isinstance(raw_credit, (int, float))
+        else 0.0
+    )
+    items: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
+    if contract is not None or effect is not None:
+        items.append((contract, effect))
+
+    raw_contracts = data.get("decision_contracts")
+    raw_effects = data.get("decision_effects")
+    c_list: list[dict[str, Any]] = []
+    e_list: list[dict[str, Any]] = []
+    if raw_contracts is not None:
+        if not isinstance(raw_contracts, list):
+            errs.append("invalid_decision_contracts:must_be_list")
+        else:
+            for idx, entry in enumerate(raw_contracts):
+                if not isinstance(entry, dict):
+                    errs.append(f"invalid_decision_contracts[{idx}]:must_be_object")
+                else:
+                    c_list.append(entry)
+    if raw_effects is not None:
+        if not isinstance(raw_effects, list):
+            errs.append("invalid_decision_effects:must_be_list")
+        else:
+            for idx, entry in enumerate(raw_effects):
+                if not isinstance(entry, dict):
+                    errs.append(f"invalid_decision_effects[{idx}]:must_be_object")
+                else:
+                    e_list.append(entry)
+
+    if c_list or e_list:
+        matched_c: set[int] = set()
+        for e_entry in e_list:
+            e_key = (
+                str(e_entry.get("producer_id") or e_entry.get("organ_id") or "").strip(),
+                str(e_entry.get("identified_consumer") or e_entry.get("consumer_id") or e_entry.get("consumer") or "").strip(),
+            )
+            pair_c: dict[str, Any] | None = None
+            for ci, c_entry in enumerate(c_list):
+                if ci in matched_c:
+                    continue
+                c_key = (
+                    str(c_entry.get("producer_id") or c_entry.get("organ_id") or "").strip(),
+                    str(c_entry.get("identified_consumer") or c_entry.get("consumer_id") or c_entry.get("consumer") or "").strip(),
+                )
+                if (e_key[0] and e_key[0] == c_key[0]) or (len(c_list) == 1 and len(e_list) == 1):
+                    pair_c = c_entry
+                    matched_c.add(ci)
+                    break
+            items.append((pair_c, e_entry))
+        for ci, c_entry in enumerate(c_list):
+            if ci not in matched_c:
+                items.append((c_entry, None))
+    if not items:
+        items.append((None, None))
+
+    primary: dict[str, Any] | None = None
+    for idx, (c_item, e_item) in enumerate(items):
+        res = evaluate_decision_effect_gates(data, contract=c_item, effect=e_item)
+        if primary is None:
+            primary = res
+        elif res["downgraded"] and not primary["downgraded"]:
+            primary = res
+        if idx > 0 and res["downgraded"]:
+            errs.append(
+                f"decision_effects[{idx}]_self_certified_rejected:"
+                f"claimed={res['claimed_state']},effective={res['effective_state']},"
+                f"failures={','.join(res['gate_failures'])}"
+            )
+    if primary is not None and claimed_credit > 0.0 and primary["operational_credit"] == 0.0:
+        if not primary["downgraded"]:
+            errs.append(
+                "operational_credit_rejected:"
+                f"claimed={claimed_credit},effective={primary['effective_state']},"
+                f"failures={','.join(primary['gate_failures'])}"
+            )
+    return primary, errs
 
 
 _SIGNAL_RECEIPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -559,6 +680,14 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         warnings.append(dual_blade_warn)
 
     pr_verification = _assess_pr_verification(data)
+    decision_effect_info, _ = _evaluate_done_decision_effects(data)
+    if decision_effect_info is not None and decision_effect_info.get("downgraded"):
+        warnings.append(
+            "decision_effect downgraded from "
+            f"{decision_effect_info.get('claimed_state')} to "
+            f"{decision_effect_info.get('effective_state')} (operational_credit=0.0): "
+            + ", ".join(decision_effect_info.get("gate_failures") or ())
+        )
 
     honesty_score = {
         "verification_tier": norm_tier or None,
@@ -572,6 +701,7 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         "epistemic_calibration": epistemic_cal,
         "dual_blade": dual_blade_info,
         "pr_verification": pr_verification,
+        "decision_effect": decision_effect_info,
         "warning_count": len(warnings),
     }
     return {

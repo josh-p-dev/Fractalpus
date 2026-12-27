@@ -1148,6 +1148,9 @@ def _astra_execution_error(data: dict[str, Any]) -> str | None:
         if status in _ASTRA_BAD_STATUSES:
             return f"audit {prefix}status={status[:32]}"
         if prefix:
+            nested_verdict = str(obj.get("verdict") or "").strip().upper()
+            if nested_verdict and nested_verdict not in _ASTRA_COMPLETED_VERDICTS:
+                return f"audit {prefix}verdict={nested_verdict[:32]}"
             disposition = str(obj.get("disposition") or "").strip().lower()
             if disposition in _ASTRA_BAD_DISPOSITIONS:
                 return f"audit {prefix}disposition={disposition[:32]}"
@@ -1280,12 +1283,8 @@ def _find_receipt_p0_detail(
                 continue
             if rec_merge_base == commit_sha or (not rec_merge_base and rec_base == commit_sha):
                 continue
-            # Match merge_base even if base.sha advanced after the audit ran.
-            if rec_merge_base:
-                if rec_merge_base not in (base.merge_sha, base.sha):
-                    continue
-            elif rec_base not in (base.merge_sha, base.sha):
-                continue
+            # Reachability scopes negative evidence. Only approvals must match
+            # today's merge base, which can advance when main is merged in.
         p0_val = 0
         raw_p0 = data.get("p0_count")
         if type(raw_p0) is int and raw_p0 > 0:
@@ -1353,6 +1352,41 @@ def _list_branch_ancestor_shas(
     return ancestors, True
 
 
+def _unconfirmed_rebase_p0(
+    cwd: str, receipt_dirs: list[Path], base: _PrBase, lineage: set[str],
+    clean: list[str], *, explicit: bool,
+) -> str | None:
+    """Use branch reflog transitions to link rewritten tips to their old receipts."""
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", cwd, *args], capture_output=True, check=True, timeout=15,
+            encoding="utf-8", errors="replace", creationflags=_WIN32_NO_WINDOW,
+        ).stdout.strip()
+
+    try:
+        branch = git("branch", "--show-current")
+        if not branch:
+            return None
+        entries = git("reflog", "show", "--format=%H %gs", f"refs/heads/{branch}").splitlines()
+        for entry, previous in zip(entries, entries[1:]):
+            tip, _, action = entry.partition(" ")
+            if tip not in lineage or not action.startswith("rebase (finish)"):
+                continue
+            # A review of the rebased tip or a later descendant covers the replay.
+            if any(_is_git_ancestor(cwd, tip, sha) for sha in clean):
+                return None
+            old_tip = previous.split()[0]
+            for sha in git("rev-list", f"{base.sha}..{old_tip}").splitlines():
+                paths = [d / f"{sha}.astra.json" for d in receipt_dirs]
+                detail = _find_receipt_p0_detail(paths, sha, base, explicit=explicit)
+                if detail:
+                    return f"unresolved pre-rebase P0 on {sha[:8]} ({detail})"
+                lineage.add(sha)
+    except (OSError, subprocess.SubprocessError):
+        return "incomplete rebase history scan"
+    return None
+
+
 def _has_rev60_one_pass_astra_receipt(
     resolved_cwd: str,
     receipt_dirs: list[Path],
@@ -1363,6 +1397,9 @@ def _has_rev60_one_pass_astra_receipt(
 ) -> tuple[bool, str]:
     """Rev 60 Law 1: 1-pass-per-PR Shift-Left Astra gate with fail-closed P0 safety."""
     head_paths = [d / f"{head_sha}.astra.json" for d in receipt_dirs]
+    head_p0 = _find_receipt_p0_detail(head_paths, head_sha, base, explicit=explicit)
+    if head_p0:
+        return False, head_p0
     valid, detail = _has_valid_shift_left_astra_receipt(
         head_paths, head_sha, base, explicit=explicit, allow_p1=False,
     )
@@ -1420,6 +1457,8 @@ def _has_rev60_one_pass_astra_receipt(
         p0_detail = _find_receipt_p0_detail(anc_paths, anc_sha, base, explicit=explicit)
         if p0_detail is not None:
             p0_entries.append((anc_sha, p0_detail))
+            # A second file for this SHA cannot confirm its own P0.
+            continue
         anc_valid, _ = _has_valid_shift_left_astra_receipt(
             anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
         )
@@ -1436,6 +1475,12 @@ def _has_rev60_one_pass_astra_receipt(
                 "requires descendant p0_count == 0 confirmation receipt",
             )
     if clean_fp_shas:
+        if base:
+            problem = _unconfirmed_rebase_p0(
+                resolved_cwd, receipt_dirs, base, fp_set | {head_sha}, clean_all_shas, explicit=explicit,
+            )
+            if problem:
+                return False, problem
         return True, ""
     return False, detail
 

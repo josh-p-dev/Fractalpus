@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -30,6 +31,7 @@ from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
 
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _VERDICT_MODES = {"challenger", "audit", "review"}
+_RECEIPT_LOCK = threading.Lock()
 
 
 def _default_model() -> str:
@@ -152,8 +154,17 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
         verdict = "PASS"
     else:
         verdict = "UNKNOWN"
-    return dict(verdict=verdict, findings=findings, p0_count=totals["P0"],
-                p1_count=totals["P1"], p2_count=totals["P2"])
+    parsed = dict(verdict=verdict, findings=findings, p0_count=totals["P0"],
+                  p1_count=totals["P1"], p2_count=totals["P2"])
+    # A successful process exit does not establish that the reviewer saw the diff.
+    if "ERROR" in verdicts or re.search(
+        r"\b(?:cannot|can't|could not|couldn't|unable to|failed to) (?:read|access|inspect|run|obtain) "
+        r"(?:the )?(?:git )?diff\b|\b(?:git )?diff (?:is |was )?"
+        r"(?:unreadable|unavailable|failed|cannot be read|could not be read)\b|\bunreadable (?:git )?diff\b",
+        report_text.replace("`", ""), re.I,
+    ):
+        parsed["error"] = "audit_incomplete"
+    return parsed
 
 
 def build_review_disposition(
@@ -175,7 +186,7 @@ def build_review_disposition(
     p0_count = int(data.get("p0_count") or 0)
     p1_count = int(data.get("p1_count") or 0)
     p2_count = int(data.get("p2_count") or 0)
-    err_str = str(error or "")
+    err_str = str(error or data.get("error") or "")
     resolved_exit_code = int(exit_code)
     is_timed_out = (
         bool(timed_out)
@@ -230,6 +241,19 @@ def build_review_disposition(
     }
 
 
+def _recorded_p0(path: Path, head_sha: str) -> bool:
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return False
+    if not isinstance(previous, dict) or previous.get("head_sha") != head_sha:
+        return False
+    return any(
+        isinstance(scope, dict) and type(scope.get("p0_count")) is int and scope["p0_count"] > 0
+        for scope in (previous, previous.get("review_disposition"))
+    )
+
+
 def write_astra_pre_pr_receipt(
     repo_root: Path, *, head_sha: str, base_sha: str, base_ref: str,
     parsed: Mapping[str, Any], report_path: Path | None = None, output_sha256: str = "",
@@ -256,11 +280,7 @@ def write_astra_pre_pr_receipt(
         if exit_code is not None
         else (int(rd["exit_code"]) if rd and rd.get("exit_code") is not None else None)
     )
-    resolved_error = (
-        str(error)
-        if error is not None
-        else (str(rd["error"]) if rd and rd.get("error") else "")
-    )
+    resolved_error = str(error or parsed.get("error") or (rd or {}).get("error") or "")
     resolved_timed_out: bool | None = (
         bool(timed_out)
         if timed_out is not None
@@ -298,7 +318,16 @@ def write_astra_pre_pr_receipt(
     try:
         with stream:
             json.dump(receipt, stream, indent=2)
-        os.replace(temp, path)
+        with _RECEIPT_LOCK:
+            # Keep the original evidence intact on an incomplete retry. A
+            # previous PASS must still be replaced by the failed attempt.
+            incomplete = (
+                resolved_timed_out or resolved_exit_code or resolved_error
+                or (rd or {}).get("disposition") == "unverified_hold"
+                or parsed["verdict"] in ("ERROR", "UNKNOWN")
+            )
+            if not (incomplete and _recorded_p0(path, head_sha)):
+                os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
     return path
@@ -787,8 +816,8 @@ def audit_pr_worktree(
             f"Inspect git diff {base}...HEAD -- for correctness, regressions and missing tests. "
             "Cite exact file:line evidence and give concrete counterexamples for each "
             "[P0] or [P1] finding. List one finding per numbered item. "
-            "Start with Verdict: PASS or Verdict: FAIL. Fail if the diff cannot be read "
-            "or there are any P0 or P1 findings."
+            "Start with Verdict: ERROR if the diff cannot be read. Otherwise start with "
+            "Verdict: FAIL for any P0 or P1 findings, or Verdict: PASS."
         ),
     )
     pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id, _issue_pr_receipt=True)

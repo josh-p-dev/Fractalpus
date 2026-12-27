@@ -106,7 +106,13 @@ def test_full_quarantine_budget(shell: str, monkeypatch: pytest.MonkeyPatch) -> 
         ps = shutil.which("pwsh") or shutil.which("powershell")
         if not ps:
             pytest.skip("PowerShell unavailable")
-        command = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(QUARANTINE_SH.with_suffix(".ps1"))]
+        # Start timing after .NET startup, in the same process as the scan.
+        command = [
+            ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "$timer = [Diagnostics.Stopwatch]::StartNew(); "
+            "& ./fractalpus-native/ci/quarantine.ps1; "
+            "Write-Output ('scan_ms=' + $timer.ElapsedMilliseconds); exit $LASTEXITCODE",
+        ]
     start = time.monotonic()
     proc = subprocess.run(
         command,
@@ -120,7 +126,12 @@ def test_full_quarantine_budget(shell: str, monkeypatch: pytest.MonkeyPatch) -> 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Quarantine self-test passed (22/22)." in proc.stdout
     assert "Quarantine scan passed" in proc.stdout
-    assert elapsed < 3, f"{shell} full quarantine took {elapsed:.3f}s"
+    if shell == "bash":
+        assert elapsed < 3.0, f"bash full quarantine took {elapsed:.3f}s"
+    else:
+        assert elapsed < 12.0, f"powershell full quarantine took {elapsed:.3f}s"
+        scan_ms = int(proc.stdout.splitlines()[-1].removeprefix("scan_ms="))
+        assert scan_ms < 3000, f"powershell scan took {scan_ms}ms ({elapsed:.3f}s total)"
 
 
 def test_quarantine_rules(tmp_path: Path) -> None:

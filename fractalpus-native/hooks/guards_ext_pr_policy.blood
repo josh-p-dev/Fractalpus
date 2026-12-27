@@ -652,38 +652,6 @@ pub fn ge_extract_pr_merge_target(
     }
 }
 
-// ci_local.write_pre_pr_receipt binds verification to the exact target commit SHA.
-pub fn ge_check_ci_receipt_for_sha(
-    cwd: str,
-    expected_sha: str,
-    configured_repo: str,
-    repo: str,
-    required: bool,
-    merge: bool,
-) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
-    // Validate explicit repository identity BEFORE any early return on optional/missing receipts.
-    if !repo.is_empty() && repo != configured_repo {
-        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
-    }
-    let sha = ascii_lower(expected_sha)
-    let path = join_path(cwd, ".ops/pre_pr_receipts/$sha.json")
-    if sha.len() != 40 || !fs_exists(path) {
-        if !required { return allow_decision() }
-        if merge {
-            return deny_decision("pr_verify_gate_merge_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr merge`.")
-        }
-        return deny_decision("pr_verify_gate_create_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr create`.")
-    }
-    let .Some(rec) = ge_read_json_file_map(path) else {
-        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Corrupt pre-PR receipt for HEAD.")
-    }
-    let ts = first_non_empty(map_get_str(rec, "timestamp_utc"), map_get_str(rec, "timestamp"))
-    if ascii_lower(ge_trim(map_get_str(rec, "head_sha"))) != sha || !map_get_bool(rec, "all_passed") || ge_trim(ts).is_empty() {
-        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Expected a timestamped passing pre-PR receipt for HEAD $sha.")
-    }
-    allow_decision()
-}
-
 pub fn ge_validate_merge_receipt(
     rec: std.SecureMap<str, std.json.Value>,
     cwd: str,

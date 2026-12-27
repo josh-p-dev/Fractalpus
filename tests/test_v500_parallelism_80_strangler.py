@@ -200,9 +200,18 @@ def test_sleep_engine_monkeypatch_routes_through_facade(
         se.partition_disjoint_lanes([{"lane_id": "l1", "priority": "P1", "owned_globs": ["x.py"]}])
 
 
-def test_sleep_stage1_honors_extended_import_denylist(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    "statement,reason",
+    [
+        ("import pickle", "forbidden_import: pickle"),
+        ("from pickle import loads", "forbidden_import_from: pickle"),
+    ],
+)
+def test_sleep_stage1_rejects_forbidden_imports(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, statement: str, reason: str
 ) -> None:
+    from fractalpus.smartscripts import compiler
+
     se = importlib.import_module("fractalpus.consolidation.sleep_engine")
     row = {"workflow_name": "inspect-status", "commands": [["git", "status"]]}
     (tmp_path / "trajectories.wal.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
@@ -210,16 +219,18 @@ def test_sleep_stage1_honors_extended_import_denylist(
     def distill() -> dict[str, Any]:
         return se._stage1_trajectory_distillation(tmp_path, dry_run=True, min_motif_occurrences=1)
 
-    # The compiler emits "from typing import Any". Exercise plain imports too.
+    # Keep the real compiler output and change only the import presented to the validator.
     assert distill()["shadow_verified_count"] == 1
-    assert se._validate_post_wave_script_ast("import typing") == (True, "ok")
-    monkeypatch.setattr(se, "_POST_WAVE_FORBIDDEN_IMPORTS", se._POST_WAVE_FORBIDDEN_IMPORTS | {"typing"})
+    generate = compiler.generate_script_source
 
+    def generate_with_import(manifest: compiler.SmartScriptManifest, **kwargs: Any) -> str:
+        return generate(manifest, **kwargs) + f"\n{statement}\n"
+
+    monkeypatch.setattr(compiler, "generate_script_source", generate_with_import)
     rejected = distill()
     assert rejected["compiled_skills"] == []
     assert rejected["shadow_verified_count"] == 0
-    assert [m["reason"] for m in rejected["rejected_motifs"]] == ["forbidden_import_from: typing"]
-    assert se._validate_post_wave_script_ast("import typing") == (False, "forbidden_import: typing")
+    assert [m["reason"] for m in rejected["rejected_motifs"]] == [reason]
 
 
 def test_autophagy_monkeypatch_routes_through_facade(
@@ -244,21 +255,23 @@ def test_autophagy_monkeypatch_routes_through_facade(
         called.append("stagnant")
         return {"stagnant_overlays": [], "stagnant_organs": []}
 
-    fixed_now = datetime(2031, 4, 5, 12, 0, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(autophagy, "detect_cement_tests", fake_cement)
     monkeypatch.setattr(autophagy, "scan_ssot_literal_drift", fake_drift)
     monkeypatch.setattr(autophagy, "detect_borax_shelfware_organs", fake_shelfware)
     monkeypatch.setattr(autophagy, "detect_stagnant_overlays_and_organs", fake_stagnant)
-    monkeypatch.setattr(autophagy, "_utc_now", lambda: fixed_now)
 
+    before = datetime.now(timezone.utc)
     receipt = autophagy.run_autophagy_sweep(
         tmp_path,
         ops_dir=tmp_path / ".ops",
         dry_run=True,
         emit_graveyard=False,
     )
+    after = datetime.now(timezone.utc)
     assert called == ["cement", "drift", "shelfware", "stagnant"]
-    assert receipt["entropy_reaper_pr"]["branch_name"] == "refactor/autophagy-20310405"
+    assert receipt["entropy_reaper_pr"]["branch_name"] in {
+        f"refactor/autophagy-{dt:%Y%m%d}" for dt in (before, after)
+    }
 
 
 @pytest.mark.parametrize("override", ["guard_ids", "guard_predicate", "retirement_veto"])
@@ -311,9 +324,7 @@ def test_autophagy_sweep_honors_protection_overrides(
         assert organ_id in {guard["organ_id"] for guard in shelfware["protected_prevention_guards"]}
 
 
-def test_heartbeat_monkeypatch_routes_through_facade(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_heartbeat_monkeypatch_routes_through_facade(monkeypatch: pytest.MonkeyPatch) -> None:
     hb = importlib.import_module("fractalpus.autopilot.heartbeat_supervisor")
 
     fake_time = SimpleNamespace(
@@ -329,15 +340,27 @@ def test_heartbeat_monkeypatch_routes_through_facade(
     assert hb._is_card_inactive({"status": "parked_forever"}) is True
     assert hb._is_card_inactive({"status": "done"}) is False
 
-    seen: list[tuple[dict[str, Any], float, float]] = []
 
-    def fake_recent(card: dict[str, Any], *, now_ts: float, recent_minutes: float) -> bool:
-        seen.append((card, now_ts, recent_minutes))
-        return True
+def test_heartbeat_recent_edits_expire_at_grace_limit(tmp_path: Path) -> None:
+    hb = importlib.import_module("fractalpus.autopilot.heartbeat_supervisor")
+    subprocess.run(
+        ["git", "clone", "--quiet", "--shared", "--sparse", str(REPO_ROOT), str(tmp_path)],
+        check=True,
+        timeout=30,
+    )
+    # Exclude HEAD from unpushed work even when CI cloned a detached checkout.
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/fixture", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+    edit = tmp_path / "recent_edit.py"
+    edit.write_text("value = 1\n", encoding="utf-8")
+    modified = edit.stat().st_mtime
 
-    monkeypatch.setattr(hb, "_worktree_has_recent_unpushed_work", fake_recent)
-    assert hb._worktree_has_recent_edits(tmp_path, now=1234.0, grace_sec=1800.0) is True
-    assert seen == [({"worktree": tmp_path}, 1234.0, 30.0)]
+    assert hb._worktree_has_recent_edits(tmp_path, now=modified + 1799, grace_sec=1800) is True
+    assert hb._worktree_has_recent_edits(tmp_path, now=modified + 1800, grace_sec=1800) is False
 
 
 def test_sleep_engine_behavioral_smoke() -> None:

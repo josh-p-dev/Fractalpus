@@ -196,8 +196,6 @@ def _canonical_workspace_crates(workspace_blood: Path) -> set[str]:
 
 def test_workspace_blood_test_deduplication(tmp_path, monkeypatch):
     """When workspace.blood exists, blood test runs once at workspace root and is shared."""
-    import fractalpus.native_blood_runner as runner
-
     for name in ("alpha", "beta", "gamma", "standalone"):
         _source(tmp_path, f"{name}/package.blood", f'Package {{ name: "{name}" }}')
         _source(tmp_path, f"{name}/lib.blood", f"namespace {name}")
@@ -206,47 +204,76 @@ def test_workspace_blood_test_deduplication(tmp_path, monkeypatch):
         "workspace.blood",
         'Workspace { members: [".", "alpha", "beta", "gamma"], toolchain: "0.0.23" }',
     )
+    _source(tmp_path, "toolchain/BLOOD_VERSION", "0.0.23")
 
-    fake_blood = tmp_path / "fake_blood"
-    calls: list[tuple[list[str], Path]] = []
+    log_path = tmp_path / "fake_blood.log"
+    script_body = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('blood 0.0.23')\n"
+        "    sys.exit(0)\n"
+        "with open(os.environ['FAKE_BLOOD_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}) + '\\n')\n"
+        "print('ok')\n"
+    )
+    if os.name == "nt":
+        script_py = tmp_path / "fake_blood.py"
+        script_py.write_text(script_body, encoding="utf-8")
+        fake_blood = tmp_path / "fake_blood.cmd"
+        fake_blood.write_text(f'@echo off\r\n"{sys.executable}" "{script_py}" %*\r\n', encoding="utf-8", newline="")
+    else:
+        fake_blood = tmp_path / "fake_blood"
+        fake_blood.write_text(script_body, encoding="utf-8")
+        fake_blood.chmod(0o755)
+    resolved_fake_blood = fake_blood.resolve()
 
-    def fake_measure(argv: list[str], cwd: Path, *, timeout: float | None = None) -> dict:
-        calls.append((list(argv), Path(cwd)))
-        return {"argv": list(argv), "returncode": 0, "latency_ms": 12.5, "stdout": "ok", "stderr": ""}
+    def _read_calls() -> list[tuple[list[str], Path]]:
+        if not log_path.exists():
+            return []
+        entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+        return [(entry["argv"], Path(entry["cwd"]).resolve()) for entry in entries]
 
-    monkeypatch.setattr(runner, "resolve_blood_binary", lambda _root: fake_blood)
-    monkeypatch.setattr(runner, "_measure", fake_measure)
+    monkeypatch.delenv("FRACTALPUS_BLOOD_BIN", raising=False)
+    monkeypatch.setenv("FRACTALPUS_OPS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BLOOD_BIN", str(fake_blood))
+    monkeypatch.setenv("FAKE_BLOOD_LOG", str(log_path))
 
-    db = tmp_path / "db"
+    db = (tmp_path / "db").resolve()
     report = run_blood_bench(tmp_path, verify=True, db_root=db, prune_cache=True)
     assert report["status"] == "ok"
-    test_calls = [(argv, cwd) for argv, cwd in calls if argv and argv[-1] == "test"]
+    test_calls = [(argv, cwd) for argv, cwd in _read_calls() if argv and argv[-1] == "test"]
     # 1 shared workspace test (for alpha/beta/gamma) + 1 independent test (for non-member standalone)
     assert len(test_calls) == 2
-    assert test_calls[0][0] == [str(fake_blood), "--db", str(db / "_workspace"), "test"]
+    assert test_calls[0][0] == ["--db", str(db / "_workspace"), "test"]
     assert test_calls[0][1] == (tmp_path / "fractalpus-native").resolve()
-    assert test_calls[1][0] == [str(fake_blood), "--db", str(db / "standalone"), "test"]
+    assert test_calls[1][0] == ["--db", str(db / "standalone"), "test"]
     assert test_calls[1][1] == (tmp_path / "fractalpus-native" / "standalone").resolve()
     for row in report["crates"]:
         test_step = row["steps"]["test"]
+        assert Path(test_step["argv"][0]).resolve() == resolved_fake_blood
         if row["name"] == "standalone":
             assert "workspace_shared" not in test_step
-            assert test_step["argv"] == [str(fake_blood), "--db", str(db / "standalone"), "test"]
+            assert test_step["argv"][1:] == ["--db", str(db / "standalone"), "test"]
         else:
             assert test_step["workspace_shared"] is True
-            assert test_step["argv"] == [str(fake_blood), "--db", str(db / "_workspace"), "test"]
-        assert row["steps"]["check"]["argv"] == [str(fake_blood), "--db", str(db / row["name"]), "check"]
+            assert test_step["argv"][1:] == ["--db", str(db / "_workspace"), "test"]
+        check_step = row["steps"]["check"]
+        assert Path(check_step["argv"][0]).resolve() == resolved_fake_blood
+        assert check_step["argv"][1:] == ["--db", str(db / row["name"]), "check"]
 
     # Without workspace.blood, blood test runs per crate without workspace_shared.
     ws_file.unlink()
-    calls.clear()
+    log_path.write_text("", encoding="utf-8")
     report_no_ws = run_blood_bench(tmp_path, verify=True, db_root=db)
     assert report_no_ws["status"] == "ok"
-    test_calls_no_ws = [(argv, cwd) for argv, cwd in calls if argv and argv[-1] == "test"]
+    test_calls_no_ws = [(argv, cwd) for argv, cwd in _read_calls() if argv and argv[-1] == "test"]
     assert len(test_calls_no_ws) == 4
     for row in report_no_ws["crates"]:
-        assert "workspace_shared" not in row["steps"]["test"]
-        assert row["steps"]["test"]["argv"] == [str(fake_blood), "--db", str(db / row["name"]), "test"]
+        test_step = row["steps"]["test"]
+        assert "workspace_shared" not in test_step
+        assert Path(test_step["argv"][0]).resolve() == resolved_fake_blood
+        assert test_step["argv"][1:] == ["--db", str(db / row["name"]), "test"]
 
 
 def test_live_check_build_and_startup(tmp_path, monkeypatch):

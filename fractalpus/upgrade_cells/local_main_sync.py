@@ -1,0 +1,478 @@
+"""Local ``main`` full-sync orchestration for MG15 live-release activation.
+
+Coordinates resilient shadow-plugin eviction, local-main self-upgrade execution,
+multi-interpreter wheel synchronization, ``~/.local/bin`` native binary staging,
+out-of-CWD Python ``site-packages`` probing, and dual activation receipt writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import Any, Callable
+
+from fractalpus.local_self_upgrade import (
+    _RECEIPT_REL_PATH,
+    _atomic_copy_file,
+    _atomic_write_bytes,
+    _native_binary_name,
+    _read_repo_version,
+    _run_git,
+    build_wheel_once,
+    discover_local_python_interpreters,
+    install_wheel_across_interpreters,
+    run_local_self_upgrade_cli,
+)
+from fractalpus.upgrade_cells.activation_receipt import (
+    build_activation_receipt,
+    compute_file_sha256,
+    probe_all_local_pythons,
+    read_plugin_json_version,
+    write_activation_receipts,
+)
+from fractalpus.upgrade_cells.shadow_eviction import (
+    evict_shadow_plugin_dirs_resilient,
+    resilient_shadow_eviction_context,
+)
+
+
+def default_user_local_bin_native_path(*, home_dir: Path | None = None) -> Path:
+    """Return ``~/.local/bin/fractalpus-native(.exe)`` (or under ``home_dir``)."""
+    base = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    return base / ".local" / "bin" / bin_name
+
+
+def sync_native_binary_to_local_bin(
+    source_binary: Path | str | None,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically copy ``source_binary`` into ``~/.local/bin`` and update ``SHA256SUMS.txt``.
+
+    Never raises; returns ``ok=False`` with a descriptive ``error`` on missing,
+    empty, non-file, or failed copies.
+    """
+    dest = default_user_local_bin_native_path(home_dir=home_dir)
+    raw = str(source_binary or "").strip() if source_binary is not None else ""
+    if not raw:
+        return {
+            "ok": False,
+            "source": "",
+            "destination": str(dest),
+            "sha256": "",
+            "error": "source binary path is empty",
+        }
+
+    src = Path(raw).expanduser()
+    try:
+        if not src.exists():
+            return {
+                "ok": False,
+                "source": str(src),
+                "destination": str(dest),
+                "sha256": "",
+                "error": f"source binary does not exist: {src}",
+            }
+        if not src.is_file():
+            return {
+                "ok": False,
+                "source": str(src),
+                "destination": str(dest),
+                "sha256": "",
+                "error": f"source binary is not a regular file: {src}",
+            }
+        if src.stat().st_size == 0:
+            return {
+                "ok": False,
+                "source": str(src),
+                "destination": str(dest),
+                "sha256": "",
+                "error": f"source binary is empty: {src}",
+            }
+
+        sha = compute_file_sha256(src)
+        if not sha:
+            return {
+                "ok": False,
+                "source": str(src),
+                "destination": str(dest),
+                "sha256": "",
+                "error": f"failed to compute SHA-256 for source binary: {src}",
+            }
+
+        same_file = False
+        try:
+            same_file = dest.is_file() and src.resolve() == dest.resolve()
+        except OSError:
+            same_file = False
+
+        if not same_file:
+            _atomic_copy_file(src, dest, make_executable=True)
+
+        dest_sha = compute_file_sha256(dest)
+        if dest_sha != sha:
+            return {
+                "ok": False,
+                "source": str(src),
+                "destination": str(dest),
+                "sha256": dest_sha,
+                "error": f"SHA-256 mismatch after copy: expected {sha}, got {dest_sha or 'empty'}",
+            }
+
+        sums_path = dest.parent / "SHA256SUMS.txt"
+        existing_lines: list[str] = []
+        if sums_path.is_file():
+            existing_lines = sums_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        new_entry = f"{sha}  {dest.name}"
+        updated_lines: list[str] = []
+        replaced = False
+        for line in existing_lines:
+            stripped = line.lstrip()
+            parts = line.split()
+            is_native_entry = (
+                not stripped.startswith("#")
+                and len(parts) >= 2
+                and parts[1].lstrip("*").startswith("fractalpus-native")
+            )
+            if is_native_entry:
+                if not replaced:
+                    updated_lines.append(new_entry)
+                    replaced = True
+                continue
+            updated_lines.append(line)
+        if not replaced:
+            updated_lines.append(new_entry)
+        _atomic_write_bytes(
+            sums_path, ("\n".join(updated_lines) + "\n").encode("utf-8")
+        )
+        return {
+            "ok": True,
+            "source": str(src),
+            "destination": str(dest),
+            "sha256": sha,
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "source": str(src),
+            "destination": str(dest),
+            "sha256": "",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def find_fresh_native_binary(repo_root: Path) -> Path | None:
+    """Return the freshest existing ``fractalpus-native(.exe)`` candidate, or ``None``."""
+    root = Path(repo_root).expanduser()
+    bin_name = _native_binary_name()
+    candidates: list[Path] = [
+        root / ".ops" / "native" / bin_name,
+        root / "fractalpus-native" / "cli" / "target" / "release" / bin_name,
+        root / "fractalpus-native" / "target" / "release" / bin_name,
+    ]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "fractalpus" / "bin" / bin_name)
+    candidates.append(default_user_local_bin_native_path())
+
+    freshest_path: Path | None = None
+    freshest_mtime_ns = -1
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            mtime_ns = cand.stat().st_mtime_ns
+        except OSError:
+            continue
+        if mtime_ns > freshest_mtime_ns:
+            freshest_mtime_ns = mtime_ns
+            freshest_path = cand
+    return freshest_path
+
+
+def _read_latest_recycled_mcp_pids(repo_root: Path) -> list[int]:
+    """Read ``mcp_recycled_pids`` from the latest valid host upgrade receipt row."""
+    receipt_file = repo_root / _RECEIPT_REL_PATH
+    if not receipt_file.is_file():
+        return []
+    try:
+        lines = receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        raw_pids = row.get("mcp_recycled_pids")
+        if not isinstance(raw_pids, list):
+            return []
+        pids: list[int] = []
+        for item in raw_pids:
+            if isinstance(item, bool):
+                continue
+            try:
+                pids.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        return pids
+    return []
+
+
+def run_local_main_with_full_sync(
+    args: argparse.Namespace,
+    *,
+    upgrade_runner: Callable[[argparse.Namespace], int] | None = None,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+    home_dir: Path | None = None,
+    python_prober: Callable[[str | Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run resilient shadow eviction, local-main upgrade, full sync, and receipt writes."""
+    raw_repo = (
+        repo_root
+        if repo_root is not None
+        else (getattr(args, "repo_root", None) or getattr(args, "repo", None))
+    )
+    root = Path(raw_repo).expanduser().resolve() if raw_repo else Path.cwd().resolve()
+
+    raw_plugins = plugins_dir if plugins_dir is not None else getattr(args, "plugins_dir", None)
+    p_dir = (
+        Path(raw_plugins).expanduser().resolve()
+        if raw_plugins
+        else (Path.home() / ".gemini" / "config" / "plugins")
+    )
+
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    # Step 1: Resilient shadow-plugin eviction (no mutation during dry-run).
+    if dry_run:
+        shadow_eviction: dict[str, Any] = {
+            "ok": True,
+            "degraded": False,
+            "evicted": [],
+            "deferred": [],
+            "skipped": "dry_run",
+        }
+    else:
+        shadow_eviction = evict_shadow_plugin_dirs_resilient(p_dir)
+
+    # Step 2: Execute local-main upgrade runner under resilient shadow eviction.
+    runner = upgrade_runner or run_local_self_upgrade_cli
+    capture_json = bool(getattr(args, "json", False))
+    upgrade_result: dict[str, Any] | None = None
+    upgrade_output: str | None = None
+    upgrade_ok = True
+    with resilient_shadow_eviction_context(p_dir) as evict_ctx:
+        if capture_json:
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = int(runner(args))
+            captured = stdout_buf.getvalue().strip()
+            if captured:
+                try:
+                    parsed = json.loads(captured)
+                except (json.JSONDecodeError, ValueError):
+                    upgrade_output = captured
+                else:
+                    if isinstance(parsed, dict):
+                        upgrade_result = parsed
+                        upgrade_ok = bool(parsed.get("ok", True))
+                    else:
+                        upgrade_output = captured
+        else:
+            rc = int(runner(args))
+
+    if rc != 0:
+        upgrade_ok = False
+
+    extra_deferred = evict_ctx.get("deferred") or []
+    if extra_deferred:
+        existing_deferred = list(shadow_eviction.get("deferred") or [])
+        existing_keys = {
+            (
+                str(item.get("source") or ""),
+                str(item.get("name") or ""),
+                str(item.get("reason") or ""),
+            )
+            for item in existing_deferred
+            if isinstance(item, dict)
+        }
+        for item in extra_deferred:
+            key = (
+                (
+                    str(item.get("source") or ""),
+                    str(item.get("name") or ""),
+                    str(item.get("reason") or ""),
+                )
+                if isinstance(item, dict)
+                else (str(item), "", "")
+            )
+            if key not in existing_keys:
+                existing_deferred.append(item)
+                existing_keys.add(key)
+        shadow_eviction["deferred"] = existing_deferred
+        shadow_eviction["degraded"] = True
+
+    # Step 3: Resolve target version and HEAD commit SHA.
+    target_version = _read_repo_version(root)
+    target_sha = ""
+    try:
+        sha_proc = _run_git(root, "rev-parse", "HEAD")
+        if sha_proc.returncode == 0:
+            target_sha = (sha_proc.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        target_sha = ""
+
+    # Step 4: Probe all local Pythons strictly out-of-CWD.
+    python_site_packages = probe_all_local_pythons(repo_root=root, prober=python_prober)
+
+    # Step 5: Ensure wheel is installed across all missing/stale discovered Pythons (real runs only).
+    norm_target = target_version.lstrip("v")
+    wheel_sync: dict[str, Any] = {
+        "attempted": False,
+        "ok": True,
+        "stale_interpreters": [],
+        "results": [],
+        "error": "",
+    }
+    if rc == 0 and not dry_run and python_prober is None:
+        stale_interpreters = [
+            interp
+            for interp, res in python_site_packages.items()
+            if (not res.get("ok"))
+            or (str(res.get("version") or "").strip().lstrip("v") != norm_target)
+        ]
+        wheel_sync["stale_interpreters"] = stale_interpreters
+        if stale_interpreters:
+            wheel_sync["attempted"] = True
+            try:
+                all_interpreters = discover_local_python_interpreters(repo_root=root)
+                build_exe = all_interpreters[0] if all_interpreters else stale_interpreters[0]
+                with tempfile.TemporaryDirectory(prefix="fractalpus-mg15-whl-") as wheel_dir:
+                    wheel_info = build_wheel_once(root, wheel_dir, python_exe=build_exe)
+                    install_results = install_wheel_across_interpreters(
+                        wheel_info["wheel_path"],
+                        stale_interpreters,
+                        expected_version=target_version,
+                    )
+                wheel_sync["results"] = install_results
+                wheel_sync["ok"] = all(bool(r.get("ok")) for r in install_results)
+                wheel_sync["wheel_name"] = wheel_info.get("wheel_name", "")
+                wheel_sync["wheel_sha256"] = wheel_info.get("wheel_sha256", "")
+                python_site_packages = probe_all_local_pythons(repo_root=root, prober=None)
+            except Exception as exc:
+                wheel_sync["ok"] = False
+                wheel_sync["error"] = f"{type(exc).__name__}: {exc}"
+    elif dry_run:
+        wheel_sync["skipped"] = "dry_run"
+    elif rc != 0:
+        wheel_sync["skipped"] = "upgrade_failed"
+    elif python_prober is not None:
+        wheel_sync["skipped"] = "custom_prober"
+
+    # Step 6: Sync freshest native binary to ~/.local/bin (or record skipped/not-found honestly).
+    fresh_bin = find_fresh_native_binary(root)
+    skip_native = bool(getattr(args, "skip_native", False))
+    dest_native = default_user_local_bin_native_path(home_dir=home)
+    if rc == 0 and not dry_run and not skip_native and fresh_bin is not None:
+        native_sync = sync_native_binary_to_local_bin(fresh_bin, home_dir=home)
+    elif dry_run or skip_native:
+        skip_reason = "dry_run" if dry_run else "skip_native"
+        native_sync = {
+            "ok": True,
+            "source": str(fresh_bin) if fresh_bin is not None else "",
+            "destination": str(dest_native),
+            "sha256": compute_file_sha256(fresh_bin) if fresh_bin is not None else "",
+            "skipped": skip_reason,
+            "error": "",
+        }
+    elif fresh_bin is None:
+        native_sync = {
+            "ok": False,
+            "source": "",
+            "destination": str(dest_native),
+            "sha256": "",
+            "skipped": "not_found",
+            "error": "no fresh native binary found",
+        }
+    else:
+        native_sync = {
+            "ok": True,
+            "source": str(fresh_bin),
+            "destination": str(dest_native),
+            "sha256": compute_file_sha256(fresh_bin),
+            "skipped": "upgrade_failed",
+            "error": "",
+        }
+
+    # Step 7: Gather metadata and evaluate strict sync outcomes.
+    wheel_ok = bool(wheel_sync.get("ok", True))
+    native_skipped = native_sync.get("skipped") in ("dry_run", "skip_native")
+    native_ok = bool(native_sync.get("ok", False)) or native_skipped
+    if native_sync.get("ok") and not native_sync.get("skipped"):
+        native_sha = str(native_sync.get("sha256") or "")
+    elif native_skipped:
+        native_sha = str(native_sync.get("sha256") or "")
+    else:
+        native_sha = ""
+
+    overall_ok = (rc == 0) and upgrade_ok and wheel_ok and native_ok
+
+    plugin_json_version = read_plugin_json_version(p_dir / "fractalpus")
+    recycled_mcp_pids = _read_latest_recycled_mcp_pids(root)
+
+    # Step 8: Build and (only on live full success) persist both activation receipts.
+    receipt = build_activation_receipt(
+        activated_version=target_version,
+        activated_commit_sha=target_sha,
+        python_site_packages=python_site_packages,
+        plugin_json_version=plugin_json_version,
+        native_binary_sha256=native_sha,
+        recycled_mcp_pids=recycled_mcp_pids,
+        source="local_main",
+    )
+    receipt_paths: dict[str, Any] = {}
+    write_errors: Any = None
+    if not dry_run and overall_ok:
+        receipt_paths = write_activation_receipts(receipt, repo_root=root, plugins_dir=p_dir)
+        if receipt_paths.get("write_errors"):
+            write_errors = receipt_paths["write_errors"]
+            overall_ok = False
+
+    rc_out = 0 if overall_ok else (rc if rc != 0 else 1)
+    result: dict[str, Any] = {
+        "ok": overall_ok,
+        "rc": rc_out,
+        "exit_code": rc_out,
+        "shadow_eviction": shadow_eviction,
+        "wheel_sync": wheel_sync,
+        "native_sync": native_sync,
+        "python_site_packages": python_site_packages,
+        "receipt": receipt,
+        "receipt_paths": receipt_paths,
+    }
+    if upgrade_result is not None:
+        result["upgrade_result"] = upgrade_result
+    if upgrade_output is not None:
+        result["upgrade_output"] = upgrade_output
+    if write_errors is not None:
+        result["write_errors"] = write_errors
+    return result

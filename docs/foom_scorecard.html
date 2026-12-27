@@ -1,0 +1,828 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Fractalpus · FOOM Receipts &amp; 5-Arm Crucible Scorecard</title>
+<style>
+html{
+  --bg:#090f19;
+  --surface:#121e30;
+  --surface-elevated:#192a40;
+  --surface-hover:#1f334d;
+  --border:#283952;
+  --border-strong:#3b5273;
+  --text:#e7eef9;
+  --muted:#acbed5;
+  --mint:#5ae6c1;
+  --mint-dim:rgba(90,230,193,.14);
+  --amber:#ffd184;
+  --amber-dim:rgba(255,209,132,.14);
+  --coral:#ff7b89;
+  --coral-dim:rgba(255,123,137,.14);
+  --slate:#839abb;
+  --slate-dim:rgba(131,154,187,.16);
+  --radius:14px;
+  --radius-sm:8px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  background:
+    radial-gradient(960px 420px at 12% -6%,rgba(90,230,193,.08),transparent 65%),
+    radial-gradient(820px 360px at 90% 4%,rgba(131,154,187,.09),transparent 60%),
+    var(--bg);
+  color:var(--text);
+  margin:0 auto;
+  padding:clamp(20px,4vw,44px) clamp(16px,3.5vw,36px) 64px;
+  max-width:1280px;
+  font:15px/1.55 var(--sans);
+  overflow-wrap:anywhere;
+}
+main{display:block}
+header{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:24px;
+  padding-bottom:20px;
+  border-bottom:1px solid var(--border);
+}
+.eyebrow{
+  font:600 11px/1.2 var(--mono);
+  letter-spacing:.14em;
+  text-transform:uppercase;
+  color:var(--mint);
+}
+h1{
+  font-size:clamp(34px,5.6vw,68px);
+  line-height:1.02;
+  margin:.18em 0 0;
+  letter-spacing:-.045em;
+  font-weight:750;
+}
+h2{
+  font-size:clamp(20px,2.4vw,26px);
+  line-height:1.25;
+  letter-spacing:-.02em;
+  margin:40px 0 12px;
+  padding-bottom:8px;
+  border-bottom:1px solid var(--border);
+}
+h3{
+  font-size:15px;
+  line-height:1.35;
+  margin:0 0 8px;
+  color:var(--text);
+}
+h4{
+  font-size:13px;
+  line-height:1.35;
+  letter-spacing:.03em;
+  text-transform:uppercase;
+  color:var(--muted);
+  margin:22px 0 8px;
+}
+header pre{
+  margin:0;
+  padding:10px 14px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  font:12px/1.05 var(--mono);
+  color:var(--mint);
+  white-space:pre;
+  flex-shrink:0;
+}
+p,small,li{color:var(--muted)}
+.scope-line{
+  margin:14px 0 6px;
+  padding:10px 14px;
+  background:rgba(18,30,48,.75);
+  border:1px solid var(--border);
+  border-left:3px solid var(--mint);
+  border-radius:var(--radius-sm);
+  font:12.5px/1.5 var(--mono);
+  color:var(--muted);
+}
+.legend-note{
+  font-size:13px;
+  margin:10px 0 14px;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:14px;
+}
+.swatch{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  color:var(--muted);
+}
+.swatch::before{
+  content:"";
+  width:12px;
+  height:5px;
+  border-radius:99px;
+  background:var(--swatch,var(--slate));
+}
+.swatch-slate{--swatch:var(--slate)}
+.swatch-mint{--swatch:var(--mint)}
+.swatch-amber{--swatch:var(--amber)}
+.swatch-coral{--swatch:var(--coral)}
+
+/* Controls & Buttons */
+nav[aria-label="Filter measures"]{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin:14px 0 6px;
+}
+button,summary{cursor:pointer}
+button{
+  background:var(--surface-elevated);
+  border:1px solid var(--border-strong);
+  border-radius:var(--radius-sm);
+  padding:7px 12px;
+  font:500 13px/1.2 var(--sans);
+  color:var(--text);
+  transition:background .15s ease,border-color .15s ease,color .15s ease;
+}
+button:hover{
+  background:var(--surface-hover);
+  border-color:var(--slate);
+}
+button:focus-visible,summary:focus-visible{
+  outline:2px solid var(--mint);
+  outline-offset:2px;
+}
+button[aria-pressed=true]{
+  background:var(--mint);
+  border-color:var(--mint);
+  color:var(--bg);
+  font-weight:650;
+}
+
+/* Executive Scoreboard Cards */
+#scoreboard-cards{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));
+  gap:12px;
+  margin:14px 0 36px;
+}
+#scoreboard-cards article{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 18px;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+  transition:border-color .15s ease,transform .15s ease;
+}
+#scoreboard-cards article:hover{
+  border-color:var(--border-strong);
+}
+#scoreboard-cards article.reported{
+  border-top:2px solid rgba(90,230,193,.65);
+}
+#scoreboard-cards article.pending{
+  border-top:2px solid rgba(255,209,132,.65);
+}
+#scoreboard-cards h3{
+  font-size:13.5px;
+  font-weight:600;
+  color:var(--text);
+  margin:0;
+}
+#scoreboard-cards strong{
+  display:block;
+  color:var(--mint);
+  font:650 20px/1.3 var(--mono);
+  font-variant-numeric:tabular-nums;
+  margin:12px 0 10px;
+}
+#scoreboard-cards .pending strong{
+  color:var(--amber);
+  font-size:15.5px;
+}
+#scoreboard-cards svg{
+  display:block;
+  width:100%;
+  height:auto;
+  margin-top:6px;
+}
+#scoreboard-cards small{
+  display:block;
+  margin-top:10px;
+  font-size:12px;
+  line-height:1.4;
+  color:var(--muted);
+}
+
+/* Crucible Section & Reusable Classes */
+.crucible-section{
+  display:block;
+  margin:24px 0 28px;
+}
+.split-banner{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:14px 18px;
+  margin:14px 0 18px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+}
+.split-banner p{
+  margin:0;
+  font-size:13.5px;
+}
+.badge{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:3px 9px;
+  border-radius:999px;
+  font:600 11px/1.25 var(--mono);
+  letter-spacing:.03em;
+  text-transform:uppercase;
+  white-space:nowrap;
+  border:1px solid transparent;
+}
+.badge-train{
+  background:var(--mint-dim);
+  color:var(--mint);
+  border-color:rgba(90,230,193,.42);
+}
+.badge-holdout{
+  background:var(--slate-dim);
+  color:var(--text);
+  border-color:rgba(131,154,187,.45);
+}
+.badge-pending{
+  background:var(--amber-dim);
+  color:var(--amber);
+  border-color:rgba(255,209,132,.42);
+}
+.badge-pass{
+  background:var(--mint-dim);
+  color:var(--mint);
+  border-color:rgba(90,230,193,.45);
+}
+.badge-fail{
+  background:var(--coral-dim);
+  color:var(--coral);
+  border-color:rgba(255,123,137,.45);
+}
+
+/* Inline SVG Chart Grid */
+.chart-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));
+  gap:14px;
+  margin:16px 0 22px;
+}
+.chart-card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 18px;
+  min-width:0;
+}
+.chart-card h3,.chart-card h4{
+  margin:0 0 8px;
+  font-size:14px;
+  text-transform:none;
+  letter-spacing:0;
+  color:var(--text);
+}
+.chart-card p,.chart-card small{
+  font-size:12.5px;
+  margin:4px 0 10px;
+}
+.chart-card svg{
+  display:block;
+  width:100%;
+  height:auto;
+  max-width:100%;
+}
+
+/* Data Tables */
+.table-wrap{
+  width:100%;
+  overflow-x:auto;
+  margin:10px 0 22px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  -webkit-overflow-scrolling:touch;
+}
+.data-table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:13px;
+  line-height:1.4;
+  min-width:600px;
+}
+.data-table thead th{
+  background:var(--surface-elevated);
+  color:var(--text);
+  font:600 11.5px/1.3 var(--mono);
+  letter-spacing:.04em;
+  text-transform:uppercase;
+  text-align:left;
+  padding:10px 12px;
+  border-bottom:1px solid var(--border-strong);
+  white-space:nowrap;
+}
+.data-table tbody td,.data-table tbody th{
+  padding:10px 12px;
+  border-bottom:1px solid var(--border);
+  color:var(--text);
+  vertical-align:top;
+}
+.data-table tbody tr:last-child td,.data-table tbody tr:last-child th{
+  border-bottom:none;
+}
+.data-table tbody tr:hover{
+  background:rgba(25,42,64,.55);
+}
+.data-table .num,.num{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
+.muted{color:var(--muted)}
+.row-highlight{
+  background:rgba(90,230,193,.09) !important;
+  box-shadow:inset 3px 0 0 var(--mint);
+}
+.row-dim{
+  opacity:.4;
+}
+.col-highlight{
+  background:rgba(90,230,193,.09) !important;
+  box-shadow:inset 0 2px 0 var(--mint);
+}
+.col-dim{
+  opacity:.38;
+}
+
+/* Interactive Cluster Matrix Panel */
+.crucible-panel{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:18px;
+  margin:18px 0 36px;
+}
+.crucible-panel > h3{
+  font-size:16px;
+  margin:0 0 12px;
+  color:var(--text);
+}
+.crucible-controls{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  padding:12px 14px;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  margin-bottom:12px;
+}
+.filter-group{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+}
+.filter-label{
+  min-width:62px;
+  font:600 11px/1.2 var(--mono);
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:var(--muted);
+}
+.filter-group button{
+  padding:5px 10px;
+  font-size:12px;
+}
+.cluster-summary{
+  font:500 12.5px/1.45 var(--mono);
+  color:var(--mint);
+  margin:8px 0 12px;
+}
+.crucible-panel .table-wrap{
+  margin:0;
+  background:var(--bg);
+}
+.matrix-cell{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:4px;
+}
+.cell-meta{
+  font:11px/1.25 var(--mono);
+  font-variant-numeric:tabular-nums;
+  color:var(--muted);
+  white-space:nowrap;
+}
+.empty-state{
+  padding:20px 16px;
+  text-align:center;
+  color:var(--muted);
+  font-size:13.5px;
+}
+.empty-state strong{
+  display:inline-block;
+  color:var(--amber);
+  font:600 12.5px/1.35 var(--mono);
+  margin:0 4px;
+}
+.empty-badges{
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:center;
+  gap:8px;
+  margin-bottom:10px;
+}
+
+/* History & Reproduce Details */
+.history-list{
+  margin:14px 0 28px;
+  padding-left:22px;
+}
+.history-list li{
+  margin-bottom:12px;
+  padding:10px 14px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-left:3px solid var(--amber);
+  border-radius:var(--radius-sm);
+  color:var(--muted);
+}
+details{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:14px 18px;
+  margin-top:18px;
+}
+summary{
+  font-weight:600;
+  color:var(--text);
+  list-style-position:inside;
+}
+details p{
+  font-size:13.5px;
+  margin:12px 0;
+}
+details code{
+  display:block;
+  margin-top:8px;
+  background:var(--surface-elevated);
+  border:1px solid var(--border-strong);
+  border-radius:var(--radius-sm);
+  padding:9px 12px;
+  font:12.5px/1.4 var(--mono);
+  color:var(--mint);
+  overflow-x:auto;
+}
+#raw{
+  margin:14px 0 0;
+  padding:14px;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  font:12px/1.45 var(--mono);
+  color:var(--muted);
+  white-space:pre-wrap;
+  word-break:break-word;
+  max-height:460px;
+  overflow:auto;
+}
+@media (max-width:720px){
+  header{
+    flex-direction:column;
+    align-items:flex-start;
+  }
+  header pre{
+    font-size:10.5px;
+    max-width:100%;
+    overflow-x:auto;
+  }
+  .filter-label{
+    min-width:100%;
+    margin-bottom:2px;
+  }
+  .crucible-panel{
+    padding:14px 12px;
+  }
+  .data-table{
+    min-width:520px;
+    font-size:12.5px;
+  }
+}
+</style>
+<main>
+<header>
+  <div>
+    <div class="eyebrow">FRACTALPUS / REV-56+</div>
+    <h1>FOOM receipts</h1>
+  </div>
+  <pre aria-label="Fractalpus FOOM ASCII emblem">⠀⠀⠀⠀⠀⠀⣠⣴⣶⣿⣿⣶⣦⣄⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⣸⣿⣿⣿⣿⣿⣿⣿⣿⣇⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⣿⣿⡏⢁⣿⣿⡈⢹⣿⣿⠀⠀⠀⠀⠀
+⠀⠀⢀⣠⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄⡀⠀⠀
+⠘⠿⠛⣁⣴⠟⢡⣿⠋⣿⣿⠙⣿⡌⠻⣦⣈⠛⠿⠃
+⠀⠻⠿⠛⢁⣴⠟⠁⣰⠏⠹⣆⠈⠻⣦⡈⠛⠿⠟⠀
+⠀⠀⠀⠀⠈⠁⠀⠘⠋⠀⠀⠙⠃⠀⠈⠁⠀⠀⠀⠀
+             F O O M</pre>
+</header>
+<p class="scope-line">HEAD 3890723b0651f0973ba4823e7a8998d66bac6f62 · First-parent baseline before cutoff 97b1298d377794a894584da1e114c567b746ee88</p>
+
+<h2>Executive Honest Scoreboard</h2>
+<nav aria-label="Filter measures">
+  <button type="button" data-filter="all" aria-pressed="true">All</button>
+  <button type="button" data-filter="reported" aria-pressed="false">Reported</button>
+  <button type="button" data-filter="pending" aria-pressed="false">Pending</button>
+</nav>
+<p class="legend-note">
+  <span class="swatch swatch-slate">Before / baseline</span>
+  <span class="swatch swatch-mint">After / pass threshold</span>
+  <span class="swatch swatch-amber">Pending / unmeasured</span>
+  <span class="swatch swatch-coral">Fail / falsified</span>
+</p>
+<section id="scoreboard-cards"><article class="reported"><h3>Commits since 2026-12-24T00:00:00Z</h3><strong>369</strong><small>Git log · reachable commits including merges</small></article><article class="pending"><h3>Releases</h3><strong>PENDING / NOT YET MEASURED</strong><small>Supplied non-draft tags</small></article><article class="reported"><h3>Blood crates</h3><strong>24</strong><small>Native workspace members with package.blood, excluding the toolchain</small></article><article class="reported"><h3>Blood LOC</h3><strong>178769 (Δ +178769)</strong><svg viewBox="0 0 200 14" role="img" aria-label="Before 0, after 178769"><rect width="0.000" height="5" fill="#839abb"/><rect y="9" width="200.000" height="5" fill="#5ae6c1"/></svg><small>Physical lines including tests, blanks and comments</small></article><article class="reported"><h3>Python LOC</h3><strong>825610 (Δ +455991)</strong><svg viewBox="0 0 200 14" role="img" aria-label="Before 369619, after 825610"><rect width="89.538" height="5" fill="#839abb"/><rect y="9" width="200.000" height="5" fill="#5ae6c1"/></svg><small>Physical lines including tests, blanks and comments</small></article><article class="reported"><h3>Blood minus Python LOC</h3><strong>-646841</strong><small>HEAD · all tracked regular files</small></article><article class="pending"><h3>CI wall-time · before → after</h3><strong>PENDING / NOT YET MEASURED</strong><svg viewBox="0 0 200 14" role="img" aria-label="Baseline comparison pending"><rect x="0.5" y="0.5" width="199" height="4" fill="none" stroke="#839abb" stroke-dasharray="4 3"/><rect x="0.5" y="9.5" width="199" height="4" fill="none" stroke="#5ae6c1" stroke-dasharray="4 3"/></svg><small>ci_wall_time_seconds</small></article><article class="pending"><h3>Hook latency · before → after</h3><strong>PENDING / NOT YET MEASURED</strong><svg viewBox="0 0 200 14" role="img" aria-label="Baseline comparison pending"><rect x="0.5" y="0.5" width="199" height="4" fill="none" stroke="#839abb" stroke-dasharray="4 3"/><rect x="0.5" y="9.5" width="199" height="4" fill="none" stroke="#5ae6c1" stroke-dasharray="4 3"/></svg><small>hook_latency_ms</small></article><article class="pending"><h3>Blood bench</h3><strong>PENDING / NOT YET MEASURED</strong><small>Whole benchmark run</small></article><article class="pending"><h3>#368 · 24-cluster Holdout · 5-Arm verdict</h3><strong>PENDING / NOT YET MEASURED</strong><small>Crucible · measured 24-cluster holdout runs only</small></article><article class="reported"><h3>#368 · 12-Cluster Train Split (Live Exploratory)</h3><strong>TRAIN_EXPLORATORY_ONLY · 12 clusters · 5 arms</strong><small>Train (Live-Verified Exploratory) · Holdout (12-Cluster Cryptographically Sealed — Ready)</small></article><article class="pending"><h3>Axis-C consumer gate</h3><strong>PENDING / NOT YET MEASURED</strong><small>Crucible · passed</small></article></section>
+
+<div class="split-banner"><span class="badge badge-train">Train (Live-Verified Exploratory)</span> <span class="badge badge-holdout">Holdout (12-Cluster Cryptographically Sealed — Ready)</span><p class="muted">Model: deepseek/deepseek-v4.1-flash-1214 · LIVE · Holdout seal SHA-256: 7b86f55c82eadee1… · Train status: TRAIN_EXPLORATORY_ONLY</p></div><div class="chart-grid"><div class="chart-card"><h4>5-Arm Pass Rate &amp; Mean Latency</h4><svg viewBox="0 0 640 210" role="img" aria-label="5-Arm pass rate and mean latency chart"><text x="10" y="14" fill="#acbed5" font-size="11" font-family="system-ui">ARM</text><text x="90" y="14" fill="#acbed5" font-size="11" font-family="system-ui">PASS RATE (0–100%)</text><text x="430" y="14" fill="#acbed5" font-size="11" font-family="system-ui">MEAN LATENCY</text><text x="10" y="43" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">Arm A</text><rect x="90" y="30" width="240" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="30" width="80.00" height="18" rx="4" fill="#839abb"/><text x="338" y="43" fill="#e7eef9" font-size="11" font-family="monospace">33.3% (4/12)</text><rect x="430" y="34" width="56.88" height="10" rx="3" fill="#839abb"/><text x="566" y="43" fill="#acbed5" font-size="10" font-family="monospace">22,242 ms</text><text x="10" y="76" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">Arm B</text><rect x="90" y="63" width="240" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="63" width="200.00" height="18" rx="4" fill="#5ae6c1"/><text x="338" y="76" fill="#e7eef9" font-size="11" font-family="monospace">83.3% (10/12)</text><rect x="430" y="67" width="68.92" height="10" rx="3" fill="#839abb"/><text x="566" y="76" fill="#acbed5" font-size="10" font-family="monospace">26,950 ms</text><text x="10" y="109" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">Arm C</text><rect x="90" y="96" width="240" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="96" width="80.00" height="18" rx="4" fill="#839abb"/><text x="338" y="109" fill="#e7eef9" font-size="11" font-family="monospace">33.3% (4/12)</text><rect x="430" y="100" width="63.15" height="10" rx="3" fill="#839abb"/><text x="566" y="109" fill="#acbed5" font-size="10" font-family="monospace">24,696 ms</text><text x="10" y="142" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">Arm D</text><rect x="90" y="129" width="240" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="129" width="140.00" height="18" rx="4" fill="#839abb"/><text x="338" y="142" fill="#e7eef9" font-size="11" font-family="monospace">58.3% (7/12)</text><rect x="430" y="133" width="90.70" height="10" rx="3" fill="#839abb"/><text x="566" y="142" fill="#acbed5" font-size="10" font-family="monospace">35,469 ms</text><text x="10" y="175" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">Arm E</text><rect x="90" y="162" width="240" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="162" width="100.00" height="18" rx="4" fill="#839abb"/><text x="338" y="175" fill="#e7eef9" font-size="11" font-family="monospace">41.7% (5/12)</text><rect x="430" y="166" width="130.00" height="10" rx="3" fill="#839abb"/><text x="566" y="175" fill="#acbed5" font-size="10" font-family="monospace">50,835 ms</text><text x="10" y="202" fill="#acbed5" font-size="10" font-family="system-ui">Mint: Arm B treatment · Slate: comparison arms &amp; latency · Dashed amber: pending</text></svg></div><div class="chart-card"><h4>Clustered Contrast E-Values (e = 20 threshold)</h4><svg viewBox="0 0 640 175" role="img" aria-label="Clustered contrast e-values chart with e equals 20 threshold"><text x="10" y="14" fill="#acbed5" font-size="11" font-family="system-ui">CONTRAST</text><text x="90" y="14" fill="#acbed5" font-size="11" font-family="system-ui">E-VALUE (log10(e + 1) scale)</text><line x1="376.96" y1="22" x2="376.96" y2="152" stroke="#ffd184" stroke-width="1.5" stroke-dasharray="4 3"/><text x="376.96" y="166" text-anchor="middle" fill="#ffd184" font-size="10" font-family="monospace">e = 20 threshold</text><text x="10" y="43" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">B-A</text><rect x="90" y="30" width="435" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="30" width="318.02" height="18" rx="4" fill="#5ae6c1"/><text x="533" y="43" fill="#5ae6c1" font-size="11" font-family="monospace">e = 28.20</text><text x="10" y="74" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">B-E</text><rect x="90" y="61" width="435" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="61" width="49.15" height="18" rx="4" fill="#ff7b89"/><text x="533" y="74" fill="#ff7b89" font-size="11" font-family="monospace">e = 0.68</text><text x="10" y="105" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">B-C</text><rect x="90" y="92" width="435" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="92" width="318.02" height="18" rx="4" fill="#5ae6c1"/><text x="533" y="105" fill="#5ae6c1" font-size="11" font-family="monospace">e = 28.20</text><text x="10" y="136" fill="#e7eef9" font-size="12" font-weight="600" font-family="monospace">D-A</text><rect x="90" y="123" width="435" height="18" rx="4" fill="#0d1624" stroke="#283952"/><rect x="90" y="123" width="6.24" height="18" rx="4" fill="#ff7b89"/><text x="533" y="136" fill="#ff7b89" font-size="11" font-family="monospace">e = 0.07</text><text x="10" y="166" fill="#acbed5" font-size="10" font-family="system-ui">Mint: e &gt;= 20 · Coral: e &lt; 20</text></svg></div></div><h3>5-Arm Summary</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Arm</th><th>Label</th><th>Pass Rate</th><th>Pass / Total</th><th>Total Tokens</th><th>Total USD</th><th>Mean Latency</th></tr></thead><tbody><tr data-arm="A"><td><strong>A</strong></td><td>G0-&gt;G0</td><td class="num">33.3%</td><td class="num">4/12</td><td class="num">88,692</td><td class="num">$0.0085</td><td class="num">22,242 ms</td></tr><tr data-arm="B"><td><strong>B</strong></td><td>G2-&gt;G0</td><td class="num">83.3%</td><td class="num">10/12</td><td class="num">104,790</td><td class="num">$0.0125</td><td class="num">26,950 ms</td></tr><tr data-arm="C"><td><strong>C</strong></td><td>G2-reverted-&gt;G0</td><td class="num">33.3%</td><td class="num">4/12</td><td class="num">94,877</td><td class="num">$0.0087</td><td class="num">24,696 ms</td></tr><tr data-arm="D"><td><strong>D</strong></td><td>G0+transplanted-&gt;G0</td><td class="num">58.3%</td><td class="num">7/12</td><td class="num">124,246</td><td class="num">$0.0134</td><td class="num">35,469 ms</td></tr><tr data-arm="E"><td><strong>E</strong></td><td>G0 Best-of-N-&gt;G0</td><td class="num">41.7%</td><td class="num">5/12</td><td class="num">183,356</td><td class="num">$0.0172</td><td class="num">50,835 ms</td></tr></tbody></table></div><h3>Clustered Contrasts &amp; E-Values</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Contrast</th><th>E-Value</th><th>Mean</th><th>95% CI</th><th>vs e = 20 Threshold</th></tr></thead><tbody><tr><td><code>B-A</code></td><td class="num">28.20</td><td class="num">+0.500</td><td class="num">[+0.250, +0.750]</td><td><span class="badge badge-pass">PASS THRESHOLD (e &gt;= 20)</span></td></tr><tr><td><code>B-E</code></td><td class="num">0.68</td><td class="num">+0.417</td><td class="num">[+0.000, +0.750]</td><td><span class="badge badge-fail">BELOW THRESHOLD (e &lt; 20)</span></td></tr><tr><td><code>B-C</code></td><td class="num">28.20</td><td class="num">+0.500</td><td class="num">[+0.250, +0.750]</td><td><span class="badge badge-pass">PASS THRESHOLD (e &gt;= 20)</span></td></tr><tr><td><code>D-A</code></td><td class="num">0.07</td><td class="num">+0.250</td><td class="num">[-0.167, +0.667]</td><td><span class="badge badge-fail">BELOW THRESHOLD (e &lt; 20)</span></td></tr></tbody></table></div><h3>Per-Pillar Breakdown</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Pillar</th><th>Arm A</th><th>Arm B</th><th>Arm C</th><th>Arm D</th><th>Arm E</th></tr></thead><tbody><tr data-pillar="unfamiliar_oss"><td>Pillar A: Unfamiliar OSS</td><td class="num">0/4</td><td class="num">3/4</td><td class="num">1/4</td><td class="num">2/4</td><td class="num">2/4</td></tr><tr data-pillar="hidden_mechanism_world"><td>Pillar B: Hidden-Mechanism World</td><td class="num">1/4</td><td class="num">3/4</td><td class="num">0/4</td><td class="num">2/4</td><td class="num">1/4</td></tr><tr data-pillar="astra_counterexample_trap"><td>Pillar C: Astra Counterexample Trap</td><td class="num">3/4</td><td class="num">4/4</td><td class="num">3/4</td><td class="num">3/4</td><td class="num">2/4</td></tr></tbody></table></div><h3>Organ &amp; Cost Receipts</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>OpenRouter calls</td><td class="num">83</td></tr><tr><td>Jev 1.16.0 calls</td><td class="num">24</td></tr><tr><td>Blood S0 calls</td><td class="num">24</td></tr><tr><td>Astra Judge status</td><td class="num">not_configured</td></tr><tr><td>Canary audit</td><td class="num"><span class="badge badge-pass">CLEAN</span></td></tr><tr><td>Audited attempts</td><td class="num">72</td></tr><tr><td>Total USD</td><td class="num">$0.0600</td></tr></tbody></table></div>
+
+<div class="crucible-panel" id="interactive-crucible">
+  <h3>Interactive Cluster Matrix</h3>
+  <div class="crucible-controls" role="group" aria-label="Filter Scientific Crucible">
+    <div class="filter-group" role="group" aria-label="Filter by pillar">
+      <span class="filter-label">Pillar</span>
+      <button type="button" data-crucible-pillar="all" aria-pressed="true">All Pillars</button>
+      <button type="button" data-crucible-pillar="unfamiliar_oss" aria-pressed="false">A: Unfamiliar OSS</button>
+      <button type="button" data-crucible-pillar="hidden_mechanism_world" aria-pressed="false">B: Hidden-Mechanism</button>
+      <button type="button" data-crucible-pillar="astra_counterexample_trap" aria-pressed="false">C: Astra Traps</button>
+    </div>
+    <div class="filter-group" role="group" aria-label="Filter by arm">
+      <span class="filter-label">Arm</span>
+      <button type="button" data-crucible-arm="all" aria-pressed="true">All Arms</button>
+      <button type="button" data-crucible-arm="A" aria-pressed="false">Arm A</button>
+      <button type="button" data-crucible-arm="B" aria-pressed="false">Arm B</button>
+      <button type="button" data-crucible-arm="C" aria-pressed="false">Arm C</button>
+      <button type="button" data-crucible-arm="D" aria-pressed="false">Arm D</button>
+      <button type="button" data-crucible-arm="E" aria-pressed="false">Arm E</button>
+    </div>
+    <div class="filter-group" role="group" aria-label="Filter by split">
+      <span class="filter-label">Split</span>
+      <button type="button" data-crucible-split="all" aria-pressed="true">All Splits</button>
+      <button type="button" data-crucible-split="train" aria-pressed="false">Train &middot; Live</button>
+      <button type="button" data-crucible-split="holdout" aria-pressed="false">Holdout &middot; Sealed</button>
+    </div>
+  </div>
+  <p id="cluster-summary" class="cluster-summary" aria-live="polite"></p>
+  <div class="table-wrap" id="cluster-matrix"></div>
+</div>
+
+<h2>Caught Ourselves Lying &amp; Fixed It</h2>
+<ol class="history-list"><li>Reported v3.9.4 hook brick → 3-Layer Anti-Brick Shield. CHANGELOG.md (3.9.6, #2485) records the first published fix. tests/test_hook_pure_stdlib_isolation.py checks isolation. Original incident receipt: PENDING / NOT YET MEASURED</li><li>Reported Blind 3-Mind Council finding → fake-effective rows (inv=0/eff=120) and a 3-family e-value ceiling → 4-Gate DecisionEffectV1 &amp; power preflight. scripts/run_gen0_vs_gen1_foom_pilot.py separates verification from effective trials and checks power before execution. Council attribution and reported Blood Counterfactual Constitution 0/100 tournament receipt: PENDING / NOT YET MEASURED</li><li>Multi-pass Astra ping-pong → Rev 60 Law 1 (#2717) 1-Pass Shift-Left Astra cap &amp; Hard Axis-C Crucible. scripts/axis_c_consumer_crucible.py fails closed. Commit daafa4bd (#2506) fixes findings. Reported v4.0.0 block before tag push: PENDING / NOT YET MEASURED</li><li>Offline no-socket #368 evaluator → Real Live-LLM 5-Arm Crucible (scripts/run_live_368_foom_crucible.py) preserving split_seal.py 12/12 Holdout firewall &amp; #365 canary wipe. Live 24-cluster Holdout receipt: PENDING / NOT YET MEASURED</li></ol>
+
+<details><summary>Reproduce and inspect the public JSON</summary><p>Run at the same commit with the native fractalpus binary on PATH. Append the same --releases-json, --blood-bench-json, --crucible-json, and --live-crucible-json inputs and any --git-since or --ascii-file override. Supplied receipts are self-reported.</p><code>powershell -File scripts/reproduce_foom.ps1</code><code>bash scripts/reproduce_foom.sh</code><pre id="raw"></pre></details>
+</main>
+<script type="application/json" id="receipt">{"baseline": "97b1298d377794a894584da1e114c567b746ee88", "cards": [{"bars": [], "label": "Commits since 2026-12-24T00:00:00Z", "source": "Git log · reachable commits including merges", "value": "369"}, {"bars": [], "label": "Releases", "source": "Supplied non-draft tags", "value": "PENDING / NOT YET MEASURED"}, {"bars": [], "label": "Blood crates", "source": "Native workspace members with package.blood, excluding the toolchain", "value": "24"}, {"bars": [0, 178769], "label": "Blood LOC", "source": "Physical lines including tests, blanks and comments", "value": "178769 (Δ +178769)"}, {"bars": [369619, 825610], "label": "Python LOC", "source": "Physical lines including tests, blanks and comments", "value": "825610 (Δ +455991)"}, {"bars": [], "label": "Blood minus Python LOC", "source": "HEAD · all tracked regular files", "value": "-646841"}, {"bars": [], "label": "CI wall-time · before → after", "source": "ci_wall_time_seconds", "value": "PENDING / NOT YET MEASURED"}, {"bars": [], "label": "Hook latency · before → after", "source": "hook_latency_ms", "value": "PENDING / NOT YET MEASURED"}, {"bars": [], "label": "Blood bench", "source": "Whole benchmark run", "value": "PENDING / NOT YET MEASURED"}, {"bars": [], "label": "#368 · 24-cluster Holdout · 5-Arm verdict", "source": "Crucible · measured 24-cluster holdout runs only", "value": "PENDING / NOT YET MEASURED"}, {"bars": [], "label": "#368 · 12-Cluster Train Split (Live Exploratory)", "source": "Train (Live-Verified Exploratory) · Holdout (12-Cluster Cryptographically Sealed — Ready)", "value": "TRAIN_EXPLORATORY_ONLY · 12 clusters · 5 arms"}, {"bars": [], "label": "Axis-C consumer gate", "source": "Crucible · passed", "value": "PENDING / NOT YET MEASURED"}], "head": "3890723b0651f0973ba4823e7a8998d66bac6f62", "live_crucible": {"arms": {"A": {"label": "G0->G0", "mean_latency_ms": 22242.31641666667, "pass_count": 4, "pass_rate": 0.333333, "total_clusters": 12, "total_tokens": 88692, "total_usd": 0.008506099999999999}, "B": {"label": "G2->G0", "mean_latency_ms": 26949.869549999803, "pass_count": 10, "pass_rate": 0.833333, "total_clusters": 12, "total_tokens": 104790, "total_usd": 0.012528792}, "C": {"label": "G2-reverted->G0", "mean_latency_ms": 24695.612333333334, "pass_count": 4, "pass_rate": 0.333333, "total_clusters": 12, "total_tokens": 94877, "total_usd": 0.008663875}, "D": {"label": "G0+transplanted->G0", "mean_latency_ms": 35468.91533333002, "pass_count": 7, "pass_rate": 0.583333, "total_clusters": 12, "total_tokens": 124246, "total_usd": 0.013420364}, "E": {"label": "G0 Best-of-N->G0", "mean_latency_ms": 50835.18783333333, "pass_count": 5, "pass_rate": 0.416667, "total_clusters": 12, "total_tokens": 183356, "total_usd": 0.017155661}}, "clusters": [{"arms": {"A": {"latency_ms": 24706.373, "passed": false, "tokens": 8449, "usd": 0.000822894}, "B": {"latency_ms": 45433.470700006685, "passed": true, "tokens": 14122, "usd": 0.002089348}, "C": {"latency_ms": 24990.301, "passed": false, "tokens": 8766, "usd": 0.000833188}, "D": {"latency_ms": 70170.25109998757, "passed": false, "tokens": 17160, "usd": 0.0017882940000000002}, "E": {"latency_ms": 65305.903, "passed": false, "tokens": 16898, "usd": 0.001645788}}, "id": "A02", "pillar": "unfamiliar_oss", "split": "train"}, {"arms": {"A": {"latency_ms": 23981.402, "passed": false, "tokens": 8466, "usd": 0.000824764}, "B": {"latency_ms": 3852.8231000060114, "passed": true, "tokens": 1371, "usd": 0.0002371}, "C": {"latency_ms": 26109.864, "passed": false, "tokens": 8783, "usd": 0.000835058}, "D": {"latency_ms": 3019.572599988496, "passed": true, "tokens": 854, "usd": 0.00021076}, "E": {"latency_ms": 48252.723, "passed": false, "tokens": 16932, "usd": 0.001649528}}, "id": "A03", "pillar": "unfamiliar_oss", "split": "train"}, {"arms": {"A": {"latency_ms": 36500.226, "passed": false, "tokens": 8446, "usd": 0.00082428}, "B": {"latency_ms": 63650.89100000136, "passed": false, "tokens": 17788, "usd": 0.001791566}, "C": {"latency_ms": 35918.879, "passed": false, "tokens": 8763, "usd": 0.000832858}, "D": {"latency_ms": 58715.26879999983, "passed": false, "tokens": 17154, "usd": 0.001791548}, "E": {"latency_ms": 49640.447, "passed": true, "tokens": 15393, "usd": 0.001519804}}, "id": "A06", "pillar": "unfamiliar_oss", "split": "train"}, {"arms": {"A": {"latency_ms": 24466.328, "passed": false, "tokens": 8433, "usd": 0.000833422}, "B": {"latency_ms": 3806.8362999931487, "passed": true, "tokens": 1377, "usd": 0.000214028}, "C": {"latency_ms": 27404.629, "passed": true, "tokens": 7903, "usd": 0.000744636}, "D": {"latency_ms": 6101.462299993826, "passed": true, "tokens": 1953, "usd": 0.00030037399999999995}, "E": {"latency_ms": 51041.541, "passed": true, "tokens": 15909, "usd": 0.001571144}}, "id": "A07", "pillar": "unfamiliar_oss", "split": "train"}, {"arms": {"A": {"latency_ms": 28474.291, "passed": false, "tokens": 8605, "usd": 0.000827766}, "B": {"latency_ms": 54342.10390000956, "passed": false, "tokens": 18111, "usd": 0.0018505140000000002}, "C": {"latency_ms": 28127.578, "passed": false, "tokens": 8921, "usd": 0.00083795}, "D": {"latency_ms": 68406.77839999882, "passed": false, "tokens": 17479, "usd": 0.001891586}, "E": {"latency_ms": 56608.782999999996, "passed": false, "tokens": 17210, "usd": 0.001655532}}, "id": "B02", "pillar": "hidden_mechanism_world", "split": "train"}, {"arms": {"A": {"latency_ms": 25436.914, "passed": false, "tokens": 8599, "usd": 0.000827106}, "B": {"latency_ms": 39449.621899988066, "passed": true, "tokens": 13368, "usd": 0.001365694}, "C": {"latency_ms": 24835.86, "passed": false, "tokens": 8915, "usd": 0.00083729}, "D": {"latency_ms": 17424.866899998906, "passed": true, "tokens": 5634, "usd": 0.00083531}, "E": {"latency_ms": 66916.918, "passed": false, "tokens": 17198, "usd": 0.001654212}}, "id": "B03", "pillar": "hidden_mechanism_world", "split": "train"}, {"arms": {"A": {"latency_ms": 19163.608, "passed": true, "tokens": 6386, "usd": 0.000617594}, "B": {"latency_ms": 6912.509099994168, "passed": true, "tokens": 2062, "usd": 0.0003966400000000001}, "C": {"latency_ms": 40619.17, "passed": false, "tokens": 8865, "usd": 0.00083138}, "D": {"latency_ms": 50102.3134999989, "passed": false, "tokens": 17367, "usd": 0.00182629}, "E": {"latency_ms": 63801.926999999996, "passed": true, "tokens": 15049, "usd": 0.0014548220000000001}}, "id": "B06", "pillar": "hidden_mechanism_world", "split": "train"}, {"arms": {"A": {"latency_ms": 27581.721, "passed": false, "tokens": 8549, "usd": 0.000833894}, "B": {"latency_ms": 49936.37210000347, "passed": true, "tokens": 14538, "usd": 0.001490978}, "C": {"latency_ms": 24671.113, "passed": false, "tokens": 8865, "usd": 0.00083179}, "D": {"latency_ms": 57789.58150000652, "passed": true, "tokens": 15421, "usd": 0.001640202}, "E": {"latency_ms": 54214.862, "passed": false, "tokens": 17098, "usd": 0.001660234}}, "id": "B07", "pillar": "hidden_mechanism_world", "split": "train"}, {"arms": {"A": {"latency_ms": 26157.674, "passed": false, "tokens": 9206, "usd": 0.00093074}, "B": {"latency_ms": 18554.19699999205, "passed": true, "tokens": 6582, "usd": 0.00088749}, "C": {"latency_ms": 27365.911, "passed": false, "tokens": 9537, "usd": 0.00084427}, "D": {"latency_ms": 25055.541599995944, "passed": true, "tokens": 6033, "usd": 0.00073226}, "E": {"latency_ms": 67186.695, "passed": false, "tokens": 18412, "usd": 0.001775464}}, "id": "C01", "pillar": "astra_counterexample_trap", "split": "train"}, {"arms": {"A": {"latency_ms": 3593.733, "passed": true, "tokens": 3513, "usd": 0.00037755}, "B": {"latency_ms": 2768.9159000080404, "passed": true, "tokens": 3376, "usd": 0.000259956}, "C": {"latency_ms": 2927.864, "passed": true, "tokens": 3733, "usd": 0.000120236}, "D": {"latency_ms": 3489.627199994419, "passed": true, "tokens": 3530, "usd": 0.000292042}, "E": {"latency_ms": 7069.484, "passed": true, "tokens": 6911, "usd": 0.000370353}}, "id": "C05", "pillar": "astra_counterexample_trap", "split": "train"}, {"arms": {"A": {"latency_ms": 6628.772, "passed": true, "tokens": 3002, "usd": 0.000213336}, "B": {"latency_ms": 2597.4323999917124, "passed": true, "tokens": 1922, "usd": 0.000254517}, "C": {"latency_ms": 7767.585, "passed": true, "tokens": 3736, "usd": 0.000470819}, "D": {"latency_ms": 2379.9102999965344, "passed": true, "tokens": 1726, "usd": 0.000245376}, "E": {"latency_ms": 13608.302, "passed": true, "tokens": 6680, "usd": 0.000494272}}, "id": "C06", "pillar": "astra_counterexample_trap", "split": "train"}, {"arms": {"A": {"latency_ms": 20216.755, "passed": true, "tokens": 7038, "usd": 0.000572754}, "B": {"latency_ms": 32093.261200003388, "passed": true, "tokens": 7773, "usd": 0.001390961}, "C": {"latency_ms": 25608.594, "passed": true, "tokens": 8090, "usd": 0.0006444}, "D": {"latency_ms": 62971.809800000505, "passed": false, "tokens": 19935, "usd": 0.001866322}, "E": {"latency_ms": 66374.669, "passed": false, "tokens": 19666, "usd": 0.001704508}}, "id": "C08", "pillar": "astra_counterexample_trap", "split": "train"}], "confirmatory_valid": false, "contrasts": {"B-A": {"e_value": 28.195062187500003, "lower": 0.25, "mean": 0.5, "upper": 0.75}, "B-C": {"e_value": 28.195062187500003, "lower": 0.25, "mean": 0.5, "upper": 0.75}, "B-E": {"e_value": 0.6845534725289155, "lower": 0.0, "mean": 0.4166666666666667, "upper": 0.75}, "D-A": {"e_value": 0.06845511218401686, "lower": -0.16666666666666666, "mean": 0.25, "upper": 0.6666666666666666}}, "holdout_seal_sha256": "7b86f55c82eadee13003e500e786cd936a2053860ab743901b1075b38bffc819", "live": true, "mode": "train", "model": "deepseek/deepseek-v4.1-flash-1214", "organ_receipts": {"astra_judge_status": "not_configured", "audited_attempts": 72, "blood_calls": 24, "canary_clean": true, "jev_calls": 24, "openrouter_calls": 83, "total_usd": 0.059974791999999985}, "pillars": {"astra_counterexample_trap": {"A": {"passed": 3, "total": 4}, "B": {"passed": 4, "total": 4}, "C": {"passed": 3, "total": 4}, "D": {"passed": 3, "total": 4}, "E": {"passed": 2, "total": 4}}, "hidden_mechanism_world": {"A": {"passed": 1, "total": 4}, "B": {"passed": 3, "total": 4}, "C": {"passed": 0, "total": 4}, "D": {"passed": 2, "total": 4}, "E": {"passed": 1, "total": 4}}, "unfamiliar_oss": {"A": {"passed": 0, "total": 4}, "B": {"passed": 3, "total": 4}, "C": {"passed": 1, "total": 4}, "D": {"passed": 2, "total": 4}, "E": {"passed": 2, "total": 4}}}, "verdict": "TRAIN_EXPLORATORY_ONLY"}, "shallow": false}</script>
+<script>
+(() => {
+  const measureButtons = document.querySelectorAll('button[data-filter]');
+  const measureCards = document.querySelectorAll('#scoreboard-cards article');
+  for (const button of measureButtons) {
+    button.addEventListener('click', () => {
+      const filter = button.dataset.filter;
+      for (const b of measureButtons) b.setAttribute('aria-pressed', String(b === button));
+      for (const card of measureCards) {
+        card.hidden = filter !== 'all' && !card.classList.contains(filter);
+      }
+    });
+  }
+
+  let receipt = {};
+  const receiptEl = document.getElementById('receipt');
+  const rawEl = document.getElementById('raw');
+  try {
+    receipt = JSON.parse(receiptEl ? receiptEl.textContent : '{}') || {};
+    if (rawEl) rawEl.textContent = JSON.stringify(receipt, null, 2);
+  } catch (_err) {
+    if (rawEl) rawEl.textContent = 'Unable to parse embedded receipt JSON.';
+  }
+
+  const ARMS = ['A', 'B', 'C', 'D', 'E'];
+  const PILLAR_LABELS = {
+    unfamiliar_oss: 'A: Unfamiliar OSS',
+    hidden_mechanism_world: 'B: Hidden-Mechanism',
+    astra_counterexample_trap: 'C: Astra Traps'
+  };
+  const SPLIT_LABELS = {
+    train: 'Train',
+    holdout: 'Holdout'
+  };
+  const state = {pillar: 'all', arm: 'all', split: 'all'};
+
+  const matrixEl = document.getElementById('cluster-matrix');
+  const summaryEl = document.getElementById('cluster-summary');
+  const pillarBtns = document.querySelectorAll('button[data-crucible-pillar]');
+  const armBtns = document.querySelectorAll('button[data-crucible-arm]');
+  const splitBtns = document.querySelectorAll('button[data-crucible-split]');
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  };
+
+  const formatLatency = (ms) => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+  };
+
+  const formatUsd = (usd) => {
+    if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return null;
+    if (usd === 0) return '$0';
+    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(3)}`;
+  };
+
+  const formatMetrics = (cell) => {
+    if (!cell || typeof cell !== 'object') return '';
+    const parts = [];
+    const lat = formatLatency(cell.latency_ms);
+    if (lat) parts.push(lat);
+    const usd = formatUsd(cell.usd);
+    if (usd) parts.push(usd);
+    else if (typeof cell.tokens === 'number' && Number.isFinite(cell.tokens) && cell.tokens >= 0) {
+      parts.push(`${Math.round(cell.tokens)} tok`);
+    }
+    return parts.join(' \u00b7 ');
+  };
+
+  const applySummaryHighlights = () => {
+    for (const row of document.querySelectorAll('tr[data-pillar]')) {
+      if (matrixEl && matrixEl.contains(row)) continue;
+      const match = state.pillar === 'all' || row.dataset.pillar === state.pillar;
+      row.classList.toggle('row-highlight', state.pillar !== 'all' && match);
+      row.classList.toggle('row-dim', state.pillar !== 'all' && !match);
+    }
+    for (const row of document.querySelectorAll('tr[data-arm]')) {
+      if (matrixEl && matrixEl.contains(row)) continue;
+      const match = state.arm === 'all' || row.dataset.arm === state.arm;
+      row.classList.toggle('row-highlight', state.arm !== 'all' && match);
+      row.classList.toggle('row-dim', state.arm !== 'all' && !match);
+    }
+  };
+
+  const renderEmptyState = (message, showSplitBadges) => {
+    matrixEl.replaceChildren();
+    const wrap = el('div', 'empty-state');
+    if (showSplitBadges) {
+      const badges = el('div', 'empty-badges');
+      badges.appendChild(el('span', 'badge badge-pending', 'Train (Live-Verified Exploratory): PENDING / NOT YET MEASURED'));
+      badges.appendChild(el('span', 'badge badge-holdout', 'Holdout (12-Cluster Cryptographically Sealed \u2014 Ready)'));
+      wrap.appendChild(badges);
+    }
+    wrap.appendChild(el('p', 'muted', message));
+    matrixEl.appendChild(wrap);
+  };
+
+  const describeFilters = () => {
+    const active = [];
+    if (state.pillar !== 'all') active.push(`pillar=${PILLAR_LABELS[state.pillar] || state.pillar}`);
+    if (state.arm !== 'all') active.push(`arm=Arm ${state.arm}`);
+    if (state.split !== 'all') active.push(`split=${SPLIT_LABELS[state.split] || state.split}`);
+    return active.length ? `Active filters: ${active.join(', ')}` : 'Active filters: none (showing all)';
+  };
+
+  const renderMatrix = () => {
+    applySummaryHighlights();
+    if (!matrixEl || !summaryEl) return;
+    const live = receipt && typeof receipt.live_crucible === 'object' ? receipt.live_crucible : null;
+    const clusters = live && Array.isArray(live.clusters) ? live.clusters : [];
+
+    if (!live || clusters.length === 0) {
+      summaryEl.textContent = `0 clusters measured \u00b7 ${describeFilters()}`;
+      renderEmptyState(
+        'Train (Live-Verified Exploratory): PENDING / NOT YET MEASURED \u00b7 Holdout (12-Cluster Cryptographically Sealed \u2014 Ready). Supply --live-crucible-json to populate per-cluster cells.',
+        true
+      );
+      return;
+    }
+
+    const filtered = clusters.filter((c) => {
+      if (!c || typeof c !== 'object') return false;
+      const p = String(c.pillar || '').toLowerCase();
+      const s = String(c.split || live.mode || '').toLowerCase();
+      if (state.pillar !== 'all' && p !== state.pillar) return false;
+      if (state.split !== 'all' && s !== state.split) return false;
+      return true;
+    });
+
+    summaryEl.textContent = `Showing ${filtered.length} of ${clusters.length} clusters \u00b7 ${describeFilters()}`;
+
+    if (filtered.length === 0) {
+      renderEmptyState(
+        'No measured clusters match the active Pillar and Split filters. Reset filters to inspect available clusters.',
+        false
+      );
+      return;
+    }
+
+    const table = el('table', 'data-table');
+    const thead = el('thead');
+    const headRow = el('tr');
+    for (const label of ['Cluster', 'Split', 'Pillar']) {
+      headRow.appendChild(el('th', '', label));
+    }
+    for (const arm of ARMS) {
+      const th = el('th', '', `Arm ${arm}`);
+      th.dataset.armCol = arm;
+      if (state.arm !== 'all') {
+        th.classList.add(state.arm === arm ? 'col-highlight' : 'col-dim');
+      }
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    for (const cluster of filtered) {
+      const tr = el('tr');
+      const pillarKey = String(cluster.pillar || '');
+      const splitKey = String(cluster.split || live.mode || 'unknown').toLowerCase();
+      tr.dataset.pillar = pillarKey;
+      tr.dataset.split = splitKey;
+
+      tr.appendChild(el('td', 'num', cluster.id || 'cluster'));
+
+      const splitTd = el('td');
+      const splitClass = splitKey === 'train'
+        ? 'badge badge-train'
+        : splitKey === 'holdout'
+          ? 'badge badge-holdout'
+          : 'badge badge-pending';
+      splitTd.appendChild(el('span', splitClass, SPLIT_LABELS[splitKey] || splitKey));
+      tr.appendChild(splitTd);
+
+      tr.appendChild(el('td', 'muted', PILLAR_LABELS[pillarKey] || pillarKey || 'unspecified'));
+
+      const armMap = cluster.arms && typeof cluster.arms === 'object' ? cluster.arms : {};
+      for (const arm of ARMS) {
+        const td = el('td');
+        td.dataset.armCol = arm;
+        if (state.arm !== 'all') {
+          td.classList.add(state.arm === arm ? 'col-highlight' : 'col-dim');
+        }
+        const cell = armMap[arm];
+        if (!cell || typeof cell !== 'object' || typeof cell.passed !== 'boolean') {
+          td.appendChild(el('span', 'badge badge-pending', 'PENDING'));
+        } else {
+          const box = el('div', 'matrix-cell');
+          box.appendChild(
+            el('span', cell.passed ? 'badge badge-pass' : 'badge badge-fail', cell.passed ? 'PASS' : 'FAIL')
+          );
+          const meta = formatMetrics(cell);
+          if (meta) box.appendChild(el('span', 'cell-meta', meta));
+          td.appendChild(box);
+        }
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    matrixEl.replaceChildren(table);
+  };
+
+  const bindGroup = (buttons, key, attr) => {
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        state[key] = button.dataset[attr];
+        for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
+        renderMatrix();
+      });
+    }
+  };
+
+  bindGroup(pillarBtns, 'pillar', 'cruciblePillar');
+  bindGroup(armBtns, 'arm', 'crucibleArm');
+  bindGroup(splitBtns, 'split', 'crucibleSplit');
+  renderMatrix();
+})();
+</script>
+</html>

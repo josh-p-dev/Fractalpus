@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `98` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `107` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.0.0` from `CHANGELOG.md`):**
 >   - **`<5ms` Direct Native Blood Hooks & Zero-Import CLI Hot-Path:** Cuts over `hooks.json` directly to native Blood (`<5ms` execution, `#2718` `json_secure.blood` linked-worktree CWD parity, 3-Layer Anti-Brick…
 >   - **`20/20` 3-OS Static `fractalpus-native` Binary + `-NativeOnly` Zero-Python Install Option:** Ships SHA-256-verified static native Blood (`v0.0.23`) binaries across Windows, Linux, and macOS spanning all…
@@ -145,13 +145,13 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 98 Top-Level Commands — v5.0.0)
+## 4. Native CLI Reference (All 107 Top-Level Commands — v5.0.0)
 
-Fractalpus `v5.0.0` exposes **98 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.0.0` exposes **107 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 98 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 107 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -277,6 +277,15 @@ Key nested v3 surfaces:
 | `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
 | `fractalpus perturbation` | `audit [options]` | Audit Jev/S1 packs and repository gates against SS-09/SS-10/SS-11 and render `LegibleNetScoreboardV2` |
 | `fractalpus rubric-antibodies` | `rubric-optimize\|antibodies-compile\|antibodies-check` | Diagnose/optimize Jev rubrics and compile/check negative-ledger antibodies |
+| `fractalpus crucible-gen4` | `status\|solve\|seal-check\|ablate` | Gen-4 slim-tablet BoN diversity solver and sealed `#368-v2` crucible harness |
+| `fractalpus cul-backends` | `probe\|capabilities\|self-test` | Probe and self-test cross-platform Ghost Hands native backends (Windows/Linux/macOS) |
+| `fractalpus epistemic-cal` | `score-verifiers\|recalibrate\|audit-scope` | Calibrate verifier predictions and audit diffs for scope-narrowing |
+| `fractalpus feature-bench` | `run\|score-roi\|leaderboard` | FeatureBench multi-commit synthesis harness & SWE-Lancer economic-value frontier scorer |
+| `fractalpus headless-audit` | `scan\|self-test` | Audit and self-test zero-console-popup Windows headless subprocess spawning |
+| `fractalpus hemorrhage-audit` | `profile\|relocate-check\|benchmark` | Audit, relocate, and benchmark JSONL hot-loop I/O and ephemeral DB placement |
+| `fractalpus meld-sync` | `classify\|repair-plan\|sync-worktrees` | MELD 5-outcome consent-gated sync and CoAgent MTPO conflict-repair engine |
+| `fractalpus playbook` | `sync\|status\|dismiss-keys-nudge\|reset-keys-nudge` | Manage the generated capability playbook and keys onboarding nudge |
+| `fractalpus sale-dala` | `auction\|filter-board\|simulate` | SALE `<=150`-token strategy-bid pre-dispatch and DALA VCG strategic silence |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 

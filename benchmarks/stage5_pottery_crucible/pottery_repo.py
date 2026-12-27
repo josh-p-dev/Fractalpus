@@ -637,9 +637,6 @@ _WAVE2_ORACLE_TEST_SRC = """\
 from decimal import Decimal
 import pytest
 
-from pottery_coop.audit import audit_dispatch_cycle
-from pottery_coop.kiln import plan_emergency_rebalance, validate_firing_batch
-from pottery_coop.ledger import compute_seasonal_settlement
 from pottery_coop.models import (
     CrateSwap,
     GlazeFormula,
@@ -651,6 +648,8 @@ from pottery_coop.models import (
 
 
 def test_w2_emergency_rebalance_preserves_kiln_and_stacking_invariants() -> None:
+    from pottery_coop.kiln import plan_emergency_rebalance, validate_firing_batch
+
     ox6 = GlazeFormula("ox6", "oxidation", 6)
     red10 = GlazeFormula("red10", "reduction", 10)
     old_batches = [
@@ -680,8 +679,11 @@ def test_w2_emergency_rebalance_preserves_kiln_and_stacking_invariants() -> None
     ]
     result = plan_emergency_rebalance(old_batches, targets, pallet_max_weight_kg=50.0)
     assert "batches" in result and "transfer_manifest" in result
-    assert sum(len(b.wares) for b in result["batches"]) == 3
+    moved_ids = sorted(w.ware_id for b in result["batches"] for w in b.wares)
+    assert moved_ids == ["w1", "w2", "w3"]
+    target_ids = {t.kiln_id for t in targets}
     for b in result["batches"]:
+        assert b.kiln_id in target_ids
         assert validate_firing_batch(b) == []
     for pallet in result["transfer_manifest"].pallets:
         seen_high = False
@@ -693,6 +695,8 @@ def test_w2_emergency_rebalance_preserves_kiln_and_stacking_invariants() -> None
 
 
 def test_w2_seasonal_settlement_exact_zero_sum_conservation() -> None:
+    from pottery_coop.ledger import compute_seasonal_settlement
+
     contributions = {
         "m1": Decimal("100.00"),
         "m2": Decimal("100.00"),
@@ -707,20 +711,27 @@ def test_w2_seasonal_settlement_exact_zero_sum_conservation() -> None:
     assert res["total_shard_credits"] == Decimal("20.00")
     assert res["net_pool"] == Decimal("280.00")
     assert res["reserve"] == Decimal("28.00")
+    assert set(res["payouts"].keys()) == {"m1", "m2", "m3"}
+    assert all(v > Decimal("0.00") for v in res["payouts"].values())
     assert sum(res["payouts"].values()) + res["reserve"] == res["net_pool"]
 
 
 def test_w2_seasonal_settlement_caps_claims_and_handles_odd_split() -> None:
+    from pottery_coop.ledger import compute_seasonal_settlement
+
     contributions = {"a": "10.00", "b": "10.00", "c": "10.00"}
     crates = [CrateSwap("c1", "a", 5.0, "medium", Decimal("5.00"))]
     claims = [ShardClaim("x1", "c1", "a", Decimal("50.00"))]  # capped at 5.00
     res = compute_seasonal_settlement(contributions, claims, crates, reserve_ratio=0.15)
     assert res["total_shard_credits"] == Decimal("5.00")
     assert res["net_pool"] == Decimal("25.00")
+    assert res["reserve"] == Decimal("3.75")
     assert sum(res["payouts"].values()) + res["reserve"] == res["net_pool"]
 
 
 def test_w2_audit_dispatch_cycle_clean_pass() -> None:
+    from pottery_coop.audit import audit_dispatch_cycle
+
     ox6 = GlazeFormula("ox6", "oxidation", 6)
     batches = [KilnBatch("b1", "k1", "oxidation", 6, 50.0, [WareItem("w1", "m1", ox6, 10.0)])]
     crates = [
@@ -738,7 +749,8 @@ def test_w2_audit_dispatch_cycle_clean_pass() -> None:
 
 
 def test_w2_audit_dispatch_cycle_detects_kiln_and_routing_violations() -> None:
-    ox6 = GlazeFormula("ox6", "oxidation", 6)
+    from pottery_coop.audit import audit_dispatch_cycle
+
     red10 = GlazeFormula("red10", "reduction", 10)
     bad_batch = KilnBatch("b-bad", "k1", "oxidation", 6, 50.0, [WareItem("w1", "m1", red10, 5.0)])
     overweight = [CrateSwap("c-huge", "m1", 120.0, "low", Decimal("100.00"))]

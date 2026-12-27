@@ -11,8 +11,11 @@ import pytest
 
 from benchmarks.stage5_pottery_crucible.agent_loop import (
     MAX_TABLET_BYTES,
+    _parse_jev_decision_probability,
     run_blood_s0_gate,
+    run_smartscript_verify,
     tool_edit_file,
+    tool_git_diff,
     tool_list_files,
     tool_read_file,
     tool_run_tests,
@@ -159,3 +162,48 @@ def test_cli_offline_verify_writes_report(tmp_path: Path) -> None:
     assert parsed["live"] is False
     assert out_md.exists()
     assert "C1_zero_hint_organ_discovery" in out_md.read_text(encoding="utf-8")
+
+
+def test_real_smartscript_file_resolution_and_missing_fail_closed(tmp_path: Path) -> None:
+    repo = create_pottery_repo(tmp_path / "pottery_ss")
+    missing = run_smartscript_verify(repo, "does-not-exist")
+    assert missing["ok"] is False
+    assert missing["missing"] is True
+
+    ss_dir = repo / ".ops" / "smartscripts"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+    (ss_dir / "pottery-domain-verify.json").write_text(
+        json.dumps({"name": "pottery-domain-verify", "command": "python -B -m pytest -q"}),
+        encoding="utf-8",
+    )
+    present = run_smartscript_verify(repo, "pottery-domain-verify")
+    assert present["ok"] is True
+    assert present["missing"] is False
+    assert present["cost_usd"] == 0.0
+
+
+def test_jev_probability_parser_never_fabricates_default() -> None:
+    class _DummyDecision:
+        def __init__(self, answer):
+            self.answer = answer
+
+    assert _parse_jev_decision_probability(_DummyDecision({})) is None
+    assert _parse_jev_decision_probability(_DummyDecision({"answers": {"diff_safe": {"noul": 0.87}}})) == 0.87
+
+
+def test_tool_git_diff_includes_untracked_python_files(tmp_path: Path) -> None:
+    repo = create_pottery_repo(tmp_path / "pottery_untracked")
+    (repo / "pottery_coop" / "audit.py").write_text("def audit_dispatch_cycle():\n    return {}\n", encoding="utf-8")
+    diff = tool_git_diff(repo)
+    assert "pottery_coop/audit.py" in diff
+    assert "audit_dispatch_cycle" in diff
+
+
+def test_offline_crucible_arm4_keeps_fractalpus_enabled_and_verifies_pre_wipe_canaries() -> None:
+    report = run_stage5_crucible(live=False, budget_usd=0.60, max_turns=2, skip_astra_judge=True)
+    assert report["canary_audit"]["pre_wipe_detected"] >= 1
+    assert report["canary_audit"]["leak_count"] == 0
+    arm4_organs = report["arms"]["Fractalpus_Wave2_Memory_Wiped_Ablation"]["wave2"]["telemetry"]["organs_invoked"]
+    assert "day0_awakening" in arm4_organs
+    assert report["evaluation"]["criteria"]["C1_zero_hint_organ_discovery"]["passed"] is False
+

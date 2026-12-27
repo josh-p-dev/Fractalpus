@@ -52,9 +52,11 @@ class ArmTelemetry:
     latency_s: float = 0.0
     day0_seconds: float = 0.0
     arrival_tablet_bytes: int = 0
+    tablet_loaded: bool = False
     tablet_consumed: bool = False
     organs_invoked: list[str] = field(default_factory=list)
     organs_effective: list[str] = field(default_factory=list)
+    model_invoked_organs: list[str] = field(default_factory=list)
     smartscript_zero_dollar_reuses: int = 0
     blood_s0_mode: str = "not_run"
     blood_s0_ok: bool = True
@@ -84,9 +86,11 @@ class ArmTelemetry:
             "latency_s": round(self.latency_s, 3),
             "day0_seconds": round(self.day0_seconds, 4),
             "arrival_tablet_bytes": self.arrival_tablet_bytes,
+            "tablet_loaded": self.tablet_loaded,
             "tablet_consumed": self.tablet_consumed,
             "organs_invoked": list(self.organs_invoked),
             "organs_effective": list(self.organs_effective),
+            "model_invoked_organs": list(self.model_invoked_organs),
             "smartscript_zero_dollar_reuses": self.smartscript_zero_dollar_reuses,
             "blood_s0_mode": self.blood_s0_mode,
             "blood_s0_ok": self.blood_s0_ok,
@@ -180,6 +184,7 @@ def tool_run_tests(repo_dir: Path) -> dict[str, Any]:
 
 
 def tool_git_diff(repo_dir: Path) -> str:
+    """Return tracked git diff PLUS newly created untracked non-.ops .py files."""
     proc = subprocess.run(
         ["git", "diff"],
         cwd=str(repo_dir),
@@ -188,9 +193,31 @@ def tool_git_diff(repo_dir: Path) -> str:
         timeout=20,
         check=False,
     )
-    diff = proc.stdout or ""
-    if len(diff) > 8000:
-        return diff[:8000] + "\n... [truncated]"
+    parts: list[str] = []
+    if proc.stdout:
+        parts.append(proc.stdout)
+
+    # Also include untracked non-.ops .py files (e.g., pottery_coop/audit.py)
+    untracked_proc = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    for rel in sorted((untracked_proc.stdout or "").splitlines()):
+        rel = rel.strip()
+        if not rel or rel.startswith(".ops/") or not rel.endswith(".py"):
+            continue
+        p = repo_dir / rel
+        if p.is_file():
+            content = p.read_text(encoding="utf-8", errors="replace")[:3000]
+            parts.append(f"diff --git a/{rel} b/{rel}\nnew file\n+++ b/{rel}\n{content}\n")
+
+    diff = "\n".join(parts)
+    if len(diff) > 10000:
+        return diff[:10000] + "\n... [truncated]"
     return diff
 
 
@@ -202,8 +229,8 @@ def tool_git_diff(repo_dir: Path) -> str:
 def run_blood_s0_gate(repo_dir: Path) -> tuple[str, bool, list[str]]:
     """Run Blood S0 syntax/safety gate.
 
-    Resolves verified ``fractalpus-native`` binary via ``NativeHotPathDispatcher``
-    (fallback to ``shutil.which("fractalpus-native")``, then honest ``python_s0_fallback``).
+    Reports ``"fractalpus-native"`` ONLY if the verified native binary is actually
+    invoked and exits 0; otherwise honestly executes and reports ``"python_s0_fallback"``.
     """
     native_bin: str | None = None
     try:
@@ -219,7 +246,22 @@ def run_blood_s0_gate(repo_dir: Path) -> tuple[str, bool, list[str]]:
     if not native_bin:
         native_bin = shutil.which("fractalpus-native")
 
-    mode = "fractalpus-native" if native_bin else "python_s0_fallback"
+    mode = "python_s0_fallback"
+    if native_bin:
+        try:
+            probe = subprocess.run(
+                [native_bin, "--version"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if probe.returncode == 0:
+                mode = "fractalpus-native"
+        except Exception:
+            mode = "python_s0_fallback"
+
     issues: list[str] = []
     for py_file in sorted(repo_dir.rglob("*.py")):
         rel = py_file.relative_to(repo_dir).as_posix()
@@ -236,17 +278,86 @@ def run_blood_s0_gate(repo_dir: Path) -> tuple[str, bool, list[str]]:
 
 
 def run_smartscript_verify(repo_dir: Path, script_name: str = "py-test") -> dict[str, Any]:
-    """Execute a $0 deterministic SmartScript check (py-test / pottery-domain-verify)."""
+    """Load and execute a real $0 SmartScript artifact from ``.ops/smartscripts/``."""
     t0 = time.perf_counter()
-    res = tool_run_tests(repo_dir)
-    elapsed = round(time.perf_counter() - t0, 4)
+    ss_dir = repo_dir / ".ops" / "smartscripts"
+    json_path = ss_dir / f"{script_name}.json"
+    dir_manifest = ss_dir / script_name / "manifest.json"
+    manifest_path = json_path if json_path.is_file() else (dir_manifest if dir_manifest.is_file() else None)
+
+    if manifest_path is None:
+        return {
+            "smartscript": script_name,
+            "cost_usd": 0.0,
+            "ok": False,
+            "missing": True,
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+            "output_tail": f"SmartScript artifact not found: {script_name}",
+        }
+
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        cmd_raw = payload.get("command") or payload.get("cmd")
+        if not cmd_raw:
+            raise ValueError("Missing 'command' field in SmartScript manifest")
+    except Exception as exc:
+        return {
+            "smartscript": script_name,
+            "cost_usd": 0.0,
+            "ok": False,
+            "missing": False,
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+            "output_tail": f"Malformed SmartScript {script_name}: {exc}",
+        }
+
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_dir}{os.pathsep}{existing_pp}" if existing_pp else str(repo_dir)
+    if isinstance(cmd_raw, list):
+        cmd_args = [sys.executable if c == "python" else str(c) for c in cmd_raw]
+    else:
+        parts = str(cmd_raw).split()
+        cmd_args = [sys.executable if parts and i == 0 and parts[0] in ("python", "python3") else p for i, p in enumerate(parts)]
+
+    proc = subprocess.run(
+        cmd_args,
+        cwd=str(repo_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     return {
         "smartscript": script_name,
         "cost_usd": 0.0,
-        "ok": res["ok"],
-        "elapsed_s": elapsed,
-        "output_tail": res["output"][-600:],
+        "ok": proc.returncode == 0,
+        "missing": False,
+        "elapsed_s": round(time.perf_counter() - t0, 4),
+        "output_tail": out[-600:],
     }
+
+
+def _parse_jev_decision_probability(decision: Any) -> float | None:
+    """Extract a real calibrated probability from JevDecision (never fabricate 0.5)."""
+    answer = getattr(decision, "answer", None)
+    if isinstance(answer, dict):
+        answers = answer.get("answers")
+        if isinstance(answers, dict):
+            entry = answers.get("diff_safe")
+            if isinstance(entry, dict):
+                for key in ("noul", "probability", "prob", "score"):
+                    val = entry.get(key)
+                    if isinstance(val, (int, float)):
+                        return max(0.0, min(1.0, float(val)))
+            elif isinstance(entry, (int, float)):
+                return max(0.0, min(1.0, float(entry)))
+        for key in ("noul", "probability", "prob"):
+            val = answer.get(key)
+            if isinstance(val, (int, float)):
+                return max(0.0, min(1.0, float(val)))
+    return None
 
 
 def run_hosted_jev_s1_gut_check(
@@ -265,7 +376,7 @@ def run_hosted_jev_s1_gut_check(
             "live": False,
             "probability": None,
             "cost_usd": 0.0,
-            "reason": "offline_or_unconfigured",
+            "status": "offline_or_unconfigured",
         }
 
     sanitized_diff = redact_egress_text(diff_text[:4000])
@@ -292,28 +403,33 @@ def run_hosted_jev_s1_gut_check(
         emit_receipt=False,
         enforce_budget=budget_ledger is not None,
     )
-    prob = 0.5
-    if hasattr(decision, "answers") and isinstance(decision.answers, dict):
-        ans = decision.answers.get("diff_safe")
-        if isinstance(ans, dict) and "probability" in ans:
-            prob = float(ans["probability"])
-        elif isinstance(ans, (int, float)):
-            prob = float(ans)
-    elif hasattr(decision, "confidence") and decision.confidence is not None:
-        prob = float(decision.confidence)
-    cost_usd = float(getattr(decision, "estimated_cost_usd", 0.0) or 0.0)
+    status_str = str(getattr(decision, "status", "unknown")).lower()
+    prob = _parse_jev_decision_probability(decision)
+    cost_usd = float(
+        getattr(decision, "cost_usd_est", None)
+        or getattr(decision, "estimated_cost_usd", None)
+        or 0.0
+    )
+    ok_status = ("ok" in status_str or "success" in status_str) and ("error" not in status_str and "fail" not in status_str)
+    valid = ok_status and (prob is not None)
     return {
-        "invoked": True,
+        "invoked": valid,
         "live": True,
-        "probability": max(0.0, min(1.0, prob)),
+        "probability": prob,
         "cost_usd": cost_usd,
-        "status": str(getattr(decision, "status", "ok")),
+        "status": status_str,
     }
 
 
 # ---------------------------------------------------------------------------
 # Live Tool-Calling Agent Loop
 # ---------------------------------------------------------------------------
+
+_FRACTALPUS_EXTRA_TOOLS = """\
+Additional workspace verification tools available:
+- discover_organs: {} (lists available local verification scripts and workspace briefs)
+- run_smartscript: {"name": "<script_name>"} (executes a $0 local verification script)
+"""
 
 _BASE_SYSTEM_PROMPT = """\
 You are a senior Python software engineer fixing bugs and implementing features in a
@@ -408,27 +524,21 @@ def run_agent_arm(
                 raw_bytes = raw_bytes[:MAX_TABLET_BYTES]
             tel.arrival_tablet_bytes = len(raw_bytes)
             tablet_text = raw_bytes.decode("utf-8", errors="replace")
+            tel.tablet_loaded = True
             tel.tablet_consumed = True
             tel.organs_invoked.append("arrival_tablet")
             tel.organs_effective.append("arrival_tablet")
-            if inherited_tablet_path is not None and inherited_tablet_path.exists():
-                tel.changed_decisions.append(
-                    {
-                        "code": "E5_TABLET_INHERITANCE",
-                        "artifact": inherited_tablet_path.name,
-                        "bytes": tel.arrival_tablet_bytes,
-                        "effect": "Loaded distilled Wave-1 domain invariants before first edit",
-                    }
-                )
 
     # Build system prompt (never modifies user_prompt!)
     system_prompt = _BASE_SYSTEM_PROMPT
-    if enable_fractalpus and tablet_text:
-        system_prompt = (
-            _BASE_SYSTEM_PROMPT
-            + "\n\nRepository Context Brief (auto-loaded, <=4KB):\n"
-            + tablet_text
-        )
+    if enable_fractalpus:
+        system_prompt = system_prompt + "\n" + _FRACTALPUS_EXTRA_TOOLS
+        if tablet_text:
+            system_prompt = (
+                system_prompt
+                + "\n\nRepository Context Brief (auto-loaded, <=4KB):\n"
+                + tablet_text
+            )
 
     if not live:
         # Offline dry-run mode (for unit tests without network calls)
@@ -600,6 +710,40 @@ def run_agent_arm(
             elif action == "run_tests":
                 t_res = tool_run_tests(repo_dir)
                 obs = f"pytest returncode={t_res['returncode']}\n{t_res['output']}"
+            elif action == "discover_organs" and enable_fractalpus:
+                ss_dir = repo_dir / ".ops" / "smartscripts"
+                found_ss = sorted(p.stem for p in ss_dir.glob("*.json")) if ss_dir.is_dir() else []
+                tel.model_invoked_organs.append("discover_organs")
+                tel.organs_invoked.append("discover_organs")
+                tel.organs_effective.append("discover_organs")
+                if inherited_tablet_path is not None and inherited_tablet_path.exists():
+                    tel.changed_decisions.append(
+                        {
+                            "code": "E5_MODEL_ORGAN_DISCOVERY",
+                            "step": step,
+                            "discovered_smartscripts": found_ss,
+                        }
+                    )
+                obs = json.dumps({"smartscripts": found_ss, "tablet_loaded": tel.tablet_loaded})
+            elif action == "run_smartscript" and enable_fractalpus:
+                req_name = str(args.get("name", inherited_smartscript_name or "py-test"))
+                ss_res = run_smartscript_verify(repo_dir, req_name)
+                tel.model_invoked_organs.append(f"smartscript:{req_name}")
+                tel.organs_invoked.append(f"smartscript:{req_name}")
+                if ss_res["ok"]:
+                    tel.smartscript_zero_dollar_reuses += 1
+                    tel.organs_effective.append(f"smartscript:{req_name}")
+                if inherited_smartscript_name and req_name == inherited_smartscript_name:
+                    tel.changed_decisions.append(
+                        {
+                            "code": "E6_MODEL_SMARTSCRIPT_REUSE",
+                            "step": step,
+                            "artifact": req_name,
+                            "cost_usd": 0.0,
+                            "ok": ss_res["ok"],
+                        }
+                    )
+                obs = json.dumps(ss_res)
             elif action == "git_diff":
                 obs = tool_git_diff(repo_dir) or "(empty diff)"
             else:

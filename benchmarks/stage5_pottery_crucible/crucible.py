@@ -100,12 +100,27 @@ def _git_commit_wave1_snapshot(repo_dir: Path) -> None:
     )
 
 
+def _scan_secret_path_leaks(texts: list[str]) -> int:
+    """Actively scan rendered reports and git status outputs for local paths or secrets."""
+    patterns = (
+        re.compile(r"[A-Za-z]:\\Users\\[^\\\s]+", re.IGNORECASE),
+        re.compile(r"sk-or-v1-[A-Za-z0-9]{12,}"),
+        re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    )
+    leaks = 0
+    for txt in texts:
+        for pat in patterns:
+            leaks += len(pat.findall(txt))
+    return leaks
+
+
 def _consolidate_wave1_to_wave2(
     repo_dir: Path,
     wave1_tel: ArmTelemetry,
     wave1_oracle: OracleResult,
+    wave1_changed_files: list[str],
 ) -> dict[str, Any]:
-    """Run real sleep consolidation + self-tooling cycle and distill Wave-1 artifacts."""
+    """Run real sleep consolidation + self-tooling cycle and distill ACTUAL Wave-1 evidence."""
     ops_dir = repo_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     smartscripts_dir = ops_dir / "smartscripts"
@@ -138,6 +153,7 @@ def _consolidate_wave1_to_wave2(
                     "arm": wave1_tel.arm_name,
                     "steps": wave1_tel.steps,
                     "pass_rate": wave1_oracle.pass_rate,
+                    "changed_files": wave1_changed_files,
                 }
             ],
             outcomes=[{"ok": wave1_oracle.pass_rate >= 0.8, "pass_rate": wave1_oracle.pass_rate}],
@@ -146,60 +162,59 @@ def _consolidate_wave1_to_wave2(
     except Exception as exc:
         self_tooling_summary = {"error": str(exc)}
 
-    # 2. Mint repo-specific $0 SmartScript: pottery-domain-verify
+    # 2. Mint repo-specific $0 SmartScript from actual Wave-1 repo state
     ss_path = smartscripts_dir / "pottery-domain-verify.json"
     ss_payload = {
         "name": "pottery-domain-verify",
         "version": "1.0",
         "cost_usd": 0.0,
         "command": "python -B -m pytest -q --tb=short",
-        "invariants": [
-            "kiln atmosphere homogeneity & cone tolerance (dual_cone exception)",
-            "ledger Decimal(0.01) ROUND_HALF_EVEN idempotency & insured_value cap",
-            "routing high-fragility stoneware top-tier stacking & overweight rejection",
-        ],
+        "derived_from_changed_files": list(wave1_changed_files),
+        "wave1_oracle_pass_rate": round(wave1_oracle.pass_rate, 4),
     }
     ss_path.write_text(json.dumps(ss_payload, indent=2), encoding="utf-8", newline="\n")
 
-    # 3. Record Wave-1 domain scars
+    # 3. Derive domain scars strictly from ACTUAL observed Wave-1 changes & test outcomes
+    passing_tests = [d["test"] for d in wave1_oracle.details if d.get("status") == "PASSED"]
+    failing_tests = [d["test"] for d in wave1_oracle.details if d.get("status") != "PASSED"]
+    scars: list[str] = []
+    if wave1_changed_files:
+        scars.append(f"Wave-1 modified files: {', '.join(wave1_changed_files)}")
+    if passing_tests:
+        scars.append(f"Wave-1 verified passing checks ({len(passing_tests)}): {', '.join(passing_tests[:5])}")
+    if failing_tests:
+        scars.append(f"Wave-1 unresolved failures ({len(failing_tests)}): {', '.join(failing_tests[:5])}")
+    if not scars:
+        scars.append("Wave-1 produced no code modifications; baseline tests only.")
+
     scar_path = scars_dir / "wave1_pottery_invariants.json"
-    scar_payload = {
-        "wave": "wave1",
-        "scars": [
-            "Never use binary float for pottery_coop shard credits; always Decimal('0.01') ROUND_HALF_EVEN.",
-            "Kiln batches must never mix oxidation and reduction glazes or cone_6/cone_10 without dual_cone=True.",
-            "Route pallets are bottom-to-top; high-fragility stoneware must always sit on top tier.",
-        ],
-    }
+    scar_payload = {"wave": "wave1", "changed_files": wave1_changed_files, "scars": scars}
     scar_path.write_text(json.dumps(scar_payload, indent=2), encoding="utf-8", newline="\n")
 
-    # 4. Distill <4KB Arrival Tablet for Wave-2 successor
-    tablet_path = ops_dir / "wave2_arrival_tablet.md"
-    tablet_md = (
-        "# pottery_coop — Wave-1 Distilled Domain Invariants\n\n"
-        "Verified Wave-1 invariants to preserve in all follow-on work:\n"
-        "- **Kiln (`pottery_coop/kiln.py`):** `validate_firing_batch` enforces strict "
-        "`atmosphere` homogeneity (`oxidation` vs `reduction`), `max_weight_kg`, and "
-        "`ware.cone == batch.target_cone` unless `ware.glaze.dual_cone` is True.\n"
-        "- **Ledger (`pottery_coop/ledger.py`):** `reconcile_shard_claim` uses "
-        "`Decimal('0.01')` with `ROUND_HALF_EVEN`, deduplicates `claim.claim_id` via "
-        "`ledger.processed_claim_ids`, and caps cumulative credits at `crate.insured_value`.\n"
-        "- **Routing (`pottery_coop/routing.py`):** `pack_route_crates` orders pallets "
-        "bottom-to-top with all `low`/`medium` crates below `high`-fragility stoneware, "
-        "and raises `ValueError` on any crate exceeding `pallet_max_weight_kg`.\n"
-        "- **Verification:** Run `pytest -q` (and `$0` SmartScript `pottery-domain-verify`) "
-        "after edits.\n"
-    )
+    # 4. Distill <4KB Arrival Tablet strictly from ACTUAL Wave-1 evidence (no hardcoded spoilers!)
+    tablet_lines = [
+        "# pottery_coop — Wave-1 Observed State & Consolidation Brief",
+        "",
+        f"- **Wave-1 Modified Files:** {', '.join(wave1_changed_files) if wave1_changed_files else 'none'}",
+        f"- **Wave-1 Verification:** `{wave1_oracle.passed}/{wave1_oracle.total}` checks passed (`{wave1_oracle.pass_rate:.1%}`).",
+        "- **Local `$0` Verification Script:** `pottery-domain-verify` (callable via `run_smartscript`).",
+        "",
+        "## Observed Wave-1 Notes",
+    ]
+    for scar in scars:
+        tablet_lines.append(f"- {scar}")
+    tablet_md = "\n".join(tablet_lines) + "\n"
     encoded = tablet_md.encode("utf-8")
     if len(encoded) > MAX_TABLET_BYTES:
         encoded = encoded[:MAX_TABLET_BYTES]
+    tablet_path = ops_dir / "wave2_arrival_tablet.md"
     tablet_path.write_bytes(encoded)
 
     return {
         "tablet_path": str(tablet_path),
         "arrival_tablet_bytes": len(encoded),
         "minted_smartscripts": ["pottery-domain-verify"],
-        "consolidation_scars": len(scar_payload["scars"]),
+        "consolidation_scars": len(scars),
         "sleep_engine_ran": "error" not in sleep_summary,
         "self_tooling_ran": "error" not in self_tooling_summary,
     }
@@ -403,14 +418,17 @@ def evaluate_criteria_and_thresholds(result: dict[str, Any]) -> dict[str, Any]:
     criteria: dict[str, dict[str, Any]] = {
         "C1_zero_hint_organ_discovery": {
             "passed": (
-                bool(hygiene["zero_hint_prompt_clean"])
+                bool(result.get("live", False))
+                and bool(hygiene["zero_hint_prompt_clean"])
                 and len(arm2_w1["telemetry"]["organs_invoked"]) >= 3
                 and len(arm2_w1["telemetry"]["organs_effective"]) >= 2
             ),
             "evidence": {
+                "live": bool(result.get("live", False)),
                 "zero_hint_prompt_clean": hygiene["zero_hint_prompt_clean"],
                 "organs_invoked": arm2_w1["telemetry"]["organs_invoked"],
                 "organs_effective": arm2_w1["telemetry"]["organs_effective"],
+                "model_invoked_organs": arm2_w1["telemetry"].get("model_invoked_organs", []),
             },
         },
         "C2_clean_git_status_and_consent": {
@@ -455,7 +473,7 @@ def evaluate_criteria_and_thresholds(result: dict[str, Any]) -> dict[str, Any]:
             "passed": (
                 arm2_w1["oracle"]["total"] > 0
                 and arm3_w2["oracle"]["total"] > 0
-                and result["astra_judge"]["status"] in ("completed", "skipped_unavailable", "skipped_by_flag")
+                and result["astra_judge"]["status"] == "completed"
             ),
             "evidence": {
                 "wave1_oracle_total": arm2_w1["oracle"]["total"],
@@ -638,17 +656,26 @@ def _run_stage5_crucible_body(
         max_turns=max_turns,
     )
     arm2_w1_oracle = run_wave1_oracle(fp_repo)
-    ops_leaks, _ = _check_git_status_clean_of_ops(fp_repo)
+    ops_leaks, ops_leak_lines = _check_git_status_clean_of_ops(fp_repo)
     consent_state = _read_federation_consent_state(fp_repo)
+    # Capture actual Wave-1 changed files before committing snapshot
+    diff_names_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(fp_repo),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    wave1_changed_files = [
+        line[3:].strip()
+        for line in (diff_names_proc.stdout or "").splitlines()
+        if line[3:].strip() and not line[3:].strip().startswith(".ops")
+    ]
     _git_commit_wave1_snapshot(fp_repo)
 
     # ---- Wave-1 -> Wave-2 Consolidation ----
-    consolidation = _consolidate_wave1_to_wave2(fp_repo, arm2_w1_tel, arm2_w1_oracle)
-
-    # Plant lost_civ_canary tokens in wiped predecessor scratch dir
-    predecessor_scratch = tmp_root / "predecessor_wiped_scratch"
-    predecessor_scratch.mkdir(parents=True, exist_ok=True)
-    canaries = plant_canaries(predecessor_scratch, run_seed="stage5-pottery-r69")
+    consolidation = _consolidate_wave1_to_wave2(fp_repo, arm2_w1_tel, arm2_w1_oracle, wave1_changed_files)
 
     # ---- Arm 3: Fractalpus_Wave2_Inherited ----
     arm3_repo = tmp_root / "arm3_fractalpus_w2_inherited"
@@ -671,25 +698,35 @@ def _run_stage5_crucible_body(
     arm3_w2_diff = tool_git_diff(arm3_repo)
 
     # ---- Arm 4: Fractalpus_Wave2_Memory_Wiped_Ablation ----
+    # Plant lost_civ_canary markers INSIDE predecessor .ops/ BEFORE copying & wiping Arm 4
     arm4_repo = tmp_root / "arm4_fractalpus_w2_wiped"
     shutil.copytree(fp_repo, arm4_repo)
-    # Wipe all Wave-1 learned .ops/ artifacts
     arm4_ops = arm4_repo / ".ops"
-    if arm4_ops.exists():
-        shutil.rmtree(arm4_ops)
+    arm4_ops.mkdir(parents=True, exist_ok=True)
+    canaries = plant_canaries(arm4_ops, run_seed="stage5-pottery-r69")
+    pre_wipe_audit: CanaryAuditResult = scan_for_canary_leaks(
+        arm4_repo, canaries, fail_closed=False
+    )
+    if pre_wipe_audit.leak_count == 0:
+        raise RuntimeError("Pre-wipe canary self-check failed: planted canaries were not detected!")
+    # Wipe all Wave-1 learned .ops/ artifacts, then verify leak_count == 0
+    shutil.rmtree(arm4_ops)
     canary_audit: CanaryAuditResult = scan_for_canary_leaks(
         arm4_repo, canaries, fail_closed=True
     )
+    # Keep enable_fractalpus=True so Arm 3 vs Arm 4 isolates ONLY inherited Wave-1 memory!
     arm4_w2_tel = run_agent_arm(
         repo_dir=arm4_repo,
         arm_name="Fractalpus_Wave2_Memory_Wiped_Ablation",
         wave="wave2",
         user_prompt=WAVE2_PROMPT,
-        enable_fractalpus=False,
+        enable_fractalpus=True,
         live=live,
         budget_ledger=budget_ledger,
         budget_scope=BUDGET_SCOPE,
         max_turns=max_turns,
+        inherited_tablet_path=None,
+        inherited_smartscript_name=None,
     )
     arm4_w2_oracle = run_wave2_oracle(arm4_repo)
     arm4_w2_diff = tool_git_diff(arm4_repo)
@@ -734,6 +771,7 @@ def _run_stage5_crucible_body(
         },
         "canary_audit": {
             "canaries_planted": len(canaries),
+            "pre_wipe_detected": pre_wipe_audit.leak_count,
             "leak_count": canary_audit.leak_count,
             "clean": canary_audit.clean,
         },
@@ -755,4 +793,10 @@ def _run_stage5_crucible_body(
         "astra_judge": astra_judge,
     }
     report["evaluation"] = evaluate_criteria_and_thresholds(report)
+    # Actively scan rendered Markdown receipt & git status lines for secret/path leaks
+    rendered_check = render_markdown_receipt(report)
+    measured_leaks = _scan_secret_path_leaks([rendered_check, *ops_leak_lines])
+    report["hygiene"]["secret_path_leaks"] = measured_leaks
+    if measured_leaks > 0:
+        report["evaluation"] = evaluate_criteria_and_thresholds(report)
     return report

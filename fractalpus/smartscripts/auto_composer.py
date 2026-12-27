@@ -1184,6 +1184,11 @@ def render_smartscript_v2_dag(
             dag_kind = "embedded_s2" if "embedded_s2" in ALL_NODE_KINDS else "escalate_s2"
             spec["portal_kind"] = "embedded_s2"
             spec.setdefault("structured_output", "json")
+            if not (
+                (isinstance(spec.get("prompt_template"), str) and spec["prompt_template"].strip())
+                or (isinstance(spec.get("prompt"), str) and spec["prompt"].strip())
+            ):
+                spec["prompt_template"] = f"Synthesize structured JSON for portal goal: {comp.goal}"
             spec["target_id"] = node.target_id or "portal:embedded_s2"
         elif node.kind == "jev_s1":
             dag_kind = "jev_s1"

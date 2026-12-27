@@ -359,6 +359,56 @@ pub fn tool_vitals(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
 // Core Tool 3: fractalpus_doctor
 // =========================================================================
 
+priv fn mission_scope_matches(repo_root: str, scope: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, repo_root, scope)
+    try {
+        let root = std.path.resolve(repo_root)?
+        if flavor is .Windows {
+            let resolved = std.path.resolve(path.replace("\\", "/"))?
+            ascii_lower_str(root) == ascii_lower_str(resolved)
+        } else {
+            root == std.path.resolve(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// Match scripts/pcp_engine.py's typed lifecycle and exact repository scope.
+priv fn mission_authority(repo_root: str, m: std.SecureMap<str, std.json.Value>) -> (bool, str) needs { std.sys.Fs } {
+    let status = match m.get_view_str("status") {
+        .None => return (false, "missing_status"),
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => ascii_lower_str(s.to_owned().trim()),
+            .None => return (false, "invalid_status_type"),
+        },
+    }
+    if status != "active" { return (false, "inactive_status:$status") }
+    if m.get_view_str("superseded_by") is .Some(sup) {
+        match sup {
+            .Null => {},
+            .Str { value } => {
+                if !value.trim().is_empty() { return (false, "superseded_by:$value") }
+            },
+            _ => return (false, "invalid_superseded_by_type"),
+        }
+    }
+    if m.get_view_str("revision") is .Some(rev) {
+        match rev {
+            .Null => {},
+            .Number { .. } => {
+                if secure_get_i64(m, "revision", 0) < 1 { return (false, "invalid_revision") }
+            },
+            _ => return (false, "invalid_revision"),
+        }
+    }
+    let scope = secure_get_str(m, "scope_repo", "").trim()
+    if scope.is_empty() { return (false, "missing_scope_repo") }
+    if !mission_scope_matches(repo_root, scope) { return (false, "scope_repo_mismatch:$scope") }
+    (true, status)
+}
+
 pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
     let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
     let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
@@ -406,51 +456,12 @@ pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
     }
     checks.push(CheckEntry { name: "fractalpus_config", ok: cfg_ok, detail: cfg_detail })
 
-    // 3. MISSION.json authority (status == "active", matching scope_repo if present, superseded_by == null)
-    let (mission_present, mission_valid, mission_map_opt) = read_config_map(mission_path)
-    let mission_ok = false
-    let mission_detail = "missing"
-    if mission_present {
-        if !mission_valid {
-            mission_detail = "invalid_json"
-        } else {
-            match mission_map_opt {
-                .Some(mm) => {
-                    let superseded = secure_get_str(mm, "superseded_by", "").trim()
-                    let st = secure_get_str(mm, "status", secure_get_str(mm, "state", "")).trim()
-                    let st_lower = ascii_lower_str(st)
-                    let scope_repo = secure_get_str(mm, "scope_repo", "").trim()
-                    let scope_ok = true
-                    if !scope_repo.is_empty() {
-                        let norm_root = ascii_lower_str(canonicalize_path_lex(repo_root))
-                        let norm_scope = ascii_lower_str(canonicalize_path_lex(scope_repo))
-                        let root_parts = norm_root.split("/")
-                        let root_base = if !root_parts.is_empty() { root_parts[root_parts.len() - 1u64].clone() } else { "" }
-                        let scope_parts = norm_scope.split("/")
-                        let scope_base = if !scope_parts.is_empty() { scope_parts[scope_parts.len() - 1u64].clone() } else { "" }
-                        if norm_scope != norm_root && (root_base.is_empty() || scope_base != root_base) {
-                            scope_ok = false
-                        }
-                    }
-                    if !superseded.is_empty() {
-                        mission_ok = false
-                        mission_detail = "superseded_by:$superseded"
-                    } else if st_lower != "active" {
-                        mission_ok = false
-                        mission_detail = if st.is_empty() { "missing_status" } else { "inactive_status:$st" }
-                    } else if !scope_ok {
-                        mission_ok = false
-                        mission_detail = "scope_repo_mismatch:$scope_repo"
-                    } else {
-                        mission_ok = true
-                        mission_detail = st
-                    }
-                },
-                .None => {
-                    mission_detail = "invalid_json"
-                },
-            }
-        }
+    // 3. MISSION.json authority
+    let (mission_ok, mission_detail) = match read_config_classified(mission_path) {
+        .Missing => (false, "missing"),
+        .Unreadable(_) => (false, "unreadable"),
+        .InvalidJson => (false, "invalid_json"),
+        .Valid(mm, _) => mission_authority(repo_root, mm),
     }
     if !mission_ok {
         healthy = false
@@ -870,7 +881,7 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
 // Core Tool 10: bus_inbox
 // =========================================================================
 
-pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
     let topic_filter = secure_get_str(args, "topic", "").trim()
     let recip_filter = secure_get_str(args, "recipient", "").trim()
     let limit_raw = secure_get_i64(args, "limit", 20)
@@ -884,20 +895,27 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
     let limit: u64 = limit_raw.to_u64()
 
     let inbox_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_inbox"))
+    let ack = secure_get_bool(args, "ack", false)
+    if ack && recip_filter.is_empty() { return bus_failure("ack_requires_recipient") }
+    let cid = bus_safe_cid(recip_filter)
+    let lock = try {
+        bus_lock(inbox_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return ToolCallOutcome {
+                    ok: true,
+                    effective: true,
+                    payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
+                }
+            }
+            return bus_failure("inbox_unreadable")
+        },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     let entries = match list_dir_classified(inbox_dir) {
-        .Missing => return ToolCallOutcome {
-            ok: true,
-            effective: true,
-            payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
-        },
-        .Unreadable(reason) => {
-            let eb = std.bytes.Bytes.with_capacity(128u64)
-            eb.push_str("{\"ok\":false,\"error\":\"inbox_unreadable\",\"detail\":")
-            push_json_str(mut eb, reason)
-            eb.push_byte(125u8)
-            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"inbox_unreadable\"}" }
-        },
         .Ok(es) => es,
+        _ => return bus_failure("inbox_unreadable"),
     }
 
     let total_files: u64 = 0u64
@@ -917,135 +935,89 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
         if is_forbidden_secret_path(child_abs) || is_forbidden_secret_path(name) {
             continue
         }
-        total_files = total_files + 1u64
-        if matched >= limit {
-            continue
+        // Acknowledgement is opt-in and scoped to one exact native queue.
+        if ack && name != "$cid.jsonl" { continue }
+        total_files += 1u64
+        if matched >= limit { continue }
+        let raw = match read_file_classified(child_abs) {
+            .Missing => continue,
+            .Unreadable(_) => return bus_failure("spool_unreadable"),
+            .Ok(text) => text,
         }
-        match read_file_text_opt(child_abs) {
-            .None => (),
-            .Some(raw) => {
-                let rec_texts: Vec<str> = if is_jsonl {
-                    split_lines_nonempty(raw)
-                } else {
-                    [raw]
+        let records: Vec<str> = if is_jsonl { split_lines_nonempty(raw) } else { [raw] }
+        let keep = std.bytes.Bytes.new()
+        let before = matched
+        for line in records {
+            let record = try {
+                std.json.Value.parse(line)?
+            } catch {
+                std.json.Bad { .. } => return bus_failure("spool_corrupt"),
+            }
+            if !record.is_object() { return bus_failure("spool_corrupt") }
+            let env = match record.get_view("envelope") {
+                .Some(nested) => nested.to_owned(),
+                .None => record.clone(),
+            }
+            if !env.is_object() { return bus_failure("spool_corrupt") }
+            let msg_id = val_get_str(env, "envelope_id", val_get_str(env, "id", val_get_str(env, "idempotency_key", val_get_str(record, "idempotency_key", ""))))
+            let topic = val_get_str(env, "topic", val_get_str(env, "subject", val_get_str(env, "kind", "")))
+            let recip = val_get_str(record, "recipient_key", val_get_str(env, "recipient", val_get_str(env, "to", val_get_str(env, "recipient_cid", val_get_str(env, "target", "")))))
+            // Legacy addressed MCP .json mirrors can outlive the native drain.
+            if is_json && !recip.is_empty() && val_get_str(env, "schema_version", "") == "comms_envelope.v1" {
+                continue
+            }
+            let recip_ok = if ack { recip == recip_filter } else {
+                recip_filter.is_empty() || find_substr_ci(recip, recip_filter) is .Some(_)
+            }
+            let topic_ok = topic_filter.is_empty() || find_substr_ci(topic, topic_filter) is .Some(_)
+            if !recip_ok || !topic_ok || matched >= limit {
+                if ack {
+                    keep.push_str(line)
+                    keep.push_byte(10u8)
                 }
-                for ri in 0u64..rec_texts.len() {
-                    if matched >= limit {
-                        break
-                    }
-                    match decode_json_map_opt(rec_texts[ri]) {
-                        .None => (),
-                        .Some(m) => {
-                            let msg_id = ""
-                            let topic = ""
-                            let priority = "NORMAL"
-                            let sender = ""
-                            let recip = ""
-                            let created_epoch: i64 = 0i64
-                            let has_env = false
-                            match m.get_view_str("envelope") {
-                                .Some(ev) => {
-                                    if ev.is_object() {
-                                        has_env = true
-                                        msg_id = val_get_str(ev, "id", val_get_str(ev, "idempotency_key", secure_get_str(m, "idempotency_key", "")))
-                                        topic = val_get_str(ev, "topic", val_get_str(ev, "subject", val_get_str(ev, "kind", "")))
-                                        priority = val_get_str(ev, "priority", "NORMAL")
-                                        sender = val_get_str(ev, "sender", val_get_str(ev, "from", val_get_str(ev, "sender_cid", "")))
-                                        recip = val_get_str(
-                                            ev,
-                                            "recipient",
-                                            val_get_str(
-                                                ev,
-                                                "to",
-                                                val_get_str(
-                                                    ev,
-                                                    "target",
-                                                    secure_get_str(m, "recipient_key", ""),
-                                                ),
-                                            ),
-                                        )
-                                        created_epoch = val_get_i64(ev, "created_epoch_sec", 0i64)
-                                    }
-                                },
-                                .None => (),
-                            }
-                            if !has_env {
-                                msg_id = secure_get_str(m, "id", secure_get_str(m, "idempotency_key", ""))
-                                topic = secure_get_str(m, "topic", secure_get_str(m, "subject", secure_get_str(m, "kind", "")))
-                                priority = secure_get_str(m, "priority", "NORMAL")
-                                sender = secure_get_str(m, "sender", secure_get_str(m, "from", ""))
-                                recip = secure_get_str(
-                                    m,
-                                    "recipient",
-                                    secure_get_str(m, "to", secure_get_str(m, "target", secure_get_str(m, "recipient_key", ""))),
-                                )
-                                created_epoch = secure_get_i64(m, "created_epoch_sec", 0i64)
-                            }
-                            if !msg_id.is_empty() && vec_contains_str(seen_ids, msg_id) {
-                                continue
-                            }
-                            let topic_ok = if topic_filter.is_empty() {
-                                true
-                            } else {
-                                match find_substr_ci(topic, topic_filter) {
-                                    .Some(_) => true,
-                                    .None => false,
-                                }
-                            }
-                            let recip_ok = if recip_filter.is_empty() {
-                                true
-                            } else {
-                                match find_substr_ci(recip, recip_filter) {
-                                    .Some(_) => true,
-                                    .None => false,
-                                }
-                            }
-                            if topic_ok && recip_ok {
-                                if !msg_id.is_empty() {
-                                    seen_ids.push(msg_id.clone())
-                                }
-                                if matched > 0u64 {
-                                    msgs.push_byte(44u8)
-                                }
-                                msgs.push_str("{\"file\":")
-                                push_json_str(mut msgs, name)
-                                msgs.push_str(",\"id\":")
-                                push_json_str(mut msgs, msg_id)
-                                msgs.push_str(",\"topic\":")
-                                push_json_str(mut msgs, topic)
-                                msgs.push_str(",\"priority\":")
-                                push_json_str(mut msgs, priority)
-                                msgs.push_str(",\"sender\":")
-                                push_json_str(mut msgs, sender)
-                                msgs.push_str(",\"recipient\":")
-                                push_json_str(mut msgs, recip)
-                                msgs.push_str(",\"created_epoch_sec\":")
-                                push_i64(mut msgs, created_epoch)
-                                msgs.push_str(",\"payload\":")
-                                if has_env {
-                                    match m.get_view_str("envelope") {
-                                        .Some(ev) => match ev.get_view("payload") {
-                                            .Some(pv) => encode_json_val_redacted(mut msgs, pv),
-                                            .None => match ev.get_view("body") {
-                                                .Some(bv) => encode_json_val_redacted(mut msgs, bv),
-                                                .None => msgs.push_str("\"\""),
-                                            },
-                                        },
-                                        .None => msgs.push_str("\"\""),
-                                    }
-                                } else {
-                                    match m.get_view_str("payload") {
-                                        .Some(pv) => encode_json_val_redacted(mut msgs, pv),
-                                        .None => msgs.push_str("\"\""),
-                                    }
-                                }
-                                msgs.push_byte(125u8)
-                                matched = matched + 1u64
-                            }
-                        },
-                    }
-                }
-            },
+                continue
+            }
+            if !msg_id.is_empty() {
+                if vec_contains_str(seen_ids, msg_id) { continue }
+                seen_ids.push(msg_id.clone())
+            }
+            if matched > 0u64 { msgs.push_byte(44u8) }
+            msgs.push_str("{\"file\":")
+            push_json_str(mut msgs, name)
+            msgs.push_str(",\"id\":")
+            push_json_str(mut msgs, msg_id)
+            msgs.push_str(",\"topic\":")
+            push_json_str(mut msgs, topic)
+            msgs.push_str(",\"priority\":")
+            push_json_str(mut msgs, val_get_str(env, "priority", "NORMAL"))
+            msgs.push_str(",\"sender\":")
+            push_json_str(mut msgs, val_get_str(env, "sender_cid", val_get_str(env, "sender", val_get_str(env, "from", ""))))
+            msgs.push_str(",\"recipient\":")
+            push_json_str(mut msgs, recip)
+            msgs.push_str(",\"created_epoch_sec\":")
+            push_i64(mut msgs, val_get_i64(env, "created_epoch_sec", 0i64))
+            msgs.push_str(",\"kind\":")
+            push_json_str(mut msgs, val_get_str(env, "kind", ""))
+            msgs.push_str(",\"message\":")
+            let (message, _) = redact_sensitive_text(val_get_str(env, "message", ""))
+            push_json_str(mut msgs, message)
+            msgs.push_str(",\"payload\":")
+            match env.get_view("payload") {
+                .Some(pv) => encode_json_val_redacted(mut msgs, pv),
+                .None => match env.get_view("body") {
+                    .Some(bv) => encode_json_val_redacted(mut msgs, bv),
+                    .None => msgs.push_str("\"\""),
+                },
+            }
+            msgs.push_byte(125u8)
+            matched += 1u64
+        }
+        if ack && matched > before {
+            try {
+                std.sys.Fs.write_atomic(child_abs, keep.view_of())?
+            } catch {
+                std.sys.IoError { .. } => return bus_failure("spool_ack_failed"),
+            }
         }
     }
     msgs.push_byte(93u8)
@@ -1086,7 +1058,7 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
                     payload_json: "{\"ok\":false,\"error\":\"read_not_allowed\",\"consent_state\":\"granted\"}",
                 }
             }
-            let reg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/federation_registry.json"))
+            let reg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/federation_mesh.json"))
             match read_file_classified(reg_path) {
                 .Missing => {
                     let out = std.bytes.Bytes.with_capacity(256u64)
@@ -1096,7 +1068,7 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
                     push_bool(mut out, scope.allow_publish)
                     out.push_str(",\"approved_peers\":")
                     push_str_vec_json(mut out, scope.peers)
-                    out.push_str(",\"peers\":[]}")
+                    out.push_str(",\"repos\":{},\"peers\":[]}")
                     return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false}" }
                 },
                 .Unreadable(reason) => {
@@ -1147,14 +1119,37 @@ pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.js
                     push_str_vec_json(mut out, scope.peers)
                     out.push_str(",\"raw\":")
                     push_json_str(mut out, redacted_raw)
-                    out.push_str(",\"peers\":")
-                    match parsed_opt {
-                        .Some(m) => match m.get_view_str("peers") {
-                            .Some(pv) => encode_json_val_redacted(mut out, pv),
-                            .None => out.push_str("[]"),
+                    // Python stores a map keyed by repo_id. Keep the MCP peers
+                    // array as a projection of that one authoritative map.
+                    let repos: Option<std.json.Value> = match parsed_opt {
+                        .Some(m) => match m.get_view_str("repos") {
+                            .Some(value) => .Some(value.to_owned()),
+                            .None => .None,
                         },
-                        .None => out.push_str("[]"),
+                        .None => .None,
                     }
+                    out.push_str(",\"repos\":")
+                    match repos {
+                        .Some(rv) if rv.is_object() => encode_json_val_redacted(mut out, rv),
+                        _ => out.push_str("{}"),
+                    }
+                    out.push_str(",\"peers\":[")
+                    if repos is .Some(rv) {
+                        match rv {
+                            .Object { keys, values } => {
+                                for i in 0u64..keys.len() {
+                                    if i > 0u64 { out.push_byte(44u8) }
+                                    if is_sensitive_key_name(keys[i]) {
+                                        push_json_str(mut out, "[REDACTED]")
+                                    } else {
+                                        encode_json_val_redacted(mut out, values[i])
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    out.push_byte(93u8)
                     out.push_byte(125u8)
                     return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true}" }
                 },
@@ -1944,7 +1939,7 @@ priv fn wave_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
     if last_a != "**" {
         for k in 1u64..lb {
             let prev_b = sb[k - 1u64]
-            if prev_b == "**" || wave_segment_may_overlap(last_a, prev_b) {
+            if prev_b != "**" && wave_segment_may_overlap(last_a, prev_b) {
                 if wave_strict_segments_overlap(sa, sb[0u64..k]) {
                     return true
                 }
@@ -1955,7 +1950,7 @@ priv fn wave_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
     if last_b != "**" {
         for k in 1u64..la {
             let prev_a = sa[k - 1u64]
-            if prev_a == "**" || wave_segment_may_overlap(last_b, prev_a) {
+            if prev_a != "**" && wave_segment_may_overlap(last_b, prev_a) {
                 if wave_strict_segments_overlap(sb, sa[0u64..k]) {
                     return true
                 }
@@ -3107,6 +3102,12 @@ priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.V
     ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"route_task\"}" }
 }
 
+// Keep in sync with wire_mesh/quorum_policy.blood::weights_equal.
+priv fn mesh_weights_equal(a: f64, b: f64) -> bool {
+    let scale = std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+    std.f64.abs(a - b) <= 1.0e-12 * scale
+}
+
 priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome {
     let votes_val = match args.get_view_str("votes") {
         .Some(v) => v,
@@ -3211,18 +3212,18 @@ priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> Too
     } else {
         let best_idx: u64 = 0u64
         let best_w: f64 = -1.0
-        let tie = false
+        let second_w: f64 = -1.0
         for ci in 0u64..choice_names.len() {
             let w = choice_weights[ci]
-            if w > best_w + 1.0e-12 {
+            if w > best_w {
+                second_w = best_w
                 best_w = w
                 best_idx = ci
-                tie = false
-            } else if best_w >= 0.0 && (w - best_w) >= -1.0e-12 && (w - best_w) <= 1.0e-12 {
-                tie = true
+            } else if w > second_w {
+                second_w = w
             }
         }
-        if tie {
+        if second_w >= 0.0 && mesh_weights_equal(best_w, second_w) {
             winning_weight = best_w
             reason = "tied_top_choices"
         } else if bft && !(3.0 * best_w > 2.0 * total_weight) {

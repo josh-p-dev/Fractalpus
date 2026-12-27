@@ -73,9 +73,10 @@ priv fn seed_mcp_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } 
         std.path.join(cap_dir, "snap.cul-capture.png"),
         "synthetic-capture-placeholder",
     )?
+    // Payload captured from Python register_federated_repo with a fixed clock.
     std.sys.write_text(
-        std.path.join(ops, "federation_registry.json"),
-        "{\"peers\":[{\"name\":\"peer-alpha\",\"marker\":\"FED_REG_SECRET_MARKER\"}]}",
+        std.path.join(ops, "federation_mesh.json"),
+        "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-01-01T00:00:00Z\",\"repos\":{\"peer-alpha\":{\"repo_id\":\"peer-alpha\",\"repo_root\":\"remote://peer-alpha/FED_REG_SECRET_MARKER\",\"ops_dir\":\"\",\"transport_mode\":\"local_inbox\",\"mcp_command\":[],\"subscribed_topics\":[],\"target_address\":\"@l0\",\"active\":true,\"updated_at_utc\":\"2026-01-01T00:00:00Z\"}}}",
     )?
     std.sys.write_text(
         std.path.join(tablets_dir, "t1.md"),
@@ -755,6 +756,79 @@ test "mcp decode_file_uri handles Win32, POSIX, percent-encoding, and rejects un
         expect_none(decode_file_uri("https://example.com/repo"))
         expect_none(decode_file_uri("file://${posix_base}/../etc"))
         expect_none(decode_file_uri("file://evil/share"))
+        expect_none(decode_file_uri("file://./relative"))
+        expect_none(decode_file_uri("file:///C:relative"))
+    }
+}
+
+test "mcp implicit sends fail closed after empty or non-file workspace discovery" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            seed_mcp_repo("/selected")?
+            seed_mcp_repo("/fallback")?
+            seed_mcp_repo("/env")?
+            let send = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_send\",\"arguments\":{\"topic\":\"blocked\",\"recipient\":\"safe\",\"payload\":{\"msg\":\"unreachable\"}}}}"
+            let invalid_sets: Vec<str> = [
+                "[]", "[{\"uri\":\".\"}]", "[\"relative\"]", "[\"/bare\"]",
+                "[{\"uri\":\"file://./relative\"}]", "[{\"uri\":\"https://example.com\"}]",
+            ]
+            for i in 0u64..invalid_sets.len() {
+                let invalid = invalid_sets[i]
+                let session = McpSession.with_env("/fallback", "/env", "")
+                let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"roots\":{}}}}")
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+                let _first = expect_some(take_pending_roots_request(mut session))
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots\":[{\"uri\":\"file:///selected\"}]}}"))
+                assert expect_root_ok(resolve_workspace_root_with_env("", session, "/env", "")) == "/selected"
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}"))
+                let _refresh = expect_some(take_pending_roots_request(mut session))
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"roots\":$invalid}}"))
+                assert session.client_roots.is_empty()
+                assert session.roots_discovery_failed
+                let blocked = expect_some(handle_jsonrpc_line_session(mut session, send))
+                assert blocked.contains("roots_discovery_failed")
+                assert blocked.contains("-32002")
+            }
+            let initial = McpSession.new("/fallback")
+            let _init = handle_jsonrpc_line_session(mut initial, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"rootUri\":\".\",\"roots\":[\"relative\"]}}")
+            assert expect_some(handle_jsonrpc_line_session(mut initial, send)).contains("roots_discovery_failed")
+            assert !fs_exists_bool("/selected/.ops/bus_inbox")
+            assert !fs_exists_bool("/fallback/.ops/bus_inbox")
+            assert !fs_exists_bool("/env/.ops/bus_inbox")
+            assert !fs_exists_bool(".ops/bus_inbox")
+        }
+    }
+}
+
+priv layer McpBrokenStdout: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes.len > 0u64
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<stdout>" }
+    }
+    ..
+}
+
+test "mcp stdio aborts failed roots request writes and commits a successful retry" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let session = McpSession.new("/fallback")
+            let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"roots\":{}}}}")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            provide { McpBrokenStdout } {
+                let _code = run_stdio_server_session(mut session)
+            }
+            assert session.initialized
+            assert session.roots_discovery_failed
+            assert !is_roots_refresh_pending(session)
+            assert session.pending_roots_req_id == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
+            let _retry = run_stdio_server_session(mut session)
+            assert session.pending_roots_req_id > 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("roots/list")
+        }
     }
 }
 
@@ -964,6 +1038,47 @@ test "mcp core workspace and inspection tools end-to-end" {
     }
 }
 
+test "mcp SmartScript validation requires parsed metadata and an exact skill ID" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-script-validation"
+            seed_mcp_repo(root)?
+            let dir = std.path.join(root, ".ops/smartscripts")
+            let manifest = std.path.join(dir, "v2.manifest.json")
+            std.sys.write_text(manifest, "{\"skill_id\":\"ship-build\",\"version\":2}")?
+            std.sys.write_text(std.path.join(dir, "v2_script.py"), "pass\n")?
+            let (matched_err, matched) = call_tool_json(
+                root, 4101, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\",\"skill_id\":\"ship-build\"}",
+            )
+            assert !matched_err
+            assert matched.contains("\"validated\":true")
+            assert matched.contains("v2.manifest.json")
+            assert !matched.contains("demo.json")
+
+            // A filename substring is not an exact metadata identifier.
+            let (missing_err, missing) = call_tool_json(
+                root, 4102, "fractalpus_smartscripts_run", "{\"mode\":\"dry_run\",\"skill_id\":\"dem\"}",
+            )
+            assert missing_err
+            assert missing.contains("\"validated\":false")
+            assert missing.contains("skill_not_found")
+
+            // A clean sibling must not mask a broken manifest.
+            std.sys.write_text(manifest, "{\"skill_id\":\"ship-build\"")?
+            let (broken_err, broken) = call_tool_json(root, 4103, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\"}")
+            assert broken_err
+            assert broken.contains("\"validated\":false")
+            assert broken.contains("invalid_metadata")
+            std.sys.write_text(manifest, "{\"skill_id\":7,\"id\":\"ship-build\"}")?
+            let (status_err, status) = call_tool_json(root, 4104, "fractalpus_smartscript_run", "{\"skill_id\":\"ship-build\"}")
+            assert !status_err
+            assert status.contains("\"validated\":false")
+            assert status.contains("\"scripts\":[]")
+            assert ledger_lines_for(root).len() == 4u64
+        }
+    }
+}
+
 // =========================================================================
 // 12. Bus tools and path traversal guards end-to-end
 // =========================================================================
@@ -990,9 +1105,14 @@ test "mcp bus and path traversal guards end-to-end" {
 
             let inbox_dir = std.path.join(std.path.join(root, ".ops"), "bus_inbox")
             let inbox_entries = std.sys.Fs.list(inbox_dir)?
-            assert inbox_entries.len() == 1u64
-            let spool_name = inbox_entries[0u64].name.clone()
-            assert has_nonempty_mcp_suffix(spool_name)
+            let topic_files = 0u64
+            for entry in inbox_entries {
+                if entry.name.ends_with(".json") {
+                    assert has_nonempty_mcp_suffix(entry.name)
+                    topic_files += 1u64
+                }
+            }
+            assert topic_files == 1u64
 
             let (inb_err, inb_text) = call_tool_json(root, 41, "bus_inbox", "{\"topic\":\"wave-2d\"}")
             assert !inb_err
@@ -1500,6 +1620,16 @@ test "mcp federation_registry and federation_publish consent isolation" {
             assert !rg_err
             assert rg_text.contains("granted")
             assert rg_text.contains("FED_REG_SECRET_MARKER")
+            let registry = match parse_json_obj_opt(rg_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_bool(registry, "registry_present", false)
+            let repos = match registry.get_view_str("repos") { .Some(v) => v, .None => { assert false; return } }
+            let node = match repos.get_view("peer-alpha") { .Some(v) => v, .None => { assert false; return } }
+            assert val_get_str(node, "repo_root", "") == "remote://peer-alpha/FED_REG_SECRET_MARKER"
+            assert val_get_str(node, "repo_id", "") == "peer-alpha"
+            let peers = match registry.get_view_str("peers") { .Some(v) => v, .None => { assert false; return } }
+            assert peers.is_array() && peers.len() == 1u64
+            let peer = match peers.at_view(0u64) { .Some(v) => v, .None => { assert false; return } }
+            assert val_get_str(peer, "repo_id", "") == "peer-alpha"
 
             let (p_no_err, p_no_text) = call_tool_json(root, 77, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
             assert p_no_err
@@ -1550,6 +1680,14 @@ test "mcp honest single-schema capability ledger telemetry" {
             seed_mcp_repo(root)?
 
             let session = McpSession.new(root)
+
+            let rejected = expect_some(handle_jsonrpc_line_session(mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":89,\"method\":\"tools/call\",\"params\":{\"name\":\"   \",\"arguments\":{}}}"))
+            assert rejected.contains("-32602")
+            let empty_args = std.SecureMap.new<str, std.json.Value>()?
+            let direct = dispatch_tool_call(root, " \t ", empty_args)
+            assert !direct.ok && direct.payload_json.contains("invalid_params")
+            assert !fs_exists_bool(std.path.join(root, ".ops/capability_ledger.jsonl"))
 
             // Effective call
             let (ok_err, _) = call_tool_session_json(mut session, 90, "fractalpus_status", "{}")
@@ -2700,6 +2838,17 @@ test "mcp p2-cure wave_compile catches char-class/inline-globstar overlaps and v
             assert !secure_get_bool(m2, "disjoint", true)
             assert secure_get_i64(m2, "conflict_count", 0i64) == 1i64
 
+            // Inline ** cannot turn a nonmatching suffix into a directory prefix.
+            let (md_err, md_text) = call_tool_json(root, 3091, "wave_compile", "{\"targets\":[\"scripts/foo**.py\",\"scripts/foo/sub/a.md\"]}")
+            assert !md_err
+            let md = match parse_json_obj_opt(md_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_bool(md, "disjoint", false)
+            assert secure_get_i64(md, "conflict_count", -1i64) == 0i64
+            let (reverse_err, reverse_text) = call_tool_json(root, 3092, "wave_compile", "{\"targets\":[\"scripts/foo/sub/a.md\",\"scripts/foo**.py\"]}")
+            assert !reverse_err
+            let reverse = match parse_json_obj_opt(reverse_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_bool(reverse, "disjoint", false)
+
             // Witness 3: brace expansion src/{a,b}.blood vs src/b.blood MUST overlap
             let (e3, t3) = call_tool_json(
                 root,
@@ -2869,26 +3018,29 @@ test "mcp p2-cure memory_query cannot read federation_registry without granted a
             let root = "/mcp-cure-fed-readers"
             seed_mcp_repo(root)?
 
-            // Unasked -> memory_query MUST NOT leak FED_REG_SECRET_MARKER or federation_registry.json
+            assert is_protected_federation_artifact(".ops/federation_registry.json")
+            assert is_protected_federation_artifact(".ops/federation_mesh.json")
+            assert is_protected_federation_artifact(".ops/.federation_mesh.json.lock")
+            // Unasked -> memory_query MUST NOT leak mesh contents or filename
             let (e1, t1) = call_tool_json(root, 3301, "fractalpus_memory_query", "{\"query\":\"peer-alpha\"}")
             assert !e1
             assert !t1.contains("FED_REG_SECRET_MARKER")
-            assert !t1.contains("federation_registry.json")
+            assert !t1.contains("federation_mesh.json")
             let m1 = match parse_json_obj_opt(t1) { .Some(m) => m, .None => { assert false; return } }
             assert secure_get_i64(m1, "count", -1i64) == 0i64
 
-            // Declined -> memory_query MUST NOT leak FED_REG_SECRET_MARKER or federation_registry.json
+            // Declined -> memory_query MUST NOT leak mesh contents or filename
             let (de, _) = call_tool_json(root, 3302, "federation_status", "{\"action\":\"decline\"}")
             assert !de
             let (e2, t2) = call_tool_json(root, 3303, "fractalpus_memory_query", "{\"query\":\"peer-alpha\"}")
             assert !e2
             assert !t2.contains("FED_REG_SECRET_MARKER")
-            assert !t2.contains("federation_registry.json")
+            assert !t2.contains("federation_mesh.json")
             let m2 = match parse_json_obj_opt(t2) { .Some(m) => m, .None => { assert false; return } }
             assert secure_get_i64(m2, "count", -1i64) == 0i64
 
-            // Direct ops_dir targeting federation_registry.json MUST fail with federation_consent_required
-            let (e3, t3) = call_tool_json(root, 3304, "fractalpus_memory_query", "{\"ops_dir\":\".ops/federation_registry.json\"}")
+            // Direct targeting of the mesh must also enforce consent.
+            let (e3, t3) = call_tool_json(root, 3304, "fractalpus_memory_query", "{\"ops_dir\":\".ops/federation_mesh.json\"}")
             assert e3
             assert t3.contains("federation_consent_required")
 
@@ -2902,7 +3054,7 @@ test "mcp p2-cure memory_query cannot read federation_registry without granted a
             assert !ge
             let (e4, t4) = call_tool_json(root, 3306, "fractalpus_memory_query", "{\"query\":\"peer-alpha\"}")
             assert !e4
-            assert t4.contains("federation_registry.json")
+            assert t4.contains("federation_mesh.json")
             assert t4.contains("FED_REG_SECRET_MARKER")
         }
     }
@@ -2921,9 +3073,9 @@ test "mcp p2-cure structured registry and inbox redaction preserve key context a
             let pw_k = "password"
             let ak_k = "api_key"
             let tk_k = "secret_token"
-            let reg_payload = "{\"peers\":[{\"name\":\"peer-alpha\",\"${pw_k}\":\"ordinary_plain_secret\",\"${ak_k}\":12345,\"nested\":{\"${tk_k}\":\"inner_plain_val\"}}]}"
+            let reg_payload = "{\"repos\":{\"peer-alpha\":{\"repo_id\":\"peer-alpha\",\"${pw_k}\":\"ordinary_plain_secret\",\"${ak_k}\":12345,\"nested\":{\"${tk_k}\":\"inner_plain_val\"}}}}"
             std.sys.write_text(
-                std.path.join(std.path.join(root, ".ops"), "federation_registry.json"),
+                std.path.join(std.path.join(root, ".ops"), "federation_mesh.json"),
                 reg_payload,
             )?
             let (ge, _) = call_tool_json(
@@ -3163,27 +3315,19 @@ test "mcp p2-cure real OS competing-writer ledger lock contention and host plugi
         // 1. Hold OS exclusive lock on ledger sentinel -> competing append MUST time out
         //    and write ZERO bytes (this test fails immediately if locking is removed!)
         let lock_path = std.path.join(ops_dir, "capability_ledger.jsonl.lock")
-        let held = std.sys.Fs.lock_path(lock_path, .Exclusive)?
-        let second_acquired = match try std.sys.Fs.try_lock_path(lock_path, .Exclusive) {
-            .Ok(opt_lock) => match opt_lock {
-                .Some(extra) => {
-                    std.sys.Fs.Lock.release(move extra)
-                    true
-                },
-                .None => false,
-            },
-            .Err(_) => false,
+        // Python locks this exact path, without Fs.lock_path's sibling-name transformation.
+        let blocked = {
+            let held = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            defer release_ledger_file(move held)
+            std.sys.Fs.lock(held, .Exclusive)?
+            append_capability_ledger_entry_with_timeout(root, "contended_writer", true, 1u64, 50i64)
         }
-        let blocked = append_capability_ledger_entry_with_timeout(root, "contended_writer", true, 1u64, 50i64)
-        let lines_while_held = ledger_lines_for(root).len()
-        std.sys.Fs.Lock.release(move held)
 
-        assert !second_acquired
         match blocked {
             .Failed(reason) => assert reason == "ledger_lock_failed",
             .Written | .Skipped => assert false,
         }
-        assert lines_while_held == 0u64
+        assert ledger_lines_for(root).is_empty()
 
         // 2. After releasing OS exclusive lock -> subsequent appends succeed cleanly with canonical schema
 
@@ -3203,6 +3347,18 @@ test "mcp p2-cure real OS competing-writer ledger lock contention and host plugi
         let rec2 = match parse_json_obj_opt(lines[2u64]) { .Some(m) => m, .None => { assert false; return } }
         assert secure_get_str(rec2, "organ", "") == "writer_b"
         assert secure_get_str(rec2, "status", "") == "invoked"
+        let invoked = secure_get_i64(rec0, "latency_ms", -1i64)
+        assert invoked == 0i64
+        assert invoked + secure_get_i64(rec1, "latency_ms", -1i64) == 2i64
+        assert secure_get_i64(rec2, "latency_ms", -1i64) == 3i64
+        let ts = secure_get_str(rec0, "ts_utc", "")
+        assert ts.len() == 24u64
+        assert ts.byte(4u64) == 45u8 && ts.byte(7u64) == 45u8 && ts.byte(10u64) == 84u8
+        assert ts.byte(13u64) == 58u8 && ts.byte(16u64) == 58u8 && ts.byte(19u64) == 46u8
+        assert ts.ends_with("Z")
+        assert ts == secure_get_str(rec0, "timestamp_utc", "")
+        assert ts == secure_get_str(rec1, "ts_utc", "")
+        assert iso_utc_ms(1709164800007i64) == "2024-02-29T00:00:00.007Z"
 
         // 3. Host TempDir plugin-install directory rejection (real filesystem)
         let host_plugin = std.path.join(root, ".gemini/config/plugins/fractalpus")
@@ -3244,6 +3400,18 @@ test "mcp p3-cure strict bft quorum malformed roots fail-closed and overlapping 
             let qr = match parse_json_obj_opt(qr_text) { .Some(m) => m, .None => { assert false; return } }
             assert secure_get_str(qr, "outcome", "") == "escalate"
             assert secure_get_str(qr, "reason", "") == "below_quorum_ratio"
+
+            // A one-unit lead at this scale is a tie under wire_mesh policy.
+            let (qt_err, qt_text) = call_tool_json(
+                root,
+                3891,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"quorum_ratio\":0.5,\"votes\":[{\"voter_id\":\"v1\",\"model_family\":\"gemini-4\",\"choice\":\"ship\",\"weight\":2000000000001},{\"voter_id\":\"v2\",\"model_family\":\"gpt-6\",\"choice\":\"hold\",\"weight\":2000000000000}]}",
+            )
+            assert !qt_err
+            let qt = match parse_json_obj_opt(qt_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_str(qt, "outcome", "") == "escalate"
+            assert secure_get_str(qt, "reason", "") == "tied_top_choices"
 
             // P1-2: Nonempty roots response with only malformed URI file:///bad%ZZ MUST fail discovery
             //       and MUST NOT fall back to explicit server root for bus_send!
@@ -3292,13 +3460,68 @@ test "mcp p3-cure strict bft quorum malformed roots fail-closed and overlapping 
 // 39. Pass-3 P1-3, P1-4, P2-11: Bus delivery interop, redacted capsule round-trip, directory entries
 // =========================================================================
 
+test "mcp native bus envelopes retain urgent body and drain one authoritative recipient queue" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-bus-native"
+            seed_mcp_repo(root)?
+            let inbox = std.path.join(root, ".ops/bus_inbox")
+            let path = std.path.join(inbox, "cos.jsonl")
+            let (failed, result) = call_tool_json(root, 3810, "bus_send",
+                "{\"topic\":\"handoff\",\"priority\":\"URGENT\",\"sender\":\"lane-3\",\"recipient\":\" @cos \",\"payload\":{\"msg\":\"ready for review\",\"pr\":2556}}")
+            assert !failed
+            assert result.contains("cos.jsonl")
+            assert !fs_exists_bool(std.path.join(inbox, "_cos.jsonl"))
+            let raw = std.sys.Fs.read_text(path)?
+            let record = std.json.Value.parse(raw.trim())?
+            assert val_get_str(record, "recipient_key", "") == "@cos"
+            let .Some(env) = record.get_view("envelope") else { assert false; return }
+            assert val_get_str(env, "to", "") == "@cos"
+            assert val_get_str(env, "kind", "") == "HANDOFF"
+            assert val_get_str(env, "message", "") == "ready for review"
+            assert val_get_str(env, "sender_cid", "") == "lane-3"
+            assert val_get_str(env, "priority", "") == "URGENT"
+            assert val_get_str(env, "schema_version", "") == "1.0"
+            assert !val_get_str(env, "envelope_id", "").is_empty()
+            assert val_get_str(record, "idempotency_key", "") == val_get_str(env, "idempotency_key", "-")
+            let .Some(payload) = env.get_view("payload") else { assert false; return }
+            assert payload.is_object() && val_get_i64(payload, "pr", 0i64) == 2556i64
+            assert bus_safe_cid("@role:..lead@@dev--") == "role__lead_dev"
+            assert bus_safe_cid("---...") == "unknown"
+            let (more, _) = call_tool_json(root, 3811, "bus_send",
+                "{\"topic\":\"sync\",\"recipient\":\"@cos\",\"payload\":\"second body\"}")
+            assert !more
+            let (drain, first) = call_tool_json(root, 3812, "bus_inbox",
+                "{\"recipient\":\"@cos\",\"ack\":true,\"limit\":1}")
+            assert !drain && first.contains("ready for review") && !first.contains("second body")
+            let (after, second) = call_tool_json(root, 3813, "bus_inbox", "{\"recipient\":\"@cos\",\"ack\":true}")
+            assert !after && second.contains("second body") && !second.contains("ready for review")
+            assert std.sys.Fs.read_text(path)?.is_empty()
+            let (read, empty) = call_tool_json(root, 3814, "bus_inbox", "{}")
+            assert !read && empty.contains("\"count\":0")
+
+            std.sys.write_text(path, "{broken\n")?
+            let (corrupt, reason) = call_tool_json(root, 3815, "bus_send", "{\"topic\":\"sync\",\"recipient\":\"@cos\"}")
+            assert corrupt && reason.contains("spool_corrupt")
+            let (bad_ack, _) = call_tool_json(root, 3816, "bus_inbox", "{\"recipient\":\"@cos\",\"ack\":true}")
+            assert bad_ack && std.sys.Fs.read_text(path)? == "{broken\n"
+            let unreadable = std.path.join(inbox, "unreadable.jsonl")
+            std.sys.Fs.make_dir_all(unreadable)?
+            let (denied, detail) = call_tool_json(root, 3817, "bus_send", "{\"topic\":\"sync\",\"recipient\":\"unreadable\"}")
+            assert denied && detail.contains("spool_unreadable")
+            let (bad_read, err) = call_tool_json(root, 3818, "bus_inbox", "{\"recipient\":\"unreadable\",\"ack\":true}")
+            assert bad_read && err.contains("spool_unreadable")
+        }
+    }
+}
+
 test "mcp p3-cure bus interop redacted capsule verify round-trip and native bus directory" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let root = "/mcp-p3-bus-cap"
             seed_mcp_repo(root)?
 
-            // P1-3a: Addressed bus_send writes recipient-prefixed .json AND native <recipient>.jsonl
+            // Addressed sends create only the native recipient queue.
             let (se, st) = call_tool_json(
                 root,
                 3901,
@@ -3317,20 +3540,21 @@ test "mcp p3-cure bus interop redacted capsule verify round-trip and native bus 
                     found_prefixed_json = true
                 }
             }
-            assert found_prefixed_json
+            assert !found_prefixed_json
 
             // P1-3b: Native bus_comms/directory.blood JSONL record is readable by bus_inbox & deduplicated
             let native_jsonl = std.path.join(inbox_dir, "cid-beta-2.jsonl")
             std.sys.write_text(
                 native_jsonl,
-                "{\"recipient_key\":\"cid-beta-2\",\"idempotency_key\":\"native-evt-99\",\"reason\":\"offline\",\"spooled_at_utc\":\"2026-12-26T00:00:00Z\",\"envelope\":{\"id\":\"native-evt-99\",\"topic\":\"sync\",\"priority\":\"HIGH\",\"sender\":\"bus-native\",\"recipient\":\"cid-beta-2\",\"payload\":{\"ok\":true},\"created_epoch_sec\":100}}\n",
+                "{\"recipient_key\":\"cid-beta-2\",\"idempotency_key\":\"native-key\",\"reason\":\"offline\",\"spooled_at_utc\":\"2026-12-26T00:00:00Z\",\"envelope\":{\"schema_version\":\"1.0\",\"envelope_id\":\"native-evt-99\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\",\"idempotency_key\":\"native-key\",\"correlation_id\":\"\",\"to\":\"cid-beta-2\",\"kind\":\"HANDOFF\",\"priority\":\"URGENT\",\"message\":\"native body\",\"sender_cid\":\"bus-native\",\"sender_role\":\"\",\"sender_slot\":\"\",\"payload\":{\"ok\":true},\"ttl_s\":null}}\n",
             )?
             let (ie, it) = call_tool_json(root, 3902, "bus_inbox", "{\"recipient\":\"cid-beta-2\"}")
             assert !ie
             assert it.contains("native-evt-99")
             assert it.contains("bus-native")
+            assert it.contains("native body")
 
-            // Deduplication check: cid-alpha-1 exists in both .json and .jsonl, must appear once
+            // The one authoritative recipient spool yields exactly one message.
             let (ie2, it2) = call_tool_json(root, 3903, "bus_inbox", "{\"recipient\":\"cid-alpha-1\"}")
             assert !ie2
             let ib2 = match parse_json_obj_opt(it2) { .Some(m) => m, .None => { assert false; return } }
@@ -3400,6 +3624,35 @@ test "mcp p3-cure bus interop redacted capsule verify round-trip and native bus 
 // =========================================================================
 // 40. Pass-3 P2-9, P2-10, P2-12, P2-13, P2-14: Tail repair, wave producers, doctor, smartscripts, blood_bench
 // =========================================================================
+
+test "mcp doctor requires typed active mission and resolved workspace equality" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-doctor/project"
+            seed_mcp_repo(root)?
+            let mission = std.path.join(root, ".ops/MISSION.json")
+            std.sys.Fs.make_dir_all("/other/project")?
+            std.sys.write_text(mission, "{\"status\":\"active\",\"scope_repo\":\"/other/project\"}")?
+            let (other_err, other) = call_tool_json(root, 4191, "fractalpus_doctor", "{}")
+            assert !other_err && other.contains("\"healthy\":false") && other.contains("scope_repo_mismatch")
+            std.sys.write_text(mission, "{\"status\":\"active\"}")?
+            let (missing_err, missing) = call_tool_json(root, 4192, "fractalpus_doctor", "{}")
+            assert !missing_err && missing.contains("\"healthy\":false") && missing.contains("missing_scope_repo")
+            std.sys.write_text(mission, "{\"status\":true,\"state\":\"active\",\"scope_repo\":\".\"}")?
+            let (typed_err, typed) = call_tool_json(root, 4193, "fractalpus_doctor", "{}")
+            assert !typed_err && typed.contains("invalid_status_type")
+            std.sys.write_text(mission, "{\"status\":\"active\",\"scope_repo\":\".\",\"superseded_by\":false}")?
+            let (sup_err, sup) = call_tool_json(root, 4194, "fractalpus_doctor", "{}")
+            assert !sup_err && sup.contains("invalid_superseded_by_type")
+            std.sys.write_text(mission, "{\"status\":\"active\",\"scope_repo\":\".\",\"superseded_by\":null}")?
+            let (dot_err, dot) = call_tool_json(root, 4195, "fractalpus_doctor", "{}")
+            assert !dot_err && dot.contains("\"healthy\":true")
+            std.sys.write_text(mission, "{\"status\":\"ACTIVE\",\"scope_repo\":\"src/..\",\"superseded_by\":\"\",\"revision\":1}")?
+            let (rel_err, rel) = call_tool_json(root, 4196, "fractalpus_doctor", "{}")
+            assert !rel_err && rel.contains("\"healthy\":true")
+        }
+    }
+}
 
 test "mcp p3-cure ledger tail repair wave producer fields doctor mission smartscript dry-run and nested crates" {
     provide { std.sys.Host } {

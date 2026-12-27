@@ -882,7 +882,9 @@ pub fn is_protected_federation_artifact(path: str) -> bool {
             if i > start {
                 let seg_view: view str = norm[start..i]
                 let seg = seg_view.to_owned()
-                if seg == "federation_registry.json"
+                if seg == "federation_mesh.json"
+                    || seg == ".federation_mesh.json.lock"
+                    || seg == "federation_registry.json"
                     || seg == "federation_peers.json"
                     || seg == "federation_inbox.json"
                     || seg == "federation_inbox.jsonl"

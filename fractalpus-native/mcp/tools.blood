@@ -432,12 +432,30 @@ priv fn is_memory_ext(name: str) -> bool {
     ends_with_ci(name, ".md") || ends_with_ci(name, ".json") || ends_with_ci(name, ".jsonl")
 }
 
-priv fn is_script_meta_ext(name: str) -> bool {
-    ends_with_ci(name, ".json")
-        || ends_with_ci(name, ".md")
-        || ends_with_ci(name, ".toml")
-        || ends_with_ci(name, ".yaml")
-        || ends_with_ci(name, ".py")
+priv fn is_script_metadata(name: str) -> bool {
+    // The compiler writes JSON manifests alongside source, indexes and state.
+    ends_with_ci(name, ".json") && name != "capability_index.json"
+        && name != "active.json" && name != "health.json"
+}
+
+priv fn script_metadata_id(raw: str) -> Option<str> needs { std.sys.Random } {
+    let meta = try {
+        std.json.decode_secure_map<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    // Prefer compiled skill_id, then promoted flat slug, then legacy id.
+    // A malformed primary identifier must not fall through to another field.
+    let key = if meta.get_view_str("skill_id").is_some() {
+        "skill_id"
+    } else if meta.get_view_str("slug").is_some() {
+        "slug"
+    } else {
+        "id"
+    }
+    let id = secure_get_str(meta, key, "")
+    if id.trim().is_empty() { .None } else { .Some(id) }
 }
 
 pub fn is_scan_skip_dir(name: str) -> bool {
@@ -563,12 +581,12 @@ priv fn ledger_complete_tail(bytes: [u8]) -> bool needs { std.sys.Random } fails
     }
 }
 
-priv fn ledger_write_at_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_at_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let written: u64 = 0u64
     while written < data.len {
         let n = std.sys.Fs.write_at(fd, at + written, data[written..data.len])?
         if n == 0u64 {
-            fail std.sys.io(.BrokenPipe, "ledger_short_write")
+            fail std.sys.io(.BrokenPipe, "short_write")
         }
         written = written + n
     }
@@ -598,23 +616,32 @@ priv fn ledger_repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Ran
     }
     let tail = std.sys.Fs.read_exact_at(fd, end, size - end)?
     if ledger_complete_tail(tail.view_of())? {
-        ledger_write_at_all(fd, size, std.bytes.of_str("\n").view_of())?
+        write_at_all(fd, size, std.bytes.of_str("\n").view_of())?
         return size + 1u64
     }
     std.sys.Fs.truncate(fd, end)?
     end
 }
 
+priv fn iso_utc_ms(epoch_ms: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: epoch_ms * 1_000_000i64 })
+    let base = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    let ms = (epoch_ms % 1000i64 + 1000i64) % 1000i64
+    let pad = if ms < 10i64 { "00" } else if ms < 100i64 { "0" } else { "" }
+    "$base.$pad${ms}Z"
+}
+
 priv fn encode_ledger_event_line(
     mut out: std.bytes.Bytes,
     ts_epoch_ms: i64,
+    ts_utc: str,
     tool_name: str,
     status_val: str,
     latency_ms: u64,
 ) {
     out.push_str("{\"schema_version\":\"1.0\",\"ts_epoch_ms\":")
     push_i64(mut out, ts_epoch_ms)
-    out.push_str(",\"timestamp_utc\":\"$ts_epoch_ms\",\"ts_utc\":\"$ts_epoch_ms\",\"kind\":\"mcp_tool\",\"organ\":")
+    out.push_str(",\"timestamp_utc\":\"$ts_utc\",\"ts_utc\":\"$ts_utc\",\"kind\":\"mcp_tool\",\"organ\":")
     push_json_str(mut out, tool_name)
     out.push_str(",\"organ_id\":")
     push_json_str(mut out, tool_name)
@@ -640,6 +667,36 @@ pub fn append_capability_ledger_entry(
     append_capability_ledger_entry_with_timeout(repo_root, tool_name, effective, latency_ms, 5000i64)
 }
 
+// Fs.lock_path_within would wrap this filename in a second ".<leaf>.lock".
+// Lock the literal Python sidecar with the same Fs.lock primitive and deadline.
+priv fn lock_ledger_file(path: str, timeout_ms: i64) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(std.num.max(timeout_ms, 0i64).to_u64().saturating_mul(1_000_000u64))
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File {
+        fail std.sys.io(.Invalid, path)
+    }
+    loop (pause: u64 = 1_000_000u64) {
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok => break,
+            .Err(err) => if err.kind != .WouldBlock { fail err },
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail std.sys.io(.TimedOut, path)
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(pause, deadline - now)))
+        continue(std.num.min(pause * 2u64, 64_000_000u64))
+    }
+    fd
+}
+
+priv fn release_ledger_file(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
 pub fn append_capability_ledger_entry_with_timeout(
     repo_root: str,
     tool_name: str,
@@ -647,7 +704,7 @@ pub fn append_capability_ledger_entry_with_timeout(
     latency_ms: u64,
     lock_timeout_ms: i64,
 ) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if repo_root.trim().is_empty() || is_unsafe_root_or_path(repo_root) || is_plugin_install_dir_fs(repo_root) {
+    if tool_name.trim().is_empty() || repo_root.trim().is_empty() || is_unsafe_root_or_path(repo_root) || is_plugin_install_dir_fs(repo_root) {
         return .Skipped
     }
     let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
@@ -663,33 +720,32 @@ pub fn append_capability_ledger_entry_with_timeout(
     let lock_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl.lock"))
     let ts_epoch_ms = std.sys.Clock.wall().ns / 1_000_000
 
-    let rec = std.bytes.Bytes.with_capacity(512u64)
-    encode_ledger_event_line(mut rec, ts_epoch_ms, tool_name, "invoked", latency_ms)
+    let ts_utc = iso_utc_ms(ts_epoch_ms)
+    let rec = std.bytes.Bytes.with_capacity(640u64)
+    let invoked_ms = if effective { 0u64 } else { latency_ms }
+    encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "invoked", invoked_ms)
     if effective {
-        encode_ledger_event_line(mut rec, ts_epoch_ms, tool_name, "effective", latency_ms)
+        encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "effective", latency_ms)
     }
     if rec.is_empty() {
         return .Failed("ledger_encode_failed")
     }
 
-    let timeout_ns: i64 = if lock_timeout_ms > 0i64 { lock_timeout_ms * 1_000_000i64 } else { 0i64 }
     let lock = try {
-        std.sys.Fs.lock_path_within(lock_path, std.time.Duration { ns: timeout_ns }, .Exclusive)?
+        lock_ledger_file(lock_path, lock_timeout_ms)?
     } catch {
         std.sys.IoError { .. } => return .Failed("ledger_lock_failed"),
     }
+    defer release_ledger_file(move lock)
 
     let wfd = try {
         std.sys.Fs.open(ledger_path, .ReadWriteCreateNoFollow)?
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Fs.Lock.release(move lock)
-            return .Failed("ledger_open_failed")
-        },
+        std.sys.IoError { .. } => return .Failed("ledger_open_failed"),
     }
     let wrote = try {
         let offset = ledger_repair_tail(wfd)?
-        ledger_write_at_all(wfd, offset, rec.view_of())?
+        write_at_all(wfd, offset, rec.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -700,7 +756,6 @@ pub fn append_capability_ledger_entry_with_timeout(
     } catch {
         std.sys.IoError { .. } => false,
     }
-    std.sys.Fs.Lock.release(move lock)
     if !wrote || !closed {
         return .Failed("ledger_write_failed")
     }
@@ -848,15 +903,16 @@ priv fn walk_scripts_dir(
     skill_id: str,
     allow_fed_read: bool,
     mut scripts: Vec<ScriptEntry>,
-) needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, std.sys.Random } {
     if depth > max_depth {
-        return
+        return false
     }
     let entries = try {
         std.sys.Fs.list(abs_dir)?
     } catch {
-        std.sys.IoError { .. } => return,
+        std.sys.IoError { .. } => return false,
     }
+    let valid = true
     for i in 0u64..entries.len() {
         let name = entries[i].name.clone()
         if name == "." || name == ".." {
@@ -870,32 +926,30 @@ priv fn walk_scripts_dir(
         if !allow_fed_read && (is_protected_federation_artifact(child_rel) || is_protected_federation_artifact(child_abs)) {
             continue
         }
-        let is_dir: bool = try {
-            let _entries = std.sys.Fs.list(child_abs)?
-            true
+        let stat = try {
+            std.sys.Fs.stat(child_abs)?
         } catch {
-            std.sys.IoError { .. } => false,
+            std.sys.IoError { .. } => return false,
         }
-        if is_dir {
-            walk_scripts_dir(child_abs, child_rel, depth + 1u64, max_depth, skill_id, allow_fed_read, mut scripts)
-        } else if is_script_meta_ext(name) {
-            let keep = if skill_id.is_empty() {
-                true
-            } else {
-                match find_substr_ci(child_rel, skill_id) {
-                    .Some(_) => true,
-                    .None => false,
-                }
+        if stat.kind == .Dir {
+            if !walk_scripts_dir(child_abs, child_rel, depth + 1u64, max_depth, skill_id, allow_fed_read, mut scripts) {
+                valid = false
             }
-            if keep {
-                let bytes: u64 = match read_file_text_opt(child_abs) {
-                    .Some(c) => c.len(),
-                    .None => 0u64,
-                }
-                scripts.push(ScriptEntry { name, path: child_rel, bytes })
+        } else if is_script_metadata(name) {
+            let .Ok(raw) = read_file_classified(child_abs) else {
+                valid = false
+                continue
+            }
+            let .Some(id) = script_metadata_id(raw) else {
+                valid = false
+                continue
+            }
+            if skill_id.is_empty() || skill_id == id {
+                scripts.push(ScriptEntry { name, path: child_rel, bytes: raw.len() })
             }
         }
     }
+    valid
 }
 
 priv fn sort_hotspots_desc(mut items: Vec<HotspotEntry>) {
@@ -1083,12 +1137,18 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
 
     let store_present = path_exists_safe(safe_store)
     let scripts: Vec<ScriptEntry> = Vec.new()
-    if store_present {
-        walk_scripts_dir(safe_store, "", 0u64, 4u64, skill_id, allow_fed_read, mut scripts)
-    }
+    let parsed = store_present && walk_scripts_dir(safe_store, "", 0u64, 4u64, skill_id, allow_fed_read, mut scripts)
+    let validated = parsed && !scripts.is_empty()
+    let ok = mode == "status" || validated
 
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"ok\":true,\"mode\":")
+    out.push_str("{\"ok\":")
+    push_bool(mut out, ok)
+    if !ok {
+        out.push_str(",\"error\":")
+        push_json_str(mut out, if !store_present { "missing_store" } else if !parsed { "invalid_metadata" } else { "skill_not_found" })
+    }
+    out.push_str(",\"mode\":")
     push_json_str(mut out, mode)
     out.push_str(",\"skill_id\":")
     push_json_str(mut out, skill_id)
@@ -1097,7 +1157,7 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
     out.push_str(",\"store_present\":")
     push_bool(mut out, store_present)
     out.push_str(",\"validated\":")
-    push_bool(mut out, store_present)
+    push_bool(mut out, validated)
     out.push_str(",\"dry_run\":")
     push_bool(mut out, mode == "dry_run")
     out.push_str(",\"scripts\":[")
@@ -1114,12 +1174,96 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    let is_effective = store_present && mode != "dry_run"
-    ToolCallOutcome { ok: true, effective: is_effective, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
+    let is_effective = validated && mode != "dry_run"
+    ToolCallOutcome { ok, effective: is_effective, payload_json: out.to_str() ?? "{\"ok\":false,\"validated\":false}" }
 }
 
 priv fn comms_hex_nibble_lower(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+// bus_comms.directory.safe_cid after normalize_recipient_keys trims the key.
+// Only the filename is sanitized. Keep the wire address (including @cos) intact.
+priv fn bus_safe_cid(key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(key.len())
+    let in_bad = false
+    for i in 0u64..key.len() {
+        let c = key.byte(i)
+        if is_ascii_alnum(c) || c == 95u8 || c == 46u8 || c == 45u8 {
+            buf.push_byte(c)
+            in_bad = false
+        } else if !in_bad {
+            buf.push_byte(95u8)
+            in_bad = true
+        }
+    }
+    let cleaned = buf.to_str() ?? ""
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_")
+    }
+    let start = 0u64
+    let end = cleaned.len()
+    while start < end && !is_ascii_alnum(cleaned.byte(start)) {
+        start += 1u64
+    }
+    while end > start && !is_ascii_alnum(cleaned.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if start == end { return "unknown" }
+    let capped = std.num.min(end, start + 128u64)
+    let result: view str = cleaned[start..capped]
+    result.to_owned()
+}
+
+priv fn bus_failure(reason: str) -> ToolCallOutcome {
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"$reason\"}" }
+}
+
+priv fn bus_lock(inbox_dir: str) -> std.sys.Fs.Lock
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // The sibling sentinel .inbox.lock survives replacement of any recipient spool.
+    std.sys.Fs.lock_path_within(std.path.join(inbox_dir, "inbox"), std.time.millis(5000i64), .Exclusive)?
+}
+
+priv fn bus_kind(topic: str) -> str {
+    // Arbitrary MCP topics remain available as topic. The native renderer
+    // only accepts EnvelopeKind tokens.
+    let norm = ascii_lower_str(topic.trim()).replace("-", "_").replace(" ", "_")
+    let kinds: Vec<str> = [
+        "BLOCKED", "GLOB_REQUEST", "CONTRACT_CHANGE", "PR_READY", "MERGED",
+        "DONE", "HANDOFF", "HEARTBEAT_ALERT", "PROGRESS", "DIGEST",
+    ]
+    for kind in kinds {
+        if ascii_lower_str(kind) == norm { return kind.clone() }
+    }
+    "PROGRESS"
+}
+
+priv fn bus_message(args: std.SecureMap<str, std.json.Value>, topic: str) -> str {
+    let explicit = secure_get_str(args, "message", "")
+    if !explicit.trim().is_empty() { return explicit }
+    let .Some(pv) = args.get_view_str("payload") else { return topic.clone() }
+    if pv.as_str_view() is .Some(s) {
+        if !s.trim().is_empty() { return s.to_owned() }
+    }
+    let keys: Vec<str> = ["message", "msg", "summary", "body", "text"]
+    for key in keys {
+        let field = val_get_str(pv, key, "")
+        if !field.trim().is_empty() { return field }
+    }
+    let data = std.bytes.Bytes.new()
+    encode_json_val_redacted(mut data, pv)
+    let rendered = data.to_str() ?? ""
+    if rendered == "{}" || rendered == "null" || rendered == "\"\"" { return topic.clone() }
+    "$topic $rendered"
+}
+
+// Append only the new record. Never write an old inbox snapshot back over a drain.
+priv fn bus_append_record(path: str, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd)?
+    write_at_all(fd, end, record)?
 }
 
 priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -1127,12 +1271,21 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     if topic.trim().is_empty() {
         return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"missing_topic\"}" }
     }
-    let priority = secure_get_str(args, "priority", "NORMAL")
+    let prio = ascii_lower_str(secure_get_str(args, "priority", "NORMAL").trim())
+    let priority = if prio == "high" || prio == "urgent" {
+        "URGENT"
+    } else if prio == "low" || prio == "digest" {
+        "DIGEST"
+    } else if prio == "normal" || prio.is_empty() {
+        "NORMAL"
+    } else {
+        return bus_failure("invalid_priority")
+    }
     let sender = secure_get_str(args, "sender", "mcp")
     let recipient = secure_get_str(args, "recipient", "").trim()
-    let safe_topic = sanitize_filename_token(topic, "msg")
-    let safe_sender = sanitize_filename_token(sender, "mcp")
-    let safe_recip = if !recipient.is_empty() { sanitize_filename_token(recipient, "recipient") } else { "" }
+    let (clean_sender, _) = redact_sensitive_text(sender)
+    let (message, _) = redact_sensitive_text(bus_message(args, topic))
+    let kind = bus_kind(secure_get_str(args, "kind", topic))
 
     let now_ns = std.sys.Clock.wall().ns
     let epoch_sec = now_ns / 1_000_000_000
@@ -1158,72 +1311,82 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
         std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"inbox_mkdir_failed\"}" },
     }
 
-    let fname_prefix = if !safe_recip.is_empty() { safe_recip.clone() } else { safe_topic.clone() }
-    let fname_buf = std.bytes.Bytes.new()
-    fname_buf.push_str(fname_prefix)
-    fname_buf.push_byte(95u8)
-    push_i64(mut fname_buf, epoch_ms)
-    fname_buf.push_byte(95u8)
-    fname_buf.push_str(id)
-    fname_buf.push_str(".json")
-    let fname = fname_buf.to_str() ?? "msg.json"
-    let target_path = canonicalize_path_lex(std.path.join(inbox_dir, fname))
-
+    let timestamp = iso_utc_ms(epoch_ms)
+    let to = if recipient.is_empty() { topic.trim() } else { recipient.clone() }
     let env = std.bytes.Bytes.new()
-    env.push_str("{\"schema_version\":\"comms_envelope.v1\",\"topic\":")
+    env.push_str("{\"schema_version\":\"1.0\",\"envelope_id\":\"$id\",\"id\":\"$id\",\"idempotency_key\":\"$id\"")
+    env.push_str(",\"timestamp_utc\":\"$timestamp\",\"correlation_id\":\"\",\"sender_role\":\"\",\"sender_slot\":\"\",\"ttl_s\":null")
+    env.push_str(",\"to\":")
+    push_json_str(mut env, to)
+    env.push_str(",\"recipient\":")
+    push_json_str(mut env, recipient)
+    env.push_str(",\"topic\":")
     push_json_str(mut env, topic)
-    env.push_str(",\"priority\":")
-    push_json_str(mut env, priority)
+    env.push_str(",\"kind\":\"$kind\",\"priority\":\"$priority\",\"message\":")
+    push_json_str(mut env, message)
+    env.push_str(",\"sender_cid\":")
+    push_json_str(mut env, clean_sender)
+    env.push_str(",\"from\":")
+    push_json_str(mut env, clean_sender)
     env.push_str(",\"sender\":")
-    push_json_str(mut env, safe_sender)
-    if !recipient.is_empty() {
-        env.push_str(",\"recipient\":")
-        push_json_str(mut env, recipient)
-    }
-    env.push_str(",\"payload\":")
-    match args.get_view_str("payload") {
-        .Some(pv) => encode_json_val_into(mut env, pv),
-        .None => env.push_str("\"\""),
-    }
+    push_json_str(mut env, clean_sender)
     env.push_str(",\"created_epoch_sec\":")
     push_i64(mut env, epoch_sec)
-    env.push_str(",\"id\":")
-    push_json_str(mut env, id)
-    env.push_str(",\"idempotency_key\":")
-    push_json_str(mut env, id)
+    env.push_str(",\"payload\":")
+    // CommsEnvelopeV1 requires a map even for a scalar MCP payload.
+    match args.get_view_str("payload") {
+        .Some(pv) => {
+            if !pv.is_object() { env.push_str("{\"value\":") }
+            encode_json_val_redacted(mut env, pv)
+            if !pv.is_object() { env.push_byte(125u8) }
+        },
+        .None => env.push_str("{}"),
+    }
     env.push_byte(125u8)
 
-    let env_text = env.to_str() ?? "{}"
-    try {
-        std.sys.Fs.write_atomic(target_path, std.bytes.of_str(env_text).view_of())?
+    let lock = try {
+        bus_lock(inbox_dir)?
     } catch {
-        std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"spool_write_failed\"}" },
+        std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
     }
-
-    // When addressed to a specific recipient, also append a native bus_comms JSONL record
-    // into .ops/bus_inbox/<safe_recipient>.jsonl so both hooks and bus_comms/directory drainers receive it.
-    if !safe_recip.is_empty() {
-        let jsonl_path = canonicalize_path_lex(std.path.join(inbox_dir, "${safe_recip}.jsonl"))
-        let existing_jsonl = read_file_text_opt(jsonl_path) ?? ""
-        let jbuf = std.bytes.Bytes.with_capacity(existing_jsonl.len() + env_text.len() + 192u64)
-        if !existing_jsonl.is_empty() {
-            jbuf.push_str(existing_jsonl)
-            if existing_jsonl.byte(existing_jsonl.len() - 1u64) != 10u8 {
-                jbuf.push_byte(10u8)
-            }
-        }
-        jbuf.push_str("{\"recipient_key\":")
-        push_json_str(mut jbuf, recipient)
-        jbuf.push_str(",\"idempotency_key\":")
-        push_json_str(mut jbuf, id)
-        jbuf.push_str(",\"reason\":\"mcp_bus_send\",\"spooled_at_utc\":\"$epoch_ms\",\"envelope\":")
-        jbuf.push_str(env_text)
-        jbuf.push_str("}\n")
+    defer std.sys.Fs.Lock.release(move lock)
+    let target_path = if recipient.is_empty() {
+        // Topic-only MCP messages have no native recipient queue.
+        let prefix = sanitize_filename_token(topic, "msg")
+        let path = canonicalize_path_lex(std.path.join(inbox_dir, "${prefix}_$id.json"))
         try {
-            std.sys.Fs.write_atomic(jsonl_path, jbuf.view_of())?
+            std.sys.Fs.write_atomic(path, env.view_of())?
         } catch {
-            std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"spool_jsonl_write_failed\"}" },
+            std.sys.IoError { .. } => return bus_failure("spool_write_failed"),
         }
+        path
+    } else {
+        let cid = bus_safe_cid(recipient)
+        let path = canonicalize_path_lex(std.path.join(inbox_dir, "$cid.jsonl"))
+        let record = std.bytes.Bytes.new()
+        match read_file_classified(path) {
+            .Missing => (),
+            .Unreadable(_) => return bus_failure("spool_unreadable"),
+            .Ok(raw) => {
+                for line in raw.lines() {
+                    if !line.trim().is_empty() && decode_json_map_opt(line.trim()) is .None {
+                        return bus_failure("spool_corrupt")
+                    }
+                }
+                if !raw.is_empty() && !raw.ends_with("\n") { record.push_byte(10u8) }
+            },
+        }
+        record.push_str("{\"recipient_key\":")
+        push_json_str(mut record, recipient)
+        record.push_str(",\"idempotency_key\":\"$id\",\"reason\":\"mcp_bus_send\",\"spooled_at_utc\":\"$timestamp\",\"envelope\":")
+        record.push_str(env.to_str() ?? "{}")
+        record.push_str("}\n")
+        try {
+            bus_append_record(path, record.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return bus_failure("spool_write_failed"),
+        }
+        path
     }
 
     let out = std.bytes.Bytes.new()
@@ -1232,7 +1395,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     out.push_str(",\"priority\":")
     push_json_str(mut out, priority)
     out.push_str(",\"sender\":")
-    push_json_str(mut out, safe_sender)
+    push_json_str(mut out, clean_sender)
     out.push_str(",\"path\":")
     push_json_str(mut out, target_path)
     out.push_str(",\"id\":")
@@ -1492,12 +1655,15 @@ pub fn validate_tool_arguments(tool_name: str, args: std.SecureMap<str, std.json
         return check_opt_str_arg(args, "store_dir")
     }
     if tool_name == "bus_inbox" {
+        if check_opt_bool_arg(args, "ack") is .Some(e) { return .Some(e) }
         if check_opt_str_arg(args, "topic") is .Some(e) { return .Some(e) }
         if check_opt_str_arg(args, "recipient") is .Some(e) { return .Some(e) }
         return check_opt_int_arg(args, "limit", 1, 100, true)
     }
     if tool_name == "bus_send" || tool_name == "fractalpus_comms_send" {
         if check_req_str_arg(args, "topic") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "message") is .Some(e) { return .Some(e) }
+        if check_opt_str_arg(args, "kind") is .Some(e) { return .Some(e) }
         if check_opt_str_arg(args, "priority") is .Some(e) { return .Some(e) }
         if check_opt_str_arg(args, "sender") is .Some(e) { return .Some(e) }
         return check_opt_str_arg(args, "recipient")
@@ -1607,10 +1773,10 @@ pub fn tools_list_json() -> str {
     out.push_str("{\"name\":\"fractalpus_smartscript_run\",\"description\":\"Inspect and dry-run validate SmartScripts metadata files (read-only, no execution).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},")
     out.push_str("{\"name\":\"fractalpus_exorcise\",\"description\":\"Read-only brownfield hygiene, monolith hotspot, cruft, and .ops artifact scan.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":15},\"line_threshold\":{\"type\":\"integer\",\"minimum\":1,\"default\":400}}}},")
     out.push_str("{\"name\":\"bus_directory\",\"description\":\"Read .ops/bus_directory.json logical role and topic directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
-    out.push_str("{\"name\":\"bus_inbox\",\"description\":\"List and inspect spooled envelopes in .ops/bus_inbox with optional filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\",\"default\":\"\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
-    out.push_str("{\"name\":\"bus_send\",\"description\":\"Atomically spool a typed push-comms envelope into .ops/bus_inbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"payload\":{}},\"required\":[\"topic\"]}},")
+    out.push_str("{\"name\":\"bus_inbox\",\"description\":\"Inspect spooled envelopes. With ack=true, drain returned messages for one exact recipient.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\",\"default\":\"\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"ack\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
+    out.push_str("{\"name\":\"bus_send\",\"description\":\"Atomically spool a typed push-comms envelope into .ops/bus_inbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"payload\":{}},\"required\":[\"topic\"]}},")
     out.push_str("{\"name\":\"federation_status\",\"description\":\"Inspect, grant, decline, or preview cross-repo federation sharing consent.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
-    out.push_str("{\"name\":\"federation_registry\",\"description\":\"Read .ops/federation_registry.json only when federation consent is granted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"federation_registry\",\"description\":\"Read .ops/federation_mesh.json only when federation consent is granted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"federation_publish\",\"description\":\"Fail-closed redacted publish preview gated on federation consent and peer scope.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
     out.push_str("{\"name\":\"octopus_census\",\"description\":\"Aggregate .ops/capability_ledger.jsonl per-organ invocation, effectiveness, top ROI, and autophagy candidates.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"wave_compile\",\"description\":\"Read-only wave conflict, disjointness, and hotspot analysis from manifest or target globs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"manifest_path\":{\"type\":\"string\",\"default\":\"\"},\"targets\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"globs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"owned_globs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"lanes\":{\"type\":\"array\"}}}},")
@@ -1622,7 +1788,7 @@ pub fn tools_list_json() -> str {
     out.push_str("{\"name\":\"epistemic_tablets\",\"description\":\"Read active arrival tablets from .ops/epistemic_tablets/ (fallback .ops/tablets/).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
     out.push_str("{\"name\":\"reopen_radar\",\"description\":\"Scan .ops/graveyard.jsonl and .ops/reopen_radar.json for recurring scar and reopen signals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"fractalpus_smartscripts_run\",\"description\":\"Compatibility alias for fractalpus_smartscript_run (read-only SmartScripts inspection and dry-run validation).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},")
-    out.push_str("{\"name\":\"fractalpus_comms_send\",\"description\":\"Compatibility alias for bus_send (atomically spool a typed push-comms envelope into .ops/bus_inbox).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"payload\":{}},\"required\":[\"topic\"]}},")
+    out.push_str("{\"name\":\"fractalpus_comms_send\",\"description\":\"Compatibility alias for bus_send (atomically spool a typed push-comms envelope into .ops/bus_inbox).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"payload\":{}},\"required\":[\"topic\"]}},")
     out.push_str("{\"name\":\"fractalpus_federation_status\",\"description\":\"Compatibility alias for federation_status (inspect, grant, decline, or preview cross-repo federation sharing consent).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}}")
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
@@ -1633,6 +1799,9 @@ pub fn dispatch_tool_call(
     tool_name: str,
     args: std.SecureMap<str, std.json.Value>,
 ) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if tool_name.trim().is_empty() {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_params\"}" }
+    }
     let t0_ns = std.sys.Clock.wall().ns
 
     // Resolve relative/dot roots and fail closed on unsafe or plugin install dirs

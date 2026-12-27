@@ -63,13 +63,13 @@ pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
     }
 }
 
-priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(line: str) -> bool needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
     out.push_str(line)
     out.push_byte(10u8)
     match try std.sys.Stdio.write_out(out.view_of()) {
-        .Ok(_) => (),
-        .Err(_) => (),
+        .Ok(_) => true,
+        .Err(_) => false,
     }
 }
 
@@ -81,13 +81,16 @@ priv fn process_line_session(
     if trimmed.is_empty() {
         return
     }
-    match handle_jsonrpc_line_session(mut session, trimmed) {
-        .Some(resp) => write_stdout_line(resp),
-        .None => (),
+    if handle_jsonrpc_line_session(mut session, trimmed) is .Some(resp) {
+        if !write_stdout_line(resp) { return }
     }
-    match take_pending_roots_request(mut session) {
-        .Some(req_line) => write_stdout_line(req_line),
-        .None => (),
+    if peek_pending_roots_request(session) is .Some(pending) {
+        let (req_id, req_line) = pending
+        if write_stdout_line(req_line) {
+            commit_pending_roots_request(mut session, req_id)
+        } else {
+            abort_pending_roots_request(mut session)
+        }
     }
 }
 

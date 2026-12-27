@@ -411,7 +411,7 @@ pub fn handle_jsonrpc_line_session(
             .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing params object")),
         }
         let tool_name = val_get_str(params_val, "name", "")
-        if tool_name.is_empty() {
+        if tool_name.trim().is_empty() {
             return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing or invalid tool 'name'"))
         }
         let args_text: str = "{}"

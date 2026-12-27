@@ -378,28 +378,16 @@ pub fn decode_file_uri(uri: str) -> Option<str> {
     } else {
         norm
     }
-    if path.is_empty() {
-        return .None
-    }
-    if is_unsafe_root_or_path(path) {
+    if !roots_is_abs_norm(path) || is_unsafe_root_or_path(path) {
         return .None
     }
     .Some(canonicalize_path_lex(path))
 }
 
 pub fn normalize_root_entry(raw: str) -> Option<str> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
-    if roots_starts_with_ci(trimmed, "file://") {
-        return decode_file_uri(trimmed)
-    }
-    let norm = roots_normalize_slashes(trimmed)
-    if is_unsafe_root_or_path(norm) {
-        return .None
-    }
-    .Some(canonicalize_path_lex(norm))
+    // Discovery is URI-only. Explicit arguments and environment paths use
+    // validate_effective_repo_root independently and may still be relative.
+    decode_file_uri(raw.trim())
 }
 
 priv fn roots_push_unique(mut dst: Vec<str>, cand: str) {
@@ -482,6 +470,7 @@ pub fn commit_pending_roots_request(mut session: McpSession, req_id: i64) {
 pub fn abort_pending_roots_request(mut session: McpSession) {
     session.pending_roots_req_id = 0
     session.needs_roots_refresh = false
+    session.client_roots = Vec.new()
     session.roots_discovery_failed = true
 }
 
@@ -542,17 +531,21 @@ pub fn record_initialize_params(mut session: McpSession, params_val: std.json.Va
     }
 
     let collected: Vec<str> = []
+    let supplied = false
     if params_val.get_view("rootUri") is .Some(ru) {
+        supplied = true
         if ru.as_str_view() is .Some(sv) {
             roots_collect_normalized(mut collected, sv.to_owned())
         }
     }
     if params_val.get_view("rootPath") is .Some(rp) {
+        supplied = true
         if rp.as_str_view() is .Some(sv) {
             roots_collect_normalized(mut collected, sv.to_owned())
         }
     }
     if params_val.get_view("workspaceFolders") is .Some(wf) {
+        supplied = true
         if wf.is_array() {
             let n = wf.len()
             loop (i: u64 = 0) {
@@ -567,6 +560,7 @@ pub fn record_initialize_params(mut session: McpSession, params_val: std.json.Va
         }
     }
     if params_val.get_view("roots") is .Some(rs) {
+        supplied = true
         if rs.is_array() {
             let n = rs.len()
             loop (i: u64 = 0) {
@@ -580,7 +574,8 @@ pub fn record_initialize_params(mut session: McpSession, params_val: std.json.Va
             }
         }
     }
-    if !collected.is_empty() {
+    if supplied {
+        session.roots_discovery_failed = collected.is_empty()
         session.client_roots = collected
     }
 }
@@ -633,7 +628,7 @@ pub fn apply_roots_list_response(
         }
         continue(i + 1u64)
     }
-    if n > 0u64 && new_roots.is_empty() {
+    if new_roots.is_empty() {
         session.client_roots = Vec.new()
         session.roots_discovery_failed = true
         return false

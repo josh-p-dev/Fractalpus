@@ -5,6 +5,7 @@ and live Astra-to-Scar auto-compilation.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,9 +36,24 @@ from fractalpus.vitals.checks_hygiene import (
     check_host_split_brain,
     check_plugin_version_drift,
 )
-import scripts.invoke_astra_portable as astra_portable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_astra_portable() -> Any:
+    script_path = REPO_ROOT / "scripts" / "invoke_astra_portable.py"
+    mod_name = "_rev57_invoke_astra_portable"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+astra_portable = _load_astra_portable()
 
 
 def _git(repo: Path, *args: str) -> str:

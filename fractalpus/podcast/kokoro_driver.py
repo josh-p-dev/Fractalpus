@@ -14,8 +14,23 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 KOKORO_SAMPLE_RATE = 24000
 _PROBE_TIMEOUT_S = 12.0
+_DEEP_PROBE_TIMEOUT_S = 45.0
 
-_PROBE_SCRIPT = r"""
+_FAST_PROBE_SCRIPT = r"""
+import importlib.util, json, sys
+out = {
+    "python": sys.executable,
+    "kokoro": importlib.util.find_spec("kokoro") is not None,
+    "soundfile": importlib.util.find_spec("soundfile") is not None,
+    "torch": importlib.util.find_spec("torch") is not None,
+    "cuda_available": False,
+    "gpu_name": None,
+    "probe_mode": "find_spec",
+}
+print(json.dumps(out))
+"""
+
+_DEEP_PROBE_SCRIPT = r"""
 import json, sys
 out = {
     "python": sys.executable,
@@ -24,6 +39,7 @@ out = {
     "torch": False,
     "cuda_available": False,
     "gpu_name": None,
+    "probe_mode": "deep_import",
 }
 try:
     import kokoro  # noqa: F401
@@ -45,6 +61,8 @@ except Exception:
     pass
 print(json.dumps(out))
 """
+
+_PROBE_SCRIPT = _FAST_PROBE_SCRIPT
 
 _BATCH_SYNTH_SCRIPT = r"""
 import hashlib
@@ -244,16 +262,27 @@ def _candidate_interpreters() -> list[Path]:
     return candidates
 
 
-def _probe_python(python_path: Path, *, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any] | None:
+def _probe_python(
+    python_path: Path,
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = False,
+) -> dict[str, Any] | None:
+    effective_timeout = (
+        (_DEEP_PROBE_TIMEOUT_S if deep_import else _PROBE_TIMEOUT_S)
+        if timeout_s is None
+        else timeout_s
+    )
+    probe_script = _DEEP_PROBE_SCRIPT if deep_import else _FAST_PROBE_SCRIPT
     try:
         proc = subprocess.run(
-            [str(python_path), "-c", _PROBE_SCRIPT],
+            [str(python_path), "-c", probe_script],
             shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
+            timeout=effective_timeout,
             check=False,
             **windows_silent_subprocess_kwargs(),
         )
@@ -271,26 +300,35 @@ def _probe_python(python_path: Path, *, timeout_s: float = _PROBE_TIMEOUT_S) -> 
         return None
 
 
-def discover_kokoro_runtime(*, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any]:
+def discover_kokoro_runtime(
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = False,
+) -> dict[str, Any]:
     """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe."""
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
+    effective_timeout = (
+        (_DEEP_PROBE_TIMEOUT_S if deep_import else _PROBE_TIMEOUT_S)
+        if timeout_s is None
+        else timeout_s
+    )
 
     probed: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
 
     for candidate in _candidate_interpreters():
-        info = _probe_python(candidate, timeout_s=timeout_s)
+        info = _probe_python(candidate, timeout_s=effective_timeout, deep_import=deep_import)
         if info is None:
             continue
         probed.append(info)
-        ready = bool(info.get("kokoro") and info.get("soundfile"))
+        ready = bool(info.get("kokoro") and info.get("soundfile") and info.get("torch"))
         if ready:
             if best is None:
                 best = info
             elif info.get("cuda_available") and not best.get("cuda_available"):
                 best = info
-            if best.get("cuda_available"):
+            if not deep_import or best.get("cuda_available"):
                 break
 
     return {

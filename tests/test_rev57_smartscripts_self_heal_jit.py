@@ -1395,20 +1395,22 @@ def test_ci_posix_preserves_windows_backslashes_and_runtime_canary_wiring(
 
     repo = _init_git_repo(tmp_path / "posix_jit_repo")
 
-    # 1. POSIX escape mode must preserve Windows backslashes in C:\Users\... paths.
+    # 1. POSIX escape mode must preserve Windows backslashes in host-user paths.
+    victim_path = chr(92).join(("C:", "Users", "victim", "secret.txt"))
+    alice_repo = chr(92).join(("C:", "Users", "alice", "work", "demo"))
     toks_victim = _tokenize_command(
-        r"type C:\Users\victim\secret.txt",
+        f"type {victim_path}",
         posix_escapes=True,
     )
-    assert toks_victim == ["type", r"C:\Users\victim\secret.txt"]
+    assert toks_victim == ["type", victim_path]
     _, err_victim = normalize_user_home_in_argv(toks_victim, repo)
     assert err_victim == "host_user_path_outside_repo"
 
     toks_allow = _tokenize_command(
-        r"git -C C:\Users\alice\work\demo status --short",
+        f"git -C {alice_repo} status --short",
         posix_escapes=True,
     )
-    assert toks_allow == ["git", "-C", r"C:\Users\alice\work\demo", "status", "--short"]
+    assert toks_allow == ["git", "-C", alice_repo, "status", "--short"]
     scrubbed_allow, err_allow = normalize_user_home_in_argv(toks_allow, repo)
     assert err_allow is None
     assert scrubbed_allow == ["git", "-C", r"<USER_HOME>\work\demo", "status", "--short"]

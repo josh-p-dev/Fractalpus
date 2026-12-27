@@ -15,6 +15,7 @@ import os
 import pathlib
 import tempfile
 
+from fractalpus.bus_parallel import parallel_retire_tree
 from fractalpus.supervisor.common import (
     _STEPS_REASON_RE,
     _atomic_write_json,
@@ -22,6 +23,7 @@ from fractalpus.supervisor.common import (
     _card_file_lock,
     _default_parse_git_worktree_porcelain,
     _default_run_cmd_capture,
+    _emit_supervisor_decision_effect,
     _extract_normalized_levels,
     _format_level_display,
     _import_config_loader,
@@ -36,7 +38,6 @@ from fractalpus.supervisor.common import (
     _strip_shift_ended_prefix,
     _update_card_locked,
     _utc_now_iso,
-    parallel_retire_tree,
 )
 from fractalpus.supervisor.telemetry import (
     _aggregate_child_telemetry,
@@ -55,6 +56,9 @@ from fractalpus.supervisor.cards import (
     _resolve_retirement_paths,
     _resolve_shifts_dir_for_manifest,
     _stamp_retired_shift_cards,
+)
+from fractalpus.supervisor.watch import (
+    _normalize_registry_payload,
 )
 
 def collect_live_shift_snapshot(
@@ -108,33 +112,52 @@ def collect_live_shift_snapshot(
     children: list[dict[str, Any]] = []
     if manifest_path is not None and manifest_path.is_file():
         try:
-            mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            mdata: Any = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         except Exception:
-            mdata = {}
-        for entry in mdata.get("conversations", []):
-            if not isinstance(entry, dict):
-                continue
-            cid = str(entry.get("conversation_id") or "").strip()
-            slot = str(entry.get("slot") or "").strip()
-            raw_dp = str(entry.get("done_sentinel") or "").strip()
-            if not raw_dp and entry.get("output_dir"):
-                raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
-            done_ok = False
-            done_state = "missing"
-            if raw_dp:
-                done_ok, done_state = done_checker(
-                    pathlib.Path(raw_dp),
-                    expected_cid=cid,
-                    expected_slot=slot,
-                )
-            children.append({
-                "slot": slot,
-                "conversation_id": cid,
-                "done_sentinel": raw_dp,
-                "done_ok": done_ok,
-                "done_state": done_state,
-            })
+            mdata = None
+        if isinstance(mdata, list) or (
+            isinstance(mdata, dict)
+            and (
+                isinstance(mdata.get("conversations"), list)
+                or isinstance(mdata.get("entries"), list)
+                or isinstance(mdata.get("slots"), dict)
+            )
+        ):
+            for entry in _normalize_registry_payload(mdata)[0]:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("conversation_id") or "").strip()
+                slot = str(entry.get("slot") or "").strip()
+                raw_dp = str(entry.get("done_sentinel") or "").strip()
+                if not raw_dp and entry.get("output_dir"):
+                    raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+                done_ok = False
+                done_state = "missing"
+                if raw_dp:
+                    done_ok, done_state = done_checker(
+                        pathlib.Path(raw_dp),
+                        expected_cid=cid,
+                        expected_slot=slot,
+                    )
+                children.append({
+                    "slot": slot,
+                    "conversation_id": cid,
+                    "done_sentinel": raw_dp,
+                    "done_ok": done_ok,
+                    "done_state": done_state,
+                })
 
+    _emit_supervisor_decision_effect(
+        module_name="lifecycle",
+        action="collect_live_shift_snapshot",
+        consumer_id="supervisor.shift_snapshot_consumer",
+        activation_mechanism="fractalpus.supervisor.lifecycle:collect_live_shift_snapshot",
+        effective=bool(git_head != "unknown" or worktrees or children or open_prs or open_issues),
+        before=f"repo:{resolved_root.name}",
+        after=f"head:{git_head},wt:{len(worktrees)},prs:{len(open_prs)},issues:{len(open_issues)},children:{len(children)}",
+        receipt_id=f"snapshot:{git_head}",
+        ops_dir=ops_dir,
+    )
     return {
         "collected_utc": _utc_now_iso(),
         "repo_root": str(resolved_root),
@@ -736,6 +759,16 @@ def retire_conversation_tree(
             excluded_res["retired_by"] = retired_by
         if str(retire_reason or "").strip():
             excluded_res["retire_reason"] = retire_reason
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="retire_conversation_tree",
+            consumer_id="supervisor.retire_tree_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+            effective=False,
+            before=f"root:{root_cid}",
+            after="skipped:excluded",
+            receipt_id=f"retire:{root_cid}",
+        )
         return excluded_res
 
     if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
@@ -756,6 +789,16 @@ def retire_conversation_tree(
                 drain_custodian_cid=drain_custodian_cid,
                 resolve_shifts_dir_fn=resolve_shifts_dir_fn,
                 atomic_write_json_fn=atomic_write_json_fn,
+            )
+            _emit_supervisor_decision_effect(
+                module_name="lifecycle",
+                action="retire_conversation_tree",
+                consumer_id="supervisor.retire_tree_consumer",
+                activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+                effective=bool(cards_updated),
+                before=f"root:{root_cid},busy:True",
+                after=f"status:draining,cards:{len(cards_updated)}",
+                receipt_id=f"retire:{root_cid}:draining",
             )
             return {
                 "retired": "",
@@ -948,6 +991,16 @@ def retire_conversation_tree(
             result["descendants_retired"] = descendants_retired
         if descendants_skipped_404:
             result["descendants_skipped_404"] = descendants_skipped_404
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="retire_conversation_tree",
+            consumer_id="supervisor.retire_tree_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+            effective=False,
+            before=f"root:{root_cid}",
+            after=f"root_aborted:True,desc_errors:{len(descendant_errors)}",
+            receipt_id=f"retire:{root_cid}:aborted",
+        )
         return result
 
     # Retire root last (bottom-up) so descendants are cleaned up before their parent.
@@ -988,6 +1041,16 @@ def retire_conversation_tree(
         result["descendants_skipped_404"] = descendants_skipped_404
     if descendant_errors:
         result["descendant_errors"] = descendant_errors
+    _emit_supervisor_decision_effect(
+        module_name="lifecycle",
+        action="retire_conversation_tree",
+        consumer_id="supervisor.retire_tree_consumer",
+        activation_mechanism="fractalpus.supervisor.lifecycle:retire_conversation_tree",
+        effective=bool(not descendant_errors),
+        before=f"root:{root_cid},recursive:{bool(recursive)}",
+        after=f"retired:{root_cid},desc:{len(descendants_retired)},cards:{len(cards_updated)},errors:{len(descendant_errors)}",
+        receipt_id=f"retire:{root_cid}",
+    )
     return result
 
 
@@ -1226,6 +1289,16 @@ def rotate_conversation(
             if cleaned_new
             else False
         )
+        _emit_supervisor_decision_effect(
+            module_name="lifecycle",
+            action="rotate_conversation",
+            consumer_id="supervisor.rotation_consumer",
+            activation_mechanism="fractalpus.supervisor.lifecycle:rotate_conversation",
+            effective=bool(handoff_json_valid and handoff_md_valid),
+            before=f"from:{cleaned_from},trigger:{cleaned_trigger},dry_run:True",
+            after=f"to:{cleaned_new or 'pending'},ack:{successor_ack_valid}",
+            receipt_id=f"rotate:{cleaned_from}:dry",
+        )
         return {
             "ok": True,
             "action": "rotate",
@@ -1306,6 +1379,16 @@ def rotate_conversation(
     if descendant_errors:
         result["error"] = "descendant_retire_failed"
         result["descendant_errors"] = descendant_errors
+    _emit_supervisor_decision_effect(
+        module_name="lifecycle",
+        action="rotate_conversation",
+        consumer_id="supervisor.rotation_consumer",
+        activation_mechanism="fractalpus.supervisor.lifecycle:rotate_conversation",
+        effective=bool(ok),
+        before=f"from:{cleaned_from},trigger:{cleaned_trigger}",
+        after=f"to:{cleaned_new},ok:{ok},desc_errors:{len(descendant_errors)}",
+        receipt_id=f"rotate:{cleaned_from}:{cleaned_new}",
+    )
     return result
 
 

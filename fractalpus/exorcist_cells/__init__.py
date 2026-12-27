@@ -124,6 +124,7 @@ from fractalpus.exorcist_cells.models import (
     SemanticJudgment,
     StructuralFact,
     StructuralInventory,
+    emit_exorcist_decision_effect,
 )
 from fractalpus.exorcist_cells.renderer import (
     _NonExitingArgumentParser,
@@ -189,6 +190,7 @@ __all__ = [
     "ExorcismAssessment",
     "CompostResult",
     "SemanticEvaluator",
+    "emit_exorcist_decision_effect",
     "_utc_now_iso",
     "_utc_timestamp_slug",
     "_sha256_bytes",

@@ -1,7 +1,7 @@
 """Level 0 shared constants, helpers, and fractalpus imports for supervisor cells."""
 from __future__ import annotations
 
-import collections
+import argparse
 import contextlib
 import fnmatch
 import hashlib
@@ -11,33 +11,36 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-import uuid
-import weakref
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
-from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
-from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
+from fractalpus.bus_parallel import (
+    parallel_map_rpc as parallel_map_rpc,
+    parallel_retire_tree as parallel_retire_tree,
+)
+from fractalpus.bus_contract import (
+    OrgPhysicsContract as OrgPhysicsContract,
+    OrgRuntimeBounds as OrgRuntimeBounds,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.evolve_calibration import (
-    CalibrationRecord,
-    CalibrationStore,
-    OutcomeLabel,
+    CalibrationRecord as CalibrationRecord,
+    CalibrationStore as CalibrationStore,
+    OutcomeLabel as OutcomeLabel,
 )
 from fractalpus.pivot_controller import (
-    PivotController,
-    PivotDecision,
-    PivotEvent,
-    PivotEventKind,
-    PivotPlan,
-    PivotSeverity,
-    PivotState,
+    PivotController as PivotController,
+    PivotDecision as PivotDecision,
+    PivotEvent as PivotEvent,
+    PivotEventKind as PivotEventKind,
+    PivotPlan as PivotPlan,
+    PivotSeverity as PivotSeverity,
+    PivotState as PivotState,
 )
 
 try:
@@ -184,6 +187,61 @@ TERMINAL_DONE_STATUSES = frozenset({
 TERMINAL_STATUS_ALIASES: dict[str, str] = {"done": "completed"}
 
 
+def _emit_supervisor_decision_effect(
+    *,
+    module_name: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    effective: bool,
+    before: object,
+    after: object,
+    receipt_id: str = "",
+    ops_dir: Path | str | None = None,
+) -> None:
+    """Fail-open emission of a DecisionContractV1/DecisionEffectV1 organ activation record."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = f"fractalpus.supervisor.{module_name}"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        record_organ_activation(
+            organ_id,
+            phase=f"supervisor:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+            detail={"action": action},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def classify_terminal_status(
     raw_status: Any,
     done_data: Mapping[str, Any] | None = None,
@@ -217,6 +275,17 @@ def classify_terminal_status(
     summary = str(data.get("blocker") or data.get("error") or data.get("summary") or "").strip()
     if len(summary) > 240:
         summary = summary[:237] + "..."
+
+    _emit_supervisor_decision_effect(
+        module_name="common",
+        action="classify_terminal_status",
+        consumer_id="supervisor.terminal_status_consumer",
+        activation_mechanism="fractalpus.supervisor.common:classify_terminal_status",
+        effective=bool(is_terminal),
+        before=raw or "empty",
+        after=f"{terminal_status}:{outcome_kind}",
+        receipt_id=f"status:{terminal_status or 'unknown'}",
+    )
 
     return {
         "is_terminal": is_terminal,
@@ -322,6 +391,16 @@ def notify_and_maybe_retire_on_done(
     }
     if not classified["is_terminal"]:
         receipt["skipped"] = f"non_terminal_status:{status or 'empty'}"
+        _emit_supervisor_decision_effect(
+            module_name="common",
+            action="notify_and_maybe_retire_on_done",
+            consumer_id="supervisor.done_notification_consumer",
+            activation_mechanism="fractalpus.supervisor.common:notify_and_maybe_retire_on_done",
+            effective=False,
+            before=f"done:{cid}:{status or 'empty'}",
+            after=f"notified={receipt['notified_parent']},retired={receipt['retired']},errors={len(receipt['errors'])}",
+            receipt_id=f"done:{cid}",
+        )
         return receipt
 
     summary = str(done_data.get("summary") or "").strip()
@@ -348,6 +427,16 @@ def notify_and_maybe_retire_on_done(
             live_children = list(active_children_fn(cid) or [])
         except Exception as exc:
             receipt["errors"].append(f"active_children_check_failed:{type(exc).__name__}:{exc}")
+            _emit_supervisor_decision_effect(
+                module_name="common",
+                action="notify_and_maybe_retire_on_done",
+                consumer_id="supervisor.done_notification_consumer",
+                activation_mechanism="fractalpus.supervisor.common:notify_and_maybe_retire_on_done",
+                effective=bool(receipt.get("notified_parent") or receipt.get("retired")),
+                before=f"done:{cid}:{status or 'empty'}",
+                after=f"notified={receipt['notified_parent']},retired={receipt['retired']},errors={len(receipt['errors'])}",
+                receipt_id=f"done:{cid}",
+            )
             return receipt
     receipt["active_children"] = live_children
 
@@ -357,6 +446,16 @@ def notify_and_maybe_retire_on_done(
             receipt["retired"] = True
         except Exception as exc:
             receipt["errors"].append(f"retire_failed:{type(exc).__name__}:{exc}")
+    _emit_supervisor_decision_effect(
+        module_name="common",
+        action="notify_and_maybe_retire_on_done",
+        consumer_id="supervisor.done_notification_consumer",
+        activation_mechanism="fractalpus.supervisor.common:notify_and_maybe_retire_on_done",
+        effective=bool(receipt.get("notified_parent") or receipt.get("retired")),
+        before=f"done:{cid}:{status or 'empty'}",
+        after=f"notified={receipt['notified_parent']},retired={receipt['retired']},errors={len(receipt['errors'])}",
+        receipt_id=f"done:{cid}",
+    )
     return receipt
 
 

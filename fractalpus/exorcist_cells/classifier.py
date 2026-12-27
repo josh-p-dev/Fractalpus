@@ -24,6 +24,7 @@ from .models import (
     ExorcismAssessment,
     SemanticJudgment,
     _facade_attr,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -166,7 +167,7 @@ def classify_three_buckets(
             for lane in bucket_c
         ]
 
-    return {
+    result = {
         "bucket_a_protected_invariants": tuple(bucket_a),
         "bucket_b_challenge_questions": tuple(bucket_b),
         "bucket_c_rescue_plan": tuple(bucket_c),
@@ -177,6 +178,36 @@ def classify_three_buckets(
             "uncapped_vision_prompts": uncapped_prompts,
         },
     }
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.classifier",
+        action="classify_three_buckets",
+        consumer_id="exorcist.bucket_classification_consumer",
+        activation_mechanism="fractalpus.exorcist_cells.classifier:classify_three_buckets",
+        before=(
+            f"judgments={len(judgments)},"
+            f"include_non_rule_docs={bool(include_non_rule_docs)}"
+        ),
+        after=(
+            f"bucket_a={len(bucket_a)},bucket_b={len(bucket_b)},"
+            f"bucket_c={len(bucket_c)},erosion={len(erosion_summaries)}"
+        ),
+        receipt_id=(
+            f"{evidence.repo_name}:classify:{len(judgments)}:"
+            f"{len(bucket_a)}-{len(bucket_b)}-{len(bucket_c)}"
+        ),
+        effective=bool(judgments),
+        ops_dir=None,
+        detail={
+            "repo_name": evidence.repo_name,
+            "judgments_count": len(judgments),
+            "bucket_a_count": len(bucket_a),
+            "bucket_b_count": len(bucket_b),
+            "bucket_c_lanes": len(bucket_c),
+            "erosion_count": len(erosion_summaries),
+            "include_non_rule_docs": bool(include_non_rule_docs),
+        },
+    )
+    return result
 
 
 def _compute_exorcism_score(
@@ -283,6 +314,33 @@ def evaluate_evidence_with_intelligence(
             "jev_failed_count": 0,
             "jev_coverage_ratio": None,
         }
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.classifier",
+            action="evaluate_evidence_with_intelligence",
+            consumer_id="exorcist.intelligence_assessment_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.classifier:evaluate_evidence_with_intelligence"
+            ),
+            before=(
+                f"mode={mode},repo={evidence.repo_name},"
+                f"docs={len(evidence.instruction_docs)}"
+            ),
+            after=f"mode={mode},judgments=0,score=None",
+            receipt_id=f"{evidence.repo_name}:eval:{mode}:0",
+            effective=False,
+            ops_dir=None,
+            detail={
+                "repo_name": evidence.repo_name,
+                "evaluation_mode": mode,
+                "total_judgments": 0,
+                "bucket_a_count": 0,
+                "bucket_b_count": 0,
+                "bucket_c_lanes": 0,
+                "exorcism_score": None,
+                "jev_total_outage": False,
+                "jev_partial_failure": False,
+            },
+        )
         return ExorcismAssessment(
             schema_version=SCHEMA_VERSION,
             repo_root=evidence.repo_root,
@@ -336,6 +394,42 @@ def evaluate_evidence_with_intelligence(
         "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
         "jev_aborted_reason": jev_aborted_reason,
     }
+
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.classifier",
+        action="evaluate_evidence_with_intelligence",
+        consumer_id="exorcist.intelligence_assessment_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.classifier:evaluate_evidence_with_intelligence"
+        ),
+        before=(
+            f"mode={mode},repo={evidence.repo_name},"
+            f"docs={len(evidence.instruction_docs)}"
+        ),
+        after=(
+            f"mode={mode},judgments={len(judgments_list)},"
+            f"bucket_a={len(bucket_a)},bucket_b={len(bucket_b)},"
+            f"bucket_c={len(bucket_c)},score={score},outage={jev_total_outage}"
+        ),
+        receipt_id=f"{evidence.repo_name}:eval:{mode}:{len(judgments_list)}",
+        effective=not jev_total_outage,
+        ops_dir=None,
+        detail={
+            "repo_name": evidence.repo_name,
+            "evaluation_mode": mode,
+            "total_judgments": len(judgments_list),
+            "bucket_a_count": len(bucket_a),
+            "bucket_b_count": len(bucket_b),
+            "bucket_c_lanes": len(bucket_c),
+            "exorcism_score": score,
+            "jev_total_outage": jev_total_outage,
+            "jev_partial_failure": jev_partial_failure,
+            "jev_total_targets": jev_total_targets,
+            "jev_ok_count": jev_ok_count,
+            "jev_failed_count": jev_failed_count,
+            "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
+        },
+    )
 
     return ExorcismAssessment(
         schema_version=SCHEMA_VERSION,

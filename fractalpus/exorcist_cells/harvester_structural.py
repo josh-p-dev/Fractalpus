@@ -47,6 +47,7 @@ from .models import (
     _facade_attr,
     _is_test_path,
     _utc_now_iso,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -664,7 +665,7 @@ def harvest_repo_evidence(
         "unparseable_py_files": unparseable_py,
     }
 
-    return EvidencePacket(
+    packet = EvidencePacket(
         schema_version=SCHEMA_VERSION,
         repo_root=str(root),
         repo_name=root.name,
@@ -675,3 +676,36 @@ def harvest_repo_evidence(
         council_review_packets=council_packets,
         stats=stats,
     )
+    structural_fact_count = (
+        len(structural.not_implemented_raises)
+        + len(structural.empty_bodies)
+        + len(structural.silent_except_blocks)
+        + len(structural.hardcoded_numeric_constants)
+        + len(structural.stub_like_return_dicts)
+        + len(structural.silent_clamping_patterns)
+        + len(structural.unreferenced_modules)
+    )
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.harvester_structural",
+        action="harvest_repo_evidence",
+        consumer_id="exorcist.assessment_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.harvester_structural:harvest_repo_evidence"
+        ),
+        before=f"repo:{root.name}:evidence=unharvested",
+        after=(
+            f"repo:{root.name}:docs={len(instruction_docs)},"
+            f"structural_facts={structural_fact_count},"
+            f"council_packets={len(council_packets)}"
+        ),
+        receipt_id=f"evidence_packet:{root.name}:{packet.harvested_utc}",
+        effective=True,
+        detail={
+            "scanned_file_count": len(files),
+            "instruction_doc_count": len(instruction_docs),
+            "structural_fact_count": structural_fact_count,
+            "council_packet_count": len(council_packets),
+            "is_git_repo": git_arch.is_git_repo,
+        },
+    )
+    return packet

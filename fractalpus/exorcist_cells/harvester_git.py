@@ -18,6 +18,7 @@ from .models import (
     _CODE_EXTENSIONS,
     _TODO_TAG_RE,
     _facade_attr,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -158,6 +159,23 @@ def _harvest_git_archaeology(
             is_git_repo = False
 
     if not is_git_repo:
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.harvester_git",
+            action="harvest_git_archaeology",
+            consumer_id="exorcist.evidence_packet_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.harvester_git:_harvest_git_archaeology"
+            ),
+            before=f"repo:{repo_root.name}:git_archaeology=unharvested",
+            after=f"repo:{repo_root.name}:is_git_repo=False,todos={len(todo_comments)}",
+            receipt_id=f"git_archaeology:{repo_root.name}:non_git",
+            effective=False,
+            detail={
+                "is_git_repo": False,
+                "todo_count": len(todo_comments),
+                "error_count": len(errors),
+            },
+        )
         return GitArchaeology(
             is_git_repo=False,
             earliest_commits=(),
@@ -241,6 +259,33 @@ def _harvest_git_archaeology(
     elif refs_err:
         errors.append(f"git_branches: {refs_err}")
 
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.harvester_git",
+        action="harvest_git_archaeology",
+        consumer_id="exorcist.evidence_packet_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.harvester_git:_harvest_git_archaeology"
+        ),
+        before=f"repo:{repo_root.name}:git_archaeology=unharvested",
+        after=(
+            f"repo:{repo_root.name}:is_git_repo=True,"
+            f"earliest={len(earliest_commits)},recent={len(recent_commits)},"
+            f"branches={len(abandoned)},todos={len(todo_comments)}"
+        ),
+        receipt_id=(
+            f"git_archaeology:{repo_root.name}:"
+            f"earliest={len(earliest_commits)}:recent={len(recent_commits)}"
+        ),
+        effective=True,
+        detail={
+            "is_git_repo": True,
+            "earliest_count": len(earliest_commits),
+            "recent_count": len(recent_commits),
+            "abandoned_branch_count": len(abandoned),
+            "todo_count": len(todo_comments),
+            "error_count": len(errors),
+        },
+    )
     return GitArchaeology(
         is_git_repo=True,
         earliest_commits=earliest_commits,

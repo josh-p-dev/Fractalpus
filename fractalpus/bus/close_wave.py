@@ -246,6 +246,24 @@ def run_post_wave_consolidation(
             budget_seconds=resolved_budget,
             dry_run=resolved_dry_run,
         )
+        if (
+            not resolved_dry_run
+            and resolved_ops is not None
+            and pathlib.Path(resolved_ops).is_dir()
+        ):
+            try:
+                from fractalpus.bus_cells.s2_trace_distill_cell import (
+                    run_s2_trace_distillation_closeout,
+                )
+
+                distill_res = run_s2_trace_distillation_closeout(
+                    resolved_repo,
+                    ops_dir=resolved_ops,
+                )
+                if isinstance(result, dict):
+                    result["s2_trace_distill"] = distill_res
+            except Exception:
+                pass
         is_eff = (
             isinstance(result, dict)
             and not resolved_dry_run

@@ -38,6 +38,7 @@ __all__ = [
     "get_smartscript_health",
     "strip_quoted_message_args",
     "evaluate_shell_command",
+    "suggest_smartscript_for_command",
     "INTERCEPTION_RULES",
 ]
 
@@ -1180,3 +1181,87 @@ def evaluate_shell_command(
             bypass_reason=f"internal_error:{type(exc).__name__}",
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
+
+
+def _list_healthy_smartscript_ids(ops_dir: Path | None) -> list[str]:
+    if ops_dir is None:
+        return []
+    index_path = ops_dir / "smartscripts" / "capability_index.json"
+    ok_idx, idx_data = _DEFAULT_HEALTH_CACHE._read_json_cached(index_path)
+    if not ok_idx or not isinstance(idx_data, dict):
+        return []
+    skills = idx_data.get("skills")
+    if not isinstance(skills, list):
+        return []
+    healthy: list[str] = []
+    for item in skills:
+        if isinstance(item, dict) and isinstance(item.get("skill_id"), str):
+            sid = item["skill_id"]
+            if _DEFAULT_HEALTH_CACHE.get_health(sid, ops_dir).is_healthy:
+                healthy.append(sid)
+    return healthy
+
+
+def suggest_smartscript_for_command(
+    command: str,
+    *,
+    ws_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+    semantic_matcher: Callable[[str, list[str]], Mapping[str, Any] | None] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Suggest a healthy SmartScript for ``command``: S0 exact (<1ms) first, then optional semantic hook."""
+    t0 = time.perf_counter()
+    decision = evaluate_shell_command(
+        command,
+        ws_root=ws_root,
+        ops_dir=ops_dir,
+        mode="advisory",
+        env=env,
+        write_ledger=False,
+    )
+    if decision.matched and decision.bypass_reason is None and decision.target_id:
+        return {
+            "matched": True,
+            "match_tier": "s0_exact",
+            "rule_id": decision.rule_id,
+            "target_id": decision.target_id,
+            "replacement_command": decision.replacement_command,
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    if semantic_matcher is not None and isinstance(command, str) and command.strip():
+        _, ops_path = _resolve_paths(ws_root, ops_dir)
+        healthy_ids = _list_healthy_smartscript_ids(ops_path)
+        if healthy_ids:
+            try:
+                sem = semantic_matcher(command, healthy_ids)
+            except Exception:
+                sem = None
+            if isinstance(sem, Mapping):
+                skill_id = sem.get("skill_id") or sem.get("target_id")
+                if isinstance(skill_id, str) and skill_id in healthy_ids:
+                    replacement = (
+                        str(sem["replacement_command"])
+                        if isinstance(sem.get("replacement_command"), str)
+                        and sem["replacement_command"].strip()
+                        else f"fractalpus smartscripts run {skill_id} --input repo_root=."
+                    )
+                    return {
+                        "matched": True,
+                        "match_tier": "s2_semantic",
+                        "rule_id": None,
+                        "target_id": skill_id,
+                        "replacement_command": replacement,
+                        "confidence": sem.get("confidence"),
+                        "latency_ms": (time.perf_counter() - t0) * 1000.0,
+                    }
+
+    return {
+        "matched": False,
+        "match_tier": "none",
+        "rule_id": None,
+        "target_id": None,
+        "replacement_command": None,
+        "latency_ms": (time.perf_counter() - t0) * 1000.0,
+    }

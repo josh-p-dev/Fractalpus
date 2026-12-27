@@ -1,8 +1,9 @@
-"""Static cell wiring and re-export surface for Procedural Cerebellum compiler cells."""
+"""Static + dynamic importlib cell wiring and re-export surface for Procedural Cerebellum compiler cells."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import importlib
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from . import (
     safety_motifs,
 )
 
-_CELL_MODULES = (
+_STATIC_CELL_MODULES = (
     auto_compiler,
     constants,
     dag_runner,
@@ -38,9 +39,23 @@ _EXPORTS: list[str] = []
 _EXPORTED_SET: set[str] = set()
 
 
-def _export_cell_modules() -> None:
+def _discover_and_export() -> None:
+    pkg_dir = Path(__file__).parent
     target_globals: dict[str, Any] = globals()
-    for mod in _CELL_MODULES:
+    seen_stems: set[str] = set()
+    ordered_modules: list[Any] = []
+    for mod in _STATIC_CELL_MODULES:
+        stem = mod.__name__.rsplit(".", 1)[-1]
+        seen_stems.add(stem)
+        ordered_modules.append(mod)
+    for path in sorted(pkg_dir.glob("*.py")):
+        stem = path.stem
+        if stem.startswith("_") or stem in seen_stems:
+            continue
+        seen_stems.add(stem)
+        ordered_modules.append(importlib.import_module(f"{__name__}.{stem}"))
+
+    for mod in ordered_modules:
         mod_all = getattr(mod, "__all__", None)
         names = (
             list(mod_all)
@@ -54,7 +69,7 @@ def _export_cell_modules() -> None:
                 _EXPORTS.append(name)
 
 
-_export_cell_modules()
+_discover_and_export()
 
 
 def distill_and_verify_trajectories(

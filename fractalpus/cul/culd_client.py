@@ -76,6 +76,62 @@ def _is_loopback_host(host: str) -> bool:
     return addr.is_loopback
 
 
+def _emit_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Any = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.culd_client"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class CuldError(CulError):
     """Raised on ``culd`` protocol errors, unexpected replies, or EOF."""
 
@@ -155,46 +211,71 @@ class CuldClient:
         """Open the persistent TCP or Windows Named Pipe connection if not already connected."""
         if self.connected:
             return self
-        if self.pipe_path is not None:
-            if sys.platform != "win32":
-                raise CuldError(
-                    _redact_user_paths(
-                        f"Windows named pipe transport is unsupported on {sys.platform!r}: "
-                        f"{self.pipe_path!r}"
+        transport = "pipe" if self.pipe_path is not None else "tcp"
+        try:
+            if self.pipe_path is not None:
+                if sys.platform != "win32":
+                    raise CuldError(
+                        _redact_user_paths(
+                            f"Windows named pipe transport is unsupported on {sys.platform!r}: "
+                            f"{self.pipe_path!r}"
+                        )
                     )
-                )
-            try:
-                pipe = open(self.pipe_path, "r+b", buffering=0)
-            except OSError as exc:
-                raise CuldError(
-                    _redact_user_paths(f"failed to open named pipe {self.pipe_path!r}: {exc}")
-                ) from exc
-            self._pipe = pipe
-            return self
-
-        if not _is_loopback_host(self.host):
-            raise CuldError(
-                _redact_user_paths(
-                    f"refusing non-loopback TCP host {self.host!r}; culd requires loopback or Windows named pipe"
-                )
+                try:
+                    pipe = open(self.pipe_path, "r+b", buffering=0)
+                except OSError as exc:
+                    raise CuldError(
+                        _redact_user_paths(f"failed to open named pipe {self.pipe_path!r}: {exc}")
+                    ) from exc
+                self._pipe = pipe
+            else:
+                if not _is_loopback_host(self.host):
+                    raise CuldError(
+                        _redact_user_paths(
+                            f"refusing non-loopback TCP host {self.host!r}; culd requires loopback or Windows named pipe"
+                        )
+                    )
+                try:
+                    sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+                except OSError as exc:
+                    raise CuldError(
+                        _redact_user_paths(f"failed to connect to {self.host}:{self.port}: {exc}")
+                    ) from exc
+                try:
+                    sock.settimeout(self.timeout)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    reader = sock.makefile("r", encoding="utf-8", newline="\n")
+                except OSError as exc:
+                    sock.close()
+                    raise CuldError(
+                        _redact_user_paths(
+                            f"failed to initialize socket to {self.host}:{self.port}: {exc}"
+                        )
+                    ) from exc
+                self._sock = sock
+                self._reader = reader
+        except CuldError:
+            _emit_decision_effect(
+                action="connect",
+                consumer_id="cul.culd_connection_consumer",
+                activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.connect",
+                before="disconnected",
+                after=f"connect_failed:{transport}",
+                receipt_id=f"culd_conn_err:{transport}",
+                effective=False,
+                crashed=True,
             )
-        try:
-            sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        except OSError as exc:
-            raise CuldError(
-                _redact_user_paths(f"failed to connect to {self.host}:{self.port}: {exc}")
-            ) from exc
-        try:
-            sock.settimeout(self.timeout)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            reader = sock.makefile("r", encoding="utf-8", newline="\n")
-        except OSError as exc:
-            sock.close()
-            raise CuldError(
-                _redact_user_paths(f"failed to initialize socket to {self.host}:{self.port}: {exc}")
-            ) from exc
-        self._sock = sock
-        self._reader = reader
+            raise
+        _emit_decision_effect(
+            action="connect",
+            consumer_id="cul.culd_connection_consumer",
+            activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.connect",
+            before="disconnected",
+            after=f"connected:{transport}",
+            receipt_id=f"culd_conn:{transport}",
+            effective=True,
+            crashed=False,
+        )
         return self
 
     def close(self) -> None:
@@ -257,11 +338,35 @@ class CuldClient:
         ``ERR ...`` responses, or socket/IO errors (and closes the broken
         transport so a subsequent call can reconnect cleanly).
         """
-        payload = f"{cmd.strip()}\n".encode("utf-8")
-        line = self._roundtrip_line(payload, cmd)
-        reply = line.strip()
-        if reply.startswith("ERR"):
-            raise CuldError(_redact_user_paths(reply))
+        verb = (cmd.strip().split() or ["EMPTY"])[0].upper()
+        try:
+            payload = f"{cmd.strip()}\n".encode("utf-8")
+            line = self._roundtrip_line(payload, cmd)
+            reply = line.strip()
+            if reply.startswith("ERR"):
+                raise CuldError(_redact_user_paths(reply))
+        except CuldError:
+            _emit_decision_effect(
+                action="send_command",
+                consumer_id="cul.culd_command_consumer",
+                activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.send_command",
+                before=f"cmd:{verb}",
+                after=f"cmd_error:{verb}",
+                receipt_id=f"culd_cmd_err:{verb}",
+                effective=False,
+                crashed=True,
+            )
+            raise
+        _emit_decision_effect(
+            action="send_command",
+            consumer_id="cul.culd_command_consumer",
+            activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.send_command",
+            before=f"cmd:{verb}",
+            after=f"reply_ok:{verb}",
+            receipt_id=f"culd_cmd:{verb}",
+            effective=True,
+            crashed=False,
+        )
         return reply
 
     def send_json_rpc(
@@ -299,47 +404,74 @@ class CuldClient:
             "params": dict(params) if params is not None else {},
         }
         payload = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
-        line = self._roundtrip_line(payload, resolved_op)
         try:
-            reply = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise CuldError(
-                _redact_user_paths(f"malformed JSON reply for {resolved_op!r}: {exc}")
-            ) from exc
+            line = self._roundtrip_line(payload, resolved_op)
+            try:
+                reply = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise CuldError(
+                    _redact_user_paths(f"malformed JSON reply for {resolved_op!r}: {exc}")
+                ) from exc
 
-        if not isinstance(reply, dict):
-            raise CuldError(
-                _redact_user_paths(
-                    f"expected JSON object reply for {resolved_op!r}, got {type(reply).__name__}"
-                )
-            )
-        if "v" in reply:
-            if (
-                isinstance(reply["v"], bool)
-                or not isinstance(reply["v"], int)
-                or reply["v"] != CULD_RPC_VERSION
-            ):
+            if not isinstance(reply, dict):
                 raise CuldError(
                     _redact_user_paths(
-                        f"unsupported RPC version in reply for {resolved_op!r}: "
-                        f"expected {CULD_RPC_VERSION}, got {reply['v']!r}"
+                        f"expected JSON object reply for {resolved_op!r}, got {type(reply).__name__}"
                     )
                 )
-        if "id" in reply and reply["id"] != req_id:
-            raise CuldError(
-                _redact_user_paths(
-                    f"mismatched reply id for {resolved_op!r}: expected {req_id!r}, got {reply['id']!r}"
+            if "v" in reply:
+                if (
+                    isinstance(reply["v"], bool)
+                    or not isinstance(reply["v"], int)
+                    or reply["v"] != CULD_RPC_VERSION
+                ):
+                    raise CuldError(
+                        _redact_user_paths(
+                            f"unsupported RPC version in reply for {resolved_op!r}: "
+                            f"expected {CULD_RPC_VERSION}, got {reply['v']!r}"
+                        )
+                    )
+            if "id" in reply and reply["id"] != req_id:
+                raise CuldError(
+                    _redact_user_paths(
+                        f"mismatched reply id for {resolved_op!r}: expected {req_id!r}, got {reply['id']!r}"
+                    )
                 )
+            if reply.get("ok") is False:
+                err_text = _redact_user_paths(
+                    str(
+                        reply.get("error")
+                        if reply.get("error") is not None
+                        else "RPC request failed"
+                    )
+                )
+                raise CuldError(_redact_user_paths(f"RPC error for {resolved_op!r}: {err_text}"))
+            if "error" in reply and reply["error"] is not None:
+                raise CuldError(
+                    _redact_user_paths(f"RPC error for {resolved_op!r}: {reply['error']!r}")
+                )
+        except CuldError:
+            _emit_decision_effect(
+                action="send_json_rpc",
+                consumer_id="cul.culd_rpc_consumer",
+                activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.send_json_rpc",
+                before=f"rpc:{resolved_op}",
+                after=f"rpc_error:{resolved_op}",
+                receipt_id=f"culd_rpc_err:{resolved_op}:{req_id}",
+                effective=False,
+                crashed=True,
             )
-        if reply.get("ok") is False:
-            err_text = _redact_user_paths(
-                str(reply.get("error") if reply.get("error") is not None else "RPC request failed")
-            )
-            raise CuldError(_redact_user_paths(f"RPC error for {resolved_op!r}: {err_text}"))
-        if "error" in reply and reply["error"] is not None:
-            raise CuldError(
-                _redact_user_paths(f"RPC error for {resolved_op!r}: {reply['error']!r}")
-            )
+            raise
+        _emit_decision_effect(
+            action="send_json_rpc",
+            consumer_id="cul.culd_rpc_consumer",
+            activation_mechanism="fractalpus/cul/culd_client.py:CuldClient.send_json_rpc",
+            before=f"rpc:{resolved_op}",
+            after=f"rpc_ok:{resolved_op}",
+            receipt_id=f"culd_rpc:{resolved_op}:{req_id}",
+            effective=True,
+            crashed=False,
+        )
         return reply
 
     def call_v1(

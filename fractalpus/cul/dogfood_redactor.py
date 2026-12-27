@@ -18,6 +18,64 @@ from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION = "ghost_hands.public_issue_redaction.v1"
 
+_ORGAN_ID = "fractalpus.cul.dogfood_redactor"
+_FILER_CONSUMER_ID = "fractalpus.cul.defect_board_filer"
+_EMITTER_CONSUMER_ID = "fractalpus.cul.defect_emitter"
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 PERMITTED_PUBLIC_FIELDS: frozenset[str] = frozenset(
     {
         "defect_class",
@@ -256,7 +314,18 @@ def strip_forbidden_keys(
         return obj
 
     result = _walk(payload, "")
-    return result if isinstance(result, dict) else {}, dropped
+    cleaned = result if isinstance(result, dict) else {}
+    _emit_organ_decision_effect(
+        action="strip_forbidden_keys",
+        consumer_id=_EMITTER_CONSUMER_ID,
+        activation_mechanism="fractalpus.cul.dogfood_redactor:strip_forbidden_keys",
+        before=f"keys={len(payload)}",
+        after=f"dropped={len(dropped)}",
+        receipt_id=f"strip:{len(dropped)}",
+        effective=bool(dropped),
+        detail={"dropped_count": len(dropped)},
+    )
+    return cleaned, dropped
 
 
 def _collect_identity_tokens(
@@ -388,7 +457,18 @@ def scrub_text(
     # 14. Emails
     _sub("email", _EMAIL_RE, "<redacted_email>")
 
-    return out, sorted(set(applied))
+    rules_applied = sorted(set(applied))
+    _emit_organ_decision_effect(
+        action="scrub_text",
+        consumer_id=_EMITTER_CONSUMER_ID,
+        activation_mechanism="fractalpus.cul.dogfood_redactor:scrub_text",
+        before=f"len={len(text)}",
+        after=f"len={len(out)},rules={len(rules_applied)}",
+        receipt_id=f"scrub:{len(rules_applied)}",
+        effective=bool(rules_applied),
+        detail={"rules_count": len(rules_applied)},
+    )
+    return out, rules_applied
 
 
 def scan_for_leaks(
@@ -467,7 +547,18 @@ def scan_for_leaks(
         if re.search(rf"(?<![<\w]){re.escape(host)}(?![>\w])", text, re.IGNORECASE):
             hits.add("identity_hostname")
 
-    return sorted(hits)
+    sorted_hits = sorted(hits)
+    _emit_organ_decision_effect(
+        action="scan_for_leaks",
+        consumer_id=_FILER_CONSUMER_ID,
+        activation_mechanism="fractalpus.cul.dogfood_redactor:scan_for_leaks",
+        before=f"len={len(text)}",
+        after=f"hits={len(sorted_hits)}",
+        receipt_id=f"leak_scan:{len(sorted_hits)}",
+        effective=bool(sorted_hits),
+        detail={"hits_count": len(sorted_hits)},
+    )
+    return sorted_hits
 
 
 def run_public_hygiene_scan(
@@ -626,6 +717,22 @@ def sanitize_public_issue_payload(
     # 7. Deterministic SHA-256 over rendered title and body.
     combined = redacted_title + "\n---\n" + redacted_body
     payload_sha256 = hashlib.sha256(combined.encode("utf-8")).hexdigest()
+
+    _emit_organ_decision_effect(
+        action="sanitize_public_issue_payload",
+        consumer_id=_FILER_CONSUMER_ID,
+        activation_mechanism="fractalpus.cul.dogfood_redactor:sanitize_public_issue_payload",
+        before=f"fields={len(payload)}",
+        after=f"ok={ok},redactions={len(redactions)},dropped={len(dropped_keys)},blocked={len(blocked_hits)}",
+        receipt_id=payload_sha256[:16],
+        effective=True,
+        detail={
+            "ok": ok,
+            "redactions_count": len(redactions),
+            "dropped_count": len(dropped_keys),
+            "blocked_count": len(blocked_hits),
+        },
+    )
 
     return RedactionResult(
         ok=ok,

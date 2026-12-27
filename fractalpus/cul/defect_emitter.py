@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.cul.defect_board_filer import labels_for_severity
 from fractalpus.cul.defect_ticket import VALID_RECEIPT_KINDS, VALID_SEVERITIES
 from fractalpus.cul.dogfood_redactor import (
     compute_defect_fingerprint,
@@ -31,6 +32,61 @@ _SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.defect_emitter"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _fingerprint_for_record(record: Mapping[str, Any]) -> str:
@@ -94,6 +150,7 @@ def build_dogfood_defect_record(
     )
     first_seen = first_seen_utc if first_seen_utc else _utc_now_iso()
     last_seen = last_seen_utc if last_seen_utc else first_seen
+    effective_labels = list(labels) if labels else labels_for_severity(sev)
 
     raw: dict[str, Any] = {
         "fingerprint": fp,
@@ -116,7 +173,7 @@ def build_dogfood_defect_record(
         "summary": summary,
         "observed_evidence": observed_evidence,
         "workaround": workaround,
-        "labels": list(labels),
+        "labels": effective_labels,
         "epic": int(epic),
         "first_seen_utc": first_seen,
         "last_seen_utc": last_seen,
@@ -127,6 +184,17 @@ def build_dogfood_defect_record(
             raw[key] = value
 
     cleaned, _dropped = strip_forbidden_keys(raw)
+    _emit_organ_decision_effect(
+        action="build_dogfood_defect_record",
+        consumer_id="fractalpus.cul.defect_board_filer.triage_and_file_defect",
+        activation_mechanism="fractalpus.cul.defect_emitter:build_dogfood_defect_record",
+        before="raw_defect_args",
+        after=f"record:{sev}:{fp[:16]}",
+        receipt_id=fp[:16],
+        effective=True,
+        ops_dir=None,
+        detail={"severity": sev, "label_count": len(effective_labels)},
+    )
     return cleaned
 
 
@@ -140,6 +208,17 @@ def append_defect_jsonl(path: Path, record: Mapping[str, Any]) -> None:
         fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
+    _emit_organ_decision_effect(
+        action="append_defect_jsonl",
+        consumer_id="fractalpus.cul.defect_emitter.load_defects_jsonl",
+        activation_mechanism="fractalpus.cul.defect_emitter:append_defect_jsonl",
+        before="unpersisted_record",
+        after=f"appended:{target.name}",
+        receipt_id=str(cleaned.get("fingerprint_16") or cleaned.get("fingerprint") or target.name)[:16],
+        effective=True,
+        ops_dir=None,
+        detail={"filename": target.name},
+    )
 
 
 def load_defects_jsonl(paths: Sequence[Path]) -> list[dict[str, Any]]:
@@ -171,6 +250,17 @@ def load_defects_jsonl(paths: Sequence[Path]) -> list[dict[str, Any]]:
                         RuntimeWarning,
                         stacklevel=2,
                     )
+    _emit_organ_decision_effect(
+        action="load_defects_jsonl",
+        consumer_id="fractalpus.cul.defect_emitter.deduplicate_defects",
+        activation_mechanism="fractalpus.cul.defect_emitter:load_defects_jsonl",
+        before=f"paths:{len(paths)}",
+        after=f"loaded:{len(records)}",
+        receipt_id=f"load:{len(records)}",
+        effective=bool(records),
+        ops_dir=None,
+        detail={"path_count": len(paths), "record_count": len(records)},
+    )
     return records
 
 
@@ -216,7 +306,19 @@ def deduplicate_defects(records: Sequence[Mapping[str, Any]]) -> list[dict[str, 
             if not cur_last or str(last_seen) > str(cur_last):
                 cur["last_seen_utc"] = last_seen
 
-    return sorted(
+    deduped = sorted(
         merged.values(),
         key=lambda r: (_SEVERITY_RANK.get(str(r.get("severity", "P3")), 99), str(r["fingerprint"])),
     )
+    _emit_organ_decision_effect(
+        action="deduplicate_defects",
+        consumer_id="fractalpus.cul.defect_board_filer.triage_and_file_defect",
+        activation_mechanism="fractalpus.cul.defect_emitter:deduplicate_defects",
+        before=f"records:{len(records)}",
+        after=f"unique:{len(deduped)}",
+        receipt_id=f"dedup:{len(records)}->{len(deduped)}",
+        effective=bool(deduped),
+        ops_dir=None,
+        detail={"input_count": len(records), "unique_count": len(deduped)},
+    )
+    return deduped

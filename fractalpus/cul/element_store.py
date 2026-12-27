@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sqlite3
@@ -46,6 +47,63 @@ _KV_TOKEN_RE = re.compile(
 )
 
 _T = TypeVar("_T")
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    latency_ms: float = 0.0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.element_store"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            latency_ms=float(latency_ms),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _collapse_norm(value: Any) -> str:
@@ -620,7 +678,19 @@ class ElementStore:
             record, _ = _row_to_record(row)
             return record
 
-        return self._run_write(_op)
+        t0 = time.perf_counter()
+        record = self._run_write(_op)
+        _emit_organ_decision_effect(
+            action="upsert",
+            consumer_id="cul.element_store.tier0_cache_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:upsert",
+            before="element_unindexed",
+            after=f"upserted:{record.element_key}",
+            receipt_id=f"upsert:{record.id or record.element_key}",
+            effective=True,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return record
 
     def search(
         self,
@@ -675,44 +745,54 @@ class ElementStore:
             LIMIT ?
         """
 
+        t0 = time.perf_counter()
+
         def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(sql, params).fetchall()
 
         rows = self._run_read(_op)
-        if not rows:
-            return []
-
-        # Negate SQLite bm25() output so higher bm25_score indicates a stronger match.
-        scores = [max(0.0, -float(row["raw_bm25"])) for row in rows]
-        s1 = scores[0]
-        if len(scores) == 1:
-            top_gap = 1.0 if s1 > 0.0 else 0.0
-        else:
-            s2 = scores[1]
-            top_gap = max(0.0, min(1.0, (s1 - s2) / s1)) if s1 > 0.0 else 0.0
-        top_clarity = math.sqrt(top_gap)
-
         hits: list[ElementSearchHit] = []
-        for idx, row in enumerate(rows[:limit]):
-            record, bbox_valid = _row_to_record(row, viewport_hash=viewport_hash)
-            if idx == 0:
-                gap_top2 = top_gap
-                clarity_score = top_clarity
-                confidence = top_clarity
+        if rows:
+            # Negate SQLite bm25() output so higher bm25_score indicates a stronger match.
+            scores = [max(0.0, -float(row["raw_bm25"])) for row in rows]
+            s1 = scores[0]
+            if len(scores) == 1:
+                top_gap = 1.0 if s1 > 0.0 else 0.0
             else:
-                gap_top2 = 0.0
-                clarity_score = 0.0
-                confidence = 0.0
-            hits.append(
-                ElementSearchHit(
-                    record=record,
-                    bm25_score=scores[idx],
-                    gap_top2=gap_top2,
-                    clarity_score=clarity_score,
-                    confidence=confidence,
-                    bbox_valid=bbox_valid,
+                s2 = scores[1]
+                top_gap = max(0.0, min(1.0, (s1 - s2) / s1)) if s1 > 0.0 else 0.0
+            top_clarity = math.sqrt(top_gap)
+
+            for idx, row in enumerate(rows[:limit]):
+                record, bbox_valid = _row_to_record(row, viewport_hash=viewport_hash)
+                if idx == 0:
+                    gap_top2 = top_gap
+                    clarity_score = top_clarity
+                    confidence = top_clarity
+                else:
+                    gap_top2 = 0.0
+                    clarity_score = 0.0
+                    confidence = 0.0
+                hits.append(
+                    ElementSearchHit(
+                        record=record,
+                        bm25_score=scores[idx],
+                        gap_top2=gap_top2,
+                        clarity_score=clarity_score,
+                        confidence=confidence,
+                        bbox_valid=bbox_valid,
+                    )
                 )
-            )
+        _emit_organ_decision_effect(
+            action="search",
+            consumer_id="cul.grounding_cascade.element_search_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:search",
+            before="query_unmatched",
+            after=f"hits:{len(hits)}",
+            receipt_id=f"search:{len(hits)}",
+            effective=bool(hits),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
         return hits
 
     def lookup_tier0(
@@ -725,6 +805,7 @@ class ElementStore:
         min_confidence: float = 0.80,
     ) -> ElementSearchHit | None:
         """Return a high-confidence, viewport-valid Tier-0 hit or None."""
+        t0 = time.perf_counter()
         hits = self.search(
             query,
             app_origin=app_origin,
@@ -733,18 +814,28 @@ class ElementStore:
             limit=2,
             include_demoted=False,
         )
-        if not hits:
-            return None
-        top = hits[0]
-        if (
-            not top.record.demoted
-            and top.record.fail_count < self.max_fail_count
-            and top.record.viewport_hash == viewport_hash
-            and top.bbox_valid
-            and top.confidence >= min_confidence
-        ):
-            return top
-        return None
+        top: ElementSearchHit | None = None
+        if hits:
+            candidate = hits[0]
+            if (
+                not candidate.record.demoted
+                and candidate.record.fail_count < self.max_fail_count
+                and candidate.record.viewport_hash == viewport_hash
+                and candidate.bbox_valid
+                and candidate.confidence >= min_confidence
+            ):
+                top = candidate
+        _emit_organ_decision_effect(
+            action="lookup_tier0",
+            consumer_id="cul.grounding_cascade.tier0_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:lookup_tier0",
+            before="tier0_miss",
+            after="tier0_hit" if top is not None else "tier0_miss",
+            receipt_id=f"tier0:{top.record.element_key if top is not None else 'miss'}",
+            effective=top is not None,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return top
 
     def get(
         self,
@@ -785,8 +876,8 @@ class ElementStore:
     ) -> int:
         """Increment fail_count and demote once max_fail_count is reached."""
 
-        def _op(conn: sqlite3.Connection) -> int:
-            conn.execute(
+        def _op(conn: sqlite3.Connection) -> tuple[int, int]:
+            cursor = conn.execute(
                 """
                 UPDATE ui_elements_meta
                 SET
@@ -796,6 +887,9 @@ class ElementStore:
                 """,
                 (self.max_fail_count, app_origin, route_pattern, element_key),
             )
+            updated = max(0, int(cursor.rowcount or 0))
+            if updated <= 0:
+                return (0, 0)
             row = conn.execute(
                 """
                 SELECT fail_count
@@ -804,9 +898,27 @@ class ElementStore:
                 """,
                 (app_origin, route_pattern, element_key),
             ).fetchone()
-            return int(row["fail_count"]) if row is not None else 0
+            return (updated, int(row["fail_count"]) if row is not None else 0)
 
-        return self._run_write(_op)
+        t0 = time.perf_counter()
+        updated, count = self._run_write(_op)
+        effective = updated > 0
+        _emit_organ_decision_effect(
+            action="record_failure",
+            consumer_id="cul.element_store.demotion_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:record_failure",
+            before="fail_unrecorded",
+            after=f"fail_count:{count}" if effective else "updated:0",
+            receipt_id=f"fail:{element_key}:{count}" if effective else f"fail:{element_key}:not_found",
+            effective=effective,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            detail={
+                "updated": updated,
+                "status": "updated" if effective else "not_found",
+                "fail_count": count,
+            },
+        )
+        return count
 
     def record_success(
         self,
@@ -840,7 +952,19 @@ class ElementStore:
             ).fetchone()
             return int(row["use_count"]) if row is not None else 0
 
-        return self._run_write(_op)
+        t0 = time.perf_counter()
+        use_count = self._run_write(_op)
+        _emit_organ_decision_effect(
+            action="record_success",
+            consumer_id="cul.element_store.confidence_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:record_success",
+            before="use_unrecorded",
+            after=f"use_count:{use_count}",
+            receipt_id=f"success:{element_key}:{use_count}",
+            effective=use_count > 0,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return use_count
 
     def lookup_shared_anchor(
         self,
@@ -862,6 +986,7 @@ class ElementStore:
         if limit <= 0:
             return []
 
+        t0 = time.perf_counter()
         ts = time.time() if now is None else float(now)
         target_fp = (semantic_fingerprint or "").strip().lower()
         if not target_fp and any(
@@ -985,7 +1110,18 @@ class ElementStore:
             ),
             reverse=True,
         )
-        return anchors[:limit]
+        anchors = anchors[:limit]
+        _emit_organ_decision_effect(
+            action="lookup_shared_anchor",
+            consumer_id="cul.grounding_cascade.cross_app_anchor_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:lookup_shared_anchor",
+            before="anchor_unmatched",
+            after=f"anchors:{len(anchors)}",
+            receipt_id=f"shared_anchor:{len(anchors)}",
+            effective=bool(anchors),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return anchors
 
     def record_shared_reuse(
         self,
@@ -1022,7 +1158,19 @@ class ElementStore:
             ).fetchone()
             return int(row["shared_reuse_count"]) if row is not None else 0
 
-        return self._run_write(_op)
+        t0 = time.perf_counter()
+        reuse_count = self._run_write(_op)
+        _emit_organ_decision_effect(
+            action="record_shared_reuse",
+            consumer_id="cul.element_store.shared_reuse_consumer",
+            activation_mechanism="fractalpus/cul/element_store.py:record_shared_reuse",
+            before="reuse_unrecorded",
+            after=f"shared_reuse_count:{reuse_count}",
+            receipt_id=f"shared_reuse:{element_key}:{reuse_count}",
+            effective=reuse_count > 0,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return reuse_count
 
     def get_decayed_confidence(
         self,

@@ -68,19 +68,30 @@ def _load_pkg_init(pkg_name: str, init_path: pathlib.Path) -> Any:
 def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
     """Bootstrap ``fractalpus.bus`` and ``fractalpus.bus_cells`` with active facade binding."""
     self_mod = sys.modules.get(__name__)
+    canonical_mod = self_mod
+    # Never let a synthetic path-loader alias (e.g. live_probes `_lp_path_*`) clobber
+    # an already-imported canonical org_bus facade binding used by monkeypatching tests.
+    if __name__ not in ("scripts.org_bus", "org_bus", "_fractalpus_org_bus_loaded", "__main__"):
+        this_file = pathlib.Path(__file__).resolve()
+        for alias in ("scripts.org_bus", "org_bus", "_fractalpus_org_bus_loaded"):
+            cand = sys.modules.get(alias)
+            cand_file = getattr(cand, "__file__", None)
+            if cand is not None and cand_file and pathlib.Path(cand_file).resolve() == this_file:
+                canonical_mod = cand
+                break
     bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
     if bus_init.is_file():
         bus_mod = _load_pkg_init("fractalpus.bus", bus_init)
     else:
         import fractalpus.bus as bus_mod  # type: ignore[no-redef]
-    bus_mod.set_org_bus_module(self_mod)
+    bus_mod.set_org_bus_module(canonical_mod)
 
     cells_init = _THIS_DIR.parent / "fractalpus" / "bus_cells" / "__init__.py"
     if cells_init.is_file():
         cells_mod = _load_pkg_init("fractalpus.bus_cells", cells_init)
     else:
         import fractalpus.bus_cells as cells_mod  # type: ignore[no-redef]
-    cells_mod.set_org_bus_module(self_mod)
+    cells_mod.set_org_bus_module(canonical_mod)
     return bus_mod, cells_mod
 
 

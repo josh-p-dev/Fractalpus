@@ -862,8 +862,9 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
             assert row["organ_id"] == "mcp:" + row["detail"]["tool"]
             effective_tools.add(row["detail"]["tool"])
         else:
-            assert row["provenance"]["outcome_label"] == "SOUND"
-            assert row["provenance"]["evidence"]
+            assert row["provenance"] == "live_execution"
+            assert row["detail"]["outcome_label"] == "SOUND"
+            assert row["detail"]["evidence"]
     assert "octopus_quorum_decide" in effective_tools
     assert "octopus_arena_eval" not in effective_tools
     counts = _parse_ledger_stage_counts(tmp_path)

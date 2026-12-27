@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -1300,6 +1300,20 @@ _LEDGER_STATES = (
     "effective",
     "verified",
 )
+PROVENANCE_LIVE: str = "live_execution"
+PROVENANCE_SYNTHETIC: str = "synthetic_test"
+PROVENANCE_UNKNOWN: str = "unknown"
+VALID_PROVENANCES: frozenset[str] = frozenset({PROVENANCE_LIVE, PROVENANCE_SYNTHETIC})
+_NON_LIVE_FLAGS: tuple[str, ...] = ("dry_run", "fixture", "synthetic_test")
+_NON_LIVE_SOURCES: frozenset[str] = frozenset({
+    PROVENANCE_SYNTHETIC,
+    PROVENANCE_UNKNOWN,
+    "dry_run",
+    "fixture",
+    "test",
+    "mock",
+    "stub",
+})
 _LEDGER_TAIL_BYTES = 262_144  # 256 KB tail-bounded read for <50ms lookup
 _LEDGER_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
@@ -1356,6 +1370,80 @@ def _extract_context_tokens(task_context: str | dict[str, Any] | None) -> tuple[
     return set(), ""
 
 
+def _normalize_provenance_and_metadata(
+    provenance: str | Mapping[str, Any] | None = None,
+    *,
+    detail: Mapping[str, Any] | None = None,
+    details: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    promote_legacy_dict_to_live: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Normalize provenance into a canonical string without promoting non-live inputs.
+
+    Preserves non-live provenance values (``"synthetic_test"``, ``"dry_run"``,
+    ``"fixture"``, ``"unknown"``) and non-live flags in mappings so synthetic/test
+    rows never masquerade as ``"live_execution"``. Structured fields from legacy
+    dict ``provenance`` or explicit ``detail`` / ``details`` / ``metadata`` are
+    folded into the returned metadata dict.
+    """
+    merged: dict[str, Any] = {}
+    canonical_prov = PROVENANCE_UNKNOWN
+
+    if isinstance(provenance, Mapping):
+        merged.update(dict(provenance))
+        raw_source = provenance.get("source")
+        if isinstance(raw_source, str) and raw_source.strip():
+            cleaned_src = raw_source.strip()
+            if cleaned_src in VALID_PROVENANCES or cleaned_src.lower() in _NON_LIVE_SOURCES:
+                canonical_prov = cleaned_src
+            elif promote_legacy_dict_to_live:
+                canonical_prov = PROVENANCE_LIVE
+        elif promote_legacy_dict_to_live and provenance:
+            canonical_prov = PROVENANCE_LIVE
+    elif isinstance(provenance, str):
+        cleaned = provenance.strip()
+        if cleaned:
+            canonical_prov = cleaned
+
+    for mapping in (metadata, details, detail):
+        if isinstance(mapping, Mapping):
+            merged.update(dict(mapping))
+
+    for flag in _NON_LIVE_FLAGS:
+        if merged.get(flag):
+            if canonical_prov == PROVENANCE_LIVE or canonical_prov == PROVENANCE_UNKNOWN:
+                canonical_prov = flag
+            break
+
+    return canonical_prov, merged
+
+
+def normalize_ledger_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a capability ledger row (including legacy dict-in-provenance rows) safely."""
+    out = dict(record)
+    raw_prov = out.get("provenance")
+    raw_detail = out.get("detail") if isinstance(out.get("detail"), Mapping) else None
+    raw_details = out.get("details") if isinstance(out.get("details"), Mapping) else None
+    raw_metadata = out.get("metadata") if isinstance(out.get("metadata"), Mapping) else None
+    canonical_prov, merged_meta = _normalize_provenance_and_metadata(
+        raw_prov if isinstance(raw_prov, (str, Mapping)) else None,
+        detail=raw_detail,
+        details=raw_details,
+        metadata=raw_metadata,
+        promote_legacy_dict_to_live=False,
+    )
+    out["provenance"] = canonical_prov
+    if merged_meta or "detail" in out or "metadata" in out:
+        out["detail"] = merged_meta
+        out["metadata"] = dict(merged_meta)
+    state = out.get("state") or out.get("stage") or out.get("status")
+    if isinstance(state, str) and state.strip():
+        norm_state = state.strip()
+        out.setdefault("state", norm_state)
+        out.setdefault("stage", norm_state)
+    return out
+
+
 def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
     summary: dict[str, int] = {state: 0 for state in _LEDGER_STATES}
     try:
@@ -1386,7 +1474,8 @@ def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
                 continue
             if not isinstance(rec, dict):
                 continue
-            state = rec.get("state") or rec.get("status")
+            norm = normalize_ledger_record(rec)
+            state = norm.get("state") or norm.get("stage") or norm.get("status")
             if isinstance(state, str) and state in summary:
                 summary[state] += 1
     except OSError:
@@ -1480,12 +1569,18 @@ def record_capability_event(
     capability_id: str,
     execution_id: str,
     parent_event_id: str | None = None,
-    provenance: dict[str, Any] | None = None,
+    provenance: str | Mapping[str, Any] | None = PROVENANCE_LIVE,
+    detail: Mapping[str, Any] | None = None,
+    details: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    kind: str | None = None,
 ) -> dict[str, Any]:
     """Record a single capability lifecycle event with 1-to-1 execution provenance.
 
     Validates ``stage`` against the 8 canonical states, assigns a distinct ``event_id``,
-    and prevents duplicate ``invoked`` events for the same ``execution_id``.
+    prevents duplicate ``invoked`` events for the same ``execution_id``, and ALWAYS
+    emits canonical string ``provenance`` (``"live_execution"`` / ``"synthetic_test"``)
+    with structured metadata placed in ``detail`` and ``metadata``.
     """
     if stage not in _LEDGER_STATES:
         raise ValueError(f"Invalid capability ledger stage: {stage!r}")
@@ -1520,13 +1615,20 @@ def record_capability_event(
                         and (rec.get("stage") == "invoked" or rec.get("state") == "invoked")
                     ):
                         return {
-                            **rec,
+                            **normalize_ledger_record(rec),
                             "emitted": False,
                             "duplicate": True,
                         }
         except OSError:
             pass
 
+    canonical_prov, meta_payload = _normalize_provenance_and_metadata(
+        provenance,
+        detail=detail,
+        details=details,
+        metadata=metadata,
+        promote_legacy_dict_to_live=True,
+    )
     event_id = f"evt_{uuid.uuid4().hex[:16]}"
     record: dict[str, Any] = {
         "schema_version": "1.0",
@@ -1536,9 +1638,13 @@ def record_capability_event(
         "capability_id": capability_id,
         "stage": stage,
         "state": stage,
-        "provenance": dict(provenance) if provenance else {},
+        "provenance": canonical_prov,
+        "detail": meta_payload,
+        "metadata": dict(meta_payload),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if kind:
+        record["kind"] = str(kind)
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, sort_keys=True) + "\n")
 
@@ -1834,7 +1940,8 @@ def build_action_time_capability_index(
                     stage="discovered",
                     capability_id=f"peer_reviewer:{provider}",
                     execution_id=exec_id,
-                    provenance={
+                    provenance=PROVENANCE_LIVE,
+                    detail={
                         "provider": provider,
                         "auto_leverage_when_enabled": True,
                         "source": "build_action_time_capability_index",

@@ -2878,9 +2878,8 @@ test "pass3 P1#2: failed archive retains ownership and worktree with retire_pend
         assert card_pending.contains("retire_pending")
         assert !card_pending.contains("\"retired\": true") && !card_pending.contains("\"retired\":true")
         assert registry_row_status(reg_path, "cid-p3-arch")? == "active"
-        let dir_after_fail = bus_comms.directory.resolve_address("@lane:slot-p3-arch", "", ops_dir, [shifts_dir.clone()])?
-        assert dir_after_fail.len() == 1u64
-        assert dir_after_fail[0u64].conversation_id == "cid-p3-arch"
+        assert bus_comms.directory.resolve_address("@lane:slot-p3-arch", "", ops_dir, [shifts_dir.clone()])?.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(ops_dir, "bus_directory.json"))?.contains("cid-p3-arch")
         assert path_exists_quiet(wt_dir)
 
         // Step B: Simulate cooldown expiry after server recovery, then retry with HTTP 200 -> cleans up completely.
@@ -3337,5 +3336,515 @@ test "pass3 P2#13: launch-sniper rejects wildcard globs and deduplicates explici
         assert rc_dedup == 0u8
         assert dedup_out.contains("\"file_count\":20")
         assert path_exists_quiet(std.path.join(std.path.join(ops_dir, "shifts"), "cid-sniper-dedup-20.json"))
+    }
+}
+
+// ============================================================================
+// 9. Pass-4 Shift-Left Astra Regression Tests (Zero TDD_THEATER)
+// ============================================================================
+
+test "pass4 P1#1: close-wave --wave --dry-run and retire --cid --dry-run return exit 2 and leave state untouched" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-flags-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["-c", "user.email=test@fractalpus.local", "-c", "user.name=Fractalpus Test", "commit", "--allow-empty", "-m", "init"])?
+
+        let wt_dir = std.path.join(root, "wt-p4-flags")
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_dir.clone()])?
+        let wt_json = wt_dir.replace("\\", "/")
+        let card_path = std.path.join(shifts_dir, "cid-p4-flags.json")
+        let card_before = "{\"conversation_id\":\"cid-p4-flags\",\"slot\":\"slot-p4-flags\",\"title\":\"Flags Lane\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_json\"}"
+        write_text_file(card_path, card_before)?
+
+        let rc_cw: u8 = 0u8
+        let rc_ret: u8 = 0u8
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c1, _, _) = run_lifecycle_captured_quiet([
+                "close-wave",
+                "--wave",
+                "--dry-run",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_cw = c1
+            let (c2, _, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--cid",
+                "--dry-run",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_ret = c2
+        }
+
+        assert rc_cw == 2u8
+        assert rc_ret == 2u8
+        assert std.sys.Fs.read_text(card_path)? == card_before
+        assert path_exists_quiet(wt_dir)
+
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_dir.clone()])?
+    }
+}
+
+test "pass4 P1#2: recursive retire with missing RPC or CID-less done child fails closed and retains child worktrees" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-rec-fc-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        let out_cidless = std.path.join(root, "out_cidless")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+        std.sys.Fs.make_dir_all(out_cidless)?
+
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["-c", "user.email=test@fractalpus.local", "-c", "user.name=Fractalpus Test", "commit", "--allow-empty", "-m", "init"])?
+
+        let wt_norpc = std.path.join(root, "wt-p4-norpc")
+        let wt_cidless = std.path.join(root, "wt-p4-cidless")
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_norpc.clone()])?
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_cidless.clone()])?
+        let wt_norpc_json = wt_norpc.replace("\\", "/")
+        let wt_cidless_json = wt_cidless.replace("\\", "/")
+        let out_cidless_json = out_cidless.replace("\\", "/")
+
+        write_text_file(
+            std.path.join(std.path.join(wt_norpc, ".ops"), "worktree_owner.json"),
+            "{\"conversation_id\":\"cid-p4-child-norpc\",\"slot\":\"slot-p4-norpc\",\"worktree_path\":\"$wt_norpc_json\"}\n",
+        )?
+        write_text_file(
+            std.path.join(std.path.join(wt_cidless, ".ops"), "worktree_owner.json"),
+            "{\"conversation_id\":\"cid-p4-child-cidless\",\"slot\":\"slot-p4-cidless\",\"worktree_path\":\"$wt_cidless_json\"}\n",
+        )?
+        write_text_file(std.path.join(out_cidless, "DONE.json"), "{\"status\":\"done\"}")?
+
+        let parent_card = std.path.join(shifts_dir, "cid-p4-parent.json")
+        let child_norpc_card = std.path.join(shifts_dir, "cid-p4-child-norpc.json")
+        let child_cidless_card = std.path.join(shifts_dir, "cid-p4-child-cidless.json")
+
+        write_text_file(
+            parent_card,
+            "{\"conversation_id\":\"cid-p4-parent\",\"title\":\"Parent P4\",\"level\":\"L1\",\"status\":\"active\",\"pinned\":false,\"archived\":false}",
+        )?
+        write_text_file(
+            child_norpc_card,
+            "{\"conversation_id\":\"cid-p4-child-norpc\",\"parent_cid\":\"cid-p4-parent\",\"parent_conversation_id\":\"cid-p4-parent\",\"slot\":\"slot-p4-norpc\",\"title\":\"Child NoRPC\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_norpc_json\"}",
+        )?
+        write_text_file(
+            child_cidless_card,
+            "{\"conversation_id\":\"cid-p4-child-cidless\",\"parent_cid\":\"cid-p4-parent\",\"parent_conversation_id\":\"cid-p4-parent\",\"slot\":\"slot-p4-cidless\",\"title\":\"Child CIDless\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_cidless_json\",\"output_dir\":\"$out_cidless_json\"}",
+        )?
+
+        let rc: u8 = 255u8
+        let out = ""
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c, o, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--cid", "cid-p4-parent",
+                "--no-archive",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc = c
+            out = move o
+        }
+
+        assert rc == 0u8
+        assert out.contains("\"skipped_active_children\"")
+        assert out.contains("\"cid-p4-child-norpc\"")
+        assert out.contains("\"cid-p4-child-cidless\"")
+        assert std.sys.Fs.read_text(parent_card)?.contains("\"retired\"")
+        assert std.sys.Fs.read_text(child_norpc_card)?.contains("\"active\"")
+        assert std.sys.Fs.read_text(child_cidless_card)?.contains("\"active\"")
+        assert path_exists_quiet(wt_norpc)
+        assert path_exists_quiet(wt_cidless)
+
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_norpc.clone()])?
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_cidless.clone()])?
+    }
+}
+
+test "pass4 P1#3: scoped close-wave removes Wave A checkout without touching Wave B terminal checkout on shared slot" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-cw-scope-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["-c", "user.email=test@fractalpus.local", "-c", "user.name=Fractalpus Test", "commit", "--allow-empty", "-m", "init"])?
+
+        let wt_a = std.path.join(root, "wt-wave-a")
+        let wt_b = std.path.join(root, "wt-wave-b")
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_a.clone()])?
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_b.clone()])?
+        let wt_a_json = wt_a.replace("\\", "/")
+        let wt_b_json = wt_b.replace("\\", "/")
+
+        write_text_file(
+            std.path.join(std.path.join(wt_a, ".ops"), "worktree_owner.json"),
+            "{\"conversation_id\":\"cid-a\",\"slot\":\"slot-shared\",\"worktree_path\":\"$wt_a_json\"}\n",
+        )?
+        write_text_file(
+            std.path.join(std.path.join(wt_b, ".ops"), "worktree_owner.json"),
+            "{\"conversation_id\":\"cid-b\",\"slot\":\"slot-shared\",\"worktree_path\":\"$wt_b_json\"}\n",
+        )?
+        write_text_file(
+            std.path.join(shifts_dir, "cid-a.json"),
+            "{\"conversation_id\":\"cid-a\",\"slot\":\"slot-shared\",\"title\":\"Wave A\",\"level\":\"L2\",\"status\":\"retired\",\"pinned\":false,\"archived\":true,\"worktree_path\":\"$wt_a_json\"}",
+        )?
+        write_text_file(
+            std.path.join(shifts_dir, "cid-b.json"),
+            "{\"conversation_id\":\"cid-b\",\"slot\":\"slot-shared\",\"title\":\"Wave B\",\"level\":\"L2\",\"status\":\"retired\",\"pinned\":false,\"archived\":true,\"worktree_path\":\"$wt_b_json\"}",
+        )?
+
+        let reg_a = std.path.join(ops_dir, "wave_a_reg.json")
+        write_text_file(
+            reg_a,
+            "{\"conversations\":[{\"conversation_id\":\"cid-a\",\"slot\":\"slot-shared\",\"status\":\"retired\"}]}",
+        )?
+
+        let rc: u8 = 255u8
+        let out = ""
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c, o, _) = run_lifecycle_captured_quiet([
+                "close-wave",
+                "--wave", "wave-a",
+                "--registry-json", reg_a.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc = c
+            out = move o
+        }
+
+        assert rc == 0u8
+        assert out.contains("\"shift_cards_total\":1")
+        assert out.contains("wt-wave-a")
+        assert !out.contains("wt-wave-b")
+        assert !path_exists_quiet(wt_a)
+        assert path_exists_quiet(wt_b)
+
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_b.clone()])?
+    }
+}
+
+test "pass4 P1#4: ambiguous CreateConversation empty HTTP 200 preserves unresolved_create ownership and blocks duplicate launch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-ambig-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["-c", "user.email=test@fractalpus.local", "-c", "user.name=Fractalpus Test", "commit", "--allow-empty", "-m", "init"])?
+
+        let wt_path = std.path.join(root, "wt-p4-ambig")
+        let reg_path = std.path.join(ops_dir, "p4_ambig_reg.json")
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        let rc1: u8 = 0u8
+        scope {
+            let srv = fork {
+                serve_sequence(listener, [http_json_reply("200 OK", "")])?
+            }
+            rc1 = provide { MockRpcEnv(addr, "csrf-p4-ambig") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "launch-one",
+                    "--slot", "slot-p4-ambig",
+                    "--title", "Ambiguous Create",
+                    "--model", "gemini-helium-medium",
+                    "--owned-glob", "src/p4_ambig.blood",
+                    "--worktree-path", wt_path.clone(),
+                    "--registry-json", reg_path.clone(),
+                    "--ops-dir", ops_dir.clone(),
+                    "--shifts-dir", shifts_dir.clone(),
+                    "--repo-root", repo_dir.clone(),
+                ])
+            }
+            let _ = std.tasks.Task.join(move srv)?
+        }
+
+        assert rc1 != 0u8
+        assert path_exists_quiet(wt_path)
+        let owner_path = std.path.join(std.path.join(wt_path, ".ops"), "worktree_owner.json")
+        assert path_exists_quiet(owner_path)
+        let owner_raw = std.sys.Fs.read_text(owner_path)?
+        assert owner_raw.contains("unresolved_")
+
+        let reg_raw = std.sys.Fs.read_text(reg_path)?
+        assert reg_raw.contains("\"unresolved_create\"")
+        assert reg_raw.contains("\"quarantined\": true") || reg_raw.contains("\"quarantined\":true")
+
+        // Duplicate launch on same slot and glob MUST be blocked before RPC.
+        let rc_dup: u8 = 0u8
+        let dup_combined = ""
+        provide { MockRpcEnv("127.0.0.1:1", "csrf-unused"), std.sys.Stdio.Capture } {
+            let (c, o, e) = run_lifecycle_captured_quiet([
+                "launch-one",
+                "--slot", "slot-p4-ambig",
+                "--title", "Dup Over Unresolved",
+                "--model", "gemini-helium-medium",
+                "--owned-glob", "src/p4_ambig.blood",
+                "--registry-json", reg_path.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_dup = c
+            dup_combined = "$o\n$e"
+        }
+        assert rc_dup != 0u8
+        assert !dup_combined.contains("TransportError")
+
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_path.clone()])?
+    }
+}
+
+test "pass4 P1#5: quarantined_live worker card excluded from resolve_address and send routing while preserving registry ownership" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-qsend-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ops_dir = std.path.join(root, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        let q_cid = "55555555-5555-4555-8555-555555555555"
+        let reg_path = std.path.join(ops_dir, "p4_q_reg.json")
+        write_text_file(
+            std.path.join(shifts_dir, "$q_cid.json"),
+            "{\"conversation_id\":\"$q_cid\",\"slot\":\"slot-p4-q\",\"role\":\"worker\",\"level\":\"L2\",\"status\":\"quarantined_live\",\"archived\":false,\"owned_globs\":[\"src/p4_q.blood\"]}",
+        )?
+        write_text_file(
+            reg_path,
+            "{\"conversations\":[{\"conversation_id\":\"$q_cid\",\"slot\":\"slot-p4-q\",\"status\":\"quarantined_live\",\"owned_globs\":[\"src/p4_q.blood\"]}],\"lanes\":[{\"conversation_id\":\"$q_cid\",\"slot\":\"slot-p4-q\",\"status\":\"quarantined_live\",\"owned_globs\":[\"src/p4_q.blood\"]}]}",
+        )?
+        let _ = bus_comms.directory.register_entry(
+            "@lane:slot-p4-q",
+            q_cid,
+            bus_comms.directory.EntryMeta {
+                slot: "slot-p4-q",
+                role: "worker",
+                level: "L2",
+                parent_cid: "",
+                owned_globs: ["src/p4_q.blood"],
+                topics: [],
+            },
+            ops_dir,
+        )?
+
+        assert bus_comms.directory.resolve_address("@lane:slot-p4-q", "", ops_dir, [shifts_dir.clone()])?.is_empty()
+        assert bus_comms.directory.resolve_address(q_cid, "", ops_dir, [shifts_dir.clone()])?.is_empty()
+
+        let rc_send_lane: u8 = 255u8
+        let send_lane_out = ""
+        let rc_send_cid: u8 = 255u8
+        let send_cid_out = ""
+        provide { MockRpcEnv("127.0.0.1:1", "csrf-unused"), std.sys.Stdio.Capture } {
+            let (c1, o1, _) = run_lifecycle_captured_quiet([
+                "send",
+                "--to", "@lane:slot-p4-q",
+                "--kind", "PROGRESS",
+                "--message", "must not route",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+            ])
+            rc_send_lane = c1
+            send_lane_out = move o1
+            let (c2, o2, _) = run_lifecycle_captured_quiet([
+                "send",
+                "--to", q_cid.clone(),
+                "--kind", "PROGRESS",
+                "--message", "must not route direct",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+            ])
+            rc_send_cid = c2
+            send_cid_out = move o2
+        }
+
+        assert rc_send_lane == 0u8
+        assert send_lane_out.contains("\"pushed_count\":0")
+        assert send_lane_out.contains("\"delivered\":[]")
+        assert !send_lane_out.contains("TransportError")
+
+        assert rc_send_cid == 0u8
+        assert send_cid_out.contains("\"pushed_count\":0")
+        assert send_cid_out.contains("\"delivered\":[]")
+        assert !send_cid_out.contains("TransportError")
+
+        // Registry ownership remains reserved under quarantined_live and blocks duplicate launches.
+        assert registry_row_status(reg_path, q_cid)? == "quarantined_live"
+        let rc_dup = provide { MockRpcEnv("127.0.0.1:1", "csrf-unused") } {
+            bus_comms.lifecycle.cmd_bus_lifecycle([
+                "launch-one",
+                "--slot", "slot-p4-q",
+                "--title", "Dup Over Quarantined P4",
+                "--model", "gemini-helium-medium",
+                "--owned-glob", "src/p4_q.blood",
+                "--registry-json", reg_path.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", root.clone(),
+            ])
+        }
+        assert rc_dup != 0u8
+    }
+}
+
+test "pass4 P1#7 & P1#8: tidy skips untagged [L10] Notes and stamps archived shift card on success" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-tidy-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let ops_dir = std.path.join(td.path(), ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        let done_card_path = std.path.join(shifts_dir, "cid-p4-tidy-done.json")
+        write_text_file(
+            done_card_path,
+            "{\"conversation_id\":\"cid-p4-tidy-done\",\"level\":\"L2\",\"status\":\"done\",\"pinned\":true,\"archived\":false}",
+        )?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        let list_body = "{\"conversations\":[{\"conversationId\":\"cid-l10-notes\",\"title\":\"[L10] Notes\",\"projectId\":\"project-A\",\"runState\":\"DONE\",\"pinned\":false,\"archived\":false,\"tags\":[]},{\"conversationId\":\"cid-p4-tidy-done\",\"title\":\"[L2] Done Worker\",\"level\":\"L2\",\"projectId\":\"project-A\",\"runState\":\"DONE\",\"pinned\":true,\"archived\":false,\"tags\":[\"fractalpus-bus\"]}]}"
+        let replies: Vec<str> = [
+            http_json_reply("200 OK", list_body),
+            http_json_reply("200 OK", "{\"ok\":true}"),
+        ]
+
+        let captured: Vec<str> = []
+        let rc: u8 = 255u8
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies)?
+            }
+            rc = provide { MockRpcEnv(addr, "csrf-p4-tidy") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "tidy",
+                    "--project-id", "project-A",
+                    "--ops-dir", ops_dir.clone(),
+                    "--shifts-dir", shifts_dir.clone(),
+                ])
+            }
+            captured = std.tasks.Task.join(move srv)?
+        }
+
+        assert rc == 0u8
+        assert captured.len() == 2u64
+        assert captured[1u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
+        assert captured[1u64].contains("\"cid-p4-tidy-done\"")
+        assert captured[1u64].contains("\"archived\":true")
+        assert captured[1u64].contains("\"pinned\":false")
+        assert !captured[1u64].contains("\"cid-l10-notes\"")
+
+        let stamped = std.sys.Fs.read_text(done_card_path)?
+        assert stamped.contains("\"retired\"")
+        assert stamped.contains("\"retired\": true") || stamped.contains("\"retired\":true")
+        assert stamped.contains("\"archived\": true") || stamped.contains("\"archived\":true")
+        assert stamped.contains("\"pinned\": false") || stamped.contains("\"pinned\":false")
+    }
+}
+
+test "pass4 P1#9: validate cross-checks sibling pcp_card.json expected_deliverables and bound ticket PR SHA citations" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lc-p4-val-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+
+        let deliv_path = std.path.join(root, "summary.md")
+        write_text_file(deliv_path, "# Summary\nChecked.\n")?
+        let deliv_json = deliv_path.replace("\\", "/")
+
+        // Case A: missing expected_deliverable from sibling pcp_card.json -> rejected
+        let dir_miss_deliv = std.path.join(root, "miss_deliv")
+        write_text_file(
+            std.path.join(dir_miss_deliv, "pcp_card.json"),
+            "{\"conversation_id\":\"cid-p4-v1\",\"slot\":\"slot-p4-v1\",\"level\":\"L2\",\"expected_deliverables\":[\"missing_target.blood\"]}",
+        )?
+        let done_miss_deliv = std.path.join(dir_miss_deliv, "DONE.json")
+        write_text_file(
+            done_miss_deliv,
+            "{\"slot\":\"slot-p4-v1\",\"role\":\"worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-p4-v1\",\"status\":\"done\",\"summary\":\"Done without target\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true}",
+        )?
+        let rc_miss: u8 = 0u8
+        let miss_text = ""
+        provide { std.sys.Stdio.Capture } {
+            let (c, o, e) = run_lifecycle_captured_quiet(["validate", "--kind", "done", "--file", done_miss_deliv])
+            rc_miss = c
+            miss_text = "$o\n$e"
+        }
+        assert rc_miss != 0u8
+        assert miss_text.contains("missing_expected_deliverable")
+
+        // Case B: no_change_justified=true with placeholder rationale -> rejected; real rationale -> accepted
+        let done_placeholder = std.path.join(dir_miss_deliv, "DONE_placeholder.json")
+        write_text_file(
+            done_placeholder,
+            "{\"slot\":\"slot-p4-v1\",\"role\":\"worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-p4-v1\",\"status\":\"done\",\"summary\":\"No change\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true,\"no_change_justified\":true,\"no_change_rationale\":\"TBD\"}",
+        )?
+        assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", done_placeholder]) != 0u8
+
+        let done_justified = std.path.join(dir_miss_deliv, "DONE_justified.json")
+        write_text_file(
+            done_justified,
+            "{\"slot\":\"slot-p4-v1\",\"role\":\"worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-p4-v1\",\"status\":\"done\",\"summary\":\"No change needed\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true,\"no_change_justified\":true,\"no_change_rationale\":\"Upstream fix already landed on main.\"}",
+        )?
+        assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", done_justified]) == 0u8
+
+        // Case C: bound ticket_issue + pr_url without SHA citation -> rejected; with head_sha -> accepted
+        let dir_pr_sha = std.path.join(root, "pr_sha")
+        write_text_file(
+            std.path.join(dir_pr_sha, "pcp_card.json"),
+            "{\"conversation_id\":\"cid-p4-v2\",\"slot\":\"slot-p4-v2\",\"level\":\"L2\",\"ticket_issue\":2525}",
+        )?
+        let done_no_sha = std.path.join(dir_pr_sha, "DONE_no_sha.json")
+        write_text_file(
+            done_no_sha,
+            "{\"slot\":\"slot-p4-v2\",\"role\":\"worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-p4-v2\",\"status\":\"done\",\"summary\":\"PR opened without sha\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true,\"pr_url\":\"https://github.com/josh-p-dev/Fractalpus/pull/2576\"}",
+        )?
+        let rc_nosha: u8 = 0u8
+        let nosha_text = ""
+        provide { std.sys.Stdio.Capture } {
+            let (c, o, e) = run_lifecycle_captured_quiet(["validate", "--kind", "done", "--file", done_no_sha])
+            rc_nosha = c
+            nosha_text = "$o\n$e"
+        }
+        assert rc_nosha != 0u8
+        assert nosha_text.contains("missing_pr_sha_citation")
+
+        let done_with_sha = std.path.join(dir_pr_sha, "DONE_with_sha.json")
+        write_text_file(
+            done_with_sha,
+            "{\"slot\":\"slot-p4-v2\",\"role\":\"worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-p4-v2\",\"status\":\"done\",\"summary\":\"PR opened with sha\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true,\"pr_url\":\"https://github.com/josh-p-dev/Fractalpus/pull/2576\",\"head_sha\":\"abc1234def5678\"}",
+        )?
+        assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", done_with_sha]) == 0u8
     }
 }

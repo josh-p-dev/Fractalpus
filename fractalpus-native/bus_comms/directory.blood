@@ -795,19 +795,26 @@ priv fn json_get_bool_true(obj: std.SecureMap<str, bus_comms.envelope.JsonVal>, 
     }
 }
 
-priv fn is_retired_status_str(s: str) -> bool {
+priv fn is_unroutable_status_str(s: str) -> bool {
     let low = to_ascii_lower(s.trim())
-    low == "retired" || low == "archived"
+    low == "retired"
+        || low == "archived"
+        || low == "closed"
+        || low == "quarantined_live"
+        || low == "quarantined"
+        || low == "retire_pending"
 }
 
+/// Returns true when a shift card or directory entry is retired, archived, closed,
+/// quarantined, or pending retirement and must be excluded from active message routing.
 priv fn is_record_retired(m: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> bool {
-    if json_get_bool_true(m, "retired") || json_get_bool_true(m, "archived") {
+    if json_get_bool_true(m, "retired") || json_get_bool_true(m, "archived") || json_get_bool_true(m, "quarantined") {
         return true
     }
-    if is_retired_status_str(bus_comms.envelope.json_get_str(m, "status")) {
+    if is_unroutable_status_str(bus_comms.envelope.json_get_str(m, "status")) {
         return true
     }
-    if is_retired_status_str(bus_comms.envelope.json_get_str(m, "state")) {
+    if is_unroutable_status_str(bus_comms.envelope.json_get_str(m, "state")) {
         return true
     }
     if !bus_comms.envelope.json_get_str(m, "retired_at_utc").trim().is_empty() {
@@ -817,6 +824,15 @@ priv fn is_record_retired(m: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> 
         return true
     }
     if !bus_comms.envelope.json_get_str(m, "retired_at").trim().is_empty() {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(m, "archived_at_utc").trim().is_empty() {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(m, "archived_utc").trim().is_empty() {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(m, "quarantined_at_utc").trim().is_empty() {
         return true
     }
     false
@@ -1571,5 +1587,86 @@ test "resolve_address excludes retired and archived workers across slot reuse an
         // discover_shift_cards still retains retired cards for lifecycle/status discovery
         let all_cards = discover_shift_cards(ops, [])?
         assert all_cards.len() == 11u64
+    }
+}
+
+test "resolve_address excludes quarantined_live, quarantined, retire_pending, and closed workers while keeping them in discover_shift_cards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops_p4_quarantined"
+        let q_live_uuid = "33333333-3333-4333-8333-333333333333"
+        let active_l0_uuid = "44444444-4444-4444-8444-444444444444"
+
+        // Exact quarantine_post_create_lane shape: status=quarantined_live, archived=false
+        write_test_text(
+            "$ops/shifts/a_quarantined_live.json",
+            "{\"conversation_id\":\"$q_live_uuid\",\"slot\":\"slot-q\",\"role\":\"builder\",\"level\":\"L2\",\"status\":\"quarantined_live\",\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        // Additional unroutable statuses and flags
+        write_test_text(
+            "$ops/shifts/b_quarantined_status.json",
+            "{\"conversation_id\":\"cid-q-status\",\"slot\":\"slot-q\",\"role\":\"builder\",\"status\":\"quarantined\",\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        write_test_text(
+            "$ops/shifts/c_quarantined_flag.json",
+            "{\"conversation_id\":\"cid-q-flag\",\"slot\":\"slot-q\",\"role\":\"builder\",\"status\":\"active\",\"quarantined\":true,\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        write_test_text(
+            "$ops/shifts/d_retire_pending.json",
+            "{\"conversation_id\":\"cid-ret-pend\",\"slot\":\"slot-q\",\"role\":\"builder\",\"status\":\"retire_pending\",\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        write_test_text(
+            "$ops/shifts/e_closed.json",
+            "{\"conversation_id\":\"cid-closed\",\"slot\":\"slot-q\",\"role\":\"builder\",\"status\":\"closed\",\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        write_test_text(
+            "$ops/shifts/f_state_quarantined.json",
+            "{\"conversation_id\":\"cid-state-q\",\"slot\":\"slot-q\",\"role\":\"builder\",\"state\":\"quarantined_live\",\"archived\":false,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        write_test_text(
+            "$ops/shifts/g_archived_at_utc.json",
+            "{\"conversation_id\":\"cid-arch-ts\",\"slot\":\"slot-q\",\"role\":\"builder\",\"status\":\"done\",\"archived\":false,\"archived_at_utc\":\"2026-12-27T01:00:00Z\",\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        // Active L0 + active worker sharing slot-q, role=builder, owned_globs
+        write_test_text(
+            "$ops/shifts/h_active_l0.json",
+            "{\"conversation_id\":\"$active_l0_uuid\",\"level\":\"L0\",\"role\":\"l0\",\"status\":\"active\",\"archived\":false}",
+        )?
+        write_test_text(
+            "$ops/shifts/z_active_worker.json",
+            "{\"conversation_id\":\"cid-q-active\",\"slot\":\"slot-q\",\"role\":\"builder\",\"level\":\"L2\",\"status\":\"active\",\"archived\":false,\"parent_conversation_id\":\"$q_live_uuid\",\"owned_globs\":[\"fractalpus-native/bus_comms/**\"]}",
+        )?
+        // Directory includes a stale active-looking entry for q_live_uuid, a quarantined directory entry, and active entry
+        let dir_json = "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-27T01:05:00Z\",\"entries\":{\"q-stale\":{\"role_key\":\"q-stale\",\"conversation_id\":\"$q_live_uuid\",\"slot\":\"slot-q\",\"role\":\"builder\",\"level\":\"L2\",\"owned_globs\":[\"fractalpus-native/bus_comms/**\"],\"topics\":[\"#q-topic\"]},\"q-dir-flag\":{\"role_key\":\"q-dir-flag\",\"conversation_id\":\"cid-dir-q\",\"slot\":\"slot-q\",\"role\":\"builder\",\"level\":\"L2\",\"quarantined\":true,\"owned_globs\":[\"fractalpus-native/bus_comms/**\"],\"topics\":[\"#q-topic\"]},\"q-dir-active\":{\"role_key\":\"q-dir-active\",\"conversation_id\":\"cid-q-active\",\"slot\":\"slot-q\",\"role\":\"builder\",\"level\":\"L2\",\"parent_cid\":\"$q_live_uuid\",\"owned_globs\":[\"fractalpus-native/bus_comms/**\"],\"topics\":[\"#q-topic\"]}},\"topics\":{\"#q-topic\":[\"q-stale\",\"q-dir-flag\",\"q-dir-active\",\"$q_live_uuid\"]}}"
+        write_test_text("$ops/bus_directory.json", dir_json)?
+
+        // @lane:, @role:, @owner:, and #topic MUST return ONLY active cid-q-active
+        let by_lane = resolve_address("@lane:slot-q", "", ops, [])?
+        assert by_lane.len() == 1u64 && by_lane[0u64].conversation_id == "cid-q-active"
+
+        let by_role = resolve_address("@role:builder", "", ops, [])?
+        assert by_role.len() == 1u64 && by_role[0u64].conversation_id == "cid-q-active"
+
+        let by_owner = resolve_address("@owner:fractalpus-native/bus_comms/directory.blood", "", ops, [])?
+        assert by_owner.len() == 1u64 && by_owner[0u64].conversation_id == "cid-q-active"
+
+        let by_topic = resolve_address("#q-topic", "", ops, [])?
+        assert by_topic.len() == 1u64 && by_topic[0u64].conversation_id == "cid-q-active"
+
+        // Direct logical keys and raw UUID for quarantined_live MUST return empty
+        assert resolve_address("q-stale", "", ops, [])?.is_empty()
+        assert resolve_address("q-dir-flag", "", ops, [])?.is_empty()
+        assert resolve_address(q_live_uuid, "", ops, [])?.is_empty()
+
+        // Active raw UUID still resolves
+        let active_uuid_res = resolve_address(active_l0_uuid, "", ops, [])?
+        assert active_uuid_res.len() == 1u64 && active_uuid_res[0u64].conversation_id == active_l0_uuid
+
+        // @parent skips quarantined_live parent UUID and falls back to active @l0
+        let by_parent = resolve_address("@parent", "cid-q-active", ops, [])?
+        assert by_parent.len() == 1u64 && by_parent[0u64].conversation_id == active_l0_uuid
+
+        // discover_shift_cards MUST still retain ALL 9 cards (ownership reservation / tidy / reconciliation)
+        let all_cards = discover_shift_cards(ops, [])?
+        assert all_cards.len() == 9u64
     }
 }

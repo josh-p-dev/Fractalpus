@@ -1599,7 +1599,10 @@ pub struct PortableAstraReceipt {
     pub dry_run: bool,
 }
 
-pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+pub fn receipt_to_json_with_output(
+    r: PortableAstraReceipt,
+    output_text: Option<str>,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
     let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
     bus_comms.envelope.json_obj_insert(mut m, "mode", bus_comms.envelope.json_str(r.mode.clone()))
     bus_comms.envelope.json_obj_insert(mut m, "model", bus_comms.envelope.json_str(r.model.clone()))
@@ -1617,6 +1620,9 @@ pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } 
         .None => bus_comms.envelope.json_obj_insert(mut m, "output_path", bus_comms.envelope.json_null()),
     }
     bus_comms.envelope.json_obj_insert(mut m, "output_bytes", bus_comms.envelope.json_int(r.output_bytes.to_i64()))
+    if output_text is .Some(txt) {
+        bus_comms.envelope.json_obj_insert(mut m, "output", bus_comms.envelope.json_str(txt.clone()))
+    }
     let argv_json: Vec<bus_comms.envelope.JsonVal> = []
     for a in r.argv {
         argv_json.push(bus_comms.envelope.json_str(a.clone()))
@@ -1628,6 +1634,10 @@ pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } 
     }
     bus_comms.envelope.json_obj_insert(mut m, "dry_run", bus_comms.envelope.json_bool(r.dry_run))
     bus_comms.envelope.to_canonical_json(bus_comms.envelope.json_obj_from(move m))
+}
+
+pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    receipt_to_json_with_output(r, .None)?
 }
 
 /// Appends one honest single-schema capability ledger event to
@@ -1876,11 +1886,12 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
 priv fn emit_receipt_and_return(
     receipt: PortableAstraReceipt,
     ops_dir: str,
+    output_text: Option<str>,
 ) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if !receipt.dry_run {
         let _ = append_capability_event(ops_dir, receipt)
     }
-    let json_line = (try receipt_to_json(receipt)).ok() ?? "{\"error\":\"serialization_failed\"}"
+    let json_line = (try receipt_to_json_with_output(receipt, output_text)).ok() ?? "{\"error\":\"serialization_failed\"}"
     write_stdout_line(json_line)
     if receipt.exit_code == 0i32 {
         0u8
@@ -2109,6 +2120,7 @@ pub fn run_astra_with_runner(
     let sid = parse_session_id(combined)
 
     let out_bytes: u64 = 0u64
+    let captured_stdout: Option<str> = .None
     let final_exit = outcome.exit_code
     let final_err = outcome.error.clone()
     match (staged_out, abs_output) {
@@ -2129,7 +2141,16 @@ pub fn run_astra_with_runner(
         },
         _ => {
             if final_exit == 0i32 {
-                out_bytes = outcome.stdout.trim().len()
+                let trimmed_out = outcome.stdout.trim()
+                if !trimmed_out.is_empty() {
+                    out_bytes = trimmed_out.len()
+                    captured_stdout = .Some(outcome.stdout.clone())
+                } else {
+                    final_exit = 1i32
+                    if final_err.is_none() {
+                        final_err = .Some("empty_output")
+                    }
+                }
             }
         },
     }
@@ -2149,7 +2170,7 @@ pub fn run_astra_with_runner(
         error: final_err,
         dry_run: false,
     }
-    let _ = emit_receipt_and_return(receipt, eff_ops_dir)
+    let _ = emit_receipt_and_return(receipt, eff_ops_dir, captured_stdout)
     receipt
 }
 
@@ -3248,5 +3269,137 @@ test "explicit_model_config_excludes_compiled_default" {
         assert(pol_list_only.default_model == "gpt-6.3-only-this")
         assert(!pol_list_only.allowed_models.contains(DEFAULT_MODEL))
         assert(pol_list_only.allowed_models.contains("gpt-6.3-only-this"))
+    }
+}
+
+priv layer FakeCodexStdoutAnswer: CodexRunner {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let _ = exe
+        let _ = argv
+        let _ = cwd
+        let _ = stdin_prompt
+        let _ = timeout_secs
+        CodexExecOutcome {
+            exit_code: 0i32,
+            stdout: "session id: 9999aaaa-bbbb-cccc-dddd-000011112222\nVERDICT: PASS — all invariants hold",
+            stderr: "",
+            timed_out: false,
+            elapsed_ms: 12u64,
+            error: .None,
+        }
+    }
+}
+
+priv layer FakeCodexEmptyStdout: CodexRunner {
+    fn run_codex(
+        exe: str,
+        argv: Vec<str>,
+        cwd: str,
+        stdin_prompt: str,
+        timeout_secs: u64,
+    ) -> CodexExecOutcome fails { AstraError } {
+        let _ = exe
+        let _ = argv
+        let _ = cwd
+        let _ = stdin_prompt
+        let _ = timeout_secs
+        CodexExecOutcome {
+            exit_code: 0i32,
+            stdout: "   \n\t  ",
+            stderr: "",
+            timed_out: false,
+            elapsed_ms: 5u64,
+            error: .None,
+        }
+    }
+}
+
+test "stdout_output_surfaced_without_output_flag_and_empty_fails_closed" {
+    provide { std.sys.Host, FakeCodexStdoutAnswer } {
+        provide { std.sys.Stdio.Capture } {
+            let td = std.r#test.TempDir.with_prefix("astra-stdout-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path()
+            let sep = if root.contains("\\") { "\\" } else { "/" }
+            let ops_dir = join_path_sep(root, ".ops", sep)
+            std.sys.Fs.make_dir_all(ops_dir)?
+            let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+            write_dummy_file(fake_exe, "bin")?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rec = run_astra_with_runner([
+                "astra",
+                "--mode", "audit",
+                "--cwd", root.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--codex-exe", fake_exe,
+                "--prompt", "Return answer on stdout",
+            ])?
+            assert(rec.exit_code == 0i32)
+            assert(rec.output_path.is_none())
+            assert(rec.output_bytes > 0u64)
+            assert(rec.session_id == .Some("9999aaaa-bbbb-cccc-dddd-000011112222"))
+
+            let emitted = std.sys.Stdio.Capture.stdout_text()?
+            let parsed = bus_comms.envelope.parse_json(emitted.trim())?
+            match parsed {
+                bus_comms.envelope.JsonVal.Obj(obj) => {
+                    let out_txt = bus_comms.envelope.json_get_str(obj, "output")
+                    assert(out_txt.contains("VERDICT: PASS"))
+                    assert(out_txt.contains("all invariants hold"))
+                },
+                _ => assert(false),
+            }
+
+            let ledger_text = std.sys.Fs.read_text(join_path_sep(ops_dir, "capability_ledger.jsonl", sep))?
+            assert(ledger_text.contains("\"invoked\":1"))
+            assert(ledger_text.contains("\"effective\":1"))
+        }
+    }
+
+    provide { std.sys.Host, FakeCodexEmptyStdout } {
+        provide { std.sys.Stdio.Capture } {
+            let td = std.r#test.TempDir.with_prefix("astra-stdout-empty-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let root = td.path()
+            let sep = if root.contains("\\") { "\\" } else { "/" }
+            let ops_dir = join_path_sep(root, ".ops", sep)
+            std.sys.Fs.make_dir_all(ops_dir)?
+            let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+            write_dummy_file(fake_exe, "bin")?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rec = run_astra_with_runner([
+                "astra",
+                "--mode", "audit",
+                "--cwd", root.clone(),
+                "--ops-dir", ops_dir.clone(),
+                "--codex-exe", fake_exe,
+                "--prompt", "Return empty stdout",
+            ])?
+            assert(rec.exit_code == 1i32)
+            assert(rec.output_bytes == 0u64)
+            assert(rec.error == .Some("empty_output"))
+
+            let emitted = std.sys.Stdio.Capture.stdout_text()?
+            let parsed = bus_comms.envelope.parse_json(emitted.trim())?
+            match parsed {
+                bus_comms.envelope.JsonVal.Obj(obj) => {
+                    assert(bus_comms.envelope.json_get_str(obj, "error") == "empty_output")
+                    assert(bus_comms.envelope.json_get_str(obj, "output").is_empty())
+                },
+                _ => assert(false),
+            }
+
+            let ledger_text = std.sys.Fs.read_text(join_path_sep(ops_dir, "capability_ledger.jsonl", sep))?
+            assert(ledger_text.contains("\"invoked\":1"))
+            assert(ledger_text.contains("\"effective\":0"))
+        }
     }
 }

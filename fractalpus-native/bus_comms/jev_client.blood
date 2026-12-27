@@ -501,6 +501,74 @@ priv fn parse_curl_response_with_headers(raw_stdout: str) -> (u16, str, Option<u
     (status_code, move cur, retry_after)
 }
 
+priv fn process_curl_output(
+    exit_status: std.sys.Exit,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+    api_key: str,
+    clamped_timeout: u64,
+) -> HttpsPostResponse fails { JevError } {
+    let safe_stderr = redact_secrets(stderr.trim(), api_key)
+    if timed_out {
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets("curl timed out after ${std.text.show(clamped_timeout)}s", api_key),
+        }
+    }
+
+    let exit_code: i32 = match exit_status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+    // curl exit 22 indicates HTTP error status with --fail/--fail-with-body;
+    // any other nonzero exit (e.g. exit 28 timeout after HTTP 200 headers arrived)
+    // is a transport failure and must NOT enter JSON response parsing.
+    if exit_code != 0i32 && exit_code != 22i32 {
+        let base_msg = if safe_stderr.is_empty() {
+            "curl failed with exit code ${std.text.show(exit_code)}"
+        } else {
+            "curl failed (exit ${std.text.show(exit_code)}): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(base_msg, api_key),
+        }
+    }
+
+    let (status_code, body, retry_after_ms) = parse_curl_response_with_headers(stdout)
+    if status_code == 0u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl exited without HTTP status code"
+        } else {
+            safe_stderr.clone()
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+    if exit_code == 22i32 && status_code >= 200u16 && status_code < 300u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl failed with exit 22 despite HTTP ${std.text.show(status_code)}"
+        } else {
+            "curl failed (exit 22): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+
+    HttpsPostResponse {
+        status_code: status_code,
+        body: move body,
+        stderr_summary: move safe_stderr,
+        retry_after_ms: retry_after_ms,
+    }
+}
+
 pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
         validate_jev_endpoint_url(req.endpoint_url)?
@@ -549,33 +617,7 @@ pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.F
             }
         }
 
-        let safe_stderr = redact_secrets(out.stderr.trim(), req.api_key)
-        if out.timed_out {
-            fail JevError.Transport {
-                status_code: 0u16,
-                message: redact_secrets("curl timed out after ${std.text.show(clamped_timeout)}s", req.api_key),
-            }
-        }
-
-        let (status_code, body, retry_after_ms) = parse_curl_response_with_headers(out.stdout)
-        if status_code == 0u16 {
-            let msg = if safe_stderr.is_empty() {
-                "curl exited without HTTP status code"
-            } else {
-                safe_stderr.clone()
-            }
-            fail JevError.Transport {
-                status_code: 0u16,
-                message: redact_secrets(msg, req.api_key),
-            }
-        }
-
-        HttpsPostResponse {
-            status_code: status_code,
-            body: move body,
-            stderr_summary: move safe_stderr,
-            retry_after_ms: retry_after_ms,
-        }
+        process_curl_output(out.status, out.timed_out, out.stdout, out.stderr, req.api_key, clamped_timeout)?
     }
 }
 
@@ -1081,6 +1123,25 @@ priv fn validate_requested_questions_present(
     }
 }
 
+priv fn validate_answers_container(answers_val: bus_comms.envelope.JsonVal) fails { JevError } {
+    match answers_val {
+        bus_comms.envelope.JsonVal.Obj(am) => {
+            let keys = am.keys()
+            for qid in keys {
+                if am.get_view_str(qid) is .Some(entry) {
+                    validate_answers_node(entry)?
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(aa) => {
+            for item in aa {
+                validate_answers_node(item)?
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response 'answers' must be an object or array" },
+    }
+}
+
 pub fn parse_and_validate_systemone_response_for_questions(
     raw_body: str,
     expected_questions: Vec<QuestionSpec>,
@@ -1114,7 +1175,7 @@ pub fn parse_and_validate_systemone_response_for_questions(
                 fail JevError.Parse { message: "hosted jev response missing required key: answers" }
             }
             validate_requested_questions_present(answers_val, expected_questions)?
-            validate_answers_node(answers_val)?
+            validate_answers_container(answers_val)?
             let answer_out = bus_comms.envelope.to_canonical_json(answers_val)
             let in_toks: u64 = extract_token_u64(m, "input_tokens")
             let out_toks: u64 = extract_token_u64(m, "output_tokens")
@@ -3242,6 +3303,158 @@ test "immediate 401 and 403 auth failure records attempts == 1 and actual nonzer
             assert(ledger.contains("\"latency_ms\":25"))
             assert(!ledger.contains(secret))
         }
+    }
+}
+
+priv layer SimulatedCurlHttps(
+    exit_codes: Vec<u8>,
+    stdouts: Vec<str>,
+    stderrs: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(idx + 1u64))
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < exit_codes.len() { exit_codes[idx] } else { 28u8 }
+        let out = if idx < stdouts.len() { stdouts[idx].clone() } else { "" }
+        let err = if idx < stderrs.len() { stderrs[idx].clone() } else { "" }
+        process_curl_output(std.sys.Exit.Code { code: code }, false, out, err, req.api_key, req.timeout_secs)?
+    }
+}
+
+test "P2-11 curl exit 28 after HTTP 200 headers triggers transport retry while exit 22 preserves HTTP error handling" {
+    let secret = "k-p211-secret-999"
+    let truncated_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0\n200"
+    let err_429 = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\n\r\n{\"error\":\"rate_limited\"}\n429"
+    let err_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"boom\"}\n500"
+    let ok_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.92}}}\n200"
+
+    // Direct exit 28 after HTTP 200 MUST return JevError.Transport (NOT Ok / Parse)
+    let r28: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 28 },
+        false,
+        truncated_200,
+        "curl: (28) Operation timed out with secret=$secret",
+        secret,
+        10u64,
+    )
+    match r28 {
+        .Err(JevError.Transport { status_code, message }) => {
+            assert(status_code == 0u16)
+            assert(message.contains("exit 28"))
+            assert(!message.contains(secret))
+        },
+        _ => assert(false),
+    }
+
+    // Exit 22 with HTTP 429 MUST preserve status_code 429 and Retry-After
+    let r429 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_429, "curl: (22) HTTP error 429", secret, 10u64)?
+    assert(r429.status_code == 429u16)
+    assert(r429.retry_after_ms == .Some(3000u64))
+    assert(r429.body == "{\"error\":\"rate_limited\"}")
+
+    // Exit 22 with HTTP 500 MUST preserve status_code 500
+    let r500 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_500, "curl: (22) HTTP error 500", secret, 10u64)?
+    assert(r500.status_code == 500u16)
+
+    // Exit 22 with HTTP 200 MUST fail as transport error (inconsistent status)
+    let r22_200: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 22 },
+        false,
+        ok_200,
+        "curl: (22) unexpected",
+        secret,
+        10u64,
+    )
+    assert(r22_200.is_err())
+
+    // End-to-end retry: exit 28 with HTTP 200 headers retries and succeeds on attempt 2
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_p211_cnt.txt"
+        let res = provide {
+            SimulatedCurlHttps(
+                [28u8, 0u8],
+                [truncated_200, ok_200],
+                ["curl: (28) timeout", ""],
+                counter_path,
+            ),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "p211 retry test",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: secret,
+                timeout_secs: 10u64,
+                max_retries: 1u64,
+            })
+        }
+        match res {
+            .Ok(ok_res) => {
+                assert(ok_res.receipt.status == "ok")
+                assert(ok_res.receipt.attempts == 2u64)
+                assert(ok_res.answer.contains("\"noul\":0.92"))
+            },
+            .Err(_) => assert(false),
+        }
+    }
+}
+
+test "P2-12 valid question IDs matching answer field names pass validation independently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let questions = "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"},\"noul\":{\"type\":\"noul\",\"criteria\":\"ok\"},\"choice\":{\"type\":\"choice\",\"criteria\":{\"alpha\":\"a\",\"beta\":\"b\"}},\"box\":{\"type\":\"box\",\"criteria\":\"region\"}}"
+        let resp_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":0.8},\"noul\":{\"noul\":0.9},\"choice\":{\"choice\":\"alpha\",\"probability\":0.75},\"box\":{\"box\":{\"top\":0.1,\"left\":0.1,\"bottom\":0.5,\"right\":0.5}}}}"
+
+        let r_ok = provide { RecordingHttps("/tmp/jev_p212_req.json", resp_body) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: questions,
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        match r_ok {
+            .Ok(res) => {
+                assert(res.receipt.status == "ok")
+                assert(res.answer.contains("\"score\":{\"score\":0.8}"))
+                assert(res.answer.contains("\"noul\":{\"noul\":0.9}"))
+            },
+            .Err(_) => assert(false),
+        }
+
+        // Inner out-of-range score under question id "score" MUST still be rejected
+        let resp_bad = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":1.5}}}"
+        let r_bad = provide { RecordingHttps("/tmp/jev_p212_bad.json", resp_bad) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r_bad.is_err())
     }
 }
 

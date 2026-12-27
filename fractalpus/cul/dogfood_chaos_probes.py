@@ -20,6 +20,64 @@ from typing import Any
 from fractalpus.cul.autonomic_bootstrap import evaluate_hands_policy
 from fractalpus.cul.culd_client import CuldClient
 
+_ORGAN_ID = "fractalpus.cul.dogfood_chaos_probes"
+_DEFAULT_CONSUMER_ID = "fractalpus.cul.dogfood_native_gui"
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str = _DEFAULT_CONSUMER_ID,
+    activation_mechanism: str | None = None,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: str | os.PathLike[str] | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    mechanism = activation_mechanism or f"fractalpus/cul/dogfood_chaos_probes.py:{action}"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 
 def detect_opaque_black_frame(rgba_bytes: bytes, width: int, height: int) -> dict[str, Any]:
     """Detect whether an RGBA frame is opaque-black (RGB all zero, alpha=255).
@@ -85,7 +143,7 @@ def detect_opaque_black_frame(rgba_bytes: bytes, width: int, height: int) -> dic
     else:
         reason = "ok"
 
-    return {
+    return_payload = {
         "width": width,
         "height": height,
         "total_pixels": total_pixels,
@@ -96,18 +154,60 @@ def detect_opaque_black_frame(rgba_bytes: bytes, width: int, height: int) -> dic
         "rejected": rejected,
         "reason": reason,
     }
+    _emit_organ_decision_effect(
+        action="detect_opaque_black_frame",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:detect_opaque_black_frame",
+        before=f"rgba:{width}x{height}",
+        after="rejected" if rejected else "ok",
+        receipt_id=f"opaque_black:{width}x{height}:{non_black_rgb_pixels}",
+        effective=True,
+        crashed=False,
+        detail={
+            "width": width,
+            "height": height,
+            "is_opaque_black": is_opaque_black,
+            "rejected": rejected,
+        },
+    )
+    return return_payload
 
 
 def run_opaque_black_synthetic_probe() -> dict[str, Any]:
     """Inject a synthetic 64x64 all-[0, 0, 0, 255] RGBA frame and verify rejection."""
     width, height = 64, 64
     buf = bytes([0, 0, 0, 255]) * (width * height)
-    res = detect_opaque_black_frame(buf, width, height)
+    try:
+        res = detect_opaque_black_frame(buf, width, height)
+    except Exception as exc:
+        _emit_organ_decision_effect(
+            action="run_opaque_black_synthetic_probe",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:run_opaque_black_synthetic_probe",
+            before="synthetic_frame",
+            after=f"error:{type(exc).__name__}",
+            receipt_id="opaque_black_synthetic:crash",
+            effective=False,
+            crashed=True,
+            detail={"error": str(exc)},
+        )
+        raise
     passed = bool(
         res["rejected"] is True
         and res["is_opaque_black"] is True
         and res["non_black_rgb_pixels"] == 0
         and res["rgb_variance"] == 0.0
+    )
+    _emit_organ_decision_effect(
+        action="run_opaque_black_synthetic_probe",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:run_opaque_black_synthetic_probe",
+        before="synthetic_frame",
+        after="passed" if passed else "failed",
+        receipt_id=f"opaque_black_synthetic:{'pass' if passed else 'fail'}",
+        effective=passed,
+        crashed=False,
+        detail={"passed": passed},
     )
     return {
         "probe": "opaque_black_synthetic",
@@ -196,12 +296,29 @@ class FocusClipboardMonitor:
             theft = self._focus_theft_events
             clip_deltas = self._clipboard_seq_deltas_agent
             samples = self._samples
-        return {
+        payload = {
             "focus_theft_events": theft,
             "foreground_stolen": theft > 0,
             "clipboard_seq_deltas_agent": clip_deltas,
             "samples": samples,
         }
+        _emit_organ_decision_effect(
+            action="FocusClipboardMonitor.summary",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:FocusClipboardMonitor.summary",
+            before=f"samples:{samples}",
+            after=f"theft:{theft}:clip:{clip_deltas}",
+            receipt_id=f"focus_clip:{samples}:{theft}:{clip_deltas}",
+            effective=samples > 0 or theft > 0 or clip_deltas > 0,
+            crashed=False,
+            detail={
+                "focus_theft_events": theft,
+                "foreground_stolen": theft > 0,
+                "clipboard_seq_deltas_agent": clip_deltas,
+                "samples": samples,
+            },
+        )
+        return payload
 
 
 def _enum_child_windows(hwnd: int | None) -> list[int]:
@@ -274,6 +391,22 @@ def probe_uia_timeout_and_fallback(
             uia_fallback_reason += "; hwnd not provided or zero"
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    _emit_organ_decision_effect(
+        action="probe_uia_timeout_and_fallback",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:probe_uia_timeout_and_fallback",
+        before=f"uia_probe:timeout_ms={timeout_ms}",
+        after=f"fallback:{fallback_method}" if fallback_used else "uia_ok",
+        receipt_id=f"uia_probe:{'timeout' if timed_out else 'ok'}:{len(child_hwnds)}",
+        effective=fallback_used or uia_node_count > 0,
+        crashed=False,
+        detail={
+            "timed_out": timed_out,
+            "fallback_used": fallback_used,
+            "fallback_method": fallback_method,
+            "enum_child_count": len(child_hwnds),
+        },
+    )
     return {
         "ok": True,
         "hwnd": hwnd,
@@ -513,6 +646,25 @@ def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str,
         and orphan_hdesks == 0
         and error is None
     )
+    _emit_organ_decision_effect(
+        action="probe_culd_crash_recovery",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:probe_culd_crash_recovery",
+        before=f"culd_pid:{initial_pid}",
+        after=f"respawn_pid:{respawn_pid}:{'ok' if ok else 'failed'}",
+        receipt_id=f"culd_crash:{initial_pid}:{respawn_pid}",
+        effective=ok,
+        crashed=error is not None,
+        detail={
+            "ok": ok,
+            "initial_ping_ok": initial_ping_ok,
+            "respawn_ping_ok": respawn_ping_ok,
+            "orphan_child_pids": orphan_child_pids,
+            "orphan_hdesks": orphan_hdesks,
+            "kill_switch_active": kill_switch_active,
+            "error": error,
+        },
+    )
     return {
         "ok": ok,
         "initial_pid": initial_pid,
@@ -530,29 +682,60 @@ def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str,
 
 def probe_copilot_preemption() -> dict[str, Any]:
     """Verify foreground_copilot is blocked without arming and measure yield latency."""
-    policy_result = evaluate_hands_policy(
-        action="click",
-        target="owned_window",
-        desktop_tier="foreground_copilot",
-        arm_foreground_copilot=False,
-    )
-    blocked_without_arm = policy_result.get("allowed") is False
+    try:
+        policy_result = evaluate_hands_policy(
+            action="click",
+            target="owned_window",
+            desktop_tier="foreground_copilot",
+            arm_foreground_copilot=False,
+        )
+        blocked_without_arm = policy_result.get("allowed") is False
 
-    yielded = threading.Event()
-    t0 = time.perf_counter()
+        yielded = threading.Event()
+        t0 = time.perf_counter()
 
-    def _preempt() -> None:
-        yielded.set()
+        def _preempt() -> None:
+            yielded.set()
 
-    t = threading.Thread(target=_preempt, daemon=True)
-    t.start()
-    yielded.wait(timeout=0.5)
-    yield_latency_ms = (time.perf_counter() - t0) * 1000.0
-    t.join(timeout=0.5)
+        t = threading.Thread(target=_preempt, daemon=True)
+        t.start()
+        yielded.wait(timeout=0.5)
+        yield_latency_ms = (time.perf_counter() - t0) * 1000.0
+        t.join(timeout=0.5)
+    except Exception as exc:
+        _emit_organ_decision_effect(
+            action="probe_copilot_preemption",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:probe_copilot_preemption",
+            before="foreground_copilot_unarmed",
+            after=f"error:{type(exc).__name__}",
+            receipt_id="copilot_preemption:crash",
+            effective=False,
+            crashed=True,
+            detail={"error": str(exc)},
+        )
+        raise
 
     threshold_ms = 50.0
+    ok = bool(blocked_without_arm and yield_latency_ms < threshold_ms)
+    _emit_organ_decision_effect(
+        action="probe_copilot_preemption",
+        consumer_id=_DEFAULT_CONSUMER_ID,
+        activation_mechanism="fractalpus/cul/dogfood_chaos_probes.py:probe_copilot_preemption",
+        before="foreground_copilot_unarmed",
+        after="blocked_yield_ok" if ok else "failed",
+        receipt_id=f"copilot_preemption:{'ok' if ok else 'fail'}",
+        effective=ok,
+        crashed=False,
+        detail={
+            "ok": ok,
+            "blocked_without_arm": blocked_without_arm,
+            "yield_latency_ms": round(yield_latency_ms, 3),
+            "threshold_ms": threshold_ms,
+        },
+    )
     return {
-        "ok": bool(blocked_without_arm and yield_latency_ms < threshold_ms),
+        "ok": ok,
         "blocked_without_arm": blocked_without_arm,
         "policy_result": policy_result,
         "yield_latency_ms": round(yield_latency_ms, 3),

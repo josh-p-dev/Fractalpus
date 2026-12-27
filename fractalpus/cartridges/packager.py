@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -57,6 +58,61 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
         "n/a",
     }
 )
+
+
+def _emit_cartridge_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cartridges.packager"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cartridges:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -424,6 +480,25 @@ def scrub_structure(obj: Any) -> tuple[Any, PrivacyScrubReport]:
         removed_keys=tuple(sorted(removed_keys)),
         rules_applied=tuple(sorted(rules_applied)),
     )
+    did_change = report.redactions_count > 0 or len(report.removed_keys) > 0
+    _emit_cartridge_decision_effect(
+        action="scrub_structure",
+        consumer_id="fractalpus.cartridges.privacy_gate",
+        activation_mechanism="fractalpus.cartridges.packager:scrub_structure",
+        before="unscrubbed_structure",
+        after=(
+            f"scrubbed:redactions={report.redactions_count},"
+            f"removed_keys={len(report.removed_keys)}"
+        ),
+        receipt_id=f"scrub:{report.redactions_count}:{len(report.removed_keys)}",
+        effective=did_change,
+        crashed=False,
+        detail={
+            "redactions_count": report.redactions_count,
+            "removed_keys_count": len(report.removed_keys),
+            "rules_applied_count": len(report.rules_applied),
+        },
+    )
     return scrubbed_obj, report
 
 
@@ -661,14 +736,33 @@ def sign_cartridge(
     else:
         raise ValueError(f"Unsupported cartridge signature algorithm: {algorithm!r}")
 
-    return replace(
-        sealed,
-        signature={
-            "algorithm": alg,
-            "key_id": kid,
-            "sig_hex": sig_hex,
-        },
+    new_sig: dict[str, str] = {
+        "algorithm": alg,
+        "key_id": kid,
+        "sig_hex": sig_hex,
+    }
+    did_change = (
+        cartridge.signature != new_sig
+        or cartridge.bundle_sha256 != sealed.bundle_sha256
     )
+    before_state = (
+        f"unsigned:{sealed.bundle_sha256[:12]}"
+        if cartridge.signature is None
+        else f"signed:{cartridge.signature.get('algorithm', '')}:{cartridge.signature.get('key_id', '')}"
+    )
+    signed = replace(sealed, signature=new_sig)
+    _emit_cartridge_decision_effect(
+        action="sign_cartridge",
+        consumer_id="fractalpus.cartridges.verifier",
+        activation_mechanism="fractalpus.cartridges.packager:sign_cartridge",
+        before=before_state,
+        after=f"signed:{alg}:{kid}",
+        receipt_id=f"sig:{alg}:{kid}:{sealed.bundle_sha256[:16]}",
+        effective=did_change,
+        crashed=False,
+        detail={"algorithm": alg, "bundle_sha256": sealed.bundle_sha256},
+    )
+    return signed
 
 
 def export_cartridge(
@@ -806,6 +900,38 @@ def export_cartridge(
             f"{v.detail if hasattr(v, 'detail') else v.get('detail', '')}"
             for v in result.violations
         )
+        _emit_cartridge_decision_effect(
+            action="export_cartridge",
+            consumer_id="fractalpus.cartridges.bundle_consumer",
+            activation_mechanism="fractalpus.cartridges.packager:export_cartridge",
+            before="unexported_repo_ops",
+            after=f"rejected:violations={len(result.violations)}",
+            receipt_id=signed.bundle_sha256 or cartridge_id,
+            effective=False,
+            detail={
+                "cartridge_id": cartridge_id,
+                "violations_count": len(result.violations),
+            },
+        )
         raise ValueError(f"Exported cartridge failed self-verification: {details}")
 
+    _emit_cartridge_decision_effect(
+        action="export_cartridge",
+        consumer_id="fractalpus.cartridges.bundle_consumer",
+        activation_mechanism="fractalpus.cartridges.packager:export_cartridge",
+        before="unexported_repo_ops",
+        after=(
+            f"exported:{cartridge_id},overlays={len(signed.overlays)},"
+            f"squads={len(signed.squads)},smartscripts={len(signed.smartscripts)},"
+            f"probes={len(signed.invariant_probes)}"
+        ),
+        receipt_id=signed.bundle_sha256,
+        effective=True,
+        detail={
+            "cartridge_id": cartridge_id,
+            "redactions_count": merged_report.redactions_count,
+            "signed": bool(signed.signature),
+            "merkle": bool(signed.merkle_root),
+        },
+    )
     return signed

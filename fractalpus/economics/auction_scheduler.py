@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import fnmatch
+import os
+import pathlib
 import time
 from typing import Any
 
@@ -24,6 +26,7 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.economics.pareto_bandit import resolve_economics_provenance
 from fractalpus import jev_adapter
 
 __all__ = [
@@ -45,6 +48,63 @@ __all__ = [
 ]
 
 _WILDCARD_CHARS = ("*", "?", "[")
+
+
+def _emit_auction_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    resolved_provenance = resolve_economics_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.economics.auction_scheduler"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": resolved_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"economics:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=resolved_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _normalize_glob(pattern: str) -> str:
@@ -443,7 +503,7 @@ class ContinuousAuctionScheduler:
             aging_boost=round(aging_boost, 10),
             jev_urgency_multiplier=round(jev_multiplier, 10),
             blocked_by_dependencies=unmet_deps,
-            overlapping_leases=tuple(sorted(overlapping_leases)),
+            overlapping_leases=tuple(sorted(overlapping_leases, key=str)),
             eligible=eligible,
         )
 
@@ -453,7 +513,7 @@ class ContinuousAuctionScheduler:
             self.score_bid(bid, include_pending_contention=include_pending_contention)
             for bid in self._pending.values()
         ]
-        scores.sort(key=lambda s: (-s.value_per_dollar_per_cone, s.task_id))
+        scores.sort(key=lambda s: (-s.value_per_dollar_per_cone, str(s.task_id)))
         return scores
 
     def can_admit(
@@ -490,6 +550,7 @@ class ContinuousAuctionScheduler:
         telemetry: HostResourceTelemetry | None = None,
     ) -> ActiveLease | None:
         """Immediately claim the highest-scoring eligible, resource-admissible bid."""
+        pending_before = len(self._pending)
         for score in self.rank_bids():
             if not score.eligible:
                 continue
@@ -505,7 +566,45 @@ class ContinuousAuctionScheduler:
                 score=score,
             )
             self._active[bid.task_id] = lease
+            _emit_auction_decision_effect(
+                action="claim_next",
+                consumer_id="fractalpus.org_bus.slot_claimer",
+                activation_mechanism=(
+                    "fractalpus.economics.auction_scheduler:"
+                    "ContinuousAuctionScheduler.claim_next"
+                ),
+                before=f"pending:{pending_before}",
+                after=f"leased:{lease.task_id}",
+                receipt_id=(
+                    f"auction_claim:{lease.task_id}:"
+                    f"{round(lease.score.value_per_dollar_per_cone, 6)}"
+                ),
+                effective=True,
+                detail={
+                    "task_id": lease.task_id,
+                    "score": lease.score.value_per_dollar_per_cone,
+                    "pending_before": pending_before,
+                    "active_count": len(self._active),
+                },
+            )
             return lease
+        if pending_before > 0:
+            _emit_auction_decision_effect(
+                action="claim_next",
+                consumer_id="fractalpus.org_bus.slot_claimer",
+                activation_mechanism=(
+                    "fractalpus.economics.auction_scheduler:"
+                    "ContinuousAuctionScheduler.claim_next"
+                ),
+                before=f"pending:{pending_before}",
+                after="no_lease_claimed",
+                receipt_id=f"auction_claim:none:pending={pending_before}",
+                effective=False,
+                detail={
+                    "pending_before": pending_before,
+                    "active_count": len(self._active),
+                },
+            )
         return None
 
     def clear_batch(
@@ -513,12 +612,33 @@ class ContinuousAuctionScheduler:
         telemetry: HostResourceTelemetry | None = None,
     ) -> list[ActiveLease]:
         """Continuously claim all disjoint, ready, resource-admissible bids."""
+        pending_before = len(self._pending)
         claimed: list[ActiveLease] = []
         while True:
             lease = self.claim_next(telemetry)
             if lease is None:
                 break
             claimed.append(lease)
+        _emit_auction_decision_effect(
+            action="clear_batch",
+            consumer_id="fractalpus.org_bus.batch_dispatcher",
+            activation_mechanism=(
+                "fractalpus.economics.auction_scheduler:"
+                "ContinuousAuctionScheduler.clear_batch"
+            ),
+            before=f"pending:{pending_before}",
+            after=f"claimed:{len(claimed)}",
+            receipt_id=(
+                f"auction_clear:{len(claimed)}:"
+                f"{','.join(str(lease.task_id) for lease in claimed[:5]) or 'none'}"
+            ),
+            effective=bool(claimed),
+            detail={
+                "claimed_count": len(claimed),
+                "pending_before": pending_before,
+                "pending_after": len(self._pending),
+            },
+        )
         return claimed
 
     def release_lease(
@@ -536,6 +656,28 @@ class ContinuousAuctionScheduler:
             self._completed.add(task_id)
         elif requeue:
             self._pending[task_id] = lease.bid
+        status_prefix = (
+            "completed:"
+            if completed
+            else ("requeued:" if requeue else "released:")
+        )
+        _emit_auction_decision_effect(
+            action="release_lease",
+            consumer_id="fractalpus.org_bus.slot_claimer",
+            activation_mechanism=(
+                "fractalpus.economics.auction_scheduler:"
+                "ContinuousAuctionScheduler.release_lease"
+            ),
+            before=f"active:{task_id}",
+            after=f"{status_prefix}{task_id}",
+            receipt_id=f"auction_release:{task_id}:completed={int(completed)}",
+            effective=True,
+            detail={
+                "task_id": task_id,
+                "completed": bool(completed),
+                "requeue": bool(requeue),
+            },
+        )
         return True
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -546,9 +688,9 @@ class ContinuousAuctionScheduler:
             "active_count": len(self._active),
             "completed_count": len(self._completed),
             "active_leases": [
-                lease_to_dict(self._active[k]) for k in sorted(self._active)
+                lease_to_dict(self._active[k]) for k in sorted(self._active, key=str)
             ],
-            "completed_tasks": sorted(self._completed),
+            "completed_tasks": sorted(self._completed, key=str),
             "ranked_pending": [score_to_dict(s) for s in ranked],
         }
 

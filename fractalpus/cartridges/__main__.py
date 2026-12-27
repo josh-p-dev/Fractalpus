@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,61 @@ from .packager import export_cartridge
 from .verifier import verify_cartridge
 
 _MERGE_STRATEGIES = ("union", "prefer_imported", "prefer_existing", "prefer_higher_score")
+
+
+def _emit_cartridge_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cartridges.cli"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cartridges:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _load_keyring(keyring_json: str | None) -> CapsuleKeyring | None:
@@ -278,7 +334,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    return int(args.func(args))
+    subcommand = str(getattr(args, "subcommand", "unknown"))
+    rc = int(args.func(args))
+    _emit_cartridge_decision_effect(
+        action=f"cli:{subcommand}",
+        consumer_id="fractalpus.cartridges.cli_user",
+        activation_mechanism="fractalpus.cartridges.__main__:main",
+        before=f"cli_request:{subcommand}",
+        after=f"cli_exit:{subcommand}:rc={rc}",
+        receipt_id=f"cli:{subcommand}:rc={rc}",
+        effective=(rc == 0),
+        crashed=False,
+        detail={
+            "subcommand": subcommand,
+            "rc": rc,
+            "as_json": bool(getattr(args, "json", False)),
+        },
+    )
+    return rc
 
 
 if __name__ == "__main__":

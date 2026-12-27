@@ -45,6 +45,63 @@ from fractalpus.cul.errors import (
 
 logger = logging.getLogger(__name__)
 
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.cdp_channel"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 MAX_WS_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 CHROMIUM_ANTI_THROTTLING_FLAGS: tuple[str, ...] = (
     "--disable-background-timer-throttling",
@@ -1037,6 +1094,15 @@ class CDPChannelManager:
         self._inert_blank_sessions.discard(clean_sid)
         self._sessions[clean_sid] = session
         self._target_to_session[clean_tid] = clean_sid
+        _emit_cul_decision_effect(
+            action="register_tab",
+            consumer_id="cul.cdp_channel.tab_registry_consumer",
+            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.register_tab",
+            before=f"unregistered:{clean_tid}",
+            after=f"registered:{clean_sid}",
+            receipt_id=f"reg:{clean_tid}:{clean_sid}",
+            effective=True,
+        )
         return session
 
     def _pop_session(self, session_id: str) -> CDPTabSession | None:
@@ -1424,6 +1490,15 @@ class CDPChannelManager:
                 if ready is None or ready == "complete":
                     break
                 await asyncio.sleep(0.05)
+        _emit_cul_decision_effect(
+            action="navigate",
+            consumer_id="cul.cdp_channel.navigation_consumer",
+            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.navigate",
+            before=f"origin:{session.origin}",
+            after=f"origin:{updated.origin}",
+            receipt_id=f"nav:{session.target_id}",
+            effective=True,
+        )
         return nav_resp
 
     async def evaluate(
@@ -1649,6 +1724,17 @@ class CDPChannelManager:
             for cmd in commands
         ]
         results = await asyncio.gather(*tasks, return_exceptions=return_exceptions)
+        err_count = sum(1 for r in results if isinstance(r, BaseException))
+        ok_count = len(results) - err_count
+        _emit_cul_decision_effect(
+            action="dispatch_batch",
+            consumer_id="cul.cdp_channel.batch_dispatch_consumer",
+            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.dispatch_batch",
+            before=f"queued:{len(commands)}",
+            after=f"ok:{ok_count},errors:{err_count}",
+            receipt_id=f"batch:{len(commands)}:{ok_count}",
+            effective=ok_count > 0,
+        )
         return list(results)
 
 
@@ -2254,7 +2340,7 @@ def capture_rendered_page_cdp(
         target_url = raw
     else:
         target_url = f"data:text/html;charset=utf-8,{quote(html_or_url, safe='')}"
-    return asyncio.run(
+    result = asyncio.run(
         _capture_rendered_page_cdp_async(
             target_url,
             selector=selector,
@@ -2263,6 +2349,18 @@ def capture_rendered_page_cdp(
             timeout=timeout,
         )
     )
+    png_bytes = result.get("png_bytes") or b""
+    vis = result.get("visibility") or []
+    _emit_cul_decision_effect(
+        action="capture_rendered_page_cdp",
+        consumer_id="cul.cdp_channel.capture_consumer",
+        activation_mechanism="fractalpus/cul/cdp_channel.py:capture_rendered_page_cdp",
+        before="uncaptured",
+        after=f"png_bytes:{len(png_bytes)},els:{len(vis)}",
+        receipt_id=f"cap:{len(png_bytes)}",
+        effective=len(png_bytes) > 0,
+    )
+    return result
 
 
 __all__ = [

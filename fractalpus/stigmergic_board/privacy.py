@@ -150,6 +150,8 @@ def _emit_stigmergy_decision_effect(
         resolved_ops_str = os.path.normpath(os.path.abspath(env_ops_dir))
     else:
         resolved_ops_str = os.path.normpath(os.path.abspath(os.path.join(os.getcwd(), ".ops")))
+        if not os.path.exists(os.path.join(resolved_ops_str, "capability_ledger.jsonl")):
+            return None
 
     is_effective = bool(effective)
     is_crashed = bool(crashed)

@@ -72,6 +72,81 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.lineage"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _parse_iso_utc(raw: str, *, field_name: str = "expiry_utc") -> datetime:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"invalid_{field_name}: must be a non-empty ISO-8601 string")
@@ -1268,13 +1343,33 @@ def promote_winner(
         timestamp_utc=ts_utc,
     )
 
+    applied = False
     if not dry_run:
         event = artifact.to_dict()
         event["event_type"] = "promote"
         _append_jsonl(sdir / _PROMOTIONS_LOG_FILENAME, event)
         rules[prop.proposal_id] = applied_rule
         _write_active_rules_state(sdir, state)
+        applied = True
 
+    if not dry_run:
+        _emit_rsi_decision_effect(
+            action="promote_winner",
+            consumer_id="fractalpus.rsi.loop_and_experiment_consumer",
+            activation_mechanism="fractalpus/rsi/lineage.py:promote_winner",
+            surface="stop",
+            event="rsi.lineage.state_updated",
+            before=f"rule:{prop.proposal_id}:{'existing' if pre_snapshot else 'absent'}",
+            after=f"rule:{prop.proposal_id}:promoted:{promo_id}",
+            receipt_id=f"promote:{promo_id}",
+            effective=bool(applied),
+            crashed=False,
+            detail={
+                "proposal_id": prop.proposal_id,
+                "mode": "apply",
+                "applied": bool(applied),
+            },
+        )
     return artifact
 
 
@@ -1409,6 +1504,22 @@ def _is_rule_expired(
     return False
 
 
+def _rule_has_zero_invocations(rule: Mapping[str, Any]) -> bool:
+    """Return True if *rule* (or its telemetry sub-dicts) explicitly reports <= 0 invocations."""
+    containers: list[Mapping[str, Any]] = [rule]
+    for sub_key in ("telemetry", "live_adoption_telemetry"):
+        sub = rule.get(sub_key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+    for container in containers:
+        for key in ("invoked", "invocations", "invocation_count"):
+            if key in container:
+                val = container[key]
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and val <= 0:
+                    return True
+    return False
+
+
 def run_auto_prune(
     active_rules: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]],
     *,
@@ -1436,6 +1547,7 @@ def run_auto_prune(
     pruned: list[dict[str, Any]] = []
     kept: list[str] = []
     protected: list[str] = []
+    unrealized_potential: list[dict[str, Any]] = []
     pruned_ids: set[str] = set()
 
     for rule_id, rule in sorted(rules_map.items()):
@@ -1445,6 +1557,18 @@ def run_auto_prune(
             or rule.get("status") == "active_incumbent"
         ):
             protected.append(rule_id)
+            continue
+
+        if _rule_has_zero_invocations(rule):
+            unrealized_potential.append(
+                {
+                    "rule_id": rule_id,
+                    "classification": "UNREALIZED_POTENTIAL",
+                    "reason": "zero_invocations_unrealized_potential",
+                    "invoked": 0,
+                }
+            )
+            kept.append(rule_id)
             continue
 
         reasons: list[str] = []
@@ -1496,6 +1620,19 @@ def run_auto_prune(
                 if rid not in protected:
                     protected.append(rid)
                 continue
+            if _rule_has_zero_invocations(live_rule):
+                if not any(u.get("rule_id") == rid for u in unrealized_potential):
+                    unrealized_potential.append(
+                        {
+                            "rule_id": rid,
+                            "classification": "UNREALIZED_POTENTIAL",
+                            "reason": "zero_invocations_unrealized_potential",
+                            "invoked": 0,
+                        }
+                    )
+                if rid not in kept:
+                    kept.append(rid)
+                continue
             caller_rule = rules_map.get(rid, {})
             if caller_rule.get("promotion_id") != live_rule.get("promotion_id"):
                 continue
@@ -1544,11 +1681,32 @@ def run_auto_prune(
             _write_active_rules_state(sdir, state)
         pruned = actual_pruned
 
+    if not dry_run:
+        _emit_rsi_decision_effect(
+            action="run_auto_prune",
+            consumer_id="fractalpus.rsi.loop_and_experiment_consumer",
+            activation_mechanism="fractalpus/rsi/lineage.py:run_auto_prune",
+            surface="stop",
+            event="rsi.lineage.state_updated",
+            before=f"active_rules:{len(rules_map)}",
+            after=f"pruned:{len(pruned)}:kept:{len(kept)}:unrealized:{len(unrealized_potential)}",
+            receipt_id=f"autoprune:w{current_wave}:n{len(rules_map)}",
+            effective=bool(receipt_count > 0),
+            crashed=False,
+            detail={
+                "mode": "apply",
+                "pruned_count": len(pruned),
+                "receipt_count": receipt_count,
+                "kept_count": len(kept),
+                "unrealized_potential_count": len(unrealized_potential),
+            },
+        )
     return {
         "dry_run": dry_run,
         "pruned": pruned,
         "kept": kept,
         "protected": protected,
+        "unrealized_potential": unrealized_potential,
         "loo_mdl_decisions": [d.to_dict() for d in loo_decisions],
         "receipt_count": receipt_count,
     }
@@ -1619,10 +1777,26 @@ class MapElitesArchive3D:
     def insert(self, entry: ArchiveEntry3D) -> bool:
         self.total_attempts += 1
         existing = self._cells.get(entry.cell)
-        if existing is None or entry.fitness > existing.fitness:
+        inserted = existing is None or entry.fitness > existing.fitness
+        if inserted:
             self._cells[entry.cell] = entry
-            return True
-        return False
+        _emit_rsi_decision_effect(
+            action="map_elites_insert",
+            consumer_id="fractalpus.rsi.loop_and_experiment_consumer",
+            activation_mechanism="fractalpus/rsi/lineage.py:MapElitesArchive3D.insert",
+            surface="stop",
+            event="rsi.lineage.state_updated",
+            before=f"cell:{entry.cell}:{existing.program_id if existing else 'empty'}",
+            after=f"cell:{entry.cell}:{entry.program_id if inserted else existing.program_id}",
+            receipt_id=f"mapelites:{entry.program_id}:a{self.total_attempts}",
+            effective=inserted,
+            detail={
+                "inserted": inserted,
+                "cell": list(entry.cell),
+                "fitness": float(entry.fitness),
+            },
+        )
+        return inserted
 
     def best_entries(self, n: int = 5) -> list[ArchiveEntry3D]:
         if n <= 0:
@@ -1757,11 +1931,27 @@ def record_lineage_entry(ops_dir: Path | str, entry: Mapping[str, Any]) -> dict[
         )[:24]
     rec["idempotency_key"] = idem_key
 
-    _io.append_jsonl_locked(
-        default_lineage_path(ops_dir),
-        rec,
-        max_line_bytes=65536,
-        idempotency_key=idem_key,
+    appended = bool(
+        _io.append_jsonl_locked(
+            default_lineage_path(ops_dir),
+            rec,
+            max_line_bytes=65536,
+            idempotency_key=idem_key,
+        )
+    )
+    _emit_rsi_decision_effect(
+        action="record_lineage_entry",
+        consumer_id="fractalpus.rsi.loop_and_experiment_consumer",
+        activation_mechanism="fractalpus/rsi/lineage.py:record_lineage_entry",
+        surface="stop",
+        event="rsi.lineage.state_updated",
+        before=f"lineage:{mutation_id}:{'unrecorded' if appended else 'duplicate'}",
+        after=f"lineage:{mutation_id}:{rec['status'] if appended else 'skipped_duplicate'}",
+        receipt_id=f"lineage:{idem_key}",
+        effective=appended,
+        crashed=False,
+        ops_dir=ops_dir,
+        detail={"appended": appended},
     )
     return rec
 
@@ -1912,7 +2102,7 @@ def run_meta_rsi_loop(
 __all__ = [
     "ALLOWED_RISK_TIERS",
     "ALLOWED_TARGET_SURFACES",
-    "AnchoredCoevolutionForge",
+    "AnchoredCoevolutionForge",  # noqa: F822
     "ArchiveEntry3D",
     "EvoTraceRejector",
     "HeldOutSplitSpec",

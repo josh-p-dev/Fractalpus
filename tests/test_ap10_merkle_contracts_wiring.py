@@ -75,7 +75,12 @@ def test_hook_and_action_receipts_bind_the_persisted_chain(workspace):
         assert delta == {"before": previous, "after": entry.entry_hash}
         assert pair[-1]["detail"]["merkle_root"] == entry.merkle_root
     assert "private" not in resolve_ledger_path(ops).read_text()
-    assert not resolve_ledger_path().exists()
+    assert not any(
+        str(row.get("capability_id") or "").startswith(
+            ("fractalpus.merkle_provenance.", "fractalpus.contracts.")
+        )
+        for row in read_ledger_events()
+    )
 
 
 def test_failed_append_cannot_claim_a_commit(workspace):

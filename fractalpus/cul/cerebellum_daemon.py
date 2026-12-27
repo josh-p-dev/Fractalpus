@@ -48,7 +48,6 @@ from fractalpus.smartscripts.cerebellum_compiler import (
     ActionSpaceDemotionCompiler,
     DemotionEquivalenceVerifier,
     DemotionReport,
-    verify_demotion_equivalence,
 )
 from fractalpus.smartscripts.trajectory_cerebellum import (
     ActionTrajectory,
@@ -250,6 +249,71 @@ def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | Non
         return Path(state_dir)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     return root / DEFAULT_CEREBELLUM_DIR
+
+
+def _infer_ops_dir(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    if path.name == PLAYBOOKS_DIRNAME and path.parent.name == "cerebellum":
+        return path.parent.parent
+    if path.name == "cerebellum":
+        return path.parent
+    return None
+
+
+def _emit_cerebellum_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.cerebellum_daemon"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _extract_step_target(step: TrajectoryStep) -> str:
@@ -504,10 +568,26 @@ class PlaybookStore:
                 f"Cannot register unsealed/corrupted playbook {playbook.playbook_id!r}: {reason}"
             )
         with self._lock:
+            prev = self._playbooks.get(playbook.playbook_id)
+            prev_version = prev.version if prev is not None else 0
             target = self._playbook_path(playbook.playbook_id)
             playbook.save(target)
             self._playbooks[playbook.playbook_id] = copy.deepcopy(playbook)
-            return target
+        _emit_cerebellum_decision_effect(
+            action="playbook_register",
+            consumer_id="cul.cerebellum.playbook_store_consumer",
+            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:PlaybookStore.register",
+            before=f"v{prev_version}" if prev_version else "absent",
+            after=f"v{playbook.version}:{str(playbook.playbook_sha256)[:12]}",
+            receipt_id=f"{playbook.playbook_id}:v{playbook.version}",
+            effective=True,
+            ops_dir=_infer_ops_dir(self.playbooks_dir),
+            detail={
+                "playbook_id": str(playbook.playbook_id),
+                "version": int(playbook.version),
+            },
+        )
+        return target
 
     def get(self, playbook_id: str, version: int | None = None) -> CompiledPlaybook | None:
         with self._lock:
@@ -713,6 +793,21 @@ class LiveTrajectoryRecorder:
                 handle.write(line)
                 handle.flush()
                 os.fsync(handle.fileno())
+        _emit_cerebellum_decision_effect(
+            action="record_trajectory",
+            consumer_id="cul.cerebellum.trajectory_log_consumer",
+            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:LiveTrajectoryRecorder.record_trajectory",
+            before="unrecorded",
+            after="quarantined" if quarantined_reasons else "recorded",
+            receipt_id=str(norm.trajectory_id),
+            effective=True,
+            ops_dir=_infer_ops_dir(self.state_dir),
+            detail={
+                "trajectory_id": str(norm.trajectory_id),
+                "steps_count": len(norm.steps),
+                "quarantined": bool(quarantined_reasons),
+            },
+        )
         return norm
 
     def load_trajectories(self) -> list[ActionTrajectory]:
@@ -1377,7 +1472,27 @@ class CerebellumDistillerDaemon:
             self._state["quarantined_trajectory_ids"] = sorted(set(quarantined_ids))
             self._state["last_cycle"] = report.to_dict()
             self._persist_state()
-            return report
+        _emit_cerebellum_decision_effect(
+            action="run_distillation_cycle",
+            consumer_id="cul.cerebellum.distiller_consumer",
+            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:CerebellumDistillerDaemon.run_distillation_cycle",
+            before=f"cycle:{cycle_index - 1}:trajs:{len(all_trajectories)}",
+            after=f"cycle:{cycle_index}:compiled:{len(compiled_ids)}:skipped:{len(skipped_ids)}",
+            receipt_id=f"distill_cycle:{cycle_index}",
+            effective=bool(compiled_ids or demoted_playbooks),
+            ops_dir=_infer_ops_dir(self.state_dir),
+            detail={
+                "cycle_index": int(cycle_index),
+                "trajectories_loaded": len(all_trajectories),
+                "trajectories_quarantined": int(report.trajectories_quarantined),
+                "clusters_found": len(clusters),
+                "compiled_count": len(compiled_ids),
+                "skipped_count": len(skipped_ids),
+                "demoted_count": len(demoted_playbooks),
+                "equivalence_verified_count": int(equivalence_verified_count),
+            },
+        )
+        return report
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1546,7 +1661,7 @@ class SelfHealingReplayRunner:
         engine_tier = str(stored_tier or pb_meta.get("engine_tier") or "")
         escalation_reason = str(stored_esc_reason or pb_meta.get("escalation_reason") or "")
 
-        return ReplayReceipt(
+        replay_receipt = ReplayReceipt(
             playbook_id=resulting_playbook.playbook_id,
             version=resulting_playbook.version,
             previous_version=previous_version,
@@ -1578,3 +1693,26 @@ class SelfHealingReplayRunner:
             error_message=receipt.error_message,
             timestamp_utc=receipt.timestamp_utc or _utc_now_iso(),
         )
+        _emit_cerebellum_decision_effect(
+            action="replay",
+            consumer_id="cul.cerebellum.replay_consumer",
+            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:SelfHealingReplayRunner.replay",
+            before=f"v{previous_version}",
+            after=(
+                f"v{resulting_playbook.version}:"
+                f"{'healed' if healed else ('verified' if receipt.verified else 'unverified')}"
+            ),
+            receipt_id=f"{resulting_playbook.playbook_id}:v{resulting_playbook.version}:replay",
+            effective=bool(receipt.verified),
+            ops_dir=_infer_ops_dir(self.store.playbooks_dir),
+            detail={
+                "playbook_id": str(resulting_playbook.playbook_id),
+                "version": int(resulting_playbook.version),
+                "verified": bool(receipt.verified),
+                "healed": bool(healed),
+                "drift_detected": bool(drift_detected),
+                "execution_kind": str(execution_kind),
+                "steps_executed": int(receipt.steps_executed),
+            },
+        )
+        return replay_receipt

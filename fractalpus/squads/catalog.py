@@ -33,6 +33,36 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MAX_OVERLAY_CHARS = 800
 
 
+def _emit_catalog_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.squads.speciation_engine import _emit_squad_decision_effect
+    except Exception:
+        return None
+    return _emit_squad_decision_effect(
+        organ_id="fractalpus.squads.catalog",
+        action=action,
+        consumer_id=consumer_id,
+        activation_mechanism=activation_mechanism,
+        before=before,
+        after=after,
+        receipt_id=receipt_id,
+        effective=effective,
+        ops_dir=ops_dir,
+        detail=detail,
+    )
+
+
 @dataclass(frozen=True)
 class _CatalogSpec:
     squad_id: str
@@ -806,6 +836,24 @@ def _prepare_repo_squad_entry(
             "squad_id": squad.squad_id,
         },
     )
+    _emit_catalog_decision_effect(
+        action="resolve_overlay",
+        consumer_id="squads.overlay_consumer",
+        activation_mechanism="fractalpus.squads.catalog:_prepare_repo_squad_entry",
+        before=f"raw_overlay:{overlay_id}",
+        after=f"allowed:{overlay_id}" if allowed else f"rejected:{overlay_id}",
+        receipt_id=(
+            f"overlay:{squad.squad_id}:{receipt_sha[:12]}"
+            if allowed
+            else f"overlay:rejected:{squad.squad_id}"
+        ),
+        effective=bool(allowed),
+        detail={
+            "squad_id": squad.squad_id,
+            "overlay_id": overlay_id,
+            "firewall_allowed": bool(allowed),
+        },
+    )
     if not allowed:
         return None
 
@@ -839,7 +887,18 @@ def list_speciated_squads(repo_root: str | Path | None = None) -> list[dict[str,
         entry = _prepare_repo_squad_entry(sq)
         if entry is not None:
             merged[entry["squad_id"]] = entry
-    return list(merged.values())
+    result = list(merged.values())
+    _emit_catalog_decision_effect(
+        action="list_speciated_squads",
+        consumer_id="squads.catalog_consumer",
+        activation_mechanism="fractalpus.squads.catalog:list_speciated_squads",
+        before="unlisted_catalog",
+        after=f"listed:{len(result)}",
+        receipt_id=f"catalog:list:{len(result)}",
+        effective=True,
+        detail={"count": len(result), "repo_root_provided": repo_root is not None},
+    )
+    return result
 
 
 def _language_verification_invariants(
@@ -1019,6 +1078,21 @@ def match_lane_to_speciated_squad(
             list(verification_invariants)
             if verification_invariants is not None
             else list(entry.get("verification_invariants", ()))
+        )
+        _emit_catalog_decision_effect(
+            action="match_lane_to_speciated_squad",
+            consumer_id="squads.lane_matcher_consumer",
+            activation_mechanism="fractalpus.squads.catalog:match_lane_to_speciated_squad",
+            before=f"unmatched_lane:{lane_title[:48]}",
+            after=f"matched:{entry['squad_id']}:{match_source}",
+            receipt_id=f"match:{entry['squad_id']}:{receipt_sha[:12]}",
+            effective=True,
+            detail={
+                "squad_id": str(entry["squad_id"]),
+                "match_source": match_source,
+                "match_score": round(float(match_score), 4),
+                "is_stage0_strangler": bool(is_stage0_strangler),
+            },
         )
         return {
             "squad_id": str(entry["squad_id"]),

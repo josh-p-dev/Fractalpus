@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import posixpath
 import re
 from collections.abc import Mapping
@@ -54,6 +55,78 @@ _POSIX_USER_PATH_RE = re.compile(
 )
 
 _SNAKE_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.ephemeral_promoter"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -260,6 +333,19 @@ def detect_promotable_helpers(
                 "receipts": [r.to_dict() for r in runs],
             }
         )
+    _emit_rsi_decision_effect(
+        action="detect_promotable_helpers",
+        consumer_id="fractalpus.rsi.autopr_and_cli_consumer",
+        activation_mechanism="fractalpus/rsi/ephemeral_promoter.py:detect_promotable_helpers",
+        surface="stop",
+        event="rsi.ephemeral_promoter.promotion_evaluated",
+        before=f"helpers_grouped:{len(grouped)}",
+        after=f"promotable:{len(promotable)}",
+        receipt_id=f"detect-helpers:{len(grouped)}:{len(promotable)}",
+        effective=len(promotable) > 0,
+        ops_dir=ops_dir,
+        detail={"grouped_count": len(grouped), "promotable_count": len(promotable)},
+    )
     return promotable
 
 
@@ -281,22 +367,37 @@ def propose_helper_promotion(
     Never mutates repository source files. Raises ``ImmutableRailViolation`` (exit 3)
     if the target path or content violates an immutable safety rail.
     """
+    def _reject(reasons: list[str], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        _emit_rsi_decision_effect(
+            action="propose_helper_promotion",
+            consumer_id="fractalpus.rsi.autopr_and_cli_consumer",
+            activation_mechanism="fractalpus/rsi/ephemeral_promoter.py:propose_helper_promotion",
+            surface="stop",
+            event="rsi.ephemeral_promoter.promotion_evaluated",
+            before=f"helper:{content_sha256[:12]}:unproposed",
+            after=f"ineligible:{','.join(reasons)}",
+            receipt_id=f"propose-reject:{content_sha256[:12]}",
+            effective=False,
+            ops_dir=ops_dir,
+            detail={"eligible": False, "proposed": False, "reasons": reasons},
+        )
+        out: dict[str, Any] = {
+            "eligible": False,
+            "proposed": False,
+            "reasons": reasons,
+        }
+        if extra:
+            out.update(extra)
+        return out
+
     if target_relpath is not None:
         raw_target = str(target_relpath).strip()
         if _is_unsafe_relpath(raw_target):
-            return {
-                "eligible": False,
-                "proposed": False,
-                "reasons": [f"unsafe_target_path:{raw_target}"],
-            }
+            return _reject([f"unsafe_target_path:{raw_target}"])
         candidate_target = normalize_repo_relpath(raw_target, repo_root=repo_root)
     else:
         if _is_unsafe_relpath(str(target_dir)):
-            return {
-                "eligible": False,
-                "proposed": False,
-                "reasons": [f"unsafe_target_dir:{target_dir}"],
-            }
+            return _reject([f"unsafe_target_dir:{target_dir}"])
         candidate_target = compute_proposed_target_path(
             f"helper_{content_sha256[:12]}.py", target_dir=target_dir
         )
@@ -311,35 +412,19 @@ def propose_helper_promotion(
     )
 
     if not _is_allowlisted_target(candidate_target):
-        return {
-            "eligible": False,
-            "proposed": False,
-            "reasons": [f"target_outside_allowlist:{candidate_target}"],
-        }
+        return _reject([f"target_outside_allowlist:{candidate_target}"])
 
     candidates = detect_promotable_helpers(ops_dir, min_disjoint_tasks=min_disjoint_tasks)
     match = next((c for c in candidates if c["content_sha256"] == content_sha256), None)
     if match is None:
-        return {
-            "eligible": False,
-            "proposed": False,
-            "reasons": [f"insufficient_disjoint_tasks:<{max(1, int(min_disjoint_tasks))}"],
-        }
+        return _reject([f"insufficient_disjoint_tasks:<{max(1, int(min_disjoint_tasks))}"])
 
     if not isinstance(helper_content, str) or not helper_content.strip():
-        return {
-            "eligible": False,
-            "proposed": False,
-            "reasons": ["empty_helper_content"],
-        }
+        return _reject(["empty_helper_content"])
 
     leak_reasons = scan_for_leaks(helper_content)
     if leak_reasons:
-        return {
-            "eligible": False,
-            "proposed": False,
-            "reasons": [f"leak_detected:{r}" for r in leak_reasons],
-        }
+        return _reject([f"leak_detected:{r}" for r in leak_reasons])
 
     if evotrace_rejector is not None:
         check_result = evotrace_rejector.check_added_lines(
@@ -359,12 +444,7 @@ def propose_helper_promotion(
             rejected = not bool(check_result[0])
             reintroduced = list(check_result[1])
         if rejected:
-            return {
-                "eligible": False,
-                "proposed": False,
-                "reasons": ["evotrace_churn_rejected"],
-                "reintroduced_lines": reintroduced,
-            }
+            return _reject(["evotrace_churn_rejected"], {"reintroduced_lines": reintroduced})
 
     if target_relpath is None:
         candidate_target = compute_proposed_target_path(
@@ -378,11 +458,7 @@ def propose_helper_promotion(
             ops_dir=ops_dir,
         )
         if not _is_allowlisted_target(candidate_target):
-            return {
-                "eligible": False,
-                "proposed": False,
-                "reasons": [f"target_outside_allowlist:{candidate_target}"],
-            }
+            return _reject([f"target_outside_allowlist:{candidate_target}"])
 
     mutation_id = f"liveswe-{content_sha256[:12]}"
     proposed_diff_sha256 = hashlib.sha256(helper_content.encode("utf-8")).hexdigest()
@@ -403,6 +479,19 @@ def propose_helper_promotion(
         source="ephemeral_promoter",
         payload=payload,
         idempotency_key=mutation_id,
+    )
+    _emit_rsi_decision_effect(
+        action="propose_helper_promotion",
+        consumer_id="fractalpus.rsi.autopr_and_cli_consumer",
+        activation_mechanism="fractalpus/rsi/ephemeral_promoter.py:propose_helper_promotion",
+        surface="stop",
+        event="rsi.ephemeral_promoter.promotion_evaluated",
+        before=f"helper:{content_sha256[:12]}:unproposed",
+        after=f"proposed:{mutation_id}:{candidate_target}",
+        receipt_id=f"propose-helper:{mutation_id}",
+        effective=True,
+        ops_dir=ops_dir,
+        detail={"eligible": True, "proposed": True, "target_path": candidate_target},
     )
     return {
         "eligible": True,

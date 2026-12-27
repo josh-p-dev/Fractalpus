@@ -1026,7 +1026,7 @@ def _build_recommendation(
         try:
             from .strangler_planner import plan_strangler_split
 
-            plan = plan_strangler_split(rel_path, repo_path=repo_root)
+            plan = plan_strangler_split(rel_path, repo_path=repo_root, emit_ledger=False)
             cells_dir = str(plan.get("cells_dir") or cells_dir)
             for cell in plan.get("cells") or []:
                 suggested_cells.append(
@@ -1116,6 +1116,7 @@ def scan_contention(
     max_commits: int = 200,
     git_timeout_s: float = 2.5,
     exclude_tests: bool = True,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Scan a repository for Amdahl contention locks and return a structured report."""
     started = time.perf_counter()
@@ -1125,6 +1126,23 @@ def scan_contention(
     source_files = _walk_source_files(root, exclude_tests=exclude_tests, godot_roots=godot_roots)
     if not source_files:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="scan_contention",
+                consumer_id="fractalpus.architect.wave_compiler",
+                activation_mechanism="fractalpus.architect.contention_radar:scan_contention",
+                before="unscanned_repo",
+                after="contention_scanned:files=0,parallelism=100,band=high",
+                receipt_id=f"contention_radar:{root.name}:files=0",
+                effective=True,
+                ops_dir=root / ".ops",
+                detail={
+                    "files_scanned": 0,
+                    "parallelism_score": 100,
+                    "parallelism_band": "high",
+                    "top_locks_count": 0,
+                },
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "repo_root": str(root),
@@ -1285,6 +1303,29 @@ def scan_contention(
         f"estimated serial fraction: {amdahl_serial}."
     )
 
+    if emit_ledger:
+        _emit_architect_decision_effect(
+            action="scan_contention",
+            consumer_id="fractalpus.architect.wave_compiler",
+            activation_mechanism="fractalpus.architect.contention_radar:scan_contention",
+            before=f"unscanned_repo:files={len(records)}",
+            after=(
+                f"contention_scanned:score={parallelism_score},"
+                f"band={band},locks={len(top_locks)}"
+            ),
+            receipt_id=f"contention_radar:{root.name}:files={len(records)}:score={parallelism_score}",
+            effective=True,
+            ops_dir=root / ".ops",
+            detail={
+                "files_scanned": len(records),
+                "parallelism_score": parallelism_score,
+                "parallelism_band": band,
+                "top_locks_count": len(top_locks),
+                "git_available": git_available,
+                "commits_analyzed": commits_analyzed,
+            },
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
@@ -1332,3 +1373,65 @@ def format_scan_summary(report: dict[str, Any]) -> str:
 
 
 __all__ = ["scan_contention", "format_scan_summary"]
+
+
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.architect.contention_radar"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None

@@ -24,7 +24,10 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.jev_adapter import ask_pack
-from fractalpus.voi_planner.token_accounting import count_tokens_exact
+from fractalpus.voi_planner.token_accounting import (
+    count_tokens_exact,
+    get_voi_telemetry_provenance,
+)
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -175,6 +178,68 @@ _BRANCH_NODES = (
 
 def _clamp_prob(p: float, eps: float = 1e-6) -> float:
     return max(eps, min(1.0 - eps, float(p)))
+
+
+def _emit_voi_decision_effect(
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.voi_planner.allocator"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_provenance = provenance or get_voi_telemetry_provenance()
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": "pre_tool_use",
+        "event": "voi_scout_allocation_decision",
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": eff_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase="pre_tool_use:voi_scout_allocation_decision",
+            invoked=True,
+            effective=bool(effective),
+            provenance=eff_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "surface": "pre_tool_use",
+                "event": "voi_scout_allocation_decision",
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def shannon_entropy(p: float) -> float:
@@ -1066,6 +1131,25 @@ class VoIScoutAllocator:
         non_positive = [v for v in valuations if v.net_voi <= min_net_voi]
 
         if not positive:
+            _emit_voi_decision_effect(
+                consumer_id="research_plan.voi_scout_manifest_consumer",
+                activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.select_next_batch",
+                before=f"candidates={len(valuations)}:min_net_voi={min_net_voi}",
+                after="stop:marginal_voi_below_cost:selected=0",
+                receipt_id=(
+                    f"voi_select:stop:marginal_voi_below_cost:"
+                    f"candidates={len(valuations)}:skipped={len(valuations)}"
+                ),
+                effective=False,
+                crashed=False,
+                detail={
+                    "action": "select_next_batch",
+                    "selected_count": 0,
+                    "skipped_count": len(valuations),
+                    "should_stop": True,
+                    "stop_reason": "marginal_voi_below_cost",
+                },
+            )
             return AllocationDecision(
                 selected=[],
                 skipped=valuations,
@@ -1104,6 +1188,25 @@ class VoIScoutAllocator:
                 skipped.append(val)
 
         if not selected:
+            _emit_voi_decision_effect(
+                consumer_id="research_plan.voi_scout_manifest_consumer",
+                activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.select_next_batch",
+                before=f"candidates={len(valuations)}:positive={len(positive)}",
+                after="stop:budget_exhausted:selected=0",
+                receipt_id=(
+                    f"voi_select:stop:budget_exhausted:"
+                    f"candidates={len(valuations)}:skipped={len(valuations)}"
+                ),
+                effective=False,
+                crashed=False,
+                detail={
+                    "action": "select_next_batch",
+                    "selected_count": 0,
+                    "skipped_count": len(valuations),
+                    "should_stop": True,
+                    "stop_reason": "budget_exhausted",
+                },
+            )
             return AllocationDecision(
                 selected=[],
                 skipped=valuations,
@@ -1120,6 +1223,25 @@ class VoIScoutAllocator:
                 jev_cost_usd=self.jev_cost_usd,
             )
 
+        _emit_voi_decision_effect(
+            consumer_id="research_plan.voi_scout_manifest_consumer",
+            activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.select_next_batch",
+            before=f"candidates={len(valuations)}:positive={len(positive)}",
+            after=f"selected={len(selected)}:skipped={len(skipped)}",
+            receipt_id=(
+                f"voi_select:batch:selected={len(selected)}:"
+                f"skipped={len(skipped)}:est_tok={used_tokens}"
+            ),
+            effective=bool(selected),
+            crashed=False,
+            detail={
+                "action": "select_next_batch",
+                "selected_count": len(selected),
+                "skipped_count": len(skipped),
+                "should_stop": False,
+                "stop_reason": None,
+            },
+        )
         return AllocationDecision(
             selected=selected,
             skipped=skipped,
@@ -1341,6 +1463,31 @@ class VoIScoutAllocator:
             token_reduction_pct=token_reduction_pct,
             dependency_recall=dependency_recall,
             receipt_kind="deterministic_offline_parity",
+        )
+        loop_effective = bool(
+            (max_rounds is None or max_rounds > 0)
+            and rounds > 0
+            and len(scouted_ids) > 0
+        )
+        _emit_voi_decision_effect(
+            consumer_id="research_plan.voi_scout_manifest_consumer",
+            activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.run_active_inference_loop",
+            before=f"targets={len(self._targets)}:max_rounds={max_rounds}",
+            after=f"stop:{stop_reason}:scouted={len(scouted_ids)}:rounds={rounds}",
+            receipt_id=(
+                f"voi_loop:stop:{stop_reason}:rounds={rounds}:"
+                f"scouted={len(scouted_ids)}:skipped={len(skipped_ids)}"
+            ),
+            effective=loop_effective,
+            crashed=False,
+            detail={
+                "action": "run_active_inference_loop",
+                "rounds": rounds,
+                "scouted_count": len(scouted_ids),
+                "skipped_count": len(skipped_ids),
+                "should_stop": True,
+                "stop_reason": stop_reason,
+            },
         )
         return VoILoopResult(
             scouted_target_ids=scouted_ids,

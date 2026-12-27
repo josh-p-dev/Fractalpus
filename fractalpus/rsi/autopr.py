@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -26,7 +27,7 @@ from .immutable_rails import (
     check_path_immutable,
     normalize_repo_relpath,
 )
-from .lineage import read_lineage, record_lineage_entry
+from .lineage import record_lineage_entry
 
 __all__ = [
     "TIER2_ALLOWLISTED_EXACT_PATHS",
@@ -85,6 +86,78 @@ _SYNTHETIC_MARKERS: tuple[str, ...] = (
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.autopr"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _validate_safe_identifier(value: str, field_name: str) -> str:
@@ -377,6 +450,19 @@ def activate_tier1_overlay(
         },
     )
 
+    _emit_rsi_decision_effect(
+        action="activate_tier1_overlay",
+        consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+        activation_mechanism="fractalpus/rsi/autopr.py:activate_tier1_overlay",
+        surface="pre_tool_use",
+        event="rsi.autopr.tier1_overlay_activated",
+        before=f"overlay:{surface}:previous",
+        after=f"overlay:{surface}:active:{mutation_id}",
+        receipt_id=f"tier1:{mutation_id}:{payload_sha256[:12]}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
+
     return {
         "mutation_id": mutation_id,
         "surface": surface,
@@ -594,7 +680,7 @@ def evaluate_tier2_autopr_gate(
                 )
             except Exception:
                 pass
-        return {
+        result = {
             "allowed": False,
             "auto_merge_eligible": False,
             "exit_code": IMMUTABLE_RAIL_EXIT_CODE,
@@ -609,6 +695,25 @@ def evaluate_tier2_autopr_gate(
             },
             "receipt_sha256s": {},
         }
+        _emit_rsi_decision_effect(
+            action="evaluate_tier2_autopr_gate",
+            consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+            activation_mechanism="fractalpus/rsi/autopr.py:evaluate_tier2_autopr_gate",
+            surface="pre_tool_use",
+            event="rsi.autopr.tier2_gate_evaluated",
+            before="tier2_gate_unevaluated",
+            after=f"tier2_gate:{'allowed' if result['allowed'] else 'blocked'}:rc={result['exit_code']}",
+            receipt_id=f"autopr-gate:{mutation_id or 'anon'}:{len(paths_list)}",
+            effective=True,
+            ops_dir=ops_dir,
+            detail={
+                "allowed": result["allowed"],
+                "auto_merge_eligible": result["auto_merge_eligible"],
+                "gate_exit_code": result["exit_code"],
+                "target_count": len(paths_list),
+            },
+        )
+        return result
 
     reasons: list[str] = []
     receipt_sha256s: dict[str, str] = {}
@@ -693,7 +798,7 @@ def evaluate_tier2_autopr_gate(
         reasons.append("missing_mutation_id")
 
     all_ok = allowlist_ok and ci_ok and holdout_ok and colmad_ok and rollback_ok
-    return {
+    result = {
         "allowed": all_ok,
         "auto_merge_eligible": all_ok,
         "exit_code": 0 if all_ok else 1,
@@ -708,6 +813,25 @@ def evaluate_tier2_autopr_gate(
         },
         "receipt_sha256s": receipt_sha256s,
     }
+    _emit_rsi_decision_effect(
+        action="evaluate_tier2_autopr_gate",
+        consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+        activation_mechanism="fractalpus/rsi/autopr.py:evaluate_tier2_autopr_gate",
+        surface="pre_tool_use",
+        event="rsi.autopr.tier2_gate_evaluated",
+        before="tier2_gate_unevaluated",
+        after=f"tier2_gate:{'allowed' if result['allowed'] else 'blocked'}:rc={result['exit_code']}",
+        receipt_id=f"autopr-gate:{mutation_id or 'anon'}:{len(paths_list)}",
+        effective=True,
+        ops_dir=ops_dir,
+        detail={
+            "allowed": result["allowed"],
+            "auto_merge_eligible": result["auto_merge_eligible"],
+            "gate_exit_code": result["exit_code"],
+            "target_count": len(paths_list),
+        },
+    )
+    return result
 
 
 def _extract_receipt_sha(receipt: HoldoutGateReceipt | Mapping[str, Any] | None) -> str:
@@ -771,6 +895,18 @@ def prepare_tier2_autopr_packet(
     ]
     body = "\n".join(lines) + "\n"
 
+    _emit_rsi_decision_effect(
+        action="prepare_tier2_autopr_packet",
+        consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+        activation_mechanism="fractalpus/rsi/autopr.py:prepare_tier2_autopr_packet",
+        surface="pre_tool_use",
+        event="rsi.autopr.tier2_packet_prepared",
+        before=f"packet:{mutation_id}:unprepared",
+        after=f"packet:{mutation_id}:{gate_verdict}",
+        receipt_id=f"packet:{mutation_id}:{diff_sha256[:12]}",
+        effective=True,
+    )
+
     return {
         "mutation_id": mutation_id,
         "branch": branch,
@@ -824,6 +960,18 @@ def execute_tier2_autopr(
         holdout_pack_path=holdout_pack_path,
     )
     if not gate_result["allowed"]:
+        _emit_rsi_decision_effect(
+            action="execute_tier2_autopr",
+            consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+            activation_mechanism="fractalpus/rsi/autopr.py:execute_tier2_autopr",
+            surface="pre_tool_use",
+            event="rsi.autopr.tier2_executed",
+            before=f"tier2_exec:{mutation_id}:pending",
+            after=f"tier2_exec:{mutation_id}:blocked",
+            receipt_id=f"exec-blocked:{mutation_id}",
+            effective=True,
+            ops_dir=ops_dir,
+        )
         return gate_result
 
     packet = prepare_tier2_autopr_packet(
@@ -892,6 +1040,19 @@ def execute_tier2_autopr(
                 "receipt_sha256s": packet["receipt_sha256s"],
             },
         )
+
+    _emit_rsi_decision_effect(
+        action="execute_tier2_autopr",
+        consumer_id="fractalpus.evolution.gepa_dgm_daemon_consumer",
+        activation_mechanism="fractalpus/rsi/autopr.py:execute_tier2_autopr",
+        surface="pre_tool_use",
+        event="rsi.autopr.tier2_executed",
+        before=f"tier2_exec:{mutation_id}:pending",
+        after=f"tier2_exec:{mutation_id}:{status}",
+        receipt_id=f"exec:{mutation_id}:{packet['diff_sha256'][:12]}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
 
     return {
         "allowed": True,

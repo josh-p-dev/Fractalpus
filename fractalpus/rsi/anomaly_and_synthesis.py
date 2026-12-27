@@ -16,6 +16,79 @@ import uuid
 
 IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 
+_ORGAN_ID = "fractalpus.rsi.anomaly_and_synthesis"
+_CONSUMER_ID = "fractalpus.rsi.loop_and_autopr_consumer"
+_SURFACE = "post_tool_use"
+_EVENT = "rsi.anomaly_synthesis.proposal_emitted"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    event: str = _EVENT,
+    surface: str = _SURFACE,
+    consumer_id: str = _CONSUMER_ID,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 
 def validate_identifier(name: str) -> str:
     """Strictly validate an identifier name before using it in filenames or keys."""
@@ -55,6 +128,7 @@ class AdaptiveAnomalyDetector:
         fallback_rate_threshold: int = 5,
         adaptive_z_threshold: float = 3.0,
         clock: Callable[[], float] | None = None,
+        ops_dir: str | Path | None = None,
     ) -> None:
         if warmup_min_samples < 0:
             raise ValueError("warmup_min_samples must be >= 0")
@@ -80,6 +154,7 @@ class AdaptiveAnomalyDetector:
         self.adaptive_z_threshold = float(adaptive_z_threshold)
 
         self._clock = clock if clock is not None else time.time
+        self._ops_dir = ops_dir
         self._started_at = float(self._clock())
         self._windows: dict[str, deque[float]] = {}
         self._baseline: dict[str, deque[float]] = {}
@@ -139,6 +214,14 @@ class AdaptiveAnomalyDetector:
             return None
 
         if now < self._cooldowns.get(event_type, float("-inf")):
+            _emit_rsi_decision_effect(
+                activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:AdaptiveAnomalyDetector.observe",
+                before=f"count={count}",
+                after="no_anomaly_emitted",
+                receipt_id=f"anomaly_eval:{event_type}:{int(now)}",
+                effective=False,
+                ops_dir=self._ops_dir,
+            )
             return None
 
         active_mode = self._mode_at(now)
@@ -147,6 +230,14 @@ class AdaptiveAnomalyDetector:
             score = float(count)
             threshold = float(fallback_threshold)
             if count < fallback_threshold:
+                _emit_rsi_decision_effect(
+                    activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:AdaptiveAnomalyDetector.observe",
+                    before=f"count={count}",
+                    after="no_anomaly_emitted",
+                    receipt_id=f"anomaly_eval:{event_type}:{int(now)}",
+                    effective=False,
+                    ops_dir=self._ops_dir,
+                )
                 return None
             message = (
                 f"Anomaly detected for {event_type!r} in fallback mode: "
@@ -156,6 +247,14 @@ class AdaptiveAnomalyDetector:
         else:
             samples = list(self._baseline.get(event_type, ()))
             if not samples:
+                _emit_rsi_decision_effect(
+                    activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:AdaptiveAnomalyDetector.observe",
+                    before=f"count={count}",
+                    after="no_anomaly_emitted",
+                    receipt_id=f"anomaly_eval:{event_type}:{int(now)}",
+                    effective=False,
+                    ops_dir=self._ops_dir,
+                )
                 return None
             mean = statistics.fmean(samples)
             raw_std = statistics.pstdev(samples) if len(samples) >= 2 else 0.0
@@ -164,6 +263,14 @@ class AdaptiveAnomalyDetector:
             score = z
             threshold = float(self.adaptive_z_threshold)
             if z < self.adaptive_z_threshold:
+                _emit_rsi_decision_effect(
+                    activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:AdaptiveAnomalyDetector.observe",
+                    before=f"count={count}",
+                    after="no_anomaly_emitted",
+                    receipt_id=f"anomaly_eval:{event_type}:{int(now)}",
+                    effective=False,
+                    ops_dir=self._ops_dir,
+                )
                 return None
             message = (
                 f"Anomaly detected for {event_type!r} in adaptive mode: "
@@ -173,6 +280,14 @@ class AdaptiveAnomalyDetector:
             )
 
         self._cooldowns[event_type] = now + self.cooldown_seconds
+        _emit_rsi_decision_effect(
+            activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:AdaptiveAnomalyDetector.observe",
+            before=f"mode={active_mode}:count={count}",
+            after=f"anomaly_detected:{event_type}:score={score:.2f}",
+            receipt_id=f"anomaly:{event_type}:{int(now)}",
+            effective=True,
+            ops_dir=self._ops_dir,
+        )
         return AnomalyEvent(
             event_type=event_type,
             count=count,
@@ -336,6 +451,14 @@ class ProposalSynthesizer:
 
         existing = self._find_active_dedup(proposals_root, effective_dedup_key, now)
         if existing is not None:
+            _emit_rsi_decision_effect(
+                activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:ProposalSynthesizer.synthesize",
+                before=f"symbol={symbol}:dedup_check",
+                after=f"proposal_dedup:{existing.name}",
+                receipt_id=f"proposal_dedup:{symbol}:{effective_dedup_key[:12]}",
+                effective=False,
+                ops_dir=self.ops_dir,
+            )
             return existing
 
         filename = f"{symbol}_{int(now * 1000)}_{uuid.uuid4().hex[:8]}.json"
@@ -378,6 +501,14 @@ class ProposalSynthesizer:
                     pass
             raise
 
+        _emit_rsi_decision_effect(
+            activation_mechanism="fractalpus/rsi/anomaly_and_synthesis.py:ProposalSynthesizer.synthesize",
+            before=f"symbol={symbol}:new_proposal",
+            after=f"proposal_written:{target_path.name}",
+            receipt_id=f"proposal:{symbol}:{effective_dedup_key[:12]}",
+            effective=True,
+            ops_dir=self.ops_dir,
+        )
         return target_path
 
     def list_proposals(self, *, include_expired: bool = False) -> list[dict[str, Any]]:

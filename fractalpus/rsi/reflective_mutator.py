@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -90,6 +91,81 @@ class EvoTraceChurnError(ValueError):
             str(line) for line in reintroduced_lines
         )
         super().__init__(message)
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.reflective_mutator"
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _require_finite_float(value: Any, name: str) -> float:
@@ -842,6 +918,25 @@ def gepa_reflect(
     new_metrics = dict(base_candidate.metrics)
     new_metrics["char_budget"] = float(len(patched_content))
 
+    _emit_rsi_decision_effect(
+        action="gepa_reflect",
+        consumer_id="fractalpus.rsi.loop_and_autopr_consumer",
+        activation_mechanism="fractalpus/rsi/reflective_mutator.py:gepa_reflect",
+        surface="post_tool_use",
+        event="rsi.reflective_mutator.candidate_synthesized",
+        before=f"base:{base_candidate.candidate_id}:chars={base_candidate.char_budget}",
+        after=f"reflected:{candidate_id}:chars={len(patched_content)}:rules={len(accepted_rules)}",
+        receipt_id=f"gepa-reflect:{mutation_id}",
+        effective=True,
+        ops_dir=ops_dir,
+        detail={
+            "candidate_id": candidate_id,
+            "mutation_id": mutation_id,
+            "accepted_rules": len(accepted_rules),
+            "mast_codes": list(merged_mast_codes),
+        },
+    )
+
     return ReflectiveCandidate(
         candidate_id=candidate_id,
         parent_ids=(base_candidate.candidate_id,),
@@ -1041,6 +1136,24 @@ def gepa_merge(
     rationale = (
         f"GEPA+Merge of {cand_a.candidate_id} and {cand_b.candidate_id} "
         f"(mast_codes={','.join(merged_mast_codes) or 'none'})"
+    )
+
+    _emit_rsi_decision_effect(
+        action="gepa_merge",
+        consumer_id="fractalpus.rsi.loop_and_autopr_consumer",
+        activation_mechanism="fractalpus/rsi/reflective_mutator.py:gepa_merge",
+        surface="post_tool_use",
+        event="rsi.reflective_mutator.candidate_synthesized",
+        before=f"parents:{cand_a.candidate_id}+{cand_b.candidate_id}",
+        after=f"merged:{candidate_id}:chars={len(merged_content)}",
+        receipt_id=f"gepa-merge:{mutation_id}",
+        effective=True,
+        ops_dir=ops_dir,
+        detail={
+            "candidate_id": candidate_id,
+            "mutation_id": mutation_id,
+            "mast_codes": list(merged_mast_codes),
+        },
     )
 
     return ReflectiveCandidate(

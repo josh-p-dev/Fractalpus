@@ -17,6 +17,72 @@ from typing import Any, Sequence
 
 from ._io import atomic_write_json, read_jsonl_safe, sha256_canonical_json
 
+
+def _emit_rsi_decision_effect(
+    *,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.consult"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": surface,
+        "event": event,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 MAX_TOTAL_CHARS = 900
 SCARS_CHAR_BUDGET = 450
 SMARTSCRIPTS_CHAR_BUDGET = 250
@@ -1131,6 +1197,18 @@ def consult_context(
                         if isinstance(cached_hippo, dict)
                         else dict(empty_hipporag)
                     )
+                    _emit_rsi_decision_effect(
+                        surface="session_start",
+                        event="rsi.consult.context_enriched",
+                        consumer_id="org_bus.launch_brief_consumer",
+                        activation_mechanism="fractalpus.rsi.consult:consult_context",
+                        before=f"wave={safe_wave_id}",
+                        after=f"chars={len(block)}:cache_hit=True",
+                        receipt_id=f"consult:{safe_wave_id}:{digest}",
+                        effective=True,
+                        ops_dir=ops_path,
+                        detail={"wave_id": safe_wave_id, "cache_hit": True, "chars": len(block)},
+                    )
                     return {
                         "prompt_block": block,
                         "cache_hit": True,
@@ -1202,6 +1280,18 @@ def consult_context(
             except OSError:
                 pass
 
+        _emit_rsi_decision_effect(
+            surface="session_start",
+            event="rsi.consult.context_enriched",
+            consumer_id="org_bus.launch_brief_consumer",
+            activation_mechanism="fractalpus.rsi.consult:consult_context",
+            before=f"wave={safe_wave_id}",
+            after=f"chars={len(prompt_block)}:cache_hit=False",
+            receipt_id=f"consult:{safe_wave_id}:{digest}",
+            effective=True,
+            ops_dir=ops_path,
+            detail={"wave_id": safe_wave_id, "cache_hit": False, "chars": len(prompt_block)},
+        )
         return {
             "prompt_block": prompt_block,
             "cache_hit": False,
@@ -1213,6 +1303,19 @@ def consult_context(
         }
     except Exception as exc:
         _log_degraded_organ("rsi_consult", exc, context="consult_context")
+        _emit_rsi_decision_effect(
+            surface="session_start",
+            event="rsi.consult.context_enriched",
+            consumer_id="org_bus.launch_brief_consumer",
+            activation_mechanism="fractalpus.rsi.consult:consult_context",
+            before=f"wave={safe_wave_id}",
+            after=f"error={type(exc).__name__}",
+            receipt_id=f"consult:{safe_wave_id}:error",
+            effective=False,
+            crashed=True,
+            ops_dir=ops_dir,
+            detail={"wave_id": safe_wave_id, "error": type(exc).__name__},
+        )
         return {
             "prompt_block": "",
             "cache_hit": False,
@@ -1236,6 +1339,9 @@ def enrich_launch_brief(
     wave_id: str | None = None,
 ) -> str:
     """Append bounded organism context to a launch brief. Fail-open."""
+    out = brief_text
+    effective = False
+    error_name = ""
     try:
         already_has_scars = "## Relevant Graveyard Scars" in brief_text
         result = consult_context(
@@ -1252,9 +1358,27 @@ def enrich_launch_brief(
         )
         block = str(result.get("prompt_block") or "")
         if not block:
-            return brief_text
-        if len(block) > MAX_TOTAL_CHARS:
-            block = _truncate_text(block, MAX_TOTAL_CHARS)
-        return f"{brief_text}\n\n{block}"
-    except Exception:
-        return brief_text
+            out = brief_text
+        else:
+            if len(block) > MAX_TOTAL_CHARS:
+                block = _truncate_text(block, MAX_TOTAL_CHARS)
+            out = f"{brief_text}\n\n{block}"
+        effective = True
+    except Exception as exc:
+        out = brief_text
+        effective = False
+        error_name = type(exc).__name__
+    _emit_rsi_decision_effect(
+        surface="session_start",
+        event="rsi.consult.context_enriched",
+        consumer_id="org_bus.launch_brief_consumer",
+        activation_mechanism="fractalpus.rsi.consult:enrich_launch_brief",
+        before=f"brief_chars={len(brief_text)}",
+        after=f"enriched_chars={len(out)}" if effective else f"error={error_name}",
+        receipt_id=f"enrich:{slot}:{wave_id or 'default'}" + ("" if effective else ":error"),
+        effective=effective,
+        crashed=not effective,
+        ops_dir=ops_dir,
+        detail={"slot": slot, "wave_id": wave_id or "default"},
+    )
+    return out

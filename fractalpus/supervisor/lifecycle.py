@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 
 from fractalpus.bus_parallel import parallel_retire_tree
 from fractalpus.supervisor.common import (
@@ -71,6 +72,7 @@ def collect_live_shift_snapshot(
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     parse_worktree_fn: Callable[[str], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     runner = run_cmd or _default_run_cmd_capture
     done_checker = check_done_fn or _default_check_done_minimal
     wt_parser = parse_worktree_fn or _default_parse_git_worktree_porcelain
@@ -147,17 +149,61 @@ def collect_live_shift_snapshot(
                     "done_state": done_state,
                 })
 
-    _emit_supervisor_decision_effect(
-        module_name="lifecycle",
-        action="collect_live_shift_snapshot",
-        consumer_id="supervisor.shift_snapshot_consumer",
-        activation_mechanism="fractalpus.supervisor.lifecycle:collect_live_shift_snapshot",
-        effective=bool(git_head != "unknown" or worktrees or children or open_prs or open_issues),
-        before=f"repo:{resolved_root.name}",
-        after=f"head:{git_head},wt:{len(worktrees)},prs:{len(open_prs)},issues:{len(open_issues)},children:{len(children)}",
-        receipt_id=f"snapshot:{git_head}",
-        ops_dir=ops_dir,
+    elapsed_ms = max(round((time.perf_counter() - t0) * 1000.0, 3), 0.001)
+    effective = bool(git_head != "unknown" or worktrees or children or open_prs or open_issues)
+    after = (
+        f"head:{git_head},wt:{len(worktrees)},prs:{len(open_prs)},"
+        f"issues:{len(open_issues)},children:{len(children)}"
     )
+    measured_benefit = {
+        "git_head_resolved": int(git_head != "unknown"),
+        "worktrees_scanned": len(worktrees),
+        "open_prs_scanned": len(open_prs),
+        "open_issues_scanned": len(open_issues),
+        "children_scanned": len(children),
+    }
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.supervisor.lifecycle"
+        record_organ_activation(
+            organ_id,
+            phase="supervisor:collect_live_shift_snapshot",
+            invoked=True,
+            effective=effective,
+            latency_ms=elapsed_ms,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "supervisor.shift_snapshot_consumer",
+                "activation_mechanism": (
+                    "fractalpus.supervisor.lifecycle:collect_live_shift_snapshot"
+                ),
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective,
+                    "before": f"repo:{resolved_root.name}",
+                    "after": after,
+                    "receipt_id": f"snapshot:{git_head}",
+                },
+            },
+            detail={
+                "action": "collect_live_shift_snapshot",
+                "elapsed_ms": elapsed_ms,
+                "measured_benefit": measured_benefit,
+            },
+            ops_dir=None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir,
+        )
+    except Exception:
+        pass
     return {
         "collected_utc": _utc_now_iso(),
         "repo_root": str(resolved_root),

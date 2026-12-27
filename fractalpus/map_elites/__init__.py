@@ -13,6 +13,7 @@ from fractalpus.map_elites.archive import (
     InsertResult,
     MapElitesArchive,
     build_cli_parser,
+    initialize_archive,
     run_cli,
 )
 from fractalpus.map_elites.runtime import update_archive_from_outcomes
@@ -30,6 +31,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "VALID_SAMPLING_STRATEGIES",
     "build_cli_parser",
+    "initialize_archive",
     "run_cli",
     "update_archive_from_outcomes",
 ]

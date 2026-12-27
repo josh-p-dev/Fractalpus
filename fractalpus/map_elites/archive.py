@@ -35,8 +35,6 @@ from fractalpus.arena.pareto_archive import (
     ParetoMetrics,
 )
 from fractalpus.rsi._io import (
-    atomic_write_json,
-    atomic_write_text,
     file_lock,
     read_jsonl_safe,
     sha256_canonical_json,
@@ -626,6 +624,12 @@ class MapElitesArchive:
         chain.reverse()
         return chain
 
+    def cell_digest(self) -> str:
+        """Identify the current winners, excluding bookkeeping and rejected attempts."""
+        return sha256_canonical_json({
+            _coord_to_key(coord): entry.entry_sha256 for coord, entry in self._cells.items()
+        })
+
     def top_elites(self, limit: int | None = None) -> list[EliteEntry]:
         """Return occupied-cell elites sorted by descending fitness."""
         ordered = sorted(
@@ -950,6 +954,28 @@ class MapElitesArchive:
 DEFAULT_ARCHIVE_PATH = Path(".ops") / "map_elites_archive.json"
 
 
+def initialize_archive(
+    repo_root: Path | str, *, execution_id: str = "", emit_ledger: bool = True,
+) -> MapElitesArchive:
+    """Open the session archive, creating and verifying it only on first use."""
+    from fractalpus.map_elites.runtime import DecisionReceipt
+
+    root = Path(repo_root)
+    path = root / DEFAULT_ARCHIVE_PATH
+    decision = DecisionReceipt(
+        root, "map_elites", surface="session_start", event="map_elites_archive_initialized",
+        consumer="fractalpus.map_elites.runtime.update_archive_from_outcomes",
+        execution_id=execution_id, emit_ledger=emit_ledger,
+    )
+    with file_lock(path.with_suffix(".init")):
+        if path.exists():
+            return MapElitesArchive.load(path)
+        MapElitesArchive().save(path)
+        archive = MapElitesArchive.load(path)
+        decision.verify_change(None, archive.cell_digest())
+        return archive
+
+
 def _load_or_empty(archive_path: Path) -> MapElitesArchive:
     if archive_path.is_file():
         return MapElitesArchive.load(archive_path)
@@ -977,7 +1003,7 @@ def build_cli_parser(
     sub = p.add_subparsers(dest="map_elites_action", required=True)
     sub.add_parser("stats", help="Show coverage, QD-score, and entropy")
     p_top = sub.add_parser("top", help="List top-fitness elites across niches")
-    p_top.add_argument("--limit", type=int, default=10)
+    p_top.add_argument("--limit", type=int)
     p_lin = sub.add_parser("lineage", help="Reconstruct stepping-stone lineage")
     p_lin.add_argument("entry_id", help="Candidate ID to trace back to root")
     return p
@@ -1071,6 +1097,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "VALID_SAMPLING_STRATEGIES",
     "build_cli_parser",
+    "initialize_archive",
     "run_cli",
 ]
 

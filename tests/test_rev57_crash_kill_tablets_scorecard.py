@@ -577,6 +577,8 @@ def test_wave_scorecard_all_6_kpis_anti_theater(tmp_path: Path) -> None:
         {"organ": "oss_shield", "state": "invoked", "provenance": {"source": "live_execution"}, "detail": {"files_checked": 0, "violations_caught": 0, "blocked": False}},
         # Live organ with verified savings -> effective!
         {"organ": "smartscript_x", "state": "effective", "provenance": {"source": "live_execution"}, "detail": {"files_checked": 2, "saved_ms": 250}},
+        # Live organ using capability_id key -> effective!
+        {"capability_id": "cap_id_organ", "state": "effective", "provenance": {"source": "live_execution"}, "detail": {"files_checked": 1, "saved_ms": 120}},
         # Live organ invoked with zero benefit -> invoked but NOT effective
         {"organ": "organ_idle", "state": "invoked", "provenance": {"source": "live_execution"}, "detail": {"files_checked": 1, "violations_caught": 0, "blocked": False}},
     ]
@@ -634,12 +636,14 @@ def test_wave_scorecard_all_6_kpis_anti_theater(tmp_path: Path) -> None:
     # KPI 2: median of [20, 40] = 30.0; first_commit median of [50, 100] = 75.0
     assert sc["median_pr_open_to_merge_min"] == 30.0
     assert sc["first_commit_to_merge_min"] == 75.0
-    # KPI 3: live invoked organs = {smartscript_x, organ_idle} (2), effective = {smartscript_x} (1)
-    assert sc["live_effective_organs_count"] == 1
-    assert sc["live_invoked_organs_count"] == 2
-    assert sc["organ_effective_ratio"] == 0.5
+    # KPI 3: live invoked organs = {smartscript_x, cap_id_organ, organ_idle} (3), effective = {smartscript_x, cap_id_organ} (2)
+    assert sc["live_effective_organs_count"] == 2
+    assert sc["live_invoked_organs_count"] == 3
+    assert sc["organ_effective_ratio"] == round(2 / 3, 4)
     assert "organ_idle" in sc["autophagy_due"]
-    assert "organ_dead" in sc["autophagy_due"]
+    # Pillar 4: zero-invocation organ_dead is UNREALIZED_POTENTIAL, NEVER autophagy_due
+    assert "organ_dead" not in sc["autophagy_due"]
+    assert "organ_dead" in sc["unrealized_potential"]
     # KPI 4: 10.0m (unverified 1.0m excluded)
     assert sc["host_self_upgrade_lag_min"] == 10.0
     assert sc["verified_host_upgrades_count"] == 1

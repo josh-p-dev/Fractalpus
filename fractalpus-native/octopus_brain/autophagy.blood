@@ -252,7 +252,13 @@ pub fn ap_score_organ_verdict(
     if ap_is_immutable_rail(path) {
         return "keep_immutable_rail"
     }
+    if invoked == 0u64 && effective == 0u64 {
+        return "unrealized_potential"
+    }
     if wave_count < min_waves || age_days < min_days {
+        return "observe_more"
+    }
+    if effective == 0u64 && invoked < 3u64 {
         return "observe_more"
     }
     if effective == 0u64 {
@@ -480,4 +486,23 @@ pub fn ap_score_ledger_jsonl(lines: [str], min_waves: u64, min_days: u64) -> str
     std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
         std.Malformed { .. } => "{\"total_lines\":0,\"valid_lines\":0,\"malformed_lines\":0,\"min_waves\":0,\"min_days\":0,\"organs\":[]}",
     }
+}
+
+test "ap_score_organ_verdict rev62 pillar4 guards zero and low invocations" {
+    // Zero invocations with zero effect is unrealized_potential (never bloat/compostable).
+    assert ap_score_organ_verdict("fractalpus/unused.py", 1, 1, 0, 0, 5000, 100, 10, 60, 3, 14) == "unrealized_potential"
+    // Below fair invocation floor (< 3) stays observe_more even past wave/day window.
+    assert ap_score_organ_verdict("fractalpus/low.py", 1, 1, 1, 0, 5000, 100, 10, 60, 3, 14) == "observe_more"
+    assert ap_score_organ_verdict("fractalpus/low.py", 1, 1, 2, 0, 5000, 100, 10, 60, 3, 14) == "observe_more"
+    // Immutable rail still takes precedence even when invoked == 0.
+    assert ap_score_organ_verdict("hooks/guard_universal_safety.py", 1, 1, 0, 0, 0, 0, 10, 60, 3, 14) == "keep_immutable_rail"
+    // Fairly invoked (>= 3) with zero effect past window reaches flag_zero_effect_bloat.
+    assert ap_score_organ_verdict("fractalpus/bloat.py", 1, 1, 3, 0, 100, 50, 3, 14, 3, 14) == "flag_zero_effect_bloat"
+
+    let lines: [str] = [
+        "{\"organ_id\":\"org_unused\",\"path\":\"fractalpus/unused.py\",\"available\":1,\"enabled\":1,\"invoked\":0,\"effective\":0,\"cost_microusd\":5000,\"latency_ms\":100,\"wave_count\":10,\"age_days\":60}",
+    ]
+    let out = provide { std.sys.Random.Fixed } { ap_score_ledger_jsonl(lines, 3, 14)? }
+    assert out.contains("\"verdict\":\"unrealized_potential\"")
+    assert out.contains("\"compostable\":false")
 }

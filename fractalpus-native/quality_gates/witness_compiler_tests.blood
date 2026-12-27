@@ -743,6 +743,15 @@ test "witness: pass-4b regressions (pathless +++ hunk header, mixed postimage+di
         assert !np_hit.ok && np_hit.total_caught == 1u64
         assert np_hit.catches[0].target_path == "b/src/a.py"
 
+        // A numeric field must match the entire JSON key or bare metric name.
+        let w_key = wct_make_witness("mk00111111111111", "P0", "numeric_invariant", "duration > 1", "*", "Exact key", 0, 0, true)
+        let suffix = replay_witnesses([wc_clone_witness(w_key)], "m.json", "{\"duration\":0,\"other-duration\":9}")
+        assert suffix.ok && suffix.total_caught == 0u64
+        let unrelated = replay_witnesses([wc_clone_witness(w_key)], "m.txt", "other.duration=9 other-duration=9\n{\"other duration\":9,\"note\":\"duration=9\"}")
+        assert unrelated.ok && unrelated.total_caught == 0u64
+        let exact = replay_witnesses([w_key], "m.json", "{\"other-duration\":0,\"duration\":9}")
+        assert !exact.ok && exact.total_caught == 1u64
+
         // P1 #7: Earlier benign value `duration=0` MUST NOT mask later violation `duration=9`!
         let w_multi_num = wct_make_witness("mn00111111111111", "P0", "numeric_invariant", "duration > 1", "*", "MultiDur", 0, 0, true)
         let mn_hit = replay_witnesses([w_multi_num], "m.txt", "duration=0\nduration=9\n")
@@ -760,4 +769,78 @@ test "witness: pass-4b regressions (pathless +++ hunk header, mixed postimage+di
         let uni_hit = replay_witnesses([w_uni], "src/aéb", "")
         assert !uni_hit.ok && uni_hit.total_caught == 1u64
     }
+}
+
+test "witness: Git metadata disambiguates no-prefix rename and copy destinations" {
+    let scoped = wct_make_witness("ac11111111111111", "P0", "diff_pattern", "BAD", "b/src/**", "Exact", 0, 0, true)
+    let other = wct_make_witness("ac22222222222222", "P0", "substring", "BAD", "src/**", "Other", 0, 0, true)
+    let diffs: Vec<str> = [
+        "diff --git a/old.py b/src/a.py\nrename from a/old.py\nrename to b/src/a.py\n--- a/old.py\n+++ b/src/a.py\n@@ -0,0 +1 @@\n+BAD\n",
+        "diff --git a/a/old.py b/b/src/a.py\ncopy from a/old.py\ncopy to b/src/a.py\n--- a/a/old.py\n+++ b/b/src/a.py\n+BAD\n",
+        "diff --git \"a/\\303\\251\" \"b/src/\\141.py\"\ncopy from \"a/\\303\\251\"\ncopy to \"b/src/\\141.py\"\n--- \"a/\\303\\251\"\n+++ \"b/src/\\141.py\"\n+BAD\n",
+        "rename from \"a/\\303\\251\"\nrename to \"b/src/\\141.py\"\n+BAD\n",
+    ]
+    for diff in diffs {
+        let result = replay_witnesses_diff([wc_clone_witness(scoped), wc_clone_witness(other)], "", diff)
+        assert result.total_caught == 1u64
+        assert result.catches[0].target_path == "b/src/a.py"
+    }
+}
+
+test "witness: decode quoted Git bytes before scalar regex, exact glob and deletion binding" {
+    let diff = "diff --git \"a/src/a\\303\\251b\" \"b/src/a\\303\\251b\"\n--- \"a/src/a\\303\\251b\"\n+++ \"b/src/a\\303\\251b\"\n+BAD\n"
+    let regex = wct_make_witness("ad11111111111111", "P0", "path_regex", "^src/a.b$", "*", "Scalar", 0, 0, true)
+    let exact = wct_make_witness("ad22222222222222", "P0", "substring", "BAD", "src/aéb", "Glob", 0, 0, true)
+    let result = replay_witnesses_diff([regex, exact], "", diff)
+    assert result.total_caught == 2u64
+    assert result.catches[0].target_path == "src/aéb"
+    let deletion = "--- \"a/src/a\\303\\251b\"\n+++ /dev/null\n-BAD\n"
+    let parsed = qg_parse_unified_diff_lines(deletion)
+    assert parsed.len() == 1u64 && parsed[0].file_path == "src/aéb"
+    let escaped = qg_parse_unified_diff_lines("--- a/x\n+++ \"b/src\\\\a\\\"b\\a\\b\\f\\n\\r\\t\\v\"\n+ok\n")
+    assert escaped.len() == 1u64 && escaped[0].file_path.starts_with("src/a\"b")
+    assert escaped[0].file_path.len() == 14u64
+    assert !diff_has_file_headers("+++ counter;\n+BAD\n")
+    assert !diff_has_file_headers("--- \"a/x\\7\"\n+++ b/x\n+ok\n")
+    assert !diff_has_file_headers("--- a/x\n+++ \"b/x\\400\"\n+ok\n")
+    assert !diff_has_file_headers("--- a/x\n+++ \"b/x\\303\"\n+ok\n")
+    assert !diff_has_file_headers("diff --git \"a/x\" \"b/x\n+ok\n")
+    assert !diff_has_file_headers("copy from \"x\\q\"\ncopy to y\n+ok\n")
+    assert !diff_has_file_headers("rename to \"unclosed\n+ok\n")
+}
+
+test "witness: reject unsafe or overlong paths before incrementing any counter" {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for _i in 0..16 {
+        for _j in 0..254 { buf.push_byte(97) }
+        buf.push_str("/x")
+    }
+    let limit = buf.to_str() ?? ""
+    let w = wct_make_witness("ae11111111111111", "P1", "substring", "BAD", "*", "Bound", 1, 7, true)
+    assert diff_has_file_headers("--- a/$limit\n+++ b/$limit\n+BAD\n")
+    let too_long = "$limit!"
+    let invalid = replay_witnesses_diff([wc_clone_witness(w)], "src/x", "--- a/x\n+++ b/$too_long\n+BAD\n")
+    assert !invalid.ok && invalid.total_replayed == 0u64
+    assert invalid.updated_witnesses[0].replay_count == 7u64
+    let target = replay_witnesses([w], too_long, "BAD")
+    assert !target.ok && target.total_replayed == 0u64
+    assert !diff_has_file_headers("--- a/$too_long\n+++ b/x\n+ok\n")
+    assert !diff_has_file_headers("--- a/x\n+++ \"b/\\056\\056/x\"\n+ok\n")
+}
+
+test "witness: only contiguous additions can complete multiline matches" {
+    let metric = wct_make_witness("af11111111111111", "P0", "numeric_invariant", "duration > 1", "src/**", "Metric", 0, 0, true)
+    let phrase = wct_make_witness("af22222222222222", "P0", "substring", "duration=\n9", "src/**", "Phrase", 0, 0, true)
+    let headers = "--- a/src/x\n+++ b/src/x\n"
+    let disjoint: Vec<str> = [
+        "@@ -1 +1,3 @@\n+duration=\n latency=\n+9\n",
+        "+duration=\n-latency=\n+9\n",
+        "@@ -0,0 +1 @@\n+duration=\n@@ -4,0 +6 @@\n+9\n",
+    ]
+    for body in disjoint {
+        let miss = replay_witnesses_diff([wc_clone_witness(metric), wc_clone_witness(phrase)], "", "$headers$body")
+        assert miss.ok && miss.total_replayed == 2u64
+    }
+    let hit = replay_witnesses_split([metric, phrase], "src/x", " \t\n", "$headers+duration=\n+9\n")
+    assert hit.total_caught == 2u64
 }

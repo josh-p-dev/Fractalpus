@@ -557,26 +557,23 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
     if target_path.is_empty() {
         target_path = cli_map_get_str(root, "file_path")
     }
-    if target_path.len() > 4096u64 {
+    let diff_content = cli_map_get_str(root, "diff")
+    let raw_target_content = cli_map_get_str(root, "target_content")
+    let postimage_content = if !raw_target_content.trim().is_empty() {
+        raw_target_content
+    } else {
+        cli_map_get_str(root, "source_code")
+    }
+    let parsed = qg_parse_unified_diff_lines(diff_content)
+    let error = wc_replay_error(target_path, postimage_content, diff_content, parsed.view_of())
+    if !error.is_empty() {
         let end_ns = std.sys.Clock.now()
         return cli_falsify_io_error_json(
-            "target_path_too_long",
-            "target_path exceeds 4096-byte bound",
+            error,
+            "expected a safe relative target path (up to 4096 bytes) and consistent postimage or unified diff evidence",
             repo,
             cli_falsify_elapsed_ms(start_ns, end_ns),
         )
-    }
-
-    let diff_content = cli_map_get_str(root, "diff")
-    let raw_target_content = cli_map_get_str(root, "target_content")
-    let source_code_content = cli_map_get_str(root, "source_code")
-    // Keep postimage separate from diff_content so multi-file diff additions stay bound per-file!
-    let postimage_content = if !raw_target_content.is_empty() {
-        raw_target_content
-    } else if !source_code_content.is_empty() {
-        source_code_content
-    } else {
-        ""
     }
 
     let witnesses: Vec<GraveyardWitness> = []
@@ -913,39 +910,27 @@ pub fn run_falsify_repo_payload_opts(
     if target_path.is_empty() {
         target_path = cli_map_get_str(root, "file_path")
     }
-    if target_path.len() > 4096u64 {
-        let end_ns = std.sys.Clock.now()
-        return cli_falsify_io_error_json(
-            "target_path_too_long",
-            "target_path exceeds 4096-byte bound",
-            repo,
-            cli_falsify_elapsed_ms(start_ns, end_ns),
-        )
-    }
     let diff_content = cli_map_get_str(root, "diff")
     let raw_target_content = cli_map_get_str(root, "target_content")
-    let source_code_content = cli_map_get_str(root, "source_code")
-    // Keep postimage separate from diff_content so multi-file diff additions remain bound per-file!
-    let postimage_content = if !raw_target_content.is_empty() {
+    let postimage_content = if !raw_target_content.trim().is_empty() {
         raw_target_content
-    } else if !source_code_content.is_empty() {
-        source_code_content
     } else {
-        ""
+        cli_map_get_str(root, "source_code")
     }
     let export_witnesses = cli_export_witnesses || cli_map_get_bool_false(root, "export_witnesses")
 
-    // Require independent replayable target evidence — `astra_receipts_jsonl` alone (e.g. `{}`)
-    // MUST NEVER increment active counters or produce an evidence-free persisted PASS!
-    let has_postimage = !postimage_content.trim().is_empty()
-    let has_diff = !diff_content.trim().is_empty()
-    let has_path = !target_path.trim().is_empty()
-    let has_diff_paths = has_diff && diff_has_file_headers(diff_content)
-    if (!has_postimage && !has_diff) || (!has_path && !has_diff_paths) {
+    // Reject malformed evidence before opening the repository, even with a valid explicit target.
+    let parsed = qg_parse_unified_diff_lines(diff_content)
+    let error = wc_replay_error(target_path, postimage_content, diff_content, parsed.view_of())
+    if error.is_empty() && diff_content.trim().is_empty()
+        && (target_path.trim().is_empty() || postimage_content.trim().is_empty()) {
+        error = "missing_evidence"
+    }
+    if !error.is_empty() {
         let end_ns = std.sys.Clock.now()
         return cli_falsify_io_error_json(
-            "missing_evidence",
-            "repository verification requires independent replay target evidence (target_path/file_path + target_content/source_code, or unified diff with file headers)",
+            error,
+            "expected a safe relative target path (up to 4096 bytes) and consistent postimage or unified diff evidence",
             repo,
             cli_falsify_elapsed_ms(start_ns, end_ns),
         )

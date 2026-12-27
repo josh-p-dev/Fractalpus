@@ -444,6 +444,26 @@ test "falsify: pass-4 regressions (compound comparison tautology, unreachable re
         assert fd_rep.tdd_theater_detected
         assert !fd_rep.ok
 
+        // Continued operands must remain part of the same comparison on both sides.
+        let continued_arith = """
+{"test_code":"def test_arith():\\n    assert (x +\\n        1 == 1)\\n    assert (1 == 1\\n        + y)\\n    assert x + \\\\\\n        1 == 1\\n"}
+"""
+        let live = evaluate_falsify_payload(continued_arith)
+        assert live.null_work_findings == 0u64
+        assert live.ok
+
+        let paren_tautology = """
+{"test_code":"def test_bad():\\n    assert (1 ==\\n        1)\\n"}
+"""
+        let grouped = evaluate_falsify_payload(paren_tautology)
+        assert test_has_pack_code(grouped.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        let escaped_tautology = """
+{"test_code":"def test_bad():\\n    assert 1 == \\\\\\n        1\\n"}
+"""
+        let continued = evaluate_falsify_payload(escaped_tautology)
+        assert test_has_pack_code(continued.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
         // P2 #12: Arithmetic comparison `assert x + 1 == 1` MUST NOT trigger tautology false positive!
         let arith_cmp = """
 {"test_code":"def test_arith():\\n    assert x + 1 == 1\\n    assert 1 == 1 + y\\n"}
@@ -451,5 +471,48 @@ test "falsify: pass-4 regressions (compound comparison tautology, unreachable re
         let ac_rep = evaluate_falsify_payload(arith_cmp)
         assert ac_rep.null_work_findings == 0u64
         assert ac_rep.ok
+    }
+}
+
+priv fn test_gate_kills(code: str, expected: u64) needs { std.sys.Clock, std.sys.Random } {
+    let payload = std.bytes.Bytes.with_capacity(256)
+    payload.push_str("{\"source_code\":\"def gate(x):\\n    return x > 0 and x < 10\\n\",\"test_code\":")
+    std.json.push_str(mut payload, code)
+    payload.push_byte(125)
+    let report = evaluate_falsify_payload(payload.to_str() ?? "")
+    assert report.mutants_generated == 3u64
+    assert report.mutants_killed == expected
+    assert report.mutants_survived == 3u64 - expected
+}
+
+test "falsify: inline suites exit only when no live branch falls through" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let tail = "\n    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    if True:return# early$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if True: return# early$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if (1) :\treturn(0)$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if False:\n        pass\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if False:pass\n    elif True:return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag:return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate(xs):\n    if xs[1:2]:return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if True:pass\n    else:return$tail", 3u64)
+    }
+}
+
+test "falsify: Unicode identifiers and ordinary colons leave live assertions reachable" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        test_gate_kills("def test_gate() -> int:\n    returné = 1\n    x: return_val\n    d = {1: 'return'}\n    x = [1,2][1:2]\n    if True:return_value = 0\n    assert gate(2)\n    assert not gate(12)\n", 3u64)
+    }
+}
+
+test "falsify: continued floor division preserves Python strings and C-like comments remain inert" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let calls = "    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    doc = (5\n           // 2, \"\"\"\n${calls}    \"\"\")\n", 0u64)
+        test_gate_kills("def test_gate():\n    doc = (5\n           // 2, '''\n${calls}    ''')\n", 0u64)
+        test_gate_kills("doc = (5\n       // 2, '''\n${calls}    ''')\n", 0u64)
+        test_gate_kills("// \"\"\"\nassert gate(2) // '''\nassert not gate(12) // comment\n", 3u64)
+        test_gate_kills("function testGate() {\n    // '''\n    assertTrue(gate(2));\n    assertFalse(gate(12));\n}\n", 3u64)
+        test_gate_kills("fn test_gate() {\n    // '''\n    assert_eq!(gate(2), true); // live\n    assert_eq!(gate(12), false);\n}\n", 3u64)
     }
 }

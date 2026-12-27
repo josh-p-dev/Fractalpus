@@ -1195,50 +1195,46 @@ priv fn wc_named_f64_any_matches(text: str, field_name: str, op: str, threshold:
     if fn_len == 0 || fn_len > n { return false }
     loop (i: u64 = 0) {
         if i + fn_len > n { return false }
-        if text.byte(i) == field_name.byte(0) {
-            let matched = true
-            loop (j: u64 = 1) {
-                if j >= fn_len { break }
-                if text.byte(i + j) != field_name.byte(j) {
-                    matched = false
-                    break
-                }
-                continue(j + 1)
+        let start = i
+        let after = i + fn_len
+        if text.byte(i) == 34 {
+            // Consume the entire quoted token, including escaped quotes. Never scan a key suffix.
+            start += 1
+            let end = start
+            while end < n && text.byte(end) != 34 && text.byte(end) != 10 {
+                if text.byte(end) == 92 && end + 1 < n { end += 1 }
+                end += 1
             }
-            if matched {
-                let left_ok = i == 0 || !wc_is_word(text.byte(i - 1))
-                let after = i + fn_len
-                let right_ok = after == n || !wc_is_word(text.byte(after))
-                if left_ok && right_ok {
-                    let k = after
-                    if k < n && text.byte(k) == 34 {
-                        k += 1
-                    }
-                    while k < n && wc_is_space(text.byte(k)) {
-                        k += 1
-                    }
-                    if k < n && (text.byte(k) == 61 || text.byte(k) == 58) {
-                        k += 1
-                        while k < n && wc_is_space(text.byte(k)) {
-                            k += 1
-                        }
-                        let tok_end = k
-                        while tok_end < n && !wc_is_token_delim(text.byte(tok_end)) {
-                            tok_end += 1
-                        }
-                        if tok_end > k {
-                            let tok = wc_slice_owned(text, k, tok_end)
-                            if wc_parse_f64_exact(tok) is .Some(val) {
-                                if wc_compare_f64(val, op, threshold) {
-                                    return true
-                                }
-                            }
-                        }
-                    }
-                }
+            if end >= n { return false }
+            after = end + 1
+            if text.byte(end) != 34 || end - start != fn_len { continue(after) }
+        } else {
+            if text.byte(i) != field_name.byte(0) { continue(i + 1) }
+            if i > 0 {
+                let prev = text.byte(i - 1)
+                if wc_is_word(prev) || prev >= 128 || prev == 45 || prev == 46 { continue(i + 1) }
             }
         }
-        continue(i + 1)
+        let j: u64 = 0
+        while j < fn_len && text.byte(start + j) == field_name.byte(j) { j += 1 }
+        if j != fn_len {
+            if start == i { continue(i + 1) }
+            continue(after)
+        }
+        let k = after
+        while k < n && wc_is_space(text.byte(k)) { k += 1 }
+        if k >= n || (text.byte(k) != 61 && text.byte(k) != 58) { continue(after) }
+        k += 1
+        while k < n && wc_is_space(text.byte(k)) { k += 1 }
+        let tok_end = k
+        while tok_end < n && !wc_is_token_delim(text.byte(tok_end)) { tok_end += 1 }
+        if tok_end > k {
+            let tok = wc_slice_owned(text, k, tok_end)
+            if wc_parse_f64_exact(tok) is .Some(val) {
+                if wc_compare_f64(val, op, threshold) { return true }
+            }
+        }
+        continue(after)
     }
 }
 
@@ -1417,65 +1413,140 @@ pub struct UnifiedDiffLine {
     pub kind: u8,
     pub body: str,
     pub file_path: str,
+    pub line_no: u64,
 }
 
-priv fn wc_extract_raw_diff_header_path(raw_line: str) -> str {
-    if raw_line.len() <= 4 {
-        return ""
+// Admission and matching share the same byte limit, after removing transport prefixes.
+priv fn wc_valid_path(path: str) -> bool {
+    if path.len() > 4096u64 || path.trim().is_empty() || path.starts_with("/")
+        || path.ends_with("/") || path.contains("//")
+        || (path.len() >= 2 && wc_is_alpha(path.byte(0)) && path.byte(1) == 58) {
+        return false
     }
-    let tail: view str = raw_line[4..]
-    let t = tail.to_owned().trim()
-    let cut = try {
-        let tab_i = t.find("\t")?
-        wc_slice_owned(t, 0, tab_i).trim()
+    let segment: u64 = 0
+    loop (i: u64 = 0) {
+        if i == path.len() || path.byte(i) == 47 {
+            if (i == segment + 1 && path.byte(segment) == 46)
+                || (i == segment + 2 && path.byte(segment) == 46 && path.byte(segment + 1) == 46) {
+                return false
+            }
+            if i == path.len() { break }
+            segment = i + 1
+        } else if path.byte(i) == 0 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+// Git quotes bytes, including each UTF-8 byte separately. Decode the entire
+// byte stream before validating UTF-8 or converting backslashes to separators.
+priv fn wc_git_path(token: str) -> str {
+    if !token.starts_with("\"") {
+        if token.contains("\"") { return "" }
+        return wc_normalize_slashes(token)
+    }
+    let n = token.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 1
+    while i < n {
+        let b = token.byte(i)
+        i += 1
+        if b == 34 {
+            if i != n { return "" }
+            return wc_normalize_slashes(out.to_str() ?? "")
+        }
+        if b != 92 {
+            out.push_byte(b)
+            continue
+        }
+        if i == n { return "" }
+        let esc = token.byte(i)
+        i += 1
+        if esc >= 48 && esc <= 51 {
+            if i + 2 > n { return "" }
+            let mid = token.byte(i)
+            let low = token.byte(i + 1)
+            if mid < 48 || mid > 55 || low < 48 || low > 55 { return "" }
+            out.push_byte((esc - 48) * 64 + (mid - 48) * 8 + (low - 48))
+            i += 2
+        } else {
+            let decoded: u8 = match esc {
+                34 => 34,
+                92 => 92,
+                97 => 7,
+                98 => 8,
+                102 => 12,
+                110 => 10,
+                114 => 13,
+                116 => 9,
+                118 => 11,
+                _ => return "",
+            }
+            out.push_byte(decoded)
+        }
+    }
+    ""
+}
+
+priv fn wc_diff_header_path(line: str) -> str {
+    let tail = wc_slice_owned(line, 4, line.len())
+    let token = try {
+        let tab = tail.find("\t")?
+        wc_slice_owned(tail, 0, tab)
     } catch {
-        NotFound { .. } => t.clone()
+        NotFound { .. } => tail.clone()
     }
-    let unq = if cut.len() >= 2 && cut.starts_with("\"") && cut.ends_with("\"") {
-        wc_slice_owned(cut, 1, cut.len() - 1)
+    wc_git_path(token)
+}
+
+priv fn wc_strip_prefix(path: str, prefix: str, paired: bool) -> str {
+    if paired && path.starts_with(prefix) { return wc_slice_owned(path, 2, path.len()) }
+    path.clone()
+}
+
+// Unquoted Git paths may contain spaces. Prefer the equal-path split for
+// ordinary edits, and defer rename/copy identity to the extended headers.
+priv fn wc_parse_diff_git_header(line: str) -> (str, str) {
+    if !line.starts_with("diff --git ") { return ("", "") }
+    let rest = wc_slice_owned(line, 11, line.len())
+    let n = rest.len()
+    let split: u64 = 0
+    if rest.starts_with("\"") {
+        let i: u64 = 1
+        while i < n {
+            if rest.byte(i) == 34 {
+                split = i + 1
+                break
+            }
+            if rest.byte(i) == 92 { i += 1 }
+            i += 1
+        }
     } else {
-        cut
-    }
-    wc_normalize_slashes(unq)
-}
-
-// Parse `+++ <path>` respecting paired `---` / `diff --git` prefixes so `--no-prefix` diffs
-// for `src/a.py` and `b/src/a.py` NEVER collide!
-priv fn wc_resolve_diff_plus_path(raw_line: str, last_minus_raw: str, git_has_ab: bool) -> str {
-    let plus_raw = wc_extract_raw_diff_header_path(raw_line)
-    if plus_raw.is_empty() || plus_raw == "/dev/null" {
-        return ""
-    }
-    let paired_ab = git_has_ab || last_minus_raw.starts_with("a/")
-    if paired_ab && plus_raw.starts_with("b/") {
-        let tail: view str = plus_raw[2..]
-        return tail.to_owned()
-    }
-    plus_raw
-}
-
-// Returns `(uses_ab_prefix, fallback_path)` for a `diff --git ...` line.
-priv fn wc_parse_diff_git_header(raw_line: str) -> (bool, str) {
-    if !raw_line.starts_with("diff --git ") {
-        return (false, "")
-    }
-    let rest_v: view str = raw_line[11..]
-    let rest = rest_v.to_owned().trim()
-    if rest.starts_with("a/") {
-        let b_pos_opt: Option<u64> = try {
-            let bi = rest.find(" b/")?
-            .Some(bi)
-        } catch {
-            NotFound { .. } => .None
-        }
-        if b_pos_opt is .Some(bi) {
-            let tail: view str = rest[bi + 3..]
-            return (true, wc_normalize_slashes(tail.to_owned().trim()))
+        let mid = n / 2
+        if n % 2 == 1 && rest.byte(mid) == 32
+            && (wc_slice_owned(rest, 0, mid) == wc_slice_owned(rest, mid + 1, n)
+                || (rest.starts_with("a/") && mid >= 2 && rest.byte(mid + 1) == 98
+                    && rest.byte(mid + 2) == 47 && wc_slice_owned(rest, 2, mid) == wc_slice_owned(rest, mid + 3, n))) {
+            split = mid
+        } else {
+            loop (i: u64 = 0) {
+                if i + 1 >= n { break }
+                if rest.byte(i) == 32 {
+                    if split == 0 { split = i }
+                    if rest.byte(i + 1) == 34 || (rest.starts_with("a/") && i + 2 < n
+                        && rest.byte(i + 1) == 98 && rest.byte(i + 2) == 47) {
+                        split = i
+                        break
+                    }
+                }
+                continue(i + 1)
+            }
         }
     }
-    // `--no-prefix` (e.g. `diff --git src/a.py src/a.py` or `diff --git b/src/a.py b/src/a.py`):
-    // do not strip `b/`; let the paired `---` / `+++` headers set exact path!
-    (false, "")
+    if split == 0 || split >= n || rest.byte(split) != 32 { return ("", "") }
+    (wc_git_path(wc_slice_owned(rest, 0, split)), wc_git_path(wc_slice_owned(rest, split + 1, n)))
 }
 
 priv fn wc_is_diff_plus_header(raw_line: str) -> bool {
@@ -1492,8 +1563,6 @@ priv fn wc_is_diff_meta_header(raw_line: str) -> bool {
         || raw_line.starts_with("new file mode ")
         || raw_line.starts_with("deleted file mode ")
         || raw_line.starts_with("similarity index ")
-        || raw_line.starts_with("rename from ")
-        || raw_line.starts_with("rename to ")
         || raw_line.starts_with("old mode ")
         || raw_line.starts_with("new mode ")
 }
@@ -1552,20 +1621,26 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
     let current_file = ""
     let last_minus_raw = ""
     let git_has_ab = false
+    let git_old = ""
+    let git_new = ""
+    let source = ""
+    let destination = ""
+    let line_no: u64 = 0
 
     for raw_line in diff_text.lines() {
+        line_no += 1
         if in_hunk {
             if old_rem == 0u64 && new_rem == 0u64 {
                 in_hunk = false
             } else if raw_line.starts_with("+") {
                 let body: view str = raw_line[1..]
-                out.push(UnifiedDiffLine { kind: 1u8, body: body.to_owned(), file_path: current_file.clone() })
+                out.push(UnifiedDiffLine { line_no: line_no, kind: 1u8, body: body.to_owned(), file_path: current_file.clone() })
                 if new_rem > 0u64 { new_rem -= 1u64 }
                 if old_rem == 0u64 && new_rem == 0u64 { in_hunk = false }
                 continue
             } else if raw_line.starts_with("-") {
                 let body: view str = raw_line[1..]
-                out.push(UnifiedDiffLine { kind: 2u8, body: body.to_owned(), file_path: current_file.clone() })
+                out.push(UnifiedDiffLine { line_no: line_no, kind: 2u8, body: body.to_owned(), file_path: current_file.clone() })
                 if old_rem > 0u64 { old_rem -= 1u64 }
                 if old_rem == 0u64 && new_rem == 0u64 { in_hunk = false }
                 continue
@@ -1582,23 +1657,85 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
         }
 
         if raw_line.starts_with("diff --git") {
-            let parsed_git = wc_parse_diff_git_header(raw_line)
-            git_has_ab = parsed_git.0
-            current_file = parsed_git.1
-            last_minus_raw = ""
+            if !last_minus_raw.is_empty() { return [] }
+            let pair = wc_parse_diff_git_header(raw_line)
+            git_old = pair.0
+            git_new = pair.1
+            git_has_ab = git_old.starts_with("a/") && git_new.starts_with("b/")
+            current_file = wc_strip_prefix(git_new, "b/", git_has_ab)
+            if !wc_valid_path(current_file) || !wc_valid_path(wc_strip_prefix(git_old, "a/", git_has_ab)) {
+                return []
+            }
+            source = ""
+            destination = ""
+            saw_hunk = false
+            continue
+        }
+        if raw_line.starts_with("rename from ") || raw_line.starts_with("copy from ") {
+            let offset: u64 = if raw_line.starts_with("rename ") { 12 } else { 10 }
+            source = wc_git_path(wc_slice_owned(raw_line, offset, raw_line.len()))
+            if !wc_valid_path(source) { return [] }
+            if !git_old.is_empty() {
+                if source == git_old { git_has_ab = false }
+                if source != wc_strip_prefix(git_old, "a/", git_has_ab) { return [] }
+            }
+            continue
+        }
+        if raw_line.starts_with("rename to ") || raw_line.starts_with("copy to ") {
+            let offset: u64 = if raw_line.starts_with("rename ") { 10 } else { 8 }
+            destination = wc_git_path(wc_slice_owned(raw_line, offset, raw_line.len()))
+            if !wc_valid_path(destination) { return [] }
+            if !git_new.is_empty() {
+                if destination == git_new { git_has_ab = false }
+                if destination != wc_strip_prefix(git_new, "b/", git_has_ab) { return [] }
+            }
+            current_file = destination.clone()
+            saw_hunk = false
             continue
         }
         if wc_is_diff_minus_header(raw_line) {
-            last_minus_raw = wc_extract_raw_diff_header_path(raw_line)
+            if !last_minus_raw.is_empty() { return [] }
+            last_minus_raw = wc_diff_header_path(raw_line)
+            if last_minus_raw.is_empty() { return [] }
             continue
         }
         if wc_is_diff_plus_header(raw_line) {
-            current_file = wc_resolve_diff_plus_path(raw_line, last_minus_raw, git_has_ab)
+            if last_minus_raw.is_empty() && git_new.is_empty() && destination.is_empty() {
+                return []
+            }
+            let plus = wc_diff_header_path(raw_line)
+            let deleted = plus == "/dev/null"
+            let created = last_minus_raw == "/dev/null"
+            let paired = if !git_new.is_empty() {
+                git_has_ab
+            } else {
+                (created || last_minus_raw.starts_with("a/")) && (deleted || plus.starts_with("b/"))
+                    && (destination.is_empty() || destination != plus)
+                    && (source.is_empty() || source != last_minus_raw)
+            }
+            let old = wc_strip_prefix(last_minus_raw, "a/", paired)
+            let new_path = wc_strip_prefix(plus, "b/", paired)
+            if (!created && !last_minus_raw.is_empty() && !wc_valid_path(old))
+                || (!deleted && !wc_valid_path(new_path))
+                || (!source.is_empty() && old != source)
+                || (!destination.is_empty() && new_path != destination)
+                || (!git_new.is_empty() && !deleted && plus != git_new)
+                || (!git_old.is_empty() && !created && !last_minus_raw.is_empty() && last_minus_raw != git_old) {
+                return []
+            }
+            current_file = if deleted { old } else { new_path }
+            if !wc_valid_path(current_file) { return [] }
             last_minus_raw = ""
+            git_old = ""
+            git_new = ""
+            source = ""
+            destination = ""
+            saw_hunk = false
             continue
         }
+        if !last_minus_raw.is_empty() { return [] }
         if raw_line.starts_with("@@ ") {
-            out.push(UnifiedDiffLine { kind: 3u8, body: raw_line.clone(), file_path: current_file.clone() })
+            out.push(UnifiedDiffLine { line_no: line_no, kind: 3u8, body: raw_line.clone(), file_path: current_file.clone() })
             saw_hunk = true
             if wc_parse_hunk_counts(raw_line) is .Some(counts) {
                 old_rem = counts.0
@@ -1617,13 +1754,14 @@ pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
         if !saw_hunk {
             if raw_line.starts_with("+") {
                 let body: view str = raw_line[1..]
-                out.push(UnifiedDiffLine { kind: 1u8, body: body.to_owned(), file_path: current_file.clone() })
+                out.push(UnifiedDiffLine { line_no: line_no, kind: 1u8, body: body.to_owned(), file_path: current_file.clone() })
             } else if raw_line.starts_with("-") {
                 let body: view str = raw_line[1..]
-                out.push(UnifiedDiffLine { kind: 2u8, body: body.to_owned(), file_path: current_file.clone() })
+                out.push(UnifiedDiffLine { line_no: line_no, kind: 2u8, body: body.to_owned(), file_path: current_file.clone() })
             }
         }
     }
+    if !last_minus_raw.is_empty() { return [] }
     out
 }
 
@@ -1662,45 +1800,60 @@ priv struct WcFileAdditions {
     pub added_text: str,
 }
 
-priv fn wc_group_diff_additions_by_file(
-    parsed: [UnifiedDiffLine],
-    fallback_path: str,
-) -> Vec<WcFileAdditions> {
-    let paths: Vec<str> = []
-    let bufs: Vec<std.bytes.Bytes> = []
-    for dl in parsed {
-        if dl.kind != 1u8 { continue }
-        let p = if !dl.file_path.is_empty() { dl.file_path.clone() } else { fallback_path.clone() }
-        let found: Option<u64> = .None
-        loop (i: u64 = 0) {
-            if i >= paths.len() { break }
-            if paths[i] == p {
-                found = .Some(i)
+// Only physically adjacent additions can form one multiline match.
+priv fn wc_diff_addition_runs(parsed: [UnifiedDiffLine], fallback_path: str) -> Vec<WcFileAdditions> {
+    let runs: Vec<WcFileAdditions> = []
+    let i: u64 = 0
+    while i < parsed.len() {
+        if parsed[i].kind != 1u8 {
+            i += 1
+            continue
+        }
+        let path = if parsed[i].file_path.is_empty() { fallback_path.clone() } else { parsed[i].file_path.clone() }
+        let buf = std.bytes.Bytes.with_capacity(parsed[i].body.len() + 64)
+        loop {
+            buf.push_str(parsed[i].body)
+            buf.push_byte(10)
+            i += 1
+            if i >= parsed.len() || parsed[i].kind != 1u8 || parsed[i].line_no != parsed[i - 1].line_no + 1 {
                 break
             }
-            continue(i + 1)
         }
-        if found is .Some(idx) {
-            bufs[idx].push_str(dl.body)
-            bufs[idx].push_byte(10)
-        } else {
-            let b = std.bytes.Bytes.with_capacity(dl.body.len() + 64)
-            b.push_str(dl.body)
-            b.push_byte(10)
-            paths.push(p)
-            bufs.push(b)
+        runs.push(WcFileAdditions { path: path, added_text: buf.to_str() ?? "" })
+    }
+    runs
+}
+
+priv fn wc_replay_error(target_path: str, postimage: str, diff: str, lines: [UnifiedDiffLine]) -> str {
+    let target = wc_normalize_slashes(target_path)
+    if target.len() > 4096u64 { return "target_path_too_long" }
+    if !target.is_empty() && !wc_valid_path(target) { return "invalid_target_path" }
+    if diff.trim().is_empty() { return "" }
+
+    let saw_edit = false
+    let check_post = !target.is_empty() && !postimage.trim().is_empty()
+    let next: u64 = 0
+    for dl in lines {
+        if dl.kind == 3u8 { continue }
+        if dl.file_path.is_empty() && target.is_empty() { return "missing_evidence" }
+        saw_edit = true
+        // Same-file additions must occur as complete lines in postimage order.
+        if check_post && dl.kind == 1u8 && (dl.file_path.is_empty() || dl.file_path == target) {
+            let found = false
+            while next < postimage.len() {
+                let start = next
+                while next < postimage.len() && postimage.byte(next) != 10 { next += 1 }
+                let end = if next > start && postimage.byte(next - 1) == 13 { next - 1 } else { next }
+                next += 1
+                if wc_slice_owned(postimage, start, end) == dl.body {
+                    found = true
+                    break
+                }
+            }
+            if !found { return "conflicting_evidence" }
         }
     }
-    let out: Vec<WcFileAdditions> = Vec.with_capacity(paths.len())
-    loop (i: u64 = 0) {
-        if i >= paths.len() { break }
-        out.push(WcFileAdditions {
-            path: paths[i].clone(),
-            added_text: bufs[i].to_str() ?? "",
-        })
-        continue(i + 1)
-    }
-    out
+    if saw_edit { "" } else { "missing_evidence" }
 }
 
 priv fn wc_witness_match_split(
@@ -2177,6 +2330,8 @@ pub fn replay_witnesses_split(
     let n = witnesses.len()
     let updated: Vec<GraveyardWitness> = Vec.with_capacity(n)
     let catches: Vec<WitnessCatch> = []
+    let diff_lines = qg_parse_unified_diff_lines(diff_content)
+    let invalid = !wc_replay_error(target_path, postimage_content, diff_content, diff_lines.view_of()).is_empty()
     let has_evidence = !target_path.trim().is_empty()
         || !postimage_content.trim().is_empty()
         || !diff_content.trim().is_empty()
@@ -2189,13 +2344,13 @@ pub fn replay_witnesses_split(
         false
     }
 
-    if !has_evidence {
+    if invalid || !has_evidence {
         for w in witnesses {
             updated.push(wc_clone_witness(w))
         }
         let updated_jsonl = format_witnesses_jsonl(updated.view_of())
         return WitnessReplayResult {
-            ok: !any_active,
+            ok: !invalid && !any_active,
             total_replayed: 0u64,
             total_caught: 0u64,
             catches: catches,
@@ -2204,16 +2359,8 @@ pub fn replay_witnesses_split(
         }
     }
 
-    let diff_lines = if diff_content.is_empty() {
-        []
-    } else {
-        qg_parse_unified_diff_lines(diff_content)
-    }
-    let file_additions = if diff_lines.is_empty() {
-        []
-    } else {
-        wc_group_diff_additions_by_file(diff_lines.view_of(), target_path)
-    }
+    let postimage = if postimage_content.trim().is_empty() { "" } else { postimage_content.clone() }
+    let file_additions = wc_diff_addition_runs(diff_lines.view_of(), target_path)
 
     let total_replayed: u64 = 0
     let total_caught: u64 = 0
@@ -2229,7 +2376,7 @@ pub fn replay_witnesses_split(
             if wc_witness_match_split(
                 w,
                 target_path,
-                postimage_content,
+                postimage,
                 diff_lines.view_of(),
                 file_additions.view_of(),
             ) is .Some(matched_path) {

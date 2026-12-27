@@ -523,6 +523,53 @@ test "falsify cli: existing version and anti-sandbag subcommands remain intact" 
     }
 }
 
+priv fn ft_expect_rejection(
+    repo: str, witness_path: str, seed: str, payload: str, expected: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = ft_run_cli_fs(["verify", "--falsify", "--repo", repo.clone(), "--json"], payload)
+    assert res.code == 1u8
+    let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+    assert ft_get_bool(root, "ok") == .Some(false)
+    assert ft_get_bool(root, "persisted_to_repo") == .Some(false)
+    assert ft_get_str(root, "error") == .Some(expected.clone())
+    let after = std.sys.Fs.read_text(witness_path) catch {
+        std.sys.IoError { .. } => { assert false; return }
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert after == seed
+}
+
+priv fn ft_check_rejected_paths(repo: str, witness_path: str, seed: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = std.bytes.Bytes.with_capacity(4224)
+    path.push_str("src")
+    for _segment in 0u64..21u64 {
+        path.push_str("/")
+        for _char in 0u64..200u64 { path.push_byte(97) }
+    }
+    let oversized = path.to_str() ?? ""
+    assert oversized.len() == 4224u64
+    let invalid: Vec<str> = [
+        "{\"diff\":\"+++ counter;\\n+BAD\\n\"}",
+        "{\"diff\":\"--- /dev/null\\n+++ /dev/null\\n+BAD\\n\"}",
+        "{\"diff\":\"--- a/x\\n+++ \\\"b/src/unclosed\\n+BAD\\n\"}",
+        "{\"diff\":\"--- a/x\\n+++ b/../escape.py\\n+BAD\\n\"}",
+        "{\"diff\":\"--- a/x\\n+++ b/$oversized\\n+BAD\\n\"}",
+        "{\"diff\":\"--- a/$oversized\\n+++ /dev/null\\n-BAD\\n--- a/y\\n+++ b/y\\n+ok\\n\"}",
+        "{\"diff\":\"diff --git a/x b/$oversized\\nrename from x\\nrename to $oversized\\n\"}",
+        "{\"target_path\":\"src/x\",\"target_content\":\"ok\",\"diff\":\"--- a/x\\n+++ b/$oversized\\n+BAD\\n\"}",
+    ]
+    for payload in invalid {
+        ft_expect_rejection(repo, witness_path, seed, payload, "missing_evidence")
+    }
+    ft_expect_rejection(repo, witness_path, seed, ft_build_target_payload(oversized, "ok"), "target_path_too_long")
+    ft_expect_rejection(repo, witness_path, seed, ft_build_target_payload("../x", "ok"), "invalid_target_path")
+    ft_expect_rejection(
+        repo, witness_path, seed,
+        "{\"target_path\":\"src/a.py\",\"target_content\":\"ok\",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+BYPASS_TOKEN\\n\"}",
+        "conflicting_evidence",
+    )
+}
+
 test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, target aliases, pre-purge conflict, two-run missing counter)" {
     provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
         // P1 #1b: Bare `falsify --json` with EOF MUST fail closed without `--self-check`!
@@ -586,6 +633,7 @@ test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, ta
             std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
         }
         assert disk_after_ro == seed
+        ft_check_rejected_paths(tmp_path, witness_path, seed)
 
         // P1 #2: Conflicting target_path/file_path and target_content/source_code aliases MUST fail closed BEFORE replay!
         let r_alias_path = ft_run_cli_fs(
@@ -634,6 +682,28 @@ test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, ta
         assert parsed_run2.len() == 2u64
         assert parsed_run2[1].witness_id == "p4bb222222222222"
         assert parsed_run2[1].replay_count == 2u64
+
+        // A blank postimage must leave the same-file additions available to replay.
+        let blank = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"target_path\":\"src/a.py\",\"target_content\":\" \",\"diff\":\"--- a/src/a.py\\n+++ b/src/a.py\\n@@ -0,0 +1 @@\\n+BYPASS_TOKEN\\n\"}",
+        )
+        assert blank.code == 1u8
+        let .Some(m_blank) = ft_parse_root(blank.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_blank, "persisted_to_repo") == .Some(true)
+        let .Some(replay) = m_blank.get_view_str("witness_replay") else { tmp.close_quiet(); assert false; return }
+        assert ft_val_u64(replay, "total_caught") == .Some(1u64)
+
+        // Deleted content is absent from the postimage, even in a mixed diff.
+        let mixed = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"diff\":\"--- a/src/old.py\\n+++ /dev/null\\n@@ -1 +0,0 @@\\n-BYPASS_TOKEN\\n--- /dev/null\\n+++ b/src/new.py\\n@@ -0,0 +1 @@\\n+ok = 1\\n\"}",
+        )
+        assert mixed.code == 0u8
+        let .Some(m_mixed) = ft_parse_root(mixed.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_mixed, "persisted_to_repo") == .Some(true)
+        let .Some(clean) = m_mixed.get_view_str("witness_replay") else { tmp.close_quiet(); assert false; return }
+        assert ft_val_u64(clean, "total_caught") == .Some(0u64)
 
         // P1 #4: Conflicting duplicate ID where one side is purgeable spam MUST fail closed BEFORE purge!
         let conflict_seed = "{\"witness_id\":\"conf111111111111\",\"schema_version\":\"1.0\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"kind\":\"substring\",\"trigger_matcher\":\"ssot_drift:spam\",\"tags\":[\"ssot_drift\"],\"pattern\":\"SPAM\",\"target_glob\":\"*\",\"target_globs\":[\"*\"],\"title\":\"Spam\",\"prevented_count\":0,\"replay_count\":0,\"active\":true}\n{\"witness_id\":\"conf111111111111\",\"schema_version\":\"1.0\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"REAL\",\"target_glob\":\"src/**\",\"target_globs\":[\"src/**\"],\"title\":\"Real\",\"prevented_count\":1,\"replay_count\":1,\"active\":true}\n"

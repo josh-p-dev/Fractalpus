@@ -23,14 +23,17 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
-import sys
 import tempfile
 import time
 import types
 from typing import Any
+import urllib.error
+import urllib.request
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -56,6 +59,7 @@ from fractalpus.smartscripts.breakers import (
     fingerprint_diff,
 )
 from fractalpus.smartscripts.dag import (
+    DEFAULT_EMBEDDED_S2_MODEL,
     DagNode,
     DagPlan,
     DagValidationError,
@@ -65,6 +69,7 @@ from fractalpus.smartscripts.dag import (
     lift_plan,
     reduce_g8_verdicts,
     resolve_adaptive_concurrency,
+    resolve_embedded_s2_default_model,
     resolve_escalate_s2_route,
 )
 from fractalpus.smartscripts.jev_s1_adapter import (
@@ -80,6 +85,10 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
+    "EMBEDDED_S2_INPUT_USD_PER_1M",
+    "EMBEDDED_S2_OUTPUT_USD_PER_1M",
+    "OPENROUTER_CHAT_COMPLETIONS_URL",
+    "estimate_embedded_s2_cost_usd",
     "DagExecutionError",
     "TierBBlockedError",
     "BreakerTrippedError",
@@ -89,6 +98,181 @@ __all__ = [
     "HybridDagExecutor",
     "main",
 ]
+
+EMBEDDED_S2_INPUT_USD_PER_1M: float = 0.02
+EMBEDDED_S2_OUTPUT_USD_PER_1M: float = 0.10
+OPENROUTER_CHAT_COMPLETIONS_URL: str = "https://openrouter.ai/api/v1/chat/completions"
+
+_EMBEDDED_S2_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"), "REDACTED"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{16,}"), "REDACTED"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"), "REDACTED"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
+)
+
+
+def estimate_embedded_s2_cost_usd(
+    input_tokens: int,
+    output_tokens: int = 0,
+    *,
+    cache_hit: bool = False,
+) -> float:
+    """Estimate embedded S2 (OpenRouter DeepSeek V4.1/1214) cost in USD."""
+    if cache_hit:
+        return 0.0
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens))
+    cost = (
+        (in_tok * EMBEDDED_S2_INPUT_USD_PER_1M / 1_000_000.0)
+        + (out_tok * EMBEDDED_S2_OUTPUT_USD_PER_1M / 1_000_000.0)
+    )
+    return round(cost, 10)
+
+
+def _redact_embedded_s2_text(text: str) -> str:
+    result = text
+    for pat, repl in _EMBEDDED_S2_SECRET_PATTERNS:
+        result = pat.sub(repl, result)
+    return result
+
+
+def _load_openrouter_api_key() -> str | None:
+    env_key = os.environ.get("OPENROUTER_API_KEY")
+    if isinstance(env_key, str) and env_key.strip():
+        return env_key.strip()
+    secrets_path = Path.home() / ".fractalpus" / "secrets.json"
+    if secrets_path.is_file():
+        try:
+            data = json.loads(secrets_path.read_text(encoding="utf-8"))
+            if isinstance(data, Mapping):
+                for key_name in ("OPENROUTER_API_KEY", "openrouter_api_key"):
+                    val = data.get(key_name)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _invoke_openrouter_embedded_s2(
+    *,
+    prompt: str,
+    system_prompt: str | None = None,
+    model: str = DEFAULT_EMBEDDED_S2_MODEL,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    output_schema: Any = "text",
+    base_url: str | None = None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Call embedded S2 via ``fractalpus.intel.openrouter_client`` if present, else stdlib HTTP."""
+    redacted_prompt = _redact_embedded_s2_text(prompt)
+    redacted_system = _redact_embedded_s2_text(system_prompt) if system_prompt else None
+
+    # 1. Dynamic delegation to fractalpus.intel.openrouter_client when installed (Y-1 lane)
+    if base_url is None and not os.environ.get("OPENROUTER_BASE_URL"):
+        try:
+            import importlib
+
+            or_mod = importlib.import_module("fractalpus.intel.openrouter_client")
+            chat_fn = getattr(or_mod, "chat_completion", None) or getattr(or_mod, "complete", None)
+            if callable(chat_fn):
+                return dict(
+                    chat_fn(
+                        prompt=redacted_prompt,
+                        system_prompt=redacted_system,
+                        model=model,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                )
+        except ImportError:
+            pass
+
+    # 2. Pure-stdlib OpenRouter HTTP transport fallback
+    api_key = _load_openrouter_api_key()
+    if not api_key:
+        return {
+            "status": "unconfigured",
+            "reason": "OPENROUTER_API_KEY missing",
+            "model": model,
+        }
+
+    url = (
+        base_url
+        or os.environ.get("OPENROUTER_BASE_URL")
+        or OPENROUTER_CHAT_COMPLETIONS_URL
+    )
+    messages: list[dict[str, str]] = []
+    if redacted_system:
+        messages.append({"role": "system", "content": redacted_system})
+    messages.append({"role": "user", "content": redacted_prompt})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+    if output_schema == "json_object" or isinstance(output_schema, Mapping):
+        payload["response_format"] = {"type": "json_object"}
+
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "Fractalpus SmartScripts Embedded-S2",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw_resp = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "model": model,
+        }
+
+    choices = raw_resp.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], Mapping):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, Mapping):
+            content = str(msg.get("content") or "")
+    usage = raw_resp.get("usage") or {}
+    in_tok = int(usage.get("prompt_tokens", 0) or 0)
+    out_tok = int(usage.get("completion_tokens", 0) or 0)
+    return {
+        "status": "ok",
+        "content": content,
+        "model": str(raw_resp.get("model") or model),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_hit": bool(raw_resp.get("cache_hit", False)),
+    }
+
+
+def _parse_json_output(raw_text: str) -> tuple[bool, Any]:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        return True, json.loads(text)
+    except ValueError:
+        return False, None
 
 # Re-export referenced helpers cleanly so callers can inspect them if needed.
 _UNUSED_SSOT_REFS = (
@@ -136,6 +320,7 @@ class NodeExecutionReceipt:
     estimated_cost_usd: float = 0.0
     jev_call_id: str | None = None
     jev_model_id: str | None = None
+    model_id: str | None = None
     tri_state: str | None = None
     breaker_results: list[dict[str, Any]] = field(default_factory=list)
     output: Any = None
@@ -156,6 +341,7 @@ class NodeExecutionReceipt:
             "estimated_cost_usd": float(self.estimated_cost_usd),
             "jev_call_id": self.jev_call_id,
             "jev_model_id": self.jev_model_id,
+            "model_id": self.model_id,
             "tri_state": self.tri_state,
             "breaker_results": list(self.breaker_results),
             "output": self.output,
@@ -347,6 +533,8 @@ class HybridDagExecutor:
         subplaybook_executor: Callable[..., Any] | None = None,
         subplaybook_composer: Any | None = None,
         s2_handler: Callable[..., Any] | None = None,
+        embedded_s2_fn: Callable[..., dict[str, Any]] | None = None,
+        openrouter_base_url: str | None = None,
         ask_pack_fn: Callable[..., Any] | None = None,
         budget_ledger: BudgetLedger | None = None,
         conformal_gate: ConformalGate | None = None,
@@ -388,6 +576,8 @@ class HybridDagExecutor:
         self.subplaybook_executor = subplaybook_executor
         self.subplaybook_composer = subplaybook_composer
         self.s2_handler = s2_handler
+        self.embedded_s2_fn = embedded_s2_fn
+        self.openrouter_base_url = openrouter_base_url
         self.ask_pack_fn = ask_pack_fn
         self.budget_ledger = budget_ledger
         self.conformal_gate = conformal_gate
@@ -785,6 +975,17 @@ class HybridDagExecutor:
                 )
                 return receipt, new_skips
 
+            if node.kind == "embedded_s2":
+                receipt = self._run_embedded_s2_node(
+                    node,
+                    wave_index=wave_index,
+                    context=context,
+                    outputs=outputs,
+                    node_breakers=node_breakers,
+                    t0=t0,
+                )
+                return receipt, new_skips
+
             if node.kind == "escalate_s2":
                 receipt = self._run_escalate_s2_node(
                     node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0
@@ -1122,6 +1323,301 @@ class HybridDagExecutor:
             breaker_results=node_breakers,
             output=output,
             error=decision.skipped_reason if status == "escalated" else None,
+        )
+
+    def _run_embedded_s2_node(
+        self,
+        node: DagNode,
+        *,
+        wave_index: int,
+        context: Mapping[str, Any],
+        outputs: Mapping[str, Any],
+        node_breakers: list[dict[str, Any]],
+        t0: float,
+    ) -> NodeExecutionReceipt:
+        spec = node.spec
+        model_id = str(spec.get("model") or resolve_embedded_s2_default_model())
+        template = str(spec.get("prompt_template") or spec.get("prompt") or "")
+        system_prompt = spec.get("system_prompt")
+        output_schema = spec.get("output_schema", "text")
+        max_tokens = spec.get("max_tokens")
+        temperature = spec.get("temperature")
+        verify_with_jev_s1 = bool(spec.get("verify_with_jev_s1", False))
+        fallback_kind = spec.get("fallback_kind")
+
+        # Resolve input_bindings from upstream outputs and execution context
+        render_vars: dict[str, Any] = dict(context)
+        render_vars.update(outputs)
+        bindings = spec.get("input_bindings")
+        if isinstance(bindings, Mapping):
+            for var_name, src_key in bindings.items():
+                if isinstance(src_key, str):
+                    if src_key in outputs:
+                        render_vars[str(var_name)] = outputs[src_key]
+                    elif src_key in context:
+                        render_vars[str(var_name)] = context[src_key]
+                    else:
+                        render_vars[str(var_name)] = src_key
+                else:
+                    render_vars[str(var_name)] = src_key
+
+        class _SafeFormatDict(dict[str, Any]):
+            def __missing__(self, key: str) -> str:
+                return "{" + key + "}"
+
+        rendered_prompt = template.format_map(_SafeFormatDict(render_vars))
+
+        # Budget reservation (fail closed if BudgetLedger cap exceeded)
+        est_in_tokens = max(1, len(rendered_prompt) // 4)
+        est_out_tokens = int(max_tokens) if isinstance(max_tokens, int) and max_tokens > 0 else 256
+        est_usd = estimate_embedded_s2_cost_usd(est_in_tokens, est_out_tokens)
+        reservation_id: str | None = None
+        if self.budget_ledger is not None:
+            try:
+                handle = self.budget_ledger.reserve(
+                    agent_id=f"embedded_s2:{node.id}",
+                    scope_key=self.budget_scope,
+                    estimated_usd=est_usd,
+                )
+                reservation_id = handle.reservation_id
+            except InsufficientBudgetError as exc:
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_embedded_s2",
+                    status="blocked",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model_id=model_id,
+                    breaker_results=node_breakers,
+                    error=f"InsufficientBudgetError: {exc}",
+                )
+
+        def _rollback_budget(reason: str) -> None:
+            if self.budget_ledger is not None and reservation_id is not None:
+                try:
+                    self.budget_ledger.rollback(reservation_id, reason=reason)
+                except Exception:
+                    pass
+
+        def _handle_fallback(reason: str, unconfigured: bool = False) -> NodeExecutionReceipt:
+            _rollback_budget(reason)
+            if fallback_kind == "det":
+                fb_callable = spec.get("fallback_callable")
+                fn = self.callables.get(fb_callable) if isinstance(fb_callable, str) else None
+                fb_val = _invoke_callable(fn, context) if callable(fn) else None
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_embedded_s2",
+                    status="fallback",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model_id=model_id,
+                    breaker_results=node_breakers,
+                    output={"fallback_kind": "det", "value": fb_val, "reason": reason},
+                    error=reason,
+                )
+            if fallback_kind == "escalate_s2":
+                route_info = resolve_escalate_s2_route(
+                    gear=spec.get("gear"),
+                    tier=str(spec.get("tier", "peer_sniper")),
+                )
+                s2_res = (
+                    self.s2_handler(node, context, route_info)
+                    if self.s2_handler is not None
+                    else None
+                )
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_embedded_s2",
+                    status="fallback",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model_id=model_id,
+                    breaker_results=node_breakers,
+                    output={
+                        "fallback_kind": "escalate_s2",
+                        "route": route_info,
+                        "s2_result": s2_res,
+                        "reason": reason,
+                    },
+                    error=reason,
+                )
+            if fallback_kind == "hold":
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_embedded_s2",
+                    status="fallback",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    model_id=model_id,
+                    breaker_results=node_breakers,
+                    output={"fallback_kind": "hold", "verdict": "hold", "reason": reason},
+                    error=reason,
+                )
+            return NodeExecutionReceipt(
+                node_id=node.id,
+                node_kind=node.kind,
+                wave_index=wave_index,
+                execution_tier="tier_2_5_embedded_s2",
+                status="skipped_unconfigured" if unconfigured else "error",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                model_id=model_id,
+                breaker_results=node_breakers,
+                error=reason,
+            )
+
+        try:
+            if self.embedded_s2_fn is not None:
+                resp = dict(
+                    self.embedded_s2_fn(
+                        prompt=rendered_prompt,
+                        system_prompt=system_prompt,
+                        model=model_id,
+                        output_schema=output_schema,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        node=node,
+                        context=context,
+                    )
+                )
+            else:
+                resp = _invoke_openrouter_embedded_s2(
+                    prompt=rendered_prompt,
+                    system_prompt=system_prompt,
+                    model=model_id,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    output_schema=output_schema,
+                    base_url=spec.get("base_url") or self.openrouter_base_url,
+                )
+        except Exception as exc:
+            return _handle_fallback(f"{type(exc).__name__}: {exc}", unconfigured=False)
+
+        resp_status = str(resp.get("status", "ok")).lower()
+        if resp_status == "unconfigured":
+            return _handle_fallback(
+                str(resp.get("reason") or "OPENROUTER_API_KEY missing"),
+                unconfigured=True,
+            )
+        if resp_status == "error":
+            return _handle_fallback(
+                str(resp.get("error") or "embedded_s2_call_failed"),
+                unconfigured=False,
+            )
+
+        in_tok = int(resp.get("input_tokens", est_in_tokens) or 0)
+        out_tok = int(resp.get("output_tokens", 0) or 0)
+        cache_hit = bool(resp.get("cache_hit", False))
+        actual_cost = estimate_embedded_s2_cost_usd(in_tok, out_tok, cache_hit=cache_hit)
+        used_model = str(resp.get("model") or model_id)
+
+        if self.budget_ledger is not None and reservation_id is not None:
+            try:
+                self.budget_ledger.commit(reservation_id, actual_usd=actual_cost)
+            except Exception:
+                pass
+
+        raw_content = resp.get("content", "")
+        parsed_content: Any = raw_content
+
+        # S0 output_schema validation
+        if output_schema == "json_object" or isinstance(output_schema, Mapping):
+            if isinstance(raw_content, Mapping):
+                parsed_obj: Any = dict(raw_content)
+                ok_json = True
+            else:
+                ok_json, parsed_obj = _parse_json_output(str(raw_content))
+            if not ok_json or not isinstance(parsed_obj, Mapping):
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_embedded_s2",
+                    status="error",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    tokens_used=in_tok + out_tok,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    estimated_cost_usd=actual_cost,
+                    model_id=used_model,
+                    breaker_results=node_breakers,
+                    output={"raw_content": raw_content, "model": used_model},
+                    error="output_schema_validation_failed: expected JSON object",
+                    cache_hit=cache_hit,
+                )
+            if isinstance(output_schema, Mapping):
+                missing_keys = [k for k in output_schema.keys() if k not in parsed_obj]
+                if missing_keys:
+                    return NodeExecutionReceipt(
+                        node_id=node.id,
+                        node_kind=node.kind,
+                        wave_index=wave_index,
+                        execution_tier="tier_2_5_embedded_s2",
+                        status="error",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        tokens_used=in_tok + out_tok,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        estimated_cost_usd=actual_cost,
+                        model_id=used_model,
+                        breaker_results=node_breakers,
+                        output={"parsed": dict(parsed_obj), "model": used_model},
+                        error=f"output_schema_validation_failed: missing required keys {sorted(missing_keys)}",
+                        cache_hit=cache_hit,
+                    )
+            parsed_content = dict(parsed_obj)
+
+        output_payload: dict[str, Any] = {
+            "content": parsed_content,
+            "model": used_model,
+        }
+
+        # Optional Jev S1 claims_match_receipts sniff check
+        tri_state: str | None = None
+        if verify_with_jev_s1:
+            jev_decision = ask_s1_pack(
+                {"prompt": rendered_prompt, "embedded_s2_output": parsed_content},
+                [
+                    {
+                        "id": "claims_match_receipts",
+                        "type": "noul",
+                        "prompt": "Do the embedded_s2 output claims match the provided inputs and receipts?",
+                    }
+                ],
+                model=HOSTED_JEV_MODEL_ID,
+                budget_ledger=self.budget_ledger,
+                budget_scope=self.budget_scope,
+                conformal_gate=self.conformal_gate,
+                ask_pack_fn=self.ask_pack_fn,
+            )
+            tri_state = jev_decision.tri_state
+            output_payload["jev_s1_verification"] = {
+                "status": jev_decision.status,
+                "answer": jev_decision.answer,
+                "tri_state": jev_decision.tri_state,
+                "skipped_reason": jev_decision.skipped_reason,
+            }
+
+        return NodeExecutionReceipt(
+            node_id=node.id,
+            node_kind=node.kind,
+            wave_index=wave_index,
+            execution_tier="tier_2_5_embedded_s2",
+            status="ok",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            tokens_used=in_tok + out_tok,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=actual_cost,
+            model_id=used_model,
+            tri_state=tri_state,
+            breaker_results=node_breakers,
+            output=output_payload,
+            cache_hit=cache_hit,
         )
 
     def _run_escalate_s2_node(

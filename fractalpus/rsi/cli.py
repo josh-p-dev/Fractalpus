@@ -15,16 +15,107 @@ import importlib
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any, Mapping, Sequence
+import uuid
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_BAD_ARGS = 2
 EXIT_IMMUTABLE_RAIL = 3
+
+_ORGAN_ID = "fractalpus.rsi.cli"
+_CONSUMER_ID = "fractalpus.commands.rsi_cli_consumer"
+_SURFACE = "cli"
+_EVENT = "rsi.cli.command_executed"
+
+
+_READ_ONLY_COMMANDS = frozenset({"status", "organs", "consult"})
+_MUTATING_COMMANDS = frozenset(
+    {
+        "propose",
+        "shadow-eval",
+        "promote",
+        "rollback",
+        "retire-audit",
+    }
+)
+
+
+def _emit_rsi_decision_effect(
+    *,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    if dry_run and not os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else str(provenance or "live_execution")
+    eff = False if dry_run else bool(effective)
+    eff_crashed = False if dry_run else bool(crashed)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": activation_mechanism,
+        "surface": _SURFACE,
+        "event": _EVENT,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if eff_crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"rsi:{_SURFACE}:{_EVENT}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 class _CliUsageError(Exception):
@@ -97,6 +188,41 @@ def _count_jsonl_lines(path: Path) -> int:
     except OSError:
         return 0
     return count
+
+
+def _coerce_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _extract_shadow_eval_count(result: Any) -> int:
+    if not isinstance(result, Mapping):
+        return 0
+    raw_results = result.get("results")
+    if isinstance(raw_results, list):
+        return sum(
+            1
+            for item in raw_results
+            if isinstance(item, Mapping) and str(item.get("status") or "").strip().lower() == "evaluated"
+        )
+    if "candidates_evaluated" in result:
+        return _coerce_nonneg_int(result.get("candidates_evaluated"))
+    return 1 if str(result.get("status") or "").strip().lower() == "evaluated" else 0
+
+
+def _is_rollback_effective(result: Any) -> bool:
+    if not isinstance(result, Mapping) or bool(result.get("dry_run", False)):
+        return False
+    if result.get("rolled_back") is True:
+        return True
+    status = str(result.get("status") or "").strip().lower()
+    event_type = str(result.get("event_type") or "").strip().lower()
+    return status == "rolled_back" or event_type == "rollback"
 
 
 def _handle_status(args: argparse.Namespace) -> int:
@@ -220,6 +346,12 @@ def _handle_harvest(args: argparse.Namespace) -> int:
 
     payload = {"ok": True, "command": "harvest", **dict(result)}
     deltas = result.get("deltas", {}) if isinstance(result, Mapping) else {}
+    raw_new = deltas.get("total_new_lines", 0) if isinstance(deltas, Mapping) else 0
+    try:
+        total_new_lines = 0 if isinstance(raw_new, bool) else int(raw_new)
+    except (TypeError, ValueError):
+        total_new_lines = 0
+    args._rsi_effect_meta = {"total_new_lines": total_new_lines}
     text = f"harvest ok | total_new_lines={deltas.get('total_new_lines', 0)} dry_run={args.dry_run}"
     _emit_output(payload, as_json=args.json, text=text)
     return EXIT_OK
@@ -551,6 +683,7 @@ def _handle_propose(args: argparse.Namespace) -> int:
         )
         audit_event_emitted = True
 
+    args._rsi_effect_meta = {"audit_event_emitted": audit_event_emitted}
     payload = {
         "ok": True,
         "command": "propose",
@@ -597,6 +730,12 @@ def _handle_retire_audit(args: argparse.Namespace) -> int:
         _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
+    raw_expired = result.get("expired_count", 0) if isinstance(result, Mapping) else 0
+    raw_patches = result.get("patches_written", ()) if isinstance(result, Mapping) else ()
+    args._rsi_effect_meta = {
+        "expired_count": _coerce_nonneg_int(raw_expired),
+        "patches_written_count": len(raw_patches) if isinstance(raw_patches, (list, tuple)) else 0,
+    }
     payload = {"ok": True, "command": "retire-audit", **dict(result)}
     text = (
         f"retire-audit ok | expired={result.get('expired_count', 0)} "
@@ -1011,6 +1150,7 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
                 payload = {"ok": False, "error": "shadow_eval_failed", "reason": str(exc)}
                 _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
                 return EXIT_FAILURE
+            args._rsi_effect_meta = {"evaluated_count": _extract_shadow_eval_count(result)}
             payload = {"ok": True, "command": "shadow-eval", "result": result}
             _emit_output(payload, as_json=args.json)
             return EXIT_OK
@@ -1108,6 +1248,7 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
             "backend": backend_info,
             "reason": "no pending mutation proposals found in ops_dir",
         }
+        args._rsi_effect_meta = {"evaluated_count": 0}
         payload = {"ok": True, "command": "shadow-eval", "result": result}
         _emit_output(payload, as_json=args.json, text=f"shadow-eval no_candidates | ops_dir={ops_dir}")
         return EXIT_OK
@@ -1123,6 +1264,11 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
                 repo_root=repo_root,
                 ops_dir=ops_dir,
             )
+            evaluated_count = (
+                1
+                if isinstance(result, Mapping) and str(result.get("status") or "").strip().lower() == "evaluated"
+                else 0
+            )
         else:
             eval_results = [
                 _evaluate_candidate_with_experiment(
@@ -1136,11 +1282,16 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
                 )
                 for cand in candidates
             ]
+            evaluated_count = sum(
+                1
+                for r in eval_results
+                if isinstance(r, Mapping) and str(r.get("status") or "").strip().lower() == "evaluated"
+            )
             if len(eval_results) == 1:
                 result = eval_results[0]
             else:
                 result = {
-                    "status": "evaluated" if any(r.get("status") == "evaluated" for r in eval_results) else "awaiting_eval_data",
+                    "status": "evaluated" if evaluated_count > 0 else "awaiting_eval_data",
                     "mutation_id": None,
                     "ops_dir": str(ops_dir),
                     "holdout_pack": holdout_info,
@@ -1159,6 +1310,7 @@ def _handle_shadow_eval(args: argparse.Namespace) -> int:
         _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
         return EXIT_FAILURE
 
+    args._rsi_effect_meta = {"evaluated_count": evaluated_count}
     payload = {"ok": True, "command": "shadow-eval", "result": result}
     _emit_output(payload, as_json=args.json, text=f"shadow-eval {result.get('status', 'ok')} | mutation_id={result.get('mutation_id')}")
     return EXIT_OK
@@ -1195,6 +1347,14 @@ def _handle_promote(args: argparse.Namespace) -> int:
                 payload = {"ok": False, "error": "promote_failed", "reason": str(exc)}
                 _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
                 return EXIT_FAILURE
+            if isinstance(result, Mapping):
+                if "promoted_count" in result:
+                    promoted_count = _coerce_nonneg_int(result.get("promoted_count"))
+                else:
+                    promoted_count = 1 if result.get("promoted") is True else 0
+            else:
+                promoted_count = 0
+            args._rsi_effect_meta = {"promoted_count": promoted_count}
             payload = {"ok": True, "command": "promote", "result": result}
             _emit_output(payload, as_json=args.json)
             return EXIT_OK
@@ -1279,6 +1439,7 @@ def _handle_promote(args: argparse.Namespace) -> int:
             "backend": backend_info,
             "reason": "no evaluated promotable mutation candidates found in ops_dir",
         }
+        args._rsi_effect_meta = {"promoted_count": 0}
         payload = {"ok": True, "command": "promote", "result": result}
         _emit_output(payload, as_json=args.json, text=f"promote no_candidates | ops_dir={ops_dir} dry_run={dry_run}")
         return EXIT_OK
@@ -1389,6 +1550,7 @@ def _handle_promote(args: argparse.Namespace) -> int:
                     "packet": packet,
                     "backend": backend_info,
                 }
+                args._rsi_effect_meta = {"promoted_count": 0}
                 payload = {"ok": True, "command": "promote", "result": result}
                 _emit_output(payload, as_json=args.json, text=f"promote dry_run_packet_prepared | mutation_id={eff_id}")
                 return EXIT_OK
@@ -1409,15 +1571,17 @@ def _handle_promote(args: argparse.Namespace) -> int:
                 author_id=author_id,
             )
             exit_code = int(exec_res.get("exit_code", EXIT_OK if exec_res.get("allowed") else EXIT_FAILURE))
+            promoted = exec_res.get("status") in {"merged", "verified_live"}
             result = {
                 **dict(exec_res),
                 "mutation_id": eff_id,
                 "tier": 2,
                 "dry_run": False,
                 "auto_pr": auto_pr,
-                "promoted": exec_res.get("status") in {"merged", "verified_live"},
+                "promoted": promoted,
                 "backend": backend_info,
             }
+            args._rsi_effect_meta = {"promoted_count": 1 if promoted else 0}
             payload = {"ok": bool(exec_res.get("allowed")), "command": "promote", "result": result}
             _emit_output(payload, as_json=args.json, stream=sys.stdout if (args.json or exit_code == EXIT_OK) else sys.stderr)
             return exit_code
@@ -1463,6 +1627,7 @@ def _handle_promote(args: argparse.Namespace) -> int:
                 "immutable_check": "allowed",
                 "backend": backend_info,
             }
+            args._rsi_effect_meta = {"promoted_count": 0}
             payload = {"ok": True, "command": "promote", "result": result}
             _emit_output(payload, as_json=args.json, text=f"promote dry_run_allowed | mutation_id={eff_id} surface={surface}")
             return EXIT_OK
@@ -1491,6 +1656,7 @@ def _handle_promote(args: argparse.Namespace) -> int:
             "overlay": overlay_res,
             "backend": backend_info,
         }
+        args._rsi_effect_meta = {"promoted_count": 1}
         payload = {"ok": True, "command": "promote", "result": result}
         _emit_output(payload, as_json=args.json, text=f"promote active | mutation_id={eff_id} surface={surface}")
         return EXIT_OK
@@ -1531,6 +1697,7 @@ def _handle_rollback(args: argparse.Namespace) -> int:
                     payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
                     _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
                     return EXIT_FAILURE
+                args._rsi_effect_meta = {"rolled_back": _is_rollback_effective(result)}
                 payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
                 _emit_output(payload, as_json=args.json)
                 return EXIT_OK
@@ -1587,6 +1754,7 @@ def _handle_rollback(args: argparse.Namespace) -> int:
                 "would_remove_active_pointer": previous_pointer is None,
                 "dry_run": True,
             }
+            args._rsi_effect_meta = {"rolled_back": False}
             payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
             _emit_output(payload, as_json=args.json, text=f"rollback dry_run_would_rollback | mutation_id={mutation_id}")
             return EXIT_OK
@@ -1596,6 +1764,7 @@ def _handle_rollback(args: argparse.Namespace) -> int:
             payload = {"ok": False, "error": "rollback_failed", "handler": source_name, "reason": str(exc)}
             _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
             return EXIT_FAILURE
+        args._rsi_effect_meta = {"rolled_back": _is_rollback_effective(result)}
         payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
         _emit_output(payload, as_json=args.json, text=f"rollback ok | mutation_id={mutation_id}")
         return EXIT_OK
@@ -1649,6 +1818,7 @@ def _handle_rollback(args: argparse.Namespace) -> int:
             _emit_output(payload, as_json=args.json, text=str(exc), stream=sys.stderr if not args.json else sys.stdout)
             return EXIT_FAILURE
 
+        args._rsi_effect_meta = {"rolled_back": _is_rollback_effective(result)}
         payload = {"ok": True, "command": "rollback", "handler": source_name, "result": result}
         _emit_output(payload, as_json=args.json, text=f"rollback ok | mutation_id={mutation_id} dry_run={dry_run}")
         return EXIT_OK
@@ -1703,15 +1873,33 @@ def _handle_cycle(args: argparse.Namespace) -> int:
                 return EXIT_FAILURE
             lane_a_backend = ""
             verdict = ""
+            degraded = False
+            rollback_trigger = False
+            proposals_count = 0
             if isinstance(result, Mapping):
+                degraded = bool(result.get("degraded", False))
+                rollback_trigger = bool(result.get("rollback_trigger", False))
                 report_data = result.get("report")
                 if isinstance(report_data, Mapping):
                     lane_a_backend = str(report_data.get("lane_a_backend") or "")
                     verdict = str(report_data.get("scientist_verdict") or "")
+                    if not rollback_trigger:
+                        rollback_trigger = bool(report_data.get("rollback_trigger", False))
                 if not lane_a_backend:
                     lane_a_backend = str(result.get("lane_a_backend") or "")
                 if not verdict:
                     verdict = str(result.get("scientist_verdict") or "")
+                if "proposals_count" in result:
+                    proposals_count = _coerce_nonneg_int(result.get("proposals_count", 0))
+                elif isinstance(report_data, Mapping) and report_data.get("proposal_packet") is not None:
+                    proposals_count = 1
+            args._rsi_effect_meta = {
+                "degraded": degraded,
+                "verdict": verdict,
+                "lane_a_backend": lane_a_backend,
+                "rollback_trigger": rollback_trigger,
+                "proposals_count": proposals_count,
+            }
             lane_a_unavailable = lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
             is_inconclusive = verdict.upper() == "INCONCLUSIVE"
             ok = not (lane_a_unavailable and is_inconclusive)
@@ -1759,6 +1947,253 @@ def _handle_cycle(args: argparse.Namespace) -> int:
     }
     _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
     return EXIT_FAILURE
+
+
+def _probe_rsi_organ(
+    name: str,
+    mod: Any,
+    *,
+    repo_root: Path,
+    ops_dir: Path,
+) -> dict[str, Any]:
+    """Run a safe, read-only diagnostic probe for an RSI submodule."""
+    if name == "adapter":
+        return {
+            "on_launch_brief_params": list(inspect.signature(mod.on_launch_brief).parameters),
+            "on_retire_closeout_params": list(inspect.signature(mod.on_retire_closeout).parameters),
+        }
+    if name == "anomaly_and_synthesis":
+        detector = mod.AdaptiveAnomalyDetector()
+        synthesizer = mod.ProposalSynthesizer(repo_root, ops_dir=ops_dir)
+        active = synthesizer.list_proposals()
+        return {
+            "warmup_min_samples": detector.warmup_min_samples,
+            "window_seconds": detector.window_seconds,
+            "active_proposals": len(active),
+        }
+    if name == "autopr":
+        return {
+            "allowlisted_exact_count": len(mod.TIER2_ALLOWLISTED_EXACT_PATHS),
+            "allowlisted_prefixes": list(mod.TIER2_ALLOWLISTED_PREFIXES),
+            "consult_allowlisted": bool(mod.is_tier2_allowlisted("fractalpus/rsi/consult.py")),
+        }
+    if name == "capability_proof":
+        return {
+            "certificate_type": mod.CERTIFICATE_TYPE,
+            "schema_version": mod.CERTIFICATE_SCHEMA_VERSION,
+            "safe_pure_module_count": len(mod.SAFE_PURE_MODULES),
+        }
+    if name == "causal_memory":
+        graph = mod.load_causal_graph(ops_dir)
+        active_nodes = graph.query(include_superseded=False, include_expired=False)
+        return {
+            "schema_version": mod.SCHEMA_VERSION,
+            "active_nodes": len(active_nodes),
+        }
+    if name == "cli":
+        parser = mod._build_parser()
+        subcommands: list[str] = []
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                subcommands = sorted(action.choices.keys())
+                break
+        return {
+            "subcommands": subcommands,
+            "exit_codes": [mod.EXIT_OK, mod.EXIT_FAILURE, mod.EXIT_BAD_ARGS, mod.EXIT_IMMUTABLE_RAIL],
+        }
+    if name == "consult":
+        return {
+            "max_total_chars": mod.MAX_TOTAL_CHARS,
+            "scars_char_budget": mod.SCARS_CHAR_BUDGET,
+            "smartscripts_char_budget": mod.SMARTSCRIPTS_CHAR_BUDGET,
+            "prior_art_char_budget": mod.PRIOR_ART_CHAR_BUDGET,
+        }
+    if name == "daemon":
+        daemon = mod.ShadowRSIDaemon()
+        parser = mod._build_parser()
+        return {
+            "parser_prog": parser.prog,
+            "has_run_cycle": callable(getattr(daemon, "run_cycle", None)),
+            "has_run_meta_rsi_cycle": callable(getattr(daemon, "run_meta_rsi_cycle", None)),
+        }
+    if name == "ephemeral_promoter":
+        receipts = mod.load_helper_receipts(ops_dir)
+        promotable = mod.detect_promotable_helpers(ops_dir)
+        return {
+            "receipt_count": len(receipts),
+            "promotable_count": len(promotable),
+            "allowlisted_dirs": list(mod.ALLOWLISTED_CORE_DIRS),
+        }
+    if name == "events":
+        rows = mod.read_events(ops_dir)
+        return {
+            "schema_version": mod.EVENTS_SCHEMA_VERSION,
+            "event_count": len(rows),
+        }
+    if name == "experiment":
+        cfg = mod.AnytimeConfig()
+        scientist = mod.AnytimeScientist(config=cfg)
+        return {
+            "alpha": scientist.config.alpha,
+            "fdr_alpha": scientist.config.fdr_alpha,
+            "min_ess": scientist.config.min_ess,
+            "has_experiment_scientist": callable(getattr(mod, "ExperimentScientist", None)),
+        }
+    if name == "harvest":
+        snap_path = ops_dir / mod.SNAPSHOTS_REL
+        cursor_path = ops_dir / mod.CURSOR_REL
+        return {
+            "cursor_present": cursor_path.is_file(),
+            "snapshot_count": _count_jsonl_lines(snap_path),
+        }
+    if name == "immutable_rails":
+        return {
+            "exit_code": mod.IMMUTABLE_RAIL_EXIT_CODE,
+            "exact_file_count": len(mod.IMMUTABLE_EXACT_FILES),
+            "surface_count": len(mod.IMMUTABLE_SURFACE_NAMES),
+        }
+    if name == "lineage":
+        entries = mod.read_lineage(ops_dir)
+        return {
+            "schema_version": mod.LINEAGE_SCHEMA_VERSION,
+            "entry_count": len(entries),
+        }
+    if name == "loop":
+        cfg = mod.MetaRSIConfig()
+        return {
+            "auto_merge": cfg.auto_merge,
+            "alpha": cfg.alpha,
+            "fdr_alpha": cfg.fdr_alpha,
+            "forge_generations": cfg.forge_generations,
+        }
+    if name == "pareto_evolver":
+        bundle = mod.TraceReflectionBundle(
+            repo_root=str(repo_root),
+            ops_dir=str(ops_dir),
+            cognitive_traces=(),
+            role_outcomes=(),
+            graveyard_entries=(),
+            failed_holdout_diagnostics=(),
+            trace_count=0,
+            summary="diagnostic",
+        )
+        return {
+            "schema_version": mod.SCHEMA_VERSION,
+            "valid_artifact_kinds": list(mod.VALID_ARTIFACT_KINDS),
+            "max_char_budget": mod.DEFAULT_MAX_CHAR_BUDGET,
+            "bundle_trace_count": bundle.to_dict()["trace_count"],
+        }
+    if name == "policy_mutator":
+        mutator = mod.PolicyMutator()
+        baselines = mutator.default_baselines()
+        return {
+            "baseline_surfaces": sorted(baselines.keys()) if isinstance(baselines, Mapping) else [],
+            "has_replay_policy": callable(getattr(mod, "replay_policy_on_trace", None)),
+        }
+    if name == "reflective_mutator":
+        frontier = mod.pareto_frontier([], max_pcp_chars=mod.DEFAULT_MAX_PCP_CHARS)
+        return {
+            "max_pcp_chars": mod.DEFAULT_MAX_PCP_CHARS,
+            "empty_frontier_size": len(frontier),
+            "has_gepa_reflect": callable(getattr(mod, "gepa_reflect", None)),
+        }
+    if name == "retire":
+        queue_path = ops_dir / "rsi" / "retire_queue.jsonl"
+        return {
+            "queue_count": _count_jsonl_lines(queue_path),
+            "expiry_pattern": mod.EXPIRY_RE.pattern,
+            "has_audit_retirements": callable(getattr(mod, "audit_retirements", None)),
+        }
+    if name == "scar_compiler":
+        eval_res = mod.evaluate_compiled_scar_rules([], repo_root=repo_root, emit_ledger=False)
+        return {
+            "schema_version": mod.SCHEMA_VERSION,
+            "rules_evaluated": eval_res.get("rules_evaluated", 0),
+            "passed": bool(eval_res.get("passed", True)),
+        }
+    if name == "telemetry_miner":
+        miner = mod.TelemetryMiner(repo_root=repo_root)
+        return {
+            "mast_tags": [tag.value for tag in mod.MASTTag],
+            "has_mine_run_dirs": callable(getattr(miner, "mine_run_dirs", None)),
+        }
+    if name == "wave_scorecard":
+        sc = mod.compute_wave_scorecard(repo_root, ops_dir=ops_dir, emit_ledger=False)
+        return {
+            "schema_version": sc.get("schema_version"),
+            "wave_id": sc.get("wave_id"),
+            "live_effective_organs_count": sc.get("live_effective_organs_count", 0),
+            "unrealized_potential_count": len(sc.get("unrealized_potential") or []),
+        }
+    exported = list(getattr(mod, "__all__", ()))
+    if not exported:
+        exported = sorted(
+            attr for attr in dir(mod) if not attr.startswith("_") and callable(getattr(mod, attr, None))
+        )
+    return {"exports": exported}
+
+
+def _handle_organs(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root)
+    if args.ops_dir is not None:
+        ops_dir = Path(args.ops_dir)
+    elif os.environ.get("FRACTALPUS_OPS_DIR"):
+        ops_dir = Path(os.environ["FRACTALPUS_OPS_DIR"])
+    else:
+        ops_dir = repo_root / ".ops"
+
+    rsi_dir = Path(__file__).resolve().parent
+    module_names = sorted(
+        p.stem
+        for p in rsi_dir.glob("*.py")
+        if p.is_file() and not p.stem.startswith("_")
+    )
+
+    from ._io import suppress_rsi_telemetry
+
+    organs: list[dict[str, Any]] = []
+    ready_count = 0
+    error_count = 0
+    with suppress_rsi_telemetry():
+        for name in module_names:
+            mod_id = f"fractalpus.rsi.{name}"
+            try:
+                mod = importlib.import_module(f".{name}", __package__)
+                summary = _probe_rsi_organ(name, mod, repo_root=repo_root, ops_dir=ops_dir)
+                organs.append(
+                    {
+                        "name": name,
+                        "module": mod_id,
+                        "status": "ready",
+                        "summary": summary,
+                    }
+                )
+                ready_count += 1
+            except Exception as exc:
+                organs.append(
+                    {
+                        "name": name,
+                        "module": mod_id,
+                        "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                error_count += 1
+
+    ok = error_count == 0
+    payload = {
+        "ok": ok,
+        "command": "organs",
+        "repo_root": str(repo_root),
+        "ops_dir": str(ops_dir),
+        "total": len(organs),
+        "ready": ready_count,
+        "errors": error_count,
+        "organs": organs,
+    }
+    text = f"rsi organs {'ok' if ok else 'degraded'} | ready={ready_count}/{len(organs)} errors={error_count}"
+    _emit_output(payload, as_json=args.json, text=text, stream=sys.stdout if (ok or args.json) else sys.stderr)
+    return EXIT_OK if ok else EXIT_FAILURE
 
 
 def _build_parser() -> _RsiArgumentParser:
@@ -1847,6 +2282,12 @@ def _build_parser() -> _RsiArgumentParser:
     p_cycle.add_argument("--json", action="store_true")
     p_cycle.set_defaults(handler=_handle_cycle)
 
+    p_organs = sub.add_parser("organs", help="Inspect RSI organ modules and run safe read-only diagnostics.")
+    p_organs.add_argument("--ops-dir", default=None)
+    p_organs.add_argument("--repo-root", default=".")
+    p_organs.add_argument("--json", action="store_true")
+    p_organs.set_defaults(handler=_handle_organs)
+
     return parser
 
 
@@ -1869,4 +2310,106 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else EXIT_OK
         return code
 
-    return int(args.handler(args))
+    command = str(getattr(args, "command", "unknown"))
+    dry_run = bool(getattr(args, "dry_run", False))
+    raw_ops = getattr(args, "ops_dir", None)
+    raw_repo = getattr(args, "repo_root", ".")
+    if dry_run:
+        ops_dir: Path | None = None
+    elif raw_ops is not None:
+        ops_dir = Path(raw_ops)
+    elif os.environ.get("FRACTALPUS_OPS_DIR"):
+        ops_dir = Path(os.environ["FRACTALPUS_OPS_DIR"])
+    else:
+        ops_dir = _resolve_ops_dir(str(raw_repo), None)
+
+    provenance = "dry_run" if dry_run else "live_execution"
+    try:
+        exit_code = int(args.handler(args))
+    except Exception:
+        _emit_rsi_decision_effect(
+            activation_mechanism=f"fractalpus/rsi/cli.py:main:{command}",
+            before=f"command={command}:pending",
+            after=f"command={command}:exception",
+            receipt_id=f"rsi_cli:{command}:exc:{uuid.uuid4().hex[:8]}",
+            effective=False,
+            crashed=not dry_run,
+            provenance=provenance,
+            dry_run=dry_run,
+            ops_dir=ops_dir,
+            detail={
+                "command": command,
+                "exit_code": EXIT_FAILURE,
+                "dry_run": dry_run,
+            },
+        )
+        raise
+
+    effect_meta = getattr(args, "_rsi_effect_meta", None)
+    if not isinstance(effect_meta, Mapping):
+        effect_meta = {}
+    crashed = False
+    if dry_run or command in _READ_ONLY_COMMANDS:
+        effective = False
+    elif command == "harvest":
+        total_new_lines = _coerce_nonneg_int(effect_meta.get("total_new_lines", 0))
+        effective = exit_code == EXIT_OK and total_new_lines > 0
+    elif command == "cycle":
+        degraded = bool(effect_meta.get("degraded", False))
+        verdict_upper = str(effect_meta.get("verdict") or "").strip().upper()
+        rollback_trigger = bool(effect_meta.get("rollback_trigger", False))
+        proposals_count = _coerce_nonneg_int(effect_meta.get("proposals_count", 0))
+        effective = (
+            exit_code == EXIT_OK
+            and not degraded
+            and verdict_upper == "CONFIRMED"
+            and not rollback_trigger
+            and proposals_count > 0
+        )
+        crashed = not dry_run and verdict_upper == "ERROR"
+    elif command == "shadow-eval":
+        evaluated_count = _coerce_nonneg_int(effect_meta.get("evaluated_count", 0))
+        effective = exit_code == EXIT_OK and not dry_run and evaluated_count > 0
+    elif command == "promote":
+        promoted_count = _coerce_nonneg_int(effect_meta.get("promoted_count", 0))
+        effective = exit_code == EXIT_OK and not dry_run and promoted_count > 0
+    elif command == "retire-audit":
+        expired_count = _coerce_nonneg_int(effect_meta.get("expired_count", 0))
+        patches_written_count = _coerce_nonneg_int(effect_meta.get("patches_written_count", 0))
+        effective = (
+            exit_code == EXIT_OK
+            and not dry_run
+            and (expired_count > 0 or patches_written_count > 0)
+        )
+    elif command == "propose":
+        effective = (
+            exit_code == EXIT_OK
+            and not dry_run
+            and bool(effect_meta.get("audit_event_emitted", False))
+        )
+    elif command == "rollback":
+        effective = (
+            exit_code == EXIT_OK
+            and not dry_run
+            and bool(effect_meta.get("rolled_back", False))
+        )
+    else:
+        effective = False
+
+    _emit_rsi_decision_effect(
+        activation_mechanism=f"fractalpus/rsi/cli.py:main:{command}",
+        before=f"command={command}:pending",
+        after=f"command={command}:exit_code={exit_code}",
+        receipt_id=f"rsi_cli:{command}:{exit_code}:{uuid.uuid4().hex[:8]}",
+        effective=effective,
+        crashed=crashed,
+        provenance=provenance,
+        dry_run=dry_run,
+        ops_dir=ops_dir,
+        detail={
+            "command": command,
+            "exit_code": exit_code,
+            "dry_run": dry_run,
+        },
+    )
+    return exit_code

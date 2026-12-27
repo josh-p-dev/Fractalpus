@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,73 @@ from ._io import append_jsonl_locked, read_jsonl_safe, sha256_canonical_json, ut
 
 EVENTS_SCHEMA_VERSION = "1.0"
 MAX_EVENT_LINE_BYTES = 16384
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.events"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": surface,
+        "event": event,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, "surface": surface, "event": event, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def default_events_path(ops_dir: Path | str) -> Path:
@@ -66,11 +134,24 @@ def emit_event(
         payload=payload,
         idempotency_key=idempotency_key,
     )
-    append_jsonl_locked(
+    appended = append_jsonl_locked(
         default_events_path(ops_dir),
         evt,
         max_line_bytes=MAX_EVENT_LINE_BYTES,
         idempotency_key=evt["idempotency_key"],
+    )
+    _emit_rsi_decision_effect(
+        action="emit_event",
+        consumer_id="fractalpus.rsi.harvest_consumer",
+        activation_mechanism="fractalpus.rsi.events:emit_event",
+        surface="post_tool_use",
+        event="rsi.events.structured_event_emitted",
+        before="event_log_pending",
+        after=f"appended={bool(appended)}:{evt['event_id']}",
+        receipt_id=evt["event_id"],
+        effective=bool(appended),
+        ops_dir=ops_dir,
+        detail={"event_name": event, "source": source, "appended": bool(appended)},
     )
     return evt
 

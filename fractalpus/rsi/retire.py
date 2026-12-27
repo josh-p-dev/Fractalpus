@@ -29,6 +29,112 @@ EXPIRY_RE = re.compile(r"\bExpiry:\s*(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 _TRACKED_DIR_NAMES = frozenset({"hooks", "fractalpus", "pcp", ".github"})
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_NON_INVOCATION_STATES: frozenset[str] = frozenset(
+    {"discovered", "available", "enabled", "registered", "disabled", "skipped"}
+)
+
+
+def _emit_rsi_decision_effect(
+    *,
+    organ_id: str,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: str | Path | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _scan_unrealized_potential_organs(ops_path: Path) -> list[str]:
+    """Return sorted organ IDs with only non-invocation states and zero invoked/effective events."""
+    try:
+        ledger_path = ops_path / "capability_ledger.jsonl"
+        if not ledger_path.is_file():
+            return []
+        non_invoked: set[str] = set()
+        invoked: set[str] = set()
+        for row in read_jsonl_safe(ledger_path):
+            if not isinstance(row, dict):
+                continue
+            organ = str(
+                row.get("organ") or row.get("capability") or row.get("capability_id") or ""
+            ).strip()
+            if not organ:
+                continue
+            state = str(row.get("state") or "").strip().lower()
+            if state in _NON_INVOCATION_STATES:
+                non_invoked.add(organ)
+            elif (
+                state in {"invoked", "effective"}
+                or row.get("invoked") is True
+                or row.get("effective") is True
+                or bool(state)
+            ):
+                invoked.add(organ)
+        return sorted(non_invoked - invoked)
+    except Exception:
+        return []
 
 
 def _parse_now_utc(now_utc: str | None) -> datetime:
@@ -395,6 +501,7 @@ def audit_retirements(
 
     _scan_graveyard(ops_path, now_date, candidates)
     _scan_smartscripts(ops_path, now_dt, stale_days, candidates)
+    unrealized_potential = _scan_unrealized_potential_organs(ops_path)
 
     expired_count = sum(
         1 for c in candidates if c.get("kind") in {"expired_rule", "expired_graveyard"}
@@ -440,11 +547,33 @@ def audit_retirements(
                 except Exception:
                     pass
 
+    _emit_rsi_decision_effect(
+        organ_id="fractalpus.rsi.retire",
+        surface="stop",
+        event="rsi.retire.audit_completed",
+        consumer_id="fractalpus.rsi.adapter_closeout_consumer",
+        activation_mechanism="fractalpus/rsi/retire.py:audit_retirements",
+        before=f"stale_days={stale_days}",
+        after=f"expired={expired_count}:stale_ss={stale_smartscripts_count}:unrealized={len(unrealized_potential)}",
+        receipt_id=f"retire:{len(candidates)}:{len(patches_written)}",
+        effective=not dry_run,
+        dry_run=dry_run,
+        ops_dir=ops_path,
+        detail={
+            "expired_count": expired_count,
+            "stale_smartscripts_count": stale_smartscripts_count,
+            "unrealized_potential_count": len(unrealized_potential),
+            "candidates_count": len(candidates),
+            "patches_written_count": len(patches_written),
+        },
+    )
+
     return {
         "schema_version": "1.0",
         "ts_utc": utc_now_iso() if not now_utc else now_dt.isoformat(),
         "expired_count": expired_count,
         "stale_smartscripts_count": stale_smartscripts_count,
+        "unrealized_potential": unrealized_potential,
         "candidates": candidates,
         "patches_written": patches_written,
         "queue_path": str(queue_path),

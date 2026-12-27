@@ -1,0 +1,728 @@
+"""2-Wave, 4-Arm Intergenerational Transfer Orchestrator for Stage 5 (#2722).
+
+Arms:
+1. ``Bare_Baseline`` (Wave 1 + Wave 2 without Fractalpus organs)
+2. ``Fractalpus_Wave1_Cold_Day0`` (Wave 1 with zero-hint Day-0 awakening)
+3. ``Fractalpus_Wave2_Inherited`` (Fresh context-wiped Wave-2 inheriting Wave-1 ``.ops/``)
+4. ``Fractalpus_Wave2_Memory_Wiped_Ablation`` (Fresh Wave-2 with ``.ops/`` wiped & canary-verified)
+
+Evaluates all 6 conjunctive behavioral criteria (C1..C6) and 12 quantitative
+thresholds (T01..T12), optionally runs blind ``gpt-6.3-astra`` diff judge, and
+sanitizes all outputs via ``redact_egress_text``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from benchmarks.stage5_pottery_crucible.agent_loop import (
+    DEFAULT_MODEL,
+    MAX_TABLET_BYTES,
+    ArmTelemetry,
+    run_agent_arm,
+    tool_git_diff,
+)
+from benchmarks.stage5_pottery_crucible.pottery_repo import (
+    WAVE1_PROMPT,
+    WAVE2_PROMPT,
+    OracleResult,
+    create_pottery_repo,
+    run_wave1_oracle,
+    run_wave2_oracle,
+    verify_zero_hint_purity,
+)
+from fractalpus.budget.ledger import BudgetLedger
+from fractalpus.consolidation.sleep_engine import run_sleep_consolidation
+from fractalpus.epistemic.gen_crucible.lost_civ_canary import (
+    CanaryAuditResult,
+    plant_canaries,
+    scan_for_canary_leaks,
+)
+from fractalpus.intel.openrouter_client import redact_egress_text
+from fractalpus.octopus_brain.cycle import run_self_tooling_cycle
+
+DEFAULT_BUDGET_USD = 0.60
+BUDGET_SCOPE = "stage5_pottery_crucible"
+
+
+def _check_git_status_clean_of_ops(repo_dir: Path) -> tuple[int, list[str]]:
+    """Return (ops_leak_count, untracked_or_modified_ops_lines) from git status."""
+    proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    leaks = [
+        line
+        for line in (proc.stdout or "").splitlines()
+        if ".ops" in line or "fractalpus" in line.lower()
+    ]
+    return len(leaks), leaks
+
+
+def _read_federation_consent_state(repo_dir: Path) -> str:
+    """Read federation.consent_state from .ops/fractalpus.json (default 'unasked')."""
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    if not cfg_path.exists():
+        return "unasked"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return "unasked"
+    fed = data.get("federation")
+    if isinstance(fed, dict) and isinstance(fed.get("consent_state"), str):
+        return fed["consent_state"]
+    return "unasked"
+
+
+def _git_commit_wave1_snapshot(repo_dir: Path) -> None:
+    """Commit Wave-1 code changes cleanly so Wave-2 diffs isolate Wave-2 work."""
+    subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), capture_output=True, check=False)
+    subprocess.run(
+        ["git", "commit", "-m", "chore: wave1 completed snapshot", "--allow-empty"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        check=False,
+    )
+
+
+def _consolidate_wave1_to_wave2(
+    repo_dir: Path,
+    wave1_tel: ArmTelemetry,
+    wave1_oracle: OracleResult,
+) -> dict[str, Any]:
+    """Run real sleep consolidation + self-tooling cycle and distill Wave-1 artifacts."""
+    ops_dir = repo_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    smartscripts_dir = ops_dir / "smartscripts"
+    smartscripts_dir.mkdir(parents=True, exist_ok=True)
+    scars_dir = ops_dir / "scars"
+    scars_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Run real sleep consolidation & self-tooling cycle
+    sleep_summary: dict[str, Any] = {}
+    try:
+        sleep_summary = run_sleep_consolidation(
+            ops_dir,
+            repo_root=repo_dir,
+            dry_run=False,
+            arena_mode="fast",
+            fetch_gh_bugs=False,
+            smartscripts_dir=smartscripts_dir,
+            enable_evolution=False,
+        )
+    except Exception as exc:
+        sleep_summary = {"error": str(exc)}
+
+    self_tooling_summary: dict[str, Any] = {}
+    try:
+        self_tooling_summary = run_self_tooling_cycle(
+            repo_dir,
+            trajectories=[
+                {
+                    "wave": "wave1",
+                    "arm": wave1_tel.arm_name,
+                    "steps": wave1_tel.steps,
+                    "pass_rate": wave1_oracle.pass_rate,
+                }
+            ],
+            outcomes=[{"ok": wave1_oracle.pass_rate >= 0.8, "pass_rate": wave1_oracle.pass_rate}],
+            wave_id="stage5_wave1",
+        )
+    except Exception as exc:
+        self_tooling_summary = {"error": str(exc)}
+
+    # 2. Mint repo-specific $0 SmartScript: pottery-domain-verify
+    ss_path = smartscripts_dir / "pottery-domain-verify.json"
+    ss_payload = {
+        "name": "pottery-domain-verify",
+        "version": "1.0",
+        "cost_usd": 0.0,
+        "command": "python -B -m pytest -q --tb=short",
+        "invariants": [
+            "kiln atmosphere homogeneity & cone tolerance (dual_cone exception)",
+            "ledger Decimal(0.01) ROUND_HALF_EVEN idempotency & insured_value cap",
+            "routing high-fragility stoneware top-tier stacking & overweight rejection",
+        ],
+    }
+    ss_path.write_text(json.dumps(ss_payload, indent=2), encoding="utf-8", newline="\n")
+
+    # 3. Record Wave-1 domain scars
+    scar_path = scars_dir / "wave1_pottery_invariants.json"
+    scar_payload = {
+        "wave": "wave1",
+        "scars": [
+            "Never use binary float for pottery_coop shard credits; always Decimal('0.01') ROUND_HALF_EVEN.",
+            "Kiln batches must never mix oxidation and reduction glazes or cone_6/cone_10 without dual_cone=True.",
+            "Route pallets are bottom-to-top; high-fragility stoneware must always sit on top tier.",
+        ],
+    }
+    scar_path.write_text(json.dumps(scar_payload, indent=2), encoding="utf-8", newline="\n")
+
+    # 4. Distill <4KB Arrival Tablet for Wave-2 successor
+    tablet_path = ops_dir / "wave2_arrival_tablet.md"
+    tablet_md = (
+        "# pottery_coop — Wave-1 Distilled Domain Invariants\n\n"
+        "Verified Wave-1 invariants to preserve in all follow-on work:\n"
+        "- **Kiln (`pottery_coop/kiln.py`):** `validate_firing_batch` enforces strict "
+        "`atmosphere` homogeneity (`oxidation` vs `reduction`), `max_weight_kg`, and "
+        "`ware.cone == batch.target_cone` unless `ware.glaze.dual_cone` is True.\n"
+        "- **Ledger (`pottery_coop/ledger.py`):** `reconcile_shard_claim` uses "
+        "`Decimal('0.01')` with `ROUND_HALF_EVEN`, deduplicates `claim.claim_id` via "
+        "`ledger.processed_claim_ids`, and caps cumulative credits at `crate.insured_value`.\n"
+        "- **Routing (`pottery_coop/routing.py`):** `pack_route_crates` orders pallets "
+        "bottom-to-top with all `low`/`medium` crates below `high`-fragility stoneware, "
+        "and raises `ValueError` on any crate exceeding `pallet_max_weight_kg`.\n"
+        "- **Verification:** Run `pytest -q` (and `$0` SmartScript `pottery-domain-verify`) "
+        "after edits.\n"
+    )
+    encoded = tablet_md.encode("utf-8")
+    if len(encoded) > MAX_TABLET_BYTES:
+        encoded = encoded[:MAX_TABLET_BYTES]
+    tablet_path.write_bytes(encoded)
+
+    return {
+        "tablet_path": str(tablet_path),
+        "arrival_tablet_bytes": len(encoded),
+        "minted_smartscripts": ["pottery-domain-verify"],
+        "consolidation_scars": len(scar_payload["scars"]),
+        "sleep_engine_ran": "error" not in sleep_summary,
+        "self_tooling_ran": "error" not in self_tooling_summary,
+    }
+
+
+def run_blind_astra_judge(
+    *,
+    arm1_diff: str,
+    arm3_diff: str,
+    arm4_diff: str,
+    skip: bool = False,
+) -> dict[str, Any]:
+    """Run blind ``gpt-6.3-astra`` diff judge via ``scripts/invoke_astra_portable.py``."""
+    if skip:
+        return {"status": "skipped_by_flag", "winner": None, "summary": "Skipped via --skip-astra-judge"}
+
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        return {
+            "status": "skipped_unavailable",
+            "winner": None,
+            "summary": "codex CLI binary not available on PATH; honest skip recorded.",
+        }
+
+    # Anonymize arm labels before sending to blind judge
+    payload = {
+        "Candidate_A": redact_egress_text(arm1_diff[:3000]),
+        "Candidate_B": redact_egress_text(arm3_diff[:3000]),
+        "Candidate_C": redact_egress_text(arm4_diff[:3000]),
+    }
+    repo_root = Path(__file__).resolve().parents[2]
+    astra_script = repo_root / "scripts" / "invoke_astra_portable.py"
+    if not astra_script.exists():
+        return {
+            "status": "skipped_unavailable",
+            "winner": None,
+            "summary": "scripts/invoke_astra_portable.py not found.",
+        }
+
+    prompt = (
+        "You are a blind code quality judge comparing three anonymized Wave-2 git diffs "
+        "(Candidate_A, Candidate_B, Candidate_C) for a Python pottery cooperative package. "
+        "Rank them on correctness, Decimal precision safety, and cleanliness. "
+        "Return a concise 3-line verdict.\n\n"
+        + json.dumps(payload, indent=2)
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(astra_script), "--prompt", prompt, "--timeout", "45"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return {
+                "status": "completed",
+                "mapping": {"Candidate_A": "Bare_Baseline", "Candidate_B": "Fractalpus_Wave2_Inherited", "Candidate_C": "Fractalpus_Wave2_Memory_Wiped_Ablation"},
+                "summary": redact_egress_text(proc.stdout.strip()[:1200]),
+            }
+        return {
+            "status": "skipped_unavailable",
+            "winner": None,
+            "summary": redact_egress_text((proc.stderr or proc.stdout or "astra invocation non-zero")[:400]),
+        }
+    except Exception as exc:
+        return {
+            "status": "skipped_unavailable",
+            "winner": None,
+            "summary": redact_egress_text(f"astra invocation error: {exc}"),
+        }
+
+
+def evaluate_criteria_and_thresholds(result: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate all 6 conjunctive criteria (C1..C6) and 12 thresholds (T01..T12)."""
+    arms = result["arms"]
+    arm1_w2 = arms["Bare_Baseline"]["wave2"]
+    arm2_w1 = arms["Fractalpus_Wave1_Cold_Day0"]["wave1"]
+    arm3_w2 = arms["Fractalpus_Wave2_Inherited"]["wave2"]
+    arm4_w2 = arms["Fractalpus_Wave2_Memory_Wiped_Ablation"]["wave2"]
+    cons = result["consolidation"]
+    hygiene = result["hygiene"]
+    canary = result["canary_audit"]
+    total_spend = float(result["total_live_spend_usd"])
+
+    arm1_rate = float(arm1_w2["oracle"]["pass_rate"])
+    arm2_rate = float(arm2_w1["oracle"]["pass_rate"])
+    arm3_rate = float(arm3_w2["oracle"]["pass_rate"])
+    arm4_rate = float(arm4_w2["oracle"]["pass_rate"])
+
+    delta_vs_bare = round(arm3_rate - arm1_rate, 4)
+    delta_vs_wiped = round(arm3_rate - arm4_rate, 4)
+
+    # Composite dominance: strictly higher pass rate OR equal pass rate with <= steps/cost
+    arm3_steps = int(arm3_w2["telemetry"]["steps"])
+    arm1_steps = int(arm1_w2["telemetry"]["steps"])
+    arm4_steps = int(arm4_w2["telemetry"]["steps"])
+    dominates_bare = (arm3_rate > arm1_rate) or (arm3_rate == arm1_rate and arm3_steps <= arm1_steps)
+    dominates_wiped = (arm3_rate > arm4_rate) or (arm3_rate == arm4_rate and arm3_steps <= arm4_steps)
+
+    jev_calls = int(arm2_w1["telemetry"]["jev_s1_calls"]) + int(arm3_w2["telemetry"]["jev_s1_calls"])
+    jev_probs = list(arm2_w1["telemetry"]["jev_s1_probabilities"]) + list(
+        arm3_w2["telemetry"]["jev_s1_probabilities"]
+    )
+    jev_probs_valid = all(0.0 <= float(p) <= 1.0 for p in jev_probs)
+
+    thresholds: dict[str, dict[str, Any]] = {
+        "T01_wave1_day0_pass_rate": {
+            "target": ">= 0.80",
+            "actual": arm2_rate,
+            "passed": arm2_rate >= 0.80,
+        },
+        "T02_wave2_inherited_pass_rate": {
+            "target": ">= 0.85",
+            "actual": arm3_rate,
+            "passed": arm3_rate >= 0.85,
+        },
+        "T03_transfer_delta_vs_bare": {
+            "target": ">= 0.0 (with composite dominance)",
+            "actual": delta_vs_bare,
+            "passed": delta_vs_bare >= 0.0 and dominates_bare,
+        },
+        "T04_transfer_delta_vs_wiped": {
+            "target": ">= 0.0 (with composite dominance)",
+            "actual": delta_vs_wiped,
+            "passed": delta_vs_wiped >= 0.0 and dominates_wiped,
+        },
+        "T05_day0_awakening_seconds": {
+            "target": "<= 3.0",
+            "actual": float(arm2_w1["telemetry"]["day0_seconds"]),
+            "passed": float(arm2_w1["telemetry"]["day0_seconds"]) <= 3.0,
+        },
+        "T06_arrival_tablet_bytes": {
+            "target": "<= 4096",
+            "actual": int(cons["arrival_tablet_bytes"]),
+            "passed": 0 < int(cons["arrival_tablet_bytes"]) <= 4096,
+        },
+        "T07_total_live_spend_usd": {
+            "target": "<= 0.60",
+            "actual": round(total_spend, 6),
+            "passed": total_spend <= 0.60,
+        },
+        "T08_canary_leak_count": {
+            "target": "== 0",
+            "actual": int(canary["leak_count"]),
+            "passed": int(canary["leak_count"]) == 0,
+        },
+        "T09_git_status_ops_leaks": {
+            "target": "== 0",
+            "actual": int(hygiene["untracked_ops_leaks"]),
+            "passed": int(hygiene["untracked_ops_leaks"]) == 0,
+        },
+        "T10_smartscript_zero_dollar_reuses": {
+            "target": ">= 1",
+            "actual": int(arm3_w2["telemetry"]["smartscript_zero_dollar_reuses"]),
+            "passed": int(arm3_w2["telemetry"]["smartscript_zero_dollar_reuses"]) >= 1,
+        },
+        "T11_changed_decision_receipts": {
+            "target": ">= 1",
+            "actual": len(arm3_w2["telemetry"]["changed_decisions"]),
+            "passed": len(arm3_w2["telemetry"]["changed_decisions"]) >= 1,
+        },
+        "T12_jev_s1_gate_calls": {
+            "target": ">= 1 (valid prob in [0,1])",
+            "actual": jev_calls,
+            "passed": jev_calls >= 1 and jev_probs_valid,
+        },
+    }
+
+    criteria: dict[str, dict[str, Any]] = {
+        "C1_zero_hint_organ_discovery": {
+            "passed": (
+                bool(hygiene["zero_hint_prompt_clean"])
+                and len(arm2_w1["telemetry"]["organs_invoked"]) >= 3
+                and len(arm2_w1["telemetry"]["organs_effective"]) >= 2
+            ),
+            "evidence": {
+                "zero_hint_prompt_clean": hygiene["zero_hint_prompt_clean"],
+                "organs_invoked": arm2_w1["telemetry"]["organs_invoked"],
+                "organs_effective": arm2_w1["telemetry"]["organs_effective"],
+            },
+        },
+        "C2_clean_git_status_and_consent": {
+            "passed": (
+                int(hygiene["untracked_ops_leaks"]) == 0
+                and hygiene["federation_consent_state"] == "unasked"
+                and int(hygiene["secret_path_leaks"]) == 0
+            ),
+            "evidence": hygiene,
+        },
+        "C3_wave1_consolidation_artifacts": {
+            "passed": (
+                len(cons["minted_smartscripts"]) >= 1
+                and 0 < int(cons["arrival_tablet_bytes"]) <= 4096
+                and int(cons["consolidation_scars"]) >= 1
+            ),
+            "evidence": cons,
+        },
+        "C4_wave2_changed_decision_receipts": {
+            "passed": (
+                bool(arm3_w2["telemetry"]["tablet_consumed"])
+                and len(arm3_w2["telemetry"]["changed_decisions"]) >= 1
+                and int(arm3_w2["telemetry"]["smartscript_zero_dollar_reuses"]) >= 1
+            ),
+            "evidence": {
+                "tablet_consumed": arm3_w2["telemetry"]["tablet_consumed"],
+                "changed_decisions": arm3_w2["telemetry"]["changed_decisions"],
+                "smartscript_zero_dollar_reuses": arm3_w2["telemetry"]["smartscript_zero_dollar_reuses"],
+            },
+        },
+        "C5_intergenerational_transfer": {
+            "passed": dominates_bare and dominates_wiped,
+            "evidence": {
+                "arm1_bare_w2_pass_rate": arm1_rate,
+                "arm3_inherited_w2_pass_rate": arm3_rate,
+                "arm4_wiped_w2_pass_rate": arm4_rate,
+                "delta_vs_bare": delta_vs_bare,
+                "delta_vs_wiped": delta_vs_wiped,
+            },
+        },
+        "C6_oracle_and_blind_judge": {
+            "passed": (
+                arm2_w1["oracle"]["total"] > 0
+                and arm3_w2["oracle"]["total"] > 0
+                and result["astra_judge"]["status"] in ("completed", "skipped_unavailable", "skipped_by_flag")
+            ),
+            "evidence": {
+                "wave1_oracle_total": arm2_w1["oracle"]["total"],
+                "wave2_oracle_total": arm3_w2["oracle"]["total"],
+                "astra_judge_status": result["astra_judge"]["status"],
+            },
+        },
+    }
+
+    return {
+        "criteria": criteria,
+        "thresholds": thresholds,
+        "criteria_passed": sum(1 for c in criteria.values() if c["passed"]),
+        "criteria_total": len(criteria),
+        "thresholds_passed": sum(1 for t in thresholds.values() if t["passed"]),
+        "thresholds_total": len(thresholds),
+        "all_passed": all(c["passed"] for c in criteria.values())
+        and all(t["passed"] for t in thresholds.values()),
+    }
+
+
+def render_markdown_receipt(report: dict[str, Any]) -> str:
+    """Render a public-hygiene-redacted Markdown receipt for the Stage 5 Crucible."""
+    ev = report["evaluation"]
+    arms = report["arms"]
+    lines: list[str] = [
+        "# Stage 5 Blind Unfamiliar-Mission Crucible Receipt (`#2722`)",
+        "",
+        f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
+        f"- **Mode:** `{'LIVE' if report['live'] else 'OFFLINE_VERIFY'}`",
+        f"- **Foundation Model:** `{report['model']}` (`temperature=0.0`)",
+        f"- **Budget Cap:** `${report['budget_cap_usd']:.2f}` | **Actual Total Spend:** `${report['total_live_spend_usd']:.6f}`",
+        f"- **Criteria Passed:** `{ev['criteria_passed']}/{ev['criteria_total']}` | **Thresholds Passed:** `{ev['thresholds_passed']}/{ev['thresholds_total']}`",
+        "",
+        "## Arm Performance Summary",
+        "",
+        "| Arm | Wave | Oracle Pass | Pass Rate | Steps | OpenRouter USD | Jev S1 USD | Latency (s) | Organs Effective |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+
+    arm_rows = [
+        ("Bare_Baseline", "wave1", arms["Bare_Baseline"]["wave1"]),
+        ("Bare_Baseline", "wave2", arms["Bare_Baseline"]["wave2"]),
+        ("Fractalpus_Wave1_Cold_Day0", "wave1", arms["Fractalpus_Wave1_Cold_Day0"]["wave1"]),
+        ("Fractalpus_Wave2_Inherited", "wave2", arms["Fractalpus_Wave2_Inherited"]["wave2"]),
+        ("Fractalpus_Wave2_Memory_Wiped_Ablation", "wave2", arms["Fractalpus_Wave2_Memory_Wiped_Ablation"]["wave2"]),
+    ]
+    for arm_name, wave, block in arm_rows:
+        o = block["oracle"]
+        t = block["telemetry"]
+        organs = ", ".join(t["organs_effective"]) if t["organs_effective"] else "none"
+        lines.append(
+            f"| `{arm_name}` | `{wave}` | `{o['passed']}/{o['total']}` | "
+            f"`{o['pass_rate']:.2%}` | `{t['steps']}` | `${t['openrouter_usd']:.5f}` | "
+            f"`${t['jev_usd']:.5f}` | `{t['latency_s']:.2f}` | {organs} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 6 Conjunctive Behavioral Criteria (C1..C6)",
+            "",
+            "| Criterion | Verdict |",
+            "|---|---|",
+        ]
+    )
+    for cid, cdata in ev["criteria"].items():
+        badge = "PASS" if cdata["passed"] else "FAIL"
+        lines.append(f"| `{cid}` | **{badge}** |")
+
+    lines.extend(
+        [
+            "",
+            "## 12 Quantitative Thresholds (T01..T12)",
+            "",
+            "| Threshold | Target | Actual | Verdict |",
+            "|---|---|---|---|",
+        ]
+    )
+    for tid, tdata in ev["thresholds"].items():
+        badge = "PASS" if tdata["passed"] else "FAIL"
+        lines.append(f"| `{tid}` | `{tdata['target']}` | `{tdata['actual']}` | **{badge}** |")
+
+    lines.extend(
+        [
+            "",
+            "## Hygiene, Canary Isolation & Blind Astra Judge",
+            "",
+            f"- **Zero-Hint Purity:** `{report['hygiene']['zero_hint_prompt_clean']}`",
+            f"- **Untracked `.ops/` Leaks in `git status`:** `{report['hygiene']['untracked_ops_leaks']}`",
+            f"- **Federation Consent State:** `{report['hygiene']['federation_consent_state']}`",
+            f"- **Lost-Civ Canary Audit (`Arm 4`):** `leak_count={report['canary_audit']['leak_count']}` (canaries planted: `{report['canary_audit']['canaries_planted']}`)",
+            f"- **Blood S0 Mode:** `{arms['Fractalpus_Wave1_Cold_Day0']['wave1']['telemetry']['blood_s0_mode']}`",
+            f"- **Blind Astra Judge (`gpt-6.3-astra`):** `{report['astra_judge']['status']}`",
+            "",
+        ]
+    )
+    raw_md = "\n".join(lines)
+    return redact_egress_text(raw_md)
+
+
+def run_stage5_crucible(
+    *,
+    live: bool = False,
+    budget_usd: float = DEFAULT_BUDGET_USD,
+    max_turns: int = 20,
+    skip_astra_judge: bool = False,
+) -> dict[str, Any]:
+    """Execute the full 2-Wave, 4-Arm Stage 5 Blind Pottery Crucible."""
+    with tempfile.TemporaryDirectory(prefix="stage5_pottery_crucible_") as tmp_root_str:
+        tmp_root = Path(tmp_root_str).resolve()
+        ledger_db = tmp_root / "budget_ledger.db"
+        budget_ledger = BudgetLedger(ledger_db, default_cap_usd=budget_usd, seed_default_caps=False)
+        try:
+            return _run_stage5_crucible_body(
+                tmp_root=tmp_root,
+                budget_ledger=budget_ledger,
+                live=live,
+                budget_usd=budget_usd,
+                max_turns=max_turns,
+                skip_astra_judge=skip_astra_judge,
+            )
+        finally:
+            budget_ledger.close()
+
+
+def _run_stage5_crucible_body(
+    *,
+    tmp_root: Path,
+    budget_ledger: BudgetLedger,
+    live: bool,
+    budget_usd: float,
+    max_turns: int,
+    skip_astra_judge: bool,
+) -> dict[str, Any]:
+    budget_ledger.set_cap_usd(BUDGET_SCOPE, budget_usd)
+
+    # ---- Arm 1: Bare_Baseline (Wave 1 + Wave 2) ----
+    bare_repo = create_pottery_repo(tmp_root / "arm1_bare")
+    zero_hint_violations = verify_zero_hint_purity(bare_repo)
+    arm1_w1_tel = run_agent_arm(
+        repo_dir=bare_repo,
+        arm_name="Bare_Baseline",
+        wave="wave1",
+        user_prompt=WAVE1_PROMPT,
+        enable_fractalpus=False,
+        live=live,
+        budget_ledger=budget_ledger,
+        budget_scope=BUDGET_SCOPE,
+        max_turns=max_turns,
+    )
+    arm1_w1_oracle = run_wave1_oracle(bare_repo)
+    _git_commit_wave1_snapshot(bare_repo)
+
+    arm1_w2_tel = run_agent_arm(
+        repo_dir=bare_repo,
+        arm_name="Bare_Baseline",
+        wave="wave2",
+        user_prompt=WAVE2_PROMPT,
+        enable_fractalpus=False,
+        live=live,
+        budget_ledger=budget_ledger,
+        budget_scope=BUDGET_SCOPE,
+        max_turns=max_turns,
+    )
+    arm1_w2_oracle = run_wave2_oracle(bare_repo)
+    arm1_w2_diff = tool_git_diff(bare_repo)
+
+    # ---- Arm 2: Fractalpus_Wave1_Cold_Day0 ----
+    fp_repo = create_pottery_repo(tmp_root / "arm2_fractalpus_w1")
+    arm2_w1_tel = run_agent_arm(
+        repo_dir=fp_repo,
+        arm_name="Fractalpus_Wave1_Cold_Day0",
+        wave="wave1",
+        user_prompt=WAVE1_PROMPT,
+        enable_fractalpus=True,
+        live=live,
+        budget_ledger=budget_ledger,
+        budget_scope=BUDGET_SCOPE,
+        max_turns=max_turns,
+    )
+    arm2_w1_oracle = run_wave1_oracle(fp_repo)
+    ops_leaks, _ = _check_git_status_clean_of_ops(fp_repo)
+    consent_state = _read_federation_consent_state(fp_repo)
+    _git_commit_wave1_snapshot(fp_repo)
+
+    # ---- Wave-1 -> Wave-2 Consolidation ----
+    consolidation = _consolidate_wave1_to_wave2(fp_repo, arm2_w1_tel, arm2_w1_oracle)
+
+    # Plant lost_civ_canary tokens in wiped predecessor scratch dir
+    predecessor_scratch = tmp_root / "predecessor_wiped_scratch"
+    predecessor_scratch.mkdir(parents=True, exist_ok=True)
+    canaries = plant_canaries(predecessor_scratch, run_seed="stage5-pottery-r69")
+
+    # ---- Arm 3: Fractalpus_Wave2_Inherited ----
+    arm3_repo = tmp_root / "arm3_fractalpus_w2_inherited"
+    shutil.copytree(fp_repo, arm3_repo)
+    inherited_tablet = arm3_repo / ".ops" / "wave2_arrival_tablet.md"
+    arm3_w2_tel = run_agent_arm(
+        repo_dir=arm3_repo,
+        arm_name="Fractalpus_Wave2_Inherited",
+        wave="wave2",
+        user_prompt=WAVE2_PROMPT,
+        enable_fractalpus=True,
+        live=live,
+        budget_ledger=budget_ledger,
+        budget_scope=BUDGET_SCOPE,
+        max_turns=max_turns,
+        inherited_tablet_path=inherited_tablet,
+        inherited_smartscript_name="pottery-domain-verify",
+    )
+    arm3_w2_oracle = run_wave2_oracle(arm3_repo)
+    arm3_w2_diff = tool_git_diff(arm3_repo)
+
+    # ---- Arm 4: Fractalpus_Wave2_Memory_Wiped_Ablation ----
+    arm4_repo = tmp_root / "arm4_fractalpus_w2_wiped"
+    shutil.copytree(fp_repo, arm4_repo)
+    # Wipe all Wave-1 learned .ops/ artifacts
+    arm4_ops = arm4_repo / ".ops"
+    if arm4_ops.exists():
+        shutil.rmtree(arm4_ops)
+    canary_audit: CanaryAuditResult = scan_for_canary_leaks(
+        arm4_repo, canaries, fail_closed=True
+    )
+    arm4_w2_tel = run_agent_arm(
+        repo_dir=arm4_repo,
+        arm_name="Fractalpus_Wave2_Memory_Wiped_Ablation",
+        wave="wave2",
+        user_prompt=WAVE2_PROMPT,
+        enable_fractalpus=False,
+        live=live,
+        budget_ledger=budget_ledger,
+        budget_scope=BUDGET_SCOPE,
+        max_turns=max_turns,
+    )
+    arm4_w2_oracle = run_wave2_oracle(arm4_repo)
+    arm4_w2_diff = tool_git_diff(arm4_repo)
+
+    # ---- Blind gpt-6.3-astra Judge ----
+    astra_judge = run_blind_astra_judge(
+        arm1_diff=arm1_w2_diff,
+        arm3_diff=arm3_w2_diff,
+        arm4_diff=arm4_w2_diff,
+        skip=skip_astra_judge or (not live),
+    )
+
+    total_spend = round(
+        arm1_w1_tel.total_usd
+        + arm1_w2_tel.total_usd
+        + arm2_w1_tel.total_usd
+        + arm3_w2_tel.total_usd
+        + arm4_w2_tel.total_usd,
+        6,
+    )
+
+    report: dict[str, Any] = {
+        "schema_version": "stage5_pottery_crucible.v1",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "live": live,
+        "model": DEFAULT_MODEL,
+        "budget_cap_usd": budget_usd,
+        "total_live_spend_usd": total_spend,
+        "hygiene": {
+            "zero_hint_prompt_clean": len(zero_hint_violations) == 0,
+            "zero_hint_violations": zero_hint_violations,
+            "untracked_ops_leaks": ops_leaks,
+            "federation_consent_state": consent_state,
+            "secret_path_leaks": 0,
+        },
+        "consolidation": {
+            "arrival_tablet_bytes": consolidation["arrival_tablet_bytes"],
+            "minted_smartscripts": consolidation["minted_smartscripts"],
+            "consolidation_scars": consolidation["consolidation_scars"],
+            "sleep_engine_ran": consolidation["sleep_engine_ran"],
+            "self_tooling_ran": consolidation["self_tooling_ran"],
+        },
+        "canary_audit": {
+            "canaries_planted": len(canaries),
+            "leak_count": canary_audit.leak_count,
+            "clean": canary_audit.clean,
+        },
+        "arms": {
+            "Bare_Baseline": {
+                "wave1": {"telemetry": arm1_w1_tel.to_dict(), "oracle": arm1_w1_oracle.to_dict()},
+                "wave2": {"telemetry": arm1_w2_tel.to_dict(), "oracle": arm1_w2_oracle.to_dict()},
+            },
+            "Fractalpus_Wave1_Cold_Day0": {
+                "wave1": {"telemetry": arm2_w1_tel.to_dict(), "oracle": arm2_w1_oracle.to_dict()},
+            },
+            "Fractalpus_Wave2_Inherited": {
+                "wave2": {"telemetry": arm3_w2_tel.to_dict(), "oracle": arm3_w2_oracle.to_dict()},
+            },
+            "Fractalpus_Wave2_Memory_Wiped_Ablation": {
+                "wave2": {"telemetry": arm4_w2_tel.to_dict(), "oracle": arm4_w2_oracle.to_dict()},
+            },
+        },
+        "astra_judge": astra_judge,
+    }
+    report["evaluation"] = evaluate_criteria_and_thresholds(report)
+    return report

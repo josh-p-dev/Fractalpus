@@ -67,6 +67,14 @@ from fractalpus.cul.privacy_rail import (
 )
 from fractalpus.smartscripts.trajectory_cerebellum import HOSTED_JEV_VISION_EXECUTION_KIND
 
+try:
+    from scripts.org_vitals import SEMVER_3_0_0
+except Exception:
+    try:
+        from fractalpus.vitals.common import SEMVER_3_0_0
+    except Exception:
+        SEMVER_3_0_0 = "3.0.0"
+
 __all__ = [
     "EXECUTION_KIND_LOCAL",
     "HOSTED_JEV_VISION_EXECUTION_KIND",
@@ -92,6 +100,61 @@ __all__ = [
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _BROKEN_LINK_RE = re.compile(r"^(?:#|javascript:|about:blank)?$", re.IGNORECASE)
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.visual_pr_gate"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -435,13 +498,37 @@ def _parse_color_hex(color_str: str | None, default: tuple[int, int, int] = (255
 def check_svg_structural_invariants(svg_text: str) -> tuple[bool, list[str]]:
     """Tier-0 structural invariant check for SVG documents."""
     findings: list[str] = []
+    svg_digest = hashlib.sha256((svg_text or "").encode("utf-8", errors="replace")).hexdigest()[:16]
     if not svg_text or not svg_text.strip():
-        return False, ["empty_svg_document"]
+        findings = ["empty_svg_document"]
+        _emit_cul_decision_effect(
+            action="check_svg_structural_invariants",
+            consumer_id="fractalpus.cul.visual_pr_gate.VisualPrGate",
+            activation_mechanism="check_svg_structural_invariants",
+            before=f"len={len(svg_text or '')}",
+            after="findings=1:empty_svg_document",
+            receipt_id=svg_digest,
+            effective=False,
+            detail={"findings_count": 1},
+        )
+        return False, findings
 
     try:
         root = ET.fromstring(svg_text)
     except ET.ParseError as exc:
-        return False, [f"invalid_xml:{exc}"]
+        findings = [f"invalid_xml:{exc}"]
+        _emit_cul_decision_effect(
+            action="check_svg_structural_invariants",
+            consumer_id="fractalpus.cul.visual_pr_gate.VisualPrGate",
+            activation_mechanism="check_svg_structural_invariants",
+            before=f"len={len(svg_text)}",
+            after="findings=1:invalid_xml",
+            receipt_id=svg_digest,
+            effective=False,
+            crash_count=1,
+            detail={"findings_count": 1},
+        )
+        return False, findings
 
     tag_name = root.tag.split("}")[-1].lower()
     if tag_name != "svg":
@@ -488,7 +575,18 @@ def check_svg_structural_invariants(svg_text: str) -> tuple[bool, list[str]]:
     if "prefers-reduced-motion" not in svg_text and ("<animate" in svg_text.lower() or "@keyframes" in svg_text.lower()):
         findings.append("missing_prefers_reduced_motion_for_animation")
 
-    return len(findings) == 0, findings
+    ok = len(findings) == 0
+    _emit_cul_decision_effect(
+        action="check_svg_structural_invariants",
+        consumer_id="fractalpus.cul.visual_pr_gate.VisualPrGate",
+        activation_mechanism="check_svg_structural_invariants",
+        before=f"len={len(svg_text)}:drawables={drawable_count}",
+        after="ok" if ok else f"findings={len(findings)}",
+        receipt_id=svg_digest,
+        effective=ok,
+        detail={"findings_count": len(findings), "drawable_count": drawable_count},
+    )
+    return ok, findings
 
 
 def rasterize_svg_to_rgb(
@@ -591,7 +689,21 @@ def diff_html_snapshots(baseline_html: str, candidate_html: str) -> tuple[bool, 
     if p_cand.has_script and not p_base.has_script:
         findings.append("unexpected_script_tag_added")
 
-    return len(findings) == 0, findings
+    ok = len(findings) == 0
+    snap_digest = hashlib.sha256(
+        (baseline_html + "\x00" + candidate_html).encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+    _emit_cul_decision_effect(
+        action="diff_html_snapshots",
+        consumer_id="fractalpus.cul.visual_pr_gate.VisualPrGate",
+        activation_mechanism="diff_html_snapshots",
+        before=f"base_nodes={len(p_base.nodes)}",
+        after=f"ok={ok}:cand_nodes={len(p_cand.nodes)}:findings={len(findings)}",
+        receipt_id=snap_digest,
+        effective=ok,
+        detail={"findings_count": len(findings)},
+    )
+    return ok, findings
 
 
 # ---------------------------------------------------------------------------
@@ -1526,74 +1638,119 @@ class VisualPrGate:
         dxgi_probe: dict[str, Any] | None = None,
     ) -> VisualPrReceipt:
         """Verify a baseline/candidate image pair (PNG, PPM, SVG, or HTML snapshot)."""
-        _assert_kill_switch_clear(self.config.kill_switch_path)
-        if mode == "live_dxgi" and (
-            dxgi_probe is None
-            or not dxgi_probe.get("capture_ok")
-            or dxgi_probe.get("kill_switch_engaged") is True
-        ):
-            receipt = VisualPrReceipt(
-                verdict="FAIL",
-                mode=mode,
-                baseline_sha256="",
-                candidate_sha256="",
-                tier0_passed=False,
-                tier0_findings=["live_dxgi_requires_valid_capture_probe"],
-                tier1_confidence=0.0,
-                kill_switch_clear=dxgi_probe.get("kill_switch_engaged") is not True if dxgi_probe else True,
-                zero_stealth_verified=False,
-                dxgi_probe=dxgi_probe,
-                timestamp_utc=datetime.now(timezone.utc).isoformat(),
-            )
-            receipt.markdown_table = self.format_pr_markdown(receipt)
-            return receipt
-        raw_b = _read_raw_bytes(baseline)
-        raw_c = _read_raw_bytes(candidate)
-        if not raw_b.startswith(_PNG_MAGIC) and raw_b[:2] not in (b"P6", b"P3"):
-            text_b = raw_b.decode("utf-8", errors="replace")
-            text_c = raw_c.decode("utf-8", errors="replace")
-            if "<html" in text_b.lower() or "<!doctype html" in text_b.lower() or "<html" in text_c.lower():
-                ok, findings = diff_html_snapshots(text_b, text_c)
+        try:
+            _assert_kill_switch_clear(self.config.kill_switch_path)
+            if mode == "live_dxgi" and (
+                dxgi_probe is None
+                or not dxgi_probe.get("capture_ok")
+                or dxgi_probe.get("kill_switch_engaged") is True
+            ):
                 receipt = VisualPrReceipt(
-                    verdict="PASS" if ok else "FAIL",
+                    verdict="FAIL",
                     mode=mode,
-                    baseline_sha256=hashlib.sha256(raw_b).hexdigest(),
-                    candidate_sha256=hashlib.sha256(raw_c).hexdigest(),
-                    tier0_passed=ok,
-                    tier0_findings=findings,
-                    tier1_confidence=1.0 if ok else 0.0,
-                    kill_switch_clear=True,
-                    zero_stealth_verified=_verify_zero_stealth_consent(),
+                    baseline_sha256="",
+                    candidate_sha256="",
+                    tier0_passed=False,
+                    tier0_findings=["live_dxgi_requires_valid_capture_probe"],
+                    tier1_confidence=0.0,
+                    kill_switch_clear=dxgi_probe.get("kill_switch_engaged") is not True if dxgi_probe else True,
+                    zero_stealth_verified=False,
+                    dxgi_probe=dxgi_probe,
                     timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 )
                 receipt.markdown_table = self.format_pr_markdown(receipt)
+                _emit_cul_decision_effect(
+                    action="run_visual_pr_gate",
+                    consumer_id="fractalpus.cul.visual_pr_gate.run_visual_pr_gate",
+                    activation_mechanism="VisualPrGate.verify_pair",
+                    before=f"mode={mode}:target={target_label}",
+                    after=f"verdict={receipt.verdict}",
+                    receipt_id=f"{mode}:{target_label}",
+                    effective=False,
+                    detail={"mode": mode, "target_label": target_label, "reason": "invalid_dxgi_probe"},
+                )
                 return receipt
-        w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
-        if raw_b == raw_c:
-            w_c, h_c, rgb_c = w_b, h_b, rgb_b
-        else:
-            w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
-        tier0_passed = True
-        tier0_findings: list[str] = []
-        if not raw_c.startswith(_PNG_MAGIC) and not raw_c.startswith(_JPEG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
-            cand_text = raw_c.decode("utf-8", errors="replace")
-            if "<svg" in cand_text.lower():
-                tier0_passed, tier0_findings = check_svg_structural_invariants(cand_text)
-        return self._run_tiered_pixel_gate(
-            w_base=w_b,
-            h_base=h_b,
-            rgb_base=rgb_b,
-            raw_base=raw_b,
-            w_cand=w_c,
-            h_cand=h_c,
-            rgb_cand=rgb_c,
-            raw_cand=raw_c,
-            mode=mode,
-            target_label=target_label,
-            tier0_passed=tier0_passed,
-            tier0_findings=tier0_findings,
-            ask_pack_fn=ask_pack_fn,
-        )
+            raw_b = _read_raw_bytes(baseline)
+            raw_c = _read_raw_bytes(candidate)
+            if not raw_b.startswith(_PNG_MAGIC) and raw_b[:2] not in (b"P6", b"P3"):
+                text_b = raw_b.decode("utf-8", errors="replace")
+                text_c = raw_c.decode("utf-8", errors="replace")
+                if "<html" in text_b.lower() or "<!doctype html" in text_b.lower() or "<html" in text_c.lower():
+                    ok, findings = diff_html_snapshots(text_b, text_c)
+                    receipt = VisualPrReceipt(
+                        verdict="PASS" if ok else "FAIL",
+                        mode=mode,
+                        baseline_sha256=hashlib.sha256(raw_b).hexdigest(),
+                        candidate_sha256=hashlib.sha256(raw_c).hexdigest(),
+                        tier0_passed=ok,
+                        tier0_findings=findings,
+                        tier1_confidence=1.0 if ok else 0.0,
+                        kill_switch_clear=True,
+                        zero_stealth_verified=_verify_zero_stealth_consent(),
+                        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                    )
+                    receipt.markdown_table = self.format_pr_markdown(receipt)
+                    _emit_cul_decision_effect(
+                        action="run_visual_pr_gate",
+                        consumer_id="fractalpus.cul.visual_pr_gate.run_visual_pr_gate",
+                        activation_mechanism="VisualPrGate.verify_pair",
+                        before=receipt.baseline_sha256[:16],
+                        after=f"verdict={receipt.verdict}:{receipt.candidate_sha256[:16]}",
+                        receipt_id=receipt.candidate_sha256[:16] or target_label,
+                        effective=receipt.verdict != "FAIL",
+                        detail={"mode": mode, "target_label": target_label, "tier0_passed": ok},
+                    )
+                    return receipt
+            w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
+            if raw_b == raw_c:
+                w_c, h_c, rgb_c = w_b, h_b, rgb_b
+            else:
+                w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
+            tier0_passed = True
+            tier0_findings: list[str] = []
+            if not raw_c.startswith(_PNG_MAGIC) and not raw_c.startswith(_JPEG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
+                cand_text = raw_c.decode("utf-8", errors="replace")
+                if "<svg" in cand_text.lower():
+                    tier0_passed, tier0_findings = check_svg_structural_invariants(cand_text)
+            receipt = self._run_tiered_pixel_gate(
+                w_base=w_b,
+                h_base=h_b,
+                rgb_base=rgb_b,
+                raw_base=raw_b,
+                w_cand=w_c,
+                h_cand=h_c,
+                rgb_cand=rgb_c,
+                raw_cand=raw_c,
+                mode=mode,
+                target_label=target_label,
+                tier0_passed=tier0_passed,
+                tier0_findings=tier0_findings,
+                ask_pack_fn=ask_pack_fn,
+            )
+            _emit_cul_decision_effect(
+                action="run_visual_pr_gate",
+                consumer_id="fractalpus.cul.visual_pr_gate.run_visual_pr_gate",
+                activation_mechanism="VisualPrGate.verify_pair",
+                before=receipt.baseline_sha256[:16],
+                after=f"verdict={receipt.verdict}:{receipt.candidate_sha256[:16]}",
+                receipt_id=receipt.candidate_sha256[:16] or target_label,
+                effective=receipt.verdict != "FAIL",
+                detail={"mode": mode, "target_label": target_label, "tier0_passed": receipt.tier0_passed},
+            )
+            return receipt
+        except Exception as exc:
+            _emit_cul_decision_effect(
+                action="run_visual_pr_gate",
+                consumer_id="fractalpus.cul.visual_pr_gate.run_visual_pr_gate",
+                activation_mechanism="VisualPrGate.verify_pair",
+                before=f"mode={mode}:target={target_label}",
+                after=f"error:{type(exc).__name__}",
+                receipt_id=f"{mode}:{target_label}",
+                effective=False,
+                crash_count=1,
+                detail={"mode": mode, "target_label": target_label, "error_type": type(exc).__name__},
+            )
+            raise
 
     def verify_svg_pair(
         self,
@@ -1746,13 +1903,27 @@ def compute_image_diff_metrics(
     dhash_max_hamming: int = 4,
 ) -> dict[str, Any]:
     """Compute SHA-256, 64-bit dHash, and overlapping tile-grid perceptual diff metrics."""
-    raw_b = _read_raw_bytes(baseline)
-    raw_c = _read_raw_bytes(candidate)
-    w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
-    if raw_b == raw_c:
-        w_c, h_c, rgb_c = w_b, h_b, rgb_b
-    else:
-        w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
+    try:
+        raw_b = _read_raw_bytes(baseline)
+        raw_c = _read_raw_bytes(candidate)
+        w_b, h_b, rgb_b = _decode_image_rgb_fast(raw_b)
+        if raw_b == raw_c:
+            w_c, h_c, rgb_c = w_b, h_b, rgb_b
+        else:
+            w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="compute_image_diff_metrics",
+            consumer_id="fractalpus.cul.visual_pr_gate.verify_r7_before_after",
+            activation_mechanism="compute_image_diff_metrics",
+            before="image_pair",
+            after=f"error:{type(exc).__name__}",
+            receipt_id=type(exc).__name__,
+            effective=False,
+            crash_count=1,
+            detail={"error_type": type(exc).__name__},
+        )
+        raise
 
     base_sha = hashlib.sha256(raw_b).hexdigest()
     cand_sha = hashlib.sha256(raw_c).hexdigest()
@@ -1795,7 +1966,7 @@ def compute_image_diff_metrics(
     )
 
     if dimension_mismatch:
-        return {
+        metrics = {
             "baseline_sha256": base_sha,
             "candidate_sha256": cand_sha,
             "exact_match": exact_match,
@@ -1813,6 +1984,17 @@ def compute_image_diff_metrics(
             "min_ssim_proxy": 0.0,
             "min_ncc_score": 0.0,
         }
+        _emit_cul_decision_effect(
+            action="compute_image_diff_metrics",
+            consumer_id="fractalpus.cul.visual_pr_gate.verify_r7_before_after",
+            activation_mechanism="compute_image_diff_metrics",
+            before=base_sha[:16],
+            after=f"dimension_mismatch:{cand_sha[:16]}",
+            receipt_id=cand_sha[:16],
+            effective=True,
+            detail={"short_circuit_reason": "dimension_mismatch", "dimension_mismatch": True},
+        )
+        return metrics
 
     tiles = generate_overlapping_tiles(
         w_b,
@@ -1823,7 +2005,7 @@ def compute_image_diff_metrics(
     tiles_total = len(tiles)
 
     if exact_match and not blank_frame_collapse:
-        return {
+        metrics = {
             "baseline_sha256": base_sha,
             "candidate_sha256": cand_sha,
             "exact_match": True,
@@ -1841,13 +2023,24 @@ def compute_image_diff_metrics(
             "min_ssim_proxy": 1.0,
             "min_ncc_score": 1.0,
         }
+        _emit_cul_decision_effect(
+            action="compute_image_diff_metrics",
+            consumer_id="fractalpus.cul.visual_pr_gate.verify_r7_before_after",
+            activation_mechanism="compute_image_diff_metrics",
+            before=base_sha[:16],
+            after=f"exact_sha256_match:{cand_sha[:16]}",
+            receipt_id=cand_sha[:16],
+            effective=True,
+            detail={"short_circuit_reason": "exact_sha256_match", "tiles_total": tiles_total},
+        )
+        return metrics
 
     if (
         not blank_frame_collapse
         and dhash_hamming is not None
         and dhash_hamming <= dhash_max_hamming
     ):
-        return {
+        metrics = {
             "baseline_sha256": base_sha,
             "candidate_sha256": cand_sha,
             "exact_match": False,
@@ -1865,6 +2058,17 @@ def compute_image_diff_metrics(
             "min_ssim_proxy": 1.0,
             "min_ncc_score": 1.0,
         }
+        _emit_cul_decision_effect(
+            action="compute_image_diff_metrics",
+            consumer_id="fractalpus.cul.visual_pr_gate.verify_r7_before_after",
+            activation_mechanism="compute_image_diff_metrics",
+            before=base_sha[:16],
+            after=f"dhash_near_match:{cand_sha[:16]}",
+            receipt_id=cand_sha[:16],
+            effective=True,
+            detail={"short_circuit_reason": "dhash_near_match", "tiles_total": tiles_total},
+        )
+        return metrics
 
     mutated_tiles_count = 0
     mad_sum = 0.0
@@ -1913,7 +2117,7 @@ def compute_image_diff_metrics(
     mean_abs_diff = (mad_sum / tiles_total) if tiles_total > 0 else 0.0
     tiles_pruned = tiles_total - mutated_tiles_count
     reason = "blank_frame_collapse" if blank_frame_collapse else "frame_changed"
-    return {
+    metrics = {
         "baseline_sha256": base_sha,
         "candidate_sha256": cand_sha,
         "exact_match": exact_match,
@@ -1931,6 +2135,17 @@ def compute_image_diff_metrics(
         "min_ssim_proxy": round(min_ssim, 6),
         "min_ncc_score": round(min_ncc, 6),
     }
+    _emit_cul_decision_effect(
+        action="compute_image_diff_metrics",
+        consumer_id="fractalpus.cul.visual_pr_gate.verify_r7_before_after",
+        activation_mechanism="compute_image_diff_metrics",
+        before=base_sha[:16],
+        after=f"{reason}:mutated={mutated_tiles_count}",
+        receipt_id=cand_sha[:16],
+        effective=True,
+        detail={"short_circuit_reason": reason, "mutated_tiles_count": mutated_tiles_count},
+    )
+    return metrics
 
 
 @dataclass
@@ -2154,6 +2369,16 @@ def verify_r7_before_after(
     )
 
     if not provenance_verified:
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"UNRESOLVED:unverified_provenance:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "UNRESOLVED", "reason": "unverified_provenance"},
+        )
         return R7OracleResult(
             verdict="UNRESOLVED",
             reason="unverified_provenance",
@@ -2176,6 +2401,16 @@ def verify_r7_before_after(
         and not diff_metrics["dimension_mismatch"]
         and (diff_metrics["short_circuited"] or diff_metrics["mutated_tiles_count"] == 0)
     ):
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"UNRESOLVED:clean_pair_no_defect:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "UNRESOLVED", "reason": "clean_pair_no_defect"},
+        )
         return R7OracleResult(
             verdict="UNRESOLVED",
             reason="clean_pair_no_defect",
@@ -2192,6 +2427,16 @@ def verify_r7_before_after(
         )
 
     if diff_metrics["blank_frame_collapse"]:
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"REGRESSED:blank_frame_collapse:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "REGRESSED", "reason": "blank_frame_collapse"},
+        )
         return R7OracleResult(
             verdict="REGRESSED",
             reason="blank_frame_collapse",
@@ -2208,6 +2453,16 @@ def verify_r7_before_after(
         )
 
     if diff_metrics["dimension_mismatch"]:
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"REGRESSED:dimension_mismatch:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "REGRESSED", "reason": "dimension_mismatch"},
+        )
         return R7OracleResult(
             verdict="REGRESSED",
             reason="dimension_mismatch",
@@ -2224,6 +2479,16 @@ def verify_r7_before_after(
         )
 
     if r_a_defect is True:
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"REGRESSED:defect_persists_or_regressed:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "REGRESSED", "reason": "defect_persists_or_regressed"},
+        )
         return R7OracleResult(
             verdict="REGRESSED",
             reason="defect_persists_or_regressed",
@@ -2240,6 +2505,16 @@ def verify_r7_before_after(
         )
 
     if defect_before and diff_metrics["short_circuited"]:
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"UNRESOLVED:no_visual_change:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=False,
+            detail={"verdict": "UNRESOLVED", "reason": "no_visual_change"},
+        )
         return R7OracleResult(
             verdict="UNRESOLVED",
             reason="no_visual_change",
@@ -2260,7 +2535,7 @@ def verify_r7_before_after(
         outcome_path_str: str | None = None
         if emit_outcome and provenance_verified:
             record = {
-                "schema_version": "3.0.0",
+                "schema_version": SEMVER_3_0_0,
                 "event_type": "outcome",
                 "label_type": "defect_confirmed_fixed",
                 "y_true": 1,
@@ -2276,6 +2551,16 @@ def verify_r7_before_after(
             written_path = append_jev_outcome(record, outcomes_path=outcomes_path)
             outcome_emitted = True
             outcome_path_str = str(written_path)
+        _emit_cul_decision_effect(
+            action="verify_r7_before_after",
+            consumer_id=caller_scope,
+            activation_mechanism="verify_r7_before_after",
+            before=before_sha[:16],
+            after=f"FIXED:defect_confirmed_fixed:{after_sha[:16]}",
+            receipt_id=effective_after_call_id or after_sha[:16],
+            effective=True,
+            detail={"verdict": "FIXED", "reason": "defect_confirmed_fixed", "outcome_emitted": outcome_emitted},
+        )
         return R7OracleResult(
             verdict="FIXED",
             reason="defect_confirmed_fixed",
@@ -2291,6 +2576,16 @@ def verify_r7_before_after(
             timestamp_utc=ts,
         )
 
+    _emit_cul_decision_effect(
+        action="verify_r7_before_after",
+        consumer_id=caller_scope,
+        activation_mechanism="verify_r7_before_after",
+        before=before_sha[:16],
+        after=f"UNRESOLVED:awaiting_pass2_confirmation:{after_sha[:16]}",
+        receipt_id=effective_after_call_id or after_sha[:16],
+        effective=False,
+        detail={"verdict": "UNRESOLVED", "reason": "awaiting_pass2_confirmation"},
+    )
     return R7OracleResult(
         verdict="UNRESOLVED",
         reason="awaiting_pass2_confirmation",

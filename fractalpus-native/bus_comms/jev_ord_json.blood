@@ -1,0 +1,672 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// Insertion-Order-Preserving JSON AST, Parser, Serializer & Request Builder
+// ============================================================================
+
+pub struct OrdPair {
+    key: str,
+    val: OrdJson,
+}
+
+pub enum OrdJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Arr(Vec<OrdJson>),
+    Obj(Vec<OrdPair>),
+}
+
+priv struct OrdParser {
+    src: str,
+    pos: u64,
+    len: u64,
+}
+
+priv fn ord_skip_ws(mut p: OrdParser) {
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ord_hex_val(b: u8) -> u32 fails { JevError } {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_u32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_u32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_u32()
+    }
+    fail JevError.Config { message: "invalid hex escape in jev request JSON" }
+}
+
+priv fn ord_parse_hex4(mut p: OrdParser) -> u32 fails { JevError } {
+    if p.pos + 4u64 > p.len {
+        fail JevError.Config { message: "truncated unicode escape in jev request JSON" }
+    }
+    let h0 = ord_hex_val(p.src.byte(p.pos))?
+    let h1 = ord_hex_val(p.src.byte(p.pos + 1u64))?
+    let h2 = ord_hex_val(p.src.byte(p.pos + 2u64))?
+    let h3 = ord_hex_val(p.src.byte(p.pos + 3u64))?
+    p.pos += 4u64
+    (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+}
+
+priv fn ord_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ord_parse_string(mut p: OrdParser) -> str fails { JevError } {
+    if p.pos >= p.len || p.src.byte(p.pos) != 34u8 {
+        fail JevError.Config { message: "expected JSON string in jev request" }
+    }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos += 1u64
+            return out.to_str() catch {
+                _ => fail JevError.Config { message: "invalid UTF-8 string in jev request" }
+            }
+        }
+        if b < 32u8 {
+            fail JevError.Config { message: "unescaped control byte in jev request JSON string" }
+        }
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= p.len {
+                fail JevError.Config { message: "truncated escape in jev request JSON string" }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 34u8 {
+                out.push_byte(34u8)
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else if esc == 117u8 {
+                let u1 = ord_parse_hex4(mut p)?
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if p.pos + 2u64 <= p.len && p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 {
+                        p.pos += 2u64
+                        let u2 = ord_parse_hex4(mut p)?
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                            ord_push_utf8_scalar(mut out, cp)
+                        } else {
+                            fail JevError.Config { message: "invalid surrogate pair in jev request JSON" }
+                        }
+                    } else {
+                        fail JevError.Config { message: "unpaired high surrogate in jev request JSON" }
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    fail JevError.Config { message: "unpaired low surrogate in jev request JSON" }
+                } else {
+                    ord_push_utf8_scalar(mut out, u1)
+                }
+            } else {
+                fail JevError.Config { message: "invalid escape sequence in jev request JSON" }
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    fail JevError.Config { message: "unterminated string in jev request JSON" }
+}
+
+priv fn ord_parse_number(mut p: OrdParser) -> OrdJson fails { JevError } {
+    let start = p.pos
+    let is_float: bool = false
+    if p.pos < p.len && p.src.byte(p.pos) == 45u8 {
+        p.pos += 1u64
+    }
+    if p.pos >= p.len {
+        fail JevError.Config { message: "invalid number in jev request JSON" }
+    }
+    let first = p.src.byte(p.pos)
+    if first == 48u8 {
+        p.pos += 1u64
+    } else if first >= 49u8 && first <= 57u8 {
+        p.pos += 1u64
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    } else {
+        fail JevError.Config { message: "invalid number in jev request JSON" }
+    }
+    if p.pos < p.len && p.src.byte(p.pos) == 46u8 {
+        is_float = true
+        p.pos += 1u64
+        let frac_start = p.pos
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if p.pos == frac_start {
+            fail JevError.Config { message: "invalid fractional number in jev request JSON" }
+        }
+    }
+    if p.pos < p.len && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < p.len && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos += 1u64
+        }
+        let exp_start = p.pos
+        while p.pos < p.len {
+            let d = p.src.byte(p.pos)
+            if d >= 48u8 && d <= 57u8 {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if p.pos == exp_start {
+            fail JevError.Config { message: "invalid exponent in jev request JSON" }
+        }
+    }
+    let tok: view str = p.src[start..p.pos]
+    if is_float {
+        let f = std.num.parse_f64(tok) catch {
+            _ => fail JevError.Config { message: "invalid float in jev request JSON" }
+        }
+        if !is_finite_f64(f) {
+            fail JevError.Config { message: "jev request contains non-finite number" }
+        }
+        return OrdJson.Float(f)
+    }
+    let parsed_i64: Option<i64> = try std.num.parse_i64(tok)
+    match parsed_i64 {
+        .Some(n) => OrdJson.Int(n),
+        .None => {
+            let f = std.num.parse_f64(tok) catch {
+                _ => fail JevError.Config { message: "invalid integer in jev request JSON" }
+            }
+            if !is_finite_f64(f) {
+                fail JevError.Config { message: "jev request contains non-finite number" }
+            }
+            OrdJson.Float(f)
+        },
+    }
+}
+
+priv fn ord_parse_value(mut p: OrdParser, depth: u64) -> OrdJson fails { JevError } {
+    if depth > MAX_JSON_DEPTH {
+        fail JevError.Config { message: "jev request nesting depth exceeds 64" }
+    }
+    ord_skip_ws(mut p)
+    if p.pos >= p.len {
+        fail JevError.Config { message: "unexpected end of jev request JSON" }
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34u8 {
+        let s = ord_parse_string(mut p)?
+        return OrdJson.Str(move s)
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let pairs: Vec<OrdPair> = []
+        ord_skip_ws(mut p)
+        if p.pos < p.len && p.src.byte(p.pos) == 125u8 {
+            p.pos += 1u64
+            return OrdJson.Obj(move pairs)
+        }
+        while true {
+            ord_skip_ws(mut p)
+            let k = ord_parse_string(mut p)?
+            ord_skip_ws(mut p)
+            if p.pos >= p.len || p.src.byte(p.pos) != 58u8 {
+                fail JevError.Config { message: "expected ':' in jev request JSON object" }
+            }
+            p.pos += 1u64
+            let v = ord_parse_value(mut p, depth + 1u64)?
+            pairs.push(OrdPair { key: move k, val: move v })
+            ord_skip_ws(mut p)
+            if p.pos >= p.len {
+                fail JevError.Config { message: "unterminated object in jev request JSON" }
+            }
+            let sep = p.src.byte(p.pos)
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 125u8 {
+                p.pos += 1u64
+                return OrdJson.Obj(move pairs)
+            } else {
+                fail JevError.Config { message: "expected ',' or '}' in jev request JSON object" }
+            }
+        }
+        return OrdJson.Obj(move pairs)
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let arr: Vec<OrdJson> = []
+        ord_skip_ws(mut p)
+        if p.pos < p.len && p.src.byte(p.pos) == 93u8 {
+            p.pos += 1u64
+            return OrdJson.Arr(move arr)
+        }
+        while true {
+            let v = ord_parse_value(mut p, depth + 1u64)?
+            arr.push(move v)
+            ord_skip_ws(mut p)
+            if p.pos >= p.len {
+                fail JevError.Config { message: "unterminated array in jev request JSON" }
+            }
+            let sep = p.src.byte(p.pos)
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 93u8 {
+                p.pos += 1u64
+                return OrdJson.Arr(move arr)
+            } else {
+                fail JevError.Config { message: "expected ',' or ']' in jev request JSON array" }
+            }
+        }
+        return OrdJson.Arr(move arr)
+    }
+    if b == 116u8 {
+        if p.pos + 4u64 <= p.len && p.src.byte(p.pos + 1u64) == 114u8 && p.src.byte(p.pos + 2u64) == 117u8 && p.src.byte(p.pos + 3u64) == 101u8 {
+            p.pos += 4u64
+            return OrdJson.Bool(true)
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 102u8 {
+        if p.pos + 5u64 <= p.len && p.src.byte(p.pos + 1u64) == 97u8 && p.src.byte(p.pos + 2u64) == 108u8 && p.src.byte(p.pos + 3u64) == 115u8 && p.src.byte(p.pos + 4u64) == 101u8 {
+            p.pos += 5u64
+            return OrdJson.Bool(false)
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 110u8 {
+        if p.pos + 4u64 <= p.len && p.src.byte(p.pos + 1u64) == 117u8 && p.src.byte(p.pos + 2u64) == 108u8 && p.src.byte(p.pos + 3u64) == 108u8 {
+            p.pos += 4u64
+            return OrdJson.Null
+        }
+        fail JevError.Config { message: "invalid literal in jev request JSON" }
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return ord_parse_number(mut p)?
+    }
+    fail JevError.Config { message: "unexpected token in jev request JSON" }
+}
+
+priv fn parse_ord_json(raw: str) -> OrdJson fails { JevError } {
+    if has_utf8_bom(raw) {
+        fail JevError.Config { message: "jev request JSON must not start with UTF-8 BOM" }
+    }
+    let p = OrdParser { src: raw.clone(), pos: 0u64, len: raw.len() }
+    let val = ord_parse_value(mut p, 0u64)?
+    ord_skip_ws(mut p)
+    if p.pos != p.len {
+        fail JevError.Config { message: "trailing data in jev request JSON" }
+    }
+    val
+}
+
+priv fn ord_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn ord_write_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(ord_hex_lower((b >> 4u8) & 0x0Fu8))
+            out.push_byte(ord_hex_lower(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn write_ord_json(mut out: std.bytes.Bytes, val: OrdJson) {
+    match val {
+        OrdJson.Null => out.push_str("null"),
+        OrdJson.Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        },
+        OrdJson.Int(n) => out.push_i64(n),
+        OrdJson.Float(f) => out.push_str(std.text.show(f)),
+        OrdJson.Str(s) => ord_write_json_str(mut out, s),
+        OrdJson.Arr(xs) => {
+            out.push_byte(91u8)
+            for i in 0u64..xs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                write_ord_json(mut out, xs[i])
+            }
+            out.push_byte(93u8)
+        },
+        OrdJson.Obj(pairs) => {
+            out.push_byte(123u8)
+            for i in 0u64..pairs.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                ord_write_json_str(mut out, pairs[i].key)
+                out.push_byte(58u8)
+                write_ord_json(mut out, pairs[i].val)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn ord_json_to_str(val: OrdJson) -> str {
+    let out = std.bytes.Bytes.new()
+    write_ord_json(mut out, val)
+    out.to_str() ?? ""
+}
+
+priv fn ord_obj_find(pairs: Vec<OrdPair>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn validate_questions_and_extract_specs(
+    qpairs: Vec<OrdPair>,
+) -> Vec<QuestionSpec> fails { JevError } {
+    if qpairs.is_empty() {
+        fail JevError.Config { message: "jev request 'questions' must be a non-empty JSON object" }
+    }
+    let specs: Vec<QuestionSpec> = []
+    for pair in qpairs {
+        let qid = pair.key
+        match pair.val {
+            OrdJson.Obj(qbody) => {
+                let qtype: str = ""
+                let choice_keys: Vec<str> = []
+                if ord_obj_find(qbody, "type") is .Some(tidx) {
+                    match qbody[tidx].val {
+                        OrdJson.Str(t) => {
+                            if t != "noul" && t != "choice" && t != "score" && t != "box" {
+                                fail JevError.Config { message: "question '$qid' has unsupported type: $t" }
+                            }
+                            qtype = t.clone()
+                            if t == "choice" {
+                                if ord_obj_find(qbody, "criteria") is .Some(cidx) {
+                                    match qbody[cidx].val {
+                                        OrdJson.Obj(cm) => {
+                                            if cm.is_empty() {
+                                                fail JevError.Config { message: "question '$qid' choice criteria must be non-empty" }
+                                            }
+                                            for cp in cm {
+                                                choice_keys.push(cp.key.clone())
+                                            }
+                                        },
+                                        OrdJson.Arr(ca) => {
+                                            if ca.is_empty() {
+                                                fail JevError.Config { message: "question '$qid' choice criteria must be non-empty" }
+                                            }
+                                            for item in ca {
+                                                if item is OrdJson.Str(cs) {
+                                                    choice_keys.push(cs.clone())
+                                                }
+                                            }
+                                        },
+                                        _ => fail JevError.Config { message: "question '$qid' choice criteria must be a mapping or array" },
+                                    }
+                                }
+                            }
+                        },
+                        _ => fail JevError.Config { message: "question '$qid' type must be a string" },
+                    }
+                }
+                specs.push(QuestionSpec {
+                    qid: qid.clone(),
+                    qtype: move qtype,
+                    choice_keys: move choice_keys,
+                })
+            },
+            _ => fail JevError.Config { message: "question '$qid' must be a JSON object" },
+        }
+    }
+    specs
+}
+
+pub fn build_systemone_request_ord(
+    model: str,
+    prompt: str,
+    state_json: str,
+    questions_json: str,
+) -> (OrdJson, Vec<QuestionSpec>) fails { JevError } {
+    if has_utf8_bom(state_json) {
+        fail JevError.Config { message: "jev request state_json must not start with UTF-8 BOM" }
+    }
+    if has_utf8_bom(questions_json) {
+        fail JevError.Config { message: "jev request questions_json must not start with UTF-8 BOM" }
+    }
+    if has_utf8_bom(prompt) {
+        fail JevError.Config { message: "jev request prompt must not start with UTF-8 BOM" }
+    }
+    let clean_prompt = prompt.trim()
+    let clean_state = state_json.trim()
+    let clean_questions = questions_json.trim()
+
+    if clean_prompt.is_empty() && clean_state.is_empty() && clean_questions.is_empty() {
+        fail JevError.Config { message: "jev request requires --prompt or --state-json/--questions-json" }
+    }
+
+    let state_val = if !clean_state.is_empty() {
+        let parsed_s = parse_ord_json(clean_state)?
+        match parsed_s {
+            OrdJson.Obj(_) => move parsed_s,
+            _ => fail JevError.Config { message: "state_json must be a JSON object" },
+        }
+    } else {
+        let spairs: Vec<OrdPair> = []
+        if !clean_prompt.is_empty() {
+            spairs.push(OrdPair { key: "prompt", val: OrdJson.Str(clean_prompt.clone()) })
+        }
+        OrdJson.Obj(move spairs)
+    }
+
+    let (questions_val, specs) = if !clean_questions.is_empty() {
+        let parsed_q = parse_ord_json(clean_questions)?
+        match parsed_q {
+            OrdJson.Obj(qm) => {
+                let extracted = validate_questions_and_extract_specs(qm)?
+                (OrdJson.Obj(move qm), move extracted)
+            },
+            _ => fail JevError.Config { message: "questions_json must be a JSON object" },
+        }
+    } else if !clean_prompt.is_empty() {
+        let q0: Vec<OrdPair> = [
+            OrdPair { key: "type", val: OrdJson.Str("noul") },
+            OrdPair { key: "criteria", val: OrdJson.Str(clean_prompt.clone()) },
+        ]
+        let qm: Vec<OrdPair> = [
+            OrdPair { key: "q_0", val: OrdJson.Obj(move q0) },
+        ]
+        let extracted: Vec<QuestionSpec> = [
+            QuestionSpec { qid: "q_0", qtype: "noul", choice_keys: [] },
+        ]
+        (OrdJson.Obj(move qm), move extracted)
+    } else {
+        fail JevError.Config { message: "jev request requires --questions-json or --prompt" }
+    }
+
+    let root_pairs: Vec<OrdPair> = [
+        OrdPair { key: "model", val: OrdJson.Str(model.clone()) },
+        OrdPair { key: "state", val: move state_val },
+        OrdPair { key: "questions", val: move questions_val },
+    ]
+    (OrdJson.Obj(move root_pairs), move specs)
+}
+
+pub fn make_systemone_request_json(
+    model: str,
+    prompt: str,
+    state_json: str,
+    questions_json: str,
+) -> str fails { JevError } {
+    let (root, _specs) = build_systemone_request_ord(model, prompt, state_json, questions_json)?
+    let encoded = ord_json_to_str(root)
+    if has_utf8_bom(encoded) {
+        fail JevError.Config { message: "serialized jev request must not start with UTF-8 BOM" }
+    }
+    if encoded.len() > MAX_REQUEST_BODY_BYTES {
+        fail JevError.Config { message: "serialized jev request exceeds 32 MiB limit" }
+    }
+    encoded
+}
+
+// ============================================================================
+// Request Hygiene & Ordering Unit Tests
+// ============================================================================
+
+test "request hygiene rejects BOM, excessive nesting depth, and invalid question type" {
+    provide { std.sys.Random.Fixed } {
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(0xEFu8)
+        bom_bytes.push_byte(0xBBu8)
+        bom_bytes.push_byte(0xBFu8)
+        bom_bytes.push_str("{\"a\":1}")
+        let bom_str = bom_bytes.to_str()?
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", bom_str, "{\"q\":{\"type\":\"noul\"}}")).is_err())
+
+        let deep = std.bytes.Bytes.new()
+        for _ in 0u64..70u64 {
+            deep.push_str("{\"a\":")
+        }
+        deep.push_str("1")
+        for _ in 0u64..70u64 {
+            deep.push_str("}")
+        }
+        let deep_str = deep.to_str()?
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", deep_str, "{\"q\":{\"type\":\"noul\"}}")).is_err())
+
+        assert((try make_systemone_request_json(DEFAULT_MODEL, "", "{\"ok\":true}", "{\"q\":{\"type\":\"bogus\"}}")).is_err())
+    }
+}
+
+pub layer RecordingHttps(capture_path: str, resp_body: str): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(req.json_body)
+        std.sys.Fs.write_atomic(capture_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "capture write failed: ${e.path}" }
+        }
+        HttpsPostResponse {
+            status_code: 200u16,
+            body: resp_body.clone(),
+            stderr_summary: "",
+            retry_after_ms: .None,
+        }
+    }
+}
+
+test "P2-12 valid question IDs matching answer field names pass validation independently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let questions = "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"},\"noul\":{\"type\":\"noul\",\"criteria\":\"ok\"},\"choice\":{\"type\":\"choice\",\"criteria\":{\"alpha\":\"a\",\"beta\":\"b\"}},\"box\":{\"type\":\"box\",\"criteria\":\"region\"}}"
+        let resp_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":0.8},\"noul\":{\"noul\":0.9},\"choice\":{\"choice\":\"alpha\",\"probability\":0.75},\"box\":{\"box\":{\"top\":0.1,\"left\":0.1,\"bottom\":0.5,\"right\":0.5}}}}"
+
+        let r_ok = provide { RecordingHttps("/tmp/jev_p212_req.json", resp_body) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: questions,
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        match r_ok {
+            .Ok(res) => {
+                assert(res.receipt.status == "ok")
+                assert(res.answer.contains("\"score\":{\"score\":0.8}"))
+                assert(res.answer.contains("\"noul\":{\"noul\":0.9}"))
+            },
+            .Err(_) => assert(false),
+        }
+
+        // Inner out-of-range score under question id "score" MUST still be rejected
+        let resp_bad = "{\"model\":\"jev-1.16.0\",\"answers\":{\"score\":{\"score\":1.5}}}"
+        let r_bad = provide { RecordingHttps("/tmp/jev_p212_bad.json", resp_bad) } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"score\":{\"type\":\"score\",\"criteria\":\"quality\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p212",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r_bad.is_err())
+    }
+}

@@ -1,0 +1,693 @@
+/// Inline unit, protocol, backpressure, adapter, and live loopback TCP tests for connect_rpc.
+namespace bus_comms.connect_rpc
+
+// ============================================================================
+// 9. Inline Tests (Pure, Mock Layer, MemFs, and Real Loopback TCP)
+// ============================================================================
+
+pub fn make_test_cfg(ops_dir: str) -> ConnectRpcConfig {
+    ConnectRpcConfig {
+        ls_address: "127.0.0.1:42424",
+        csrf_token: "super-secret-csrf-token-999",
+        ops_dir: ops_dir.clone(),
+        timeout_secs: 5,
+    }
+}
+
+pub layer MockRpcOkJson(body: str): ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = method
+        let _ = payload_json
+        ConnectRpcResponse {
+            status_code: 200u16,
+            body: body.clone(),
+            retry_after_s: .None,
+            chunked: false,
+        }
+    }
+}
+
+pub layer MockRpcStatus(status: u16, body: str, retry_after_s: Option<u64>): ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = method
+        let _ = payload_json
+        ConnectRpcResponse {
+            status_code: status,
+            body: body.clone(),
+            retry_after_s,
+            chunked: false,
+        }
+    }
+}
+
+priv layer MockRpcFallbackSend: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "SendUserCascadeMessage" {
+            return ConnectRpcResponse {
+                status_code: 404u16,
+                body: "method not found",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "SendMessage" && payload_json.contains("\"message\"") {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"ok\":true,\"via\":\"SendMessage\"}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+pub layer MockRpcBannedCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-bad-1\",\"model\":\"claude-opus-4\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-bad-1") {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"archived\":true}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+pub layer MockRpcBannedCreateArchiveFails: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-unarchived-1\",\"model\":\"claude-opus-4\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-unarchived-1") {
+            return ConnectRpcResponse {
+                status_code: 500u16,
+                body: "archive failed",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+pub layer MockRpcMysteryReturnedCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-mystery-1\",\"model\":\"mystery-model-9000\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-mystery-1") {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"archived\":true}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+pub layer MockRpcAnnotFailCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = payload_json
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-keep-me-1\",\"model\":\"gemini-helium-medium\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" {
+            return ConnectRpcResponse {
+                status_code: 500u16,
+                body: "annotation write failed",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+priv layer MockRpcValidCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-ok-1\",\"metadata\":{\"model\":\"gemini-helium-medium\"}}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"pinned\":true") && payload_json.contains("\"archived\":false") && payload_json.contains("cid-ok-1") {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"ok\":true}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method payload=$payload_json" }
+    }
+}
+
+pub layer MockRpcPanicIfCalled: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = payload_json
+        fail ConnectRpcError.TransportError { detail: "must not be called: $method" }
+    }
+}
+
+test "loopback address parser accepts valid and rejects invalid endpoints" {
+    assert (try parse_loopback_addr("127.0.0.1:8080")).is_ok()
+    assert (try parse_loopback_addr("localhost:1")).is_ok()
+    assert (try parse_loopback_addr("localhost:65535")).is_ok()
+    assert (try parse_loopback_addr("[::1]:9090")).is_ok()
+
+    assert (try parse_loopback_addr("")).is_err()
+    assert (try parse_loopback_addr("   ")).is_err()
+    assert (try parse_loopback_addr("127.0.0.1:0")).is_err()
+    assert (try parse_loopback_addr("127.0.0.1:080")).is_err()
+    assert (try parse_loopback_addr("localhost:0")).is_err()
+    assert (try parse_loopback_addr("localhost:08080")).is_err()
+    assert (try parse_loopback_addr("localhost:65536")).is_err()
+    assert (try parse_loopback_addr("192.0.2.10:8080")).is_err()
+    assert (try parse_loopback_addr("example.com:8080")).is_err()
+    assert (try parse_loopback_addr("[::1%eth0]:9090")).is_err()
+    assert (try parse_loopback_addr("[2001:db8::1]:9090")).is_err()
+}
+
+priv layer MockEnv(addr: str, csrf: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "ANTIGRAVITY_LS_ADDRESS" {
+            return .Some(addr.clone())
+        }
+        if name == "ANTIGRAVITY_CSRF_TOKEN" {
+            return .Some(csrf.clone())
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "ANTIGRAVITY_LS_ADDRESS" {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(addr)))
+        }
+        if name == "ANTIGRAVITY_CSRF_TOKEN" {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(csrf)))
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        []
+    }
+    fn arg(i: u64) -> Option<str> {
+        let _ = i
+        .None
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let _ = i
+        .None
+    }
+    fn hostname() -> str {
+        "localhost"
+    }
+}
+
+test "config_from_env rejects missing vars and never leaks csrf" {
+    let missing = provide { std.sys.Env.Empty } {
+        try config_from_env("/ops")
+    }
+    assert missing.is_err()
+    let valid = provide { MockEnv("127.0.0.1:50051", "secret-tok-xyz") } {
+        config_from_env("/ops")?
+    }
+    assert valid.ls_address == "127.0.0.1:50051"
+    assert valid.csrf_token == "secret-tok-xyz"
+    assert valid.timeout_secs == 30
+    assert redact_csrf("bad secret-tok-xyz leaked", "secret-tok-xyz") == "bad [REDACTED] leaked"
+}
+
+test "decode_chunked_body handles empty, multi-chunk, extensions, uppercase hex, errors, and cap" {
+    assert decode_chunked_body("0\r\n\r\n")? == ""
+    assert decode_chunked_body("5\r\nhello\r\n6;ext=val\r\n world\r\n0\r\n\r\n")? == "hello world"
+    assert decode_chunked_body("A\r\n0123456789\r\n0\r\nX-Trailer: 1\r\n\r\n")? == "0123456789"
+    assert (try decode_chunked_body("ZZ\r\nabc\r\n0\r\n\r\n")).is_err()
+    assert (try decode_chunked_body("5\r\nhi\r\n0\r\n\r\n")).is_err()
+    assert (try decode_chunked_body("5\r\nhelloXX0\r\n\r\n")).is_err()
+    assert (try decode_chunked_body("400001\r\na\r\n0\r\n\r\n")).is_err()
+}
+
+test "parse_http_response parses Content-Length, case-insensitive headers, Retry-After, chunked, and rejects malformed" {
+    let raw_cl = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 11\r\nretry-after: 42\r\n\r\n{\"ok\":true}"
+    let r1 = parse_http_response(std.bytes.of_str(raw_cl).view_of())?
+    assert r1.status_code == 200u16
+    assert r1.body == "{\"ok\":true}"
+    assert r1.retry_after_s == .Some(42u64)
+    assert !r1.chunked
+
+    let raw_ch = "HTTP/1.0 200 OK\r\ntRaNsFeR-eNcOdInG: identity, ChUnKeD\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n"
+    let r2 = parse_http_response(std.bytes.of_str(raw_ch).view_of())?
+    assert r2.status_code == 200u16
+    assert r2.body == "{\"a\":1}"
+    assert r2.retry_after_s == .None
+    assert r2.chunked
+
+    // Unsupported Transfer-Encoding and Content-Encoding MUST be rejected (P1 #4).
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate, chunked\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\n{}").view_of())).is_err()
+
+    // 1xx interim responses MUST be skipped so final status/headers are preserved (P1 #3).
+    let raw_103_429 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nRetry-After: 19\r\nContent-Length: 15\r\n\r\n{\"err\":\"limit\"}"
+    let r_429 = parse_http_response(std.bytes.of_str(raw_103_429).view_of())?
+    assert r_429.status_code == 429u16
+    assert r_429.retry_after_s == .Some(19u64)
+    assert r_429.body == "{\"err\":\"limit\"}"
+
+    // 204 No Content has empty body.
+    let r_204 = parse_http_response(std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n").view_of())?
+    assert r_204.status_code == 204u16
+    assert r_204.body == ""
+
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("NOTHTTP/1.1 200 OK\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 999 BAD\r\n\r\n").view_of())).is_err()
+    // Conflicting duplicate Content-Length headers MUST be rejected (smuggling guard).
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello").view_of())).is_err()
+
+    // Multi-byte UTF-8 sequence (Euro sign E2 82 AC) split across two HTTP chunks MUST decode cleanly without trapping.
+    let split_utf8 = std.bytes.Bytes.new()
+    split_utf8.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n")
+    split_utf8.push_byte(0xe2u8)
+    split_utf8.push_byte(0x82u8)
+    split_utf8.push_str("\r\n1\r\n")
+    split_utf8.push_byte(0xacu8)
+    split_utf8.push_str("\r\n0\r\n\r\n")
+    let r_utf8 = parse_http_response(split_utf8.view_of())?
+    assert r_utf8.chunked
+    assert r_utf8.body == "€"
+}
+
+test "is_banned_model enforces universal and child-only bans case-insensitively" {
+    assert is_banned_model("gemini-flash_lite", true)
+    assert is_banned_model("Gemini-Flash-Lite-2", false)
+    assert is_banned_model("CLAUDE-3-7", true)
+    assert is_banned_model("anthropic/model", false)
+    assert is_banned_model("my-OpUs-test", true)
+    assert is_banned_model("sonnet-4", false)
+    assert is_banned_model("HAIKU-3", true)
+    assert is_banned_model("hydrogen-mini", false)
+
+    assert is_banned_model("gemini-carbon", false)
+    assert is_banned_model("GEMINI-NEON-XHIGH", false)
+    assert !is_banned_model("gemini-carbon", true)
+    assert !is_banned_model("gemini-neon-xhigh", true)
+    assert !is_banned_model("gemini-helium-medium", false)
+}
+
+test "backpressure handles 429, 402, CircuitOpen, 404 immunity, and 200 reset" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/tmp/bp_test"
+        let cfg = make_test_cfg(ops)
+
+        // 404 MUST NEVER record backpressure or trip circuit breaker.
+        let r404 = provide { MockRpcStatus(404u16, "not found", .None) } {
+            try call_cs(cfg, "SendUserCascadeMessage", "{}")
+        }
+        assert r404.is_err()
+        assert check_backpressure_secs(ops) == 0u64
+
+        // 429 with explicit Retry-After opens circuit.
+        let r429 = provide { MockRpcStatus(429u16, "rate limit secret super-secret-csrf-token-999", .Some(25u64)) } {
+            try call_cs(cfg, "CreateConversation", "{}")
+        }
+        let body_redacted = match r429 {
+            .Err(ConnectRpcError.HttpError { status, body, retry_after_s, .. }) => {
+                status == 429u16 && retry_after_s == .Some(25u64) && !body.contains("super-secret-csrf-token-999") && body.contains("[REDACTED]")
+            },
+            _ => false,
+        }
+        assert body_redacted
+        assert check_backpressure_secs(ops) >= 20u64
+
+        // Next call fails fast with CircuitOpen without hitting transport.
+        let r_open = provide { MockRpcPanicIfCalled } {
+            try call_cs(cfg, "GetAllCascadeTrajectories", "{}")
+        }
+        let is_open = match r_open {
+            .Err(ConnectRpcError.CircuitOpen { cooldown_remaining_s, .. }) => cooldown_remaining_s > 0u64,
+            _ => false,
+        }
+        assert is_open
+
+        // 402 defaults to 60s cooldown.
+        let cd402 = record_backpressure(ops, 402u16, .None)?
+        assert cd402 == 60u64
+
+        // 200 resets failures when called after cooldown cleared.
+        let ops2 = "/tmp/bp_reset"
+        let cfg2 = make_test_cfg(ops2)
+        let _ = record_backpressure(ops2, 500u16, .Some(1u64))?
+        let r_ok = provide { MockRpcOkJson("{\"ok\":true}") } {
+            let _ = std.sys.Fs.write_atomic(
+                join_path(ops2, BACKPRESSURE_FILE),
+                std.bytes.of_str("{\"status_code\":500,\"retry_after_s\":1,\"cooldown_until_epoch\":0,\"consecutive_failures\":2,\"circuit_state\":\"open\"}\n").view_of(),
+            )?
+            call_cs(cfg2, "GetAllCascadeTrajectories", "{}")?
+        }
+        let _ = r_ok
+        let st_after = read_backpressure_state(ops2)
+        let was_reset = match st_after {
+            .Some(s) => s.consecutive_failures == 0 && s.circuit_state == "closed",
+            .None => false,
+        }
+        assert was_reset
+    }
+}
+
+test "create_conversation_verified pre-checks, auto-archives banned returned model, and annotates valid model" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = make_test_cfg("/tmp/create_test")
+
+        // Pre-check blocks before any RPC.
+        let pre = provide { MockRpcPanicIfCalled } {
+            try create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "claude-sonnet-4",
+                tags: [],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: true,
+            })
+        }
+        let pre_ok = match pre {
+            .Err(ConnectRpcError.BannedModelReturned { conversation_id, archived, .. }) => conversation_id.is_empty() && !archived,
+            _ => false,
+        }
+        assert pre_ok
+
+        // Post-create banned model auto-archives.
+        let post = provide { MockRpcBannedCreate } {
+            try create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "gemini-helium-medium",
+                tags: ["bus"],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: true,
+            })
+        }
+        let post_ok = match post {
+            .Err(ConnectRpcError.BannedModelReturned { conversation_id, returned_model, archived, .. }) => {
+                conversation_id == "cid-bad-1" && returned_model == "claude-opus-4" && archived
+            },
+            _ => false,
+        }
+        assert post_ok
+
+        // Valid model applies initial annotations and returns CreateConvResult.
+        let ok_res = provide { MockRpcValidCreate } {
+            create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "Worker Lane",
+                model: "gemini-helium-medium",
+                tags: ["l2"],
+                prompt_text: "go",
+                allow_l0: false,
+                pinned: true,
+            })?
+        }
+        assert ok_res.conversation_id == "cid-ok-1"
+        assert ok_res.model == "gemini-helium-medium"
+    }
+}
+
+test "send_cascade_message falls back on 404 and get_all_cascade_trajectories parses object and array shapes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = make_test_cfg("/tmp/rpc_test")
+
+        let sent = provide { MockRpcFallbackSend } {
+            send_cascade_message(cfg, "cid-1", "ping")?
+        }
+        let sent_via_fallback = match sent {
+            bus_comms.envelope.JsonVal.Obj(m) => bus_comms.envelope.json_get_str(m, "via") == "SendMessage",
+            _ => false,
+        }
+        assert sent_via_fallback
+        assert check_backpressure_secs("/tmp/rpc_test") == 0u64
+
+        let del = provide { MockRpcOkJson("{\"deleted\":true}") } {
+            delete_cascade_trajectory(cfg, "cid-1")?
+        }
+        let _ = del
+
+        let t_obj = provide {
+            MockRpcOkJson("{\"trajectorySummaries\":{\"c1\":{\"title\":\"Alpha\",\"level\":\"L1\",\"runState\":\"WORKING\",\"annotations\":{\"pinned\":true,\"archived\":false,\"tags\":[\"a\"]}}}}")
+        } {
+            get_all_cascade_trajectories(cfg)?
+        }
+        assert t_obj.len() == 1u64
+        assert t_obj[0u64].conversation_id == "c1"
+        assert t_obj[0u64].title == "Alpha"
+        assert t_obj[0u64].pinned
+
+        let t_arr = provide {
+            MockRpcOkJson("{\"conversations\":[{\"conversationId\":\"c2\",\"title\":\"Beta\",\"archived\":true}]}")
+        } {
+            get_all_cascade_trajectories(cfg)?
+        }
+        assert t_arr.len() == 1u64
+        assert t_arr[0u64].conversation_id == "c2"
+        assert t_arr[0u64].archived
+    }
+}
+
+test "ConnectRpcCommsTransport adapter returns ok and redacts csrf on error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = make_test_cfg("/tmp/adapter_test")
+        let dummy_env = bus_comms.envelope.CommsEnvelopeV1 {
+            schema_version: "1.0",
+            envelope_id: "e1",
+            timestamp_utc: "2026-12-26T00:00:00Z",
+            idempotency_key: "idem-1",
+            correlation_id: "corr-1",
+            to: "@l2",
+            kind: bus_comms.envelope.EnvelopeKind.Progress,
+            priority: bus_comms.envelope.EnvelopePriority.Normal,
+            message: "hello",
+            payload: std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?,
+            sender_cid: "cid-sender",
+            sender_role: "l1",
+            sender_slot: "l1",
+            ttl_s: .None,
+        }
+        let ok_res = provide { MockRpcOkJson("{\"ok\":true}"), ConnectRpcCommsTransport(cfg) } {
+            bus_comms.router.CommsTransport.send("cid-9", "hello", dummy_env)
+        }
+        assert ok_res.ok
+        assert ok_res.transport == "connect_rpc"
+        assert ok_res.cid == "cid-9"
+
+        let err_res = provide { MockRpcStatus(500u16, "boom super-secret-csrf-token-999", .None), ConnectRpcCommsTransport(cfg) } {
+            bus_comms.router.CommsTransport.send("cid-9", "hello", dummy_env)
+        }
+        assert !err_res.ok
+        assert err_res.transport == "connect_rpc"
+        assert !err_res.error.contains("super-secret-csrf-token-999")
+        assert err_res.error.contains("[REDACTED]")
+    }
+}
+
+test "ConnectRpcTransport.Live round-trips real loopback TCP JSON and chunked responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port > 0
+        let addr = "127.0.0.1:$port"
+        let cfg = ConnectRpcConfig {
+            ls_address: addr.clone(),
+            csrf_token: "live-csrf-123",
+            ops_dir: "",
+            timeout_secs: 5,
+        }
+
+        let captured_req = ""
+        let resp1_body = ""
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                loop {
+                    let n = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    if n == 0u64 {
+                        break
+                    }
+                    let txt = rx.to_str() ?? ""
+                    if txt.contains("\r\n\r\n") {
+                        break
+                    }
+                }
+                let got_req = rx.to_str() ?? ""
+                let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+                got_req
+            }
+            let r = try {
+                provide { ConnectRpcTransport.Live } {
+                    ConnectRpcTransport.post_rpc(cfg, "GetAllCascadeTrajectories", "{}")?
+                }
+            }
+            captured_req = std.tasks.Task.join(move srv)?
+            let parsed = r?
+            assert parsed.status_code == 200u16
+            assert !parsed.chunked
+            resp1_body = parsed.body
+        }
+        assert resp1_body == "{\"ok\":true}"
+        assert captured_req.starts_with("POST /product.v1.ConversationService/GetAllCascadeTrajectories HTTP/1.1\r\n")
+        assert captured_req.contains("Connect-Protocol-Version: 1\r\n")
+        assert captured_req.contains("x-antigravity-csrf-token: live-csrf-123\r\n")
+
+        // Second request verifies chunked transfer decoding over real TCP.
+        let resp2_chunked = false
+        let resp2_body = ""
+        scope {
+            let srv2 = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                loop {
+                    let n = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    if n == 0u64 {
+                        break
+                    }
+                    let txt = rx.to_str() ?? ""
+                    if txt.contains("\r\n\r\n") {
+                        break
+                    }
+                }
+                let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n"
+                std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+            }
+            let r2 = try {
+                provide { ConnectRpcTransport.Live } {
+                    ConnectRpcTransport.post_rpc(cfg, "GetAllCascadeTrajectories", "{}")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv2)
+            let parsed2 = r2?
+            assert parsed2.status_code == 200u16
+            resp2_chunked = parsed2.chunked
+            resp2_body = parsed2.body
+        }
+        assert resp2_chunked
+        assert resp2_body == "{\"ok\":true}"
+
+        // Third request: 103 Early Hints followed by 429 on a keep-alive server (does NOT close socket).
+        // Verifies 1xx skipping + Content-Length early termination without hanging for EOF (P1 #3).
+        let keepalive_429_ok = false
+        scope {
+            let srv3 = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                loop {
+                    let n = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    if n == 0u64 {
+                        break
+                    }
+                    let txt = rx.to_str() ?? ""
+                    if txt.contains("\r\n\r\n") {
+                        break
+                    }
+                }
+                let reply = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\n{\"err\":\"limit\"}"
+                std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+                // Keep socket open until client closes it (proves client did not wait for EOF).
+                let drain = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut drain, 64)
+            }
+            let r3 = try {
+                provide { ConnectRpcTransport.Live } {
+                    ConnectRpcTransport.post_rpc(cfg, "ListConversations", "{}")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv3)
+            let parsed3 = r3?
+            keepalive_429_ok = parsed3.status_code == 429u16
+                && parsed3.retry_after_s == .Some(17u64)
+                && parsed3.body == "{\"err\":\"limit\"}"
+        }
+        assert keepalive_429_ok
+
+        // Fourth request: silent stalled server triggers receive deadline timeout (P1 #3).
+        let timeout_cfg = ConnectRpcConfig {
+            ls_address: addr.clone(),
+            csrf_token: "live-csrf-123",
+            ops_dir: "",
+            timeout_secs: 1,
+        }
+        let timed_out = false
+        scope {
+            let srv4 = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                // Accept and intentionally send nothing until client times out and closes fd.
+                let drain = std.bytes.Bytes.new()
+                loop {
+                    let n = (try std.sys.Net.recv_upto(conn, mut drain, 4096)).ok() ?? 0u64
+                    if n == 0u64 {
+                        break
+                    }
+                }
+            }
+            let r4 = provide { ConnectRpcTransport.Live } {
+                try ConnectRpcTransport.post_rpc(timeout_cfg, "ListConversations", "{}")
+            }
+            timed_out = match r4 {
+                .Err(ConnectRpcError.TransportError { detail }) => detail.contains("timed out"),
+                _ => false,
+            }
+            let _ = std.tasks.Task.join(move srv4)
+        }
+        assert timed_out
+    }
+}

@@ -1,0 +1,816 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// 8. Inline Unit Tests (Contract-Validating ExternalHttps & Env Layers)
+// ============================================================================
+
+priv layer ContractValidatingHttps(
+    expected_api_key: str,
+    codes: Vec<u16>,
+    bodies: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        // 1. Assert exact /v1/systemone endpoint contract (NEVER /v1/ask)
+        if !req.endpoint_url.ends_with("/v1/systemone") || req.endpoint_url.contains("/v1/ask") {
+            fail JevError.Config { message: "contract violation: endpoint must end with /v1/systemone" }
+        }
+        // 2. Assert Authorization key matches expected JEV_API_KEY
+        if req.api_key != expected_api_key || req.api_key.is_empty() {
+            fail JevError.Config { message: "contract violation: missing or mismatched JEV_API_KEY" }
+        }
+        // 3. Parse actual outbound JSON body and assert System-1 wire keys (model, state, questions)
+        if has_utf8_bom(req.json_body) {
+            fail JevError.Config { message: "contract violation: outbound body has UTF-8 BOM" }
+        }
+        let parsed = bus_comms.envelope.parse_json(req.json_body) catch {
+            _ => fail JevError.Config { message: "contract violation: outbound body is not valid JSON" }
+        }
+        match parsed {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                let model_s = bus_comms.envelope.json_get_str(m, "model")
+                if model_s.trim().is_empty() {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing model" }
+                }
+                let .Some(st) = m.get_view_str("state") else {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing state" }
+                }
+                match st {
+                    bus_comms.envelope.JsonVal.Obj(_) => (),
+                    _ => fail JevError.Config { message: "contract violation: outbound state must be object" },
+                }
+                let .Some(qs) = m.get_view_str("questions") else {
+                    fail JevError.Config { message: "contract violation: outbound JSON missing questions" }
+                }
+                match qs {
+                    bus_comms.envelope.JsonVal.Obj(qm) => {
+                        if qm.len() == 0u64 {
+                            fail JevError.Config { message: "contract violation: outbound questions must be non-empty" }
+                        }
+                    },
+                    _ => fail JevError.Config { message: "contract violation: outbound questions must be object" },
+                }
+            },
+            _ => fail JevError.Config { message: "contract violation: outbound body must be JSON object" },
+        }
+
+        // 4. Advance call counter and return configured status/body
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let next = std.text.show(idx + 1u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(next)
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < codes.len() { codes[idx] } else { 500u16 }
+        let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+        HttpsPostResponse {
+            status_code: code,
+            body: move body,
+            stderr_summary: "",
+            retry_after_ms: .None,
+        }
+    }
+}
+
+priv layer ContractValidatingHttpsWithRetryAfter(
+    expected_api_key: str,
+    codes: Vec<u16>,
+    bodies: Vec<str>,
+    retry_after_ms_list: Vec<Option<u64>>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        if !req.endpoint_url.ends_with("/v1/systemone") || req.endpoint_url.contains("/v1/ask") {
+            fail JevError.Config { message: "contract violation: endpoint must end with /v1/systemone" }
+        }
+        if req.api_key != expected_api_key || req.api_key.is_empty() {
+            fail JevError.Config { message: "contract violation: missing or mismatched JEV_API_KEY" }
+        }
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let next = std.text.show(idx + 1u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(next)
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < codes.len() { codes[idx] } else { 500u16 }
+        let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+        let ra: Option<u64> = if idx < retry_after_ms_list.len() { retry_after_ms_list[idx] } else { .None }
+        HttpsPostResponse {
+            status_code: code,
+            body: move body,
+            stderr_summary: "",
+            retry_after_ms: ra,
+        }
+    }
+}
+
+priv layer SteppingClock(clock_path: str, step_ns: u64): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 {
+        let cur: u64 = 1_000_000_000u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(clock_path)
+        if raw_opt is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed is .Some(n) {
+                cur = n
+            }
+        }
+        let next = cur + step_ns
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(next))
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(clock_path, buf.view_of())
+        match wres {
+            .Ok(_) => next,
+            .Err(_) => cur,
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        provide { std.sys.Clock.Fixed } {
+            std.sys.Clock.wall()
+        }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+    fn sleep(d: std.time.Duration) {
+        if d.ns <= 0i64 {
+            return
+        }
+        let cur: u64 = 1_000_000_000u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(clock_path)
+        if raw_opt is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed is .Some(n) {
+                cur = n
+            }
+        }
+        let next = cur + d.ns.to_u64()
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(next))
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(clock_path, buf.view_of())
+        if wres is .Err(e) {
+            let _ = dbg(e.path)
+        }
+    }
+}
+
+priv layer ForbidTransportHttps: ExternalHttps {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let _ = req
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: "transport must NOT be invoked in dry-run or missing-key mode",
+        }
+    }
+}
+
+priv layer MockJevEnv(jev_key: str, sys1_key: str, base_url: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "JEV_API_KEY" && !jev_key.is_empty() {
+            return .Some(jev_key.clone())
+        }
+        if name == "SYSTEMONE_API_KEY" && !sys1_key.is_empty() {
+            return .Some(sys1_key.clone())
+        }
+        if name == "JEV_BASE_URL" && !base_url.is_empty() {
+            return .Some(base_url.clone())
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "JEV_API_KEY" && !jev_key.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(jev_key)))
+        }
+        if name == "SYSTEMONE_API_KEY" && !sys1_key.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(sys1_key)))
+        }
+        if name == "JEV_BASE_URL" && !base_url.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(base_url)))
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        []
+    }
+    fn arg(i: u64) -> Option<str> {
+        let _ = i
+        .None
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let _ = i
+        .None
+    }
+    fn hostname() -> str {
+        "localhost"
+    }
+}
+
+test "retry on 429 and 503 then succeed with contract-validated /v1/systemone request and response" {
+    let codes: Vec<u16> = [429u16, 503u16, 200u16]
+    let bodies: Vec<str> = [
+        "{\"error\":\"rate_limited\"}",
+        "{\"error\":\"unavailable\"}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.91}},\"usage\":{\"input_tokens\":1000,\"output_tokens\":10}}",
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_retry_count.txt"
+        let req = JevAskRequest {
+            prompt: "Is this diff safe?",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-test-live-1",
+            timeout_secs: 10u64,
+            max_retries: 2u64,
+        }
+        let res = provide { ContractValidatingHttps("k-test-live-1", codes, bodies, counter_path) } {
+            ask_jev(req)?
+        }
+        assert(res.answer.contains("\"noul\":0.91"))
+        assert(res.receipt.hosted)
+        assert(res.receipt.provider == "typesafe")
+        assert(res.receipt.answered_model == "jev-1.16.0")
+        assert(res.receipt.endpoint_url == "https://api.typesafe.ai/v1/systemone")
+        assert(res.receipt.attempts == 3u64)
+        assert(res.receipt.input_tokens == 1000u64)
+        assert(res.receipt.output_tokens == 10u64)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "3")
+    }
+}
+
+test "reject empty object, empty answers, missing requested qid, and malformed or out-of-range 200 responses" {
+    let bad_bodies: Vec<str> = [
+        "{}",
+        "{\"model\":\"jev-1.16.0\"}",
+        "{\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        "{\"model\":\"\",\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":\"not-obj-or-arr\"}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"other_q\":{\"noul\":0.9}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":null}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":1.5}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":-0.1}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"probabilities\":{\"a\":1.2}}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"score\":-0.01}}}",
+        "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"box\":{\"top\":0.8,\"left\":0.1,\"bottom\":0.2,\"right\":0.9}}}}",
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        for idx in 0u64..bad_bodies.len() {
+            let counter_path = "/tmp/jev_bad_resp_${std.text.show(idx)}.txt"
+            let req = JevAskRequest {
+                prompt: "check response validation",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-test-val",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            }
+            let res: Result<JevAskResult, JevError> =
+                provide { ContractValidatingHttps("k-test-val", [200u16], [bad_bodies[idx].clone()], counter_path) } {
+                    try ask_jev(req)
+                }
+            let is_parse_err = match res {
+                .Err(JevError.Parse { message: _ }) => true,
+                _ => false,
+            }
+            assert(is_parse_err)
+        }
+
+        // Multi-question request missing one of the requested question IDs MUST fail
+        let req_multi = JevAskRequest {
+            prompt: "",
+            state_json: "{\"diff\":\"+x\"}",
+            questions_json: "{\"q_a\":{\"type\":\"noul\",\"criteria\":\"ok\"},\"q_b\":{\"type\":\"noul\",\"criteria\":\"safe\"}}",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-test-val",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let partial_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_a\":{\"noul\":0.85}}}"
+        let res_multi: Result<JevAskResult, JevError> =
+            provide { ContractValidatingHttps("k-test-val", [200u16], [partial_body], "/tmp/jev_multi_partial.txt") } {
+                try ask_jev(req_multi)
+            }
+        let is_multi_parse_err = match res_multi {
+            .Err(JevError.Parse { message: _ }) => true,
+            _ => false,
+        }
+        assert(is_multi_parse_err)
+    }
+}
+
+test "non-retryable statuses do not retry" {
+    let non_retry: Vec<u16> = [400u16, 401u16, 403u16, 422u16]
+    for code in non_retry {
+        assert(!is_retryable_status(code))
+        let codes: Vec<u16> = [code, 200u16]
+        let bodies: Vec<str> = [
+            "{\"error\":\"bad\"}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.5}}}",
+        ]
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            let counter_path = "/tmp/jev_nonretry_${std.text.show(code)}.txt"
+            let req = JevAskRequest {
+                prompt: "ping",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-test",
+                timeout_secs: 10u64,
+                max_retries: 2u64,
+            }
+            let res: Result<JevAskResult, JevError> =
+                provide { ContractValidatingHttps("k-test", codes, bodies, counter_path) } {
+                    try ask_jev(req)
+                }
+            assert(res.is_err())
+            let count_raw = std.sys.Fs.read_text(counter_path)?
+            assert(count_raw.trim() == "1")
+        }
+    }
+}
+
+test "reject non-https and control-char endpoint or api_key before transport" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bad_urls: Vec<str> = [
+            "http://example.com/v1/systemone",
+            "file:///etc/passwd",
+            "https://api.typesafe.ai/v1/systemone\r\nX-Inject: 1",
+        ]
+        for u in bad_urls {
+            assert((try validate_jev_endpoint_url(u)).is_err())
+        }
+        let req_bad_key = JevAskRequest {
+            prompt: "ping",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "tok\r\nX-Evil: 1",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let res: Result<JevAskResult, JevError> = provide { ForbidTransportHttps } {
+            try ask_jev(req_bad_key)
+        }
+        assert(res.is_err())
+    }
+}
+
+test "resolve_api_key uses JEV_API_KEY only and ignores SYSTEMONE_API_KEY" {
+    provide { MockJevEnv("", "sys1-only-should-be-ignored", "") } {
+        assert(resolve_api_key().is_empty())
+    }
+    provide { MockJevEnv("jev-only-key-42", "sys1-ignored", "") } {
+        assert(resolve_api_key() == "jev-only-key-42")
+    }
+}
+
+test "cmd_jev defaults to dry-run with zero transport calls even when JEV_API_KEY is set, and rejects --live without JEV_API_KEY" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.SystemStdio } {
+        // 1. Default invocation WITHOUT --live stays in dry-run even with JEV_API_KEY set
+        let rc_default = provide { MockJevEnv("jev_secret_never_echo", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask", "--prompt", "triage this", "--json"])
+        }
+        assert(rc_default == 0u8)
+
+        // 2. --live with only SYSTEMONE_API_KEY fails closed with zero transport calls
+        let rc_sys1_only = provide { MockJevEnv("", "sys1_ignored_key", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask", "--prompt", "triage this", "--live"])
+        }
+        assert(rc_sys1_only == 1u8)
+
+        // 3. status / health / missing args
+        let rc_status = provide { MockJevEnv("", "sys1_ignored_key", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "status", "--json"])
+        }
+        assert(rc_status == 0u8)
+
+        let rc_health = provide { MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "health"])
+        }
+        assert(rc_health == 0u8)
+
+        let rc_missing = provide { MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https(["jev", "ask"])
+        }
+        assert(rc_missing == 2u8)
+    }
+}
+
+priv layer CapturingStdio(out_path: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let _ = into
+        0u64
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(out_path)
+        let prev = prev_opt ?? ""
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(prev)
+        buf.push_bytes(bytes)
+        std.sys.Fs.write_atomic(out_path, buf.view_of())?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+    }
+    fn eprintln(s: str) {
+        let _ = s
+    }
+    fn is_tty(fd: i32) -> bool {
+        let _ = fd
+        false
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let _ = into
+        let _ = max_bytes
+        0u64
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(out_path)
+        let prev = prev_opt ?? ""
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(prev)
+        buf.push_bytes(bytes)
+        std.sys.Fs.write_atomic(out_path, buf.view_of())?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+    }
+}
+
+test "cmd_jev --live with JEV_API_KEY hits /v1/systemone, validates response, outputs answers+receipt JSON, and writes honest redacted receipt" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp/jev_live_ops")?
+        let counter_path = "/tmp/jev_live_count.txt"
+        let stdout_path = "/tmp/jev_live_stdout.txt"
+        let live_secret = "jev_live_key_super_secret_888"
+        let resp_body = "{\"model\":\"jev-1.16.0\",\"answers\":{\"risk\":{\"probabilities\":{\"low\":0.88,\"high\":0.12}}},\"usage\":{\"input_tokens\":2500,\"output_tokens\":0}}"
+
+        let rc_live = provide {
+            CapturingStdio(stdout_path),
+            MockJevEnv(live_secret, "", ""),
+            ContractValidatingHttps(live_secret, [200u16], [resp_body], counter_path),
+        } {
+            cmd_jev_with_https([
+                "jev", "ask",
+                "--state-json", "{\"diff\":\"+fn ok()\"}",
+                "--questions-json", "{\"risk\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                "--ops-dir", "/tmp/jev_live_ops",
+                "--live",
+                "--json",
+            ])
+        }
+        assert(rc_live == 0u8)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "1")
+
+        let stdout_raw = std.sys.Fs.read_text(stdout_path)?
+        assert(stdout_raw.contains("\"ok\":true"))
+        assert(stdout_raw.contains("\"answers\":{\"risk\":{\"probabilities\":{\"high\":0.12,\"low\":0.88}}}"))
+        assert(stdout_raw.contains("\"receipt\":{"))
+        assert(stdout_raw.contains("\"answered_model\":\"jev-1.16.0\""))
+        assert(stdout_raw.contains("\"status\":\"ok\""))
+        assert(!stdout_raw.contains(live_secret))
+        let parsed_stdout = bus_comms.envelope.parse_json(stdout_raw.trim())?
+        match parsed_stdout {
+            bus_comms.envelope.JsonVal.Obj(sm) => {
+                assert(sm.contains("answers"))
+                assert(sm.contains("receipt"))
+            },
+            _ => assert(false),
+        }
+
+        let ledger = std.sys.Fs.read_text("/tmp/jev_live_ops/jev_receipts.jsonl")?
+        assert(ledger.contains("\"provider\":\"typesafe\""))
+        assert(ledger.contains("\"hosted\":true"))
+        assert(ledger.contains("\"answered_model\":\"jev-1.16.0\""))
+        assert(ledger.contains("\"endpoint_url\":\"https://api.typesafe.ai/v1/systemone\""))
+        assert(ledger.contains("\"status\":\"ok\""))
+        assert(!ledger.contains(live_secret))
+    }
+}
+
+test "P1-10 reject id-only, wrong-type, and invalid choice/score/box answers with failed receipt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        // Exact Astra repro: {"model":"jev-1.16.0","answers":[{"id":"q_0"}]} for a noul question
+        let req_noul = JevAskRequest {
+            prompt: "is this safe?",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-p10-test",
+            timeout_secs: 10u64,
+            max_retries: 0u64,
+        }
+        let noul_bad: Vec<str> = [
+            "{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"q_0\"}]}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"id\":\"q_0\"}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"score\":0.8}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":\"yes\"}}",
+        ]
+        for i in 0u64..noul_bad.len() {
+            let cnt = "/tmp/jev_p10_noul_${std.text.show(i)}.txt"
+            let req_i = JevAskRequest {
+                prompt: req_noul.prompt.clone(),
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            }
+            let r = provide { ContractValidatingHttps("k-p10-test", [200u16], [noul_bad[i].clone()], cnt) } {
+                ask_jev_detailed(req_i)
+            }
+            match r {
+                .Err(failure) => {
+                    assert(failure.receipt.status == "error")
+                    assert(failure.receipt.answered_model.is_empty())
+                    let is_parse = match failure.error {
+                        JevError.Parse { message: _ } => true,
+                        _ => false,
+                    }
+                    assert(is_parse)
+                },
+                .Ok(_) => assert(false),
+            }
+        }
+
+        // Valid array-form noul answer MUST succeed
+        let ok_arr_noul = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"q_0\",\"noul\":0.88}]}"], "/tmp/jev_p10_ok_arr.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "is this safe?",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(ok_arr_noul.is_ok())
+
+        // Invalid choice answers (id-only, empty probabilities, unknown option)
+        let choice_bad: Vec<str> = [
+            "{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"pick\"}]}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{}}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"choice\":\"bogus\"}}}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{\"bogus\":1.0}}}}",
+        ]
+        for i in 0u64..choice_bad.len() {
+            let cnt = "/tmp/jev_p10_choice_${std.text.show(i)}.txt"
+            let r = provide { ContractValidatingHttps("k-p10-test", [200u16], [choice_bad[i].clone()], cnt) } {
+                ask_jev_detailed(JevAskRequest {
+                    prompt: "",
+                    state_json: "{\"x\":1}",
+                    questions_json: "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                    requested_model: DEFAULT_MODEL,
+                    base_url: DEFAULT_BASE_URL,
+                    api_key: "k-p10-test",
+                    timeout_secs: 10u64,
+                    max_retries: 0u64,
+                })
+            }
+            match r {
+                .Err(failure) => assert(failure.receipt.status == "error"),
+                .Ok(_) => assert(false),
+            }
+        }
+
+        // Valid choice answer with matching option string succeeds
+        let ok_choice = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"choice\":\"low\",\"probability\":0.9}}}"], "/tmp/jev_p10_choice_ok.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"low\":\"safe\",\"high\":\"risky\"}}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(ok_choice.is_ok())
+
+        // Invalid score and box answers
+        let score_bad = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":{\"s\":{\"noul\":0.5}}}"], "/tmp/jev_p10_score_bad.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"s\":{\"type\":\"score\",\"criteria\":\"quality\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(score_bad.is_err())
+
+        let box_bad = provide {
+            ContractValidatingHttps("k-p10-test", [200u16], ["{\"model\":\"jev-1.16.0\",\"answers\":[{\"id\":\"b\"}]}"], "/tmp/jev_p10_box_bad.txt"),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: "{\"b\":{\"type\":\"box\",\"criteria\":\"target\"}}",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-p10-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(box_bad.is_err())
+    }
+}
+
+test "P1-11 outbound request wire bytes preserve exact caller choice insertion order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let q_za = "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"z_opt\":\"last\",\"m_opt\":\"mid\",\"a_opt\":\"first\"}}}"
+        let q_az = "{\"pick\":{\"type\":\"choice\",\"criteria\":{\"a_opt\":\"first\",\"m_opt\":\"mid\",\"z_opt\":\"last\"}}}"
+
+        // Direct serializer preserves exact choice order
+        let wire_direct_za = make_systemone_request_json(DEFAULT_MODEL, "", "{\"x\":1}", q_za)?
+        let wire_direct_az = make_systemone_request_json(DEFAULT_MODEL, "", "{\"x\":1}", q_az)?
+        assert(wire_direct_za != wire_direct_az)
+        assert(wire_direct_za.find("\"z_opt\"")? < wire_direct_za.find("\"m_opt\"")?)
+        assert(wire_direct_za.find("\"m_opt\"")? < wire_direct_za.find("\"a_opt\"")?)
+        assert(wire_direct_az.find("\"a_opt\"")? < wire_direct_az.find("\"m_opt\"")?)
+        assert(wire_direct_az.find("\"m_opt\"")? < wire_direct_az.find("\"z_opt\"")?)
+
+        // Live wire transport captures exact caller choice order for both orders
+        let cap_za = "/tmp/jev_order_za.json"
+        let cap_az = "/tmp/jev_order_az.json"
+        let resp_ok = "{\"model\":\"jev-1.16.0\",\"answers\":{\"pick\":{\"probabilities\":{\"z_opt\":0.6,\"m_opt\":0.3,\"a_opt\":0.1}}}}"
+
+        let r1: Result<JevAskResult, JevError> = provide { RecordingHttps(cap_za, resp_ok) } {
+            try ask_jev(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: q_za.clone(),
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-order-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r1.is_ok())
+        let r2: Result<JevAskResult, JevError> = provide { RecordingHttps(cap_az, resp_ok) } {
+            try ask_jev(JevAskRequest {
+                prompt: "",
+                state_json: "{\"x\":1}",
+                questions_json: q_az.clone(),
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: "k-order-test",
+                timeout_secs: 10u64,
+                max_retries: 0u64,
+            })
+        }
+        assert(r2.is_ok())
+
+        let got_za = std.sys.Fs.read_text(cap_za)?
+        let got_az = std.sys.Fs.read_text(cap_az)?
+        assert(got_za != got_az)
+        assert(got_za.find("\"z_opt\"")? < got_za.find("\"m_opt\"")?)
+        assert(got_za.find("\"m_opt\"")? < got_za.find("\"a_opt\"")?)
+        assert(got_az.find("\"a_opt\"")? < got_az.find("\"m_opt\"")?)
+        assert(got_az.find("\"m_opt\"")? < got_az.find("\"z_opt\"")?)
+
+        // Dry-run stdout JSON also preserves exact choice order
+        let dry_out_za = "/tmp/jev_dry_za.json"
+        let rc_dry = provide { CapturingStdio(dry_out_za), MockJevEnv("", "", ""), ForbidTransportHttps } {
+            cmd_jev_with_https([
+                "jev", "ask",
+                "--state-json", "{\"x\":1}",
+                "--questions-json", q_za,
+                "--json",
+            ])
+        }
+        assert(rc_dry == 0u8)
+        let dry_json = std.sys.Fs.read_text(dry_out_za)?
+        assert(dry_json.find("\"z_opt\"")? < dry_json.find("\"m_opt\"")?)
+        assert(dry_json.find("\"m_opt\"")? < dry_json.find("\"a_opt\"")?)
+    }
+}
+
+test "immediate 401 and 403 auth failure records attempts == 1 and actual nonzero latency without retrying" {
+    let auth_codes: Vec<u16> = [401u16, 403u16]
+    for code in auth_codes {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.SystemStdio } {
+            let ops_dir = "/tmp/jev_auth_ops_${std.text.show(code)}"
+            std.sys.Fs.make_dir_all(ops_dir)?
+            let counter_path = "/tmp/jev_auth_cnt_${std.text.show(code)}.txt"
+            let clock_path = "/tmp/jev_auth_clk_${std.text.show(code)}.txt"
+            let secret = "jev_auth_fail_secret_777"
+
+            let rc = provide {
+                SteppingClock(clock_path, 25_000_000u64),
+                MockJevEnv(secret, "", ""),
+                ContractValidatingHttps(secret, [code, 200u16], ["{\"error\":\"unauthorized\"}", "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.9}}}"], counter_path),
+            } {
+                cmd_jev_with_https([
+                    "jev", "ask",
+                    "--prompt", "auth fail test",
+                    "--ops-dir", ops_dir.clone(),
+                    "--live",
+                ])
+            }
+            assert(rc == 1u8)
+            let count_raw = std.sys.Fs.read_text(counter_path)?
+            assert(count_raw.trim() == "1")
+
+            let ledger = std.sys.Fs.read_text(std.path.join(ops_dir, "jev_receipts.jsonl"))?
+            assert(ledger.contains("\"status\":\"error\""))
+            assert(ledger.contains("\"attempts\":1"))
+            assert(!ledger.contains("\"attempts\":3"))
+            assert(ledger.contains("\"latency_ms\":25"))
+            assert(!ledger.contains(secret))
+        }
+    }
+}
+
+test "429 Retry-After header parsing and retry honors Retry-After delay with accurate attempts and latency" {
+    assert(parse_retry_after_ms("3") == .Some(3000u64))
+    assert(parse_retry_after_ms(" 1.5 ") == .Some(1500u64))
+    assert(parse_retry_after_ms("999") == .Some(MAX_RETRY_AFTER_MS))
+    assert(parse_retry_after_ms("invalid") == .None)
+
+    let raw_http = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\n\r\n{\"error\":\"rate_limited\"}\n429"
+    let (sc, body, ra) = parse_curl_response_with_headers(raw_http)
+    assert(sc == 429u16)
+    assert(body == "{\"error\":\"rate_limited\"}")
+    assert(ra == .Some(3000u64))
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_ra_count.txt"
+        let clock_path = "/tmp/jev_ra_clock.txt"
+        let req = JevAskRequest {
+            prompt: "retry after test",
+            state_json: "",
+            questions_json: "",
+            requested_model: DEFAULT_MODEL,
+            base_url: DEFAULT_BASE_URL,
+            api_key: "k-ra-secret",
+            timeout_secs: 10u64,
+            max_retries: 2u64,
+        }
+        let codes: Vec<u16> = [429u16, 200u16]
+        let bodies: Vec<str> = [
+            "{\"error\":\"rate_limited\"}",
+            "{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.95}},\"usage\":{\"input_tokens\":500,\"output_tokens\":0}}",
+        ]
+        let ra_list: Vec<Option<u64>> = [.Some(3000u64), .None]
+        let res = provide {
+            SteppingClock(clock_path, 10_000_000u64),
+            ContractValidatingHttpsWithRetryAfter("k-ra-secret", codes, bodies, ra_list, counter_path),
+        } {
+            ask_jev(req)?
+        }
+        assert(res.receipt.attempts == 2u64)
+        assert(res.receipt.latency_ms >= 3000u64)
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        assert(count_raw.trim() == "2")
+    }
+}

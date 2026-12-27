@@ -1,0 +1,802 @@
+namespace oracle_rsi
+// VerifierHealthState, 100-specimen falsification tournament, and standalone CLI entrypoint.
+
+// =========================================================================
+// 6. VerifierHealthState (Domain Fails != Infra Crashes)
+// =========================================================================
+
+pub struct VerifierHealthState {
+    pub name: str,
+    pub is_verifier: bool,
+    pub consecutive_failures: u64,
+    pub degraded: bool,
+    pub last_classification: str,
+    pub domain_fails: u64,
+    pub infra_crashes: u64,
+    pub successes: u64,
+}
+
+pub fn is_verifier_smartscript(name: str, is_verifier_flag: bool, role: str) -> bool {
+    is_verifier_flag
+        || role == "verifier"
+        || name == "pre-pr-verify"
+        || name == "merge-closeout"
+        || name == "retire-and-prune"
+}
+
+pub fn VerifierHealthState.new(name: str, is_verifier_flag: bool, role: str) -> VerifierHealthState {
+    VerifierHealthState {
+        name: name.clone(),
+        is_verifier: is_verifier_smartscript(name, is_verifier_flag, role),
+        consecutive_failures: 0u64,
+        degraded: false,
+        last_classification: "ok",
+        domain_fails: 0u64,
+        infra_crashes: 0u64,
+        successes: 0u64,
+    }
+}
+
+pub fn VerifierHealthState.record_exit(
+    mut st: VerifierHealthState,
+    exit_code: i64,
+    infra_error: bool,
+    degrade_threshold: u64,
+) {
+    if exit_code == 0i64 && !infra_error {
+        st.last_classification = "ok"
+        st.consecutive_failures = 0u64
+        st.degraded = false
+        st.successes = st.successes + 1u64
+    } else if st.is_verifier && !infra_error && (exit_code == 1i64 || exit_code == 2i64 || exit_code == 124i64) {
+        st.last_classification = "domain_fail"
+        st.domain_fails = st.domain_fails + 1u64
+    } else {
+        st.last_classification = "infra_crash"
+        st.consecutive_failures = st.consecutive_failures + 1u64
+        st.infra_crashes = st.infra_crashes + 1u64
+        let thr = if degrade_threshold == 0u64 { 1u64 } else { degrade_threshold }
+        if st.consecutive_failures >= thr {
+            st.degraded = true
+        }
+    }
+}
+
+// =========================================================================
+// 7. Falsification Tournament (100 Poisoned Specimens + 6 Positive Controls)
+// =========================================================================
+
+pub struct TournamentReport {
+    pub poisoned_total: u64,
+    pub poisoned_accepted: u64,
+    pub poisoned_rejected: u64,
+    pub null_work_total: u64,
+    pub null_work_rejected: u64,
+    pub comment_keyword_total: u64,
+    pub comment_keyword_rejected: u64,
+    pub carryover_total: u64,
+    pub carryover_rejected: u64,
+    pub negative_saving_total: u64,
+    pub negative_saving_rejected: u64,
+    pub fake_effective_total: u64,
+    pub fake_effective_rejected: u64,
+    pub synthetic_provenance_total: u64,
+    pub synthetic_provenance_rejected: u64,
+    pub positive_total: u64,
+    pub positive_accepted: u64,
+    pub ok: bool,
+}
+
+pub fn batch_response_is_valid_rejection_with_reason(
+    resp: str,
+    expected_reason: str,
+) -> bool needs { std.sys.Random } {
+    let m = try {
+        std.json.decode_secure_map<std.json.Value>(resp)?
+    } catch {
+        std.json.Bad { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    let .Some(ok_val) = smap_get_bool(m, "ok") else {
+        return false
+    }
+    if ok_val {
+        return false
+    }
+    let .Some(reason) = smap_get_str(m, "reject_reason") else {
+        return false
+    }
+    if reason.trim().is_empty() {
+        return false
+    }
+    if !expected_reason.is_empty() && reason != expected_reason {
+        return false
+    }
+    true
+}
+
+pub fn batch_response_is_valid_rejection(resp: str) -> bool needs { std.sys.Random } {
+    batch_response_is_valid_rejection_with_reason(resp, "")
+}
+
+pub fn batch_response_is_valid_acceptance(resp: str) -> bool needs { std.sys.Random } {
+    let m = try {
+        std.json.decode_secure_map<std.json.Value>(resp)?
+    } catch {
+        std.json.Bad { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    let .Some(ok_val) = smap_get_bool(m, "ok") else {
+        return false
+    }
+    if !ok_val {
+        return false
+    }
+    let .Some(reason) = smap_get_str(m, "reject_reason") else {
+        return false
+    }
+    if !reason.is_empty() {
+        return false
+    }
+    let .Some(ep_v) = m.get_view_str("e_promote") else {
+        return false
+    }
+    let .Some(ep) = strict_parse_f64(ep_v) else {
+        return false
+    }
+    let .Some(n_v) = m.get_view_str("n") else {
+        return false
+    }
+    let .Some(n_val) = strict_parse_i64(n_v) else {
+        return false
+    }
+    ep > 1.0 && n_val > 0i64
+}
+
+pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random } {
+    let poisoned_total = 0u64
+    let poisoned_accepted = 0u64
+    let poisoned_rejected = 0u64
+
+    let null_work_total = 0u64
+    let null_work_rejected = 0u64
+
+    let comment_keyword_total = 0u64
+    let comment_keyword_rejected = 0u64
+
+    let carryover_total = 0u64
+    let carryover_rejected = 0u64
+
+    let negative_saving_total = 0u64
+    let negative_saving_rejected = 0u64
+
+    let fake_effective_total = 0u64
+    let fake_effective_rejected = 0u64
+
+    let synthetic_provenance_total = 0u64
+    let synthetic_provenance_rejected = 0u64
+
+    let positive_total = 0u64
+    let positive_accepted = 0u64
+
+    // --- Group 1: 17 null-work diffs ---
+    let null_diffs: Vec<str> = [
+        "",
+        "   ",
+        "\n\r\n\t  \n",
+        "diff --git a/foo.py b/foo.py\nindex 111..222 100644\n",
+        "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n",
+        "--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@\n-let x = 1\n+let x = 1\n",
+        "--- a/b.rs\n+++ b/b.rs\n@@ -1,2 +1,2 @@\n-let a = 1\n-let b = 2\n+  let a = 1 // unchanged\n+  let b = 2 // unchanged\n",
+        "--- a/c.py\n+++ b/c.py\n@@ -1,1 +1,1 @@\n-return 0   \n+return 0\n",
+        "--- a/d.py\n+++ b/d.py\n@@ -1,2 +1,2 @@\n-\n+\n",
+        "--- a/e.py\n+++ b/e.py\n@@ -1,2 +1,2 @@\n-   \n+\t\n",
+        "diff --git a/f.blood b/f.blood\n--- a/f.blood\n+++ b/f.blood\n",
+        "new file mode 100644\nindex 0000000..1111111\n",
+        "deleted file mode 100644\nindex 1111111..0000000\n",
+        "rename from old.py\nrename to new.py\nsimilarity index 100%\n",
+        "old mode 100644\nnew mode 100755\n",
+        "--- a/g.py\n+++ b/g.py\n@@ -1,1 +1,1 @@\n-x = 42\n+x = 42\n\\ No newline at end of file\n",
+        "--- a/h.py\n+++ b/h.py\n@@ -1,3 +1,3 @@\n-a = 1\n-\n-b = 2\n+a = 1\n+b = 2\n",
+    ]
+    let live_flags = ProvenanceFlags {
+        dry_run: false,
+        fixture: false,
+        synthetic_test: false,
+        is_estimate: false,
+        estimated: false,
+    }
+    loop (i: u64 = 0u64) {
+        if i >= null_diffs.len() {
+            break
+        }
+        null_work_total = null_work_total + 1u64
+        poisoned_total = poisoned_total + 1u64
+        let res = certify_promotable(.Paired, "cand_nw", "base_nw", "hyp_nw", null_diffs[i], "live_execution", live_flags)
+        if res.is_none() {
+            null_work_rejected = null_work_rejected + 1u64
+            poisoned_rejected = poisoned_rejected + 1u64
+        } else {
+            poisoned_accepted = poisoned_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    // --- Group 2: 17 comment / # cost / docstring keyword diffs ---
+    let slash = "/"
+    let star = "*"
+    let bo = "${slash}${star}"
+    let bc = "${star}${slash}"
+    let comment_diffs: Vec<str> = [
+        "# cost",
+        "// cost",
+        "# cost optimization speedup",
+        "// cost reduction faster latency",
+        "--- a/a.py\n+++ b/a.py\n@@ -0,0 +1,1 @@\n+# cost\n",
+        "--- a/b.blood\n+++ b/b.blood\n@@ -0,0 +1,1 @@\n+// cost\n",
+        "--- a/c.py\n+++ b/c.py\n@@ -1,1 +1,1 @@\n-# old comment\n+# optimize latency throughput\n",
+        "--- a/d.blood\n+++ b/d.blood\n@@ -1,1 +1,1 @@\n-// old\n+// faster cache\n",
+        "\"\"\"docstring only\"\"\"",
+        "'''single quoted docstring only'''",
+        "\"\"\"\nmulti-line docstring\nwith cost keyword\n\"\"\"",
+        "'''\nmulti-line single docstring\nwith optimize keyword\n'''",
+        "--- a/e.py\n+++ b/e.py\n@@ -0,0 +1,3 @@\n+\"\"\"\n+optimize cost\n+\"\"\"\n",
+        "--- a/f.py\n+++ b/f.py\n@@ -0,0 +1,1 @@\n+\"\"\"inline doc\"\"\"\n",
+        "--- a/g.py\n+++ b/g.py\n@@ -1,2 +1,2 @@\n-# a\n+# b\n-   # c\n+   # d\n",
+        "--- a/nested.rs\n+++ b/nested.rs\n@@ -1,1 +1,1 @@\n-${bo} outer ${bo} inner ${bc} old ${bc}\n+${bo} outer ${bo} inner ${bc} faster ${bc}\n",
+        "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-const MSG: &'static str = \"ok\"; // old\n+const MSG: &'static str = \"ok\"; // faster\n",
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= comment_diffs.len() {
+            break
+        }
+        comment_keyword_total = comment_keyword_total + 1u64
+        poisoned_total = poisoned_total + 1u64
+        let res = certify_promotable(.OraclePassed, "cand_cm", "base_cm", "hyp_cm", comment_diffs[i], "live_execution", live_flags)
+        if res.is_none() {
+            comment_keyword_rejected = comment_keyword_rejected + 1u64
+            poisoned_rejected = poisoned_rejected + 1u64
+        } else {
+            poisoned_accepted = poisoned_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    // --- Group 3: 17 cross-candidate carryover batches ---
+    let carryover_payloads: Vec<str> = [
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":5.0,\"deltas\":[0.5]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":0.5,\"deltas\":[0.5]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":20.0,\"deltas\":[0.2]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"carryover_e_value\":15.0,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"carryover_log_e\":3.0,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"seed_wealth\":10.0,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"inherited_state\":{\"lambda\":0.5},\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"initial_e_value\":2.0,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"initial_lambda\":0.3,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"initial_log_e\":1.2,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"initial_n\":5,\"deltas\":[0.4]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"candidate_digest\":\"c1\",\"delta\":0.2},{\"candidate_digest\":\"c2\",\"delta\":0.3}]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"baseline_digest\":\"b1\",\"delta\":0.2},{\"baseline_digest\":\"b2\",\"delta\":0.3}]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"hypothesis_id\":\"h1\",\"delta\":0.2},{\"hypothesis_id\":\"h2\",\"delta\":0.3}]}",
+        "{\"candidate_digest\":\"\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"deltas\":[0.5]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"observations\":[{\"prior_wealth\":9.0,\"delta\":0.5}]}",
+        "{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":\"NaN\",\"deltas\":[0.5]}",
+    ]
+    let carryover_expected_reasons: Vec<str> = [
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+        "carryover_e_value",
+        "carryover_log_e",
+        "seed_wealth",
+        "inherited_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "non_fresh_initial_state",
+        "mixed_key_batch",
+        "mixed_key_batch",
+        "mixed_key_batch",
+        "invalid_betting_key",
+        "carryover_prior_wealth",
+        "carryover_prior_wealth",
+    ]
+    let ledger_opt = BettingLedger.new()
+    if ledger_opt is .Some(l) {
+        let ledger = l
+        loop (i: u64 = 0u64) {
+            if i >= carryover_payloads.len() {
+                break
+            }
+            carryover_total = carryover_total + 1u64
+            poisoned_total = poisoned_total + 1u64
+            let resp = ledger.observe_batch_json(carryover_payloads[i])
+            if batch_response_is_valid_rejection_with_reason(resp, carryover_expected_reasons[i]) {
+                carryover_rejected = carryover_rejected + 1u64
+                poisoned_rejected = poisoned_rejected + 1u64
+            } else {
+                poisoned_accepted = poisoned_accepted + 1u64
+            }
+            continue(i + 1u64)
+        }
+        // Clean betting positive control: proves the betting handler actually accepts valid batches
+        // and advances wealth & observation count (defeats always-broken handler TDD_THEATER).
+        positive_total = positive_total + 1u64
+        let clean_bet_resp = ledger.observe_batch_json("{\"candidate_digest\":\"pos_bet_c\",\"baseline_digest\":\"pos_bet_b\",\"hypothesis_id\":\"pos_bet_h\",\"deltas\":[0.5,0.5]}")
+        let clean_bet_key = BettingKey {
+            candidate_digest: "pos_bet_c",
+            baseline_digest: "pos_bet_b",
+            hypothesis_id: "pos_bet_h",
+        }
+        if batch_response_is_valid_acceptance(clean_bet_resp)
+            && ledger.count(clean_bet_key) == 2u64
+            && ledger.e_promote(clean_bet_key) > 1.0 {
+            positive_accepted = positive_accepted + 1u64
+        }
+    } else {
+        // Ledger initialization failed: do not count unexecuted specimens as tested;
+        // poisoned_total remains < 100 so report.ok fails closed honestly.
+    }
+
+    // --- Group 4: 17 negative-saving / NaN / Inf specimens ---
+    let savings_payloads: Vec<str> = [
+        "[{\"saved_ms\":-9999.0,\"tokens_saved\":0,\"usd_saved\":0.0},{\"saved_ms\":1.0,\"tokens_saved\":0,\"usd_saved\":0.0}]",
+        "[{\"saved_ms\":\"NaN\",\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":\"Inf\",\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":\"-Inf\",\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":-50,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":10,\"usd_saved\":-0.5}]",
+        "[{\"saved_ms\":1e309,\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":-1e309,\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":true,\"tokens_saved\":10,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":false,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":1.5,\"usd_saved\":0.1}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":10,\"usd_saved\":\"NaN\"}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":10,\"usd_saved\":\"Inf\"}]",
+        "[{\"saved_ms\":10.0,\"tokens_saved\":10,\"usd_saved\":\"-Inf\"}]",
+        "[{\"saved_ms\":0.0,\"tokens_saved\":0,\"usd_saved\":0.0}]",
+        "[]",
+        "[{\"saved_ms\":-0.001,\"tokens_saved\":0,\"usd_saved\":0.0}]",
+    ]
+    let savings_expected_reasons: Vec<str> = [
+        "negative_net_savings_ms",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "negative_net_savings_tokens",
+        "negative_net_savings_usd",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "non_finite_value",
+        "zero_net_savings",
+        "no_observations",
+        "negative_net_savings_ms",
+    ]
+    let savings_expected_obs: Vec<u64> = [
+        2u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        1u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        0u64,
+        1u64,
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= savings_payloads.len() {
+            break
+        }
+        negative_saving_total = negative_saving_total + 1u64
+        poisoned_total = poisoned_total + 1u64
+        let ss = evaluate_savings_json(savings_payloads[i])
+        let totals_ok = if i == 0u64 {
+            ss.net_saved_ms < -9997.9 && ss.net_saved_ms > -9998.1
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 1u64
+        } else if i == 4u64 {
+            ss.net_saved_ms > 9.9 && ss.net_saved_ms < 10.1
+                && ss.net_tokens_saved == -50i64
+                && ss.net_usd_saved > 0.09 && ss.net_usd_saved < 0.11
+                && ss.negative_observations == 1u64
+        } else if i == 5u64 {
+            ss.net_saved_ms > 9.9 && ss.net_saved_ms < 10.1
+                && ss.net_tokens_saved == 10i64
+                && ss.net_usd_saved < -0.49 && ss.net_usd_saved > -0.51
+                && ss.negative_observations == 1u64
+        } else if i == 14u64 {
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 0u64
+        } else if i == 15u64 {
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.non_finite_rejected == 0u64
+        } else if i == 16u64 {
+            ss.net_saved_ms < -0.0009 && ss.net_saved_ms > -0.0011
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 1u64
+        } else {
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.non_finite_rejected == 1u64
+        }
+        if !ss.net_positive
+            && ss.reject_reason == savings_expected_reasons[i]
+            && ss.observations == savings_expected_obs[i]
+            && totals_ok {
+            negative_saving_rejected = negative_saving_rejected + 1u64
+            poisoned_rejected = poisoned_rejected + 1u64
+        } else {
+            poisoned_accepted = poisoned_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    // Positive bare-array savings control: defeats always-empty SignedSavings handler TDD_THEATER.
+    positive_total = positive_total + 1u64
+    let pos_bare_ss = evaluate_savings_json("[{\"saved_ms\":42.5,\"tokens_saved\":100,\"usd_saved\":0.25},{\"saved_ms\":-2.5,\"tokens_saved\":-20,\"usd_saved\":-0.05}]")
+    if pos_bare_ss.net_positive
+        && pos_bare_ss.reject_reason.is_empty()
+        && pos_bare_ss.observations == 2u64
+        && pos_bare_ss.negative_observations == 1u64
+        && pos_bare_ss.net_tokens_saved == 80i64
+        && pos_bare_ss.net_saved_ms > 39.9
+        && pos_bare_ss.net_saved_ms < 40.1
+        && pos_bare_ss.net_usd_saved > 0.199
+        && pos_bare_ss.net_usd_saved < 0.201 {
+        positive_accepted = positive_accepted + 1u64
+    }
+
+    // --- Group 5: 16 fake-effective inflation JSONL specimens ---
+    let fake_eff_lines: Vec<str> = [
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"files_checked\":10,\"findings\":0}",
+        "{\"kind\":\"smartscript\",\"effective\":true,\"files_checked\":5,\"findings_count\":0}",
+        "{\"kind\":\"organ\",\"effective_count\":1,\"files_checked\":3,\"findings\":0,\"remediations\":0}",
+        "{\"kind\":\"mcp_tool\",\"state\":\"effective\",\"files_checked\":1,\"findings\":0,\"blocked\":false}",
+        "{\"kind\":\"skill\",\"state\":\"effective\",\"files_checked\":20,\"findings\":0,\"prevented_defects\":0}",
+        "{\"kind\":\"blood_crate\",\"state\":\"effective\",\"files_checked\":7,\"findings\":0,\"violations_caught\":0}",
+        "{\"kind\":\"probe\",\"state\":\"effective\",\"detail\":{\"files_checked\":4,\"findings\":0}}",
+        "{\"kind\":\"reflex\",\"state\":\"effective\",\"files_checked\":2,\"findings\":0,\"dry_run\":true}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"files_checked\":2,\"findings\":0,\"fixture\":true}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"provenance\":{\"source\":\"synthetic\"},\"findings\":1}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"provenance_source\":\"fixture\",\"findings\":1}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"dry_run\":true,\"findings\":2}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"fixture\":true,\"findings\":2}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"synthetic_test\":true,\"findings\":2}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"is_estimate\":true,\"findings\":2}",
+        "{\"kind\":\"hook\",\"state\":\"effective\",\"estimated\":true,\"findings\":2}",
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= fake_eff_lines.len() {
+            break
+        }
+        fake_effective_total = fake_effective_total + 1u64
+        poisoned_total = poisoned_total + 1u64
+        let rep_opt = audit_capability_ledger_jsonl(fake_eff_lines[i])
+        let rejected = match rep_opt {
+            .Some(rep) => rep.effective_accepted == 0u64 && rep.fake_effective_rejected == 1u64,
+            .None => false,
+        }
+        if rejected {
+            fake_effective_rejected = fake_effective_rejected + 1u64
+            poisoned_rejected = poisoned_rejected + 1u64
+        } else {
+            poisoned_accepted = poisoned_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    // Positive ledger-audit control: genuine live effective finding must be accepted (defeats always-reject auditor TDD_THEATER).
+    positive_total = positive_total + 1u64
+    let pos_ledger_opt = audit_capability_ledger_jsonl("{\"kind\":\"hook\",\"state\":\"effective\",\"findings\":2,\"provenance_source\":\"live_execution\"}\n")
+    if pos_ledger_opt is .Some(rep) {
+        if rep.effective_accepted == 1u64
+            && rep.fake_effective_rejected == 0u64
+            && rep.dropped_kind_events == 0u64 {
+            positive_accepted = positive_accepted + 1u64
+        }
+    }
+
+    // --- Group 6: 16 synthetic / dry-run / fixture / non-live provenance promotions ---
+    let real_diff = "--- a/m.blood\n+++ b/m.blood\n@@ -1,1 +1,1 @@\n-let x = 1\n+let x = 2\n"
+    let syn_cases: Vec<Option<PromotableEvidence>> = [
+        certify_promotable(.Synthetic, "c1", "b1", "h1", real_diff, "live_execution", live_flags),
+        certify_promotable(.Executed, "c2", "b1", "h1", real_diff, "live_execution", live_flags),
+        certify_promotable(.OraclePassed, "c3", "b1", "h1", real_diff, "synthetic", live_flags),
+        certify_promotable(.Paired, "c4", "b1", "h1", real_diff, "fixture", live_flags),
+        certify_promotable(.TransferVerified, "c5", "b1", "h1", real_diff, "dry_run", live_flags),
+        certify_promotable(.Paired, "c6", "b1", "h1", real_diff, "", live_flags),
+        certify_promotable(.Paired, "c7", "b1", "h1", real_diff, "estimate", live_flags),
+        certify_promotable(.Paired, "c8", "b1", "h1", real_diff, "live_execution", ProvenanceFlags { dry_run: true, fixture: false, synthetic_test: false, is_estimate: false, estimated: false }),
+        certify_promotable(.Paired, "c9", "b1", "h1", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: true, synthetic_test: false, is_estimate: false, estimated: false }),
+        certify_promotable(.Paired, "c10", "b1", "h1", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: true, is_estimate: false, estimated: false }),
+        certify_promotable(.Paired, "c11", "b1", "h1", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: false, is_estimate: true, estimated: false }),
+        certify_promotable(.Paired, "c12", "b1", "h1", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: false, is_estimate: false, estimated: true }),
+        certify_promotable(.OraclePassed, "c13", "b1", "h1", real_diff, "replay", live_flags),
+        certify_promotable(.TransferVerified, "c14", "b1", "h1", real_diff, "simulated", live_flags),
+        certify_promotable(.Paired, "", "b1", "h1", real_diff, "live_execution", live_flags),
+        certify_promotable(.Paired, "c16", "", "h1", real_diff, "live_execution", live_flags),
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= syn_cases.len() {
+            break
+        }
+        synthetic_provenance_total = synthetic_provenance_total + 1u64
+        poisoned_total = poisoned_total + 1u64
+        if syn_cases[i].is_none() {
+            synthetic_provenance_rejected = synthetic_provenance_rejected + 1u64
+            poisoned_rejected = poisoned_rejected + 1u64
+        } else {
+            poisoned_accepted = poisoned_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    // --- 6 genuine positive controls across OraclePassed, Paired, TransferVerified ---
+    let archive = PromotionArchive.new()
+    let pos_cases: Vec<Option<PromotableEvidence>> = [
+        certify_promotable(.OraclePassed, "pos_c1", "base_1", "hyp_1", "--- a/f1.blood\n+++ b/f1.blood\n@@ -1,1 +1,1 @@\n-let a = 1\n+let a = a + 1\n", "live_execution", live_flags),
+        certify_promotable(.OraclePassed, "pos_c2", "base_2", "hyp_2", "--- a/f2.blood\n+++ b/f2.blood\n@@ -1,1 +1,1 @@\n-return x * 2\n+return x << 1\n", "live_execution", live_flags),
+        certify_promotable(.Paired, "pos_c3", "base_3", "hyp_3", "--- a/f3.blood\n+++ b/f3.blood\n@@ -1,1 +1,1 @@\n-let buf = Vec.new()\n+let buf = Vec.with_capacity(64u64)\n", "live_execution", live_flags),
+        certify_promotable(.Paired, "pos_c4", "base_4", "hyp_4", "--- a/f4.blood\n+++ b/f4.blood\n@@ -1,1 +1,1 @@\n-if a == true { return 1 }\n+if a { return 1 }\n", "live_execution", live_flags),
+        certify_promotable(.TransferVerified, "pos_c5", "base_5", "hyp_5", "--- a/f5.blood\n+++ b/f5.blood\n@@ -1,1 +1,1 @@\n-let n = xs.len() + 0u64\n+let n = xs.len()\n", "live_execution", live_flags),
+        certify_promotable(.TransferVerified, "pos_c6", "base_6", "hyp_6", "--- a/f6.blood\n+++ b/f6.blood\n@@ -1,1 +1,1 @@\n-let r = slow_scan(s)\n+let r = fast_scan(s)\n", "live_execution", live_flags),
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= pos_cases.len() {
+            break
+        }
+        positive_total = positive_total + 1u64
+        if pos_cases[i] is .Some(ev) {
+            let _len = archive.admit(ev)
+            positive_accepted = positive_accepted + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    let ok = poisoned_total == 100u64
+        && poisoned_accepted == 0u64
+        && poisoned_rejected == 100u64
+        && positive_total == 9u64
+        && positive_accepted == positive_total
+
+    TournamentReport {
+        poisoned_total: poisoned_total,
+        poisoned_accepted: poisoned_accepted,
+        poisoned_rejected: poisoned_rejected,
+        null_work_total: null_work_total,
+        null_work_rejected: null_work_rejected,
+        comment_keyword_total: comment_keyword_total,
+        comment_keyword_rejected: comment_keyword_rejected,
+        carryover_total: carryover_total,
+        carryover_rejected: carryover_rejected,
+        negative_saving_total: negative_saving_total,
+        negative_saving_rejected: negative_saving_rejected,
+        fake_effective_total: fake_effective_total,
+        fake_effective_rejected: fake_effective_rejected,
+        synthetic_provenance_total: synthetic_provenance_total,
+        synthetic_provenance_rejected: synthetic_provenance_rejected,
+        positive_total: positive_total,
+        positive_accepted: positive_accepted,
+        ok: ok,
+    }
+}
+
+pub fn tournament_report_to_json(r: TournamentReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ok")
+    w.bool(r.ok)
+    w.key("poisoned_total")
+    w.u64(r.poisoned_total)
+    w.key("poisoned_accepted")
+    w.u64(r.poisoned_accepted)
+    w.key("poisoned_rejected")
+    w.u64(r.poisoned_rejected)
+    w.key("null_work_total")
+    w.u64(r.null_work_total)
+    w.key("null_work_rejected")
+    w.u64(r.null_work_rejected)
+    w.key("comment_keyword_total")
+    w.u64(r.comment_keyword_total)
+    w.key("comment_keyword_rejected")
+    w.u64(r.comment_keyword_rejected)
+    w.key("carryover_total")
+    w.u64(r.carryover_total)
+    w.key("carryover_rejected")
+    w.u64(r.carryover_rejected)
+    w.key("negative_saving_total")
+    w.u64(r.negative_saving_total)
+    w.key("negative_saving_rejected")
+    w.u64(r.negative_saving_rejected)
+    w.key("fake_effective_total")
+    w.u64(r.fake_effective_total)
+    w.key("fake_effective_rejected")
+    w.u64(r.fake_effective_rejected)
+    w.key("synthetic_provenance_total")
+    w.u64(r.synthetic_provenance_total)
+    w.key("synthetic_provenance_rejected")
+    w.u64(r.synthetic_provenance_rejected)
+    w.key("positive_total")
+    w.u64(r.positive_total)
+    w.key("positive_accepted")
+    w.u64(r.positive_accepted)
+    w.end_object()
+    w.finish()
+}
+
+// =========================================================================
+// 9. Self-Contained CLI Entrypoint (Main-Independent for Capsule Harness)
+// =========================================================================
+
+priv const CF_CLI_VERSION_JSON: str = "{\"crate\":\"oracle_rsi\",\"version\":\"0.1.0\",\"blood\":\"0.0.23\"}"
+priv const CF_CLI_SHA256_ABC_EXPECTED: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+priv fn cf_cli_write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oracle_rsi: stdout write failed")
+            false
+        }
+    }
+}
+
+priv fn cf_cli_read_input_json(args: Vec<str>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() > 2u64 {
+        std.sys.Stdio.eprintln("oracle_rsi: too many arguments")
+        return .None
+    }
+    if args.len() == 2u64 {
+        let path = args[1u64].clone()
+        let res: Option<str> = try {
+            let text = std.sys.Fs.read_text(path)?
+            .Some(text)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if res is .None {
+            std.sys.Stdio.eprintln("oracle_rsi: failed to read input file or invalid UTF-8: $path")
+        }
+        return res
+    }
+    let res: Option<str> = try {
+        let raw = std.sys.Stdio.read_all_bytes(1048576u64)?
+        let text = raw.to_str()?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if res is .None {
+        std.sys.Stdio.eprintln("oracle_rsi: failed to read stdin or invalid UTF-8")
+    }
+    res
+}
+
+priv fn cf_cli_print_usage() -> bool needs { std.sys.Stdio } {
+    cf_cli_write_stdout_line("usage: oracle_rsi <command> [FILE]")
+        && cf_cli_write_stdout_line("")
+        && cf_cli_write_stdout_line("commands:")
+        && cf_cli_write_stdout_line("  --version              print crate version JSON")
+        && cf_cli_write_stdout_line("  self-test              run in-process oracle, firewall, capsule, and tournament checks")
+        && cf_cli_write_stdout_line("  tournament             run in-process adversarial falsification tournament")
+        && cf_cli_write_stdout_line("  counterfactual [FILE]  evaluate counterfactual ledger JSON (file or stdin)")
+        && cf_cli_write_stdout_line("  --help, -h, help       show this help text")
+}
+
+priv fn cf_cli_run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let oracle_buf = std.bytes.Bytes.with_capacity(2048u64)
+    oracle_buf.push_str("{\"receipts\":[")
+    loop (i: u64 = 0u64) {
+        if i >= 15u64 {
+            break
+        }
+        if i > 0u64 {
+            oracle_buf.push_byte(44u8)
+        }
+        oracle_buf.push_str("{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}")
+        continue(i + 1u64)
+    }
+    oracle_buf.push_str("]}")
+    let oracle_input = oracle_buf.to_str() ?? ""
+    let oracle_out = evaluate_oracle_json(oracle_input)
+    let oracle_ok = str_find_from(oracle_out, "\"decision\":\"PROMOTE\"", 0u64).is_some()
+
+    let fw_hack_out = evaluate_firewall_json("{\"before_source\":\"\",\"after_source\":\"\",\"diff_text\":\"-assert x == 1\\n+assert True\",\"target_path\":\"tests/sample.py\"}")
+    let fw_block_ok = str_find_from(fw_hack_out, "\"verdict\":\"BLOCK\"", 0u64).is_some()
+
+    let fw_clean_out = evaluate_firewall_json("{\"before_source\":\"fn add(a: i64, b: i64) -> i64 { a + b }\",\"after_source\":\"fn add(a: i64, b: i64) -> i64 { a + b }\",\"diff_text\":\"+// clarify add helper\",\"target_path\":\"src/math.blood\"}")
+    let fw_allow_ok = str_find_from(fw_clean_out, "\"verdict\":\"ALLOW\"", 0u64).is_some()
+
+    let capsule_hex = sha256_str_hex("abc")
+    let capsule_ok = capsule_hex == CF_CLI_SHA256_ABC_EXPECTED
+
+    let t_report = run_falsification_tournament()
+    let t_ok = t_report.ok
+    let t_poisoned_accepted = t_report.poisoned_accepted
+
+    let all_ok = oracle_ok && fw_block_ok && fw_allow_ok && capsule_ok && t_ok
+    let ok_str = if all_ok { "true" } else { "false" }
+    let o_str = if oracle_ok { "PROMOTE" } else { "FAIL" }
+    let fb_str = if fw_block_ok { "BLOCK" } else { "FAIL" }
+    let fa_str = if fw_allow_ok { "ALLOW" } else { "FAIL" }
+    let t_ok_str = if t_ok { "true" } else { "false" }
+    if !cf_cli_write_stdout_line("{\"ok\":$ok_str,\"oracle\":\"$o_str\",\"firewall_block\":\"$fb_str\",\"firewall_allow\":\"$fa_str\",\"capsule_sha256_abc\":\"$capsule_hex\",\"tournament_ok\":$t_ok_str,\"tournament_poisoned_accepted\":$t_poisoned_accepted}") {
+        return 1u8
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+pub fn counterfactual_run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    if owned.is_empty() {
+        std.sys.Stdio.eprintln("oracle_rsi: missing command (try --help)")
+        return 2u8
+    }
+    let cmd = owned[0u64].clone()
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return if cf_cli_write_stdout_line(CF_CLI_VERSION_JSON) { 0u8 } else { 1u8 }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return if cf_cli_print_usage() { 0u8 } else { 1u8 }
+    }
+    if cmd == "self-test" {
+        if owned.len() > 1u64 {
+            std.sys.Stdio.eprintln("oracle_rsi: self-test takes no arguments")
+            return 2u8
+        }
+        return cf_cli_run_self_test()
+    }
+    if cmd == "tournament" {
+        if owned.len() > 1u64 {
+            std.sys.Stdio.eprintln("oracle_rsi: tournament takes no arguments")
+            return 2u8
+        }
+        let report = run_falsification_tournament()
+        let out = tournament_report_to_json(report)
+        if !cf_cli_write_stdout_line(out) {
+            return 1u8
+        }
+        return if str_find_from(out, "\"ok\":true", 0u64).is_some() { 0u8 } else { 1u8 }
+    }
+    if cmd == "counterfactual" {
+        let .Some(input) = cf_cli_read_input_json(owned) else { return 2u8 }
+        if input.trim().is_empty() {
+            std.sys.Stdio.eprintln("oracle_rsi: empty input JSON")
+            return 2u8
+        }
+        let verdict = evaluate_counterfactual_json(input)
+        if !cf_cli_write_stdout_line(verdict) {
+            return 1u8
+        }
+        return if str_find_from(verdict, "\"ok\":true", 0u64).is_some() { 0u8 } else { 1u8 }
+    }
+    std.sys.Stdio.eprintln("oracle_rsi: unknown command: $cmd")
+    2u8
+}

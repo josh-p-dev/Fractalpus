@@ -1,0 +1,586 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// 5. Retry Policy, Receipt Serialization & JSONL Append
+// ============================================================================
+
+pub fn is_retryable_status(status_code: u16) -> bool {
+    status_code == 429u16
+        || status_code == 500u16
+        || status_code == 502u16
+        || status_code == 503u16
+        || status_code == 504u16
+        || status_code == 529u16
+}
+
+pub fn backoff_delay_ms(attempt_index: u64) -> u64 {
+    let shift = if attempt_index > 4u64 { 4u64 } else { attempt_index }
+    let mult = 1u64 << shift
+    let ms = 200u64 * mult
+    if ms > 2000u64 { 2000u64 } else { ms }
+}
+
+pub fn jev_receipt_to_json_val(
+    r: JevReceipt,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("schema_version", bus_comms.envelope.JsonVal.Str(r.schema_version.clone()))
+    m.insert("provider", bus_comms.envelope.JsonVal.Str(r.provider.clone()))
+    m.insert("hosted", bus_comms.envelope.JsonVal.Bool(r.hosted))
+    m.insert("requested_model", bus_comms.envelope.JsonVal.Str(r.requested_model.clone()))
+    m.insert("answered_model", bus_comms.envelope.JsonVal.Str(r.answered_model.clone()))
+    m.insert("endpoint_url", bus_comms.envelope.JsonVal.Str(r.endpoint_url.clone()))
+    m.insert("status", bus_comms.envelope.JsonVal.Str(r.status.clone()))
+    m.insert("latency_ms", bus_comms.envelope.JsonVal.Int(r.latency_ms.to_i64()))
+    m.insert("attempts", bus_comms.envelope.JsonVal.Int(r.attempts.to_i64()))
+    m.insert("input_tokens", bus_comms.envelope.JsonVal.Int(r.input_tokens.to_i64()))
+    m.insert("output_tokens", bus_comms.envelope.JsonVal.Int(r.output_tokens.to_i64()))
+    m.insert("cost_usd_est", bus_comms.envelope.JsonVal.Float(r.cost_usd_est))
+    m.insert("pricing_basis", bus_comms.envelope.JsonVal.Str(r.pricing_basis.clone()))
+    m.insert("error_summary", bus_comms.envelope.JsonVal.Str(r.error_summary.clone()))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+pub fn jev_receipt_to_json(r: JevReceipt) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let v = jev_receipt_to_json_val(r)?
+    bus_comms.envelope.to_canonical_json(v)
+}
+
+pub fn append_jev_receipt(
+    ops_dir: str,
+    receipt: JevReceipt,
+) needs { std.sys.Fs, std.sys.Random } fails { JevError } {
+    let base_dir = if ops_dir.trim().is_empty() { ".ops" } else { ops_dir.trim() }
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        e => fail JevError.Io { message: "failed to create ops dir: ${e.path}" }
+    }
+    let ledger_path = std.path.join(base_dir, "jev_receipts.jsonl")
+    let line_json = jev_receipt_to_json(receipt) catch {
+        _ => fail JevError.Io { message: "failed to serialize jev receipt" }
+    }
+    let line = std.bytes.Bytes.with_capacity(line_json.len() + 1u64)
+    line.push_str(line_json)
+    line.push_byte(10u8)
+
+    let fd = std.sys.Fs.open(ledger_path, std.sys.OpenHow.Append) catch {
+        e => fail JevError.Io { message: "failed to open receipt ledger: ${e.path}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line.view_of())
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        fail JevError.Io { message: "failed to append receipt ledger: ${e.path}" }
+    }
+    if close_res is .Err(e) {
+        fail JevError.Io { message: "failed to close receipt ledger: ${e.path}" }
+    }
+}
+
+// ============================================================================
+// 6. Hosted jev-1.16.0 System-1 Client (Strict SecureMap Hygiene + Validation)
+// ============================================================================
+
+priv fn check_depth_and_finiteness(
+    val: bus_comms.envelope.JsonVal,
+    depth: u64,
+    is_response: bool,
+) fails { JevError } {
+    if depth > MAX_JSON_DEPTH {
+        if is_response {
+            fail JevError.Parse { message: "hosted jev response nesting depth exceeds 64" }
+        }
+        fail JevError.Config { message: "jev request nesting depth exceeds 64" }
+    }
+    match val {
+        bus_comms.envelope.JsonVal.Float(f) => {
+            if !is_finite_f64(f) {
+                if is_response {
+                    fail JevError.Parse { message: "hosted jev response contains non-finite number" }
+                }
+                fail JevError.Config { message: "jev request contains non-finite number" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            for item in xs {
+                check_depth_and_finiteness(item, depth + 1u64, is_response)?
+            }
+        },
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let keys = m.keys()
+            for k in keys {
+                if m.get_view_str(k) is .Some(v) {
+                    check_depth_and_finiteness(v, depth + 1u64, is_response)?
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_prob_f64(val: bus_comms.envelope.JsonVal, label: str) -> f64 fails { JevError } {
+    match val {
+        bus_comms.envelope.JsonVal.Int(n) => {
+            if n < 0i64 || n > 1i64 {
+                fail JevError.Parse { message: "$label must be within [0.0, 1.0]" }
+            }
+            n.to_f64()
+        },
+        bus_comms.envelope.JsonVal.Float(f) => {
+            if !is_finite_f64(f) {
+                fail JevError.Parse { message: "$label must be finite" }
+            }
+            if f < 0.0 || f > 1.0 {
+                fail JevError.Parse { message: "$label must be within [0.0, 1.0]" }
+            }
+            f
+        },
+        _ => fail JevError.Parse { message: "$label must be a finite numeric value in [0.0, 1.0]" },
+    }
+}
+
+priv fn validate_box_mapping(
+    bobj: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    label: str,
+) fails { JevError } {
+    let .Some(top_v) = bobj.get_view_str("top") else {
+        fail JevError.Parse { message: "$label missing required key: top" }
+    }
+    let .Some(left_v) = bobj.get_view_str("left") else {
+        fail JevError.Parse { message: "$label missing required key: left" }
+    }
+    let .Some(bottom_v) = bobj.get_view_str("bottom") else {
+        fail JevError.Parse { message: "$label missing required key: bottom" }
+    }
+    let .Some(right_v) = bobj.get_view_str("right") else {
+        fail JevError.Parse { message: "$label missing required key: right" }
+    }
+    let top = extract_prob_f64(top_v, "$label.top")?
+    let left = extract_prob_f64(left_v, "$label.left")?
+    let bottom = extract_prob_f64(bottom_v, "$label.bottom")?
+    let right = extract_prob_f64(right_v, "$label.right")?
+    if top > bottom {
+        fail JevError.Parse { message: "$label.top must be <= $label.bottom" }
+    }
+    if left > right {
+        fail JevError.Parse { message: "$label.left must be <= $label.right" }
+    }
+    if bobj.get_view_str("confidence") is .Some(cv) {
+        let _ = extract_prob_f64(cv, "$label.confidence")?
+    }
+}
+
+priv fn validate_answers_node(node: bus_comms.envelope.JsonVal) fails { JevError } {
+    match node {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let has_box_keys = m.contains("top") && m.contains("left") && m.contains("bottom") && m.contains("right")
+            if has_box_keys {
+                validate_box_mapping(m, "box")?
+            }
+            if m.contains("box") {
+                if m.get_view_str("confidence") is .Some(cv) {
+                    let _ = extract_prob_f64(cv, "box.confidence")?
+                }
+            }
+            let keys = m.keys()
+            for k in keys {
+                let .Some(v) = m.get_view_str(k) else {
+                    continue
+                }
+                if k == "noul" || k == "probability" || k == "score" {
+                    let _ = extract_prob_f64(v, k)?
+                } else if k == "probabilities" || k == "scores" {
+                    match v {
+                        bus_comms.envelope.JsonVal.Obj(pm) => {
+                            let pkeys = pm.keys()
+                            for pk in pkeys {
+                                if pm.get_view_str(pk) is .Some(pv) {
+                                    let _ = extract_prob_f64(pv, "$k[$pk]")?
+                                }
+                            }
+                        },
+                        bus_comms.envelope.JsonVal.Arr(pa) => {
+                            for idx in 0u64..pa.len() {
+                                let _ = extract_prob_f64(pa[idx], "$k[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "$k must be an object or array of probabilities" },
+                    }
+                } else if k == "box" {
+                    match v {
+                        bus_comms.envelope.JsonVal.Obj(bo) => validate_box_mapping(bo, "box")?,
+                        bus_comms.envelope.JsonVal.Arr(ba) => {
+                            if ba.len() != 4u64 {
+                                fail JevError.Parse { message: "box array must contain 4 coordinates" }
+                            }
+                            for idx in 0u64..4u64 {
+                                let _ = extract_prob_f64(ba[idx], "box[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "box must be a mapping or 4-element array" },
+                    }
+                } else {
+                    validate_answers_node(v)?
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            for item in xs {
+                validate_answers_node(item)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_token_u64(obj: std.SecureMap<str, bus_comms.envelope.JsonVal>, key: str) -> u64 {
+    match bus_comms.envelope.json_get_opt_i64(obj, key) {
+        .Some(n) => {
+            if n > 0i64 { n.to_u64() } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+pub struct QuestionSpec {
+    pub qid: str,
+    pub qtype: str,
+    pub choice_keys: Vec<str>,
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_choice_probabilities(
+    v: bus_comms.envelope.JsonVal,
+    qid: str,
+    choice_keys: Vec<str>,
+) fails { JevError } {
+    match v {
+        bus_comms.envelope.JsonVal.Obj(pm) => {
+            if pm.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities must not be empty" }
+            }
+            let pkeys = pm.keys()
+            for pk in pkeys {
+                if !choice_keys.is_empty() && !vec_contains_str(choice_keys, pk) {
+                    fail JevError.Parse { message: "hosted jev response choice '$qid' contains unexpected option: $pk" }
+                }
+                let .Some(pv) = pm.get_view_str(pk) else {
+                    continue
+                }
+                let _ = extract_prob_f64(pv, "probabilities[$pk]")?
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(pa) => {
+            if pa.is_empty() {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities array must not be empty" }
+            }
+            if !choice_keys.is_empty() && pa.len() != choice_keys.len() {
+                fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities length mismatch" }
+            }
+            for idx in 0u64..pa.len() {
+                let _ = extract_prob_f64(pa[idx], "probabilities[${std.text.show(idx)}]")?
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response choice '$qid' probabilities must be an object or array" },
+    }
+}
+
+priv fn validate_has_non_id_field(
+    m: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    qid: str,
+) fails { JevError } {
+    let keys = m.keys()
+    let has_payload = for k in keys {
+        if k != "id" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_payload {
+        fail JevError.Parse { message: "hosted jev response answer for '$qid' must contain an answer value, not only 'id'" }
+    }
+}
+
+priv fn validate_answer_entry_for_spec(
+    val: bus_comms.envelope.JsonVal,
+    spec: QuestionSpec,
+) fails { JevError } {
+    let qid = spec.qid
+    let qtype = spec.qtype
+    match val {
+        bus_comms.envelope.JsonVal.Null => {
+            fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be null" }
+        },
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            if m.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be an empty object" }
+            }
+            validate_has_non_id_field(m, qid)?
+            if qtype == "noul" {
+                let .Some(nv) = m.get_view_str("noul") else {
+                    fail JevError.Parse { message: "hosted jev response noul answer for '$qid' missing required key: noul" }
+                }
+                let _ = extract_prob_f64(nv, "noul")?
+            } else if qtype == "choice" {
+                let has_probs = m.get_view_str("probabilities") is .Some(_)
+                let has_choice = m.get_view_str("choice") is .Some(_)
+                if !has_probs && !has_choice {
+                    fail JevError.Parse { message: "hosted jev response choice answer for '$qid' missing required key: probabilities or choice" }
+                }
+                if m.get_view_str("probabilities") is .Some(pv) {
+                    validate_choice_probabilities(pv, qid, spec.choice_keys)?
+                }
+                if m.get_view_str("choice") is .Some(cv) {
+                    match cv {
+                        bus_comms.envelope.JsonVal.Str(cs) => {
+                            let trimmed = cs.trim()
+                            if trimmed.is_empty() {
+                                fail JevError.Parse { message: "hosted jev response choice '$qid' value must not be empty" }
+                            }
+                            if !spec.choice_keys.is_empty() && !vec_contains_str(spec.choice_keys, trimmed) {
+                                fail JevError.Parse { message: "hosted jev response choice '$qid' selected unknown option: $trimmed" }
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "hosted jev response choice '$qid' value must be a string" },
+                    }
+                }
+                if m.get_view_str("probability") is .Some(prob_v) {
+                    let _ = extract_prob_f64(prob_v, "probability")?
+                }
+            } else if qtype == "score" {
+                let has_score = m.get_view_str("score") is .Some(_)
+                let has_scores = m.get_view_str("scores") is .Some(_)
+                if !has_score && !has_scores {
+                    fail JevError.Parse { message: "hosted jev response score answer for '$qid' missing required key: score or scores" }
+                }
+                if m.get_view_str("score") is .Some(sv) {
+                    let _ = extract_prob_f64(sv, "score")?
+                }
+                if m.get_view_str("scores") is .Some(ssv) {
+                    match ssv {
+                        bus_comms.envelope.JsonVal.Obj(sm) => {
+                            if sm.len() == 0u64 {
+                                fail JevError.Parse { message: "hosted jev response score '$qid' scores object must not be empty" }
+                            }
+                            let skeys = sm.keys()
+                            for sk in skeys {
+                                if sm.get_view_str(sk) is .Some(spv) {
+                                    let _ = extract_prob_f64(spv, "scores[$sk]")?
+                                }
+                            }
+                        },
+                        bus_comms.envelope.JsonVal.Arr(sa) => {
+                            if sa.is_empty() {
+                                fail JevError.Parse { message: "hosted jev response score '$qid' scores array must not be empty" }
+                            }
+                            for idx in 0u64..sa.len() {
+                                let _ = extract_prob_f64(sa[idx], "scores[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "hosted jev response score '$qid' scores must be an object or array" },
+                    }
+                }
+            } else if qtype == "box" {
+                if m.get_view_str("box") is .Some(bv) {
+                    match bv {
+                        bus_comms.envelope.JsonVal.Obj(bo) => validate_box_mapping(bo, "box")?,
+                        bus_comms.envelope.JsonVal.Arr(ba) => {
+                            if ba.len() != 4u64 {
+                                fail JevError.Parse { message: "box array must contain 4 coordinates" }
+                            }
+                            for idx in 0u64..4u64 {
+                                let _ = extract_prob_f64(ba[idx], "box[${std.text.show(idx)}]")?
+                            }
+                        },
+                        _ => fail JevError.Parse { message: "box must be a mapping or 4-element array" },
+                    }
+                } else if m.contains("top") && m.contains("left") && m.contains("bottom") && m.contains("right") {
+                    validate_box_mapping(m, "box")?
+                } else {
+                    fail JevError.Parse { message: "hosted jev response box answer for '$qid' missing required box coordinates" }
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(xs) => {
+            if xs.is_empty() {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be an empty array" }
+            }
+            if qtype == "noul" || qtype == "choice" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Str(s) => {
+            if s.trim().is_empty() {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' must not be empty" }
+            }
+            if qtype == "noul" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must not be a string" }
+            }
+            if qtype == "choice" {
+                let trimmed = s.trim()
+                if !spec.choice_keys.is_empty() && !vec_contains_str(spec.choice_keys, trimmed) {
+                    fail JevError.Parse { message: "hosted jev response choice '$qid' selected unknown option: $trimmed" }
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Int(_) => {
+            if qtype == "noul" || qtype == "score" {
+                let _ = extract_prob_f64(val, qtype)?
+            } else if qtype == "choice" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Float(_) => {
+            if qtype == "noul" || qtype == "score" {
+                let _ = extract_prob_f64(val, qtype)?
+            } else if qtype == "choice" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must be an object" }
+            }
+        },
+        bus_comms.envelope.JsonVal.Bool(_) => {
+            if qtype == "noul" || qtype == "choice" || qtype == "score" || qtype == "box" {
+                fail JevError.Parse { message: "hosted jev response answer for '$qid' ($qtype) must not be a boolean" }
+            }
+        },
+    }
+}
+
+priv fn validate_requested_questions_present(
+    answers_val: bus_comms.envelope.JsonVal,
+    expected_questions: Vec<QuestionSpec>,
+) fails { JevError } {
+    match answers_val {
+        bus_comms.envelope.JsonVal.Obj(am) => {
+            if am.len() == 0u64 {
+                fail JevError.Parse { message: "hosted jev response 'answers' object must not be empty" }
+            }
+            for spec in expected_questions {
+                let .Some(entry) = am.get_view_str(spec.qid) else {
+                    fail JevError.Parse { message: "hosted jev response 'answers' missing requested question id: ${spec.qid}" }
+                }
+                validate_answer_entry_for_spec(entry, spec)?
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(aa) => {
+            if aa.is_empty() {
+                fail JevError.Parse { message: "hosted jev response 'answers' array must not be empty" }
+            }
+            for item in aa {
+                if item is bus_comms.envelope.JsonVal.Obj(im) {
+                    let item_id = bus_comms.envelope.json_get_str(im, "id")
+                    validate_has_non_id_field(im, item_id)?
+                }
+            }
+            for spec in expected_questions {
+                let found = for item in aa {
+                    if item is bus_comms.envelope.JsonVal.Obj(im) {
+                        if bus_comms.envelope.json_get_str(im, "id") == spec.qid {
+                            validate_answer_entry_for_spec(item, spec)?
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    fail JevError.Parse { message: "hosted jev response 'answers' missing requested question id: ${spec.qid}" }
+                }
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response 'answers' must be an object or array" },
+    }
+}
+
+priv fn validate_answers_container(answers_val: bus_comms.envelope.JsonVal) fails { JevError } {
+    match answers_val {
+        bus_comms.envelope.JsonVal.Obj(am) => {
+            let keys = am.keys()
+            for qid in keys {
+                if am.get_view_str(qid) is .Some(entry) {
+                    validate_answers_node(entry)?
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(aa) => {
+            for item in aa {
+                validate_answers_node(item)?
+            }
+        },
+        _ => fail JevError.Parse { message: "hosted jev response 'answers' must be an object or array" },
+    }
+}
+
+pub fn parse_and_validate_systemone_response_for_questions(
+    raw_body: str,
+    expected_questions: Vec<QuestionSpec>,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    if raw_body.trim().is_empty() {
+        fail JevError.Parse { message: "hosted jev response body must not be empty" }
+    }
+    if has_utf8_bom(raw_body) {
+        fail JevError.Parse { message: "hosted jev response must not start with UTF-8 BOM" }
+    }
+    let parsed = bus_comms.envelope.parse_json(raw_body) catch {
+        _ => fail JevError.Parse { message: "invalid JSON in hosted jev response" }
+    }
+    check_depth_and_finiteness(parsed, 0u64, true)?
+    match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let .Some(model_val) = m.get_view_str("model") else {
+                fail JevError.Parse { message: "hosted jev response missing required key: model" }
+            }
+            let answered_model = match model_val {
+                bus_comms.envelope.JsonVal.Str(s) => {
+                    let t = s.trim()
+                    if t.is_empty() {
+                        fail JevError.Parse { message: "hosted jev response 'model' must be a non-empty string" }
+                    }
+                    move t
+                },
+                _ => fail JevError.Parse { message: "hosted jev response 'model' must be a non-empty string" },
+            }
+            let .Some(answers_val) = m.get_view_str("answers") else {
+                fail JevError.Parse { message: "hosted jev response missing required key: answers" }
+            }
+            validate_requested_questions_present(answers_val, expected_questions)?
+            validate_answers_container(answers_val)?
+            let answer_out = bus_comms.envelope.to_canonical_json(answers_val)
+            let in_toks: u64 = extract_token_u64(m, "input_tokens")
+            let out_toks: u64 = extract_token_u64(m, "output_tokens")
+            if m.get_view_str("usage") is .Some(bus_comms.envelope.JsonVal.Obj(u)) {
+                let u_in = extract_token_u64(u, "input_tokens")
+                let u_out = extract_token_u64(u, "output_tokens")
+                if u_in > 0u64 { in_toks = u_in }
+                if u_out > 0u64 { out_toks = u_out }
+            }
+            (move answered_model, move answer_out, in_toks, out_toks)
+        },
+        _ => fail JevError.Parse { message: "hosted jev response must be a JSON object" },
+    }
+}
+
+pub fn parse_and_validate_systemone_response_for_qids(
+    raw_body: str,
+    expected_qids: Vec<str>,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    let specs: Vec<QuestionSpec> = []
+    for qid in expected_qids {
+        specs.push(QuestionSpec { qid: qid.clone(), qtype: "", choice_keys: [] })
+    }
+    parse_and_validate_systemone_response_for_questions(raw_body, specs)?
+}
+
+pub fn parse_and_validate_systemone_response(
+    raw_body: str,
+) -> (str, str, u64, u64) needs { std.sys.Random } fails { JevError } {
+    parse_and_validate_systemone_response_for_questions(raw_body, [])?
+}
+
+// --- Insertion-Order-Preserving JSON AST, Parser & Serializer (for outbound requests) ---

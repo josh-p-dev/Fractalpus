@@ -1,0 +1,632 @@
+namespace fractalpus.mcp
+
+// Core MCP tools: exorcise, bus_directory, bus_inbox, federation_registry, federation_publish.
+
+priv struct ExorciseEntry {
+    path: str,
+    lines: u64,
+    bytes: u64,
+}
+
+priv fn is_cruft_filename(name: str) -> bool {
+    ends_with_ci(name, ".tmp")
+        || ends_with_ci(name, ".bak")
+        || ends_with_ci(name, ".old")
+        || ends_with_ci(name, ".swp")
+        || name == ".DS_Store"
+        || name == "Thumbs.db"
+}
+
+priv fn walk_exorcise_dir(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    max_depth: u64,
+    line_threshold: u64,
+    allow_fed_read: bool,
+    mut counters: Vec<u64>,
+    mut monoliths: Vec<ExorciseEntry>,
+    mut cruft: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if !allow_fed_read && (is_protected_federation_artifact(child_rel) || is_protected_federation_artifact(child_abs)) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            walk_exorcise_dir(child_abs, child_rel, depth + 1u64, max_depth, line_threshold, allow_fed_read, mut counters, mut monoliths, mut cruft)
+        } else {
+            if is_cruft_filename(name) {
+                cruft.push(child_rel.clone())
+            }
+            match read_file_text_opt(child_abs) {
+                .Some(content) => {
+                    let lines = count_lines(content)
+                    let bytes = content.len()
+                    counters[0u64] = counters[0u64] + 1u64
+                    counters[1u64] = counters[1u64] + lines
+                    if lines >= line_threshold {
+                        monoliths.push(ExorciseEntry { path: child_rel, lines, bytes })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn count_dir_artifacts(abs_dir: str, depth: u64, max_depth: u64, allow_fed_read: bool) -> u64 needs { std.sys.Fs } {
+    if depth > max_depth {
+        return 0u64
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        if is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if !allow_fed_read && is_protected_federation_artifact(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            total = total + count_dir_artifacts(child_abs, depth + 1u64, max_depth, allow_fed_read)
+        } else {
+            total = total + 1u64
+        }
+    }
+    total
+}
+
+priv fn sort_exorcise_desc(mut items: Vec<ExorciseEntry>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 0u64..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if items[j].lines > items[best].lines {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = ExorciseEntry { path: items[i].path.clone(), lines: items[i].lines, bytes: items[i].bytes }
+            items[i] = ExorciseEntry { path: items[best].path.clone(), lines: items[best].lines, bytes: items[best].bytes }
+            items[best] = tmp
+        }
+    }
+}
+
+pub fn tool_exorcise(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let subpath = secure_get_str(args, "subpath", "")
+    let top_raw = secure_get_i64(args, "top_n", 15)
+    if top_raw < 1 || top_raw > 100 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_top_n\",\"minimum\":1,\"maximum\":100}" }
+    }
+    let top_n: u64 = top_raw.to_u64()
+    let thr_raw = secure_get_i64(args, "line_threshold", 400)
+    if thr_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_line_threshold\",\"minimum\":1}" }
+    }
+    let line_threshold: u64 = thr_raw.to_u64()
+
+    let safe_target = match validate_safe_repo_path(repo_root, subpath) {
+        .Some(p) => p,
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+    }
+    let allow_fed_read = federation_read_allowed(repo_root)
+    if !allow_fed_read && (is_protected_federation_artifact(subpath) || is_protected_federation_artifact(safe_target)) {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\"}" }
+    }
+
+    let counters: Vec<u64> = Vec.new()
+    counters.push(0u64)
+    counters.push(0u64)
+    let monoliths: Vec<ExorciseEntry> = Vec.new()
+    let cruft: Vec<str> = Vec.new()
+    walk_exorcise_dir(safe_target, "", 0u64, 8u64, line_threshold, allow_fed_read, mut counters, mut monoliths, mut cruft)
+    sort_exorcise_desc(mut monoliths)
+    let emit_n = if monoliths.len() < top_n { monoliths.len() } else { top_n }
+
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ops_present = is_dir_safe(ops_dir)
+    let ops_artifacts = if ops_present { count_dir_artifacts(ops_dir, 0u64, 5u64, allow_fed_read) } else { 0u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"mode\":\"read_only\",\"target\":")
+    push_json_str(mut out, subpath)
+    out.push_str(",\"total_files\":")
+    push_u64(mut out, counters[0u64])
+    out.push_str(",\"total_lines\":")
+    push_u64(mut out, counters[1u64])
+    out.push_str(",\"line_threshold\":")
+    push_u64(mut out, line_threshold)
+    out.push_str(",\"monolith_count\":")
+    push_u64(mut out, monoliths.len())
+    out.push_str(",\"monoliths\":[")
+    for i in 0u64..emit_n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, monoliths[i].path)
+        out.push_str(",\"lines\":")
+        push_u64(mut out, monoliths[i].lines)
+        out.push_str(",\"bytes\":")
+        push_u64(mut out, monoliths[i].bytes)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"cruft_count\":")
+    push_u64(mut out, cruft.len())
+    out.push_str(",\"cruft\":")
+    push_str_vec_json(mut out, cruft)
+    out.push_str(",\"ops_present\":")
+    push_bool(mut out, ops_present)
+    out.push_str(",\"ops_artifact_count\":")
+    push_u64(mut out, ops_artifacts)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"monolith_count\":0}" }
+}
+
+pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let dir_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_directory.json"))
+    match read_config_classified(dir_path) {
+        .Missing => return ToolCallOutcome {
+            ok: true,
+            effective: true,
+            payload_json: "{\"ok\":true,\"directory_present\":false,\"valid_json\":true,\"roles\":[],\"topics\":[],\"entry_count\":0}",
+        },
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(128u64)
+            eb.push_str("{\"ok\":false,\"error\":\"bus_directory_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"bus_directory_unreadable\"}" }
+        },
+        .InvalidJson => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_bus_directory_json\",\"directory_present\":true,\"valid_json\":false}",
+        },
+        .Valid(m, raw) => {
+            let (redacted_raw, _cnt) = redact_sensitive_text(slice_utf8_prefix(raw, 4000u64))
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"ok\":true,\"directory_present\":true,\"valid_json\":true,\"roles\":")
+            let has_roles = false
+            match m.get_view_str("roles") {
+                .Some(rv) => {
+                    has_roles = true
+                    encode_json_val_redacted(mut out, rv)
+                },
+                .None => match m.get_view_str("entries") {
+                    .Some(ev) => encode_json_val_redacted(mut out, ev),
+                    .None => out.push_str("[]"),
+                },
+            }
+            out.push_str(",\"entries\":")
+            match m.get_view_str("entries") {
+                .Some(ev) => encode_json_val_redacted(mut out, ev),
+                .None => out.push_str("{}"),
+            }
+            out.push_str(",\"topics\":")
+            match m.get_view_str("topics") {
+                .Some(tv) => encode_json_val_redacted(mut out, tv),
+                .None => out.push_str("[]"),
+            }
+            let count: u64 = 0u64
+            if has_roles {
+                match m.get_view_str("roles") {
+                    .Some(rv) => {
+                        if rv.is_array() || rv.is_object() {
+                            count = count + rv.len()
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match m.get_view_str("entries") {
+                .Some(ev) => {
+                    if ev.is_array() || ev.is_object() {
+                        count = count + ev.len()
+                    }
+                },
+                .None => (),
+            }
+            match m.get_view_str("topics") {
+                .Some(tv) => {
+                    if tv.is_array() || tv.is_object() {
+                        count = count + tv.len()
+                    }
+                },
+                .None => (),
+            }
+            out.push_str(",\"entry_count\":")
+            push_u64(mut out, count)
+            out.push_str(",\"raw\":")
+            push_json_str(mut out, redacted_raw)
+            out.push_byte(125u8)
+            return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"directory_present\":true}" }
+        },
+    }
+}
+
+priv fn bus_cursor_json(recipient: str, last_seq: i64, last_acked_seq: i64, keys: Vec<str>) -> std.bytes.Bytes
+    needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":\"1.0\",\"recipient_key\":")
+    push_json_str(mut out, recipient)
+    out.push_str(",\"last_seq\":$last_seq,\"last_acked_seq\":$last_acked_seq,\"acked_idempotency_keys\":")
+    fed_json_push_str_array(mut out, keys)
+    out.push_str(",\"updated_at_utc\":")
+    push_json_str(mut out, iso_utc_ns(std.sys.Clock.wall().ns))
+    out.push_byte(125u8)
+    out
+}
+
+pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let topic_filter = secure_get_str(args, "topic", "").trim()
+    let recip_filter = secure_get_str(args, "recipient", "").trim()
+    let limit_raw = secure_get_i64(args, "limit", 20)
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
+
+    let inbox_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_inbox"))
+    let ack = secure_get_bool(args, "ack", false)
+    if ack && recip_filter.is_empty() { return bus_failure("ack_requires_recipient") }
+    let cid = bus_safe_cid(recip_filter)
+    let cursor_path = std.path.join(inbox_dir, "$cid.cursor.json")
+    let entries = match list_dir_classified(inbox_dir) {
+        .Ok(es) => es,
+        .Missing => return ToolCallOutcome {
+            ok: true,
+            effective: true,
+            payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
+        },
+        .Unreadable(_) => return bus_failure("inbox_unreadable"),
+    }
+
+    let total_files: u64 = 0u64
+    let matched: u64 = 0u64
+    let msgs = std.bytes.Bytes.with_capacity(512u64)
+    msgs.push_byte(91u8)
+
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let is_json = ends_with_ci(name, ".json")
+        let is_jsonl = ends_with_ci(name, ".jsonl")
+        if ends_with_ci(name, ".cursor.json") || name == "_rotation_journal.jsonl" || (!is_json && !is_jsonl) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(inbox_dir, name))
+        if is_forbidden_secret_path(child_abs) || is_forbidden_secret_path(name) {
+            continue
+        }
+        // Acknowledgement is opt-in and scoped to one exact native queue.
+        if ack && name != "$cid.jsonl" { continue }
+        total_files += 1u64
+        if matched >= limit { continue }
+        // Take only one recipient's sentinel at a time, through both replacements.
+        let lock = try {
+            bus_lock(inbox_dir, name)?
+        } catch {
+            std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
+        }
+        defer release_bus_lock(move lock)
+        let raw = match read_file_classified(child_abs) {
+            .Missing => continue,
+            .Unreadable(_) => return bus_failure("spool_unreadable"),
+            .Ok(text) => text,
+        }
+        let last_seq = 0i64
+        let last_acked_seq = 0i64
+        let keys: Vec<str> = []
+        if ack {
+            match read_file_classified(cursor_path) {
+                .Missing => (),
+                .Unreadable(_) => return bus_failure("cursor_unreadable"),
+                .Ok(text) => {
+                    let cursor = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => return bus_failure("cursor_corrupt"),
+                    }
+                    if !cursor.is_object() { return bus_failure("cursor_corrupt") }
+                    if cursor.get_view("acked_idempotency_keys") is .Some(items) {
+                        if check_str_array_val(items, "acked_idempotency_keys") is .Some(_) {
+                            return bus_failure("cursor_corrupt")
+                        }
+                    }
+                    keys = val_get_str_list(cursor, "acked_idempotency_keys")
+                    last_seq = std.num.max(0i64, val_get_i64(cursor, "last_seq", 0i64))
+                    last_acked_seq = std.num.max(0i64, val_get_i64(cursor, "last_acked_seq", 0i64))
+                },
+            }
+        }
+        let records: Vec<str> = if is_jsonl { raw.split("\n") } else { [raw] }
+        let keep = std.bytes.Bytes.new()
+        let before = matched
+        for line in records {
+            if is_jsonl && line.trim().is_empty() { continue }
+            let record = try {
+                std.json.Value.parse(line)?
+            } catch {
+                std.json.Bad { .. } => return bus_failure("spool_corrupt"),
+            }
+            if !record.is_object() { return bus_failure("spool_corrupt") }
+            let env = match record.get_view("envelope") {
+                .Some(nested) => nested.to_owned(),
+                .None => record.clone(),
+            }
+            if !env.is_object() { return bus_failure("spool_corrupt") }
+            let msg_id = val_get_str(env, "envelope_id", val_get_str(env, "id", val_get_str(env, "idempotency_key", val_get_str(record, "idempotency_key", ""))))
+            let topic = val_get_str(env, "topic", val_get_str(env, "subject", val_get_str(env, "kind", "")))
+            let recip = val_get_str(record, "recipient_key", val_get_str(env, "recipient", val_get_str(env, "to", val_get_str(env, "recipient_cid", val_get_str(env, "target", "")))))
+            // Legacy addressed MCP .json mirrors can outlive the native drain.
+            if is_json && !recip.is_empty() && val_get_str(env, "schema_version", "") == "comms_envelope.v1" {
+                continue
+            }
+            let recip_ok = if ack { recip == recip_filter } else {
+                recip_filter.is_empty() || find_substr_ci(recip, recip_filter) is .Some(_)
+            }
+            let topic_ok = topic_filter.is_empty() || find_substr_ci(topic, topic_filter) is .Some(_)
+            let seq = val_get_i64(record, "seq", 0i64)
+            last_seq = std.num.max(last_seq, seq)
+            // The selection decision belongs to this line. An envelope_id can
+            // legitimately be shared by multiple independent deliveries.
+            if !recip_ok || !topic_ok || matched >= limit {
+                if ack {
+                    keep.push_str(line)
+                    keep.push_byte(10u8)
+                }
+                continue
+            }
+            if ack {
+                let idem = val_get_str(record, "idempotency_key", "").trim()
+                if idem.is_empty() { idem = val_get_str(env, "idempotency_key", "").trim() }
+                if !idem.is_empty() && !vec_contains_str(keys, idem) { keys.push(idem) }
+                last_acked_seq = std.num.max(last_acked_seq, seq)
+            }
+            if matched > 0u64 { msgs.push_byte(44u8) }
+            msgs.push_str("{\"file\":")
+            push_json_str(mut msgs, name)
+            msgs.push_str(",\"id\":")
+            push_json_str(mut msgs, msg_id)
+            msgs.push_str(",\"topic\":")
+            push_json_str(mut msgs, topic)
+            msgs.push_str(",\"priority\":")
+            push_json_str(mut msgs, val_get_str(env, "priority", "NORMAL"))
+            msgs.push_str(",\"sender\":")
+            push_json_str(mut msgs, val_get_str(env, "sender_cid", val_get_str(env, "sender", val_get_str(env, "from", ""))))
+            msgs.push_str(",\"recipient\":")
+            push_json_str(mut msgs, recip)
+            msgs.push_str(",\"created_epoch_sec\":")
+            push_i64(mut msgs, val_get_i64(env, "created_epoch_sec", 0i64))
+            msgs.push_str(",\"kind\":")
+            push_json_str(mut msgs, val_get_str(env, "kind", ""))
+            msgs.push_str(",\"message\":")
+            let (message, _) = redact_sensitive_text(val_get_str(env, "message", ""))
+            push_json_str(mut msgs, message)
+            msgs.push_str(",\"payload\":")
+            match env.get_view("payload") {
+                .Some(pv) => encode_json_val_redacted(mut msgs, pv),
+                .None => match env.get_view("body") {
+                    .Some(bv) => encode_json_val_redacted(mut msgs, bv),
+                    .None => msgs.push_str("\"\""),
+                },
+            }
+            msgs.push_byte(125u8)
+            matched += 1u64
+        }
+        if ack && matched > before {
+            let cursor = bus_cursor_json(recip_filter, last_seq, last_acked_seq, keys)
+            try {
+                // Publish replay protection before removing any returned rows.
+                std.sys.Fs.write_atomic(cursor_path, cursor.view_of())?
+                std.sys.Fs.write_atomic(child_abs, keep.view_of())?
+            } catch {
+                std.sys.IoError { .. } => return bus_failure("spool_ack_failed"),
+            }
+        }
+    }
+    msgs.push_byte(93u8)
+
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"ok\":true,\"inbox_present\":true,\"total_files\":")
+    push_u64(mut out, total_files)
+    out.push_str(",\"count\":")
+    push_u64(mut out, matched)
+    out.push_str(",\"messages\":")
+    out.push_str(msgs.to_str() ?? "[]")
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"count\":0,\"messages\":[]}" }
+}
+
+pub fn tool_federation_registry(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let state = load_consent_state(repo_root)
+    match state {
+        .Unasked => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"unasked\"}",
+        },
+        .Declined => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"federation_consent_required\",\"consent_state\":\"declined\"}",
+        },
+        .Granted(scope) => {
+            if !scope.allow_read {
+                return ToolCallOutcome {
+                    ok: false,
+                    effective: false,
+                    payload_json: "{\"ok\":false,\"error\":\"read_not_allowed\",\"consent_state\":\"granted\"}",
+                }
+            }
+            let reg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/federation_mesh.json"))
+            match read_file_classified(reg_path) {
+                .Missing => {
+                    let out = std.bytes.Bytes.with_capacity(256u64)
+                    out.push_str("{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false,\"valid_json\":true,\"allow_read\":")
+                    push_bool(mut out, scope.allow_read)
+                    out.push_str(",\"allow_publish\":")
+                    push_bool(mut out, scope.allow_publish)
+                    out.push_str(",\"approved_peers\":")
+                    push_str_vec_json(mut out, scope.peers)
+                    out.push_str(",\"repos\":{},\"peers\":[]}")
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":false}" }
+                },
+                .Unreadable(reason) => {
+                    let eb = std.bytes.Bytes.with_capacity(160u64)
+                    eb.push_str("{\"ok\":false,\"consent_state\":\"granted\",\"error\":\"registry_unreadable\",\"detail\":")
+                    push_json_str(mut eb, reason)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"registry_unreadable\"}" }
+                },
+                .Ok(raw) => {
+                    let parsed_opt = decode_json_map_opt(raw)
+                    let valid = match parsed_opt { .Some(_) => true, .None => false }
+                    let redacted_raw = match parsed_opt {
+                        .Some(m) => {
+                            let rbuf = std.bytes.Bytes.with_capacity(256u64)
+                            rbuf.push_byte(123u8)
+                            let ks = m.keys_view()
+                            for ki in 0u64..ks.len() {
+                                if ki > 0u64 { rbuf.push_byte(44u8) }
+                                let k = ks[ki].clone()
+                                push_json_str(mut rbuf, k)
+                                rbuf.push_byte(58u8)
+                                if is_sensitive_key_name(k) {
+                                    push_json_str(mut rbuf, "[REDACTED]")
+                                } else {
+                                    match m.get_view_str(k) {
+                                        .Some(kv) => encode_json_val_redacted(mut rbuf, kv),
+                                        .None => rbuf.push_str("null"),
+                                    }
+                                }
+                            }
+                            rbuf.push_byte(125u8)
+                            slice_utf8_prefix(rbuf.to_str() ?? "{}", 4000u64)
+                        },
+                        .None => {
+                            let (red, _cnt) = redact_sensitive_text(slice_utf8_prefix(raw, 4000u64))
+                            red
+                        },
+                    }
+                    let out = std.bytes.Bytes.with_capacity(512u64)
+                    out.push_str("{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true,\"valid_json\":")
+                    push_bool(mut out, valid)
+                    out.push_str(",\"allow_read\":")
+                    push_bool(mut out, scope.allow_read)
+                    out.push_str(",\"allow_publish\":")
+                    push_bool(mut out, scope.allow_publish)
+                    out.push_str(",\"approved_peers\":")
+                    push_str_vec_json(mut out, scope.peers)
+                    out.push_str(",\"raw\":")
+                    push_json_str(mut out, redacted_raw)
+                    // Python stores a map keyed by repo_id. Keep the MCP peers
+                    // array as a projection of that one authoritative map.
+                    let repos: Option<std.json.Value> = match parsed_opt {
+                        .Some(m) => match m.get_view_str("repos") {
+                            .Some(value) => .Some(value.to_owned()),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    out.push_str(",\"repos\":")
+                    match repos {
+                        .Some(rv) if rv.is_object() => encode_json_val_redacted(mut out, rv),
+                        _ => out.push_str("{}"),
+                    }
+                    out.push_str(",\"peers\":[")
+                    if repos is .Some(rv) {
+                        match rv {
+                            .Object { keys, values } => {
+                                for i in 0u64..keys.len() {
+                                    if i > 0u64 { out.push_byte(44u8) }
+                                    if is_sensitive_key_name(keys[i]) {
+                                        push_json_str(mut out, "[REDACTED]")
+                                    } else {
+                                        encode_json_val_redacted(mut out, values[i])
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    out.push_byte(93u8)
+                    out.push_byte(125u8)
+                    return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"consent_state\":\"granted\",\"registry_present\":true}" }
+                },
+            }
+        },
+    }
+}
+
+pub fn tool_federation_publish(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state = load_consent_state(repo_root)
+    match state {
+        .Unasked => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"consent_unasked\",\"allowed\":false,\"consent_state\":\"unasked\"}",
+        },
+        .Declined => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"consent_declined\",\"allowed\":false,\"consent_state\":\"declined\"}",
+        },
+        .Granted(scope) => {
+            if !scope.allow_publish {
+                return ToolCallOutcome {
+                    ok: false,
+                    effective: false,
+                    payload_json: "{\"ok\":false,\"error\":\"publish_not_allowed\",\"allowed\":false,\"consent_state\":\"granted\"}",
+                }
+            }
+            let peer = secure_get_str(args, "peer", "")
+            let content = secure_get_str(args, "content", "")
+            let source_path = secure_get_str(args, "source_path", "")
+            if !source_path.is_empty() && is_unsafe_path_syntax(source_path) {
+                return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+            }
+            let payload = build_publish_preview_json(repo_root, PublishPreviewRequest {
+                peer: move peer,
+                content: move content,
+                source_path: move source_path,
+            })
+            let allowed = payload.contains("\"allowed\":true")
+            return ToolCallOutcome { ok: allowed, effective: allowed, payload_json: payload }
+        },
+    }
+}

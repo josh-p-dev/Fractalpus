@@ -1,0 +1,520 @@
+namespace fractalpus_quality_gates
+
+// ============================================================================
+// 1. ASCII & String Helpers (pure, zero effects)
+// ============================================================================
+
+pub fn fl_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn fl_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn fl_is_alnum(b: u8) -> bool {
+    fl_is_alpha(b) || fl_is_digit(b)
+}
+
+pub fn fl_is_word(b: u8) -> bool {
+    // A byte within a UTF-8 identifier must never delimit an ASCII keyword.
+    fl_is_alnum(b) || b == 95 || b >= 128
+}
+
+pub fn fl_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn fl_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn fl_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(fl_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn fl_strip_spaces(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if !fl_is_space(b) {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn fl_slice_owned(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let sub: view str = s[start..hi]
+    sub.to_owned()
+}
+
+pub fn fl_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn fl_starts_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos + m > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= m { return true }
+        if fl_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_contains_ci(s: str, needle_lower: str) -> bool {
+    let n = s.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { return false }
+        if fl_starts_at_ci(s, i, needle_lower) {
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_contains_word(s: str, needle: str) -> bool {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { return false }
+        if s.byte(i) == needle.byte(0) {
+            let matched = true
+            loop (j: u64 = 1) {
+                if j >= m { break }
+                if s.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if matched {
+                let left_ok = i == 0 || !fl_is_word(s.byte(i - 1))
+                let right_ok = (i + m == n) || !fl_is_word(s.byte(i + m))
+                if left_ok && right_ok {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_find_word_pos(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n { return .None }
+    loop (i: u64 = 0) {
+        if i + m > n { return .None }
+        if s.byte(i) == needle.byte(0) {
+            let matched = true
+            loop (j: u64 = 1) {
+                if j >= m { break }
+                if s.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if matched {
+                let left_ok = i == 0 || !fl_is_word(s.byte(i - 1))
+                let right_ok = (i + m == n) || !fl_is_word(s.byte(i + m))
+                if left_ok && right_ok {
+                    return .Some(i)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_trim_trailing_dot_space(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 46 || b == 32 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    fl_slice_owned(s, 0, end)
+}
+
+pub fn fl_push_finding(
+    mut findings: Vec<FalsifyFinding>,
+    pack: str,
+    code: str,
+    severity: str,
+    target: str,
+    detail: str,
+) {
+    findings.push(FalsifyFinding {
+        pack: pack.clone(),
+        code: code.clone(),
+        severity: severity.clone(),
+        target: target.clone(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn fl_has_code(findings: [FalsifyFinding], code: str) -> bool {
+    for f in findings {
+        if f.code == code { return true }
+    }
+    false
+}
+
+pub fn fl_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns {
+        (end_ns - start_ns) / 1000000u64
+    } else {
+        0u64
+    }
+}
+
+pub fn fl_budget_ms() -> u64 {
+    5000u64
+}
+
+
+// Deterministic bounded expression & function evaluator for differential mutation kills
+// (pure Blood, zero external runtime, strictly bounded steps).
+
+@derive(Copy)
+pub enum FlEvalVal {
+    Int { v: i64 },
+    Bool { v: bool },
+}
+
+pub struct FlBinding {
+    pub name: str,
+    pub val: FlEvalVal,
+}
+
+pub struct FlParsedFunc {
+    pub name: str,
+    pub params: Vec<str>,
+    pub body_lines: Vec<str>,
+}
+
+pub struct FlParsedAssert {
+    pub func_name: str,
+    pub args: Vec<FlEvalVal>,
+    pub expected: FlEvalVal,
+    pub expect_eq: bool,
+}
+
+pub fn fl_val_clone(v: FlEvalVal) -> FlEvalVal {
+    match v {
+        .Int { v: n } => .Int { v: n }
+        .Bool { v: b } => .Bool { v: b }
+    }
+}
+
+pub fn fl_val_eq(a: FlEvalVal, b: FlEvalVal) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => x == y
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn fl_tokenize_expr(expr: str) -> Option<Vec<str>> {
+    let toks: Vec<str> = []
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        if toks.len() >= 128u64 {
+            return .None
+        }
+        let b = expr.byte(i)
+        if fl_is_space(b) {
+            i += 1
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = expr.byte(i + 1)
+            if (b == 61 && b2 == 61)
+                || (b == 33 && b2 == 61)
+                || (b == 60 && b2 == 61)
+                || (b == 62 && b2 == 61)
+                || (b == 38 && b2 == 38)
+                || (b == 124 && b2 == 124)
+            {
+                toks.push(fl_slice_owned(expr, i, i + 2))
+                i += 2
+                continue
+            }
+        }
+        if b == 40 || b == 41 || b == 43 || b == 45 || b == 42 || b == 33 || b == 60 || b == 62 {
+            toks.push(fl_slice_owned(expr, i, i + 1))
+            i += 1
+            continue
+        }
+        if fl_is_digit(b) {
+            let start = i
+            while i < n && fl_is_digit(expr.byte(i)) {
+                i += 1
+            }
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
+        }
+        if fl_is_alpha(b) || b == 95 {
+            let start = i
+            while i < n && fl_is_word(expr.byte(i)) {
+                i += 1
+            }
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
+        }
+        // Fail closed on any unrecognized character (never silently skip syntax!)
+        return .None
+    }
+    .Some(toks)
+}
+
+priv fn fl_lookup_binding(env: [FlBinding], name: str) -> Option<FlEvalVal> {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if env[i].name == name {
+            return .Some(fl_val_clone(env[i].val))
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_set_binding(mut env: Vec<FlBinding>, name: str, val: FlEvalVal) {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if env[i].name == name {
+            env[i] = FlBinding { name: name.clone(), val: fl_val_clone(val) }
+            return
+        }
+        continue(i + 1)
+    }
+    env.push(FlBinding { name: name.clone(), val: fl_val_clone(val) })
+}
+
+priv fn fl_eval_primary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "(" {
+        pos += 1
+        let inner = fl_eval_or(toks, mut pos, mut steps, env)
+        if pos < toks.len() && toks[pos] == ")" {
+            pos += 1
+            return inner
+        }
+        return .None
+    }
+    if tok == "true" || tok == "True" {
+        pos += 1
+        return .Some(.Bool { v: true })
+    }
+    if tok == "false" || tok == "False" {
+        pos += 1
+        return .Some(.Bool { v: false })
+    }
+    if !tok.is_empty() && fl_is_digit(tok.byte(0)) {
+        let parsed = std.num.parse_i64(tok) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        pos += 1
+        return .Some(.Int { v: parsed })
+    }
+    if fl_lookup_binding(env, tok) is .Some(bound) {
+        pos += 1
+        return .Some(bound)
+    }
+    .None
+}
+
+priv fn fl_eval_unary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "!" || tok == "not" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Bool { v: b } => .Some(.Bool { v: !b })
+            .Int { .. } => .None
+        }
+    }
+    if tok == "-" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Int { v: n } => if n == std.i64.MIN { .None } else { .Some(.Int { v: 0 - n }) }
+            .Bool { .. } => .None
+        }
+    }
+    fl_eval_primary(toks, mut pos, mut steps, env)
+}
+
+@overflow(wrap)
+priv fn fl_eval_mul(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && toks[pos] == "*" {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => .Int { v: a * b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+priv fn fl_eval_add(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "+" || toks[pos] == "-") {
+        steps += 1
+        let op = toks[pos]
+        pos += 1
+        let .Some(rhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => if op == "+" { .Int { v: a + b } } else { .Int { v: a - b } }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_cmp(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+    if pos < toks.len() && steps < 256u64 {
+        let op = toks[pos]
+        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+            steps += 1
+            pos += 1
+            let .Some(rhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+            if op == "==" {
+                return .Some(.Bool { v: fl_val_eq(lhs, rhs) })
+            }
+            if op == "!=" {
+                return .Some(.Bool { v: !fl_val_eq(lhs, rhs) })
+            }
+            return match (lhs, rhs) {
+                (.Int { v: a }, .Int { v: b }) => {
+                    let r = if op == "<" { a < b }
+                        else if op == "<=" { a <= b }
+                        else if op == ">" { a > b }
+                        else { a >= b }
+                    .Some(.Bool { v: r })
+                }
+                _ => .None
+            }
+        }
+    }
+    .Some(lhs)
+}
+
+priv fn fl_eval_and(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "&&" || toks[pos] == "and") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a && b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_or(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "||" || toks[pos] == "or") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a || b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+pub fn fl_eval_expr(expr: str, env: [FlBinding]) -> Option<FlEvalVal> {
+    let .Some(toks) = fl_tokenize_expr(expr) else { return .None }
+    if toks.is_empty() { return .None }
+    let pos: u64 = 0
+    let steps: u64 = 0
+    let res = fl_eval_or(toks.view_of(), mut pos, mut steps, env)
+    if pos != toks.len() {
+        return .None
+    }
+    res
+}

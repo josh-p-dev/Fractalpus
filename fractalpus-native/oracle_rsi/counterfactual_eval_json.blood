@@ -1,0 +1,740 @@
+namespace oracle_rsi
+// Top-level counterfactual JSON evaluator and verifier-events array evaluator.
+
+// =========================================================================
+// 8. Top-Level JSON Evaluator
+// =========================================================================
+
+priv fn parse_evidence_tier(s: str) -> Option<EvidenceTier> {
+    if s == "Synthetic" || s == "synthetic" {
+        .Some(.Synthetic)
+    } else if s == "Executed" || s == "executed" {
+        .Some(.Executed)
+    } else if s == "OraclePassed" || s == "oracle_passed" {
+        .Some(.OraclePassed)
+    } else if s == "Paired" || s == "paired" {
+        .Some(.Paired)
+    } else if s == "TransferVerified" || s == "transfer_verified" {
+        .Some(.TransferVerified)
+    } else {
+        .None
+    }
+}
+
+priv struct VerifierEvalSummary {
+    events_evaluated: u64,
+    domain_fails: u64,
+    infra_crashes: u64,
+    successes: u64,
+    degraded: bool,
+    consecutive_failures: u64,
+    last_classification: str,
+    states: Vec<VerifierHealthState>,
+    error_reason: str,
+}
+
+priv fn VerifierEvalSummary.empty() -> VerifierEvalSummary {
+    VerifierEvalSummary {
+        events_evaluated: 0u64,
+        domain_fails: 0u64,
+        infra_crashes: 0u64,
+        successes: 0u64,
+        degraded: false,
+        consecutive_failures: 0u64,
+        last_classification: "ok",
+        states: [],
+        error_reason: "",
+    }
+}
+
+priv fn write_savings_fields(mut w: std.json.Writer, ss: SignedSavings) {
+    w.key("net_saved_ms")
+    w.f64(ss.net_saved_ms)
+    w.key("net_tokens_saved")
+    w.i64(ss.net_tokens_saved)
+    w.key("net_usd_saved")
+    w.f64(ss.net_usd_saved)
+    w.key("observations")
+    w.u64(ss.observations)
+    w.key("negative_observations")
+    w.u64(ss.negative_observations)
+    w.key("non_finite_rejected")
+    w.u64(ss.non_finite_rejected)
+    w.key("net_positive")
+    w.bool(ss.net_positive)
+    w.key("reject_reason")
+    w.str(ss.reject_reason)
+}
+
+priv fn write_ledger_fields(mut w: std.json.Writer, rep: LedgerVisibilityReport) {
+    w.key("total_events")
+    w.u64(rep.total_events)
+    w.key("ingested_events")
+    w.u64(rep.ingested_events)
+    w.key("dropped_kind_events")
+    w.u64(rep.dropped_kind_events)
+    w.key("malformed_lines")
+    w.u64(rep.malformed_lines)
+    w.key("effective_accepted")
+    w.u64(rep.effective_accepted)
+    w.key("fake_effective_rejected")
+    w.u64(rep.fake_effective_rejected)
+    w.key("distinct_kinds")
+    w.u64(rep.distinct_kinds)
+    w.key("audit_error")
+    w.str(rep.audit_error)
+}
+
+priv fn write_verifier_fields(mut w: std.json.Writer, vs: VerifierEvalSummary) {
+    w.key("events_evaluated")
+    w.u64(vs.events_evaluated)
+    w.key("domain_fails")
+    w.u64(vs.domain_fails)
+    w.key("infra_crashes")
+    w.u64(vs.infra_crashes)
+    w.key("successes")
+    w.u64(vs.successes)
+    w.key("degraded")
+    w.bool(vs.degraded)
+    w.key("consecutive_failures")
+    w.u64(vs.consecutive_failures)
+    w.key("last_classification")
+    w.str(vs.last_classification)
+    w.key("states")
+    w.begin_array()
+    loop (i: u64 = 0u64) {
+        if i >= vs.states.len() {
+            break
+        }
+        let st = vs.states[i].clone()
+        w.begin_object()
+        w.key("name")
+        w.str(st.name)
+        w.key("is_verifier")
+        w.bool(st.is_verifier)
+        w.key("consecutive_failures")
+        w.u64(st.consecutive_failures)
+        w.key("degraded")
+        w.bool(st.degraded)
+        w.key("last_classification")
+        w.str(st.last_classification)
+        w.key("domain_fails")
+        w.u64(st.domain_fails)
+        w.key("infra_crashes")
+        w.u64(st.infra_crashes)
+        w.key("successes")
+        w.u64(st.successes)
+        w.end_object()
+        continue(i + 1u64)
+    }
+    w.end_array()
+}
+
+priv fn format_eval_json(ok: bool, reject_reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ok")
+    w.bool(ok)
+    w.key("status")
+    w.str(if ok { "ACCEPTED" } else { "REJECTED" })
+    w.key("reject_reason")
+    w.str(reject_reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_eval_json_full(
+    ok: bool,
+    reject_reason: str,
+    savings_opt: Option<SignedSavings>,
+    ledger_opt: Option<LedgerVisibilityReport>,
+    verifier_opt: Option<VerifierEvalSummary>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ok")
+    w.bool(ok)
+    w.key("status")
+    w.str(if ok { "ACCEPTED" } else { "REJECTED" })
+    w.key("reject_reason")
+    w.str(reject_reason)
+
+    if savings_opt is .Some(ss) {
+        w.key("net_positive")
+        w.bool(ss.net_positive)
+        w.key("net_saved_ms")
+        w.f64(ss.net_saved_ms)
+        w.key("net_tokens_saved")
+        w.i64(ss.net_tokens_saved)
+        w.key("net_usd_saved")
+        w.f64(ss.net_usd_saved)
+        w.key("savings")
+        w.begin_object()
+        write_savings_fields(mut w, ss)
+        w.end_object()
+    }
+
+    if ledger_opt is .Some(rep) {
+        w.key("dropped_kind_events")
+        w.u64(rep.dropped_kind_events)
+        w.key("fake_effective_rejected")
+        w.u64(rep.fake_effective_rejected)
+        w.key("ledger")
+        w.begin_object()
+        write_ledger_fields(mut w, rep)
+        w.end_object()
+    }
+
+    if verifier_opt is .Some(vs) {
+        w.key("domain_fails")
+        w.u64(vs.domain_fails)
+        w.key("infra_crashes")
+        w.u64(vs.infra_crashes)
+        w.key("degraded")
+        w.bool(vs.degraded)
+        w.key("consecutive_failures")
+        w.u64(vs.consecutive_failures)
+        w.key("last_classification")
+        w.str(vs.last_classification)
+        w.key("verifier")
+        w.begin_object()
+        write_verifier_fields(mut w, vs)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn evaluate_verifier_events_array(
+    arr: std.json.Value,
+    expected_cand: str,
+    expected_base: str,
+    expected_hyp: str,
+) -> VerifierEvalSummary needs { std.sys.Random } {
+    let summary = VerifierEvalSummary.empty()
+    let states_map = try {
+        std.SecureMap.new<str, VerifierHealthState>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            summary.error_reason = "secure_map_io_error"
+            return summary
+        }
+    }
+    let roles_map = try {
+        std.SecureMap.new<str, str>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            summary.error_reason = "secure_map_io_error"
+            return summary
+        }
+    }
+    let scope_cand = expected_cand.clone()
+    let scope_base = expected_base.clone()
+    let scope_hyp = expected_hyp.clone()
+    let ordered_names: Vec<str> = []
+    let n = arr.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let .Some(item) = arr.at_view(i) else {
+            summary.error_reason = "invalid_verifier_event"
+            return summary
+        }
+        let em_opt = try {
+            val_to_secure_map(item)?
+        } catch {
+            std.sys.IoError { .. } => {
+                summary.error_reason = "secure_map_io_error"
+                return summary
+            }
+        }
+        let .Some(em) = em_opt else {
+            summary.error_reason = "invalid_verifier_event"
+            return summary
+        }
+        if validate_value_scope_keys(
+            item,
+            0u64,
+            mut scope_cand,
+            mut scope_base,
+            mut scope_hyp,
+            "cross_candidate_contamination",
+        ) is .Some(reason) {
+            summary.error_reason = reason
+            return summary
+        }
+        let .Some(exit_val) = em.get_view_str("exit_code") else {
+            summary.error_reason = "missing_verifier_exit_code"
+            return summary
+        }
+        let .Some(exit_code) = strict_parse_i64(exit_val) else {
+            summary.error_reason = "invalid_verifier_exit_code"
+            return summary
+        }
+
+        let name = ""
+        if em.get_view_str("name") is .Some(nv) {
+            match nv {
+                .Null => {}
+                .Str { value } => {
+                    name = value.clone()
+                }
+                _ => {
+                    summary.error_reason = "invalid_verifier_event"
+                    return summary
+                }
+            }
+        }
+        if name.is_empty() {
+            name = "default_verifier"
+        }
+
+        let has_role = false
+        let role = ""
+        if em.get_view_str("role") is .Some(rv) {
+            match rv {
+                .Null => {}
+                .Str { value } => {
+                    role = value.clone()
+                    if !role.is_empty() {
+                        has_role = true
+                    }
+                }
+                _ => {
+                    summary.error_reason = "invalid_verifier_event"
+                    return summary
+                }
+            }
+        }
+
+        let has_is_ver = false
+        let is_ver_flag = false
+        if em.get_view_str("is_verifier") is .Some(iv) {
+            let b_opt: Option<bool> = match iv {
+                .Bool { value } => .Some(value),
+                _ => .None,
+            }
+            let .Some(b) = b_opt else {
+                summary.error_reason = "invalid_verifier_event"
+                return summary
+            }
+            has_is_ver = true
+            is_ver_flag = b
+        }
+
+        // Reject intra-event conflicting explicit verifier/role metadata (including built-in verifiers).
+        let builtin_verifier = is_verifier_smartscript(name, false, "")
+        if has_is_ver && has_role {
+            let role_is_ver = role == "verifier"
+            if is_ver_flag != role_is_ver {
+                summary.error_reason = "conflicting_verifier_role"
+                return summary
+            }
+        }
+        if builtin_verifier && ((has_is_ver && !is_ver_flag) || (has_role && role != "verifier")) {
+            summary.error_reason = "conflicting_verifier_role"
+            return summary
+        }
+
+        let infra_error = false
+        if em.get_view_str("infra_error") is .Some(iev) {
+            let b_opt: Option<bool> = match iev {
+                .Bool { value } => .Some(value),
+                _ => .None,
+            }
+            let .Some(b) = b_opt else {
+                summary.error_reason = "invalid_verifier_event"
+                return summary
+            }
+            infra_error = b
+        }
+        let threshold = 1u64
+        if em.get_view_str("degrade_threshold") is .Some(tv) {
+            let .Some(ti) = strict_parse_i64(tv) else {
+                summary.error_reason = "invalid_verifier_event"
+                return summary
+            }
+            if ti < 0i64 {
+                summary.error_reason = "invalid_verifier_event"
+                return summary
+            }
+            threshold = ti.to_u64()
+        }
+
+        let st = match states_map.get_view_str(name) {
+            .Some(existing) => {
+                if has_is_ver && is_ver_flag != existing.is_verifier {
+                    summary.error_reason = "conflicting_verifier_role"
+                    return summary
+                }
+                if has_role {
+                    let role_is_ver = role == "verifier"
+                    if role_is_ver != existing.is_verifier {
+                        summary.error_reason = "conflicting_verifier_role"
+                        return summary
+                    }
+                    if roles_map.get_view_str(name) is .Some(prev_role) {
+                        if !prev_role.is_empty() && prev_role != role {
+                            summary.error_reason = "conflicting_verifier_role"
+                            return summary
+                        }
+                    }
+                    roles_map.insert(name.clone(), role.clone())
+                }
+                VerifierHealthState {
+                    name: existing.name.clone(),
+                    is_verifier: existing.is_verifier,
+                    consecutive_failures: existing.consecutive_failures,
+                    degraded: existing.degraded,
+                    last_classification: existing.last_classification.clone(),
+                    domain_fails: existing.domain_fails,
+                    infra_crashes: existing.infra_crashes,
+                    successes: existing.successes,
+                }
+            }
+            .None => {
+                ordered_names.push(name.clone())
+                if has_role {
+                    roles_map.insert(name.clone(), role.clone())
+                }
+                VerifierHealthState.new(name, is_ver_flag, role)
+            }
+        }
+        st.record_exit(exit_code, infra_error, threshold)
+        summary.events_evaluated = summary.events_evaluated + 1u64
+        summary.last_classification = st.last_classification.clone()
+        states_map.insert(name, st)
+        continue(i + 1u64)
+    }
+
+    let any_degraded = false
+    let max_consec = 0u64
+    let total_domain = 0u64
+    let total_infra = 0u64
+    let total_ok = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= ordered_names.len() {
+            break
+        }
+        let nm = ordered_names[i].clone()
+        if states_map.get_view_str(nm) is .Some(st) {
+            let st_c = VerifierHealthState {
+                name: st.name.clone(),
+                is_verifier: st.is_verifier,
+                consecutive_failures: st.consecutive_failures,
+                degraded: st.degraded,
+                last_classification: st.last_classification.clone(),
+                domain_fails: st.domain_fails,
+                infra_crashes: st.infra_crashes,
+                successes: st.successes,
+            }
+            total_domain = total_domain + st_c.domain_fails
+            total_infra = total_infra + st_c.infra_crashes
+            total_ok = total_ok + st_c.successes
+            if st_c.consecutive_failures > max_consec {
+                max_consec = st_c.consecutive_failures
+            }
+            if st_c.degraded {
+                any_degraded = true
+            }
+            summary.states.push(st_c)
+        }
+        continue(i + 1u64)
+    }
+    summary.domain_fails = total_domain
+    summary.infra_crashes = total_infra
+    summary.successes = total_ok
+    summary.degraded = any_degraded
+    summary.consecutive_failures = max_consec
+    summary
+}
+
+priv fn build_ledger_jsonl_from_array(arr: std.json.Value) -> Option<str> needs { std.sys.Random } {
+    let buf = std.bytes.Bytes.new()
+    let n = arr.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let .Some(item) = arr.at_view(i) else { return .None }
+        match item {
+            .Object { .. } => {}
+            _ => return .None,
+        }
+        let line = try {
+            canonical_json_value(item)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+            NotFound { .. } => return .None,
+        }
+        if i > 0u64 {
+            buf.push_byte(10u8)
+        }
+        buf.push_str(line)
+        continue(i + 1u64)
+    }
+    (try buf.to_str()).ok()
+}
+
+priv fn extract_provenance_source(root: std.SecureMap<str, std.json.Value>) -> str needs { std.sys.Random } {
+    if smap_get_str(root, "provenance_source") is .Some(ps) {
+        return ps
+    }
+    if root.get_view_str("provenance") is .Some(pv) {
+        if pv.as_str_view() is .Some(sv) {
+            return sv.to_owned()
+        }
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+        if pm_opt is .Some(pm) {
+            return smap_get_str(pm, "source") ?? ""
+        }
+    }
+    ""
+}
+
+pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Random } {
+    let cleaned = strip_utf8_bom_ledger(input_json).trim()
+    if cleaned.is_empty() {
+        return format_eval_json(false, "empty_input_json")
+    }
+
+    let val = try {
+        std.json.decode<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return format_eval_json(false, "invalid_json"),
+    }
+
+    let root_opt = try {
+        val_to_secure_map(val)?
+    } catch {
+        std.sys.IoError { .. } => return format_eval_json(false, "secure_map_io_error"),
+    }
+    let .Some(root) = root_opt else {
+        return format_eval_json(false, "invalid_json")
+    }
+
+    if smap_get_str(root, "mode") is .Some(mode) {
+        if mode == "tournament" {
+            return format_eval_json(false, "tournament_mode_requires_explicit_command")
+        }
+    }
+
+    if check_carryover_value(val, 0u64) is .Some(reason) {
+        return format_eval_json(false, reason)
+    }
+
+    let .Some(tier_str) = smap_get_str(root, "evidence_tier") else {
+        return format_eval_json(false, "missing_evidence_tier")
+    }
+    let .Some(tier) = parse_evidence_tier(tier_str) else {
+        return format_eval_json(false, "unknown_evidence_tier")
+    }
+
+    if check_provenance_value(val, 0u64) is .Some(reason) {
+        return format_eval_json(false, reason)
+    }
+
+    let cand = smap_get_str(root, "candidate_digest") ?? ""
+    if root.contains_str("candidate_id") {
+        let .Some(cid) = smap_get_str(root, "candidate_id") else {
+            return format_eval_json(false, "conflicting_candidate_alias")
+        }
+        if cid != cand {
+            return format_eval_json(false, "conflicting_candidate_alias")
+        }
+    }
+    let base = smap_get_str(root, "baseline_digest") ?? ""
+    let hyp = smap_get_str(root, "hypothesis_id") ?? ""
+    let diff_text = smap_get_str(root, "diff_text") ?? ""
+    let prov_source = extract_provenance_source(root)
+
+    let dry_run = smap_get_bool(root, "dry_run") ?? false
+    let fixture = smap_get_bool(root, "fixture") ?? false
+    let synthetic_test = smap_get_bool(root, "synthetic_test") ?? false
+    let is_estimate = smap_get_bool(root, "is_estimate") ?? false
+    let estimated = smap_get_bool(root, "estimated") ?? false
+
+    if root.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return format_eval_json(false, "secure_map_io_error"),
+        }
+        if dm_opt is .Some(dm) {
+            if smap_get_bool(dm, "dry_run") ?? false { dry_run = true }
+            if smap_get_bool(dm, "fixture") ?? false { fixture = true }
+            if smap_get_bool(dm, "synthetic_test") ?? false { synthetic_test = true }
+            if smap_get_bool(dm, "is_estimate") ?? false { is_estimate = true }
+            if smap_get_bool(dm, "estimated") ?? false { estimated = true }
+        }
+    }
+
+    if root.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return format_eval_json(false, "secure_map_io_error"),
+        }
+        if pm_opt is .Some(pm) {
+            if smap_get_bool(pm, "dry_run") ?? false { dry_run = true }
+            if smap_get_bool(pm, "fixture") ?? false { fixture = true }
+            if smap_get_bool(pm, "synthetic_test") ?? false { synthetic_test = true }
+            if smap_get_bool(pm, "is_estimate") ?? false { is_estimate = true }
+            if smap_get_bool(pm, "estimated") ?? false { estimated = true }
+        }
+    }
+
+    let cert = certify_promotable(
+        tier,
+        cand,
+        base,
+        hyp,
+        diff_text,
+        prov_source,
+        ProvenanceFlags {
+            dry_run: dry_run,
+            fixture: fixture,
+            synthetic_test: synthetic_test,
+            is_estimate: is_estimate,
+            estimated: estimated,
+        },
+    )
+    if cert.is_none() {
+        return match tier {
+            .Synthetic => format_eval_json(false, "non_promotable_tier_synthetic"),
+            .Executed => format_eval_json(false, "non_promotable_tier_executed"),
+            _ => {
+                if cand.trim().is_empty() || base.trim().is_empty() || hyp.trim().is_empty() {
+                    format_eval_json(false, "invalid_betting_key")
+                } else if prov_source != "live_execution" {
+                    format_eval_json(false, "non_live_provenance")
+                } else if dry_run || fixture || synthetic_test || is_estimate || estimated {
+                    format_eval_json(false, "disqualified_provenance_flag")
+                } else {
+                    format_eval_json(false, "null_or_comment_diff")
+                }
+            }
+        }
+    }
+
+    let savings_opt: Option<SignedSavings> = .None
+    let ledger_opt: Option<LedgerVisibilityReport> = .None
+    let verifier_opt: Option<VerifierEvalSummary> = .None
+    let reject_reason = ""
+
+    let has_root_savings_fields = has_any_savings_field_value(val, 0u64, true)
+    let eval_savings_forms = (if root.contains_str("savings") { 1u64 } else { 0u64 })
+        + (if root.contains_str("observations") { 1u64 } else { 0u64 })
+        + (if has_root_savings_fields { 1u64 } else { 0u64 })
+    if eval_savings_forms > 1u64 {
+        return format_eval_json_full(false, "ambiguous_savings_container", savings_opt, ledger_opt, verifier_opt)
+    }
+    if root.contains_str("ledger_jsonl") && root.contains_str("ledger_events") {
+        return format_eval_json_full(false, "ambiguous_ledger_container", savings_opt, ledger_opt, verifier_opt)
+    }
+    let root_scope_cand = cand.clone()
+    let root_scope_base = base.clone()
+    let root_scope_hyp = hyp.clone()
+    if validate_value_scope_keys(
+        val,
+        0u64,
+        mut root_scope_cand,
+        mut root_scope_base,
+        mut root_scope_hyp,
+        "cross_candidate_contamination",
+    ) is .Some(reason) {
+        return format_eval_json_full(false, reason, savings_opt, ledger_opt, verifier_opt)
+    }
+    let savings_val_opt: Option<view std.json.Value> = if root.get_view_str("savings") is .Some(sv) {
+        .Some(sv)
+    } else {
+        root.get_view_str("observations")
+    }
+    if savings_val_opt is .Some(sv) {
+        if !sv.is_array() {
+            return format_eval_json_full(false, "invalid_savings_array", savings_opt, ledger_opt, verifier_opt)
+        }
+        let ss = SignedSavings.new()
+        let scope_err = evaluate_savings_array_scoped(mut ss, sv, cand, base, hyp)
+        savings_opt = .Some(ss.clone())
+        if scope_err is .Some(err_reason) {
+            if reject_reason.is_empty() {
+                reject_reason = err_reason
+            }
+        } else if !ss.net_positive && reject_reason.is_empty() {
+            reject_reason = ss.reject_reason.clone()
+        }
+    } else if has_root_savings_fields && eval_savings_forms == 1u64 {
+        let ss = SignedSavings.new()
+        record_savings_value(mut ss, val, true)
+        savings_opt = .Some(ss.clone())
+        if !ss.net_positive && reject_reason.is_empty() {
+            reject_reason = ss.reject_reason.clone()
+        }
+    }
+
+    if root.contains_str("ledger_jsonl") {
+        let .Some(lj) = smap_get_str(root, "ledger_jsonl") else {
+            return format_eval_json_full(false, "invalid_ledger_jsonl", savings_opt, ledger_opt, verifier_opt)
+        }
+        let .Some(rep) = audit_capability_ledger_jsonl_scoped(lj, cand, base, hyp) else {
+            return format_eval_json_full(false, "secure_map_io_error", savings_opt, ledger_opt, verifier_opt)
+        }
+        let fake_rej = rep.fake_effective_rejected
+        let mal_lines = rep.malformed_lines
+        let aud_err = rep.audit_error.clone()
+        ledger_opt = .Some(rep)
+        if !aud_err.is_empty() && reject_reason.is_empty() {
+            reject_reason = aud_err
+        } else if mal_lines > 0u64 && reject_reason.is_empty() {
+            reject_reason = "malformed_ledger_jsonl"
+        } else if fake_rej > 0u64 && reject_reason.is_empty() {
+            reject_reason = "fake_effective_inflation"
+        }
+    } else if root.get_view_str("ledger_events") is .Some(le) {
+        if !le.is_array() {
+            return format_eval_json_full(false, "invalid_ledger_events", savings_opt, ledger_opt, verifier_opt)
+        }
+        let .Some(lj) = build_ledger_jsonl_from_array(le) else {
+            return format_eval_json_full(false, "invalid_ledger_events", savings_opt, ledger_opt, verifier_opt)
+        }
+        let .Some(rep) = audit_capability_ledger_jsonl_scoped(lj, cand, base, hyp) else {
+            return format_eval_json_full(false, "secure_map_io_error", savings_opt, ledger_opt, verifier_opt)
+        }
+        let fake_rej = rep.fake_effective_rejected
+        let mal_lines = rep.malformed_lines
+        let aud_err = rep.audit_error.clone()
+        ledger_opt = .Some(rep)
+        if !aud_err.is_empty() && reject_reason.is_empty() {
+            reject_reason = aud_err
+        } else if mal_lines > 0u64 && reject_reason.is_empty() {
+            reject_reason = "malformed_ledger_jsonl"
+        } else if fake_rej > 0u64 && reject_reason.is_empty() {
+            reject_reason = "fake_effective_inflation"
+        }
+    }
+
+    if root.get_view_str("verifier_events") is .Some(ve) {
+        if !ve.is_array() {
+            return format_eval_json_full(false, "invalid_verifier_events", savings_opt, ledger_opt, verifier_opt)
+        }
+        let vs = evaluate_verifier_events_array(ve, cand, base, hyp)
+        if !vs.error_reason.is_empty() {
+            return format_eval_json_full(false, vs.error_reason, savings_opt, ledger_opt, verifier_opt)
+        }
+        let is_deg = vs.degraded
+        verifier_opt = .Some(vs)
+        if is_deg && reject_reason.is_empty() {
+            reject_reason = "verifier_degraded"
+        }
+    }
+
+    let ok = reject_reason.is_empty()
+    format_eval_json_full(ok, reject_reason, savings_opt, ledger_opt, verifier_opt)
+}

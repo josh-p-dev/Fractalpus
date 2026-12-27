@@ -1,0 +1,593 @@
+namespace fractalpus.mcp
+
+// Unified Octopus tools: wave_compile, blood_bench, reopen_radar.
+
+priv struct WaveTarget {
+    lane: str,
+    lane_index: u64,
+    pattern: str,
+}
+
+priv struct WaveConflict {
+    lane_a: str,
+    lane_b: str,
+    target_a: str,
+    target_b: str,
+}
+
+priv struct CrateStat {
+    dir: str,
+    name: str,
+    version: str,
+    entry: str,
+    has_caps: bool,
+    blood_files: u64,
+    lines: u64,
+}
+
+priv fn collect_strict_str_array(v: std.json.Value, field_label: str, mut dst: Vec<str>) -> Option<str> {
+    if !v.is_array() {
+        return .Some("invalid_target_type:${field_label}_must_be_array")
+    }
+    let n = v.len()
+    for i in 0u64..n {
+        match v.at_view(i) {
+            .Some(item) => match item.as_str_view() {
+                .Some(sv) => {
+                    let s = sv.to_owned().trim()
+                    if s.is_empty() {
+                        return .Some("empty_target_pattern:${field_label}")
+                    }
+                    match wave_normalize_glob(s) {
+                        .Some(_) => dst.push(move s),
+                        .None => return .Some("invalid_glob_pattern:${s}"),
+                    }
+                },
+                .None => return .Some("invalid_target_element:${field_label}_must_contain_strings"),
+            },
+            .None => return .Some("invalid_target_element:${field_label}_must_contain_strings"),
+        }
+    }
+    .None
+}
+
+priv fn has_unrecognized_target_key_val(obj: std.json.Value) -> Option<str> {
+    let bad_keys = ["target", "glob", "file", "path", "paths", "owned_files", "owned_paths", "patterns"]
+    for k in bad_keys {
+        if obj.get_view(k).is_some() {
+            return .Some("unrecognized_target_key:${k}")
+        }
+    }
+    .None
+}
+
+priv fn has_unrecognized_target_key_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    let bad_keys = ["target", "glob", "file", "paths", "owned_files", "owned_paths", "patterns"]
+    for k in bad_keys {
+        if m.get_view_str(k).is_some() {
+            return .Some("unrecognized_target_key:${k}")
+        }
+    }
+    .None
+}
+
+priv fn collect_lane_targets_strict(
+    lanes_val: std.json.Value,
+    mut targets: Vec<WaveTarget>,
+    mut lane_count: Vec<u64>,
+    mut seen_lanes: Vec<str>,
+    mut duplicate_lanes: Vec<str>,
+) -> Option<str> {
+    if !lanes_val.is_array() {
+        return .Some("invalid_manifest_lanes_not_array")
+    }
+    let n = lanes_val.len()
+    for i in 0u64..n {
+        match lanes_val.at_view(i) {
+            .Some(lv) => {
+                if !lv.is_object() {
+                    return .Some("invalid_manifest_lane_not_object")
+                }
+                if has_unrecognized_target_key_val(lv) is .Some(err) {
+                    return .Some(err)
+                }
+                let lidx = lane_count[0u64]
+                lane_count[0u64] = lidx + 1u64
+
+                if lv.get_view("lane_id") is .Some(lidv) {
+                    if lidv.as_str_view() is .None {
+                        return .Some("invalid_lane_id_type")
+                    }
+                }
+                if lv.get_view("id") is .Some(idv) {
+                    if idv.as_str_view() is .None {
+                        return .Some("invalid_lane_id_type")
+                    }
+                }
+                if lv.get_view("slot") is .Some(sv) {
+                    if sv.as_str_view() is .None {
+                        return .Some("invalid_lane_slot_type")
+                    }
+                }
+                if lv.get_view("name") is .Some(nv) {
+                    if nv.as_str_view() is .None {
+                        return .Some("invalid_lane_name_type")
+                    }
+                }
+                let lane_name = val_get_str(
+                    lv,
+                    "lane_id",
+                    val_get_str(lv, "id", val_get_str(lv, "slot", val_get_str(lv, "name", "lane-$lidx"))),
+                ).trim()
+                if lane_name.is_empty() {
+                    return .Some("empty_lane_id")
+                }
+                if vec_contains_str(seen_lanes, lane_name) {
+                    if !vec_contains_str(duplicate_lanes, lane_name) {
+                        duplicate_lanes.push(lane_name.clone())
+                    }
+                } else {
+                    seen_lanes.push(lane_name.clone())
+                }
+
+                let lane_pats: Vec<str> = Vec.new()
+                if lv.get_view("targets") is .Some(tv) {
+                    if collect_strict_str_array(tv, "lanes[].targets", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("globs") is .Some(gv) {
+                    if collect_strict_str_array(gv, "lanes[].globs", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("owned_globs") is .Some(ogv) {
+                    if collect_strict_str_array(ogv, "lanes[].owned_globs", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lv.get_view("files") is .Some(fv) {
+                    if collect_strict_str_array(fv, "lanes[].files", mut lane_pats) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                if lane_pats.is_empty() {
+                    return .Some("empty_lane_targets:${lane_name}")
+                }
+                for j in 0u64..lane_pats.len() {
+                    targets.push(WaveTarget { lane: lane_name.clone(), lane_index: lidx, pattern: lane_pats[j].clone() })
+                }
+            },
+            .None => return .Some("invalid_manifest_lane_not_object"),
+        }
+    }
+    .None
+}
+
+priv fn collect_wave_from_map_strict(
+    m: std.SecureMap<str, std.json.Value>,
+    mut targets: Vec<WaveTarget>,
+    mut lane_count: Vec<u64>,
+    mut seen_lanes: Vec<str>,
+    mut duplicate_lanes: Vec<str>,
+) -> Option<str> {
+    if has_unrecognized_target_key_map(m) is .Some(err) {
+        return .Some(err)
+    }
+    if m.get_view_str("lanes") is .Some(lv) {
+        if collect_lane_targets_strict(lv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    if m.get_view_str("conversations") is .Some(cv) {
+        if collect_lane_targets_strict(cv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    if m.get_view_str("targets") is .Some(tv) {
+        let mt: Vec<str> = Vec.new()
+        if collect_strict_str_array(tv, "targets", mut mt) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mt.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "target-$i", lane_index: lidx, pattern: mt[i].clone() })
+        }
+    }
+    if m.get_view_str("globs") is .Some(gv) {
+        let mg: Vec<str> = Vec.new()
+        if collect_strict_str_array(gv, "globs", mut mg) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mg.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "glob-$i", lane_index: lidx, pattern: mg[i].clone() })
+        }
+    }
+    if m.get_view_str("owned_globs") is .Some(ogv) {
+        let mog: Vec<str> = Vec.new()
+        if collect_strict_str_array(ogv, "owned_globs", mut mog) is .Some(err) {
+            return .Some(err)
+        }
+        for i in 0u64..mog.len() {
+            let lidx = lane_count[0u64]
+            lane_count[0u64] = lidx + 1u64
+            targets.push(WaveTarget { lane: "owned_glob-$i", lane_index: lidx, pattern: mog[i].clone() })
+        }
+    }
+    .None
+}
+
+pub fn tool_wave_compile(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let manifest_path = secure_get_str(args, "manifest_path", "").trim()
+    let targets: Vec<WaveTarget> = Vec.new()
+    let lane_count: Vec<u64> = Vec.new()
+    lane_count.push(0u64)
+    let seen_lanes: Vec<str> = Vec.new()
+    let duplicate_lanes: Vec<str> = Vec.new()
+    let source = "args"
+
+    if !manifest_path.is_empty() {
+        let safe_manifest = match validate_safe_repo_path(repo_root, manifest_path) {
+            .Some(p) => p,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+        }
+        source = manifest_path.clone()
+        match read_config_classified(safe_manifest) {
+            .Missing => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"manifest_not_found\"}" },
+            .Unreadable(reason) => {
+                let eb = std.bytes.Bytes.with_capacity(128u64)
+                eb.push_str("{\"ok\":false,\"error\":\"manifest_unreadable\",\"disjoint\":false,\"detail\":")
+                push_json_str(mut eb, reason)
+                eb.push_byte(125u8)
+                return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"manifest_unreadable\",\"disjoint\":false}" }
+            },
+            .InvalidJson => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"invalid_manifest_json\",\"disjoint\":false}" },
+            .Valid(mm, _) => {
+                if collect_wave_from_map_strict(mm, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_manifest\",\"disjoint\":false,\"detail\":")
+                    push_json_str(mut eb, err)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_manifest\",\"disjoint\":false}" }
+                }
+                if targets.is_empty() {
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"empty_manifest\",\"disjoint\":false}" }
+                }
+            },
+        }
+    } else {
+        if collect_wave_from_map_strict(args, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"error\":\"invalid_wave_args\",\"disjoint\":false,\"detail\":")
+            push_json_str(mut eb, err)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_wave_args\",\"disjoint\":false}" }
+        }
+        if targets.is_empty() {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"missing_wave_targets\",\"disjoint\":false}" }
+        }
+    }
+
+    if !duplicate_lanes.is_empty() {
+        let dup_out = std.bytes.Bytes.with_capacity(256u64)
+        dup_out.push_str("{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false,\"duplicate_lanes\":")
+        push_str_vec_json(mut dup_out, duplicate_lanes)
+        dup_out.push_byte(125u8)
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: dup_out.to_str() ?? "{\"ok\":false,\"error\":\"duplicate_lane_id\",\"disjoint\":false}",
+        }
+    }
+
+    let conflicts: Vec<WaveConflict> = Vec.new()
+    for i in 0u64..targets.len() {
+        for j in (i + 1u64)..targets.len() {
+            if targets[i].lane_index == targets[j].lane_index {
+                continue
+            }
+            if wave_patterns_overlap(targets[i].pattern, targets[j].pattern) {
+                conflicts.push(WaveConflict {
+                    lane_a: targets[i].lane.clone(),
+                    lane_b: targets[j].lane.clone(),
+                    target_a: targets[i].pattern.clone(),
+                    target_b: targets[j].pattern.clone(),
+                })
+            }
+        }
+    }
+
+    let disjoint = conflicts.len() == 0u64
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"source\":")
+    push_json_str(mut out, source)
+    out.push_str(",\"lane_count\":")
+    push_u64(mut out, lane_count[0u64])
+    out.push_str(",\"target_count\":")
+    push_u64(mut out, targets.len())
+    out.push_str(",\"disjoint\":")
+    push_bool(mut out, disjoint)
+    out.push_str(",\"conflict_count\":")
+    push_u64(mut out, conflicts.len())
+    out.push_str(",\"conflicts\":[")
+    for i in 0u64..conflicts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"lane_a\":")
+        push_json_str(mut out, conflicts[i].lane_a)
+        out.push_str(",\"lane_b\":")
+        push_json_str(mut out, conflicts[i].lane_b)
+        out.push_str(",\"target_a\":")
+        push_json_str(mut out, conflicts[i].target_a)
+        out.push_str(",\"target_b\":")
+        push_json_str(mut out, conflicts[i].target_b)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"disjoint\":true,\"conflict_count\":0}" }
+}
+
+priv fn parse_quoted_field(text: str, key: str) -> str {
+    let lines = text.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if starts_with_str(line, key) {
+            let rest_view: view str = line[key.len()..line.len()]
+            let rest = rest_view.to_owned().trim()
+            if starts_with_str(rest, "\"") {
+                let b: [u8] = rest
+                let end: u64 = 1u64
+                while end < b.len && b[end] != 34u8 {
+                    end = end + 1u64
+                }
+                if end > 1u64 {
+                    let val_view: view str = rest[1u64..end]
+                    return val_view.to_owned()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn count_blood_files_and_lines(abs_dir: str, depth: u64, max_depth: u64, mut stats: Vec<u64>) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        if is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            let nested_manifest = canonicalize_path_lex(std.path.join(child_abs, "package.blood"))
+            if !path_exists_safe(nested_manifest) {
+                count_blood_files_and_lines(child_abs, depth + 1u64, max_depth, mut stats)
+            }
+        } else if ends_with_ci(name, ".blood") {
+            match read_file_text_opt(child_abs) {
+                .Some(content) => {
+                    stats[0u64] = stats[0u64] + 1u64
+                    stats[1u64] = stats[1u64] + count_lines(content)
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn walk_blood_crates(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    max_depth: u64,
+    mut crates: Vec<CrateStat>,
+) needs { std.sys.Fs } {
+    if depth > max_depth {
+        return
+    }
+    let manifest_path = canonicalize_path_lex(std.path.join(abs_dir, "package.blood"))
+    match read_file_text_opt(manifest_path) {
+        .Some(manifest_txt) => {
+            let name = parse_quoted_field(manifest_txt, "name:")
+            let version = parse_quoted_field(manifest_txt, "version:")
+            let entry = parse_quoted_field(manifest_txt, "entry:")
+            let has_caps = manifest_txt.contains("caps:")
+            let stats: Vec<u64> = Vec.new()
+            stats.push(0u64)
+            stats.push(0u64)
+            count_blood_files_and_lines(abs_dir, 0u64, 3u64, mut stats)
+            crates.push(CrateStat {
+                dir: if rel_dir.is_empty() { "." } else { rel_dir.clone() },
+                name,
+                version,
+                entry,
+                has_caps,
+                blood_files: stats[0u64],
+                lines: stats[1u64],
+            })
+        },
+        .None => (),
+    }
+    if depth >= max_depth {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." || is_scan_skip_dir(name) {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
+            continue
+        }
+        if is_dir_safe(child_abs) {
+            walk_blood_crates(child_abs, child_rel, depth + 1u64, max_depth, mut crates)
+        }
+    }
+}
+
+pub fn tool_blood_bench(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
+    let subpath = secure_get_str(args, "subpath", "fractalpus-native")
+    let safe_root = match validate_safe_repo_path(repo_root, subpath) {
+        .Some(p) => p,
+        .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" },
+    }
+
+    let crates: Vec<CrateStat> = Vec.new()
+    if is_dir_safe(safe_root) {
+        walk_blood_crates(safe_root, subpath, 0u64, 3u64, mut crates)
+    }
+
+    let total_files: u64 = 0u64
+    let total_lines: u64 = 0u64
+    for i in 0u64..crates.len() {
+        total_files = total_files + crates[i].blood_files
+        total_lines = total_lines + crates[i].lines
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"status\":\"inventory_only\",\"mode\":\"inventory_only\",\"executed\":false,\"benchmark_executed\":false,\"external_calls_made\":0,\"root\":")
+    push_json_str(mut out, subpath)
+    out.push_str(",\"crate_count\":")
+    push_u64(mut out, crates.len())
+    out.push_str(",\"total_blood_files\":")
+    push_u64(mut out, total_files)
+    out.push_str(",\"total_lines\":")
+    push_u64(mut out, total_lines)
+    out.push_str(",\"crates\":[")
+    for i in 0u64..crates.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"dir\":")
+        push_json_str(mut out, crates[i].dir)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, crates[i].name)
+        out.push_str(",\"version\":")
+        push_json_str(mut out, crates[i].version)
+        out.push_str(",\"entry\":")
+        push_json_str(mut out, crates[i].entry)
+        out.push_str(",\"has_caps\":")
+        push_bool(mut out, crates[i].has_caps)
+        out.push_str(",\"blood_files\":")
+        push_u64(mut out, crates[i].blood_files)
+        out.push_str(",\"lines\":")
+        push_u64(mut out, crates[i].lines)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: false, payload_json: out.to_str() ?? "{\"ok\":true,\"status\":\"inventory_only\",\"executed\":false,\"crate_count\":0}" }
+}
+
+pub fn tool_reopen_radar(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let graveyard_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/graveyard.jsonl"))
+    let radar_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/reopen_radar.json"))
+
+    let graveyard_present = false
+    let graveyard_count: u64 = 0u64
+    let signals_buf = std.bytes.Bytes.with_capacity(256u64)
+    signals_buf.push_byte(91u8)
+    let emitted_signals: u64 = 0u64
+
+    match read_file_classified(graveyard_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"error\":\"graveyard_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"graveyard_unreadable\"}" }
+        },
+        .Ok(raw) => {
+            graveyard_present = true
+            let lines = split_lines_nonempty(raw)
+            for i in 0u64..lines.len() {
+                match decode_json_map_opt(lines[i]) {
+                    .Some(_) => {
+                        graveyard_count = graveyard_count + 1u64
+                        if emitted_signals < 20u64 {
+                            if emitted_signals > 0u64 {
+                                signals_buf.push_byte(44u8)
+                            }
+                            let (red, _rc) = redact_sensitive_text(lines[i])
+                            push_json_str(mut signals_buf, red)
+                            emitted_signals = emitted_signals + 1u64
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+    }
+
+    let (radar_present, radar_valid, radar_map_opt) = read_config_map(radar_path)
+    let reopen_count: u64 = graveyard_count
+    match radar_map_opt {
+        .Some(rm) => {
+            match rm.get_view_str("signals") {
+                .Some(sv) => {
+                    if sv.is_array() {
+                        let n = sv.len()
+                        reopen_count = reopen_count + n
+                        for i in 0u64..n {
+                            if emitted_signals >= 20u64 {
+                                break
+                            }
+                            match sv.at_view(i) {
+                                .Some(item) => {
+                                    if emitted_signals > 0u64 {
+                                        signals_buf.push_byte(44u8)
+                                    }
+                                    let ibuf = std.bytes.Bytes.new()
+                                    encode_json_val_redacted(mut ibuf, item)
+                                    push_json_str(mut signals_buf, ibuf.to_str() ?? "{}")
+                                    emitted_signals = emitted_signals + 1u64
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    signals_buf.push_byte(93u8)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"graveyard_present\":")
+    push_bool(mut out, graveyard_present)
+    out.push_str(",\"graveyard_count\":")
+    push_u64(mut out, graveyard_count)
+    out.push_str(",\"radar_present\":")
+    push_bool(mut out, radar_present)
+    out.push_str(",\"radar_valid_json\":")
+    push_bool(mut out, radar_valid)
+    out.push_str(",\"reopen_count\":")
+    push_u64(mut out, reopen_count)
+    out.push_str(",\"signals\":")
+    out.push_str(signals_buf.to_str() ?? "[]")
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"reopen_count\":0,\"signals\":[]}" }
+}

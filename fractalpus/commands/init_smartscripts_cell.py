@@ -30,6 +30,7 @@ _INSTALL_NATIVE_HELP = (
     "Synchronously download and verify the unified native Blood binary from GitHub Releases during init."
 )
 _DAY0_BUDGET_SECONDS = 3.0
+_MANAGED_START_MARKER = "<!-- FRACTALPUS:MANAGED:START -->"
 _MANAGED_END_MARKER = "<!-- FRACTALPUS:MANAGED:END -->"
 _PLAYBOOK_HEADING = "### 4-System Yin-Yang Keys & Full Power Playbook"
 _PLAYBOOK_SECTION = (
@@ -400,14 +401,27 @@ def _inject_four_system_playbook(repo_dir: Path) -> bool:
     agents_path = repo_dir / "AGENTS.md"
     if not agents_path.is_file():
         return False
-    text = agents_path.read_text(encoding="utf-8", errors="replace")
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if _PLAYBOOK_HEADING in normalized or _MANAGED_END_MARKER not in normalized:
+    try:
+        with agents_path.open("r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeError):
         return False
-    before, sep, after = normalized.partition(_MANAGED_END_MARKER)
-    prefix = before.rstrip("\n")
-    updated = f"{prefix}\n\n{_PLAYBOOK_SECTION}{sep}{after}"
-    agents_path.write_text(updated, encoding="utf-8", newline="\n")
+    if text.count(_MANAGED_START_MARKER) != 1 or text.count(_MANAGED_END_MARKER) != 1:
+        return False
+    start_idx = text.find(_MANAGED_START_MARKER)
+    end_idx = text.find(_MANAGED_END_MARKER)
+    if start_idx >= end_idx:
+        return False
+    if _PLAYBOOK_HEADING in text:
+        return False
+    eol = "\r\n" if "\r\n" in text else "\n"
+    before = text[:end_idx]
+    after = text[end_idx:]
+    prefix = before.rstrip("\r\n")
+    section = _PLAYBOOK_SECTION.replace("\n", eol)
+    updated = f"{prefix}{eol}{eol}{section}{after}"
+    with agents_path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(updated)
     return True
 
 

@@ -16,7 +16,7 @@ import shutil
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from fractalpus.stack_profiler import MCP_SERVER_HINT as _MCP_SERVER_HINT
 from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
@@ -182,42 +182,40 @@ def check_jev_api_key_presence() -> dict[str, Any]:
     }
 
 
-def _has_nonempty_keyfile(repo_path: Path | None, filenames: tuple[str, ...]) -> bool:
-    """Return True if any named file under ``<repo>/.ops/`` exists and is non-empty.
-
-    Uses filesystem metadata only; NEVER reads file contents.
-    """
-    if repo_path is None:
-        return False
-    ops_dir = Path(repo_path) / ".ops"
-    for name in filenames:
-        candidate = ops_dir / name
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def check_recommended_keys_presence(repo_path: Path | None = None) -> dict[str, Any]:
+def check_recommended_keys_presence(
+    repo_path: Path | None = None,
+    *,
+    secrets_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_windows_registry: bool = True,
+) -> dict[str, Any]:
     """Check boolean presence of recommended 4-System API keys (zero secret leak).
 
-    Checks environment variable truthiness and optional repo-local ``.ops/``
-    keyfile existence/size only. NEVER reads, returns, logs, or prints key bytes.
+    Delegates to ``fractalpus.keys_setup.keys_status`` so global
+    ``~/.fractalpus/secrets.json``, ``.ops/.jev.key``,
+    ``.ops/fractalpus.local.json``, and environment variables are all detected
+    consistently. NEVER returns, logs, or prints key bytes.
     """
-    openrouter_configured = bool((os.environ.get("OPENROUTER_API_KEY") or "").strip()) or _has_nonempty_keyfile(
-        repo_path, (".openrouter.key", "openrouter.key")
+    from fractalpus.keys_setup import keys_status
+
+    status = keys_status(
+        repo_root=repo_path,
+        secrets_path=secrets_path,
+        env=env,
+        allow_windows_registry=allow_windows_registry,
     )
-    jev_configured = bool((os.environ.get("JEV_API_KEY") or "").strip()) or _has_nonempty_keyfile(
-        repo_path, (".jev.key", "jev.key")
-    )
+    providers = status.get("providers") or {}
+    or_info = providers.get("openrouter") or {}
+    jev_info = providers.get("jev") or {}
+    openrouter_configured = bool(or_info.get("configured"))
+    jev_configured = bool(jev_info.get("configured"))
     return {
         "openrouter": {
             "env_var": "OPENROUTER_API_KEY",
             "model": DEFAULT_OPENROUTER_MODEL,
             "priority": "HIGHLY RECOMMENDED",
             "configured": openrouter_configured,
+            "source": or_info.get("source"),
             "fallback": "zero_crash_offline_fail_open",
         },
         "jev": {
@@ -225,6 +223,7 @@ def check_recommended_keys_presence(repo_path: Path | None = None) -> dict[str, 
             "model": DEFAULT_JEV_CONFIG["model"],
             "priority": "HIGHLY RECOMMENDED",
             "configured": jev_configured,
+            "source": jev_info.get("source"),
             "endpoint": "https://api.typesafe.ai/v1/systemone",
             "fallback": "deterministic_multi_signal_gear_shifting",
         },

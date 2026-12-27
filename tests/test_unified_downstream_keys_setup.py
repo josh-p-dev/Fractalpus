@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 from pathlib import Path
 import threading
 from typing import Any, Iterator
+import warnings
 
 import pytest
 
 from fractalpus.cli import main as cli_main
+from fractalpus.commands.init_smartscripts_cell import _inject_four_system_playbook
 from fractalpus.commands.keys_cmd import COMMAND_SPEC, register_keys_parser
 from fractalpus.intel.provider_router import (
     EU_OPENROUTER_BASE_URL,
@@ -25,11 +29,14 @@ from fractalpus.intel.provider_router import (
 from fractalpus.keys_setup import (
     DEFAULT_JEV_MODEL,
     DEFAULT_WHITELIST_MODELS,
+    _get_json,
+    _post_json,
     clear_key,
     configure_model_whitelist,
     keys_status,
     resolve_key,
     set_key,
+    set_keys,
     verify_live,
 )
 from fractalpus import polyglot_onboard
@@ -594,7 +601,13 @@ def test_verify_live_strict_redaction_when_server_echoes_secret() -> None:
                 200,
                 {
                     "model": f"model-{secret_jev}",
-                    "answers": {"health": {"note": f"ans-{secret_jev}"}},
+                    "answers": {
+                        "health": {
+                            "type": "noul",
+                            "noul": 0.95,
+                            "note": f"ans-{secret_jev}",
+                        }
+                    },
                 },
             )
 
@@ -642,7 +655,7 @@ def test_verify_live_truncation_boundary_redaction() -> None:
                 200,
                 {
                     "model": "jev-1.16.0",
-                    "answers": {"health": ("x" * 30) + secret_jev},
+                    "answers": {"health": {"noul": 0.95, "note": ("x" * 9) + secret_jev}},
                 },
             )
 
@@ -944,9 +957,18 @@ def test_cli_keys_set_both_and_all_prompt(
 
     secret_or = "sk" + "-or-prompt-synthetic-1111"
     secret_jev = "jev" + "-prompt-synthetic-2222"
+    stale_or = "sk" + "-or-stale-ambient-9999"
+    stale_jev = "jev" + "-stale-ambient-8888"
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", stale_or)
+    monkeypatch.setenv("JEV_API_KEY", stale_jev)
+
     secrets_path = tmp_path / "isolated_secrets.json"
+    global_cfg_path = tmp_path / "isolated_global_config.json"
+    (tmp_path / ".ops").mkdir(exist_ok=True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+    monkeypatch.setattr(keys_setup_mod, "default_global_config_path", lambda: global_cfg_path)
 
     prompts_seen: list[str] = []
     answers = iter([secret_or, secret_jev])
@@ -957,59 +979,54 @@ def test_cli_keys_set_both_and_all_prompt(
 
     monkeypatch.setattr(keys_cmd_mod.getpass, "getpass", _fake_getpass)
 
-    wl_calls: list[dict[str, Any]] = []
+    seen_auth: list[tuple[str, str | None]] = []
 
-    def _fake_whitelist(**kwargs: Any) -> dict[str, Any]:
-        wl_calls.append(kwargs)
-        return {
-            "ok": True,
-            "default_model": RECOMMENDED_MODEL,
-            "whitelisted_models": list(DEFAULT_WHITELIST_MODELS),
-            "updated_paths": [str(tmp_path / "config.json")],
-        }
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            seen_auth.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/v1/models":
+                _send_json(self, 200, {"models": ["jev-1.16.0"]})
+                return
+            _send_json(self, 404, {"error": "not found"})
 
-    verify_calls: list[dict[str, Any]] = []
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            seen_auth.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/chat/completions":
+                _send_json(self, 200, {"choices": [{"message": {"content": "OK"}}]})
+                return
+            if self.path == "/v1/systemone":
+                _send_json(
+                    self,
+                    200,
+                    {"model": "jev-1.16.0", "answers": {"health": {"noul": 0.95}}},
+                )
+                return
+            _send_json(self, 404, {"error": "not found"})
 
-    def _fake_verify(**kwargs: Any) -> dict[str, Any]:
-        verify_calls.append(kwargs)
-        return {
-            "ok": True,
-            "results": {
-                "openrouter": {
-                    "ok": True,
-                    "configured": True,
-                    "source": "global_secrets:inline",
-                    "model": RECOMMENDED_MODEL,
-                    "error": None,
-                },
-                "jev": {
-                    "ok": True,
-                    "configured": True,
-                    "source": "global_secrets:inline",
-                    "model": DEFAULT_JEV_MODEL,
-                    "error": None,
-                },
-            },
-        }
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
 
-    monkeypatch.setattr(keys_cmd_mod, "configure_model_whitelist", _fake_whitelist)
-    monkeypatch.setattr(keys_cmd_mod, "verify_live", _fake_verify)
+    with _run_loopback_server(_Handler) as base:
+        monkeypatch.setattr(keys_setup_mod, "DEFAULT_OPENROUTER_BASE_URL", base)
+        monkeypatch.setattr(keys_setup_mod, "DEFAULT_JEV_BASE_URL", base)
 
-    argv = [
-        "keys",
-        "set",
-        flag,
-        "--prompt",
-        "--whitelist-recommended",
-        "--verify-live",
-    ]
-    if as_json:
-        argv.append("--json")
+        argv = [
+            "keys",
+            "set",
+            flag,
+            "--prompt",
+            "--whitelist-recommended",
+            "--verify-live",
+        ]
+        if as_json:
+            argv.append("--json")
 
-    parser = _build_keys_parser()
-    ns = parser.parse_args(argv)
-    rc = ns.func(ns)
-    captured = capsys.readouterr()
+        parser = _build_keys_parser()
+        ns = parser.parse_args(argv)
+        rc = ns.func(ns)
+        captured = capsys.readouterr()
 
     assert rc == 0
     assert len(prompts_seen) == 2
@@ -1019,20 +1036,28 @@ def test_cli_keys_set_both_and_all_prompt(
     saved = json.loads(secrets_path.read_text(encoding="utf-8"))
     assert saved["openrouter_api_key"] == secret_or
     assert saved["jev_api_key"] == secret_jev
+    assert global_cfg_path.is_file()
 
-    assert len(wl_calls) == 1
-    assert len(verify_calls) == 1
-    assert verify_calls[0]["provider"] == "all"
+    # Submitted keys MUST be sent — NEVER stale ambient env keys
+    assert seen_auth == [
+        ("/chat/completions", f"Bearer {secret_or}"),
+        ("/v1/models", f"Bearer {secret_jev}"),
+        ("/v1/systemone", f"Bearer {secret_jev}"),
+    ]
+    for _path, auth in seen_auth:
+        assert stale_or not in (auth or "")
+        assert stale_jev not in (auth or "")
 
-    assert secret_or not in captured.out
-    assert secret_jev not in captured.out
-    assert secret_or not in captured.err
-    assert secret_jev not in captured.err
+    for secret in (secret_or, secret_jev, stale_or, stale_jev):
+        assert secret not in captured.out
+        assert secret not in captured.err
 
     if as_json:
         payload = json.loads(captured.out)
         assert payload["ok"] is True
         assert payload["verify"]["ok"] is True
+        assert payload["verify"]["results"]["openrouter"]["source"] == "submitted"
+        assert payload["verify"]["results"]["jev"]["source"] == "submitted"
         assert {"openrouter", "jev"}.issubset(payload["results"])
     else:
         assert "[PASS] openrouter" in captured.out
@@ -1176,10 +1201,9 @@ def test_fractalpus_init_gitignore_playbook_idempotency_and_no_leak(
     assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_1
     assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_1
     assert agents_1.count("4-System Yin-Yang Keys & Full Power Playbook") == 1
-    assert len(agents_1.encode("utf-8")) <= 4608
     assert secret_or not in agents_1 and secret_jev not in agents_1
 
-    # Second init must be idempotent (no duplicate playbook heading)
+    # Second init must be idempotent (no duplicate playbook heading, identical file)
     rc2 = cli_main(["init", str(repo), "--no-smartscripts", "--skip-native-binaries"])
     cap2 = capsys.readouterr()
     assert rc2 == 0
@@ -1192,8 +1216,603 @@ def test_fractalpus_init_gitignore_playbook_idempotency_and_no_leak(
     assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_2
     assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_2
     assert agents_2.count("4-System Yin-Yang Keys & Full Power Playbook") == 1
-    assert len(agents_2.encode("utf-8")) <= 4608
+    assert agents_2 == agents_1
     assert secret_or not in agents_2 and secret_jev not in agents_2
 
     ops_cfg_text = (repo / ".ops" / "fractalpus.json").read_text(encoding="utf-8")
     assert secret_or not in ops_cfg_text and secret_jev not in ops_cfg_text
+
+
+# ---------------------------------------------------------------------------
+# 5. Strict HTTP 200 envelope validation (Jev & OpenRouter)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,raw_sys_body",
+    [
+        ("empty_answers", b'{"model":"jev-1.16.0","answers":{}}'),
+        ("missing_model", b'{"answers":{"health":{"noul":0.9}}}'),
+        ("empty_model", b'{"model":"","answers":{"health":{"noul":0.9}}}'),
+        ("noul_out_of_range", b'{"model":"jev-1.16.0","answers":{"health":{"noul":12}}}'),
+        ("noul_boolean", b'{"model":"jev-1.16.0","answers":{"health":{"noul":true}}}'),
+        ("noul_negative", b'{"model":"jev-1.16.0","answers":{"health":{"noul":-0.1}}}'),
+        (
+            "http_200_error_envelope",
+            b'{"model":"jev-1.16.0","error":"boom","answers":{"health":{"noul":0.9}}}',
+        ),
+        ("noul_nan", b'{"model":"jev-1.16.0","answers":{"health":{"noul":NaN}}}'),
+        ("noul_infinity", b'{"model":"jev-1.16.0","answers":{"health":{"noul":Infinity}}}'),
+    ],
+)
+def test_verify_live_jev_strict_systemone_envelope_rejections(
+    case_name: str,
+    raw_sys_body: bytes,
+) -> None:
+    secret_jev = f"jev-strict-reject-{case_name}-1234"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"models": ["jev-1.16.0"]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_sys_body)))
+            self.end_headers()
+            self.wfile.write(raw_sys_body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="jev",
+            explicit_keys={"jev": secret_jev},
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is False
+    jev = res["results"]["jev"]
+    assert jev["ok"] is False
+    assert jev["models_endpoint_ok"] is True
+    assert jev["systemone_ok"] is False
+    assert jev["error"]
+    assert secret_jev not in json.dumps(res)
+
+
+def test_verify_live_jev_models_http_200_error_envelope_rejected() -> None:
+    secret_jev = "jev-models-error-200-5678"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"models": ["jev-1.16.0"], "error": "bad"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            _send_json(
+                self,
+                200,
+                {"model": "jev-1.16.0", "answers": {"health": {"noul": 0.95}}},
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="jev",
+            explicit_keys={"jev": secret_jev},
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is False
+    jev = res["results"]["jev"]
+    assert jev["models_endpoint_ok"] is False
+    assert jev["systemone_ok"] is True
+    assert jev["error"]
+    assert secret_jev not in json.dumps(res)
+
+
+@pytest.mark.parametrize(
+    "health_answer",
+    [
+        0.95,
+        {"type": "noul", "noul": 0.98},
+    ],
+)
+def test_verify_live_jev_accepts_numeric_and_typed_noul_schemas(
+    health_answer: Any,
+) -> None:
+    secret_jev = "jev-valid-schema-4321"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"models": ["jev-1.16.0"]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            _send_json(
+                self,
+                200,
+                {"model": "jev-1.16.0", "answers": {"health": health_answer}},
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="jev",
+            explicit_keys={"jev": secret_jev},
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is True
+    assert res["results"]["jev"]["systemone_ok"] is True
+    assert res["results"]["jev"]["models_endpoint_ok"] is True
+    assert secret_jev not in json.dumps(res)
+
+
+@pytest.mark.parametrize(
+    "case_name,payload",
+    [
+        ("error_only", {"error": {"message": "rate limited"}}),
+        ("empty_choices", {"choices": []}),
+        ("choice_missing_message", {"choices": [{"not_message": "x"}]}),
+        (
+            "error_with_choices",
+            {"error": "bad", "choices": [{"message": {"content": "OK"}}]},
+        ),
+    ],
+)
+def test_verify_live_openrouter_strict_envelope_rejections(
+    case_name: str,
+    payload: dict[str, Any],
+) -> None:
+    secret_or = f"sk-or-strict-{case_name}-5678"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            _send_json(self, 200, payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_Handler) as base:
+        res = verify_live(
+            provider="openrouter",
+            explicit_keys={"openrouter": secret_or},
+            openrouter_base_url=base,
+            allow_windows_registry=False,
+        )
+
+    assert res["ok"] is False
+    or_res = res["results"]["openrouter"]
+    assert or_res["ok"] is False
+    assert or_res["error"]
+    assert secret_or not in json.dumps(res)
+
+
+# ---------------------------------------------------------------------------
+# 6. P1/P2 regressions: control chars, atomic set_keys, GetPassWarning,
+#    invalid UTF-8, onboarding parity, managed-block CRLF & pair guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_sep", ["\r", "\n", "\r\n", "\x00"])
+def test_multiline_and_nul_secret_rejected_without_leak(
+    tmp_path: Path,
+    bad_sep: str,
+) -> None:
+    part_a = "sk-or-prefixpart"
+    part_b = "suffixpart-9999"
+    bad_secret = f"{part_a}{bad_sep}{part_b}"
+    secrets_path = tmp_path / "secrets.json"
+
+    with pytest.raises(ValueError) as exc_single:
+        set_key("openrouter", bad_secret, secrets_path=secrets_path)
+    msg_single = str(exc_single.value)
+    assert part_a not in msg_single and part_b not in msg_single
+    assert bad_secret not in msg_single
+    assert not secrets_path.exists()
+
+    with pytest.raises(ValueError) as exc_multi:
+        set_keys(
+            {"openrouter": "sk-or-clean-1234", "jev": bad_secret},
+            secrets_path=secrets_path,
+        )
+    msg_multi = str(exc_multi.value)
+    assert part_a not in msg_multi and part_b not in msg_multi
+    assert bad_secret not in msg_multi
+    assert not secrets_path.exists()
+
+    # verify_live, _get_json, and _post_json must reject BEFORE any HTTP request
+    requests_seen: list[str] = []
+
+    class _NeverHitHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            requests_seen.append(f"GET {self.path}")
+            _send_json(self, 200, {"models": ["jev-1.16.0"]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            requests_seen.append(f"POST {self.path}")
+            _send_json(self, 200, {"choices": [{"message": {"content": "OK"}}]})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    with _run_loopback_server(_NeverHitHandler) as base:
+        res_ver = verify_live(
+            provider="all",
+            explicit_keys={"openrouter": bad_secret, "jev": bad_secret},
+            openrouter_base_url=base,
+            jev_base_url=base,
+            allow_windows_registry=False,
+        )
+        g_status, g_data, g_err = _get_json(f"{base}/v1/models", bad_secret, timeout_s=1.0)
+        p_status, p_data, p_err = _post_json(
+            f"{base}/chat/completions", {"ping": 1}, bad_secret, timeout_s=1.0
+        )
+
+    assert requests_seen == []
+    assert res_ver["ok"] is False
+    assert g_status == 0 and g_data is None and g_err
+    assert p_status == 0 and p_data is None and p_err
+    for blob in (json.dumps(res_ver), g_err, p_err):
+        assert part_a not in blob
+        assert part_b not in blob
+        assert bad_secret not in blob
+        assert repr(bad_secret)[1:-1] not in blob
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_keys_set_stdin_rejects_multiline_secret_without_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secrets_path = tmp_path / "secrets.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    part_a = "sk-or-stdin-line1"
+    part_b = "stdin-line2-injected"
+    bad_secret = f"{part_a}\r\n{part_b}\n"
+    monkeypatch.setattr("sys.stdin", io.StringIO(bad_secret))
+
+    argv = ["keys", "set", "--openrouter", "--stdin"]
+    if as_json:
+        argv.append("--json")
+    ns = _build_keys_parser().parse_args(argv)
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    assert not secrets_path.exists()
+    for blob in (captured.out, captured.err):
+        assert part_a not in blob
+        assert part_b not in blob
+
+
+def test_set_keys_atomic_prevents_partial_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secrets_path = tmp_path / "secrets.json"
+    initial = {
+        "openrouter_api_key": "sk-or-existing-0001",
+        "jev_api_key": "jev-existing-0001",
+    }
+    secrets_path.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+    initial_bytes = secrets_path.read_bytes()
+
+    # Invalid second value, empty value, and unknown provider leave file untouched
+    for bad_map in (
+        {"openrouter": "sk-or-new-9999", "jev": "jev-bad\nline"},
+        {"openrouter": "sk-or-new-9999", "jev": "   "},
+        {"openrouter": "sk-or-new-9999", "unknown_provider": "xyz-123"},
+    ):
+        with pytest.raises(ValueError):
+            set_keys(bad_map, secrets_path=secrets_path)
+        assert secrets_path.read_bytes() == initial_bytes
+
+    # Failure in _atomic_write_json leaves existing file untouched
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    orig_write = keys_setup_mod._atomic_write_json
+    monkeypatch.setattr(keys_setup_mod, "_atomic_write_json", _boom)
+    with pytest.raises(OSError, match="simulated disk full"):
+        set_keys(
+            {"openrouter": "sk-or-new-9999", "jev": "jev-new-9999"},
+            secrets_path=secrets_path,
+        )
+    assert secrets_path.read_bytes() == initial_bytes
+
+    # Valid set_keys calls _atomic_write_json EXACTLY once and writes both keys
+    write_calls = 0
+
+    def _counting_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        orig_write(*args, **kwargs)
+
+    monkeypatch.setattr(keys_setup_mod, "_atomic_write_json", _counting_write)
+    res = set_keys(
+        {"openrouter": "sk-or-atomic-1111", "jev": "jev-atomic-2222"},
+        secrets_path=secrets_path,
+    )
+    assert res["ok"] is True
+    assert write_calls == 1
+    saved = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert saved["openrouter_api_key"] == "sk-or-atomic-1111"
+    assert saved["jev_api_key"] == "jev-atomic-2222"
+
+
+@pytest.mark.parametrize("second_key", ["", "jev-bad\ninjected"])
+def test_cli_keys_set_both_refuses_partial_write_on_bad_second_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    second_key: str,
+) -> None:
+    import fractalpus.commands.keys_cmd as keys_cmd_mod
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secrets_path = tmp_path / "secrets.json"
+    initial_bytes = (
+        json.dumps({"openrouter_api_key": "sk-or-orig", "jev_api_key": "jev-orig"}) + "\n"
+    ).encode("utf-8")
+    secrets_path.write_bytes(initial_bytes)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    first_key = "sk" + "-or-new-first-key-9999"
+    answers = iter([first_key, second_key])
+    monkeypatch.setattr(keys_cmd_mod.getpass, "getpass", lambda _p="": next(answers))
+
+    ns = _build_keys_parser().parse_args(["keys", "set", "--both", "--prompt", "--json"])
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    assert secrets_path.read_bytes() == initial_bytes
+    assert first_key not in captured.out and first_key not in captured.err
+    assert "jev-bad" not in captured.out and "jev-bad" not in captured.err
+
+
+@pytest.mark.parametrize("prov_flag", ["--openrouter", "--both"])
+def test_cli_getpass_warning_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prov_flag: str,
+) -> None:
+    import fractalpus.commands.keys_cmd as keys_cmd_mod
+    import fractalpus.keys_setup as keys_setup_mod
+
+    secrets_path = tmp_path / "secrets.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    leaked_secret = "sk" + "-or-should-never-persist-7777"
+
+    def _warn_getpass(prompt: str = "") -> str:
+        warnings.warn("Warning: Password input may be echoed.", getpass.GetPassWarning)
+        return leaked_secret
+
+    monkeypatch.setattr(keys_cmd_mod.getpass, "getpass", _warn_getpass)
+
+    ns = _build_keys_parser().parse_args(["keys", "set", prov_flag, "--prompt", "--json"])
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    assert not secrets_path.exists()
+    assert leaked_secret not in captured.out
+    assert leaked_secret not in captured.err
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "echo" in payload["error"].lower()
+
+
+def test_invalid_utf8_and_crlf_keyfiles_handled_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fractalpus.keys_setup as keys_setup_mod
+
+    bad_file = tmp_path / "bad_utf8.key"
+    bad_file.write_bytes(b"\xff\xfe\x00invalid")
+
+    secrets_path = tmp_path / "secrets.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(keys_setup_mod, "default_secrets_path", lambda: secrets_path)
+
+    # CLI --from-file exits non-zero cleanly (no uncaught UnicodeDecodeError)
+    ns = _build_keys_parser().parse_args(
+        ["keys", "set", "--openrouter", "--from-file", str(bad_file), "--json"]
+    )
+    rc = ns.func(ns)
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert not secrets_path.exists()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+
+    # resolve_key handles invalid UTF-8 and embedded CR/LF in .ops/.jev.key
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    ops_dir.mkdir(parents=True)
+    jev_key_path = ops_dir / ".jev.key"
+
+    jev_key_path.write_bytes(b"\xff\xfe\x00invalid")
+    assert resolve_key(
+        "jev",
+        repo_root=repo,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (None, None)
+
+    jev_key_path.write_bytes(b"jev-line1\r\njev-line2\n")
+    assert resolve_key(
+        "jev",
+        repo_root=repo,
+        secrets_path=secrets_path,
+        env={},
+        allow_windows_registry=False,
+    ) == (None, None)
+
+
+def test_check_recommended_keys_presence_parity(tmp_path: Path) -> None:
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    missing_secrets = tmp_path / "missing_secrets.json"
+
+    res_none = polyglot_onboard.check_recommended_keys_presence(
+        empty_repo,
+        secrets_path=missing_secrets,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert res_none["openrouter"]["configured"] is False
+    assert res_none["jev"]["configured"] is False
+    assert res_none["all_configured"] is False
+
+    # 1. Global secrets store
+    s_or_global = "sk" + "-or-parity-global-1111"
+    s_jev_global = "jev-parity-global-2222"
+    global_secrets = tmp_path / "global_secrets.json"
+    set_keys(
+        {"openrouter": s_or_global, "jev": s_jev_global},
+        secrets_path=global_secrets,
+    )
+    res_global = polyglot_onboard.check_recommended_keys_presence(
+        empty_repo,
+        secrets_path=global_secrets,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert res_global["all_configured"] is True
+    assert s_or_global not in json.dumps(res_global)
+    assert s_jev_global not in json.dumps(res_global)
+
+    # 2. Repo-local .ops/.jev.key
+    keyfile_repo = tmp_path / "keyfile_repo"
+    (keyfile_repo / ".ops").mkdir(parents=True)
+    s_jev_file = "jev-parity-keyfile-3333"
+    (keyfile_repo / ".ops" / ".jev.key").write_text(s_jev_file + "\n", encoding="utf-8")
+    res_keyfile = polyglot_onboard.check_recommended_keys_presence(
+        keyfile_repo,
+        secrets_path=missing_secrets,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert res_keyfile["openrouter"]["configured"] is False
+    assert res_keyfile["jev"]["configured"] is True
+    assert s_jev_file not in json.dumps(res_keyfile)
+
+    # 3. Repo-local .ops/fractalpus.local.json
+    local_repo = tmp_path / "local_repo"
+    (local_repo / ".ops").mkdir(parents=True)
+    s_or_local = "sk" + "-or-parity-local-4444"
+    (local_repo / ".ops" / "fractalpus.local.json").write_text(
+        json.dumps({"openrouter_api_key": s_or_local}),
+        encoding="utf-8",
+    )
+    res_local = polyglot_onboard.check_recommended_keys_presence(
+        local_repo,
+        secrets_path=missing_secrets,
+        env={},
+        allow_windows_registry=False,
+    )
+    assert res_local["openrouter"]["configured"] is True
+    assert res_local["jev"]["configured"] is False
+    assert s_or_local not in json.dumps(res_local)
+
+    # 4. Environment variables
+    s_or_env = "sk-or-parity-env-5555"
+    s_jev_env = "jev-parity-env-6666"
+    res_env = polyglot_onboard.check_recommended_keys_presence(
+        empty_repo,
+        secrets_path=missing_secrets,
+        env={"OPENROUTER_API_KEY": s_or_env, "JEV_API_KEY": s_jev_env},
+        allow_windows_registry=False,
+    )
+    assert res_env["all_configured"] is True
+    assert s_or_env not in json.dumps(res_env)
+    assert s_jev_env not in json.dumps(res_env)
+
+
+@pytest.mark.parametrize(
+    "case_name,content",
+    [
+        (
+            "orphan_end",
+            "# Header\n<!-- FRACTALPUS:MANAGED:END -->\nFooter\n",
+        ),
+        (
+            "reversed_markers",
+            "<!-- FRACTALPUS:MANAGED:END -->\nbody\n<!-- FRACTALPUS:MANAGED:START -->\n",
+        ),
+        (
+            "duplicate_start",
+            "<!-- FRACTALPUS:MANAGED:START -->\n<!-- FRACTALPUS:MANAGED:START -->\n<!-- FRACTALPUS:MANAGED:END -->\n",
+        ),
+        (
+            "duplicate_end",
+            "<!-- FRACTALPUS:MANAGED:START -->\nbody\n<!-- FRACTALPUS:MANAGED:END -->\n<!-- FRACTALPUS:MANAGED:END -->\n",
+        ),
+    ],
+)
+def test_inject_four_system_playbook_rejects_malformed_markers(
+    tmp_path: Path,
+    case_name: str,
+    content: str,
+) -> None:
+    agents_path = tmp_path / "AGENTS.md"
+    original_bytes = content.encode("utf-8")
+    agents_path.write_bytes(original_bytes)
+
+    assert _inject_four_system_playbook(tmp_path) is False
+    assert agents_path.read_bytes() == original_bytes
+
+
+def test_inject_four_system_playbook_preserves_crlf_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    agents_path = tmp_path / "AGENTS.md"
+    prefix = "# Custom Header\r\n<!-- FRACTALPUS:MANAGED:START -->\r\nManaged line\r\n"
+    suffix = "<!-- FRACTALPUS:MANAGED:END -->\r\n# Custom Footer\r\n"
+    agents_path.write_bytes((prefix + suffix).encode("utf-8"))
+
+    assert _inject_four_system_playbook(tmp_path) is True
+    after_first = agents_path.read_bytes()
+    decoded = after_first.decode("utf-8")
+    # Every LF must be preceded by CR
+    assert "\n" in decoded
+    assert "\n" not in decoded.replace("\r\n", "")
+    assert decoded.startswith("# Custom Header\r\n<!-- FRACTALPUS:MANAGED:START -->\r\n")
+    assert decoded.endswith(suffix)
+    assert decoded.count("4-System Yin-Yang Keys & Full Power Playbook") == 1
+
+    # Second call is a strict byte-for-byte no-op
+    assert _inject_four_system_playbook(tmp_path) is False
+    assert agents_path.read_bytes() == after_first

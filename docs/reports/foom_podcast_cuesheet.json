@@ -1,0 +1,161 @@
+{
+  "backend": "python_fallback",
+  "chapter_count": 6,
+  "chapters": [
+    {
+      "id": "ch_01",
+      "segments": [
+        {
+          "id": "ch_01_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Welcome back. Today we trace how Fractalpus evolved from a Python-heavy plugin into a native-first living organism \u2014 and the four times it caught itself lying and fixed it.",
+          "voice": "af_heart"
+        },
+        {
+          "id": "ch_01_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "Picture an organism growing a nervous system first, then an immune system. At v3.9.2, Blood Wave 1 finished five out of five under Epic 2292: a deterministic Effect Kernel, sub-5ms single-process native hooks, native status and Push-Comms v2, a singleton autopilot heartbeat, and the pinned v0.0.23 SHA-256 Blood toolchain.",
+          "voice": "am_michael"
+        },
+        {
+          "id": "ch_01_seg_0003",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Frontier Mega-Tracks M1 through M6 landed beside Wave 1, plus the first three Blood Wave 2 crates \u2014 SmartScripts, Polyglot Architect, and Living MCP \u2014 and Rev-47 default-ON MCP mount with consent-gated cross-project memory federation. The organism had a reflex arc.",
+          "voice": "af_heart"
+        }
+      ],
+      "title": "Chapter 1: Intro & The v3.9.2 Spark"
+    },
+    {
+      "id": "ch_02",
+      "segments": [
+        {
+          "id": "ch_02_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "Next came v4.0.0, the FOOM Zero Pop-ups Edition. Windows users remember those flashing Miniconda console windows. Epic 2564 stamped CREATE NO WINDOW across all 22 hook subprocess calls, autopilot, bus, comms, and Astra runners. Quiet desktop at last.",
+          "voice": "am_michael"
+        },
+        {
+          "id": "ch_02_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Better yet, v4.0.0 built a 3-Layer Anti-Brick Shield: pure-stdlib Bucket-A hook law, an isolated python canary passing five out of five probes outside checkout, and atomic A-to-B staging with auto-rollback. Plus the 16-crate SHA-256 fractalpus-native binary, sub-3s Day-0 install, and the first 24-cluster 368 crucible dossier.",
+          "voice": "af_heart"
+        }
+      ],
+      "title": "Chapter 2: v4.0.0 FOOM and Zero Pop-ups"
+    },
+    {
+      "id": "ch_03",
+      "segments": [
+        {
+          "id": "ch_03_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "In v4.1.0 \u2014 The Legible Net and Zero-Touch Sovereign Organism \u2014 the native skeleton grew to 20 out of 20 Blood crates across Windows, Linux, and macOS, backed by zero-Python 3-OS CI and 18x faster blood bench dedup.",
+          "voice": "am_michael"
+        },
+        {
+          "id": "ch_03_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "It also wired the Yin-Yang 4-system cognitive stack: deterministic Blood S0 tooling, calibrated hosted Jev 1.16.0 S1 probability gates, embedded OpenRouter DeepSeek V4.1-1214 S2 reasoning, and Agentic L0 through L4 coordination. Hosted Jev is never local or zero-cost; only deterministic local tiers are free.",
+          "voice": "af_heart"
+        },
+        {
+          "id": "ch_03_seg_0003",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "Rounding out v4.1.0: Auto-Composer smartscript.v2 DAGs with six out of six self-healing fleet packs, the 7 Laws of The Legible Net with the 7-Noul perturbation gate, ephemeral micro-minds, the standalone Sovereign Humanizer, and this Kokoro GPU podcast engine.",
+          "voice": "am_michael"
+        }
+      ],
+      "title": "Chapter 3: v4.1.0 The Legible Net"
+    },
+    {
+      "id": "ch_04",
+      "segments": [
+        {
+          "id": "ch_04_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Now the v5.0.0 draft \u2014 Sovereign Yin-Yang Native-First. It cuts hooks.json directly over to native Blood with a sub-5ms execution target and linked-worktree CWD parity.",
+          "voice": "af_heart"
+        },
+        {
+          "id": "ch_04_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "It routes CLI hot paths through a zero-import native portal, splits doctor.py from 3,234 lines down to 162 lines across 14 cells, adds a NativeOnly zero-Python install option in install.ps1 and install.sh, and unifies all four cognitive tiers behind one typed portal. Stage 5 Blind Transfer and the Top-9 Monolith Hub Strangler targeting 80 out of 100 parallelism stay marked pending for the cut.",
+          "voice": "am_michael"
+        }
+      ],
+      "title": "Chapter 4: v5.0.0 Sovereign Yin-Yang Native-First"
+    },
+    {
+      "id": "ch_05",
+      "segments": [
+        {
+          "id": "ch_05_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Here are the four corrections that earn trust. First, the v3.9.4 hook brick led to the 3-Layer Anti-Brick Shield; the original incident receipt stays honestly marked pending.",
+          "voice": "af_heart"
+        },
+        {
+          "id": "ch_05_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "Second, Blind 3-Mind Council fake-effective rows with zero invalid and 120 effective trials led to 4-Gate DecisionEffectV1 and power preflight. Third, multi-pass Astra ping-pong led to Rev 60 Law 1, capping Shift-Left Astra at one pass plus the hard Axis-C consumer crucible.",
+          "voice": "am_michael"
+        },
+        {
+          "id": "ch_05_seg_0003",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Fourth, the offline no-socket 368 evaluator was replaced by a real live-LLM 5-arm crucible keeping the 12 out of 12 Holdout firewall and the 365 canary wipe.",
+          "voice": "af_heart"
+        }
+      ],
+      "title": "Chapter 5: Caught Ourselves Lying & Fixed It"
+    },
+    {
+      "id": "ch_06",
+      "segments": [
+        {
+          "id": "ch_06_seg_0001",
+          "pause_ms_after": 280,
+          "speaker": "Leo",
+          "text": "On the live-LLM train receipt using DeepSeek V4.1 flash for six cents total \u2014 83 OpenRouter calls, 24 Jev calls, 24 Blood S0 calls, clean canary audit \u2014 Arm A scored 4 out of 12, or 33.3 percent. Arm B scored 10 out of 12, or 83.3 percent, beating both Arm A and reverted Arm C with e equal to 28.20, clearing the e equals 20 threshold.",
+          "voice": "am_michael"
+        },
+        {
+          "id": "ch_06_seg_0002",
+          "pause_ms_after": 280,
+          "speaker": "Maya",
+          "text": "Stay honest on the rest: Arm B versus Best-of-N Arm E had e equal to 0.68, and Arm D versus Arm A had e equal to 0.07 \u2014 both below threshold. The 12-cluster holdout remains cryptographically sealed, and CI wall-time, hook latency delta, full Blood bench, and the 24-cluster holdout verdict are still pending. That is how a real organism earns sleep.",
+          "voice": "af_heart"
+        }
+      ],
+      "title": "Chapter 6: Honest Scorecard & What's Sealed"
+    }
+  ],
+  "estimated_duration_seconds": 258.24,
+  "max_chunk_chars": 420,
+  "min_minutes": 3,
+  "schema": "CueSheetV1",
+  "segment_count": 15,
+  "speaker_voice_map": {
+    "Leo": "am_michael",
+    "Maya": "af_heart"
+  },
+  "total_words": 637,
+  "voices": [
+    "af_heart",
+    "am_michael"
+  ]
+}

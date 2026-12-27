@@ -132,7 +132,8 @@ def test_parallel_dag_execution_and_fail_closed_with_mock_blood(tmp_path: Path) 
     shutil.copy2(RUN_PS1, script_copy)
 
     canonical_crates = _write_synthetic_cli_package_blood(native_dir / "cli", dep_count=19)
-    assert len(canonical_crates) == 20
+    expected_crates = {f"crate_{i:02d}" for i in range(1, 20)} | {"cli"}
+    assert set(canonical_crates) == expected_crates
 
     (native_dir / "workspace.blood").write_text(
         'workspace {\n  members: ["cli"],\n}\n',

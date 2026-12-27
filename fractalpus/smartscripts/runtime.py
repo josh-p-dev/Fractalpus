@@ -507,6 +507,104 @@ def _resolve_placeholder(
     return copy.deepcopy(inputs[expr])
 
 
+class _SignedMissingStepIndexManifest(SmartScriptManifest):
+    """Signed manifest loaded with missing ``step_index``; fails integrity honestly."""
+
+    def verify_integrity(self, script_path: Path | str | None = None) -> tuple[bool, str]:
+        return False, "manifest_sha256 mismatch: missing step_index in signed manifest"
+
+
+def _normalize_legacy_manifest_dict(
+    raw: dict[str, Any],
+    *,
+    skill_id: str = "",
+    default_version: int = 1,
+) -> tuple[dict[str, Any], bool]:
+    """Normalize missing legacy fields in-memory without altering signatures or disk files.
+
+    Returns ``(normalized_dict, signed_missing_step_index)``.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("SmartScriptManifest must be a dict")
+    raw_steps = raw.get("steps")
+    is_unsigned_legacy = not str(raw.get("manifest_sha256") or "").strip()
+
+    needs_norm = False
+    signed_missing_step_index = False
+    if isinstance(raw_steps, list):
+        for step in raw_steps:
+            if not isinstance(step, dict):
+                continue
+            if "step_index" not in step or step.get("step_index") is None:
+                needs_norm = True
+                if not is_unsigned_legacy:
+                    signed_missing_step_index = True
+                break
+            if is_unsigned_legacy and (
+                not step.get("step_kind")
+                or not step.get("modality")
+                or not step.get("action")
+                or not isinstance(step.get("params"), dict)
+            ):
+                needs_norm = True
+                break
+    if is_unsigned_legacy and (
+        "skill_id" not in raw or "workflow_name" not in raw or "version" not in raw
+    ):
+        needs_norm = True
+    if not needs_norm:
+        return raw, False
+
+    normalized = copy.deepcopy(raw)
+    if is_unsigned_legacy:
+        if skill_id and not normalized.get("skill_id"):
+            normalized["skill_id"] = skill_id
+        if not normalized.get("workflow_name"):
+            normalized["workflow_name"] = str(normalized.get("skill_id") or skill_id)
+        if normalized.get("version") is None:
+            normalized["version"] = int(default_version)
+
+    if isinstance(normalized.get("steps"), list):
+        norm_steps: list[Any] = []
+        for idx, step in enumerate(normalized["steps"]):
+            if not isinstance(step, dict):
+                norm_steps.append(step)
+                continue
+            s = dict(step)
+            if "step_index" not in s or s.get("step_index") is None:
+                s["step_index"] = idx
+                if not is_unsigned_legacy:
+                    signed_missing_step_index = True
+            if is_unsigned_legacy:
+                if not s.get("step_kind"):
+                    s["step_kind"] = str(s.get("kind") or "shell")
+                if not s.get("modality"):
+                    s["modality"] = "cli"
+                if not s.get("action"):
+                    s["action"] = str(s.get("command") or s["step_kind"])
+                if not isinstance(s.get("params"), dict):
+                    raw_cmd = s.get("command")
+                    if s["step_kind"] == "shell" and isinstance(raw_cmd, str) and raw_cmd.strip():
+                        try:
+                            argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
+                            if os.name == "nt":
+                                argv = [
+                                    tok[1:-1]
+                                    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"')
+                                    else tok
+                                    for tok in argv
+                                ]
+                        except ValueError:
+                            argv = [raw_cmd]
+                        s["params"] = {"argv": argv}
+                    else:
+                        s["params"] = {}
+            norm_steps.append(s)
+        normalized["steps"] = norm_steps
+
+    return normalized, signed_missing_step_index
+
+
 # ---------------------------------------------------------------------------
 # SmartScriptStore
 # ---------------------------------------------------------------------------
@@ -671,7 +769,18 @@ class SmartScriptStore:
         manifest_path = sdir / f"v{resolved_version}.manifest.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"manifest not found: {manifest_path}")
-        manifest = SmartScriptManifest.load(manifest_path)
+        manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_data, signed_missing_step_index = _normalize_legacy_manifest_dict(
+            manifest_raw,
+            skill_id=skill_id,
+            default_version=resolved_version,
+        )
+        manifest_cls = (
+            _SignedMissingStepIndexManifest
+            if signed_missing_step_index
+            else SmartScriptManifest
+        )
+        manifest = manifest_cls.from_dict(manifest_data)
         script_name = manifest.script_filename or f"v{resolved_version}_script.py"
         script_path = sdir / script_name
         return manifest, manifest_path, script_path

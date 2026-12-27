@@ -46,6 +46,7 @@ from fractalpus.smartscripts.healer import (
     SelfHealingEngine,
     StepFailureContext,
     _health_lock,
+    _health_snapshot,
     _read_state_file,
     propose_deterministic_repair,
 )
@@ -2462,6 +2463,7 @@ def materialize_fleet_skill(
     *,
     overwrite: bool = False,
     refresh_if_stale: bool = False,
+    auto_enable_verified: bool | None = None,
 ) -> tuple[SmartScriptManifest, Path, Path]:
     """Atomically materialize ``v1_script.py``, ``v1.manifest.json``, and ``active.json``.
 
@@ -2471,13 +2473,24 @@ def materialize_fleet_skill(
     - Refresh retains operator controls, health counters and rollback history.
     """
     manifest, manifest_path, script_path, _ = _materialize_fleet_skill(
-        skill_id, Path(store_dir), overwrite=overwrite, refresh_if_stale=refresh_if_stale
+        skill_id,
+        Path(store_dir),
+        overwrite=overwrite,
+        refresh_if_stale=refresh_if_stale,
+        auto_enable_verified=(
+            (not refresh_if_stale) if auto_enable_verified is None else bool(auto_enable_verified)
+        ),
     )
     return manifest, manifest_path, script_path
 
 
 def _materialize_fleet_skill(
-    skill_id: str, store_dir: Path, *, overwrite: bool, refresh_if_stale: bool,
+    skill_id: str,
+    store_dir: Path,
+    *,
+    overwrite: bool,
+    refresh_if_stale: bool,
+    auto_enable_verified: bool = True,
 ) -> tuple[SmartScriptManifest, Path, Path, bool]:
     """Return the artifacts and whether this call installed or refreshed them."""
     get_fleet_spec(skill_id)
@@ -2513,20 +2526,95 @@ def _materialize_fleet_skill(
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ValueError(f"Cannot resolve active fleet skill {skill_id}: {exc}") from exc
 
+            has_operator_hold = bool(existing.rollback_disabled) or bool(
+                (existing.rollback_reason or "").strip()
+            )
             if not refresh_if_stale or _is_v1_manifest_up_to_date(existing, script_path, skill_id):
+                if (
+                    auto_enable_verified
+                    and not existing.enabled
+                    and not has_operator_hold
+                    and not existing.degraded
+                ):
+                    with _health_lock(skill_dir):
+                        locked_state, _, _ = _health_snapshot(skill_dir, version)
+                        if locked_state not in (
+                            "retired",
+                            "quarantined",
+                            "invalid",
+                            "degraded",
+                            "stale_version",
+                        ):
+                            try:
+                                locked_manifest, _, locked_script = store.load_manifest(
+                                    skill_id, version
+                                )
+                                locked_ok, _ = locked_manifest.verify_integrity(locked_script)
+                                raw_manifest = json.loads(
+                                    current_path.read_text(encoding="utf-8")
+                                )
+                            except (OSError, ValueError, UnicodeDecodeError):
+                                locked_ok = False
+                                raw_manifest = None
+                            if (
+                                locked_ok
+                                and not locked_manifest.degraded
+                                and not locked_manifest.enabled
+                                and isinstance(raw_manifest, dict)
+                                and not raw_manifest.get("rollback_disabled")
+                                and not str(raw_manifest.get("rollback_reason") or "").strip()
+                            ):
+                                raw_manifest["enabled"] = True
+                                _atomic_write_json(current_path, raw_manifest)
+                                try:
+                                    refresh_capability_index(store_dir)
+                                except Exception:
+                                    pass
+                                existing.enabled = True
+                                return existing, current_path, current_script, True
                 return existing, current_path, current_script, False
 
         manifest, script_source = build_fleet_manifest(skill_id, version=1)
         if existing is not None:
             # These mutable fields are deliberately outside the compiler's seal.
-            manifest.enabled = existing.enabled
-            manifest.rollback_disabled = existing.rollback_disabled
-            manifest.rollback_reason = existing.rollback_reason
-            manifest.degraded = existing.degraded
-            manifest.consecutive_failures = existing.consecutive_failures
-        _atomic_write_text(script_path, script_source)
-        payload = _seed_manifest_payload(manifest)
-        _atomic_write_json(manifest_path, payload)
+            with _health_lock(skill_dir):
+                cur_state, _, _ = _health_snapshot(skill_dir, int(existing.version))
+                try:
+                    locked_existing, _, locked_script = store.load_manifest(
+                        skill_id, int(existing.version)
+                    )
+                    existing_integrity_ok, _existing_reason = locked_existing.verify_integrity(
+                        locked_script
+                    )
+                except (OSError, ValueError, UnicodeDecodeError):
+                    locked_existing = existing
+                    existing_integrity_ok = False
+                has_operator_hold = bool(locked_existing.rollback_disabled) or bool(
+                    (locked_existing.rollback_reason or "").strip()
+                )
+                if (
+                    auto_enable_verified
+                    and not locked_existing.enabled
+                    and existing_integrity_ok
+                    and not has_operator_hold
+                    and cur_state
+                    not in ("retired", "quarantined", "invalid", "degraded", "stale_version")
+                    and not locked_existing.degraded
+                ):
+                    manifest.enabled = True
+                else:
+                    manifest.enabled = locked_existing.enabled
+                manifest.rollback_disabled = locked_existing.rollback_disabled
+                manifest.rollback_reason = locked_existing.rollback_reason
+                manifest.degraded = locked_existing.degraded
+                manifest.consecutive_failures = locked_existing.consecutive_failures
+                _atomic_write_text(script_path, script_source)
+                payload = _seed_manifest_payload(manifest)
+                _atomic_write_json(manifest_path, payload)
+        else:
+            _atomic_write_text(script_path, script_source)
+            payload = _seed_manifest_payload(manifest)
+            _atomic_write_json(manifest_path, payload)
         if overwrite or not active_path.exists():
             with _health_lock(skill_dir):
                 _atomic_write_json(
@@ -2583,6 +2671,7 @@ def materialize_fleet_scripts(
     skill_ids: Sequence[str] | None = None,
     overwrite: bool = False,
     refresh_if_stale: bool = False,
+    auto_enable_verified: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Materialize all (or selected) fleet SmartScripts into ``store_dir``."""
     if skill_id is not None and skill_ids is not None:
@@ -2593,6 +2682,9 @@ def materialize_fleet_scripts(
         targets = list(skill_ids)
     else:
         targets = list(FLEET_SKILL_IDS)
+    effective_auto_enable = (
+        (not refresh_if_stale) if auto_enable_verified is None else bool(auto_enable_verified)
+    )
     summary: dict[str, dict[str, Any]] = {}
     for sid in targets:
         manifest, manifest_path, script_path, changed = _materialize_fleet_skill(
@@ -2600,6 +2692,7 @@ def materialize_fleet_scripts(
             Path(store_dir),
             overwrite=overwrite,
             refresh_if_stale=refresh_if_stale,
+            auto_enable_verified=effective_auto_enable,
         )
         summary[sid] = {
             "changed": changed,

@@ -5,7 +5,10 @@ pre-dispatch binding, L0 char-0 /goal + L0StartupReceipt, and inhabited shatter.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,9 +20,8 @@ from fractalpus.architect import wave_compiler
 from fractalpus.bus import launch as bus_launch
 from fractalpus.bus import shatter as bus_shatter
 from fractalpus.bus_cells import _shared, manifest_launch_cell
-from fractalpus.pheromones import PheromoneSignal
-from fractalpus.stigmergic_bus_bridge import BridgeLaunchResult
-from fractalpus.topology_router import TopologyDecision
+from fractalpus.native_cutover.manifest import SHA256SUMS_FILENAME
+from fractalpus.native_cutover.oracle_gate import CutoverGateSummary, OracleCutoverGate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -131,38 +133,17 @@ def _seed_memory_claim(repo: Path, path_glob: str, summary: str) -> None:
     (mem_dir / "prior_art_pyramid.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
 
 
-def _fake_bridge(claim_key: str = "claim-s2-2-alpha", topology: str = "sharded_tree") -> Any:
-    class _FakeBridge:
-        def pre_launch_route_and_claim(self, spec: Any, **kwargs: Any) -> BridgeLaunchResult:
-            return BridgeLaunchResult(
-                decision=TopologyDecision(
-                    topology=topology,
-                    arm_id=f"arm_{topology}",
-                    confidence=0.91,
-                    ucb_scores={topology: 0.91},
-                    dag_shape="fan_out",
-                    density_penalty=0.0,
-                    jev_used=False,
-                    fallback_reason=None,
-                    features={},
-                ),
-                fsm_bypassed=False,
-                fsm_result=None,
-                claim_key=claim_key,
-                pheromone_signal=PheromoneSignal(
-                    key=claim_key,
-                    attract=1.25,
-                    repel=0.0,
-                    claim=1.0,
-                    net_score=1.25,
-                    active_claims=[],
-                    is_claimed=True,
-                ),
-                bandit_state_path=Path("bandit.json"),
-                fallback_reason=None,
-            )
-
-    return _FakeBridge()
+def _stage_verified_native_binary(repo: Path) -> str:
+    """Stage a SHA-256-verified stub native binary under .ops/native_bin (OS-portable)."""
+    native_dir = repo / ".ops" / "native_bin"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    exe = native_dir / name
+    payload = b"fractalpus-native-test-stub\n"
+    exe.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (native_dir / SHA256SUMS_FILENAME).write_text(f"{digest}  {name}\n", encoding="utf-8")
+    return digest
 
 
 def _clear_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -186,38 +167,51 @@ def test_execution_dag_prefers_native_blood_and_falls_back_on_parity_failure(
     repo.mkdir()
     (repo / "alpha.py").write_text("def a(): return 1\n", encoding="utf-8")
     (repo / "beta.py").write_text("def b(): return 2\n", encoding="utf-8")
+    _stage_verified_native_binary(repo)
 
-    # Path 1: native Blood path succeeds (stubbed or real) and returns disjoint ExecutionDAG
-    def _fake_native_ok(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        return {
-            "used_native": True,
-            "engine": "native_blood",
-            "parity_ok": True,
-            "elapsed_ms": 3.4,
-            "fallback_reason": None,
-            "binary_sha256": "abc123",
-            "scan_report": {
-                "files_scanned": 2,
-                "git_available": False,
-                "swarm_parallelism_score": 88,
-                "amdahl_serial_fraction_est": 0.12,
-                "parallelism_band": "healthy",
-                "top_locks": [
-                    {"path": "alpha.py", "contention_score": 5.0, "coupling_edges": []},
-                    {"path": "beta.py", "contention_score": 4.0, "coupling_edges": []},
-                ],
-            },
-            "wave_report": {
-                "disjoint_verified": True,
-                "stage0_strangler_splits": [],
-                "lanes": [
-                    {"lane_id": "lane_001", "files": ["alpha.py"], "owned_globs": ["alpha.py"]},
-                    {"lane_id": "lane_002", "files": ["beta.py"], "owned_globs": ["beta.py"]},
-                ],
-            },
-        }
+    scan_payload = {
+        "files_scanned": 2,
+        "git_available": False,
+        "swarm_parallelism_score": 88,
+        "amdahl_serial_fraction_est": 0.12,
+        "parallelism_band": "healthy",
+        "top_locks": [
+            {"path": "alpha.py", "contention_score": 5.0, "coupling_edges": []},
+            {"path": "beta.py", "contention_score": 4.0, "coupling_edges": []},
+        ],
+    }
+    good_wave = {
+        "disjoint_verified": True,
+        "stage0_strangler_splits": [],
+        "lanes": [
+            {"lane_id": "lane_001", "files": ["alpha.py"], "owned_globs": ["alpha.py"]},
+            {"lane_id": "lane_002", "files": ["beta.py"], "owned_globs": ["beta.py"]},
+        ],
+    }
+    bad_wave = {
+        "disjoint_verified": True,
+        "stage0_strangler_splits": [],
+        "lanes": [
+            {"lane_id": "lane_001", "files": ["alpha.py"], "owned_globs": ["alpha.py"]},
+        ],
+    }
+    active_wave: dict[str, Any] = good_wave
 
-    monkeypatch.setattr(wave_compiler, "_try_native_architect_compile", _fake_native_ok)
+    real_run = subprocess.run
+
+    def _fake_subprocess_run(argv: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        sub = list(argv) if isinstance(argv, (list, tuple)) else []
+        if not sub or "fractalpus-native" not in str(sub[0]).lower():
+            return real_run(argv, *args, **kwargs)
+        if "scan" in sub:
+            out = json.dumps(scan_payload).encode("utf-8")
+        else:
+            out = json.dumps(active_wave).encode("utf-8")
+        return subprocess.CompletedProcess(args=sub, returncode=0, stdout=out, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    # Path 1: native Blood path passes SHA-256 + parity checks -> disjoint ExecutionDAG
     dag = wave_compiler.build_execution_dag(repo)
     assert dag.used_native is True
     assert dag.engine == "native_blood"
@@ -226,20 +220,8 @@ def test_execution_dag_prefers_native_blood_and_falls_back_on_parity_failure(
     assert dag.contention_risk["swarm_parallelism_score"] == 88
     assert len(dag.lanes) == 2
 
-    # Path 2: native fails parity -> circuit breaker falls back cleanly to Python
-    def _fake_native_fail(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        return {
-            "used_native": False,
-            "engine": "python_fallback",
-            "parity_ok": False,
-            "elapsed_ms": 2.1,
-            "fallback_reason": "native_wave_parity_coverage_mismatch",
-            "binary_sha256": "abc123",
-            "scan_report": None,
-            "wave_report": None,
-        }
-
-    monkeypatch.setattr(wave_compiler, "_try_native_architect_compile", _fake_native_fail)
+    # Path 2: native fails coverage parity -> circuit breaker falls back cleanly to Python
+    active_wave = bad_wave
     dag_fb = wave_compiler.build_execution_dag(repo)
     assert dag_fb.used_native is False
     assert dag_fb.engine == "python_fallback"
@@ -247,7 +229,7 @@ def test_execution_dag_prefers_native_blood_and_falls_back_on_parity_failure(
     assert dag_fb.disjoint_verified is True
     assert len(dag_fb.lanes) == 2
 
-    # Live compile_parallel_wave embeds execution_dag + metadata
+    # Live compile_parallel_wave reports honest provenance for Python-partitioned lanes
     report = wave_compiler.compile_parallel_wave(repo, dry_run=True, emit_ledger=False)
     assert report["execution_dag"]["disjoint_verified"] is True
     assert report["bus_launch_manifest"]["metadata"]["execution_dag_engine"] == "python_fallback"
@@ -388,19 +370,6 @@ def test_cmd_launch_skips_voi_rejected_scout_and_binds_pre_dispatch_context(
         return {"conversation": {"id": "cid-l0-64", "model": payload["model"], "state": {"runState": "RUNNING"}}}
 
     monkeypatch.setattr(org_bus, "call_cs", _fake_cs)
-    monkeypatch.setattr(org_bus, "_make_stigmergic_bridge", lambda *a, **k: _fake_bridge())
-    monkeypatch.setattr(
-        bus_launch,
-        "_run_preflight_architect_cones",
-        lambda *a, **k: {
-            "lanes_analyzed": 2,
-            "safe_for_parallel_dispatch": True,
-            "max_risk_score": 12.5,
-            "overall_risk_band": "low",
-            "direct_glob_overlaps": [],
-            "cross_lane_symbol_edges_count": 0,
-        },
-    )
 
     ns = type(
         "Args",
@@ -444,8 +413,9 @@ def test_cmd_launch_skips_voi_rejected_scout_and_binds_pre_dispatch_context(
     assert "CAPSULE_INVARIANT_REV64" in prompt
     assert "memory_cone_digest=" in prompt
     assert "MEM_CONE_HINT_ALPHA" in prompt
-    assert "claim-s2-2-alpha" in prompt
-    assert "sharded_tree" in prompt
+    assert "Stigmergic Pre-Dispatch Route" in prompt
+    assert "claim_key=l0_shift_64" in prompt
+    assert "topology=" in prompt
 
     # Durable L0StartupReceipt emitted
     receipt_path = tmp_path / "out_l0" / "L0StartupReceipt.json"
@@ -455,7 +425,7 @@ def test_cmd_launch_skips_voi_rejected_scout_and_binds_pre_dispatch_context(
     assert receipt["conversation_id"] == "cid-l0-64"
     assert receipt["goal_at_char_zero"] is True
     assert receipt["capsule_injected"] is True
-    assert receipt["bridge_claim_key"] == "claim-s2-2-alpha"
+    assert receipt["bridge_claim_key"] == "l0_shift_64"
     assert receipt["memory_cone_digest"]
 
     # Ledger JSONL also appended
@@ -626,7 +596,6 @@ def test_pre_dispatch_overlay_firewall_and_l0_receipt_honesty(
 
     monkeypatch.setattr(org_bus, "call_cs", _fake_cs)
     monkeypatch.setattr(org_bus, "retire_conversation_tree", _fail_retire)
-    monkeypatch.setattr(org_bus, "_make_stigmergic_bridge", lambda *a, **k: _fake_bridge())
 
     ns = type(
         "Args",
@@ -708,14 +677,21 @@ def test_shatter_rebuilds_scoped_execution_dag_and_wave_compiler_honest_provenan
     assert manifest_globs == [["pkg/one.py"]]
     assert dag_globs == manifest_globs
 
-    # Rejected oracle verdict MUST block native architect commands
-    from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
-
-    monkeypatch.setattr(
-        NativeHotPathDispatcher,
-        "_validate_verdict_report",
-        lambda self, **kw: (False, "oracle_verdict_not_promoted", False, False),
+    # Rejected oracle verdict receipt on disk MUST block native architect commands
+    sha = _stage_verified_native_binary(repo)
+    gate = OracleCutoverGate(repo)
+    rejected = CutoverGateSummary(
+        schema_version="1.0",
+        release_tag="test-reject",
+        commit_sha="deadbeef",
+        evaluated_utc="2026-12-26T00:00:00Z",
+        promoted=False,
+        e_value_threshold=20.0,
+        reasons=("architect_rejected",),
+        targets={},
+        binary_hashes={"architect": sha},
     )
+    gate.write_verdict_receipt(rejected, repo / ".ops" / "native_cutover_verdict.json")
     res = wave_compiler._try_native_architect_compile(
         repo,
         files=["pkg/one.py", "pkg/two.py"],

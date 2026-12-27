@@ -8,16 +8,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from typing import Any, Sequence
 
 from fractalpus.commands import CommandSpec
-from fractalpus.graveyard_cells.astra_antibody_compiler import (
-    build_decision_telemetry,
-    compile_antibodies,
-    emit_verify_falsify_telemetry,
-    evaluate_antibodies,
-)
 
 _WIN32_RESERVED_RE = re.compile(
     r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$",
@@ -36,14 +31,13 @@ _IO_FUNC_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_IO_METHOD_NAMES: frozenset[str] = frozenset(
+_OS_PATH_FUNC_NAMES: frozenset[str] = frozenset(
     {
-        "write_text",
-        "write_bytes",
-        "read_text",
-        "read_bytes",
-        "mkdir",
+        "open",
+        "remove",
         "unlink",
+        "mkdir",
+        "makedirs",
     }
 )
 
@@ -87,11 +81,10 @@ def _discover_files(
         )
 
     proc = _run_git_diff(diff_base)
-    if proc.returncode != 0 and diff_base != "HEAD":
-        proc = _run_git_diff("HEAD")
-
     if proc.returncode != 0:
-        return []
+        stderr = (proc.stderr or "").strip()
+        detail = f": {stderr}" if stderr else ""
+        raise ValueError(f"git diff failed for --diff-base {diff_base!r}{detail}")
 
     files: list[Path] = []
     seen_resolved: set[Path] = set()
@@ -113,12 +106,14 @@ def _is_io_call(node: ast.Call) -> bool:
     if isinstance(func, ast.Name):
         return func.id in _IO_FUNC_NAMES
     if isinstance(func, ast.Attribute):
-        if func.attr in _IO_METHOD_NAMES:
-            return True
         if func.attr in _IO_FUNC_NAMES:
             return True
+        owner = func.value
+        if isinstance(owner, ast.Name) and owner.id == "os" and func.attr in _OS_PATH_FUNC_NAMES:
+            return True
+        if isinstance(owner, ast.Name) and owner.id == "shutil":
+            return True
         if func.attr == "join":
-            owner = func.value
             if isinstance(owner, ast.Attribute) and owner.attr == "path":
                 return True
             if isinstance(owner, ast.Name) and owner.id == "path":
@@ -143,23 +138,37 @@ def _check_win32_path_literal(raw: str) -> str | None:
 def _probe_win32_adversarial_paths(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not _is_io_call(node):
-            continue
-        arg_nodes: list[ast.AST] = list(node.args) + [kw.value for kw in node.keywords]
-        for arg in arg_nodes:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                reason = _check_win32_path_literal(arg.value)
-                if reason is not None:
-                    findings.append(
-                        {
-                            "probe": "win32_adversarial_path",
-                            "rule_id": "probe:win32_adversarial_path",
-                            "severity": "P1",
-                            "file_path": rel_path,
-                            "line_number": getattr(arg, "lineno", getattr(node, "lineno", 1)),
-                            "message": reason,
-                        }
-                    )
+        if isinstance(node, ast.Call) and _is_io_call(node):
+            arg_nodes: list[ast.AST] = list(node.args) + [kw.value for kw in node.keywords]
+            for arg in arg_nodes:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    reason = _check_win32_path_literal(arg.value)
+                    if reason is not None:
+                        findings.append(
+                            {
+                                "probe": "win32_adversarial_path",
+                                "rule_id": "probe:win32_adversarial_path",
+                                "severity": "P1",
+                                "file_path": rel_path,
+                                "line_number": getattr(arg, "lineno", getattr(node, "lineno", 1)),
+                                "message": reason,
+                            }
+                        )
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            for operand in (node.left, node.right):
+                if isinstance(operand, ast.Constant) and isinstance(operand.value, str):
+                    reason = _check_win32_path_literal(operand.value)
+                    if reason is not None:
+                        findings.append(
+                            {
+                                "probe": "win32_adversarial_path",
+                                "rule_id": "probe:win32_adversarial_path",
+                                "severity": "P1",
+                                "file_path": rel_path,
+                                "line_number": getattr(operand, "lineno", getattr(node, "lineno", 1)),
+                                "message": reason,
+                            }
+                        )
     return findings
 
 
@@ -181,25 +190,67 @@ def _float_special_kind(node: ast.AST) -> str | None:
     return None
 
 
-def _scope_has_nan_inf_guard(scope: ast.AST) -> bool:
-    for node in ast.walk(scope):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Name) and func.id in {"isfinite", "isnan"}:
-            return True
-        if isinstance(func, ast.Attribute) and func.attr in {"isfinite", "isnan"}:
-            return True
-    return False
+def _collect_scope_guards(scope: ast.AST) -> tuple[set[str], set[str]]:
+    """Return (guarded_for_nan, guarded_for_inf) variable names in this scope."""
+    guarded_nan: set[str] = set()
+    guarded_inf: set[str] = set()
+
+    def _walk_no_nested_funcs(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(child, ast.Call):
+                func = child.func
+                name: str | None = None
+                if isinstance(func, ast.Name):
+                    name = func.id
+                elif isinstance(func, ast.Attribute):
+                    name = func.attr
+                if name in {"isfinite", "isnan", "isinf"}:
+                    arg_names = {
+                        n.id
+                        for arg in child.args
+                        for n in ast.walk(arg)
+                        if isinstance(n, ast.Name)
+                    }
+                    if name == "isfinite":
+                        guarded_nan.update(arg_names)
+                        guarded_inf.update(arg_names)
+                    elif name == "isnan":
+                        guarded_nan.update(arg_names)
+                    elif name == "isinf":
+                        guarded_inf.update(arg_names)
+            _walk_no_nested_funcs(child)
+
+    _walk_no_nested_funcs(scope)
+    return guarded_nan, guarded_inf
 
 
 def _probe_nan_inf_numeric_guards(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
-    def _visit_scope(scope: ast.AST, has_guard: bool) -> None:
+    def _visit_scope(
+        scope: ast.AST,
+        guarded_nan: set[str],
+        guarded_inf: set[str],
+        assigned_targets: set[str] | None = None,
+    ) -> None:
         for child in ast.iter_child_nodes(scope):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _visit_scope(child, _scope_has_nan_inf_guard(child))
+                fn_nan, fn_inf = _collect_scope_guards(child)
+                _visit_scope(child, fn_nan, fn_inf)
+                continue
+
+            if isinstance(child, ast.Assign):
+                targets = {
+                    t.id for t in child.targets if isinstance(t, ast.Name)
+                }
+                _visit_scope(child, guarded_nan, guarded_inf, targets)
+                continue
+
+            if isinstance(child, ast.AnnAssign):
+                targets = {child.target.id} if isinstance(child.target, ast.Name) else set()
+                _visit_scope(child, guarded_nan, guarded_inf, targets)
                 continue
 
             if isinstance(child, ast.Compare):
@@ -220,27 +271,42 @@ def _probe_nan_inf_numeric_guards(tree: ast.AST, rel_path: str) -> list[dict[str
                             }
                         )
 
-            if isinstance(child, ast.BinOp) and not has_guard:
+            if isinstance(child, ast.BinOp):
                 left_kind = _float_special_kind(child.left)
                 right_kind = _float_special_kind(child.right)
                 special = left_kind or right_kind
                 if special is not None:
-                    findings.append(
-                        {
-                            "probe": "nan_inf_numeric_guard",
-                            "rule_id": "probe:nan_inf_numeric_guard",
-                            "severity": "P1",
-                            "file_path": rel_path,
-                            "line_number": getattr(child, "lineno", 1),
-                            "message": (
-                                f"Unguarded float('{special}') arithmetic without math.isfinite/math.isnan guard."
-                            ),
-                        }
-                    )
+                    relevant_vars: set[str] = set(assigned_targets or ())
+                    if left_kind is None:
+                        relevant_vars.update(
+                            n.id for n in ast.walk(child.left) if isinstance(n, ast.Name)
+                        )
+                    if right_kind is None:
+                        relevant_vars.update(
+                            n.id for n in ast.walk(child.right) if isinstance(n, ast.Name)
+                        )
+                    valid_guards = guarded_inf if special == "inf" else guarded_nan
+                    if not (relevant_vars & valid_guards):
+                        guard_hint = (
+                            "math.isfinite/math.isinf" if special == "inf" else "math.isfinite/math.isnan"
+                        )
+                        findings.append(
+                            {
+                                "probe": "nan_inf_numeric_guard",
+                                "rule_id": "probe:nan_inf_numeric_guard",
+                                "severity": "P1",
+                                "file_path": rel_path,
+                                "line_number": getattr(child, "lineno", 1),
+                                "message": (
+                                    f"Unguarded float('{special}') arithmetic without {guard_hint} guard."
+                                ),
+                            }
+                        )
 
-            _visit_scope(child, has_guard)
+            _visit_scope(child, guarded_nan, guarded_inf, assigned_targets)
 
-    _visit_scope(tree, _scope_has_nan_inf_guard(tree))
+    mod_nan, mod_inf = _collect_scope_guards(tree)
+    _visit_scope(tree, mod_nan, mod_inf)
     return findings
 
 
@@ -312,43 +378,45 @@ def _probe_null_work_mock_tautology(tree: ast.AST, rel_path: str, path: Path) ->
 
         mock_vars: set[str] = set()
         configured_return_value: set[str] = set()
-        for stmt in ast.walk(node):
-            if isinstance(stmt, ast.Assign) and _is_mock_ctor_call(stmt.value):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        mock_vars.add(target.id)
-                        if isinstance(stmt.value, ast.Call) and any(
-                            kw.arg == "return_value" for kw in stmt.value.keywords
-                        ):
-                            configured_return_value.add(target.id)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Attribute) and target.attr == "return_value":
-                        owner = _root_name(target.value)
-                        if owner in mock_vars:
-                            configured_return_value.add(owner)
+        for top_stmt in body:
+            for stmt in ast.walk(top_stmt):
+                if isinstance(stmt, ast.Assign) and _is_mock_ctor_call(stmt.value):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            mock_vars.add(target.id)
+                            if isinstance(stmt.value, ast.Call) and any(
+                                kw.arg == "return_value" for kw in stmt.value.keywords
+                            ):
+                                configured_return_value.add(target.id)
+                elif isinstance(stmt, ast.Assign):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Attribute) and target.attr == "return_value":
+                            owner = _root_name(target.value)
+                            if owner in mock_vars:
+                                configured_return_value.add(owner)
 
         if not configured_return_value:
             continue
 
         has_non_mock_call = False
         has_mock_assertion = False
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Call):
-                if _is_mock_ctor_call(sub):
-                    continue
-                owner = _root_name(sub.func)
-                if owner in mock_vars:
-                    if isinstance(sub.func, ast.Attribute) and sub.func.attr.startswith("assert_"):
+        for top_stmt in body:
+            for sub in ast.walk(top_stmt):
+                if isinstance(sub, ast.Call):
+                    if _is_mock_ctor_call(sub):
+                        continue
+                    owner = _root_name(sub.func)
+                    if owner in mock_vars:
+                        if isinstance(sub.func, ast.Attribute) and sub.func.attr.startswith("assert_"):
+                            has_mock_assertion = True
+                        continue
+                    has_non_mock_call = True
+                elif isinstance(sub, ast.Assert):
+                    names_in_assert = {
+                        n.id for n in ast.walk(sub.test) if isinstance(n, ast.Name)
+                    }
+                    if names_in_assert & configured_return_value:
                         has_mock_assertion = True
-                    continue
-                has_non_mock_call = True
-            elif isinstance(sub, ast.Assert):
-                names_in_assert = {
-                    n.id for n in ast.walk(sub.test) if isinstance(n, ast.Name)
-                }
-                if names_in_assert & configured_return_value:
-                    has_mock_assertion = True
 
         if has_mock_assertion and not has_non_mock_call:
             findings.append(
@@ -411,17 +479,42 @@ def _is_blocking_finding(item: dict[str, Any]) -> bool:
     return sev in _FAIL_SEVERITIES
 
 
+def _emit_error(message: str, *, json_out: bool, start: float) -> int:
+    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    payload: dict[str, Any] = {
+        "status": "fail",
+        "passed": False,
+        "error": message,
+        "elapsed_ms": elapsed_ms,
+        "files_scanned": [],
+        "active_antibodies": 0,
+        "expired_antibodies_skipped": 0,
+        "findings": [],
+        "probe_results": [],
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"verify-falsify error: {message}", file=sys.stderr)
+    return 1
+
+
 def cmd_verify_falsify(args: argparse.Namespace) -> int:
     start = time.perf_counter()
+    json_out = bool(getattr(args, "json_out", False))
     repo_root = Path(getattr(args, "repo_root", ".") or ".").resolve()
     diff_base = getattr(args, "diff_base", "origin/main") or "origin/main"
     explicit_paths = getattr(args, "paths", None)
 
-    files = _discover_files(
-        repo_root=repo_root,
-        diff_base=diff_base,
-        explicit_paths=explicit_paths,
-    )
+    try:
+        files = _discover_files(
+            repo_root=repo_root,
+            diff_base=diff_base,
+            explicit_paths=explicit_paths,
+        )
+    except ValueError as exc:
+        return _emit_error(str(exc), json_out=json_out, start=start)
+
     files_scanned = [_normalize_rel_path(p, repo_root) for p in files]
 
     compile_graveyard = bool(getattr(args, "compile_graveyard", False))
@@ -433,15 +526,33 @@ def cmd_verify_falsify(args: argparse.Namespace) -> int:
         graveyard_path = repo_root / ".ops" / "graveyard.jsonl"
     findings_path: Path | None = _resolve_optional_path(raw_findings, repo_root)
 
+    if findings_path is not None and not findings_path.is_file():
+        return _emit_error(
+            f"Findings file not found: {findings_path}",
+            json_out=json_out,
+            start=start,
+        )
+
+    from fractalpus.graveyard_cells.astra_antibody_compiler import (
+        build_decision_telemetry,
+        compile_antibodies,
+        emit_verify_falsify_telemetry,
+        evaluate_antibodies,
+    )
+
     active_antibodies = 0
     expired_antibodies_skipped = 0
     antibody_findings: list[dict[str, Any]] = []
 
     if compile_graveyard or graveyard_path is not None or findings_path is not None:
-        compilation = compile_antibodies(
-            graveyard_path=graveyard_path,
-            astra_findings=findings_path,
-        )
+        try:
+            compilation = compile_antibodies(
+                graveyard_path=graveyard_path,
+                astra_findings=findings_path,
+            )
+        except FileNotFoundError as exc:
+            return _emit_error(str(exc), json_out=json_out, start=start)
+
         evaluation = evaluate_antibodies(
             files,
             compilation.active_rules,

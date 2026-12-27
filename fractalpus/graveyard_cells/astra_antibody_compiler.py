@@ -9,18 +9,15 @@ telemetry to the capability ledger.
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import fnmatch
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
-import tokenize
 from typing import Any
 
 DEFAULT_TTL_DAYS = 90
@@ -119,6 +116,42 @@ def _normalize_globs(raw: Any) -> tuple[str, ...]:
 def _deterministic_rule_id(prefix: str, seed: str) -> str:
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
     return f"{prefix}-{digest}"
+
+
+def _is_valid_regex(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+        return True
+    except re.error:
+        return False
+
+
+def _merge_rule_globs(
+    existing: AntibodyRuleV1, incoming: AntibodyRuleV1
+) -> AntibodyRuleV1:
+    merged_globs = tuple(sorted(set(existing.file_globs) | set(incoming.file_globs)))
+    if merged_globs == existing.file_globs:
+        return existing
+    return replace(existing, file_globs=merged_globs)
+
+
+_FILE_PATH_EXTENSIONS = (".json", ".jsonl", ".md", ".txt", ".yaml", ".yml")
+
+
+def _looks_like_file_path(text: str) -> bool:
+    """Return True if a single-line string looks like a filesystem path."""
+    if not text or "\n" in text or len(text) >= 260:
+        return False
+    if text.startswith(("{", "[", "#", "-", "*")):
+        return False
+    lower = text.lower()
+    if lower.endswith(_FILE_PATH_EXTENSIONS):
+        return True
+    if text.startswith(("./", "../", ".\\", "..\\", "/", "\\", "~/", "~\\")):
+        return True
+    if len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\"):
+        return True
+    return False
 
 
 def _resolve_timestamps(
@@ -322,7 +355,7 @@ def _coerce_astra_entries(findings: Any) -> tuple[list[dict[str, Any]], int]:
 
     if isinstance(findings, Path):
         if not findings.is_file():
-            return [], 0
+            raise FileNotFoundError(f"Astra findings file not found: {findings}")
         try:
             content = findings.read_text(encoding="utf-8-sig")
         except OSError:
@@ -340,6 +373,8 @@ def _coerce_astra_entries(findings: Any) -> tuple[list[dict[str, Any]], int]:
                     return _coerce_astra_entries(candidate)
             except OSError:
                 pass
+            if _looks_like_file_path(stripped):
+                raise FileNotFoundError(f"Astra findings file not found: {stripped}")
         # Try JSON first
         try:
             parsed = json.loads(stripped)
@@ -408,7 +443,7 @@ def compile_astra_findings(
         )
 
     active: list[AntibodyRuleV1] = []
-    seen_ids: set[str] = set()
+    rules_by_id: dict[str, int] = {}
     expired_skipped = 0
 
     for entry in raw_entries:
@@ -466,25 +501,32 @@ def compile_astra_findings(
             malformed += 1
             continue
 
+        if kind == "regex" and not _is_valid_regex(pattern):
+            malformed += 1
+            continue
+
         created_at, expires_at = _resolve_timestamps(
-            entry.get("created_at") or entry.get("timestamp"),
-            entry.get("expires_at"),
+            entry.get("created_at")
+            or entry.get("created_utc")
+            or entry.get("valid_from")
+            or entry.get("timestamp"),
+            entry.get("expires_at")
+            or entry.get("expires_utc")
+            or entry.get("valid_to"),
             now=ref_now,
             default_ttl_days=default_ttl_days,
         )
-
-        rule_id = str(entry.get("rule_id") or entry.get("id") or "").strip()
-        if not rule_id:
-            seed = f"astra|{severity}|{kind}|{ast_predicate or ''}|{pattern}"
-            rule_id = _deterministic_rule_id(f"astra-{severity.lower()}", seed)
-
-        if rule_id in seen_ids:
-            continue
 
         file_globs = _normalize_globs(
             entry.get("file_globs") or entry.get("owned_globs")
         )
         exclude_comments = bool(entry.get("exclude_comments", True))
+
+        rule_id = str(entry.get("rule_id") or entry.get("id") or "").strip()
+        if not rule_id:
+            globs_key = ",".join(sorted(file_globs))
+            seed = f"astra|{severity}|{kind}|{ast_predicate or ''}|{pattern}|{globs_key}"
+            rule_id = _deterministic_rule_id(f"astra-{severity.lower()}", seed)
 
         rule = AntibodyRuleV1(
             rule_id=rule_id,
@@ -504,7 +546,12 @@ def compile_astra_findings(
             expired_skipped += 1
             continue
 
-        seen_ids.add(rule.rule_id)
+        if rule.rule_id in rules_by_id:
+            idx = rules_by_id[rule.rule_id]
+            active[idx] = _merge_rule_globs(active[idx], rule)
+            continue
+
+        rules_by_id[rule.rule_id] = len(active)
         active.append(rule)
 
     return CompilationResult(
@@ -533,7 +580,7 @@ def compile_graveyard_scars(
 
     ref_now = _utc_now(now)
     active: list[AntibodyRuleV1] = []
-    seen_ids: set[str] = set()
+    rules_by_id: dict[str, int] = {}
     expired_skipped = 0
     malformed_skipped = 0
 
@@ -599,6 +646,10 @@ def compile_graveyard_scars(
         else:
             kind = "regex"
 
+        if kind == "regex" and not _is_valid_regex(pattern):
+            malformed_skipped += 1
+            continue
+
         reason = str(
             merged.get("reason")
             or merged.get("summary")
@@ -608,26 +659,29 @@ def compile_graveyard_scars(
         ).strip()
 
         created_at, expires_at = _resolve_timestamps(
-            merged.get("created_at") or merged.get("timestamp"),
-            merged.get("expires_at"),
+            merged.get("created_at")
+            or merged.get("created_utc")
+            or merged.get("valid_from")
+            or merged.get("timestamp"),
+            merged.get("expires_at")
+            or merged.get("expires_utc")
+            or merged.get("valid_to"),
             now=ref_now,
             default_ttl_days=default_ttl_days,
         )
-
-        rule_id = str(
-            merged.get("rule_id") or merged.get("scar_id") or merged.get("id") or ""
-        ).strip()
-        if not rule_id:
-            seed = f"graveyard|{severity}|{kind}|{ast_predicate or ''}|{pattern}"
-            rule_id = _deterministic_rule_id("graveyard", seed)
-
-        if rule_id in seen_ids:
-            continue
 
         file_globs = _normalize_globs(
             merged.get("file_globs") or merged.get("owned_globs")
         )
         exclude_comments = bool(merged.get("exclude_comments", True))
+
+        rule_id = str(
+            merged.get("rule_id") or merged.get("scar_id") or merged.get("id") or ""
+        ).strip()
+        if not rule_id:
+            globs_key = ",".join(sorted(file_globs))
+            seed = f"graveyard|{severity}|{kind}|{ast_predicate or ''}|{pattern}|{globs_key}"
+            rule_id = _deterministic_rule_id("graveyard", seed)
 
         rule = AntibodyRuleV1(
             rule_id=rule_id,
@@ -647,7 +701,12 @@ def compile_graveyard_scars(
             expired_skipped += 1
             continue
 
-        seen_ids.add(rule.rule_id)
+        if rule.rule_id in rules_by_id:
+            idx = rules_by_id[rule.rule_id]
+            active[idx] = _merge_rule_globs(active[idx], rule)
+            continue
+
+        rules_by_id[rule.rule_id] = len(active)
         active.append(rule)
 
     return CompilationResult(
@@ -668,7 +727,7 @@ def compile_antibodies(
     """Combine and deduplicate antibodies from graveyard scars and Astra findings."""
     ref_now = _utc_now(now)
     combined_rules: list[AntibodyRuleV1] = []
-    seen_ids: set[str] = set()
+    rules_by_id: dict[str, int] = {}
     expired_skipped = 0
     malformed_skipped = 0
     sources: list[str] = []
@@ -701,9 +760,14 @@ def compile_antibodies(
             if rule.is_expired(ref_now):
                 expired_skipped += 1
                 continue
-            if rule.rule_id in seen_ids:
+            if rule.kind == "regex" and not _is_valid_regex(rule.pattern):
+                malformed_skipped += 1
                 continue
-            seen_ids.add(rule.rule_id)
+            if rule.rule_id in rules_by_id:
+                idx = rules_by_id[rule.rule_id]
+                combined_rules[idx] = _merge_rule_globs(combined_rules[idx], rule)
+                continue
+            rules_by_id[rule.rule_id] = len(combined_rules)
             combined_rules.append(rule)
 
     return CompilationResult(
@@ -721,7 +785,9 @@ def _matches_globs(rel_posix: str, filename: str, globs: Sequence[str]) -> bool:
     return False
 
 
-def _dotted_name(node: ast.AST) -> str | None:
+def _dotted_name(node: Any) -> str | None:
+    import ast
+
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -732,7 +798,46 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
-def _ast_literal_matches(node: ast.AST, expected: str) -> bool:
+def _build_import_alias_map(tree: Any) -> dict[str, str]:
+    """Map local imported names/aliases to their canonical dotted module/symbol names."""
+    import ast
+
+    alias_map: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    alias_map[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    alias_map.setdefault(top, top)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if not mod:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local_name = alias.asname or alias.name
+                alias_map[local_name] = f"{mod}.{alias.name}"
+    return alias_map
+
+
+def _resolve_callee(callee: str | None, alias_map: dict[str, str]) -> str | None:
+    if not callee:
+        return None
+    if callee in alias_map:
+        return alias_map[callee]
+    if "." in callee:
+        head, tail = callee.split(".", 1)
+        if head in alias_map:
+            return f"{alias_map[head]}.{tail}"
+    return callee
+
+
+def _ast_literal_matches(node: Any, expected: str) -> bool:
+    import ast
+
     if not isinstance(node, ast.Constant):
         return False
     val = node.value
@@ -749,15 +854,24 @@ def _ast_literal_matches(node: ast.AST, expected: str) -> bool:
     return False
 
 
-def _node_uses_return_value(node: ast.AST) -> bool:
+def _node_uses_return_value(node: Any) -> bool:
+    import ast
+
     for child in ast.walk(node):
         if isinstance(child, ast.Attribute) and child.attr == "return_value":
             return True
     return False
 
 
-def _evaluate_ast_predicate(tree: ast.AST, predicate: str) -> list[tuple[int, str]]:
+def _evaluate_ast_predicate(
+    tree: Any,
+    predicate: str,
+    *,
+    import_aliases: dict[str, str] | None = None,
+) -> list[tuple[int, str]]:
     """Return ``(line_number, message)`` hits for an AST predicate."""
+    import ast
+
     hits: list[tuple[int, str]] = []
     pred = predicate.strip()
 
@@ -818,12 +932,18 @@ def _evaluate_ast_predicate(tree: ast.AST, predicate: str) -> list[tuple[int, st
         else:
             call_target = rest
         call_target = call_target.strip()
+        alias_map = (
+            import_aliases
+            if import_aliases is not None
+            else _build_import_alias_map(tree)
+        )
 
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             callee = _dotted_name(node.func)
-            if callee != call_target:
+            resolved_callee = _resolve_callee(callee, alias_map)
+            if callee != call_target and resolved_callee != call_target:
                 continue
             if kw_name is not None and kw_val is not None:
                 matched_kw = any(
@@ -849,8 +969,10 @@ def _evaluate_ast_predicate(tree: ast.AST, predicate: str) -> list[tuple[int, st
     return hits
 
 
-def _collect_docstring_positions(tree: ast.AST) -> set[tuple[int, int]]:
+def _collect_docstring_positions(tree: Any) -> set[tuple[int, int]]:
     """Collect ``(lineno, col_offset)`` of module/class/function docstrings."""
+    import ast
+
     positions: set[tuple[int, int]] = set()
     for node in ast.walk(tree):
         if isinstance(
@@ -868,8 +990,11 @@ def _collect_docstring_positions(tree: ast.AST) -> set[tuple[int, int]]:
     return positions
 
 
-def _mask_python_comments_and_docstrings(source: str, tree: ast.AST | None) -> str:
+def _mask_python_comments_and_docstrings(source: str, tree: Any | None) -> str:
     """Replace Python comments and docstrings with spaces while keeping line numbers."""
+    import io
+    import tokenize
+
     docstring_pos = _collect_docstring_positions(tree) if tree is not None else set()
     lines = source.splitlines(keepends=True)
     if not lines:
@@ -958,10 +1083,14 @@ def evaluate_antibodies(
             continue
 
         is_python = resolved.suffix.lower() == ".py"
-        ast_tree: ast.AST | None = None
+        ast_tree: Any | None = None
+        import_aliases: dict[str, str] | None = None
         if is_python:
+            import ast
+
             try:
                 ast_tree = ast.parse(source_text, filename=str(resolved))
+                import_aliases = _build_import_alias_map(ast_tree)
             except SyntaxError:
                 ast_tree = None
 
@@ -974,7 +1103,11 @@ def evaluate_antibodies(
             if rule.kind == "ast":
                 if not is_python or ast_tree is None or not rule.ast_predicate:
                     continue
-                for line_no, msg in _evaluate_ast_predicate(ast_tree, rule.ast_predicate):
+                for line_no, msg in _evaluate_ast_predicate(
+                    ast_tree,
+                    rule.ast_predicate,
+                    import_aliases=import_aliases,
+                ):
                     findings.append(
                         AntibodyFinding(
                             rule_id=rule.rule_id,
@@ -1038,8 +1171,21 @@ def build_decision_telemetry(
     """Build ``DecisionContractV1`` and ``DecisionEffectV1`` telemetry payloads."""
     timestamp_utc = _format_utc(datetime.now(timezone.utc))
     decision = "pass" if passed else "block"
+    producer_id = "verify_falsify"
+    consumer_id = "fractalpus.verify_falsify.gate"
+    receipt_seed = (
+        f"{timestamp_utc}|{decision}|{len(files_scanned)}|"
+        f"{int(active_antibodies)}|{int(findings_count)}|{int(probe_findings_count)}"
+    )
+    receipt_id = f"vf-{hashlib.sha256(receipt_seed.encode('utf-8')).hexdigest()[:12]}"
     common: dict[str, Any] = {
-        "organ": "verify_falsify",
+        "organ": producer_id,
+        "producer_id": producer_id,
+        "identified_consumer": consumer_id,
+        "consumer_id": consumer_id,
+        "activation_mechanism": "verify_falsify_cli_gate",
+        "activation_mode": "default_on",
+        "default_on": True,
         "decision": decision,
         "passed": bool(passed),
         "files_scanned_count": len(files_scanned),
@@ -1050,9 +1196,27 @@ def build_decision_telemetry(
         "elapsed_ms": round(float(elapsed_ms), 3),
         "timestamp_utc": timestamp_utc,
         "provenance": "live_execution",
+        "crash_count": 0,
+        "crashed": False,
     }
-    decision_contract = {"schema_version": "DecisionContractV1", **common}
-    decision_effect = {"schema_version": "DecisionEffectV1", **common}
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        **common,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "claimed_state": "EFFECTIVE",
+        "decision_state": "EFFECTIVE",
+        "operational_state": "EFFECTIVE",
+        "behavioral_delta": {
+            "changed": True,
+            "before": "unverified",
+            "after": decision,
+            "receipt_id": receipt_id,
+            "certified_by": consumer_id,
+        },
+        **common,
+    }
     return decision_contract, decision_effect
 
 

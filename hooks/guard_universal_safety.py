@@ -1139,6 +1139,8 @@ def _astra_execution_error(data: dict[str, Any]) -> str | None:
             return "audit execution invalid (corrupt review_disposition)"
         scopes.append(("review_disposition.", raw_disp))
     for prefix, obj in scopes:
+        if "diff_verified" in obj and obj["diff_verified"] is not True:
+            return f"audit execution failed ({prefix}diff_verified)"
         exit_code = obj.get("exit_code")
         if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
             return f"audit execution failed ({prefix}exit_code={exit_code})"
@@ -1364,18 +1366,20 @@ def _unconfirmed_rebase_p0(
         ).stdout.strip()
 
     try:
-        branch = git("branch", "--show-current")
-        if not branch:
-            return None
-        entries = git("reflog", "show", "--format=%H %gs", f"refs/heads/{branch}").splitlines()
-        for entry, previous in zip(entries, entries[1:]):
-            tip, _, action = entry.partition(" ")
-            if tip not in lineage or not action.startswith("rebase (finish)"):
+        # Reflogs are interleaved newest first. Pair each branch update with
+        # its own preceding tip, even after checkout -b at the replayed tip.
+        pending: dict[str, str] = {}
+        for entry in git("reflog", "show", "--all", "--format=%H %gD %gs").splitlines():
+            old_tip, _, rest = entry.partition(" ")
+            selector, _, action = rest.partition(" ")
+            ref = selector.partition("@{")[0]
+            if not ref.startswith("refs/heads/"):
                 continue
-            # A review of the rebased tip or a later descendant covers the replay.
-            if any(_is_git_ancestor(cwd, tip, sha) for sha in clean):
-                return None
-            old_tip = previous.split()[0]
+            tip = pending.pop(ref, None)
+            if action.startswith("rebase (finish)"):
+                pending[ref] = old_tip
+            if tip not in lineage or any(_is_git_ancestor(cwd, tip, sha) for sha in clean):
+                continue
             for sha in git("rev-list", f"{base.sha}..{old_tip}").splitlines():
                 paths = [d / f"{sha}.astra.json" for d in receipt_dirs]
                 detail = _find_receipt_p0_detail(paths, sha, base, explicit=explicit)

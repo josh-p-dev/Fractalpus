@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -457,6 +458,8 @@ def test_rebased_p0_cannot_borrow_pass_from_new_parent(tmp_path: Path) -> None:
     assert head != bad
     _write_pre_pr_receipt(repo, head)
     assert "pre-rebase P0" in (_check_pr_create(guard, repo) or "")
+    _git(repo, "checkout", "-b", "after-rebase")
+    assert "pre-rebase P0" in (_check_pr_create(guard, repo) or "")
     _write_astra_receipt(repo, head, new, verdict="PASS", p0_count=0, p1_count=0)
     _git(repo, "commit", "--allow-empty", "-m", "follow-up")
     _write_pre_pr_receipt(repo, _git(repo, "rev-parse", "HEAD"))
@@ -479,7 +482,12 @@ def test_timeout_preserves_p0_but_invalidates_pass(tmp_path: Path, prior_p0: int
         assert saved["timed_out"]
 
 
-@pytest.mark.parametrize("report", ["Verdict: FAIL\n[P1] Cannot read git diff", "Verdict: ERROR\n[P1] Partial"])
+@pytest.mark.parametrize("report", [
+    "Verdict: FAIL\n[P1] Cannot read git diff",
+    "Verdict: ERROR\n[P1] Partial",
+    "Verdict: FAIL\n[P1] git diff origin/main...HEAD -- failed with exit code 128",
+    "Verdict: PASS\ndiff_verified: false",
+])
 def test_exit_zero_incomplete_review_cannot_confirm(tmp_path: Path, report: str) -> None:
     from fractalpus.astra_pool.dispatcher import parse_astra_audit_report, write_astra_pre_pr_receipt
 
@@ -508,3 +516,54 @@ def test_conflicting_paths_cannot_self_confirm(tmp_path: Path, root_p0: bool) ->
     _git(repo, "commit", "--allow-empty", "-m", "follow-up")
     _write_pre_pr_receipt(repo, _git(repo, "rev-parse", "HEAD"))
     assert "unresolved" in (_check_pr_create(guard, sub) or "")
+
+
+def test_explicit_unverified_diff_blocks_receipt() -> None:
+    guard = _load_guard()
+    assert guard._astra_execution_error({"diff_verified": False})
+    assert guard._astra_execution_error({"review_disposition": {"diff_verified": False}})
+
+
+def test_pass_can_discuss_unreadable_diff() -> None:
+    from fractalpus.astra_pool.dispatcher import parse_astra_audit_report
+
+    parsed = parse_astra_audit_report("Verdict: PASS\nRegression tests cover unreadable diff handling.")
+    assert parsed["verdict"] == "PASS" and "error" not in parsed
+
+
+def test_timeout_serializes_with_p0_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.astra_pool import dispatcher
+
+    child = """
+import sys
+from pathlib import Path
+from fractalpus.astra_pool import dispatcher
+original = dispatcher._receipt_lock
+def signal(path):
+    print("locking", flush=True)
+    return original(path)
+dispatcher._receipt_lock = signal
+dispatcher.write_astra_pre_pr_receipt(
+    Path(sys.argv[1]), head_sha="a" * 40, base_sha="b" * 40, base_ref="",
+    parsed={"verdict": "FAIL", "p0_count": 1},
+)
+"""
+    original = dispatcher._recorded_p0
+    writers = []
+
+    def pause_after_read(path, sha):
+        result = original(path, sha)
+        writer = subprocess.Popen([sys.executable, "-c", child, str(tmp_path)], stdout=subprocess.PIPE, text=True)
+        writers.append(writer)
+        assert writer.stdout.readline().strip() == "locking"
+        with pytest.raises(subprocess.TimeoutExpired):
+            writer.wait(timeout=0.5)
+        return result
+
+    monkeypatch.setattr(dispatcher, "_recorded_p0", pause_after_read)
+    path = dispatcher.write_astra_pre_pr_receipt(
+        tmp_path, head_sha="a" * 40, base_sha="b" * 40, base_ref="",
+        parsed={"verdict": "FAIL"}, exit_code=124,
+    )
+    assert writers[0].wait(timeout=15) == 0
+    assert json.loads(path.read_text(encoding="utf-8"))["p0_count"] == 1

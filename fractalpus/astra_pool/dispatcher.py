@@ -16,6 +16,7 @@ import tempfile
 import threading
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -157,12 +158,20 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
     parsed = dict(verdict=verdict, findings=findings, p0_count=totals["P0"],
                   p1_count=totals["P1"], p2_count=totals["P2"])
     # A successful process exit does not establish that the reviewer saw the diff.
-    if "ERROR" in verdicts or re.search(
-        r"\b(?:cannot|can't|could not|couldn't|unable to|failed to) (?:read|access|inspect|run|obtain) "
-        r"(?:the )?(?:git )?diff\b|\b(?:git )?diff (?:is |was )?"
-        r"(?:unreadable|unavailable|failed|cannot be read|could not be read)\b|\bunreadable (?:git )?diff\b",
-        report_text.replace("`", ""), re.I,
-    ):
+    report = report_text.replace('`', "").replace("**", "")
+    if re.search(r"(?im)^diff_verified\s*[:=]\s*true\s*$", report):
+        parsed["diff_verified"] = True
+    failed = re.search(
+        r"(?im)^\s*(?:(?:[-*]|\d+[.)])\s*)?(?:\[[^\]\n]+\]\s*)*(?:"
+        r"diff_verified\s*[:=]\s*false\b|"
+        r"(?:(?:I|we) )?(?:cannot|can't|could not|couldn't|unable to|failed to) (?:read|access|inspect|run|obtain) "
+        r"(?:the )?(?:git )?diff\b|unreadable (?:git )?diff\b|"
+        r"(?:git diff(?:[ \t]+\S+)*?|diff)\s+(?:is |was )?"
+        r"(?:unreadable|unavailable|failed|cannot be read|could not be read)\b)",
+        report,
+    )
+    if "ERROR" in verdicts or failed:
+        parsed["diff_verified"] = False
         parsed["error"] = "audit_incomplete"
     return parsed
 
@@ -241,6 +250,22 @@ def build_review_disposition(
     }
 
 
+@contextmanager
+def _receipt_lock(path: Path):
+    # Lock a stable sibling because replacing the receipt changes its inode.
+    with _RECEIPT_LOCK, path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # Closing the file releases the lock on either platform.
+
+
 def _recorded_p0(path: Path, head_sha: str) -> bool:
     try:
         previous = json.loads(path.read_text(encoding="utf-8"))
@@ -302,6 +327,12 @@ def write_astra_pre_pr_receipt(
         wave_id=resolve_active_wave_id(repo_root, wave_id),
         timestamp_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     )
+    for scope in (parsed, rd or {}):
+        if "diff_verified" in scope:
+            receipt["diff_verified"] = scope["diff_verified"] is True
+            if not receipt["diff_verified"]:
+                resolved_error = resolved_error or "audit_incomplete"
+                break
     if resolved_exit_code is not None:
         receipt["exit_code"] = resolved_exit_code
     if resolved_timed_out is not None:
@@ -318,7 +349,7 @@ def write_astra_pre_pr_receipt(
     try:
         with stream:
             json.dump(receipt, stream, indent=2)
-        with _RECEIPT_LOCK:
+        with _receipt_lock(path):
             # Keep the original evidence intact on an incomplete retry. A
             # previous PASS must still be replaced by the failed attempt.
             incomplete = (
@@ -817,7 +848,8 @@ def audit_pr_worktree(
             "Cite exact file:line evidence and give concrete counterexamples for each "
             "[P0] or [P1] finding. List one finding per numbered item. "
             "Start with Verdict: ERROR if the diff cannot be read. Otherwise start with "
-            "Verdict: FAIL for any P0 or P1 findings, or Verdict: PASS."
+            "Verdict: FAIL for any P0 or P1 findings, or Verdict: PASS. "
+            "On the next line write diff_verified: true only if the diff succeeded, else diff_verified: false."
         ),
     )
     pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id, _issue_pr_receipt=True)

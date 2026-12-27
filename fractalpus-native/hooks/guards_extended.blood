@@ -1972,16 +1972,78 @@ priv fn ge_check_contract_lock(
 // 5. Guard 4: PR Verify Gate
 // ============================================================================
 
-priv fn ge_load_fractalpus_cfg(cwd: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Fs, std.sys.Random } {
-    if cwd.is_empty() {
+// A hook can create .ops in a subdirectory. Prefer the nearest Git marker
+// (directory or worktree file), bounded by the innermost declared workspace.
+priv fn ge_resolve_guard_root(event: HookEvent) -> Option<str> needs { std.sys.Fs } {
+    let .Some(start) = ss_canonicalize_path(event.cwd) else { return .None }
+    let boundary = ""
+    for raw in event.workspace_paths {
+        if ss_canonicalize_path(raw) is .Some(ws) {
+            if ws.len() > boundary.len() && ss_path_is_within(start, ws) {
+                boundary = ws
+            }
+        }
+    }
+    if !event.workspace_paths.is_empty() && (boundary.is_empty() || !ss_is_cwd_within_workspace(start, boundary)) {
         return .None
     }
-    let p1 = join_path(cwd, ".ops/fractalpus.json")
-    if ge_read_json_file_map(p1) is .Some(m1) {
-        return .Some(m1)
+    let root_len: u64 = if ss_is_win_drive_prefix(start) { 3 } else { 1 }
+    let cur = start.clone()
+    let fallback = ""
+    loop {
+        let marker = ss_lstat_state(join_path(cur, ".git"))
+        if marker == .Unsafe { return .None }
+        if marker == .Safe { return .Some(cur) }
+        if fallback.is_empty() && ss_lstat_state(join_path(cur, ".ops")) == .Safe {
+            fallback = cur.clone()
+        }
+        if cur.len() <= boundary.len() || cur.len() <= root_len { break }
+        let parent = parent_dir(cur)
+        cur = if parent.len() < root_len { ge_slice(start, 0, root_len) } else { parent }
     }
-    let p2 = join_path(cwd, "fractalpus.config.json")
-    ge_read_json_file_map(p2)
+    .Some(first_non_empty(fallback, first_non_empty(boundary, start)))
+}
+
+priv struct GeConfig {
+    layers: Vec<std.SecureMap<str, std.json.Value>>,
+}
+
+priv fn ge_load_fractalpus_cfg(cwd: str) -> GeConfig needs { std.sys.Fs, std.sys.Random } {
+    let cfg = GeConfig { layers: [] }
+    if cwd.is_empty() { return cfg }
+    let files = ["fractalpus.config.json", ".ops/fractalpus.json"]
+    for file in files {
+        let .Some(layer) = ge_read_json_file_map(join_path(cwd, file)) else { continue }
+        cfg.layers.push(move layer)
+    }
+    cfg
+}
+
+// Resolve only the requested leaves of config_loader's deep overlay. An
+// absent key inherits its value, while an explicit non-object replaces it.
+priv fn ge_cfg_field(cfg: GeConfig, section: str, key: str) -> Option<std.json.Value> {
+    let field: Option<std.json.Value> = .None
+    for layer in cfg.layers {
+        if layer.get_view_str(section) is .Some(obj) {
+            if !obj.is_object() {
+                field = .None
+            } else if obj.get_view(key) is .Some(v) {
+                field = .Some(v.to_owned())
+            }
+        }
+    }
+    field
+}
+
+priv fn ge_cfg_bool(cfg: GeConfig, section: str, key: str, fallback: bool) -> bool {
+    let .Some(v) = ge_cfg_field(cfg, section, key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn ge_cfg_str(cfg: GeConfig, section: str, key: str) -> str {
+    let .Some(v) = ge_cfg_field(cfg, section, key) else { return "" }
+    let .Some(s) = v.as_str_view() else { return "" }
+    s.to_owned()
 }
 
 priv struct GeGitDirs {
@@ -2153,7 +2215,7 @@ priv fn ge_extract_pr_merge_target(tokens: Vec<str>, merge_idx: u64) -> GeMergeT
 }
 
 // ci_local.write_pre_pr_receipt binds verification to the exact local HEAD.
-priv fn ge_check_ci_receipt(cwd: str, repo: str, required: bool, merge: bool) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+priv fn ge_check_ci_receipt(cwd: str, configured_repo: str, repo: str, required: bool, merge: bool) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
     let path = join_path(cwd, ".ops/pre_pr_receipts/$sha.json")
     if sha.len() != 40 || !fs_exists(path) {
@@ -2170,7 +2232,7 @@ priv fn ge_check_ci_receipt(cwd: str, repo: str, required: bool, merge: bool) ->
     if ascii_lower(ge_trim(map_get_str(rec, "head_sha"))) != sha || !map_get_bool(rec, "all_passed") || ge_trim(ts).is_empty() {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Expected a timestamped passing pre-PR receipt for HEAD $sha.")
     }
-    if !repo.is_empty() && repo != ascii_lower(ss_extract_config_repo(ge_load_fractalpus_cfg(cwd))) {
+    if !repo.is_empty() && repo != configured_repo {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
     }
     allow_decision()
@@ -2276,43 +2338,29 @@ priv fn ge_check_pr_verify_gate(
         return allow_decision()
     }
     // Fail-closed default: require verified receipts for BOTH create and merge unless explicitly disabled.
+    let .Some(cwd) = ge_resolve_guard_root(event) else {
+        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
+    }
     let require_create_receipt = true
     let require_merge_receipt = true
-    if ge_load_fractalpus_cfg(event.cwd) is .Some(cfg) {
-        let sections = ["pr_verify_gate", "bon_mav"]
-        for section in sections {
-            if cfg.get_view_str(section) is .Some(pg) {
-                if !pg.is_object() { continue }
-                if !val_get_bool_or(pg, "enabled", true) { return allow_decision() }
-                if pg.get_view("require_create_receipt") is .Some(v) {
-                    if v.as_bool() is .Some(b) { require_create_receipt = b }
-                }
-                if pg.get_view("require_merge_receipt") is .Some(v) {
-                    if v.as_bool() is .Some(b) { require_merge_receipt = b }
-                }
-                if pg.get_view("require_receipt") is .Some(v) {
-                    if v.as_bool() is .Some(b) {
-                        require_create_receipt = b
-                        require_merge_receipt = b
-                    }
-                }
-                if pg.get_view("block_unverified_merge") is .Some(v) {
-                    if v.as_bool() is .Some(b) && b {
-                        require_merge_receipt = true
-                    }
-                }
-            }
-        }
+    let cfg = ge_load_fractalpus_cfg(cwd)
+    let configured_repo = ss_normalize_repo(ge_cfg_str(cfg, "github", "repo"))
+    let sections = ["pr_verify_gate", "bon_mav"]
+    for section in sections {
+        if !ge_cfg_bool(cfg, section, "enabled", true) { return allow_decision() }
+        require_create_receipt = ge_cfg_bool(cfg, section, "require_create_receipt", require_create_receipt)
+        require_merge_receipt = ge_cfg_bool(cfg, section, "require_merge_receipt", require_merge_receipt)
+        require_create_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_create_receipt)
+        require_merge_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_merge_receipt)
+        if ge_cfg_bool(cfg, section, "block_unverified_merge", false) { require_merge_receipt = true }
     }
     if is_pr_create {
-        if !event.cwd.is_empty() {
-            if ge_read_git_head_raw(event.cwd) is .Some(ht) {
-                if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
-                    return deny_decision(
-                        "pr_verify_gate_main_branch",
-                        "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
-                    )
-                }
+        if ge_read_git_head_raw(cwd) is .Some(ht) {
+            if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
+                return deny_decision(
+                    "pr_verify_gate_main_branch",
+                    "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
+                )
             }
         }
         let cmd_lo = ascii_lower(event.command_line)
@@ -2322,13 +2370,13 @@ priv fn ge_check_pr_verify_gate(
                 "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
             )
         }
-        let result = ge_check_ci_receipt(event.cwd, create_repo, require_create_receipt, false)
+        let result = ge_check_ci_receipt(cwd, configured_repo, create_repo, require_create_receipt, false)
         if !result.allow || !is_pr_merge { return result }
     }
-    let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
+    let receipt_path = join_path(cwd, ".ops/pr_verify_receipt.json")
     if !fs_exists(receipt_path) {
         for target in merge_targets {
-            let result = ge_check_ci_receipt(event.cwd, target.repo, require_merge_receipt, true)
+            let result = ge_check_ci_receipt(cwd, configured_repo, target.repo, require_merge_receipt, true)
             if !result.allow { return result }
         }
         return allow_decision()
@@ -2338,12 +2386,12 @@ priv fn ge_check_pr_verify_gate(
         return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
     }
     for target in merge_targets {
-        if ge_validate_merge_receipt(rec, event.cwd, target) is .Some(why) {
+        if ge_validate_merge_receipt(rec, cwd, target) is .Some(why) {
             return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
         }
     }
     // A valid legacy receipt can stand alone, but cannot override failed CI.
-    ge_check_ci_receipt(event.cwd, "", false, true)
+    ge_check_ci_receipt(cwd, configured_repo, "", false, true)
 }
 
 // ============================================================================
@@ -2529,24 +2577,22 @@ priv fn ge_check_smartscript_adhoc_guard(
         }
     }
     // 3. Config mode check
-    if ge_load_fractalpus_cfg(event.cwd) is .Some(cfg) {
-        if cfg.get_view_str("smartscripts") is .Some(ss) {
-            if ss.is_object() {
-                if ss.get_view("adhoc_interceptor") is .Some(ai) {
-                    if ai.is_object() {
-                        let mode = ascii_lower(ge_trim(val_get_str(ai, "mode")))
-                        if mode == "off" || mode == "advisory" {
-                            return allow_decision()
-                        }
-                    }
+    let .Some(cwd) = ge_resolve_guard_root(event) else { return allow_decision() }
+    let cfg = ge_load_fractalpus_cfg(cwd)
+    let mode = ""
+    for layer in cfg.layers {
+        if layer.get_view_str("smartscripts") is .Some(ss) {
+            if !ss.is_object() {
+                mode = ""
+            } else if ss.get_view("adhoc_interceptor") is .Some(ai) {
+                if !ai.is_object() || ai.get_view("mode") is .Some(_) {
+                    mode = ascii_lower(ge_trim(val_get_str(ai, "mode")))
                 }
             }
         }
     }
-    if event.cwd.is_empty() {
-        return allow_decision()
-    }
-    let ss_dir = join_path(event.cwd, ".ops/smartscripts")
+    if mode == "off" || mode == "advisory" { return allow_decision() }
+    let ss_dir = join_path(cwd, ".ops/smartscripts")
     if !fs_exists(ss_dir) {
         return allow_decision()
     }
@@ -2678,28 +2724,21 @@ priv fn ge_load_topo_cfg(cwd: str) -> GeTopoCfg needs { std.sys.Fs, std.sys.Rand
         sniper_max_files: 10,
         l2_off: false,
     }
-    if ge_load_fractalpus_cfg(cwd) is .Some(root_cfg) {
-        if root_cfg.get_view_str("topology") is .Some(t) {
-            if t.is_object() {
-                cfg.enforce_topology_hook = val_get_bool_or(t, "enforce_topology_hook", cfg.enforce_topology_hook)
-                let mode = ascii_lower(ge_trim(val_get_str(t, "l2_enforce_mode")))
-                cfg.l2_off = mode == "off"
-                if t.get_view("sniper_max_files") is .Some(v) {
-                    let cap = v.as_u64() ?? 0
-                    if cap > 0 { cfg.sniper_max_files = cap }
-                }
-                if mode == "nudge" || mode == "soft" || mode == "advisory" || mode == "off" {
-                    cfg.l2_strict = false
-                } else if mode == "strict" {
-                    cfg.l2_strict = true
-                }
-                if t.get_view("l2_direct_edit_soft_limit") is .Some(sv) {
-                    if sv.as_u64() is .Some(lim) {
-                        cfg.l2_direct_edit_soft_limit = lim
-                    }
-                }
-            }
-        }
+    let layers = ge_load_fractalpus_cfg(cwd)
+    cfg.enforce_topology_hook = ge_cfg_bool(layers, "topology", "enforce_topology_hook", cfg.enforce_topology_hook)
+    let mode = ascii_lower(ge_trim(ge_cfg_str(layers, "topology", "l2_enforce_mode")))
+    cfg.l2_off = mode == "off"
+    if ge_cfg_field(layers, "topology", "sniper_max_files") is .Some(v) {
+        let cap = v.as_u64() ?? 0
+        if cap > 0 { cfg.sniper_max_files = cap }
+    }
+    if mode == "nudge" || mode == "soft" || mode == "advisory" || mode == "off" {
+        cfg.l2_strict = false
+    } else if mode == "strict" {
+        cfg.l2_strict = true
+    }
+    if ge_cfg_field(layers, "topology", "l2_direct_edit_soft_limit") is .Some(sv) {
+        if sv.as_u64() is .Some(lim) { cfg.l2_direct_edit_soft_limit = lim }
     }
     cfg
 }
@@ -2879,7 +2918,6 @@ priv enum GeL2Update {
     Edit,
     Sniper(u64),
     Delegate,
-    ConsumeNudge,
 }
 
 priv fn ge_l2_state_error(update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision {
@@ -2897,7 +2935,6 @@ priv fn ge_update_l2_locked(path: str, targets: Vec<str>, update: GeL2Update, cf
     let raw = if fs_presence(path) == .Absent { "{}" } else { fs_read_text(path) ?? "" }
     let .Some(state) = parse_json_opt(raw) else { return state_error }
     let pending = map_get_bool(state, "pending_nudge")
-    if update == .ConsumeNudge && !pending { return allow_decision() }
     let delegations = map_get_u64(state, "l3_delegations")
     let files: Vec<str> = []
     let buckets: Vec<str> = []
@@ -2929,9 +2966,6 @@ priv fn ge_update_l2_locked(path: str, targets: Vec<str>, update: GeL2Update, cf
     } else if update == .Delegate {
         delegations = sg_sat_add_u64(delegations, 1)
         pending = false
-    } else if update == .ConsumeNudge {
-        pending = false
-        result.reason = "[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold. Delegate via fractalpus bus launch-one --level L3."
     } else if (files.len() >= cfg.l2_direct_edit_soft_limit || buckets.len() >= 2) && delegations == 0 {
         if cfg.l2_strict {
             result = deny_decision("topology_l2_edit_limit", "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 edits crossed threshold. Delegate via fractalpus bus launch-one --level L3.")
@@ -2979,16 +3013,20 @@ priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<st
     ge_update_l2(event, targets, .Sniper(cap), cfg)
 }
 
-priv fn ge_update_l2(event: HookEvent, targets: Vec<str>, update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+priv fn ge_l2_state_path(event: HookEvent) -> str {
     let cid = safe_cid(first_non_empty(event.conversation_id, event.session_id))
-    let path = if !event.artifact_dir.is_empty() {
+    if !event.artifact_dir.is_empty() {
         join_path(event.artifact_dir, "scratch/.topology_l2_state.json")
     } else if !event.cwd.is_empty() {
         join_path(event.cwd, ".ops/shifts/.topology_l2_state_$cid.json")
     } else {
-        return ge_l2_state_error(update, cfg)
+        ""
     }
-    if update == .ConsumeNudge && fs_presence(path) == .Absent { return allow_decision() }
+}
+
+priv fn ge_update_l2(event: HookEvent, targets: Vec<str>, update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let path = ge_l2_state_path(event)
+    if path.is_empty() { return ge_l2_state_error(update, cfg) }
     if !fs_make_dir_all(parent_dir(path)) { return ge_l2_state_error(update, cfg) }
     let .Some(held) = try_inbox_lock("$path.lock") else { return ge_l2_state_error(update, cfg) }
     let result = ge_update_l2_locked(path, targets, update, cfg)
@@ -2996,12 +3034,28 @@ priv fn ge_update_l2(event: HookEvent, targets: Vec<str>, update: GeL2Update, cf
     result
 }
 
-priv fn ge_take_l2_nudge(event: HookEvent, level: str) -> str needs { std.sys.Fs, std.sys.Random } {
-    if topo_normalize_level(level) != "L2" { return "" }
-    let cfg = ge_load_topo_cfg(event.cwd)
-    if !cfg.enforce_topology_hook || cfg.l2_off { return "" }
-    let result = ge_update_l2(event, [], .ConsumeNudge, cfg)
-    result.reason
+priv fn ge_prepare_l2_nudge(event: HookEvent, level: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    if topo_normalize_level(level) != "L2" { return immediate_response("") }
+    let cfg = ge_load_topo_cfg(ge_resolve_guard_root(event) ?? "")
+    if !cfg.enforce_topology_hook || cfg.l2_off { return immediate_response("") }
+    let path = ge_l2_state_path(event)
+    if path.is_empty() || fs_presence(path) != .Present { return immediate_response("") }
+    let .Some(held) = try_inbox_lock("$path.lock") else { return immediate_response("") }
+    // Hold the same lock as edit/delegation writers until stdout succeeds or fails.
+    let raw = fs_read_text(path) ?? ""
+    if parse_json_opt(raw) is .Some(state) {
+        if map_get_bool(state, "pending_nudge") {
+            state.insert("pending_nudge", std.json.Value.Bool { value: false })
+            let encoded = std.json.encode_secure_map(state)
+            let update = plain_delivery_update(path, raw, "$encoded\n")
+            return HookDelivery {
+                lock: move held, updates: [update],
+                output: "[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold. Delegate via fractalpus bus launch-one --level L3.",
+            }
+        }
+    }
+    release_inbox_lock(move held)
+    immediate_response("")
 }
 
 priv fn ge_check_l2_delegation_and_topology(
@@ -3010,7 +3064,7 @@ priv fn ge_check_l2_delegation_and_topology(
     level: str,
     role: str,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
-    let cfg = ge_load_topo_cfg(event.cwd)
+    let cfg = ge_load_topo_cfg(ge_resolve_guard_root(event) ?? "")
     if !cfg.enforce_topology_hook {
         return allow_decision()
     }

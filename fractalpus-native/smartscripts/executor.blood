@@ -234,14 +234,29 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
             fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
         }
 
-        // Build argv array via safe template interpolation (never sh -c / cmd /c).
+        // SmartProcess takes the executable separately. Preserve each argument
+        // boundary, including empty strings, and never append metadata as flags.
+        let program = step.action.clone()
         let argv: Vec<str> = []
-        let pkeys = step.params.keys()
-        for pk in pkeys {
-            if step.params.get_cloned_str(pk) is .Some(pv) {
-                let interpolated = interpolate_template(pv, inputs)?
+        if !step.argv.is_empty() {
+            program = interpolate_template(step.argv[0], inputs)?
+            check_bucket_a_safe(program)?
+            if program.trim().is_empty() || is_forbidden_shell_launcher(program) {
+                fail .ShellInjection("invalid argv executable '${program}'")
+            }
+            for i: u64 in 1..step.argv.len() {
+                let interpolated = interpolate_template(step.argv[i], inputs)?
                 check_bucket_a_safe(interpolated)?
-                argv.push("${pk}=${interpolated}")
+                argv.push(move interpolated)
+            }
+        } else {
+            let pkeys = step.params.keys()
+            for pk in pkeys {
+                if step.params.get_cloned_str(pk) is .Some(pv) {
+                    let interpolated = interpolate_template(pv, inputs)?
+                    check_bucket_a_safe(interpolated)?
+                    argv.push("${pk}=${interpolated}")
+                }
             }
         }
 
@@ -271,7 +286,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
             }
             steps_executed += 1
         } else {
-            let step_out = SmartProcess.run_argv(step.action, argv) catch {
+            let step_out = SmartProcess.run_argv(program, argv) catch {
                 e => fail .EffectErr(e),
             }
             steps_executed += 1

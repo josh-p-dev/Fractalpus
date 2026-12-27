@@ -840,8 +840,35 @@ priv fn bb1_json_decision_matches(resp: str, expect_allow: bool) -> bool needs {
     }
 }
 
-test "bb1_10000_event_synthetic_replay_parity" {
-    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+// Each quarter covers 50 complete rotations through the oracle, two WAL
+// resets and 25 pairs of alternating Stop outcomes. Keep absolute event IDs
+// so every envelope in the 10,000-event corpus is exercised exactly once.
+test "bb1_10000_event_synthetic_replay_parity 0..2499" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(0)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 2500..4999" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(2500)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 5000..7499" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(5000)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 7500..9999" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(7500)?
+    }
+}
+
+priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
         std.sys.Clock.Test.reset()
 
         // Seed workspaces for mixed-envelope oracle replay across all subsystems.
@@ -899,8 +926,8 @@ test "bb1_10000_event_synthetic_replay_parity" {
         let mismatches: u64 = 0
         let leaked_secrets: u64 = 0
 
-        loop (i: u64 = 0) {
-            if i >= 10000 { break }
+        loop (i: u64 = first) {
+            if i >= first + 2500 { break }
             let slot = i % 50
             let cid = "r-$i"
 
@@ -1107,11 +1134,8 @@ test "bb1_10000_event_synthetic_replay_parity" {
             continue(i + 1)
         }
 
-        assert total_events == 10000
-        assert allow_count > 2000
-        assert deny_count > 4000
-        assert leaked_secrets == 0
-        assert mismatches == 0
+        total_events == 2500 && allow_count == 775 && deny_count == 1725
+            && leaked_secrets == 0 && mismatches == 0
     }
 }
 
@@ -1460,6 +1484,22 @@ test "p1_07: git push delete and refspec to main blocked even for cos L1" {
 
         let out_multi = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push origin feat/ok :main\"}}")
         assert bb1_parse_decision(out_multi) is .Some("deny")
+    }
+}
+
+test "pre_tool_use: bare jq selectors allowed and credential filenames denied" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let selectors = ["'.key'", "\\\".key\\\"", ".key", "'.pem'", "'.p12'", "'.pfx'"]
+        for selector in selectors {
+            let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"jq $selector data.json\"}}")
+            assert bb1_parse_decision(out) is .Some("allow")
+        }
+        let paths = ["server.key", "/etc/ssl/private.key", "./.key", "'server.PEM'", "cert.p12", "cert.pfx"]
+        for path in paths {
+            let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"cat $path\"}}")
+            assert bb1_parse_decision(out) is .Some("deny")
+            assert out.contains("private key or certificate path")
+        }
     }
 }
 

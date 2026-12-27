@@ -103,6 +103,35 @@ test "jit_wal_post: single event appends WAL without fake effective credit" {
     }
 }
 
+test "jit_wal_post: call aliases across WAL and shards count once despite retry timestamps" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 10 })
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let event = jw_test_cmd_event("/repo", "run_command", "git status", "cid-replay")
+        let keys = ["call_id", "tool_use_id", "tool_call_id", "invocation_id", "id", "request_id"]
+        for key in keys {
+            let delivery = jw_test_root("{\"$key\":\"same-7\",\"exit_code\":0}")?
+            assert run_post_tool_jit_wal(delivery, event).is_empty()
+        }
+        let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert jw_test_count_lines(wal) == keys.len()
+        for row in wal.lines() {
+            if !row.trim().is_empty() { assert row.contains("\"call_id\":\"same-7\"") }
+        }
+        let motif = jw_normalize_motif_key("git status")
+        let shard = "{\"tool_call_id\":\"same-7\",\"ts_ns\":999,\"command\":\"git status\",\"motif_key\":\"$motif\"}"
+        assert jw_write_wal_shard("/repo/.ops", shard, "cid-replay")
+        let retry = jw_test_root("{\"call_id\":\"same-7\",\"timestamp\":101}")?
+        assert run_post_tool_jit_wal(retry, event).is_empty()
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        let counts = jw_count_motif_in_wal_and_shards("/repo/.ops", wal, motif)
+        assert counts.total == 1 && counts.eligible == 1
+        let next = jw_test_root("{\"call_id\":\"new-8\",\"timestamp\":101}")?
+        assert run_post_tool_jit_wal(next, event).contains("2x motif")
+    }
+}
+
 // 3. Secret redaction before WAL AND secret-bearing commands blocked from Tier-A
 test "jit_wal_post: secret tokens redacted before WAL and never auto-distilled" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {

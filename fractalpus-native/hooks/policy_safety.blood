@@ -834,9 +834,12 @@ priv fn ps_normalize_path_text(raw: str, is_file_path: bool) -> str {
 }
 
 priv fn ps_contains_key_file_ref(text: str) -> bool {
-    loop (i: u64 = 0) {
+    // A suffix needs a filename stem or an explicit path separator. A bare
+    // field selector such as jq '.key' has neither.
+    loop (i: u64 = 1) {
         if i + 4 > text.len() { return false }
         if text.byte(i) == 46 && (i + 4 == text.len() || ps_is_path_right_boundary(text.byte(i + 4)))
+            && (!ps_is_path_left_boundary(text.byte(i - 1)) || text.byte(i - 1) == 47 || text.byte(i - 1) == 92)
             && (ps_starts_with_at_ci(text, i, ".pem") || ps_starts_with_at_ci(text, i, ".key")
                 || ps_starts_with_at_ci(text, i, ".p12") || ps_starts_with_at_ci(text, i, ".pfx"))
         {

@@ -29,6 +29,7 @@ priv struct SgPersistedState {
     max_transcript_bytes: u64,
     max_compactions: u64,
     transcript_path: str,
+    transcript_fingerprint: str,
     transcript_offset: u64,
     transcript_compactions: u64,
     transcript_planner_responses: u64,
@@ -63,6 +64,7 @@ priv fn sg_empty_persisted_state() -> SgPersistedState {
         max_transcript_bytes: 0,
         max_compactions: 0,
         transcript_path: "",
+        transcript_fingerprint: "",
         transcript_offset: 0,
         transcript_compactions: 0,
         transcript_planner_responses: 0,
@@ -322,6 +324,60 @@ priv fn sg_mem_window(path: str, start: u64, count: u64) -> std.bytes.Bytes need
     buf
 }
 
+// Native cursor metadata is separate from Python's scan object. Use a
+// streaming FNV-1a content tag over exactly the bytes committed to this
+// cursor. Like pcp_engine, bound verification above 64 MiB to three windows.
+priv const SG_FP_SEED: u64 = 14695981039346656037
+priv const SG_FP_LIMIT: u64 = 67108864
+
+@overflow(wrap)
+priv fn sg_extend_digest(seed: u64, buf: std.bytes.Bytes, count: u64) -> u64 {
+    let bytes = buf.view_of()
+    loop (i: u64 = 0, acc: u64 = seed) {
+        if i >= count { break acc }
+        continue(i + 1, (acc ^ bytes[i].to_u64()) * 1099511628211u64)
+    }
+}
+
+priv fn sg_prefix_digest(path: str, n: u64) -> Option<u64> needs { std.sys.Fs } {
+    let sample = n > SG_FP_LIMIT
+    let digest = SG_FP_SEED
+    loop (pos: u64 = 0) {
+        if pos >= n { break }
+        let count = if sample { 65536u64 } else { std.num.min(n - pos, SG_READ_LIMIT) }
+        let buf = try {
+            sg_read_window(path, pos, count)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Invalid) { return .None }
+                sg_mem_window(path, pos, count)
+            }
+        }
+        if buf.len() != count { return .None }
+        digest = sg_extend_digest(digest, buf, count)
+        if sample {
+            if pos == 0 { continue(n / 2 - 32768) }
+            if pos < n / 2 { continue(n - count) }
+            break
+        }
+        continue(sg_sat_add_u64(pos, count))
+    }
+    .Some(digest)
+}
+
+priv fn sg_commit_cursor(mut st: SgPersistedState, offset: u64, digest: u64) needs { std.sys.Fs } {
+    st.transcript_offset = offset
+    if offset > SG_FP_LIMIT {
+        let .Some(sample) = sg_prefix_digest(st.transcript_path, offset) else {
+            st.transcript_fingerprint = ""
+            return
+        }
+        st.transcript_fingerprint = "$offset:$sample"
+    } else {
+        st.transcript_fingerprint = "$offset:$digest"
+    }
+}
+
 priv fn sg_count_record(
     mut st: SgPersistedState,
     mut seen: std.SecureMap<str, bool>,
@@ -384,9 +440,22 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
         }
     }
     st.max_transcript_bytes = sg_max_u64(st.max_transcript_bytes, size_bytes)
-    if size_bytes < st.transcript_offset || (!st.transcript_path.is_empty() && st.transcript_path != path) {
+    let digest = SG_FP_SEED
+    let offset = st.transcript_offset
+    let resume = st.transcript_path == path && size_bytes >= offset
+    if resume && offset > 0 {
+        resume = false
+        if sg_prefix_digest(path, offset) is .Some(prior) {
+            if st.transcript_fingerprint == "$offset:$prior" {
+                digest = prior
+                resume = true
+            }
+        }
+    }
+    if !resume {
         // A new stream starts fresh, but can never lower shift maxima or zone.
         st.transcript_offset = 0
+        st.transcript_fingerprint = ""
         st.transcript_compactions = 0
         st.transcript_planner_responses = 0
         st.transcript_user_inputs = 0
@@ -421,6 +490,7 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
         // chunks to skip past its newline, or fail closed if it exceeds cap.
         let scan_pos = sg_sat_add_u64(start, buf.len())
         let skipped_bytes = buf.len()
+        digest = sg_extend_digest(digest, buf, buf.len())
         let found_nl = false
         loop (chunks: u64 = 0) {
             if chunks >= 16 || scan_pos >= size_bytes { break }
@@ -442,12 +512,14 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
             }
             match nl_idx {
                 .Some(rel_end) => {
+                    digest = sg_extend_digest(digest, sbuf, rel_end)
                     scan_pos = sg_sat_add_u64(scan_pos, rel_end)
                     skipped_bytes = sg_sat_add_u64(skipped_bytes, rel_end)
                     found_nl = true
                     break
                 }
                 .None => {
+                    digest = sg_extend_digest(digest, sbuf, sbuf.len())
                     scan_pos = sg_sat_add_u64(scan_pos, sbuf.len())
                     skipped_bytes = sg_sat_add_u64(skipped_bytes, sbuf.len())
                 }
@@ -455,7 +527,7 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
             continue(sg_sat_add_u64(chunks, 1))
         }
         st.transcript_total_text_bytes = sg_sat_add_u64(st.transcript_total_text_bytes, skipped_bytes)
-        st.transcript_offset = scan_pos
+        sg_commit_cursor(mut st, scan_pos, digest)
         if !found_nl {
             st.zone = "red"
             st.reasons.push("oversized transcript record")
@@ -474,7 +546,7 @@ priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.s
     for line in raw.lines() {
         sg_count_record(mut st, mut seen, strip_utf8_bom(line))
     }
-    st.transcript_offset = sg_sat_add_u64(start, end)
+    sg_commit_cursor(mut st, sg_sat_add_u64(start, end), sg_extend_digest(digest, buf, end))
 }
 
 priv fn sg_eval_zone_pure(
@@ -599,6 +671,7 @@ priv fn sg_parse_persisted_entry(entry: std.json.Value) -> SgPersistedState {
     st.transcript_total_text_bytes = sg_state_counter(entry, "transcript_total_text_bytes")
     st.transcript_latest_token_total = sg_state_counter(entry, "transcript_latest_token_total")
     st.transcript_path = val_get_str(entry, "transcript_path")
+    st.transcript_fingerprint = val_get_str(entry, "transcript_fingerprint")
     if entry.get_view("transcript_has_token_total") is .Some(v) {
         st.transcript_has_token_total = v.as_bool() ?? false
     }
@@ -637,7 +710,7 @@ priv fn sg_push_state_extras(mut out: std.bytes.Bytes, entry: std.json.Value) {
         "max_steps", "max_transcript_bytes", "max_compactions", "transcript_offset",
         "transcript_compactions", "transcript_planner_responses", "transcript_user_inputs",
         "transcript_total_text_bytes", "transcript_latest_token_total", "transcript_path",
-        "transcript_has_token_total", "transcript_checkpoint_steps", "zone", "reasons",
+        "transcript_has_token_total", "transcript_checkpoint_steps", "transcript_fingerprint", "zone", "reasons",
         "level", "last_zone", "compactions", "last_reasons",
     ]
     match entry {
@@ -684,6 +757,8 @@ priv fn sg_encode_state_entry(
     out.push_u64(st.transcript_latest_token_total)
     out.push_str(",\"transcript_path\":")
     std.json.push_str(mut out, st.transcript_path)
+    out.push_str(",\"transcript_fingerprint\":")
+    std.json.push_str(mut out, st.transcript_fingerprint)
     out.push_str(",\"transcript_has_token_total\":")
     out.push_str(if st.transcript_has_token_total { "true" } else { "false" })
     out.push_str(",\"transcript_checkpoint_steps\":")
@@ -758,11 +833,10 @@ priv fn sg_write_state_atomic(state_path: str, json: str) -> bool needs { std.sy
 }
 
 priv fn sg_sanitize_cid(raw: str) -> str {
-    if raw.is_empty() {
-        return "default"
-    }
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
+    // Keep the prefix readable; only the complete UTF-8 tag identifies the
+    // conversation, even on a case-insensitive filesystem.
+    let n = std.num.min(raw.len(), 24u64)
+    let out = std.bytes.Bytes.new()
     loop (i: u64 = 0) {
         if i >= n { break }
         let b = raw.byte(i)
@@ -773,8 +847,16 @@ priv fn sg_sanitize_cid(raw: str) -> str {
         }
         continue(sg_sat_add_u64(i, 1))
     }
-    let s = out.to_str() ?? ""
-    if s.is_empty() { "default" } else { s }
+    out.push_byte(46)
+    let hex = "0123456789abcdef"
+    loop (i: u64 = 0) {
+        if i >= raw.len() { break }
+        let b = raw.byte(i).to_u64()
+        out.push_byte(hex.byte(b / 16))
+        out.push_byte(hex.byte(b % 16))
+        continue(sg_sat_add_u64(i, 1))
+    }
+    out.to_str() ?? ""
 }
 
 priv fn sg_resolve_cid_key(event: HookEvent) -> str {
@@ -802,6 +884,7 @@ priv fn sg_clone_persisted(s: SgPersistedState) -> SgPersistedState {
         max_transcript_bytes: s.max_transcript_bytes,
         max_compactions: s.max_compactions,
         transcript_path: s.transcript_path.clone(),
+        transcript_fingerprint: s.transcript_fingerprint.clone(),
         transcript_offset: s.transcript_offset,
         transcript_compactions: s.transcript_compactions,
         transcript_planner_responses: s.transcript_planner_responses,
@@ -854,17 +937,19 @@ priv fn sg_sync_mirror_state(
     fallback_stem: str,
     cid_key: str,
     merged: SgPersistedState,
-) -> bool needs { std.sys.Fs, std.sys.Random } {
+    th: SgThresholds,
+    level: str,
+) -> Option<SgPersistedState> needs { std.sys.Fs, std.sys.Random } {
     let state_path = join_path(fallback_dir, "$fallback_stem.json")
     let lock_path = join_path(fallback_dir, "$fallback_stem.lock")
-    if !fs_make_dir_all(fallback_dir) { return false }
+    if !fs_make_dir_all(fallback_dir) { return .None }
     let attempt = try_inbox_lock(lock_path)
-    let .Some(held) = move attempt else { return false }
+    let .Some(held) = move attempt else { return .None }
     let existing_root: Option<std.SecureMap<str, std.json.Value>> = match fs_presence(state_path) {
         .Absent => .None,
         .Unknown => {
             release_inbox_lock(move held)
-            return false
+            return .None
         }
         .Present => {
             match fs_read_text(state_path) {
@@ -879,18 +964,18 @@ priv fn sg_sync_mirror_state(
                         }
                         if !all_ok {
                             release_inbox_lock(move held)
-                            return false
+                            return .None
                         }
                         .Some(m)
                     }
                     .None => {
                         release_inbox_lock(move held)
-                        return false
+                        return .None
                     }
                 }
                 .None => {
                     release_inbox_lock(move held)
-                    return false
+                    return .None
                 }
             }
         }
@@ -899,12 +984,43 @@ priv fn sg_sync_mirror_state(
     if existing_root is .Some(m) {
         if m.get_view_str(cid_key) is .Some(ev) {
             sg_merge_persisted_high_water(mut final_state, sg_parse_persisted_entry(ev))
+            // A newer writer can have different thresholds or a different role.
+            let raised = sg_eval_zone_pure(final_state.max_steps, final_state.max_transcript_bytes,
+                final_state.max_compactions, final_state, th, level)
+            if sg_zone_rank(raised.zone) > sg_zone_rank(final_state.zone) {
+                final_state.zone = raised.zone
+                final_state.reasons = raised.reasons
+            }
         }
     }
     let encoded = sg_encode_state_file(existing_root, cid_key, final_state)
     let ok = sg_write_state_atomic(state_path, encoded)
     release_inbox_lock(move held)
-    ok
+    if ok { .Some(final_state) } else { .None }
+}
+
+priv fn sg_finish_with_mirror(
+    fallback_dir: str,
+    fallback_stem: str,
+    safe: str,
+    move result: SgEvalResult,
+    updated_state: SgPersistedState,
+    th: SgThresholds,
+) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
+    let .Some(saved) = sg_sync_mirror_state(fallback_dir, fallback_stem, safe, updated_state, th, result.level) else {
+        return SgEvalResult {
+            zone: "red",
+            reasons: ["shift state mirror write failed"],
+            level: result.level.clone(),
+        }
+    }
+    // An artifact error (lock contention, corrupt state, write failure)
+    // remains fail-closed even when the mirror write itself succeeds.
+    if result.zone == "red" { return result }
+    if saved.zone != "green" && saved.reasons.is_empty() {
+        saved.reasons.push("persisted_state=${saved.zone}")
+    }
+    SgEvalResult { zone: saved.zone, reasons: saved.reasons, level: result.level.clone() }
 }
 
 priv fn sg_update_state_body_full(
@@ -1068,13 +1184,7 @@ priv fn sg_eval_with_state(
 
     let (result, updated_state) = sg_eval_at_with_state(state_dir, stem, cid_key, steps, tr_path, th, eff_level, event.post_compact, mirror_seed)
     if has_mirror {
-        if !sg_sync_mirror_state(fallback_dir, fallback_stem, safe, updated_state) {
-            return SgEvalResult {
-                zone: "red",
-                reasons: ["shift state mirror write failed"],
-                level: eff_level.clone(),
-            }
-        }
+        return sg_finish_with_mirror(fallback_dir, fallback_stem, safe, move result, updated_state, th)
     }
     result
 }
@@ -1653,6 +1763,14 @@ pub fn evaluate_staleness_pre_tool_with_banner(
         }
     }
     let res = sg_eval_with_state(root, event, level)
+    sg_pre_tool_result(root, event, res)
+}
+
+priv fn sg_pre_tool_result(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    res: SgEvalResult,
+) -> StalenessPreToolResult {
     let banner = sg_format_banner(res)
     if event.tool_name.trim().is_empty() {
         return StalenessPreToolResult {

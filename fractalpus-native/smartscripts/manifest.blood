@@ -23,6 +23,8 @@ pub struct StepSpec {
     pub expected_exit_code: i64,
     pub optional: bool,
     pub params: std.SecureMap<str, str>,
+    // Python shell manifests include the executable at index zero.
+    pub argv: Vec<str>,
     pub avg_tokens_used: u64,
 }
 
@@ -225,9 +227,24 @@ priv fn parse_conditions(root: std.SecureMap<str, std.json.Value>, key: str) -> 
     out
 }
 
-priv fn parse_step_params(step_obj: std.json.Value) -> std.SecureMap<str, str> needs { std.sys.Random } fails { ManifestError } {
+priv fn parse_step_argv(value: std.json.Value, mut argv: Vec<str>) fails { ManifestError } {
+    if !argv.is_empty() || !value.is_array() || value.len() == 0 {
+        fail .ParseFailed("expected a single non-empty argv array")
+    }
+    for i: u64 in 0..value.len() {
+        let .Some(arg) = value.at_view(i) else { fail .ParseFailed("missing argv element") }
+        let .Some(s) = arg.as_str_view() else { fail .ParseFailed("argv elements must be strings") }
+        if i == 0 && s.trim().is_empty() { fail .ParseFailed("empty argv executable") }
+        argv.push(s.to_owned())
+    }
+}
+
+priv fn parse_step_params(step_obj: std.json.Value, mut argv: Vec<str>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { ManifestError } {
     let params: std.SecureMap<str, str> = std.SecureMap.new<str, str>() catch {
         std.sys.IoError { .. } => fail .ParseFailed("failed to initialize step params SecureMap"),
+    }
+    if step_obj.get_view("argv") is .Some(value) {
+        parse_step_argv(value, mut argv)?
     }
     let .Some(p_val) = step_obj.get_view("params") else { return params }
     match p_val {
@@ -239,6 +256,10 @@ priv fn parse_step_params(step_obj: std.json.Value) -> std.SecureMap<str, str> n
                 }
                 let k = keys.get(i).clone()
                 let v = values.get(i)
+                if k == "argv" {
+                    parse_step_argv(v, mut argv)?
+                    continue(i + 1)
+                }
                 let s_opt = val_to_opt_str(v)
                 let s = s_opt ?? ""
                 params.insert(move k, move s)
@@ -272,7 +293,11 @@ priv fn parse_steps(root: std.SecureMap<str, std.json.Value>) -> Vec<StepSpec> n
                 let expected_exit_code = obj_get_i64(item, "expected_exit_code", 0)
                 let optional = obj_get_bool(item, "optional", false)
                 let avg_tokens_used = obj_get_u64(item, "avg_tokens_used", 0)
-                let params = parse_step_params(item)?
+                let argv: Vec<str> = []
+                let params = parse_step_params(item, mut argv)?
+                if step_kind == "shell" && argv.is_empty() {
+                    fail .MissingField("steps[${i}].params.argv")
+                }
                 out.push(StepSpec {
                     step_index: step_index,
                     action: action,
@@ -281,6 +306,7 @@ priv fn parse_steps(root: std.SecureMap<str, std.json.Value>) -> Vec<StepSpec> n
                     expected_exit_code: expected_exit_code,
                     optional: optional,
                     params: params,
+                    argv: argv,
                     avg_tokens_used: avg_tokens_used,
                 })
             }

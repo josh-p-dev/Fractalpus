@@ -494,8 +494,7 @@ priv fn sc_extract_cmd_from_val(v: std.json.Value) -> str {
     ""
 }
 
-// Native JIT WAL emits ts_ns and tool. Other harnesses can supply a call
-// identifier or a string timestamp instead. The caller adds the normalized command.
+// Match the same canonical call ID as JIT, retaining time for legacy WAL echoes.
 priv fn sc_observation_ids(
     root: std.SecureMap<str, std.json.Value>,
     item: Option<view std.json.Value>,
@@ -503,7 +502,12 @@ priv fn sc_observation_ids(
     // A root event can add a call ID to a WAL row identified only by time.
     // Keep both identities so the extra field cannot turn an echo into a hit.
     let ids: Vec<str> = []
-    let keys = ["tool_call_id", "tool_use_id", "call_id", "event_id", "request_id", "ts_ns", "ts", "timestamp"]
+    let id = match item {
+        .Some(obj) => jw_item_call_id(obj),
+        .None => jw_call_id(root),
+    }
+    if !id.is_empty() { ids.push("id:$id") }
+    let keys = ["ts_ns", "ts", "timestamp"]
     for key in keys {
         let field: Option<view std.json.Value> = match item {
             .Some(obj) => obj.get_view(key),
@@ -518,10 +522,6 @@ priv fn sc_observation_ids(
             ""
         }
         if identity.is_empty() { continue }
-        if key != "ts_ns" && key != "ts" && key != "timestamp" {
-            ids.push("id:$identity")
-            continue
-        }
         let tool = match item {
             .Some(obj) => val_get_str(obj, "tool"),
             .None => map_get_str(root, "tool"),
@@ -561,13 +561,18 @@ priv fn sc_record_command(
         tier_a_blocked.insert(norm.clone(), true)
     }
     if !identities.is_empty() {
+        // A coarse or fixed clock can give two distinct calls the same timestamp.
+        // Only use time to match an echo when at least one side has no call ID.
+        let identified = identities[0].starts_with("id:")
         let duplicate = for identity in identities {
             let size = identity.len()
-            if observations.contains_str("$size:$identity:$norm") { break true }
+            if observations.get_view_str("$size:$identity:$norm") is .Some(prior) {
+                if !identified || prior == 1 || identity.starts_with("id:") { break true }
+            }
         } else { false }
         for identity in identities {
             let size = identity.len()
-            observations.insert("$size:$identity:$norm", 1)
+            observations.insert("$size:$identity:$norm", if identified { 2 } else { 1 })
         }
         if duplicate { return }
     } else {
@@ -684,8 +689,11 @@ priv fn sc_scar_summary(cmd: str, detail: str) -> str {
 priv fn sc_extract_scar_from_value(
     root: std.SecureMap<str, std.json.Value>,
     obj: view std.json.Value,
+    failure_list: bool,
 ) -> Option<str> {
     if obj.as_str_view() is .Some(sv) {
+        // Strings in trajectory/event lists describe commands, not failures.
+        if !failure_list { return .None }
         let s = sv.trim()
         if !s.is_empty() {
             return .Some(redact_secrets(s, SC_MAX_SCAR_LEN))
@@ -1012,7 +1020,7 @@ pub fn evaluate_stop_consolidate(
                                     break
                                 }
                                 if ev.at_view(j) is .Some(item) {
-                                    if sc_extract_scar_from_value(root, item) is .Some(s) {
+                                    if sc_extract_scar_from_value(root, item, ek == "errors" || ek == "failures") is .Some(s) {
                                         if sc_record_scar(s, graveyard_path, mut scars_seen) {
                                             counts.scars_written_count += 1
                                         }

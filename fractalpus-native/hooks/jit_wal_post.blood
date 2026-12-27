@@ -1003,92 +1003,96 @@ priv fn jw_line_is_eligible_tier_a(obj: std.json.Value) -> bool {
     jw_is_tier_a_safe(is_shell, cmd, false, false)
 }
 
+// Normalize harness-specific names before writing either the primary WAL or
+// a shard. Delivery timestamps are metadata, never a substitute for a call ID.
+priv fn jw_call_id_keys() -> Vec<str> {
+    ["call_id", "tool_use_id", "tool_call_id", "invocation_id", "toolCall", "tool_call", "id", "request_id", "event_id"]
+}
+
+priv fn jw_id_value(value: view std.json.Value) -> str {
+    if value.as_str_view() is .Some(s) {
+        let id = s.trim()
+        // Bound the persisted field without leaking a secret or collapsing all
+        // long or redacted IDs onto a common prefix.
+        if id.len() > 512 || jw_redact_secrets(id, 0).had_secret {
+            let tag = jw_fnv1a_64(id)
+            return "opaque-$tag"
+        }
+        return id
+    }
+    if value.as_u64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn jw_id_field(key: str, value: view std.json.Value) -> str {
+    if key == "toolCall" || key == "tool_call" {
+        if value.get_view("id") is .Some(id) { return jw_id_value(id) }
+        return ""
+    }
+    jw_id_value(value)
+}
+
+priv fn jw_call_id(root: std.SecureMap<str, std.json.Value>) -> str {
+    for key in jw_call_id_keys() {
+        if root.get_view_str(key) is .Some(v) {
+            let id = jw_id_field(key, v)
+            if !id.is_empty() { return id }
+        }
+    }
+    ""
+}
+
+priv fn jw_item_call_id(item: view std.json.Value) -> str {
+    for key in jw_call_id_keys() {
+        if item.get_view(key) is .Some(v) {
+            let id = jw_id_field(key, v)
+            if !id.is_empty() { return id }
+        }
+    }
+    ""
+}
+
 priv fn jw_count_motif_in_wal_and_shards(
     ops_dir: str,
     wal: str,
     target_motif: str,
 ) -> JwMotifCounts needs { std.sys.Fs, std.sys.Random } {
-    if target_motif.is_empty() {
-        return JwMotifCounts { total: 0, eligible: 0 }
-    }
-    let total_counts_res: Option<std.SecureMap<str, u64>> = try {
-        .Some(std.SecureMap.new<str, u64>()?)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-    let elig_counts_res: Option<std.SecureMap<str, u64>> = try {
-        .Some(std.SecureMap.new<str, u64>()?)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-    let .Some(total_counts) = total_counts_res else {
-        return JwMotifCounts { total: 0, eligible: 0 }
-    }
-    let .Some(elig_counts) = elig_counts_res else {
-        return JwMotifCounts { total: 0, eligible: 0 }
-    }
-
+    let counts = JwMotifCounts { total: 0, eligible: 0 }
+    if target_motif.is_empty() { return counts }
+    let .Some(seen) = sc_new_secure_str_bool() else { return counts }
     let tail_v: view str = jw_tail_slice(wal)
     let lines = tail_v.to_owned().lines()
-    let total_lines = lines.len()
-    let start_idx: u64 = if total_lines > JW_TAIL_MAX_LINES {
-        total_lines - JW_TAIL_MAX_LINES
+    let start_idx: u64 = if lines.len() > JW_TAIL_MAX_LINES {
+        lines.len() - JW_TAIL_MAX_LINES
     } else {
         0
     }
-
-    loop (i: u64 = start_idx) {
-        if i >= total_lines { break }
-        let trimmed = lines[i].trim()
-        if !trimmed.is_empty() {
-            let parsed: Option<std.json.Value> = try {
-                .Some(std.json.Value.parse(trimmed)?)
-            } catch {
-                std.json.Bad { .. } => .None
-            }
-            if parsed is .Some(obj) {
-                if obj.is_object() {
-                    let mk = val_get_str(obj, "motif_key")
-                    if !mk.is_empty() {
-                        let prev = total_counts.get_cloned_str(mk) ?? 0
-                        total_counts.insert(mk.clone(), prev + 1)
-                        if jw_line_is_eligible_tier_a(obj) {
-                            let eprev = elig_counts.get_cloned_str(mk) ?? 0
-                            elig_counts.insert(move mk, eprev + 1)
-                        }
-                    }
-                }
-            }
-        }
-        continue(i + 1)
+    for shard in jw_read_wal_shards(ops_dir) {
+        lines.push(shard.clone())
     }
 
-    let shard_lines = jw_read_wal_shards(ops_dir)
-    for sline in shard_lines {
+    loop (i: u64 = start_idx) {
+        if i >= lines.len() { break }
         let parsed: Option<std.json.Value> = try {
-            .Some(std.json.Value.parse(sline)?)
+            .Some(std.json.Value.parse(lines[i].trim())?)
         } catch {
             std.json.Bad { .. } => .None
         }
         if parsed is .Some(obj) {
-            if obj.is_object() {
-                let mk = val_get_str(obj, "motif_key")
-                if !mk.is_empty() {
-                    let prev = total_counts.get_cloned_str(mk) ?? 0
-                    total_counts.insert(mk.clone(), prev + 1)
-                    if jw_line_is_eligible_tier_a(obj) {
-                        let eprev = elig_counts.get_cloned_str(mk) ?? 0
-                        elig_counts.insert(move mk, eprev + 1)
-                    }
-                }
+            if obj.is_object() && val_get_str(obj, "motif_key") == target_motif {
+                let id = jw_item_call_id(obj)
+                let eligible = jw_line_is_eligible_tier_a(obj)
+                // Track total and eligible separately so a failed delivery can
+                // never contribute a second hit. Keep legacy anonymous repeats.
+                let prior: Option<bool> = if id.is_empty() { .None } else { seen.get_cloned_str(id) }
+                if prior is .None { counts.total += 1 }
+                if eligible && !(prior ?? false) { counts.eligible += 1 }
+                if !id.is_empty() { seen.insert(id, eligible || (prior ?? false)) }
             }
         }
+        continue(i + 1)
     }
-
-    JwMotifCounts {
-        total: total_counts.get_cloned_str(target_motif) ?? 0,
-        eligible: elig_counts.get_cloned_str(target_motif) ?? 0,
-    }
+    counts
 }
 
 priv fn jw_append_line_raw(existing: str, line: str) -> str {
@@ -1115,6 +1119,7 @@ priv fn jw_build_wal_line(
     had_secret: bool,
     truncated: bool,
     conversation_id: str,
+    call_id: str,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(288 + command.len() + motif_key.len())
     out.push_str("{\"ts_ns\":")
@@ -1132,6 +1137,7 @@ priv fn jw_build_wal_line(
     out.push_str(",\"truncated\":")
     out.push_str(if truncated { "true" } else { "false" })
     push_json_str_field(mut out, false, "conversation_id", conversation_id)
+    if !call_id.is_empty() { push_json_str_field(mut out, false, "call_id", call_id) }
     out.push_byte(125)
     out.to_str() ?? "{}"
 }
@@ -1509,6 +1515,7 @@ pub fn run_post_tool_jit_wal(
         had_secret,
         was_truncated,
         red_cid.text,
+        jw_call_id(root),
     )
     let .Some(updated_wal) = jw_append_wal_locked(ops_dir, wal_path, wal_line, red_cid.text) else {
         return ""

@@ -404,6 +404,32 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
     }
 }
 
+test "guards_extended: nested PR create and merge use the enclosing worktree HEAD, config and receipts within the workspace" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/.ops/pre_pr_receipts")?
+        std.sys.Fs.make_dir_all("/repo/src/nested/.ops")?
+        let sha = "abcdef0123456789abcdef0123456789abcdef01"
+        std.sys.write_text("/repo/.git/HEAD", sha)?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
+        std.sys.write_text("/repo/.ops/pre_pr_receipts/$sha.json", "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}")?
+        let commands = ["gh pr create", "gh pr merge 42"]
+        for cmd in commands {
+            let result = evaluate_pre_tool_payload("{\"cwd\":\"/repo/src/nested\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$cmd\"}}")
+            assert bb1_parse_decision(result) is .Some("allow")
+        }
+        let merge = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr merge 42 -R org/project")
+        merge.workspace_paths = ["/repo"]
+        assert gxt_eval("{}", merge, "L3").allow
+        merge.workspace_paths = ["/repo/src"]
+        assert !gxt_eval("{}", merge, "L3").allow
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main")?
+        let create = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
+        assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_main_branch"
+    }
+}
+
 test "guards_extended: ci_local requires exact current HEAD, boolean all_passed and a timestamp for create and merge" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/ci/.git")?
@@ -674,14 +700,33 @@ test "guards_extended: L2 nudge zero stages one advisory for PreInvocation while
             } else {
                 let state = parse_json_object_secure(std.sys.Fs.read_text(path)?)?
                 assert map_get_bool(state, "pending_nudge")
-                if mode != "nudge" { assert ge_take_l2_nudge(ev, "L2").contains("L2->L3 NUDGE") }
+                if mode != "nudge" { assert finish_delivery(ge_prepare_l2_nudge(ev, "L2"), true).contains("L2->L3 NUDGE") }
             }
         }
         std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}")
         assert run_pre_invocation() == 0
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("L2->L3 NUDGE")
-        assert ge_take_l2_nudge(ev, "L2").is_empty()
+        assert finish_delivery(ge_prepare_l2_nudge(ev, "L2"), true).is_empty()
+    }
+}
+
+test "guards_extended: empty and partial ops overrides inherit the base L2 limit until explicitly replaced" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":2}}")?
+        let path = "/repo/.ops/fractalpus.json"
+        std.sys.write_text(path, "{}")?
+        let edit = evaluate_pre_tool_payload("{\"cwd\":\"/repo\",\"level\":\"L2\",\"conversation_id\":\"inherit\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/a.py\"}}")
+        assert bb1_parse_decision(edit) is .Some("allow")
+        std.sys.write_text(path, "{\"topology\":{\"sniper_max_files\":8}}")?
+        assert ge_load_topo_cfg("/repo").sniper_max_files == 8
+        let ev = gxt_make_cwd_path("/repo", "inherit", "edit_file", "src/a.py")
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        std.sys.write_text(path, "{\"topology\":{\"l2_direct_edit_soft_limit\":0}}")?
+        assert gxt_eval("{}", ev, "L2").rule == "topology_coordinator_direct_edit"
     }
 }
 

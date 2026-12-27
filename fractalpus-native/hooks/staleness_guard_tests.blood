@@ -87,7 +87,7 @@ test "staleness: PreInvocation uses the L2 shift card without a payload hint" {
         assert run_pre_invocation() == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert !out.contains("[SHIFT_ROTATION_TRIGGER]")
-        for path in ["/art/scratch/.fractalpus_shift_state.json", "/ws/.ops/shifts/worker.staleness.json"] {
+        for path in ["/art/scratch/.fractalpus_shift_state.json", "/ws/.ops/shifts/worker.776f726b6572.staleness.json"] {
             let saved = fs_read_text(path) ?? ""
             assert saved.contains("\"max_compactions\":2")
             assert saved.contains("\"zone\":\"green\"")
@@ -402,7 +402,7 @@ test "staleness: empty artifact_dir fallback persists sanitized cid" {
         let b1 = evaluate_staleness_banner(r1, e1)
         assert b1.contains("[SHIFT_ROTATION_TRIGGER]")
 
-        let expected_path = "/fb_ws/.ops/shifts/______evil_cid_1.staleness.json"
+        let expected_path = "/fb_ws/.ops/shifts/______evil_cid_1.2e2e2f2e2e2f6576696c2f6369643a31.staleness.json"
         assert fs_exists(expected_path)
         let saved = fs_read_text(expected_path) ?? ""
         assert saved.contains("\"zone\":\"red\"")
@@ -584,6 +584,29 @@ test "staleness: MAX state saturates compactions and formats bytes without overf
     }
 }
 
+test "staleness: equal-length transcript rewrite after 8 KiB invalidates the saved cursor" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/art")?
+        let path = "/art/transcript.jsonl"
+        let state = "/art/scratch/.fractalpus_shift_state.json"
+        let padding = std.text.repeat("x", 8192)
+        let fresh = "{\"text\":\"$padding\"}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":1}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":2}\n"
+        let old = fresh.replace("DONE", "WAIT")
+        assert fresh.len() == old.len()
+        std.sys.write_text(path, old)?
+        let (root, event) = sg_test_parse_event("{\"artifactDirectoryPath\":\"/art\",\"conversationId\":\"regen\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        assert evaluate_staleness_pre_tool(root, event, "L1").allow
+        assert (fs_read_text(state) ?? "").contains("\"transcript_offset\":8346,")
+        std.sys.write_text(path, fresh)?
+        let res = evaluate_staleness_pre_tool_with_banner(root, event, "L1")
+        assert !res.decision.allow
+        assert res.banner.contains("compactions=2 >= 2")
+        let saved = fs_read_text(state) ?? ""
+        assert saved.contains("\"transcript_compactions\":2,")
+        assert saved.contains("\"transcript_fingerprint\":\"8346:16654704745684200397\"")
+    }
+}
+
 test "staleness: Host transcript reads are capped and resume at complete records" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("sg_transcript")?
@@ -665,7 +688,7 @@ test "staleness: fallback RED follows the repo across cwd changes but stops at a
         std.sys.Fs.make_dir_all("/repo/.git")?
         let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo\",\"level\":\"L1\",\"initialNumSteps\":400}")?
         assert evaluate_staleness_banner(r1, e1).contains("steps=400")
-        assert fs_exists("/repo/.ops/shifts/move.staleness.json")
+        assert fs_exists("/repo/.ops/shifts/move.6d6f7665.staleness.json")
 
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo/src\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"foo.blood\"}}")?
         let res = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
@@ -675,7 +698,42 @@ test "staleness: fallback RED follows the repo across cwd changes but stops at a
 
         std.sys.write_text("/repo/src/.git", "gitdir: /repo/.git/worktrees/src\n")?
         assert evaluate_staleness_pre_tool(r2, e2, "L1").allow
-        assert fs_exists("/repo/src/.ops/shifts/move.staleness.json")
+        assert fs_exists("/repo/src/.ops/shifts/move.6d6f7665.staleness.json")
+    }
+}
+
+test "staleness: conflicting safe CID prefixes keep separate files, keys and edit decisions" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"team:1\",\"cwd\":\"/repo\",\"initialNumSteps\":400}")?
+        assert evaluate_staleness_banner(r1, e1).contains("steps=400")
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"team_1\",\"cwd\":\"/repo\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        assert evaluate_staleness_pre_tool(r2, e2, "L1").allow
+        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"team:1\",\"cwd\":\"/repo\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        assert !evaluate_staleness_pre_tool(r3, e3, "L1").allow
+        for key in ["team_1.7465616d3a31", "team_1.7465616d5f31"] {
+            let saved = fs_read_text("/repo/.ops/shifts/$key.staleness.json") ?? ""
+            assert saved.contains("\"$key\":{")
+        }
+    }
+}
+
+test "staleness: RED established after GREEN artifact evaluation blocks the same edit" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let (root, event) = sg_test_parse_event("{\"conversationId\":\"race\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
+        let th = sg_default_thresholds()
+        let (green, incoming) = sg_eval_at_with_state("/art/scratch", ".fractalpus_shift_state", "race", 1, "", th, "L1", false, sg_empty_persisted_state())
+        assert green.zone == "green"
+        // Interleave a fallback-only writer before this call takes the mirror lock.
+        let (other, writer) = sg_test_parse_event("{\"conversationId\":\"race\",\"cwd\":\"/repo\",\"initialNumSteps\":455}")?
+        assert evaluate_staleness_banner(other, writer).contains("steps=455")
+        let key = sg_sanitize_cid("race")
+        let merged = sg_finish_with_mirror("/repo/.ops/shifts", "$key.staleness", key, move green, incoming, th)
+        assert merged.zone == "red"
+        let returned = sg_pre_tool_result(root, event, merged)
+        assert !returned.decision.allow
+        assert returned.decision.rule == "shift_staleness_red_hard_gate"
+        assert returned.banner.contains("steps=455 >= 400")
+        assert !evaluate_staleness_pre_tool_with_banner(root, event, "L1").decision.allow
     }
 }
 

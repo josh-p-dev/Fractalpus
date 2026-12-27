@@ -1474,7 +1474,10 @@ pub fn evaluate_session_start(
         .None => false,
     }
     if !has_mission && !has_current && !has_config {
-        return "{}"
+        // A rotated shift may have queued messages before its board is set up.
+        // The stdio path passes an anonymous board event and stages its own drain.
+        let inbox = finish_delivery(prepare_inbox(trusted_event, true), true)
+        return ss_format_session_start_response(inbox, trusted_event.harness)
     }
 
     let wall_ns: i64 = std.sys.Clock.wall().ns

@@ -260,7 +260,10 @@ priv fn post_payload_preview(obj: std.json.Value) -> str {
     compact
 }
 
-priv fn post_render_inbox_entry(obj: std.json.Value, session_start: bool) -> str {
+priv const INBOX_MAX_BYTES: u64 = 2400
+priv const INBOX_HEADER: str = "[COMMS-V2-INBOX]\n"
+
+priv fn post_render_inbox_entry(obj: std.json.Value, session_start: bool, available: u64) -> str {
     let prio = post_get_str_nested_or_top(obj, "priority")
     let kind = post_get_str_nested_or_top(obj, "kind")
     let prio_up = if prio.trim().is_empty() { "URGENT" } else { ascii_upper(prio.trim()) }
@@ -278,7 +281,19 @@ priv fn post_render_inbox_entry(obj: std.json.Value, session_start: bool) -> str
     let entry = std.bytes.Bytes.new()
     entry.push_str("[COMMS:$prio_up:$kind_up] from=$sender")
     if !msg.is_empty() { entry.push_str(" | $msg") }
-    if !payload.is_empty() { entry.push_str(" | payload=$payload") }
+    let id = first_non_empty(post_get_str_top_or_nested(obj, "id"), post_get_str_top_or_nested(obj, "message_id"))
+    let suffix = if id.is_empty() { "" } else {
+        let quoted = std.json.encode(id)
+        " [message_id=$quoted]"
+    }
+    // A preview is optional when the message itself carries the content.
+    // Reserve the ID as well so it cannot push a fitting message over budget.
+    let label = " | payload="
+    if !payload.is_empty() && (msg.is_empty() || entry.len() + label.len() + payload.len() + suffix.len() <= available) {
+        entry.push_str(label)
+        entry.push_str(payload)
+    }
+    entry.push_str(suffix)
     entry.to_str() ?? ""
 }
 

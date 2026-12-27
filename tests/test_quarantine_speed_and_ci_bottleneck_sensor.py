@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -93,30 +94,110 @@ def _pr2671_jobs_payload() -> dict[str, Any]:
     }
 
 
-def test_quarantine_sh_selftest_and_64kb_pathological_yaml(tmp_path: Path) -> None:
-    bash = _find_bash()
-    if not bash:
-        pytest.skip("bash not available on host")
-
-    # 1. Full 22/22 self-test + repo scan must pass
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+def test_full_quarantine_budget(shell: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FP_BLOOD_SCAN_ROOT", raising=False)
+    if shell == "bash":
+        bash = _find_bash()
+        if not bash:
+            pytest.skip("bash unavailable")
+        command = [bash, str(QUARANTINE_SH)]
+    else:
+        ps = shutil.which("pwsh") or shutil.which("powershell")
+        if not ps:
+            pytest.skip("PowerShell unavailable")
+        # Start timing after .NET startup, in the same process as the scan.
+        command = [
+            ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "$timer = [Diagnostics.Stopwatch]::StartNew(); "
+            "& ./fractalpus-native/ci/quarantine.ps1; "
+            "Write-Output ('scan_ms=' + $timer.ElapsedMilliseconds); exit $LASTEXITCODE",
+        ]
+    start = time.monotonic()
     proc = subprocess.run(
-        [bash, str(QUARANTINE_SH)],
+        command,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"quarantine.sh failed:\n{proc.stdout}\n{proc.stderr}"
+    elapsed = time.monotonic() - start
+    assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Quarantine self-test passed (22/22)." in proc.stdout
+    assert "Quarantine scan passed" in proc.stdout
+    if shell == "bash":
+        assert elapsed < 3.0, f"bash full quarantine took {elapsed:.3f}s"
+    else:
+        assert elapsed < 12.0, f"powershell full quarantine took {elapsed:.3f}s"
+        scan_ms = int(proc.stdout.splitlines()[-1].removeprefix("scan_ms="))
+        assert scan_ms < 3000, f"powershell scan took {scan_ms}ms ({elapsed:.3f}s total)"
+
+
+def test_quarantine_rules(tmp_path: Path) -> None:
+    (tmp_path / "sys_ffi").mkdir()
+    (tmp_path / "sys_ffi/ok.blood").write_text('std.Unsafe std.crypto.SipKey "std.Map"')
+    (tmp_path / "kernel").mkdir()
+    (tmp_path / "kernel/package.blood").write_text('Package { deps: [Dep { caps: [] name: "jwt" }] }')
+    (tmp_path / "bad file.blood").write_text(
+        "std.Unsafe std.Set std.OrderedMap std.crypto.SipKey std.crypto std.hash.blake3 pkg/http/tls\n"
+        "// blood-hazard-allow: unseeded-map: audited\nstd.Map\nstd.Set"
+    )
+    (tmp_path / "long.py").write_text('run([blood_bin,\n' + 'arg,\n' * 1000 + '"doctor"])')
+    proc = subprocess.run(
+        [sys.executable, "-I", str(QUARANTINE_SH), "--skip-self-test"],
+        env={**os.environ, "FP_BLOOD_SCAN_ROOT": str(tmp_path)}, capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "ok.blood" not in proc.stdout
+    for rule in ("std.Unsafe outside sys_ffi/", "unaudited-crypto std.crypto", "unaudited-crypto blake3",
+                 "unaudited-crypto pkg", "kernel-caps-missing", "banned-crypto-dep", "forbidden-blood-cmd"):
+        assert f"[{rule}]" in proc.stdout
+    assert proc.stdout.count("[unseeded-map]") == 2
+
+
+def test_quarantine_recovers_from_workflow_apostrophe() -> None:
+    scan = runpy.run_path(str(QUARANTINE_SH))["scan"]
+    workflow = "- name: Build (don't publish)\n" + "  echo ok\n" * 25
+    workflow += '  run: subprocess.run([blood_bin, "doctor"])\n'
+    assert list(scan("workflow.yml", workflow)) == [("forbidden-blood-cmd", 27)]
+
+
+def test_quarantine_repeated_variable_token_budget() -> None:
+    commands = runpy.run_path(str(QUARANTINE_SH))["commands"]
+    script = "$" + "blood" * 4096 + " build\n$env:prefixBLOODsuffix doctor"
+    start = time.perf_counter()
+    hits = list(commands(script))
+    elapsed = time.perf_counter() - start
+    assert hits == [("forbidden-blood-cmd", 2)]
+    assert elapsed < 0.1, f"20 KiB variable scan took {elapsed:.3f}s"
+
+
+def test_quarantine_mixed_case_manifest() -> None:
+    scan = runpy.run_path(str(QUARANTINE_SH))["scan"]
+    assert ("banned-crypto-dep", '"tls"') in list(scan("module/Package.blood", 'Dep { name: "tls" }'))
+
+
+def test_quarantine_rejects_abbreviated_self_test() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(QUARANTINE_SH), "--self"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 2
+    assert "--self" in proc.stderr
+
+
+def test_quarantine_sh_64kb_pathological_yaml(tmp_path: Path) -> None:
+    bash = _find_bash()
+    if not bash:
+        pytest.skip("bash unavailable")
 
     # 2. 64KB pathological YAML with unclosed '(' must finish well under 1.0s
     scan_dir = tmp_path / "pathological"
     scan_dir.mkdir()
-    lines = ["name: pathological-yaml", "run: |", "  echo (unclosed paren starts here"]
+    lines = ["name: pathological-yaml", "run: |", "  echo (unclosed blood paren starts here", "  echo doctor"]
     chunk = "  key_padding: " + ("x" * 60)
-    while sum(len(line) + 1 for line in lines) < 65536:
-        lines.append(chunk)
+    lines.extend([chunk] * (65536 // len(chunk) + 1))
     (scan_dir / "big.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     scan_root_arg = scan_dir.as_posix()

@@ -1,5 +1,11 @@
 """Domain contract modules and proof-carrying contract capsules."""
 
+from fractalpus.contracts.schema_contracts import (
+    ContractMismatch,
+    freeze_contract,
+    publish_contract,
+    validate_contract,
+)
 from fractalpus.contracts.web_asset_contract import (
     DEFAULT_EXPECTED_MIME_TYPES,
     LOOPBACK_HOSTS,
@@ -18,6 +24,10 @@ from fractalpus.contracts.web_asset_contract import (
 )
 
 __all__ = [
+    "ContractMismatch",
+    "freeze_contract",
+    "publish_contract",
+    "validate_contract",
     "AssetReference",
     "DEFAULT_EXPECTED_MIME_TYPES",
     "LOOPBACK_HOSTS",

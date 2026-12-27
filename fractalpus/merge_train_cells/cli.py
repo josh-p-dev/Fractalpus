@@ -38,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
     run_p.add_argument("--astra-audit", action="store_true", default=False, help="Run post-test/crosscheck System-2 Astra audit pass.")
     run_p.add_argument("--astra-policy", choices=("gate", "warn", "off"), default=None, help="Policy for System-2 Astra audit (default: gear-dependent).")
+    run_p.add_argument("--semantic-conflict-resolution", action="store_true", default=True, help="Enable Phase-4 AST semantic conflict resolution during speculative merges (enabled by default).")
+    run_p.add_argument("--no-semantic-conflict-resolution", dest="semantic_conflict_resolution", action="store_false", help="Disable Phase-4 AST semantic conflict resolution during speculative merges.")
+    run_p.add_argument("--ast-merge-driver", choices=("auto", "builtin_ast", "mergiraf", "weave"), default="auto", help="AST merge driver for semantic conflict resolution (default: auto).")
+    run_p.add_argument("--jev-drift-policy", choices=("off", "advisory", "gate"), default="advisory", help="Policy for hosted Jev 1.16 semantic drift gate (default: advisory).")
     p_status = sub.add_parser("status", help="Inspect open PR merge-train queue status.")
     p_status.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
     p_status.add_argument("--pr", type=int, action="append", dest="prs", help="Explicit PR number(s) to inspect.")
@@ -171,23 +175,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.risk_gate and args.dry_run:
             print("[merge_train] note: --dry-run skips executing --risk-gate command.", file=sys.stderr)
         run_train_fn = _facade_attr("run_merge_train", _run_merge_train_default)
-        receipt = run_train_fn(
-            branches=args.branches,
-            base=args.base,
-            test_cmd=args.test_cmd,
-            dry_run=args.dry_run,
-            risk_gate=args.risk_gate,
-            astra_cmd=args.astra_cmd,
-            risk_threshold=args.risk_threshold,
-            worktree_root=args.worktree_root,
-            repo_root=args.repo_root,
-            timeout=args.timeout,
-            crosscheck=args.crosscheck,
-            crosscheck_policy=args.crosscheck_policy,
-            crosscheck_cmd=args.crosscheck_cmd,
-            astra_audit=args.astra_audit,
-            astra_policy=args.astra_policy,
+        run_kwargs: dict[str, Any] = {
+            "branches": args.branches,
+            "base": args.base,
+            "test_cmd": args.test_cmd,
+            "dry_run": args.dry_run,
+            "risk_gate": args.risk_gate,
+            "astra_cmd": args.astra_cmd,
+            "risk_threshold": args.risk_threshold,
+            "worktree_root": args.worktree_root,
+            "repo_root": args.repo_root,
+            "timeout": args.timeout,
+            "crosscheck": args.crosscheck,
+            "crosscheck_policy": args.crosscheck_policy,
+            "crosscheck_cmd": args.crosscheck_cmd,
+            "astra_audit": args.astra_audit,
+            "astra_policy": args.astra_policy,
+            "semantic_conflict_resolution": args.semantic_conflict_resolution,
+            "ast_merge_driver": args.ast_merge_driver,
+            "jev_drift_policy": args.jev_drift_policy,
+        }
+        optional_keys = (
+            "semantic_conflict_resolution",
+            "ast_merge_driver",
+            "jev_drift_policy",
         )
+        sig = inspect.signature(run_train_fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not has_var_kw:
+            for key in optional_keys:
+                if key not in params or params[key].kind == inspect.Parameter.POSITIONAL_ONLY:
+                    run_kwargs.pop(key, None)
+        receipt = run_train_fn(**run_kwargs)
         if args.receipt_out is not None:
             write_receipt_fn = _facade_attr("_write_receipt_atomic", _write_receipt_atomic_default)
             write_receipt_fn(args.receipt_out, receipt)

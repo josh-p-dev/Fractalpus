@@ -565,24 +565,48 @@ def test_anti_theater_guard_fails_closed_when_git_base_missing_in_git_repo(tmp_p
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "init without main")
 
-    # Git repo with no main/origin/main ref must fail closed under --strict (Astra P1 #1).
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            str(ANTI_THEATER_SCRIPT),
-            "--repo-root",
-            str(repo),
-            "--strict",
-            "--format",
-            "json",
-        ],
-        env={**os.environ, "PYTHONPATH": ""},
-        capture_output=True,
-        text=True,
-        check=False,
+    def _run_anti_theater(*extra_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(ANTI_THEATER_SCRIPT),
+                "--repo-root",
+                str(repo),
+                "--strict",
+                "--format",
+                "json",
+                *extra_args,
+            ],
+            env={**os.environ, "PYTHONPATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Single-commit root repo without --diff-base falls back to HEAD.
+    proc_single = _run_anti_theater()
+    assert proc_single.returncode == 0, proc_single.stdout
+
+    # Explicit --diff-base missing_ref fails closed even on a single-commit repo.
+    proc_missing_explicit = _run_anti_theater("--diff-base", "missing_ref")
+    assert proc_missing_explicit.returncode == 1
+    payload_explicit = json.loads(proc_missing_explicit.stdout)
+    assert any(
+        f["rule"] == "organ_wiring_diff_base_unavailable"
+        for f in payload_explicit["findings"]
     )
-    assert proc.returncode == 1
-    payload = json.loads(proc.stdout)
-    assert any(f["rule"] == "organ_wiring_diff_base_unavailable" for f in payload["findings"])
+
+    # Multi-commit git repo with no main/origin/main ref must fail closed under --strict (Astra P1 #1).
+    _write(repo / "fractalpus" / "second.py", "VALUE = 2\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "second commit without main")
+
+    proc_multi = _run_anti_theater()
+    assert proc_multi.returncode == 1
+    payload_multi = json.loads(proc_multi.stdout)
+    assert any(
+        f["rule"] == "organ_wiring_diff_base_unavailable"
+        for f in payload_multi["findings"]
+    )

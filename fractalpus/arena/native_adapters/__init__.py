@@ -1,7 +1,8 @@
 """Discoverable native subsystem adapter registry and frozen protocol contract.
 
-Pure Python 3.10+ stdlib only. Adapters are discovered dynamically via
-`pkgutil.iter_modules` with zero hardcoded adapter lists.
+Pure Python 3.10+ stdlib only. Built-in adapters (`autopilot`, `hooks`,
+`status_comms`) are statically imported and registered, and additional adapters
+are discovered dynamically via `pkgutil.iter_modules`.
 """
 from __future__ import annotations
 
@@ -20,9 +21,15 @@ __all__ = (
     "GateThresholds",
     "NativeSubsystemSpec",
     "GenericNativeAdapter",
+    "AutopilotAdapter",
+    "HooksNativeAdapter",
+    "StatusCommsAdapter",
     "register_native_adapter",
+    "ensure_builtin_adapters_registered",
+    "list_builtin_native_adapters",
     "discover_native_adapters",
     "get_native_adapter",
+    "benchmark_builtin_adapter_pareto",
 )
 
 _BUILTIN_REGISTRY: dict[str, NativeSubsystemSpec] = {}
@@ -281,6 +288,7 @@ def discover_native_adapters(package_dir: Path | str | None = None) -> dict[str,
     """Dynamically discover all native subsystem adapters using `pkgutil.iter_modules`."""
     if package_dir is not None:
         return _discover_external_dir(Path(package_dir))
+    ensure_builtin_adapters_registered()
     for info in pkgutil.iter_modules(__path__):
         if info.name.startswith("_"):
             continue
@@ -290,8 +298,68 @@ def discover_native_adapters(package_dir: Path | str | None = None) -> dict[str,
 
 def get_native_adapter(name: str, package_dir: Path | str | None = None) -> NativeSubsystemSpec:
     """Return a discovered native subsystem adapter by name or raise `KeyError`."""
+    if package_dir is None:
+        ensure_builtin_adapters_registered()
     adapters = discover_native_adapters(package_dir=package_dir)
     if name not in adapters:
         available = ", ".join(sorted(adapters))
         raise KeyError(f"Unknown native adapter {name!r} (available: {available})")
     return adapters[name]
+
+
+# Static runtime imports placed after core registry definitions to avoid circular imports.
+from .autopilot import AutopilotAdapter
+from .hooks import HooksNativeAdapter
+from .status_comms import StatusCommsAdapter
+
+_BUILTIN_ADAPTER_FACTORIES: dict[str, Callable[[], NativeSubsystemSpec]] = {
+    "autopilot": AutopilotAdapter,
+    "hooks": HooksNativeAdapter,
+    "status_comms": StatusCommsAdapter,
+}
+
+
+def ensure_builtin_adapters_registered() -> dict[str, NativeSubsystemSpec]:
+    """Ensure built-in adapters are registered without overwriting existing overrides."""
+    for name, factory in _BUILTIN_ADAPTER_FACTORIES.items():
+        if name not in _BUILTIN_REGISTRY:
+            _BUILTIN_REGISTRY[name] = factory()
+    return {name: _BUILTIN_REGISTRY[name] for name in _BUILTIN_ADAPTER_FACTORIES}
+
+
+def list_builtin_native_adapters() -> dict[str, NativeSubsystemSpec]:
+    """Return the mapping of built-in native subsystem adapters."""
+    return ensure_builtin_adapters_registered()
+
+
+def benchmark_builtin_adapter_pareto(
+    adapter_name: str,
+    candidate_exe: Path | str,
+    repo_root: Path | str,
+    *,
+    release_tag: str = "unreleased",
+    commit_sha: str = "unknown",
+    warmup_runs: int | None = None,
+    measured_runs: int | None = None,
+    limit: int | None = None,
+    oracle: Any | None = None,
+) -> Any:
+    """Evaluate a built-in adapter against a candidate executable using `NativeParetoOracle`."""
+    from fractalpus.arena.native_pareto_oracle import EvalConfig, NativeParetoOracle
+
+    builtins = ensure_builtin_adapters_registered()
+    if adapter_name not in builtins:
+        available = ", ".join(sorted(builtins))
+        raise KeyError(f"Unknown built-in native adapter {adapter_name!r} (available: {available})")
+    adapter = builtins[adapter_name]
+    active_oracle = oracle if oracle is not None else NativeParetoOracle()
+    config = EvalConfig(
+        repo_root=Path(repo_root).resolve(),
+        candidate_exe=Path(candidate_exe).resolve(),
+        release_tag=release_tag,
+        commit_sha=commit_sha,
+        warmup_runs=warmup_runs,
+        measured_runs=measured_runs,
+        limit=limit,
+    )
+    return active_oracle.evaluate(adapter, config)

@@ -7,6 +7,7 @@ Fail-closed, scope-checked, pure Python stdlib cellular facade (<750 LOC):
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -45,8 +46,8 @@ def _load_cells_package():
 _cells_pkg = _load_cells_package()
 _day0_cell = _cells_pkg.load_cell("day0_exclude_cell")
 _parity_cell = _cells_pkg.load_cell("parity_alert_cell")
-_pcp_cell = _cells_pkg.load_cell("pcp_hydration_cell")
 _inbox_cell = _cells_pkg.load_cell("inbox_drain_cell")
+_pcp_cell = _cells_pkg.load_cell("pcp_hydration_cell")
 
 # Re-export all cell symbols for 100% backward compatibility with existing tests/callers.
 for _cell in (_day0_cell, _parity_cell, _pcp_cell, _inbox_cell):
@@ -71,6 +72,7 @@ config_loader = _inbox_cell.config_loader
 _record_degraded_organ = _inbox_cell._record_degraded_organ
 org_vitals = _inbox_cell.org_vitals
 _commit_pending_inbox_writes = _inbox_cell._commit_pending_inbox_writes
+_is_watch_entry_live = _inbox_cell._is_watch_entry_live
 _prune_stale_bus_watches_obj = _inbox_cell._prune_stale_bus_watches_obj
 _extract_watch_entries = _inbox_cell._extract_watch_entries
 _resolve_shifts_dir_for_session = _inbox_cell._resolve_shifts_dir_for_session
@@ -83,6 +85,7 @@ read_cached_parity_alert = _parity_cell.read_cached_parity_alert
 auto_sync_plugin_if_needed = _parity_cell.auto_sync_plugin_if_needed
 
 _AUTONOMIC_REFLEX = _pcp_cell._AUTONOMIC_REFLEX
+MAX_CURRENT_CHARS = _pcp_cell.MAX_CURRENT_CHARS
 build_compounding_heartbeat = _pcp_cell.build_compounding_heartbeat
 build_astra_pass1_banner = _pcp_cell.build_astra_pass1_banner
 format_board_audit_digest = _pcp_cell.format_board_audit_digest
@@ -98,6 +101,8 @@ _get_current_staleness_banner = _pcp_cell._get_current_staleness_banner
 _truncate_current_md = _pcp_cell._truncate_current_md
 build_hipporag_preflight_hint = _pcp_cell.build_hipporag_preflight_hint
 build_pareto_radar_hint = _pcp_cell.build_pareto_radar_hint
+build_epistemic_turn0_hint = _pcp_cell.build_epistemic_turn0_hint
+write_arrival_tablets_cache = _pcp_cell.write_arrival_tablets_cache
 _collect_epistemic_hint = _pcp_cell._collect_epistemic_hint
 build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 
@@ -336,7 +341,7 @@ def _build_session_injection_with_pending(
 
     t_pr0 = time.perf_counter()
     pareto_hint = build_pareto_radar_hint(ws_root)
-    if _PARETO_LAST_INVOKED:
+    if _pcp_cell._PARETO_LAST_INVOKED:
         ledger_batch.extend(_make_session_ledger_records(
             "pareto_radar", effective=bool(pareto_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
             detail={"package": "fractalpus.vitals", "chars": len(pareto_hint), "elapsed_ms": round((time.perf_counter() - t_pr0) * 1000.0, 3)},
@@ -378,7 +383,7 @@ def _build_session_injection_with_pending(
 
     t_pc0 = time.perf_counter()
     portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body)
-    if _PORTAL_COMPOSER_MOD is not None:
+    if _pcp_cell._PORTAL_COMPOSER_MOD is not None:
         ledger_batch.extend(_make_session_ledger_records(
             "portal_composer", effective=bool(portal_reflex_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
             detail={"chars": len(portal_reflex_hint), "elapsed_ms": round((time.perf_counter() - t_pc0) * 1000.0, 3)},
@@ -388,7 +393,7 @@ def _build_session_injection_with_pending(
 
     t_hr0 = time.perf_counter()
     hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0)
-    if _HIPPORAG_LAST_INVOKED:
+    if _pcp_cell._HIPPORAG_LAST_INVOKED:
         ledger_batch.extend(_make_session_ledger_records(
             "hipporag_scars", effective=bool(hipporag_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
             kind="memory_organ", detail={"chars": len(hipporag_hint), "elapsed_ms": round((time.perf_counter() - t_hr0) * 1000.0, 3)},

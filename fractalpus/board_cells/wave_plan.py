@@ -8,6 +8,7 @@ import re
 import sys
 from typing import Any
 
+from . import _common
 from ._common import (
     STANDARD_LABELS as _DEFAULT_STANDARD_LABELS,
     VALID_STATUSES as _DEFAULT_VALID_STATUSES,
@@ -121,7 +122,41 @@ def ensure_parent_epic_body(body: str, epic_number: int) -> str:
     return f"Parent Epic: #{epic_number}\n\n{text.lstrip()}"
 
 
-def validate_wave_plan(plan: Any) -> list[str]:
+def _emit_glob_overlap_receipt(
+    overlaps: list[Any],
+    *,
+    dry_run: bool = False,
+    ops_dir: str | pathlib.Path | None = None,
+) -> None:
+    emit_fn = getattr(_common, "emit_board_decision_receipt", None)
+    if not callable(emit_fn):
+        return
+    emit_fn(
+        producer_id="fractalpus.board_cells.glob_overlap",
+        consumer_id="fractalpus.board_cells.wave_plan",
+        activation_mechanism="fractalpus.board_cells.wave_plan:validate_wave_plan",
+        provenance="dry_run" if dry_run else "live_execution",
+        ops_dir=ops_dir,
+        default_on=False,
+        flag_gated=True,
+        behavioral_delta={
+            "changed": bool(overlaps),
+            "before": {"plan_dispatchable": True},
+            "after": {
+                "plan_dispatchable": not bool(overlaps),
+                "overlap_count": len(overlaps),
+            },
+            "receipt_id": f"wave-plan-overlap:{len(overlaps)}",
+        },
+    )
+
+
+def validate_wave_plan(
+    plan: Any,
+    check_disjoint: bool = False,
+    dry_run: bool = False,
+    ops_dir: str | pathlib.Path | None = None,
+) -> list[str]:
     """Validate declarative wave plan structure before executing any GitHub mutations."""
     valid_statuses = _facade_attr("VALID_STATUSES", _DEFAULT_VALID_STATUSES)
     norm_glob = _facade_attr("normalize_owned_glob", _default_normalize_owned_glob)
@@ -200,6 +235,13 @@ def validate_wave_plan(plan: Any) -> list[str]:
             for idx, it in enumerate(standalone):
                 _check_entry(it, f"standalone_issues[{idx}]")
 
+    if check_disjoint and not errs:
+        overlaps = _facade_attr("find_epic_glob_overlaps", _default_find_epic_glob_overlaps)(plan)
+        _emit_glob_overlap_receipt(overlaps, dry_run=dry_run, ops_dir=ops_dir)
+        if overlaps:
+            fmt_err = _facade_attr("_format_epic_glob_overlap_error", _default_format_epic_glob_overlap_error)
+            errs.append(fmt_err(overlaps))
+
     return errs
 
 
@@ -211,6 +253,7 @@ def apply_wave_plan(
     auto_create_labels: bool = True,
     preflight_labels: bool | None = None,
     check_disjoint: bool = False,
+    ops_dir: str | pathlib.Path | None = None,
     runner=None,
     gql=None,
 ) -> dict[str, Any]:
@@ -221,6 +264,7 @@ def apply_wave_plan(
 
     if check_disjoint:
         overlaps = _facade_attr("find_epic_glob_overlaps", _default_find_epic_glob_overlaps)(plan)
+        _emit_glob_overlap_receipt(overlaps, dry_run=dry_run, ops_dir=ops_dir)
         if overlaps:
             fmt_err = _facade_attr("_format_epic_glob_overlap_error", _default_format_epic_glob_overlap_error)
             raise ValueError(fmt_err(overlaps))
@@ -411,6 +455,7 @@ def cmd_apply_plan(args: argparse.Namespace) -> int:
         if errs:
             raise ValueError("Invalid wave plan: " + "; ".join(errs))
         overlaps = _facade_attr("find_epic_glob_overlaps", _default_find_epic_glob_overlaps)(plan)
+        _emit_glob_overlap_receipt(overlaps, dry_run=bool(args.dry_run))
         if overlaps:
             fmt_err = _facade_attr("_format_epic_glob_overlap_error", _default_format_epic_glob_overlap_error)
             print(fmt_err(overlaps), file=sys.stderr)
@@ -430,7 +475,7 @@ def cmd_apply_plan(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             auto_create_labels=not bool(getattr(args, "no_auto_create_labels", False)),
             preflight_labels=True,
-            check_disjoint=check_disjoint,
+            check_disjoint=False,
         )
     except ValueError as exc:
         if check_disjoint and str(exc).startswith("Owned glob overlap detected"):

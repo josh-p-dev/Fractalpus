@@ -24,6 +24,61 @@ from ._shared import (
 )
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.budget_circuit_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _enforce_gh_issue_binding(
     *,
     slot: str,
@@ -51,6 +106,16 @@ def _enforce_gh_issue_binding(
     has_parent = bool(str(parent_issue or "").strip())
     if norm_lvl == "l3":
         if has_issue or has_parent:
+            _emit_cell_decision_effect(
+                action="enforce_gh_issue_binding",
+                consumer_id="org_bus.issue_governance_consumer",
+                activation_mechanism="scripts/org_bus.py:_enforce_gh_issue_binding",
+                before="unbound_launch",
+                after=f"bound:{norm_lvl}:{ticket_issue or parent_issue}",
+                receipt_id=f"gh_bind:{slot}:{ticket_issue or parent_issue}",
+                effective=True,
+                detail={"level": norm_lvl, "slot": slot, "repo": gh_repo},
+            )
             return
         raise BusUserError(
             f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
@@ -76,6 +141,16 @@ def _enforce_gh_issue_binding(
                 f"{_MINIMAL_MANIFEST_HINT}"
             ),
         )
+    _emit_cell_decision_effect(
+        action="enforce_gh_issue_binding",
+        consumer_id="org_bus.issue_governance_consumer",
+        activation_mechanism="scripts/org_bus.py:_enforce_gh_issue_binding",
+        before="unbound_launch",
+        after=f"bound:{norm_lvl}:{ticket_issue or parent_issue}",
+        receipt_id=f"gh_bind:{slot}:{ticket_issue or parent_issue}",
+        effective=True,
+        detail={"level": norm_lvl, "slot": slot, "repo": gh_repo},
+    )
 
 
 def check_peer_swarm_fairness_from_issues(
@@ -112,6 +187,16 @@ def check_peer_swarm_fairness_from_issues(
                 f"feature tickets (hygiene/docs grunt work excluded!). Curate & label `>={rep['min_ready_feature_tickets']}` "
                 f"high-agency `{rep['owner_label']}` feature tickets via `fractalpus board`{relay_note} BEFORE spawning more local shifts."
             )
+    _emit_cell_decision_effect(
+        action="check_peer_swarm_fairness_from_issues",
+        consumer_id="org_bus.issue_governance_consumer",
+        activation_mechanism="scripts/org_bus.py:check_peer_swarm_fairness_from_issues",
+        before="unchecked_fairness",
+        after=f"fairness_verified:{len(peer_swarms)}",
+        receipt_id=f"fairness:{slot}:{ticket_issue}",
+        effective=True,
+        detail={"level": norm_lvl, "slot": slot, "peer_count": len(peer_swarms)},
+    )
 
 
 def _enforce_peer_swarm_fairness(
@@ -224,6 +309,23 @@ def budget_reserve_launch(
             float(estimated_usd),
             float(lease_ttl_s),
         )
+        if handle is not None:
+            res_id = str(getattr(handle, "reservation_id", "") or handle)
+            _emit_cell_decision_effect(
+                action="budget_reserve_launch",
+                consumer_id="org_bus.budget_lease_consumer",
+                activation_mechanism="scripts/org_bus.py:budget_reserve_launch",
+                before="unreserved",
+                after=f"reserved:{res_id}",
+                receipt_id=res_id,
+                effective=True,
+                ops_dir=ops_runtime_dir,
+                detail={
+                    "agent_id": str(agent_id or "org_bus"),
+                    "scope_key": str(scope_key or "org_bus"),
+                    "estimated_usd": float(estimated_usd),
+                },
+            )
         return active_ledger, handle
     except Exception as exc:
         if (
@@ -267,7 +369,7 @@ def budget_finalize_launch(
         if ok:
             eff_actual = float(actual_usd) if actual_usd is not None else default_est
             receipt = ledger.commit(res_id, eff_actual)
-            return {
+            receipt_dict: dict[str, Any] = {
                 "action": "commit",
                 "reservation_id": str(getattr(receipt, "reservation_id", res_id)),
                 "scope_key": str(getattr(receipt, "scope_key", "")),
@@ -278,13 +380,38 @@ def budget_finalize_launch(
                 "spent_usd_after": float(getattr(receipt, "spent_usd_after", 0.0)),
                 "window_id": str(getattr(receipt, "window_id", "")),
             }
-        rolled_back = bool(ledger.rollback(res_id, reason=str(reason or "")))
-        return {
-            "action": "rollback",
-            "reservation_id": res_id,
-            "rolled_back": rolled_back,
-            "reason": str(reason or ""),
-        }
+        else:
+            rolled_back = bool(ledger.rollback(res_id, reason=str(reason or "")))
+            receipt_dict = {
+                "action": "rollback",
+                "reservation_id": res_id,
+                "rolled_back": rolled_back,
+                "reason": str(reason or ""),
+            }
+            _emit_cell_decision_effect(
+                action="budget_finalize_launch",
+                consumer_id="org_bus.budget_lease_consumer",
+                activation_mechanism="scripts/org_bus.py:budget_finalize_launch",
+                before="reserved",
+                after="finalized:rollback" if rolled_back else "rollback_noop",
+                receipt_id=res_id,
+                effective=rolled_back,
+                crashed=False,
+                detail={"finalize_action": receipt_dict["action"], "ok": bool(ok)},
+            )
+            return receipt_dict
+        _emit_cell_decision_effect(
+            action="budget_finalize_launch",
+            consumer_id="org_bus.budget_lease_consumer",
+            activation_mechanism="scripts/org_bus.py:budget_finalize_launch",
+            before="reserved",
+            after=f"finalized:{receipt_dict['action']}",
+            receipt_id=res_id,
+            effective=True,
+            crashed=False,
+            detail={"finalize_action": receipt_dict["action"], "ok": bool(ok)},
+        )
+        return receipt_dict
     except Exception as exc:
         record_degraded_organ(
             "budget_ledger",

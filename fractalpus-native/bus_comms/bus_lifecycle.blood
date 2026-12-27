@@ -403,14 +403,52 @@ priv fn to_ascii_upper(s: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn strip_windows_verbatim_prefix(p: str) -> str {
+    let t = p.trim()
+    if t.starts_with("\\\\?\\") || t.starts_with("//?/") || t.starts_with("\\\\.\\") || t.starts_with("//./") {
+        let rest: view str = t[4u64..t.len()]
+        let rest_lower = to_ascii_lower(rest)
+        if rest_lower.starts_with("unc\\") || rest_lower.starts_with("unc/") {
+            let tail: view str = rest[4u64..rest.len()]
+            let prefix = if t.starts_with("\\\\") { "\\\\" } else { "//" }
+            return "$prefix$tail"
+        }
+        return rest.to_owned()
+    }
+    t
+}
+
 priv fn normalize_drive_key(p: str) -> str {
-    let s = to_ascii_lower(p.trim().replace("\\", "/"))
+    let s = to_ascii_lower(strip_windows_verbatim_prefix(p).replace("\\", "/"))
     let end = s.len()
     while end > 0u64 && s.byte(end - 1u64) == '/' {
         end -= 1u64
     }
     let slice: view str = s[0u64..end]
     slice.to_owned()
+}
+
+priv fn canonical_git_path_key(p: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = strip_windows_verbatim_prefix(p)
+    if trimmed.is_empty() {
+        return ""
+    }
+    if path_exists_safe(trimmed) {
+        if (try run_git_argv(trimmed, ["rev-parse", "--show-toplevel", "--show-prefix"])) is .Ok(out) {
+            let lines = out.stdout.lines()
+            if !lines.is_empty() {
+                let toplevel = lines[0u64].trim()
+                if !toplevel.is_empty() {
+                    let prefix = if lines.len() >= 2u64 { lines[1u64].trim() } else { "" }
+                    if prefix.is_empty() {
+                        return normalize_drive_key(toplevel)
+                    }
+                    return normalize_drive_key(std.path.join(toplevel, prefix))
+                }
+            }
+        }
+    }
+    normalize_drive_key((try std.path.resolve(trimmed)).ok() ?? trimmed)
 }
 
 priv fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
@@ -1781,58 +1819,75 @@ priv fn maybe_create_worktree(lane: LaneSpec) -> str needs { DiskSpace, std.sys.
         wt_args.push(wt_path.clone())
     }
     let _ = run_git_argv(lane.repo_root, wt_args)?
+    if (try run_git_argv(wt_path, ["rev-parse", "--show-toplevel"])) is .Ok(top_out) {
+        let lines = top_out.stdout.lines()
+        if !lines.is_empty() {
+            let canon_top = lines[0u64].trim()
+            if !canon_top.is_empty() {
+                wt_path = move canon_top
+            }
+        }
+    }
     wt_path
 }
 
-priv fn is_registered_secondary_worktree(registered: Vec<str>, wt_norm: str) -> bool needs { std.sys.Fs } {
+priv fn find_registered_secondary_worktree(
+    registered: Vec<str>,
+    wt_norm: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     for idx in 1u64..registered.len() {
         let reg_path = registered[idx].clone()
-        let reg_norm = normalize_drive_key((try std.path.resolve(reg_path)).ok() ?? reg_path)
+        let reg_norm = canonical_git_path_key(reg_path)
         if reg_norm == wt_norm {
-            return true
+            return .Some(move reg_path)
         }
     }
-    false
+    .None
 }
 
-/// Verifies that a worktree path is safe to remove:
+/// Verifies that a worktree path is safe to remove and returns its canonical
+/// registered path from `git worktree list --porcelain` when safe:
 /// - non-empty, not starting with `-`, exists on disk,
 /// - not the main repository checkout,
 /// - registered as a secondary worktree in `git worktree list --porcelain`,
 /// - matches `expected_cid` in `.ops/worktree_owner.json` when present,
 /// - not owned by any OTHER active (non-terminal) shift card.
-priv fn verify_worktree_removal_identity(
+priv fn resolve_verified_worktree_removal_target(
     repo_root: str,
     wt_path: str,
     expected_cid: str,
     cards: Vec<bus_comms.envelope.JsonVal>,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
     let trimmed = wt_path.trim()
     if trimmed.is_empty() || trimmed.starts_with("-") {
-        return false
+        return .None
     }
-    if !path_exists_safe(trimmed) {
-        return false
+    let clean_wt = strip_windows_verbatim_prefix(trimmed)
+    if clean_wt.is_empty() || clean_wt.starts_with("-") {
+        return .None
+    }
+    if !path_exists_safe(clean_wt) && !path_exists_safe(trimmed) {
+        return .None
     }
     let eff_repo = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
-    let main_norm = normalize_drive_key((try std.path.resolve(eff_repo)).ok() ?? eff_repo)
-    let wt_norm = normalize_drive_key((try std.path.resolve(trimmed)).ok() ?? trimmed)
+    let main_norm = canonical_git_path_key(eff_repo)
+    let wt_norm = canonical_git_path_key(clean_wt)
     if wt_norm.is_empty() || wt_norm == main_norm {
-        return false
+        return .None
     }
 
     // Must be registered as a secondary worktree in `git worktree list --porcelain`
     let registered = list_registered_worktrees(repo_root)?
-    if !is_registered_secondary_worktree(registered, wt_norm) {
-        return false
+    let .Some(matched_reg_path) = find_registered_secondary_worktree(registered, wt_norm) else {
+        return .None
     }
 
     // Verify CID ownership via worktree_owner.json when present
-    let owner_path = worktree_owner_file(trimmed)
+    let owner_path = worktree_owner_file(matched_reg_path)
     if load_json_obj_file(owner_path) is .Some(om) {
         let owner_cid = bus_comms.envelope.json_get_str(om, "conversation_id").trim()
         if !owner_cid.is_empty() && !expected_cid.trim().is_empty() && owner_cid != expected_cid.trim() {
-            return false
+            return .None
         }
     }
 
@@ -1844,15 +1899,24 @@ priv fn verify_worktree_removal_identity(
             if !cid.is_empty() && cid != expected_cid.trim() && !is_terminal_status(st) {
                 let other_wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
                 if !other_wt.is_empty() {
-                    let other_norm = normalize_drive_key((try std.path.resolve(other_wt)).ok() ?? other_wt)
+                    let other_norm = canonical_git_path_key(other_wt)
                     if other_norm == wt_norm {
-                        return false
+                        return .None
                     }
                 }
             }
         }
     }
-    true
+    .Some(move matched_reg_path)
+}
+
+priv fn verify_worktree_removal_identity(
+    repo_root: str,
+    wt_path: str,
+    expected_cid: str,
+    cards: Vec<bus_comms.envelope.JsonVal>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+    resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)?.is_some()
 }
 
 /// Removes a verified worktree and propagates `git worktree remove` failures explicitly
@@ -1863,13 +1927,12 @@ priv fn remove_worktree_verified(
     expected_cid: str,
     cards: Vec<bus_comms.envelope.JsonVal>,
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
-    if !verify_worktree_removal_identity(repo_root, wt_path, expected_cid, cards)? {
+    let .Some(target_wt) = resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)? else {
         return false
     }
-    let trimmed = wt_path.trim()
     // P1 #6: Remove ONLY the verified `.ops/worktree_owner.json` marker (and empty `.ops`)
     // immediately before `git worktree remove` so an untracked ownership marker never blocks removal.
-    let owner_path = worktree_owner_file(trimmed)
+    let owner_path = worktree_owner_file(target_wt)
     if path_exists_safe(owner_path) {
         try {
             std.sys.Fs.remove(owner_path)?
@@ -1878,7 +1941,7 @@ priv fn remove_worktree_verified(
                 fail BusError.IoFailed { detail: "failed to remove worktree_owner.json: $ep" }
             },
         }
-        let ops_sub = std.path.join(trimmed, ".ops")
+        let ops_sub = std.path.join(target_wt, ".ops")
         if path_exists_safe(ops_sub) {
             if (try std.sys.Fs.list(ops_sub)) is .Ok(entries) {
                 if entries.is_empty() {
@@ -1887,7 +1950,7 @@ priv fn remove_worktree_verified(
             }
         }
     }
-    let rm_args: Vec<str> = ["worktree", "remove", "--", trimmed.clone()]
+    let rm_args: Vec<str> = ["worktree", "remove", "--", target_wt.clone()]
     // Propagate failure explicitly — do NOT swallow!
     let _ = run_git_argv(repo_root, rm_args)?
     // Only after `git worktree remove` succeeds, prune stale admin metadata best-effort.
@@ -1901,18 +1964,18 @@ priv fn rollback_allocated_worktree(
     repo_root: str,
     wt_path: str,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    let trimmed = wt_path.trim()
+    let trimmed = strip_windows_verbatim_prefix(wt_path)
     if trimmed.is_empty() || !path_exists_safe(trimmed) {
         return
     }
-    let can_rm = (try verify_worktree_removal_identity(repo_root, trimmed, "", [])).ok() ?? false
-    if !can_rm {
-        return
+    let target_wt = match try resolve_verified_worktree_removal_target(repo_root, trimmed, "", []) {
+        .Ok(.Some(p)) => p,
+        _ => return,
     }
-    let owner_path = worktree_owner_file(trimmed)
+    let owner_path = worktree_owner_file(target_wt)
     if path_exists_safe(owner_path) {
         if (try std.sys.Fs.remove(owner_path)) is .Err(_) {}
-        let ops_sub = std.path.join(trimmed, ".ops")
+        let ops_sub = std.path.join(target_wt, ".ops")
         if path_exists_safe(ops_sub) {
             if (try std.sys.Fs.list(ops_sub)) is .Ok(entries) {
                 if entries.is_empty() {
@@ -1921,8 +1984,8 @@ priv fn rollback_allocated_worktree(
             }
         }
     }
-    if (try run_git_argv(repo_root, ["worktree", "remove", "--", trimmed.clone()])) is .Err(_) {
-        if (try run_git_argv(repo_root, ["worktree", "remove", "--force", "--", trimmed.clone()])) is .Err(_) {}
+    if (try run_git_argv(repo_root, ["worktree", "remove", "--", target_wt.clone()])) is .Err(_) {
+        if (try run_git_argv(repo_root, ["worktree", "remove", "--force", "--", target_wt.clone()])) is .Err(_) {}
     }
     if (try run_git_argv(repo_root, ["worktree", "prune"])) is .Err(_) {}
 }

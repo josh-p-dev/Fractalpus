@@ -3924,3 +3924,153 @@ test "ci clock cure: launch-one commits reservation cleanly on fresh VM monotoni
         assert path_exists_quiet(std.path.join(shifts_dir, "cid-fresh-vm-clock.json"))
     }
 }
+
+test "win83 & alias cure: retire resolves 8.3 short path or symlink alias and refuses nested subdirectory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-win83-alias-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["-c", "user.email=test@fractalpus.local", "-c", "user.name=Fractalpus Test", "commit", "--allow-empty", "-m", "initial commit"])?
+
+        let wt_parent = std.path.join(root, "LongDirectoryNameFor83Regression")
+        std.sys.Fs.make_dir_all(wt_parent)?
+        let wt_dir = std.path.join(wt_parent, "wt_secondary_alias")
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_dir.clone()])?
+        assert path_exists_quiet(wt_dir)
+
+        // Obtain a real OS alias for the secondary worktree:
+        // - Windows: OS 8.3 short path via cmd.exe `%~sI` (if volume disables 8.3, exercise
+        //   verbatim `\\?\` prefix + mixed-case + backslash variant).
+        // - POSIX: real symlink pointing at `wt_dir`.
+        let alias_wt = wt_dir.clone()
+        if std.path.host_flavor() == std.path.PathFlavor.Windows {
+            let cmd = std.sys.command("cmd.exe")
+            cmd.cwd = wt_dir.clone()
+            cmd.args = ["/d", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"]
+            let short_out = (try std.sys.Process.run(cmd)).ok()
+            let short_path = match short_out {
+                .Some(o) => o.stdout.trim(),
+                .None => "",
+            }
+            if !short_path.is_empty() && !short_path.contains("\"") && short_path != wt_dir {
+                alias_wt = move short_path
+            } else {
+                let win_path = wt_dir.replace("/", "\\")
+                alias_wt = "\\\\?\\$win_path"
+            }
+        } else {
+            let link_path = std.path.join(root, "wt_symlink_alias")
+            let cmd = std.sys.command("ln")
+            cmd.args = ["-s", wt_dir.clone(), link_path.clone()]
+            let _ = std.sys.Process.run(cmd)?
+            alias_wt = move link_path
+        }
+
+        // Write ownership marker inside the real worktree
+        let owner_path = std.path.join(std.path.join(wt_dir, ".ops"), "worktree_owner.json")
+        let alias_json = alias_wt.replace("\\", "/")
+        write_text_file(
+            owner_path,
+            "{\"conversation_id\":\"cid-alias-1\",\"slot\":\"slot-alias\",\"worktree_path\":\"$alias_json\"}\n",
+        )?
+
+        // Security invariant: a shift card pointing at a nested subdirectory inside the
+        // secondary worktree MUST NOT match or prune the worktree root.
+        let nested_sub = std.path.join(wt_dir, "nested_sub")
+        std.sys.Fs.make_dir_all(nested_sub)?
+        let nested_json = nested_sub.replace("\\", "/")
+        let sub_card = std.path.join(shifts_dir, "cid-nested-sub.json")
+        write_text_file(
+            sub_card,
+            "{\"conversation_id\":\"cid-nested-sub\",\"title\":\"Nested Sub Card\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$nested_json\"}",
+        )?
+        let rc_sub_dry: u8 = 255u8
+        let out_sub_dry = ""
+        let rc_sub_real: u8 = 255u8
+        let out_sub_real = ""
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c1, o1, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--dry-run",
+                "--cid", "cid-nested-sub",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_sub_dry = c1
+            out_sub_dry = move o1
+            let (c2, o2, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--cid", "cid-nested-sub",
+                "--no-archive",
+                "--no-recursive",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_sub_real = c2
+            out_sub_real = move o2
+        }
+        assert rc_sub_dry == 0u8
+        assert out_sub_dry.contains("\"would_prune_worktrees\":[]")
+        assert rc_sub_real == 0u8
+        assert out_sub_real.contains("\"pruned_worktrees\":0")
+        assert path_exists_quiet(wt_dir)
+
+        // Real alias regression: retire --dry-run sees the worktree; real retire removes it cleanly.
+        let alias_card = std.path.join(shifts_dir, "cid-alias-1.json")
+        let alias_card_json = if alias_wt.starts_with("\\\\?\\") {
+            alias_wt.replace("\\", "\\\\")
+        } else {
+            alias_wt.replace("\\", "/")
+        }
+        write_text_file(
+            alias_card,
+            "{\"conversation_id\":\"cid-alias-1\",\"title\":\"Alias WT Card\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$alias_card_json\"}",
+        )?
+        let rc_dry: u8 = 255u8
+        let out_dry = ""
+        let rc_real: u8 = 255u8
+        let out_real = ""
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c1, o1, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--dry-run",
+                "--cid", "cid-alias-1",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_dry = c1
+            out_dry = move o1
+            let (c2, o2, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--cid", "cid-alias-1",
+                "--no-archive",
+                "--no-recursive",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_real = c2
+            out_real = move o2
+        }
+        assert rc_dry == 0u8
+        assert out_dry.contains("\"would_prune_worktrees\"") && !out_dry.contains("\"would_prune_worktrees\":[]")
+        assert rc_real == 0u8
+        assert out_real.contains("\"pruned_worktrees\":1")
+        assert !path_exists_quiet(wt_dir)
+
+        let wt_list_cmd = std.sys.command("git")
+        wt_list_cmd.cwd = repo_dir.clone()
+        wt_list_cmd.args = ["worktree", "list", "--porcelain"]
+        let wt_list_out = std.sys.Process.run(wt_list_cmd)?
+        assert !wt_list_out.stdout.contains("wt_secondary_alias")
+    }
+}

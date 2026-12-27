@@ -159,6 +159,13 @@ def resolve_default_model(
     return _resolve_tier_model_safe(norm_lvl, cfg=cfg, cwd=cwd)
 
 
+_L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
+    "gemini-4-carbon-high",
+    "gemini-carbon-high",
+})
+_DRY_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
+
+
 def validate_child_model(
     model: str,
     *,
@@ -166,9 +173,16 @@ def validate_child_model(
     cwd: pathlib.Path | None = None,
 ) -> None:
     cfg = config_loader.load_config(cwd)
-    banned, hit = config_loader.is_model_banned(model, allow_l0=allow_l0, cfg=cfg)
-    allowed = config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg)
-    if banned or model not in allowed:
+    resolved = config_loader.resolve_model_alias(str(model or "").strip(), cfg)
+    banned, hit = config_loader.is_model_banned(resolved, allow_l0=allow_l0, cfg=cfg)
+    allowed = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
+    allowed_low = {str(m).strip().lower() for m in allowed if str(m).strip()}
+    if allow_l0 and not banned and (allowed_low & _L0_CARBON_MODEL_EQUIVALENTS):
+        for eq in _L0_CARBON_MODEL_EQUIVALENTS:
+            if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
+                allowed.add(eq)
+                allowed_low.add(eq)
+    if banned or resolved.lower() not in allowed_low:
         reason = f"banned substring {hit!r}" if banned else f"not in allowed list {sorted(allowed)}"
         raise ValueError(
             f"Model {model!r} forbidden ({reason}; allow_l0={allow_l0}; "
@@ -363,6 +377,7 @@ def route_model_for_role(
     tx_dict: dict[str, Any] = {}
     if (
         not is_explicit_pin
+        and norm_lvl != "l0"
         and bool((cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {}).get("auto_transmission", True))
         and norm_role not in norm_overrides
         and _select_tx is not None
@@ -423,6 +438,7 @@ def route_model_for_role(
     gear_model = ""
     if (
         not is_explicit_pin
+        and norm_lvl != "l0"
         and norm_role not in norm_overrides
         and not economy_model
         and requested_gear
@@ -544,12 +560,13 @@ def build_dry_role_prompt(
     if not header:
         return brief_text
     body = brief_text.strip()
-    if body.startswith("/swarm"):
-        first_nl = body.find("\n")
+    first_nl = body.find("\n")
+    first_line = body if first_nl == -1 else body[:first_nl].rstrip("\r")
+    if _DRY_SLASH_CMD_RE.match(first_line):
         if first_nl == -1:
-            return f"{body}\n\n{header}\n"
+            return f"{first_line}\n\n{header}\n"
         rest = body[first_nl + 1 :].lstrip()
-        return f"{body[:first_nl]}\n\n{header}\n\n{rest}\n" if rest else f"{body[:first_nl]}\n\n{header}\n"
+        return f"{first_line}\n\n{header}\n\n{rest}\n" if rest else f"{first_line}\n\n{header}\n"
     return f"{header}\n\n{brief_text}"
 
 

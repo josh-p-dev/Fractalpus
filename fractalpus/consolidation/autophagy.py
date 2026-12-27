@@ -28,7 +28,19 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from fractalpus.effective_work import is_estimated_benefit, is_live_event, observed_savings
+from fractalpus.effective_work import (
+    DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
+    STATUS_ACTIVE_EFFECTIVE,
+    STATUS_ACTIVE_LOW_EFFECT,
+    STATUS_INTEGRATION_GAP,
+    STATUS_UNREALIZED_POTENTIAL,
+    extract_comparative_evaluation_evidence,
+    is_eligible_for_comparative_retirement,
+    is_estimated_benefit,
+    is_live_event,
+    merge_comparative_evaluation_evidence,
+    observed_savings,
+)
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     assert_mutation_allowed,
@@ -36,12 +48,16 @@ from fractalpus.rsi.immutable_rails import (
 )
 
 __all__ = [
+    "ACTIVE_LOW_EFFECT_TAG",
     "BORAX_SHELFWARE_TAG",
     "DEFAULT_AUTOPHAGY_TTL_DAYS",
     "DEFAULT_AUTOPHAGY_TTL_WAVES",
+    "DEFAULT_MIN_FAIR_EVAL_INVOCATIONS",
     "DEFAULT_REPORT_RELPATH",
+    "INTEGRATION_GAP_TAG",
     "PREVENTION_GUARD_ORGAN_IDS",
     "SCHEMA_VERSION",
+    "UNREALIZED_POTENTIAL_TAG",
     "build_entropy_reaper_pr_plan",
     "detect_borax_shelfware_organs",
     "detect_cement_tests",
@@ -57,6 +73,9 @@ __all__ = [
 
 SCHEMA_VERSION = "1.0"
 BORAX_SHELFWARE_TAG = "BORAX_SHELFWARE_CANDIDATE"
+UNREALIZED_POTENTIAL_TAG = STATUS_UNREALIZED_POTENTIAL
+INTEGRATION_GAP_TAG = STATUS_INTEGRATION_GAP
+ACTIVE_LOW_EFFECT_TAG = STATUS_ACTIVE_LOW_EFFECT
 DEFAULT_AUTOPHAGY_TTL_DAYS = 14
 DEFAULT_AUTOPHAGY_TTL_WAVES = 3
 DEFAULT_REPORT_RELPATH = Path(".ops/consolidation/autophagy_report.json")
@@ -1040,6 +1059,24 @@ def _extract_borax_shelfware_list(
     return []
 
 
+def _is_blocked_from_compost_plan(item: Mapping[str, Any]) -> bool:
+    """Fail-closed Pillar 4 guard: never compost/delete invoked==0 or UNREALIZED_POTENTIAL organs."""
+    classification = str(item.get("classification") or "").strip().upper()
+    if classification in {UNREALIZED_POTENTIAL_TAG, INTEGRATION_GAP_TAG, ACTIVE_LOW_EFFECT_TAG}:
+        return True
+    action = str(item.get("recommended_action") or "").strip().lower()
+    if action in {"diagnose_and_integrate", "investigate_and_comparatively_evaluate"}:
+        return True
+    if item.get("compost_candidate") is False:
+        return True
+    for key in ("total_invoked", "invoked"):
+        if key in item:
+            val = _coerce_nonneg_int(item.get(key))
+            if val == 0:
+                return True
+    return False
+
+
 def _compute_entropy_score(
     cement_list: Sequence[Mapping[str, Any]],
     drift_list: Sequence[Mapping[str, Any]],
@@ -1221,6 +1258,8 @@ def emit_graveyard_antibodies(
         )
 
     for item in shelfware_list:
+        if _is_blocked_from_compost_plan(item):
+            continue
         organ_id = str(item.get("organ_id") or item.get("id") or "").strip()
         if not organ_id:
             continue
@@ -1312,7 +1351,26 @@ def build_entropy_reaper_pr_plan(
     root = Path(repo_root)
     audit_ops = None if dry_run else (Path(ops_dir) if ops_dir is not None else root / ".ops")
     cement_list, drift_list = _extract_finding_lists(findings)
-    shelfware_list = _extract_borax_shelfware_list(findings)
+    raw_shelfware_list = _extract_borax_shelfware_list(findings)
+    shelfware_list: list[dict[str, Any]] = []
+    skipped_unrealized_potential_candidates: list[dict[str, Any]] = []
+    for item in raw_shelfware_list:
+        if _is_blocked_from_compost_plan(item):
+            skipped_unrealized_potential_candidates.append(
+                {
+                    "organ_id": str(item.get("organ_id") or item.get("id") or "").strip(),
+                    "classification": str(
+                        item.get("classification") or UNREALIZED_POTENTIAL_TAG
+                    ),
+                    "recommended_action": "diagnose_and_integrate",
+                    "reason": (
+                        "Rev 62 Pillar 4: zero-invocation / unintegrated organs are "
+                        "UNREALIZED_POTENTIAL and never enter deletion plans."
+                    ),
+                }
+            )
+            continue
+        shelfware_list.append(item)
     discovered_probes = _discover_core_organ_probes() if shelfware_list else {}
     entropy_score = _compute_entropy_score(cement_list, drift_list, shelfware_list)
     threshold_crossed = entropy_score >= entropy_threshold
@@ -1343,6 +1401,8 @@ def build_entropy_reaper_pr_plan(
                     }
                 )
     for item in shelfware_list:
+        if _is_blocked_from_compost_plan(item):
+            continue
         organ_id = str(item.get("organ_id") or item.get("id") or "").strip()
         if not organ_id:
             continue
@@ -1472,6 +1532,7 @@ def build_entropy_reaper_pr_plan(
         "threshold_crossed": threshold_crossed,
         "safe_candidates": safe_candidates,
         "rejected_immutable_rail_candidates": rejected_candidates,
+        "skipped_unrealized_potential_candidates": skipped_unrealized_potential_candidates,
         "immutable_rails_ok": immutable_rails_ok,
         "propose_pr_requested": bool(propose_pr),
         "pr_proposed": pr_proposed,
@@ -1585,10 +1646,24 @@ def _collect_organ_entries(ops_path: Path) -> dict[str, dict[str, Any]]:
             state = str(rec.get("state") or rec.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
             entry = organs.setdefault(
                 item_id,
-                {"id": item_id, "kind": kind, "state": state, "explicit": None, "history": []},
+                {
+                    "id": item_id,
+                    "kind": kind,
+                    "state": state,
+                    "explicit": None,
+                    "explicit_invoked": None,
+                    "history": [],
+                },
             )
             entry["kind"] = kind
             entry["state"] = state
+            if "invoked" in rec or "invoked_count" in rec:
+                inv_c = _coerce_nonneg_int(
+                    rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
+                )
+                if inv_c is not None:
+                    prev_inv = entry["explicit_invoked"]
+                    entry["explicit_invoked"] = inv_c if prev_inv is None else prev_inv + inv_c
             explicit = _extract_explicit_non_dominating(rec)
             if explicit is not None:
                 entry["explicit"] = explicit
@@ -1893,6 +1968,7 @@ def _scan_effectiveness_rows(
     per_organ_waves: dict[str, dict[str, list[int]]],
     prevention_guards: set[str] | None = None,
     canary_verified_organs: set[str] | None = None,
+    comparative_by_organ: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1913,6 +1989,12 @@ def _scan_effectiveness_rows(
             prevention_guards.add(organ_id)
         if canary_verified_organs is not None and has_canary_verification(rec):
             canary_verified_organs.add(organ_id)
+        if comparative_by_organ is not None:
+            comp = extract_comparative_evaluation_evidence(rec)
+            if comp["evaluated"]:
+                comparative_by_organ[organ_id] = merge_comparative_evaluation_evidence(
+                    comparative_by_organ.get(organ_id), comp
+                )
         invoked_val = _coerce_nonneg_int(
             rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
         )
@@ -1937,6 +2019,7 @@ def _scan_capability_ledger_rows(
     per_organ_waves: dict[str, dict[str, list[int]]],
     prevention_guards: set[str] | None = None,
     canary_verified_organs: set[str] | None = None,
+    comparative_by_organ: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1960,6 +2043,12 @@ def _scan_capability_ledger_rows(
             prevention_guards.add(organ_id)
         if canary_verified_organs is not None and live and has_canary_verification(rec):
             canary_verified_organs.add(organ_id)
+        if comparative_by_organ is not None:
+            comp = extract_comparative_evaluation_evidence(rec)
+            if comp["evaluated"]:
+                comparative_by_organ[organ_id] = merge_comparative_evaluation_evidence(
+                    comparative_by_organ.get(organ_id), comp
+                )
 
         state = str(rec.get("state") or rec.get("stage") or "").strip().lower()
         explicit_invoked = _coerce_nonneg_int(
@@ -1993,15 +2082,31 @@ def detect_borax_shelfware_organs(
     ops_dir: Path | str,
     *,
     min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
     organ_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Detect Borax shelfware organs with 0 effective outcomes across consecutive waves."""
+    """Evaluate organ utilization and comparative retirement eligibility (Rev 62 Pillar 4).
+
+    Hard laws:
+    - ``invoked == 0`` (never invoked) is ALWAYS classified as ``UNREALIZED_POTENTIAL`` /
+      ``INTEGRATION_GAP`` with ``recommended_action="diagnose_and_integrate"`` — NEVER
+      ``borax_compost`` and NEVER placed in ``compost_ids``.
+    - Retirement / ``BORAX_SHELFWARE_CANDIDATE`` requires BOTH fair-integration invocation
+      evidence (``total_invoked >= min_fair_eval_invocations`` across
+      ``>= min_zero_effective_waves`` waves) AND comparative evaluation demonstrating
+      redundancy, harmful performance, or empirically measured negative/zero marginal utility.
+    - Invoked organs with ``effective == 0`` that lack fair invocations or comparative
+      evaluation evidence are classified as ``ACTIVE_LOW_EFFECT``
+      (``investigate_and_comparatively_evaluate``), never composted.
+    """
     ops_path = Path(ops_dir)
     threshold = max(1, int(min_zero_effective_waves))
+    inv_floor = max(1, int(min_fair_eval_invocations))
     wave_times: dict[str, datetime | None] = {}
     per_organ_waves: dict[str, dict[str, list[int]]] = {}
     prevention_guards_seen: set[str] = set()
     canary_verified_organs: set[str] = set()
+    comparative_by_organ: dict[str, dict[str, Any]] = {}
     sources_scanned: list[str] = []
     warnings: list[str] = []
 
@@ -2013,6 +2118,7 @@ def detect_borax_shelfware_organs(
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
         canary_verified_organs=canary_verified_organs,
+        comparative_by_organ=comparative_by_organ,
     ):
         sources_scanned.append(str(eff_history))
 
@@ -2024,6 +2130,7 @@ def detect_borax_shelfware_organs(
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
         canary_verified_organs=canary_verified_organs,
+        comparative_by_organ=comparative_by_organ,
     ):
         sources_scanned.append(str(rel_history))
 
@@ -2034,6 +2141,7 @@ def detect_borax_shelfware_organs(
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
         canary_verified_organs=canary_verified_organs,
+        comparative_by_organ=comparative_by_organ,
     ):
         sources_scanned.append(str(cap_ledger))
 
@@ -2055,6 +2163,8 @@ def detect_borax_shelfware_organs(
         evaluated_organs = sorted(eval_set)
 
     flagged: list[dict[str, Any]] = []
+    unrealized_potential_organs: list[dict[str, Any]] = []
+    active_low_effect_organs: list[dict[str, Any]] = []
     protected_prevention_guards: list[dict[str, Any]] = []
     for organ_id in evaluated_organs:
         organ_bucket = per_organ_waves.get(organ_id, {})
@@ -2090,16 +2200,61 @@ def detect_borax_shelfware_organs(
             )
             continue
 
-        if len(global_waves) < threshold:
-            continue
-
         count = 0
         for _w, _inv, eff in reversed(timeline):
             if eff > 0:
                 break
             count += 1
 
-        if count >= threshold:
+        if total_invoked == 0 and total_effective == 0:
+            unrealized_potential_organs.append(
+                {
+                    "classification": UNREALIZED_POTENTIAL_TAG,
+                    "gap_type": INTEGRATION_GAP_TAG,
+                    "organ_id": organ_id,
+                    "id": organ_id,
+                    "kind": "organ",
+                    "organ_class": "productivity_organ",
+                    "utilization_state": STATUS_UNREALIZED_POTENTIAL,
+                    "consecutive_zero_effective_waves": count,
+                    "min_zero_effective_waves": threshold,
+                    "total_invoked": 0,
+                    "total_effective": 0,
+                    "waves_observed": organ_waves,
+                    "compost_candidate": False,
+                    "recommended_state": "DIAGNOSE_AND_INTEGRATE",
+                    "recommended_action": "diagnose_and_integrate",
+                    "diagnostic_checks": [
+                        "check_trigger",
+                        "check_discovery",
+                        "check_consumer",
+                    ],
+                    "reason": (
+                        "zero_invocations_unresolved_integration_gap: "
+                        "invoked==0 provides zero evidence of negative utility"
+                    ),
+                }
+            )
+            continue
+
+        if len(global_waves) < threshold:
+            continue
+
+        comp_ev = comparative_by_organ.get(
+            organ_id, extract_comparative_evaluation_evidence(None)
+        )
+        eligible, retire_reason = is_eligible_for_comparative_retirement(
+            invoked=total_invoked,
+            effective=total_effective,
+            observation_waves=len(organ_waves),
+            min_fair_eval_invocations=inv_floor,
+            min_waves=threshold,
+            comparative_evidence=comp_ev,
+        )
+
+        if eligible and (
+            count >= threshold or comp_ev.get("harmful") or comp_ev.get("redundant")
+        ):
             flagged.append(
                 {
                     "classification": BORAX_SHELFWARE_TAG,
@@ -2107,29 +2262,75 @@ def detect_borax_shelfware_organs(
                     "id": organ_id,
                     "kind": "organ",
                     "organ_class": "productivity_organ",
+                    "utilization_state": (
+                        STATUS_ACTIVE_LOW_EFFECT
+                        if total_effective == 0
+                        else STATUS_ACTIVE_EFFECTIVE
+                    ),
                     "consecutive_zero_effective_waves": count,
                     "min_zero_effective_waves": threshold,
+                    "min_fair_eval_invocations": inv_floor,
+                    "fair_eval_invocations_met": True,
+                    "comparative_evidence": comp_ev,
                     "total_invoked": total_invoked,
                     "total_effective": total_effective,
                     "waves_observed": organ_waves,
                     "compost_candidate": True,
-                    "recommended_state": "RETIRED",
+                    "recommended_state": "RETIREMENT_REVIEW",
                     "recommended_action": "borax_compost",
-                    "reason": f"effective_zero_for_{count}_consecutive_waves",
+                    "reason": retire_reason,
+                }
+            )
+        elif count >= threshold:
+            active_low_effect_organs.append(
+                {
+                    "classification": ACTIVE_LOW_EFFECT_TAG,
+                    "organ_id": organ_id,
+                    "id": organ_id,
+                    "kind": "organ",
+                    "organ_class": "productivity_organ",
+                    "utilization_state": STATUS_ACTIVE_LOW_EFFECT,
+                    "consecutive_zero_effective_waves": count,
+                    "min_zero_effective_waves": threshold,
+                    "min_fair_eval_invocations": inv_floor,
+                    "fair_eval_invocations_met": total_invoked >= inv_floor,
+                    "comparative_evidence": comp_ev,
+                    "total_invoked": total_invoked,
+                    "total_effective": total_effective,
+                    "waves_observed": organ_waves,
+                    "compost_candidate": False,
+                    "recommended_state": "INVESTIGATE_AND_EVALUATE",
+                    "recommended_action": "investigate_and_comparatively_evaluate",
+                    "diagnostic_checks": [
+                        "check_applicability",
+                        "check_measurement",
+                        "run_comparative_eval",
+                    ],
+                    "reason": retire_reason,
                 }
             )
 
     flagged.sort(key=lambda item: item["organ_id"])
+    unrealized_potential_organs.sort(key=lambda item: item["organ_id"])
+    active_low_effect_organs.sort(key=lambda item: item["organ_id"])
     protected_prevention_guards.sort(key=lambda item: item["organ_id"])
     return {
         "classification": BORAX_SHELFWARE_TAG,
         "min_zero_effective_waves": threshold,
+        "min_fair_eval_invocations": inv_floor,
         "waves_observed": global_waves,
         "organs_inspected": len(evaluated_organs),
         "borax_shelfware_count": len(flagged),
         "shelfware_count": len(flagged),
         "borax_shelfware_organs": flagged,
         "shelfware_organs": flagged,
+        "unrealized_potential_count": len(unrealized_potential_organs),
+        "unrealized_potential_organs": unrealized_potential_organs,
+        "integration_gaps": unrealized_potential_organs,
+        "integration_gap_ids": [item["organ_id"] for item in unrealized_potential_organs],
+        "active_low_effect_count": len(active_low_effect_organs),
+        "active_low_effect_organs": active_low_effect_organs,
+        "active_low_effect_ids": [item["organ_id"] for item in active_low_effect_organs],
         "protected_prevention_guards": protected_prevention_guards,
         "compost_ids": [item["organ_id"] for item in flagged],
         "sources_scanned": sources_scanned,
@@ -2142,6 +2343,7 @@ def detect_stagnant_overlays_and_organs(
     *,
     max_non_dominating_releases: int = 2,
     min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
 ) -> dict[str, Any]:
     """Detect active/qualified overlays and organs stagnant across consecutive releases."""
     ops_path = Path(ops_dir)
@@ -2159,6 +2361,8 @@ def detect_stagnant_overlays_and_organs(
         state = str(rec.get("state") or rec.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
         if not _is_active_or_qualified(state):
             continue
+        if "invoked" in rec and _coerce_nonneg_int(rec.get("invoked")) == 0:
+            continue
         count = _extract_explicit_non_dominating(rec)
         if count is None:
             count = _count_trailing_non_dominating(outcome_histories.get(oid, []))
@@ -2170,6 +2374,8 @@ def detect_stagnant_overlays_and_organs(
         state = entry["state"]
         if not _is_active_or_qualified(state):
             continue
+        if entry.get("explicit_invoked") == 0:
+            continue
         count = entry["explicit"]
         if count is None:
             count = _count_trailing_non_dominating(entry["history"])
@@ -2179,6 +2385,7 @@ def detect_stagnant_overlays_and_organs(
     shelfware = detect_borax_shelfware_organs(
         ops_path,
         min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
     )
     by_id: dict[str, dict[str, Any]] = {item["id"]: item for item in candidates}
     for sw in shelfware["borax_shelfware_organs"]:
@@ -2202,6 +2409,13 @@ def detect_stagnant_overlays_and_organs(
         "stagnant_candidates": candidates,
         "borax_shelfware_count": shelfware["borax_shelfware_count"],
         "borax_shelfware_organs": shelfware["borax_shelfware_organs"],
+        "unrealized_potential_count": shelfware["unrealized_potential_count"],
+        "unrealized_potential_organs": shelfware["unrealized_potential_organs"],
+        "integration_gaps": shelfware["integration_gaps"],
+        "integration_gap_ids": shelfware["integration_gap_ids"],
+        "active_low_effect_count": shelfware["active_low_effect_count"],
+        "active_low_effect_organs": shelfware["active_low_effect_organs"],
+        "active_low_effect_ids": shelfware["active_low_effect_ids"],
         "compost_ids": [item["id"] for item in candidates],
     }
 
@@ -2225,6 +2439,7 @@ def run_autophagy_sweep(
     ttl_waves: int = DEFAULT_AUTOPHAGY_TTL_WAVES,
     max_non_dominating_releases: int = 2,
     min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
 ) -> dict[str, Any]:
     """Run a full Layer 4 Sleep Autophagy sweep and return a sealed receipt."""
     start = time.perf_counter()
@@ -2243,11 +2458,13 @@ def run_autophagy_sweep(
     shelfware_report = detect_borax_shelfware_organs(
         resolved_ops,
         min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
     )
     stagnant = detect_stagnant_overlays_and_organs(
         resolved_ops,
         max_non_dominating_releases=max_non_dominating_releases,
         min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
     )
     findings = {
         "cement_tests": cement,
@@ -2336,6 +2553,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-literal-files", type=int, default=2)
     parser.add_argument("--entropy-threshold", type=float, default=1.0)
     parser.add_argument("--min-zero-effective-waves", type=int, default=2)
+    parser.add_argument(
+        "--min-fair-eval-invocations",
+        type=int,
+        default=DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
+    )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
     mode_group.add_argument("--apply", dest="dry_run", action="store_false")
@@ -2372,6 +2594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             propose_pr=args.propose_pr,
             auto_merge_safe=args.auto_merge_safe,
             min_zero_effective_waves=args.min_zero_effective_waves,
+            min_fair_eval_invocations=args.min_fair_eval_invocations,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"autophagy error: {exc}", file=sys.stderr)

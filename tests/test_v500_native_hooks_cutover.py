@@ -161,6 +161,18 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(ok_bin))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", ok_sha)
 
+    benign_payload = {
+        "cwd": str(tmp_path),
+        "toolCall": {
+            "name": "write_file",
+            "args": {"file_path": "README.md", "content": "NAME=value"},
+        },
+    }
+    res_native = pre_tool_use_dispatcher.dispatch_pre_tool_use(benign_payload)
+    assert res_native.get("decision") == "allow"
+    assert "[NATIVE-S0-OK]" in res_native.get("additionalContext", "")
+
+    # Bucket A must deny .env writes even when certified native S0 allows them.
     forbidden_payload = {
         "cwd": str(tmp_path),
         "toolCall": {
@@ -168,9 +180,8 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
             "args": {"file_path": ".env", "content": "NAME=value"},
         },
     }
-    res_native = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
-    assert res_native.get("decision") == "allow"
-    assert "[NATIVE-S0-OK]" in res_native.get("additionalContext", "")
+    res_forbidden = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
+    assert res_forbidden.get("decision") == "deny"
 
     # With FRACTALPUS_DOUBLE_CHECK_S0=1, real Python guard_universal_safety MUST run
     monkeypatch.setenv("FRACTALPUS_DOUBLE_CHECK_S0", "1")

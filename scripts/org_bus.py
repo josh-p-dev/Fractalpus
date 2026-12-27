@@ -79,6 +79,19 @@ def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
             if cand is not None and cand_file and pathlib.Path(cand_file).resolve() == this_file:
                 canonical_mod = cand
                 break
+    # When _paths is unavailable, the package initializer cannot run. Let the
+    # cells resolve their own checkout or wheel roots from a namespace package.
+    root = _THIS_DIR.parent
+    pkg_dir = root.parent if root.name == "_plugin_root" else root / "fractalpus"
+    if "fractalpus" not in sys.modules and pkg_dir.is_dir() and (
+        sys.modules.get("fractalpus._paths", True) is None or not (pkg_dir / "_paths.py").is_file()
+    ):
+        from importlib.machinery import ModuleSpec
+
+        spec = ModuleSpec("fractalpus", loader=None, is_package=True)
+        spec.submodule_search_locations = [str(pkg_dir)]
+        sys.modules.setdefault("fractalpus", importlib.util.module_from_spec(spec))
+
     bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
     if bus_init.is_file():
         bus_mod = _load_pkg_init("fractalpus.bus", bus_init)
@@ -262,6 +275,10 @@ from fractalpus.bus.launch import (  # noqa: E402,F401
     cmd_launch,
     cmd_launch_one,
 )
+from fractalpus.bus import launch as _launch  # noqa: E402
+from fractalpus.bus_cells.conversation_create_cell import (  # noqa: E402
+    prepend_preserving_leading_slash_command as _prepend_context,
+)
 from fractalpus.bus.rebind import (  # noqa: E402,F401
     cmd_inbox,
     cmd_rebind,
@@ -293,6 +310,20 @@ from fractalpus.bus.worktrees import (  # noqa: E402,F401
     classify_worktrees,
     cmd_audit_worktrees,
 )
+
+
+def _format_launch_context(prefix: str, body: str) -> str:
+    """Keep a /swarm brief intact and put dispatch context before its closeout."""
+    if body.startswith("/swarm\n") and prefix.startswith("## Pre-Dispatch Binding\n"):
+        brief, marker, closeout = body.rpartition(_launch._PUSH_CLOSEOUT_MARKER)
+        if marker:
+            return f"{brief.rstrip()}\n\n{prefix}\n\n{marker}{closeout}"
+    return _prepend_context(prefix, body)
+
+
+# Format before launch hashes the prompt, leaving the shared slash helper untouched.
+if _launch.prepend_preserving_leading_slash_command is _prepend_context:
+    _launch.prepend_preserving_leading_slash_command = _format_launch_context
 
 if __name__ == "__main__":
     raise SystemExit(main())

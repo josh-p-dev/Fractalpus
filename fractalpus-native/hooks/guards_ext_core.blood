@@ -1,0 +1,849 @@
+namespace fractalpus_hooks
+
+// Core internal types, byte/string/path/Win32/JSON helpers, and CoS/git-push policy helpers.
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+
+@derive(Copy)
+pub struct GeTopoCfg {
+    pub enforce_topology_hook: bool,
+    pub l2_strict: bool,
+    pub l2_direct_edit_soft_limit: u64,
+    pub sniper_max_files: u64,
+    pub l2_off: bool,
+}
+
+@derive(Copy)
+pub struct GeUnlockState {
+    pub unlocked: bool,
+    pub saw_corrupt: bool,
+}
+
+pub fn ge_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= n || start >= end {
+        return ""
+    }
+    let stop: u64 = if end > n { n } else { end }
+    let out = std.bytes.Bytes.with_capacity(stop - start)
+    loop (i: u64 = start) {
+        if i >= stop { break }
+        out.push_byte(s.byte(i))
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ge_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= n || !is_ascii_space(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+    let end: u64 = loop (j: u64 = n) {
+        if j <= start || !is_ascii_space(s.byte(j - 1)) { break j }
+        continue(j - 1)
+    }
+    ge_slice(s, start, end)
+}
+
+pub fn ge_starts_with_at_exact(s: str, pos: u64, needle: str) -> bool {
+    let m = needle.len()
+    if pos + m > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= m { break true }
+        if s.byte(pos + i) != needle.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_starts_with_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos + m > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= m { break true }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_contains_ci(hay: str, needle_lower: str) -> bool {
+    let n = hay.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        if ge_starts_with_at_ci(hay, i, needle_lower) { break true }
+        continue(i + 1)
+    }
+}
+
+pub fn ge_contains_word_ci(hay: str, needle_lower: str) -> bool {
+    let n = hay.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        if ge_starts_with_at_ci(hay, i, needle_lower) {
+            let left_ok = i == 0 || !is_word_byte(hay.byte(i - 1))
+            let right_ok = (i + m == n) || !is_word_byte(hay.byte(i + m))
+            if left_ok && right_ok {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn ge_contains_byte(s: str, target: u8) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if s.byte(i) == target { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_ascii_upper_alnum(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn ge_is_alnum_dash_under(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45 || b == 95
+}
+
+pub fn ge_count_run_upper_alnum(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ge_is_ascii_upper_alnum(s.byte(i)) { break i - start }
+        continue(i + 1)
+    }
+}
+
+pub fn ge_count_run_alnum_dash_under(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ge_is_alnum_dash_under(s.byte(i)) { break i - start }
+        continue(i + 1)
+    }
+}
+
+pub fn ge_is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+pub fn ge_is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 64 { break true }
+        if !ge_is_hex_byte(s.byte(i)) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_replace_dash_with_under(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 45 {
+            out.push_byte(95)
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ge_normalize_role(raw: str) -> str {
+    let t = ge_trim(raw)
+    if t.is_empty() {
+        return ""
+    }
+    ge_replace_dash_with_under(t)
+}
+
+pub fn ge_normalize_level_auth(raw: str) -> str {
+    let lo = ascii_lower(ge_trim(raw))
+    if lo == "l0" || lo == "level-0" || lo == "level_0" || lo == "level0" || lo == "level 0" || lo == "0" {
+        return "L0"
+    }
+    if lo == "l1" || lo == "level-1" || lo == "level_1" || lo == "level1" || lo == "level 1" || lo == "1" {
+        return "L1"
+    }
+    if lo == "l2" || lo == "level-2" || lo == "level_2" || lo == "level2" || lo == "level 2" || lo == "2" {
+        return "L2"
+    }
+    if lo == "l3" || lo == "level-3" || lo == "level_3" || lo == "level3" || lo == "level 3" || lo == "3" {
+        return "L3"
+    }
+    ""
+}
+
+pub fn ge_strip_win_device_prefix(p: str) -> str {
+    if p.len() >= 8 {
+        if ge_starts_with_at_ci(p, 0, "\\\\?\\unc\\") || ge_starts_with_at_ci(p, 0, "//?/unc/") {
+            let tail = ge_slice(p, 8, p.len())
+            return "//$tail"
+        }
+    }
+    if p.len() >= 4 {
+        if ge_starts_with_at_exact(p, 0, "\\\\?\\") || ge_starts_with_at_exact(p, 0, "//?/") {
+            return ge_slice(p, 4, p.len())
+        }
+    }
+    p.clone()
+}
+
+pub fn ge_strip_trailing_dots_spaces(seg: str) -> str {
+    let end: u64 = loop (j: u64 = seg.len()) {
+        if j == 0 { break 0 }
+        let b = seg.byte(j - 1)
+        if b == 46 || b == 32 {
+            continue(j - 1)
+        }
+        break j
+    }
+    ge_slice(seg, 0, end)
+}
+
+priv fn ge_is_drive_prefix_abs(s: str) -> bool {
+    s.len() >= 3 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 58 && (s.byte(2) == 47 || s.byte(2) == 92)
+}
+
+pub fn ge_split_slashes(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 47 || b == 92 {
+            if i > start {
+                parts.push(ge_slice(s, start, i))
+            }
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    if start < n {
+        parts.push(ge_slice(s, start, n))
+    }
+    parts
+}
+
+pub fn ge_normalize_path_lower(raw_path: str, cwd: str) -> str {
+    let stripped = ge_strip_win_device_prefix(ge_trim(raw_path))
+    if stripped.is_empty() {
+        return ""
+    }
+    let slash_out = std.bytes.Bytes.with_capacity(stripped.len())
+    loop (i: u64 = 0) {
+        if i >= stripped.len() { break }
+        let b = stripped.byte(i)
+        if b == 92 {
+            slash_out.push_byte(47)
+        } else {
+            slash_out.push_byte(ascii_lower_byte(b))
+        }
+        continue(i + 1)
+    }
+    let s0 = slash_out.to_str() ?? ""
+    let combined: str = if !cwd.is_empty() && is_drive_relative_path(s0) {
+        let cwd_clean = ge_strip_win_device_prefix(ge_trim(cwd))
+        let cb = std.bytes.Bytes.with_capacity(cwd_clean.len())
+        loop (j: u64 = 0) {
+            if j >= cwd_clean.len() { break }
+            let ch = cwd_clean.byte(j)
+            cb.push_byte(if ch == 92 { 47 } else { ascii_lower_byte(ch) })
+            continue(j + 1)
+        }
+        let cstr = cb.to_str() ?? ""
+        if cstr.len() >= 3 && cstr.byte(0) == s0.byte(0) && cstr.byte(1) == 58 && cstr.byte(2) == 47 {
+            let tail = ge_slice(s0, 2, s0.len())
+            if tail.is_empty() { cstr } else { "$cstr/$tail" }
+        } else {
+            s0
+        }
+    } else if !cwd.is_empty() && !is_abs_path(s0) && !s0.starts_with("/") {
+        let cwd_clean = ge_strip_win_device_prefix(ge_trim(cwd))
+        let cb = std.bytes.Bytes.with_capacity(cwd_clean.len())
+        loop (j: u64 = 0) {
+            if j >= cwd_clean.len() { break }
+            let ch = cwd_clean.byte(j)
+            cb.push_byte(if ch == 92 { 47 } else { ascii_lower_byte(ch) })
+            continue(j + 1)
+        }
+        let cstr = cb.to_str() ?? ""
+        "$cstr/$s0"
+    } else {
+        s0
+    }
+
+    let leading_slash = combined.starts_with("/")
+    let leading_unc = combined.starts_with("//")
+    let raw_segs = ge_split_slashes(combined)
+    let stack: Vec<str> = []
+    loop (idx: u64 = 0) {
+        if idx >= raw_segs.len() { break }
+        // Resolve dot segments before Win32 suffix cleanup can erase them.
+        let raw = ge_trim(raw_segs[idx])
+        if raw.is_empty() || raw == "." {
+            continue(idx + 1)
+        }
+        if raw == ".." {
+            if stack.is_empty() || stack[stack.len() - 1] == ".." {
+                if !leading_slash && !leading_unc {
+                    stack.push("..")
+                }
+            } else {
+                let last_idx = stack.len() - 1
+                let last_seg = stack[last_idx]
+                let is_drive = last_seg.len() == 2 && is_ascii_alpha(last_seg.byte(0)) && last_seg.byte(1) == 58
+                if !is_drive && !(leading_unc && stack.len() <= 2) {
+                    stack.truncate(last_idx)
+                }
+            }
+            continue(idx + 1)
+        }
+        let seg = ge_strip_trailing_dots_spaces(raw)
+        if !seg.is_empty() {
+            stack.push(move seg)
+        }
+        continue(idx + 1)
+    }
+    let out = std.bytes.Bytes.new()
+    if leading_unc {
+        out.push_str("//")
+    } else if leading_slash {
+        out.push_byte(47)
+    }
+    loop (k: u64 = 0) {
+        if k >= stack.len() { break }
+        if k > 0 {
+            out.push_byte(47)
+        }
+        out.push_str(stack[k])
+        continue(k + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ge_rel_to_cwd(norm_path: str, norm_cwd: str) -> str {
+    if norm_cwd.is_empty() {
+        return norm_path.clone()
+    }
+    let prefix = if norm_cwd.ends_with("/") {
+        norm_cwd.clone()
+    } else {
+        "$norm_cwd/"
+    }
+    if norm_path.starts_with(prefix) {
+        return ge_slice(norm_path, prefix.len(), norm_path.len())
+    }
+    norm_path.clone()
+}
+
+pub fn ge_path_basename(norm_path: str) -> str {
+    let n = norm_path.len()
+    let end: u64 = loop (j: u64 = n) {
+        if j == 0 { break 0 }
+        if norm_path.byte(j - 1) == 47 || norm_path.byte(j - 1) == 92 {
+            continue(j - 1)
+        }
+        break j
+    }
+    let start: u64 = loop (k: u64 = end) {
+        if k == 0 { break 0 }
+        if norm_path.byte(k - 1) == 47 || norm_path.byte(k - 1) == 92 {
+            break k
+        }
+        continue(k - 1)
+    }
+    ge_slice(norm_path, start, end)
+}
+
+pub fn ge_is_win32_reserved_name(seg_lower: str) -> bool {
+    let clean = ge_strip_trailing_dots_spaces(seg_lower)
+    if clean.is_empty() {
+        return false
+    }
+    let stem: str = loop (i: u64 = 0) {
+        if i >= clean.len() { break clean }
+        let b = clean.byte(i)
+        if b == 46 || b == 58 {
+            break ge_slice(clean, 0, i)
+        }
+        continue(i + 1)
+    }
+    let base = ge_strip_trailing_dots_spaces(stem)
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" {
+        return true
+    }
+    if base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) {
+        let d = base.byte(3)
+        if d >= 49 && d <= 57 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ge_find_args_object(root: std.SecureMap<str, std.json.Value>) -> Option<std.json.Value> {
+    if root.get_view_str("toolCall") is .Some(tc) {
+        if tc.is_object() {
+            if tc.get_view("args") is .Some(av) {
+                if av.is_object() {
+                    return .Some(av.to_owned())
+                }
+            }
+        }
+    }
+    let keys = ["tool_input", "input", "parameters", "args", "arguments"]
+    for k in keys {
+        if root.get_view_str(k) is .Some(v) {
+            if v.is_object() {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn ge_val_get_key_ci(obj: std.json.Value, key1: str, key2: str) -> Option<std.json.Value> {
+    if obj.get_view(key1) is .Some(v1) {
+        return .Some(v1.to_owned())
+    }
+    if !key2.is_empty() {
+        if obj.get_view(key2) is .Some(v2) {
+            return .Some(v2.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn ge_parse_u64_digits(s: str) -> Option<u64> {
+    let t = ge_trim(s)
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= t.len() { break .Some(acc) }
+        let b = t.byte(i)
+        if !is_ascii_digit(b) {
+            break .None
+        }
+        if acc > 1000000000000000 {
+            break .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        continue(i + 1)
+    }
+}
+
+pub fn ge_read_json_file_map(path: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Fs, std.sys.Random } {
+    if !fs_exists(path) {
+        return .None
+    }
+    if fs_read_text(path) is .Some(raw) {
+        return parse_json_opt(raw)
+    }
+    .None
+}
+
+pub fn ge_parse_json_value_opt(raw: str) -> Option<std.json.Value> {
+    try {
+        let no_bom = strip_utf8_bom(raw)
+        let cleaned = ge_trim(no_bom)
+        let v: std.json.Value = std.json.decode<std.json.Value>(cleaned)?
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// ============================================================================
+// 2. Exported: is_cos_exempt_op
+// ============================================================================
+
+priv fn ge_is_dangerous_cmdlet(base: str) -> bool {
+    base == "iex"
+        || base == "invoke-expression"
+        || base == "set-content"
+        || base == "add-content"
+        || base == "out-file"
+        || base == "new-item"
+        || base == "remove-item"
+        || base == "clear-content"
+        || base == "copy-item"
+        || base == "move-item"
+        || base == "rename-item"
+        || base == "set-item"
+        || base == "tee-object"
+}
+
+priv fn ge_is_protected_branch_ref(ref_raw: str) -> bool {
+    let r = ascii_lower(ge_trim(strip_shell_quotes(ref_raw)))
+    if r == "main" || r == "master" || r == "refs/heads/main" || r == "refs/heads/master" {
+        return true
+    }
+    if r.starts_with("+") {
+        let rest = ge_slice(r, 1, r.len())
+        if ge_is_protected_branch_ref(rest) {
+            return true
+        }
+    }
+    let colon_pos: u64 = loop (i: u64 = 0) {
+        if i >= r.len() { break r.len() }
+        if r.byte(i) == 58 { break i }
+        continue(i + 1)
+    }
+    if colon_pos < r.len() {
+        let dst = ge_slice(r, colon_pos + 1, r.len())
+        if dst == "main" || dst == "master" || dst == "refs/heads/main" || dst == "refs/heads/master" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_is_short_flag_with_f(tok: str) -> bool {
+    if tok.len() < 2 || tok.byte(0) != 45 || tok.byte(1) == 45 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= tok.len() { break false }
+        let b = tok.byte(i)
+        if b == 102 {
+            break true
+        }
+        if !is_ascii_alpha(b) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv struct GeGitPush {
+    pos_args: Vec<str>,
+    has_delete: bool,
+    has_mirror_or_prune: bool,
+    violation: Option<str>,
+}
+
+pub fn ge_parse_git_push(args: Vec<str>, start_idx: u64, cfg: SafetyConfig) -> GeGitPush {
+    let positional: Vec<str> = []
+    let repo = ""
+    let has_delete = false
+    let has_mirror_or_prune = false
+    let after_dd = false
+    let violation: Option<str> = loop (i: u64 = start_idx) {
+        if i >= args.len() { break .None }
+        let raw = ge_trim(strip_shell_quotes(args[i]))
+        let low = ascii_lower(raw)
+        if !after_dd && low == "--" {
+            after_dd = true
+            continue(i + 1)
+        }
+        if !after_dd && low.starts_with("-") {
+            if low == "--repo" || low == "--receive-pack" || low == "--exec" || raw == "-o" || low == "--push-option" {
+                if i + 1 >= args.len() { break .Some("missing value for $raw") }
+                if low == "--repo" {
+                    repo = ascii_lower(ge_trim(strip_shell_quotes(args[i + 1])))
+                    if repo.is_empty() { break .Some("empty --repo") }
+                }
+                continue(i + 2)
+            }
+            if low.starts_with("--repo=") {
+                repo = ascii_lower(ge_slice(raw, 7, raw.len()))
+                if repo.is_empty() { break .Some("empty --repo") }
+                continue(i + 1)
+            }
+            // --signed[=mode] has no separate required argument. An attached
+            // -o value is data, even when it contains the letter f.
+            if low == "--signed" || low.starts_with("--signed=") || raw.starts_with("-o") {
+                continue(i + 1)
+            }
+            if low == "--force" || low == "--force-with-lease" || low == "--force-if-includes"
+                || low.starts_with("--force-with-lease=") || low.starts_with("--force-if-includes=")
+                || low == "-f" || ge_is_short_flag_with_f(low)
+            {
+                // A disabled rail must not hide later flags or refspecs.
+                if cfg.block_force_push { break .Some("force push flag is forbidden ($raw)") }
+            }
+            if cfg.block_no_verify && low == "--no-verify" { break .Some("--no-verify is forbidden") }
+            if low == "--delete" || raw == "-d" { has_delete = true }
+            if low == "--mirror" || low == "--prune" || low == "--all" || low == "--tags" {
+                has_mirror_or_prune = true
+            }
+            continue(i + 1)
+        }
+        positional.push(move low)
+        continue(i + 1)
+    }
+    // Normalize --repo to the same remote slot as a positional repository.
+    if !repo.is_empty() {
+        let with_repo: Vec<str> = [repo]
+        for arg in positional {
+            with_repo.push(arg.clone())
+        }
+        return GeGitPush {
+            pos_args: with_repo,
+            has_delete: has_delete,
+            has_mirror_or_prune: has_mirror_or_prune,
+            violation: violation,
+        }
+    }
+    GeGitPush {
+        pos_args: positional,
+        has_delete: has_delete,
+        has_mirror_or_prune: has_mirror_or_prune,
+        violation: violation,
+    }
+}
+
+pub fn ge_check_git_push_safe(push: GeGitPush, cfg: SafetyConfig) -> Option<str> {
+    if push.violation is .Some(why) { return .Some(why.clone()) }
+    // With explicit refs, slot zero is the repository (including --repo).
+    // Retain the conservative check for a lone positional argument.
+    let first: u64 = if push.pos_args.len() > 1 { 1 } else { 0 }
+    loop (idx: u64 = first) {
+        if idx >= push.pos_args.len() { break .None }
+        let refspec = push.pos_args[idx]
+        if cfg.block_force_push && refspec.starts_with("+") {
+            break .Some("force refspec (+ref) is forbidden ($refspec)")
+        }
+        // Check the destination even when the source before ':' is empty.
+        if cfg.block_direct_main_push && ge_is_protected_branch_ref(refspec) {
+            break .Some("direct push to protected branch is forbidden ($refspec)")
+        }
+        continue(idx + 1)
+    }
+}
+
+priv fn ge_is_cos_release_ref(refspec: str) -> bool {
+    refspec.starts_with("v") || refspec.starts_with("refs/tags/v")
+        || refspec.starts_with("release/") || refspec.starts_with("chore/release-")
+}
+
+priv fn ge_is_tag_ref(refspec: str) -> bool {
+    let r = if refspec.starts_with(":") { ge_slice(refspec, 1, refspec.len()) } else { refspec.clone() }
+    r.starts_with("refs/tags/") || (r.starts_with("v") && r.len() >= 2 && is_ascii_digit(r.byte(1)))
+}
+
+priv fn ge_is_allowed_cos_git_push(args: Vec<str>, start_idx: u64) -> bool {
+    // The CoS exemption itself stays narrow regardless of the repository rails.
+    let cfg = default_safety_config()
+    let push = ge_parse_git_push(args, start_idx, cfg)
+    if push.has_mirror_or_prune { return false }
+    if ge_check_git_push_safe(push, cfg) is .Some(_) { return false }
+    let pos_args = push.pos_args
+    if pos_args.len() < 2 || pos_args[0] != "origin" { return false }
+    loop (idx: u64 = 1) {
+        if idx >= pos_args.len() { break true }
+        let refspec = pos_args[idx]
+        if refspec.is_empty() || refspec.starts_with(":") { break false }
+        if push.has_delete {
+            if ge_is_protected_branch_ref(refspec) || ge_is_tag_ref(refspec) { break false }
+            // Also reject refspec with ':' under --delete
+            if ge_contains_byte(refspec, 58) { break false }
+        } else {
+            if !ge_is_cos_release_ref(refspec) { break false }
+            // A release source cannot grant access to an unrelated destination.
+            loop (j: u64 = 0) {
+                if j >= refspec.len() { break }
+                if refspec.byte(j) == 58 {
+                    let dst = ge_slice(refspec, j + 1, refspec.len())
+                    if dst.is_empty() || !ge_is_cos_release_ref(dst) {
+                        return false
+                    }
+                }
+                continue(j + 1)
+            }
+        }
+        continue(idx + 1)
+    }
+}
+
+priv fn ge_is_cos_nav_or_read_cmd(base: str) -> bool {
+    base == "cd"
+        || base == "set-location"
+        || base == "pushd"
+        || base == "popd"
+        || base == "pwd"
+        || base == "ls"
+        || base == "dir"
+        || base == "get-childitem"
+        || base == "get-content"
+        || base == "get-item"
+        || base == "cat"
+        || base == "type"
+        || base == "test-path"
+        || base == "echo"
+        || base == "write-output"
+        || base == "write-host"
+        || base == "select-string"
+        || base == "select-object"
+        || base == "sort-object"
+        || base == "measure-object"
+        || base == "format-table"
+        || base == "format-list"
+        || base == "convertfrom-json"
+        || base == "convertto-json"
+        || base == "out-string"
+        || base == "rg"
+        || base == "head"
+        || base == "tail"
+        || base == "whoami"
+}
+
+priv fn ge_is_cos_fractalpus_sub(sub: str) -> bool {
+    sub == "upgrade" || sub == "board" || sub == "bus" || sub == "train"
+        || sub == "status" || sub == "doctor" || sub == "vitals" || sub == "metrics"
+        || sub == "version" || sub == "--version" || sub == "models" || sub == "config"
+        || sub == "gear" || sub == "release" || sub == "ship" || sub == "capabilities"
+        || sub == "fleet" || sub == "crosscheck" || sub == "watch" || sub == "top"
+        || sub == "peer-review" || sub == "rsi" || sub == "evolve" || sub == "smartscripts"
+        || sub == "script" || sub == "architect" || sub == "memory" || sub == "hands"
+        || sub == "borax"
+}
+
+pub fn ge_is_cos_segment_allowed(seg: str) -> bool {
+    let tk = tokenize_shell_segment(seg)
+    if !tk.ok || tk.tokens.is_empty() {
+        return false
+    }
+    let start = ge_skip_leading_env_and_call_op(tk.tokens)
+    if start >= tk.tokens.len() {
+        return false
+    }
+    // Check no token outside quotes is a dangerous cmdlet
+    loop (ti: u64 = 0) {
+        if ti >= tk.tokens.len() { break }
+        let b = cmd_basename(tk.tokens[ti])
+        if ge_is_dangerous_cmdlet(b) {
+            return false
+        }
+        continue(ti + 1)
+    }
+    let base = cmd_basename(tk.tokens[start])
+    if ge_is_cos_nav_or_read_cmd(base) {
+        return true
+    }
+    if base == "borax_stub_audit" || base == "anti_theater_guard" || base == "check_public_hygiene" {
+        return true
+    }
+    if base == "gh" {
+        if start + 2 >= tk.tokens.len() {
+            return false
+        }
+        let g1 = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        let g2 = ascii_lower(strip_shell_quotes(tk.tokens[start + 2]))
+        if g1 == "pr" {
+            return g2 == "merge" || g2 == "view" || g2 == "list" || g2 == "status" || g2 == "checks"
+        }
+        if g1 == "issue" {
+            return g2 == "view" || g2 == "list" || g2 == "status" || g2 == "create"
+                || g2 == "close" || g2 == "edit" || g2 == "comment"
+        }
+        if g1 == "run" {
+            return g2 == "list" || g2 == "view"
+        }
+        if g1 == "release" {
+            return g2 == "list" || g2 == "view" || g2 == "create" || g2 == "upload"
+        }
+        return false
+    }
+    if base == "git" {
+        let gi = ge_git_subcommand_index(tk.tokens, start)
+        if gi >= tk.tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
+        if sub == "tag" {
+            return true
+        }
+        if sub == "pull" {
+            let has_ff = false
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                if ascii_lower(strip_shell_quotes(tk.tokens[k])) == "--ff-only" {
+                    has_ff = true
+                }
+                continue(k + 1)
+            }
+            return has_ff
+        }
+        if sub == "push" {
+            return ge_is_allowed_cos_git_push(tk.tokens, gi + 1)
+        }
+        if sub == "worktree" {
+            if gi + 1 >= tk.tokens.len() {
+                return false
+            }
+            let wsub = ascii_lower(strip_shell_quotes(tk.tokens[gi + 1]))
+            return wsub == "remove" || wsub == "prune" || wsub == "list"
+        }
+        if sub == "diff" {
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                let dt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if dt == "--output" || dt.starts_with("--output=") {
+                    return false
+                }
+                continue(k + 1)
+            }
+            return true
+        }
+        if sub == "branch" {
+            let is_del = false
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                let bt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if bt == "-d" || bt == "--delete" {
+                    is_del = true
+                } else if is_del && (bt == "main" || bt == "master") {
+                    return false
+                }
+                continue(k + 1)
+            }
+            return true
+        }
+        return sub == "status" || sub == "log" || sub == "show" || sub == "rev-parse"
+            || sub == "fetch" || sub == "remote"
+    }
+    if base == "fractalpus" {
+        if start + 1 >= tk.tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        if !ge_is_cos_fractalpus_sub(sub) {
+            return false
+        }
+        if sub == "doctor" {
+            loop (k: u64 = start + 2) {
+                if k >= tk.tokens.len() { break }
+                let dt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if dt == "--fix" || dt == "--repair" || dt == "--apply" || dt == "--write" || dt == "-f" {
+                    return false
+                }
+                continue(k + 1)
+            }
+        }
+        return true
+    }
+    false
+}

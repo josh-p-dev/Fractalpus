@@ -1,0 +1,674 @@
+namespace fractalpus.mcp
+
+// Federation consent state machine, registry/publish isolation, path canonicalization,
+// secret redaction, synchronized ledger append, unsupported actions, and capsule SHA-256
+// verification tests (sections 15-16, 19-20, 22-24).
+
+// =========================================================================
+// 15. Federation consent state machine and redaction
+// =========================================================================
+
+test "mcp federation consent state machine and secret/capture redaction" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-fed-repo"
+            seed_mcp_repo(root)?
+
+            assert consent_state_label(load_consent_state(root)) == "unasked"
+            let (st_err, st_unasked) = call_tool_json(root, 40, "federation_status", "{\"action\":\"status\"}")
+            assert !st_err
+            assert st_unasked.contains("unasked")
+            assert st_unasked.contains("auto_consent_prompt")
+
+            let (pu_err, prev_unasked) = call_tool_json(
+                root,
+                41,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}",
+            )
+            assert !pu_err
+            assert prev_unasked.contains("consent_unasked")
+            assert strip_spaces(prev_unasked).contains("\"allowed\":false")
+
+            let (dec_err, _) = call_tool_json(root, 42, "federation_status", "{\"action\":\"decline\"}")
+            assert !dec_err
+            assert consent_state_label(load_consent_state(root)) == "declined"
+
+            let (pd_err, prev_declined) = call_tool_json(
+                root,
+                43,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}",
+            )
+            assert !pd_err
+            assert prev_declined.contains("consent_declined")
+            assert strip_spaces(prev_declined).contains("\"allowed\":false")
+
+            let (gr_err, _) = call_tool_json(
+                root,
+                44,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_err
+            assert consent_state_label(load_consent_state(root)) == "granted"
+
+            let (pb_err, prev_beta) = call_tool_json(
+                root,
+                45,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-beta\",\"content\":\"hello\"}",
+            )
+            assert !pb_err
+            assert prev_beta.contains("peer_out_of_scope")
+            assert strip_spaces(prev_beta).contains("\"allowed\":false")
+
+            let (pc_err, prev_cap) = call_tool_json(
+                root,
+                46,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/captures/snap.cul-capture.png\"}",
+            )
+            assert !pc_err
+            assert strip_spaces(prev_cap).contains("\"allowed\":false")
+            assert strip_spaces(prev_cap).contains("\"source_blocked\":true")
+
+            let (pe_err, prev_env) = call_tool_json(
+                root,
+                47,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".env\"}",
+            )
+            assert !pe_err
+            assert strip_spaces(prev_env).contains("\"allowed\":false")
+            assert strip_spaces(prev_env).contains("\"source_blocked\":true")
+
+            // Build synthetic secrets dynamically so no inline secret literals appear in source
+            let p_sk = "sk-"
+            let p_ghp = "ghp_"
+            let p_aiza = "AIza"
+            let p_akia = "AKIA"
+            let p_bearer = "Bearer "
+            let p_apikey = "api_key="
+            let p_pwd = "password="
+            let p_pem = "-----BEGIN "
+            let p_pem_end = "-----END "
+            let raw_secret = "${p_sk}test1234567890abcdef ${p_ghp}test1234567890abcdef ${p_aiza}Test1234567890 ${p_akia}1234567890ABCDEF ${p_bearer}mysecret ${p_apikey}abc123 ${p_pwd}hunter2 ${p_pem}RSA PRIVATE KEY-----\nMIIE\n${p_pem_end}RSA PRIVATE KEY----- .ops/captures/shot.png"
+
+            let (redacted, count) = redact_sensitive_text(raw_secret)
+            assert count >= 6u64
+            assert redacted.contains("[REDACTED]")
+            assert !redacted.contains("test1234567890abcdef")
+            assert !redacted.contains("Test1234567890")
+            assert !redacted.contains("1234567890ABCDEF")
+            assert !redacted.contains("mysecret")
+            assert !redacted.contains("hunter2")
+            assert !redacted.contains("PRIVATE KEY")
+            assert !redacted.contains(".ops/captures/")
+
+            let (ok_err, prev_ok) = call_tool_json(
+                root,
+                48,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello ${p_sk}test1234567890abcdef safe\"}",
+            )
+            assert !ok_err
+            assert strip_spaces(prev_ok).contains("\"allowed\":true")
+            assert prev_ok.contains("[REDACTED]")
+            assert !prev_ok.contains("test1234567890abcdef")
+        }
+    }
+}
+
+// =========================================================================
+// 16. federation_registry and federation_publish consent isolation
+// =========================================================================
+
+test "mcp registry preserves tokenizer nodes while redacting credential fields" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-registry-tokenizer"
+            seed_mcp_repo(root)?
+            std.sys.write_text(
+                std.path.join(root, ".ops/federation_mesh.json"),
+                "{\"repos\":{\"tokenizer\":{\"repo_id\":\"tokenizer\",\"accessToken\":\"private-value\",\"description\":\"tokenizer=local API_TOKEN=hidden-value\"}}}",
+            )?
+            let (ge, _) = call_tool_json(root, 751, "federation_status", "{\"action\":\"grant\",\"peers\":[\"tokenizer\"],\"allow_read\":true,\"allow_publish\":false}")
+            assert !ge
+            let (err, body) = call_tool_json(root, 752, "federation_registry", "{}")
+            assert !err
+            assert !body.contains("private-value")
+            assert !body.contains("hidden-value")
+            let reg = match parse_json_obj_opt(body) { .Some(m) => m, .None => { assert false; return } }
+            match reg.get_view_str("repos") {
+                .Some(repos) => match repos.get_view("tokenizer") {
+                    .Some(node) => {
+                        assert val_get_str(node, "repo_id", "") == "tokenizer"
+                        assert val_get_str(node, "accessToken", "") == "[REDACTED]"
+                        assert val_get_str(node, "description", "") == "tokenizer=local API_TOKEN=[REDACTED]"
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+            match reg.get_view_str("peers") {
+                .Some(peers) => match peers.at_view(0u64) {
+                    .Some(node) => assert val_get_str(node, "repo_id", "") == "tokenizer",
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "mcp brain only credits an inspection with the requested state present" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let root = "/mcp-brain-empty"
+            std.sys.Fs.make_dir_all(std.path.join(root, ".ops"))?
+            let profile = std.json.decode_secure_map<std.json.Value>("{\"action\":\"profile\"}")?
+            let autophagy = std.json.decode_secure_map<std.json.Value>("{\"action\":\"autophagy\"}")?
+            let empty_profile = tool_octopus_brain(root, profile)
+            let empty_autophagy = tool_octopus_brain(root, autophagy)
+            assert empty_profile.ok && !empty_profile.effective
+            assert empty_autophagy.ok && !empty_autophagy.effective
+            std.sys.write_text(std.path.join(root, ".ops/cognitive_profile.json"), "{\"mode\":\"balanced\"}")?
+            assert tool_octopus_brain(root, profile).effective
+            assert !tool_octopus_brain(root, autophagy).effective
+            std.sys.write_text(std.path.join(root, ".ops/autophagy_state.json"), "{\"enabled\":false}")?
+            assert tool_octopus_brain(root, autophagy).effective
+        }
+    }
+}
+
+test "mcp federation_registry and federation_publish consent isolation" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-fed-isolation"
+            seed_mcp_repo(root)?
+
+            // Unasked: registry and publish fail closed without leaking registry contents
+            let (ru_err, ru_text) = call_tool_json(root, 70, "federation_registry", "{}")
+            assert ru_err
+            assert ru_text.contains("federation_consent_required")
+            assert !ru_text.contains("FED_REG_SECRET_MARKER")
+
+            let (pu_err, pu_text) = call_tool_json(root, 71, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert pu_err
+            assert pu_text.contains("consent_unasked")
+
+            // Declined: registry and publish fail closed without leaking registry contents
+            let (dec_err, _) = call_tool_json(root, 72, "federation_status", "{\"action\":\"decline\"}")
+            assert !dec_err
+
+            let (rd_err, rd_text) = call_tool_json(root, 73, "federation_registry", "{}")
+            assert rd_err
+            assert rd_text.contains("federation_consent_required")
+            assert !rd_text.contains("FED_REG_SECRET_MARKER")
+
+            let (pd_err, pd_text) = call_tool_json(root, 74, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert pd_err
+            assert pd_text.contains("consent_declined")
+
+            // Granted with allow_read: false -> registry fails closed without leaking registry contents
+            let (gr_no_err, _) = call_tool_json(
+                root,
+                740,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":false,\"allow_publish\":false}",
+            )
+            assert !gr_no_err
+
+            let (r_no_err, r_no_text) = call_tool_json(root, 741, "federation_registry", "{}")
+            assert r_no_err
+            assert r_no_text.contains("read_not_allowed")
+            assert !r_no_text.contains("FED_REG_SECRET_MARKER")
+
+            // Grant read-only (allow_publish: false)
+            let (gr_ro_err, _) = call_tool_json(
+                root,
+                75,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":false}",
+            )
+            assert !gr_ro_err
+
+            let (rg_err, rg_text) = call_tool_json(root, 76, "federation_registry", "{}")
+            assert !rg_err
+            assert rg_text.contains("granted")
+            assert rg_text.contains("FED_REG_SECRET_MARKER")
+            let registry = match parse_json_obj_opt(rg_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_bool(registry, "registry_present", false)
+            let repos = match registry.get_view_str("repos") { .Some(v) => v, .None => { assert false; return } }
+            let node = match repos.get_view("peer-alpha") { .Some(v) => v, .None => { assert false; return } }
+            assert val_get_str(node, "repo_root", "") == "remote://peer-alpha/FED_REG_SECRET_MARKER"
+            assert val_get_str(node, "repo_id", "") == "peer-alpha"
+            let peers = match registry.get_view_str("peers") { .Some(v) => v, .None => { assert false; return } }
+            assert peers.is_array() && peers.len() == 1u64
+            let peer = match peers.at_view(0u64) { .Some(v) => v, .None => { assert false; return } }
+            assert val_get_str(peer, "repo_id", "") == "peer-alpha"
+
+            let (p_no_err, p_no_text) = call_tool_json(root, 77, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert p_no_err
+            assert p_no_text.contains("publish_not_allowed")
+
+            // Grant with allow_publish: true scoped to peer-alpha
+            let (gr_rw_err, _) = call_tool_json(
+                root,
+                78,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_rw_err
+
+            let (p_oos_err, p_oos_text) = call_tool_json(root, 79, "federation_publish", "{\"peer\":\"peer-beta\",\"content\":\"hello\"}")
+            assert p_oos_err
+            assert p_oos_text.contains("peer_out_of_scope")
+
+            let (p_forb_err, _) = call_tool_json(root, 80, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hi\",\"source_path\":\".env\"}")
+            assert p_forb_err
+
+            let (p_trav_err, _) = call_tool_json(root, 81, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hi\",\"source_path\":\"../etc/passwd\"}")
+            assert p_trav_err
+
+            let p_sk = "sk-"
+            let (p_ok_err, p_ok_text) = call_tool_json(
+                root,
+                82,
+                "federation_publish",
+                "{\"peer\":\"peer-alpha\",\"content\":\"note ${p_sk}test1234567890abcdef\"}",
+            )
+            assert !p_ok_err
+            assert strip_spaces(p_ok_text).contains("\"allowed\":true")
+            assert p_ok_text.contains("[REDACTED]")
+            assert !p_ok_text.contains("test1234567890abcdef")
+        }
+    }
+}
+
+// =========================================================================
+// 19. Path canonicalization bypass regressions (.ops/./captures, .ops//captures)
+// =========================================================================
+
+test "mcp path canonicalization bypass regressions" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-canon-repo"
+            seed_mcp_repo(root)?
+
+            let trace_path = std.path.join(std.path.join(std.path.join(root, ".ops"), "captures"), "trace.json")
+            std.sys.write_text(trace_path, "{\"marker\":\"CAPTURE_TRACE_MARKER_DO_NOT_LEAK\"}")?
+
+            assert is_forbidden_capture_or_secret_path(".ops/./captures/trace.json")
+            assert is_forbidden_capture_or_secret_path(".ops//captures/trace.json")
+            assert is_forbidden_capture_or_secret_path(".ops/./captures")
+            assert is_forbidden_capture_or_secret_path(".ops//captures")
+
+            match validate_safe_repo_path(root, ".ops/./captures") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".ops//captures") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+
+            let mem_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"CAPTURE_TRACE_MARKER\",\"ops_dir\":\".ops/./captures\"}}}",
+            ))
+            assert strip_spaces(mem_dot).contains("\"isError\":true")
+            assert !mem_dot.contains("CAPTURE_TRACE_MARKER_DO_NOT_LEAK")
+
+            let mem_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"CAPTURE_TRACE_MARKER\",\"ops_dir\":\".ops//captures\"}}}",
+            ))
+            assert strip_spaces(mem_dbl).contains("\"isError\":true")
+            assert !mem_dbl.contains("CAPTURE_TRACE_MARKER_DO_NOT_LEAK")
+
+            let arch_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\".ops/./captures\"}}}",
+            ))
+            assert strip_spaces(arch_dot).contains("\"isError\":true")
+
+            let arch_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\".ops//captures\"}}}",
+            ))
+            assert strip_spaces(arch_dbl).contains("\"isError\":true")
+
+            let _gr = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}}}",
+            ))
+
+            let prev_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/./captures/trace.json\"}}}",
+            ))
+            let prev_dot_c = strip_spaces(prev_dot)
+            assert prev_dot_c.contains("\\\"allowed\\\":false")
+            assert prev_dot_c.contains("\\\"source_blocked\\\":true")
+
+            let prev_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops//captures/trace.json\"}}}",
+            ))
+            let prev_dbl_c = strip_spaces(prev_dbl)
+            assert prev_dbl_c.contains("\\\"allowed\\\":false")
+            assert prev_dbl_c.contains("\\\"source_blocked\\\":true")
+
+            let (red_dot, cnt_dot) = redact_sensitive_text(".ops/./captures/trace.json")
+            assert cnt_dot >= 1u64
+            assert red_dot.contains("[REDACTED]")
+            assert !red_dot.contains("captures")
+
+            let (red_dbl, cnt_dbl) = redact_sensitive_text(".ops//captures/trace.json")
+            assert cnt_dbl >= 1u64
+            assert red_dbl.contains("[REDACTED]")
+            assert !red_dbl.contains("captures")
+        }
+    }
+}
+
+// =========================================================================
+// 20. Secret redaction bypass regressions (JSON-quoted, escaped, lowercase PEM)
+// =========================================================================
+
+test "mcp secret redaction bypass regressions" {
+    provide { std.sys.Host } {
+        let k_api = "api_key"
+        let v_api = "supersecretval123"
+        let k_tok = "token"
+        let v_tok = "tokval999"
+        let k_sec = "secret"
+        let v_sec = "secval888"
+        let k_pw = "password"
+        let v_pw = "pwval777"
+
+        let j_api = "{\"${k_api}\": \"${v_api}\"}"
+        let (r_api, c_api) = redact_sensitive_text(j_api)
+        assert c_api == 1u64
+        assert r_api.contains("[REDACTED]")
+        assert !r_api.contains(v_api)
+
+        let j_tok = "{\"${k_tok}\": \"${v_tok}\"}"
+        let (r_tok, c_tok) = redact_sensitive_text(j_tok)
+        assert c_tok == 1u64
+        assert r_tok.contains("[REDACTED]")
+        assert !r_tok.contains(v_tok)
+
+        let j_sec = "{\"${k_sec}\": \"${v_sec}\"}"
+        let (r_sec, c_sec) = redact_sensitive_text(j_sec)
+        assert c_sec == 1u64
+        assert r_sec.contains("[REDACTED]")
+        assert !r_sec.contains(v_sec)
+
+        let j_pw = "{\"${k_pw}\": \"${v_pw}\"}"
+        let (r_pw, c_pw) = redact_sensitive_text(j_pw)
+        assert c_pw == 1u64
+        assert r_pw.contains("[REDACTED]")
+        assert !r_pw.contains(v_pw)
+
+        let j_esc = "\\\"${k_api}\\\": \\\"${v_api}\\\""
+        let (r_esc, c_esc) = redact_sensitive_text(j_esc)
+        assert c_esc == 1u64
+        assert r_esc.contains("[REDACTED]")
+        assert !r_esc.contains(v_api)
+
+        let p_beg = "-----begin ec "
+        let p_mid = "private key-----"
+        let p_end = "-----end ec "
+        let v_ec = "MHcCAQEE"
+        let pem_lo = "${p_beg}${p_mid}\n${v_ec}\n${p_end}${p_mid}"
+        let (r_pem, c_pem) = redact_sensitive_text(pem_lo)
+        assert c_pem == 1u64
+        assert r_pem.contains("[REDACTED]")
+        assert !r_pem.contains(v_ec)
+        assert !r_pem.contains("private key")
+    }
+}
+
+
+// =========================================================================
+// 22. P1-2: Synchronized ledger append & honest persistence failure surfacing
+// =========================================================================
+
+test "mcp p1-2 ledger synchronized append preserves entries and surfaces persistence failures" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-ledger"
+            seed_mcp_repo(root)?
+
+            // Pre-seed a ledger line without trailing newline to verify clean separator handling
+            let ledger_path = std.path.join(std.path.join(root, ".ops"), "capability_ledger.jsonl")
+            std.sys.write_text(
+                ledger_path,
+                "{\"schema_version\":\"1.0\",\"ts_epoch_ms\":1,\"kind\":\"mcp_tool\",\"organ\":\"seed\",\"invoked\":true,\"effective\":true,\"latency_ms\":0}",
+            )?
+
+            for i in 0u64..4u64 {
+                let (e, _) = call_tool_json(root, 200 + i.to_i64(), "fractalpus_status", "{}")
+                assert !e
+            }
+            let lines = ledger_lines_for(root)
+            assert lines.len() == 9u64
+
+            // Force a persistence failure by placing a directory at capability_ledger.jsonl
+            let broken_root = "/mcp-p1-ledger-broken"
+            seed_mcp_repo(broken_root)?
+            let broken_ledger_dir = std.path.join(std.path.join(broken_root, ".ops"), "capability_ledger.jsonl")
+            std.sys.Fs.make_dir_all(broken_ledger_dir)?
+
+            let (fail_err, fail_text) = call_tool_json(broken_root, 210, "fractalpus_status", "{}")
+            assert fail_err
+            let fail_obj = match parse_json_obj_opt(fail_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(fail_obj, "ok", true)
+            assert !secure_get_bool(fail_obj, "ledger_persisted", true)
+            assert secure_get_str(fail_obj, "error", "") == "ledger_persistence_failed"
+            assert !secure_get_str(fail_obj, "ledger_error", "").is_empty()
+        }
+    }
+}
+
+// =========================================================================
+// 23. P1-3: Unsupported actions fail honestly & never credit ledger effective
+// =========================================================================
+
+test "mcp p1-3 unsupported actions return explicit unsupported status and effective=false" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-unsupported"
+            seed_mcp_repo(root)?
+
+            let brain_unsup: Vec<str> = ["cycle", "rollback", "approve_tier_b"]
+            for i in 0u64..brain_unsup.len() {
+                let act = brain_unsup[i].clone()
+                let (err, text) = call_tool_json(root, 300 + i.to_i64(), "octopus_brain", "{\"action\":\"${act}\"}")
+                assert err
+                let obj = match parse_json_obj_opt(text) {
+                    .Some(m) => m,
+                    .None => { assert false; return },
+                }
+                assert !secure_get_bool(obj, "ok", true)
+                assert secure_get_str(obj, "status", "") == "unsupported"
+                assert !secure_get_bool(obj, "executed", true)
+            }
+
+            let mesh_unsup: Vec<str> = ["wire_dispatch", "live_probes", "arena_eval", "polyglot_onboard"]
+            for i in 0u64..mesh_unsup.len() {
+                let act = mesh_unsup[i].clone()
+                let (err, text) = call_tool_json(root, 310 + i.to_i64(), "octopus_mesh", "{\"action\":\"${act}\"}")
+                assert err
+                let obj = match parse_json_obj_opt(text) {
+                    .Some(m) => m,
+                    .None => { assert false; return },
+                }
+                assert !secure_get_bool(obj, "ok", true)
+                assert secure_get_str(obj, "status", "") == "unsupported"
+                assert !secure_get_bool(obj, "executed", true)
+            }
+
+            // Every single one of those 7 calls MUST be recorded as status="invoked" only (zero "effective" rows)
+            let lines = ledger_lines_for(root)
+            assert lines.len() == 7u64
+            for i in 0u64..7u64 {
+                let rec = match parse_json_obj_opt(lines[i]) {
+                    .Some(m) => m,
+                    .None => { assert false; return },
+                }
+                assert secure_get_str(rec, "status", "") == "invoked"
+                assert secure_get_str(rec, "state", "") == "invoked"
+                assert secure_get_str(rec, "event_type", "") == "invoked"
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 24. P1-4: Real ProofCarryingCapsule SHA-256 producer-to-verifier round trip
+// =========================================================================
+
+test "mcp p1-4 verify_capsule enforces proof_carrying_capsule.v1 SHA-256 integrity fail-closed" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p1-capsule"
+            seed_mcp_repo(root)?
+
+            // {"schema":"bogus"} with omitted content MUST fail verification
+            let (b_err, b_text) = call_tool_json(
+                root,
+                401,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"schema\":\"bogus\"}",
+            )
+            assert b_err
+            let b_obj = match parse_json_obj_opt(b_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert !secure_get_bool(b_obj, "verified", true)
+            assert !secure_get_bool(b_obj, "schema_ok", true)
+            assert !secure_get_bool(b_obj, "content_ok", true)
+
+            // Arbitrary capsule.v1 without digest MUST fail verification (no fake allowlist!)
+            let (fake_err, fake_text) = call_tool_json(
+                root,
+                402,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"schema\":\"capsule.v1\",\"content\":\"valid payload\"}",
+            )
+            assert fake_err
+            let fake_obj = match parse_json_obj_opt(fake_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert !secure_get_bool(fake_obj, "verified", true)
+            assert !secure_get_bool(fake_obj, "schema_ok", true)
+            assert !secure_get_bool(fake_obj, "digest_valid", true)
+
+            // Real producer-to-verifier round trip: federation_publish -> verify_capsule
+            let (gr_err, _) = call_tool_json(
+                root,
+                403,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_err
+            let (pub_err, pub_text) = call_tool_json(
+                root,
+                404,
+                "federation_publish",
+                "{\"peer\":\"peer-alpha\",\"content\":\"verified federation summary\"}",
+            )
+            assert !pub_err
+            let pub_obj = match parse_json_obj_opt(pub_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            let cap_buf = std.bytes.Bytes.new()
+            match pub_obj.get_view_str("capsule") {
+                .Some(cv) => encode_json_val_into(mut cap_buf, cv),
+                .None => assert false,
+            }
+            let cap_json = cap_buf.to_str() ?? "{}"
+            assert cap_json.contains("proof_carrying_capsule.v1")
+            assert cap_json.contains("sha256:")
+
+            // Authentic capsule verifies cleanly
+            let (ok_err, ok_text) = call_tool_json(
+                root,
+                405,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"capsule\":${cap_json}}",
+            )
+            assert !ok_err
+            let ok_obj = match parse_json_obj_opt(ok_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert secure_get_bool(ok_obj, "verified", false)
+            assert secure_get_bool(ok_obj, "schema_ok", false)
+            assert secure_get_bool(ok_obj, "content_sha256_valid", false)
+            assert secure_get_bool(ok_obj, "digest_valid", false)
+
+            // Tampered content (1 word changed) MUST fail closed
+            let tampered_content = cap_json.replace("verified federation summary", "tampered federation summary")
+            let (tc_err, tc_text) = call_tool_json(
+                root,
+                406,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"capsule\":${tampered_content}}",
+            )
+            assert tc_err
+            let tc_obj = match parse_json_obj_opt(tc_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert !secure_get_bool(tc_obj, "verified", true)
+            assert !secure_get_bool(tc_obj, "content_sha256_valid", true)
+            assert !secure_get_bool(tc_obj, "digest_valid", true)
+
+            // Tampered peer MUST fail closed
+            let tampered_peer = cap_json.replace("peer-alpha", "peer-evil")
+            let (tp_err, tp_text) = call_tool_json(
+                root,
+                407,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"capsule\":${tampered_peer}}",
+            )
+            assert tp_err
+            let tp_obj = match parse_json_obj_opt(tp_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert !secure_get_bool(tp_obj, "verified", true)
+            assert !secure_get_bool(tp_obj, "digest_valid", true)
+
+            // Mismatched expected_capsule_id MUST fail closed
+            let wrong_id = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            let (wi_err, wi_text) = call_tool_json(
+                root,
+                408,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"capsule\":${cap_json},\"expected_capsule_id\":\"${wrong_id}\"}",
+            )
+            assert wi_err
+            let wi_obj = match parse_json_obj_opt(wi_text) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert !secure_get_bool(wi_obj, "verified", true)
+            assert !secure_get_bool(wi_obj, "digest_valid", true)
+        }
+    }
+}

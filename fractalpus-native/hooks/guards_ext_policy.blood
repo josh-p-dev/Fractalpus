@@ -1,0 +1,781 @@
+namespace fractalpus_hooks
+
+// Guard 3 (Contract Lock: CID locks, SHA-256 manifests, unlock tokens) and Guard 5 (SmartScript ad-hoc guard).
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+// ============================================================================
+// 4. Guard 3: Contract Lock (CID Locks + SHA-256 Manifest + Unlock Tokens)
+// ============================================================================
+
+priv fn ge_lock_owner_from_val(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(sv) {
+        return ge_trim(sv.to_owned())
+    }
+    if v.is_object() {
+        let keys = ["owner", "owner_cid", "conversation_id", "slot"]
+        for k in keys {
+            let s = ge_trim(val_get_str(v, k))
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn ge_lock_path_matches(lock_key: str, norm_target: str, norm_cwd: str) -> bool {
+    let lk_norm = ge_normalize_path_lower(lock_key, norm_cwd)
+    if lk_norm.is_empty() {
+        return false
+    }
+    if lk_norm == norm_target {
+        return true
+    }
+    let rel_target = ge_rel_to_cwd(norm_target, norm_cwd)
+    let rel_lk = ge_rel_to_cwd(lk_norm, norm_cwd)
+    rel_target == rel_lk || lk_norm == rel_target
+}
+
+priv fn ge_check_cid_lock_entry(
+    lock_key: str,
+    owner_cid: str,
+    norm_target: str,
+    norm_cwd: str,
+    caller_cid: str,
+    caller_sid: str,
+) -> Option<PolicyDecision> {
+    if owner_cid.is_empty() {
+        return .None
+    }
+    if !ge_lock_path_matches(lock_key, norm_target, norm_cwd) {
+        return .None
+    }
+    if (!caller_cid.is_empty() && owner_cid == caller_cid)
+        || (!caller_sid.is_empty() && owner_cid == caller_sid)
+    {
+        return .None
+    }
+    .Some(deny_decision(
+        "contract_lock_cid",
+        "[CONTRACT-LOCK] Path '$norm_target' is locked by owner CID '$owner_cid'.",
+    ))
+}
+
+priv fn ge_check_contract_locks_json(event: HookEvent, norm_cwd: str) -> Option<PolicyDecision> needs { std.sys.Fs } {
+    if event.cwd.is_empty() {
+        return .None
+    }
+    let lock_file = join_path(event.cwd, ".ops/contract_locks.json")
+    if !fs_exists(lock_file) {
+        return .None
+    }
+    let raw_opt = fs_read_text(lock_file)
+    let .Some(raw) = raw_opt else {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] Corrupt or unreadable .ops/contract_locks.json (fail-closed).",
+        ))
+    }
+    let val_opt = ge_parse_json_value_opt(raw)
+    let .Some(root_val) = val_opt else {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] Invalid JSON in .ops/contract_locks.json (fail-closed).",
+        ))
+    }
+    if !root_val.is_object() && !root_val.is_array() {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] .ops/contract_locks.json must be an object or array (fail-closed).",
+        ))
+    }
+    for fp in event.file_paths {
+        let norm_t = ge_normalize_path_lower(fp, event.cwd)
+        if norm_t.is_empty() {
+            continue
+        }
+        if root_val.is_array() {
+            loop (j: u64 = 0) {
+                if j >= root_val.len() { break }
+                if root_val.at_view(j) is .Some(item) {
+                    if item.is_object() {
+                        let lpath = val_get_str(item, "path")
+                        let owner = ge_lock_owner_from_val(item)
+                        if ge_check_cid_lock_entry(lpath, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                            return .Some(dec)
+                        }
+                    }
+                }
+                continue(j + 1)
+            }
+        } else {
+            match root_val {
+                .Object { keys, values } => {
+                    loop (i: u64 = 0) {
+                        if i >= keys.len() { break }
+                        let k = keys.get(i)
+                        let v = values.get(i)
+                        if k == "locks" && v.is_array() {
+                            loop (j: u64 = 0) {
+                                if j >= v.len() { break }
+                                if v.at_view(j) is .Some(item) {
+                                    if item.is_object() {
+                                        let lpath = val_get_str(item, "path")
+                                        let owner = ge_lock_owner_from_val(item)
+                                        if ge_check_cid_lock_entry(lpath, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                                            return .Some(dec)
+                                        }
+                                    }
+                                }
+                                continue(j + 1)
+                            }
+                        } else {
+                            let owner = ge_lock_owner_from_val(v)
+                            if ge_check_cid_lock_entry(k, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                                return .Some(dec)
+                            }
+                        }
+                        continue(i + 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn ge_manifest_pins_target(manifest_path: str, manifest_dir: str, norm_target: str, norm_cwd: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(manifest_path) {
+        return false
+    }
+    let .Some(raw) = fs_read_text(manifest_path) else {
+        return false
+    }
+    let lines = raw.lines()
+    for line in lines {
+        let t = ge_trim(line)
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        if t.len() < 66 {
+            continue
+        }
+        let hex = ge_slice(t, 0, 64)
+        if !ge_is_hex64(hex) {
+            continue
+        }
+        let sep = t.byte(64)
+        if sep != 32 && sep != 9 {
+            continue
+        }
+        let p_start: u64 = loop (k: u64 = 64) {
+            if k >= t.len() { break k }
+            let b = t.byte(k)
+            if b == 32 || b == 9 {
+                continue(k + 1)
+            }
+            break k
+        }
+        let entry_start: u64 = if p_start < t.len() && t.byte(p_start) == 42 {
+            p_start + 1
+        } else {
+            p_start
+        }
+        let entry = ge_trim(ge_slice(t, entry_start, t.len()))
+        if entry.is_empty() {
+            continue
+        }
+        let entry_norm = ge_normalize_path_lower(entry, manifest_dir)
+        let entry_rel = ge_rel_to_cwd(entry_norm, norm_cwd)
+        let target_rel = ge_rel_to_cwd(norm_target, norm_cwd)
+        if entry_norm == norm_target || entry_rel == target_rel || ascii_lower(entry) == target_rel {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_is_tz_aware_rfc3339(s: str) -> bool {
+    let t = ge_trim(s)
+    if t.len() < 20 {
+        return false
+    }
+    let last = t.byte(t.len() - 1)
+    if last == 90 || last == 122 {
+        return true
+    }
+    if t.len() >= 25 {
+        let sign = t.byte(t.len() - 6)
+        let colon = t.byte(t.len() - 3)
+        if (sign == 43 || sign == 45) && colon == 58 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_unlock_token_matches(
+    tok: std.json.Value,
+    norm_target: str,
+    norm_cwd: str,
+    now_ts: std.time.Timestamp,
+) -> bool {
+    if !tok.is_object() {
+        return false
+    }
+    // 1. Target match
+    let target_ok = false
+    let target_keys = ["path", "target", "file", "contract_path"]
+    for tk in target_keys {
+        let tv = ge_trim(val_get_str(tok, tk))
+        if tv == "*" {
+            target_ok = true
+            break
+        }
+        if !tv.is_empty() && ge_lock_path_matches(tv, norm_target, norm_cwd) {
+            target_ok = true
+            break
+        }
+    }
+    if !target_ok {
+        if tok.get_view("paths") is .Some(pv) {
+            if pv.is_array() {
+                loop (i: u64 = 0) {
+                    if i >= pv.len() { break }
+                    if pv.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(sv) {
+                            let ps = ge_trim(sv.to_owned())
+                            if ps == "*" || ge_lock_path_matches(ps, norm_target, norm_cwd) {
+                                target_ok = true
+                                break
+                            }
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+    if !target_ok {
+        return false
+    }
+    // 2. Authority L0 or L1
+    let auth_ok = false
+    let auth_keys = ["unlocked_by", "level", "authorized_by"]
+    for ak in auth_keys {
+        let av = ge_normalize_level_auth(val_get_str(tok, ak))
+        if av == "L0" || av == "L1" {
+            auth_ok = true
+            break
+        }
+    }
+    if !auth_ok {
+        return false
+    }
+    // 3. Non-empty reason
+    let r1 = ge_trim(val_get_str(tok, "reason"))
+    let r2 = ge_trim(val_get_str(tok, "Reason"))
+    if r1.is_empty() && r2.is_empty() {
+        return false
+    }
+    // 4. Valid timezone-aware RFC3339 expiry (strictly in the future vs trusted wall clock)
+    let exp1 = ge_trim(val_get_str(tok, "expiry"))
+    let exp_raw = if !exp1.is_empty() { exp1 } else { ge_trim(val_get_str(tok, "Expiry")) }
+    if !ge_is_tz_aware_rfc3339(exp_raw) {
+        return false
+    }
+    let exp_opt: Option<std.time.Timestamp> = try {
+        let ts = std.time.parse_rfc3339(exp_raw)?
+        .Some(ts)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(exp_ts) = exp_opt else {
+        return false
+    }
+    if !(exp_ts > now_ts) {
+        return false
+    }
+    true
+}
+
+priv fn ge_eval_unlock_value(
+    v: std.json.Value,
+    norm_target: str,
+    norm_cwd: str,
+    now_ts: std.time.Timestamp,
+) -> GeUnlockState {
+    if v.is_object() {
+        if ge_unlock_token_matches(v, norm_target, norm_cwd, now_ts) {
+            return GeUnlockState { unlocked: true, saw_corrupt: false }
+        }
+        return GeUnlockState { unlocked: false, saw_corrupt: false }
+    }
+    if v.is_array() {
+        loop (i: u64 = 0) {
+            if i >= v.len() { break }
+            if v.at_view(i) is .Some(item) {
+                if ge_unlock_token_matches(item, norm_target, norm_cwd, now_ts) {
+                    return GeUnlockState { unlocked: true, saw_corrupt: false }
+                }
+            }
+            continue(i + 1)
+        }
+        return GeUnlockState { unlocked: false, saw_corrupt: false }
+    }
+    GeUnlockState { unlocked: false, saw_corrupt: true }
+}
+
+priv fn ge_target_has_valid_unlock(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    norm_target: str,
+    norm_cwd: str,
+) -> GeUnlockState needs { std.sys.Fs, std.sys.Clock } {
+    // Always use trusted wall clock; never trust caller-supplied JSON `now_utc`.
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    if now_ts.ns < 0 {
+        return GeUnlockState { unlocked: false, saw_corrupt: true }
+    }
+    let saw_corrupt = false
+    let root_keys = ["contractUnlock", "contract_unlock"]
+    for rk in root_keys {
+        if root.get_view_str(rk) is .Some(rv) {
+            let st = ge_eval_unlock_value(rv, norm_target, norm_cwd, now_ts)
+            if st.unlocked {
+                return GeUnlockState { unlocked: true, saw_corrupt: false }
+            }
+            if st.saw_corrupt {
+                saw_corrupt = true
+            }
+        }
+    }
+    let unlock_paths: Vec<str> = []
+    if !event.cwd.is_empty() {
+        unlock_paths.push(join_path(event.cwd, ".ops/contract_unlock.json"))
+    }
+    if !event.artifact_dir.is_empty() {
+        unlock_paths.push(join_path(event.artifact_dir, "scratch/contract_unlock.json"))
+    }
+    for up in unlock_paths {
+        if fs_exists(up) {
+            if fs_read_text(up) is .Some(raw) {
+                if ge_parse_json_value_opt(raw) is .Some(uv) {
+                    let st = ge_eval_unlock_value(uv, norm_target, norm_cwd, now_ts)
+                    if st.unlocked {
+                        return GeUnlockState { unlocked: true, saw_corrupt: false }
+                    }
+                    if st.saw_corrupt {
+                        saw_corrupt = true
+                    }
+                } else {
+                    saw_corrupt = true
+                }
+            } else {
+                saw_corrupt = true
+            }
+        }
+    }
+    GeUnlockState { unlocked: false, saw_corrupt: saw_corrupt }
+}
+
+priv fn ge_is_pinned_by_any_manifest(target_raw: str, norm_target: str, cwd: str, norm_cwd: str) -> bool needs { std.sys.Fs } {
+    if !cwd.is_empty() {
+        let m1 = join_path(cwd, "contract.sha256")
+        if ge_manifest_pins_target(m1, cwd, norm_target, norm_cwd) {
+            return true
+        }
+        let m2 = join_path(cwd, ".ops/contract.sha256")
+        if ge_manifest_pins_target(m2, cwd, norm_target, norm_cwd) {
+            return true
+        }
+    }
+    let full_target = if is_abs_path(target_raw) { target_raw.clone() } else { join_path(cwd, target_raw) }
+    let cur_dir = parent_dir(full_target)
+    loop (depth: u64 = 0) {
+        if depth >= 32 || cur_dir.is_empty() {
+            break false
+        }
+        let norm_dir = ge_normalize_path_lower(cur_dir, cwd)
+        if !norm_cwd.is_empty() && !norm_dir.starts_with(norm_cwd) {
+            break false
+        }
+        let cand = join_path(cur_dir, "contract.sha256")
+        if ge_manifest_pins_target(cand, cur_dir, norm_target, norm_cwd) {
+            break true
+        }
+        let next_dir = parent_dir(cur_dir)
+        if next_dir == cur_dir {
+            break false
+        }
+        cur_dir = next_dir
+        continue(depth + 1)
+    }
+}
+
+priv fn ge_is_ambiguous_drive_relative(fp: str, cwd: str) -> bool {
+    let trimmed = ge_strip_win_device_prefix(ge_trim(fp))
+    if !is_drive_relative_path(trimmed) {
+        return false
+    }
+    let cwd_norm = ge_normalize_path_lower(cwd, "")
+    !(cwd_norm.len() >= 3
+        && cwd_norm.byte(0) == ascii_lower_byte(trimmed.byte(0))
+        && cwd_norm.byte(1) == 58
+        && cwd_norm.byte(2) == 47)
+}
+
+pub fn ge_check_contract_lock(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_direct_edit_tool(tool) || event.file_paths.is_empty() {
+        return allow_decision()
+    }
+    let norm_cwd = ge_normalize_path_lower(event.cwd, "")
+    if ge_check_contract_locks_json(event, norm_cwd) is .Some(dec) {
+        return dec
+    }
+    for fp in event.file_paths {
+        if ge_is_ambiguous_drive_relative(fp, event.cwd) {
+            return deny_decision(
+                "contract_lock_drive_relative_ambiguous",
+                "[CONTRACT-LOCK] Ambiguous Windows drive-relative path '$fp' rejected (fail-closed); use canonical workspace-relative or absolute path.",
+            )
+        }
+        let norm_t = ge_normalize_path_lower(fp, event.cwd)
+        if norm_t.is_empty() {
+            continue
+        }
+        if ge_is_pinned_by_any_manifest(fp, norm_t, event.cwd, norm_cwd) {
+            let st = ge_target_has_valid_unlock(root, event, norm_t, norm_cwd)
+            if !st.unlocked {
+                let extra = if st.saw_corrupt { " (unlock file corrupt/invalid)" } else { "" }
+                return deny_decision(
+                    "contract_lock_sha256",
+                    "[CONTRACT-LOCK] '$norm_t' is pinned by contract.sha256; valid L0/L1 unlock token with reason and future tz-aware expiry required$extra.",
+                )
+            }
+        }
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 6. Guard 5: Narrowed SmartScript Ad-Hoc Guard
+// ============================================================================
+
+pub fn ge_git_subcommand_index(tokens: Vec<str>, git_idx: u64) -> u64 {
+    loop (i: u64 = git_idx + 1) {
+        if i >= tokens.len() { break tokens.len() }
+        let raw = strip_shell_quotes(tokens[i])
+        let lo = ascii_lower(raw)
+        if raw == "-C" || lo == "-c" || lo == "--git-dir" || lo == "--work-tree"
+            || lo == "--namespace" || lo == "--super-prefix" || lo == "--config-env"
+            || lo == "--list-cmds"
+        {
+            continue(i + 2)
+        }
+        if raw.starts_with("-") {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+pub fn ge_is_readonly_git_branch(tokens: Vec<str>, branch_idx: u64) -> bool {
+    let has_list_flag = false
+    loop (i: u64 = branch_idx + 1) {
+        if i >= tokens.len() { break true }
+        let tok = strip_shell_quotes(tokens[i])
+        if tok.starts_with("--") {
+            let end: u64 = loop (j: u64 = 2) {
+                if j >= tok.len() || tok.byte(j) == 61 { break j }
+                continue(j + 1)
+            }
+            let flag = ge_slice(tok, 0, end)
+            if flag == "--list" {
+                has_list_flag = true
+            } else if flag == "--contains" || flag == "--no-contains" || flag == "--merged"
+                || flag == "--no-merged" || flag == "--points-at" || flag == "--sort"
+                || flag == "--format"
+            {
+                if end == tok.len() && i + 1 < tokens.len() && !strip_shell_quotes(tokens[i + 1]).starts_with("-") {
+                    continue(i + 2)
+                }
+            } else if flag == "--color" || flag == "--column" || flag == "--abbrev" {
+                // Optional-value flags in git branch accept values INLINE ONLY (--flag=val).
+                // Never consume the next positional token (which creates a branch!).
+            } else if flag != "--all" && flag != "--remotes" && flag != "--verbose"
+                && flag != "--show-current" && flag != "--ignore-case" && flag != "--no-abbrev"
+                && flag != "--no-color" && flag != "--no-column"
+            {
+                // Mutating options (including =value forms) and unknown flags fail closed.
+                break false
+            }
+        } else if tok.starts_with("-") {
+            if tok.len() == 1 { break false }
+            // Only -l, -a, -r, -v, -i are safe, including in short flag clusters.
+            loop (j: u64 = 1) {
+                if j >= tok.len() { break }
+                let b = tok.byte(j)
+                if b == 108 {
+                    has_list_flag = true
+                } else if b != 97 && b != 114 && b != 118 && b != 105 {
+                    return false
+                }
+                continue(j + 1)
+            }
+        } else if !has_list_flag {
+            // A positional name without --list creates a new branch.
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_readonly_probe_segment(seg: str) -> bool {
+    let tk = tokenize_shell_segment(seg)
+    if !tk.ok || tk.tokens.is_empty() {
+        return false
+    }
+    let start = ge_skip_leading_env_and_call_op(tk.tokens)
+    if start >= tk.tokens.len() {
+        return true
+    }
+    let base = cmd_basename(tk.tokens[start])
+    if base == "get-childitem" || base == "gci" || base == "ls" || base == "dir"
+        || base == "select-string" || base == "sls" || base == "get-content" || base == "gc"
+        || base == "cat" || base == "type" || base == "test-path" || base == "measure-object"
+        || base == "echo" || base == "write-output" || base == "pwd" || base == "get-location"
+        || base == "set-location" || base == "cd" || base == "wc"
+    {
+        return true
+    }
+    if base == "git" {
+        let gi = ge_git_subcommand_index(tk.tokens, start)
+        if gi >= tk.tokens.len() { return false }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
+        if sub == "branch" {
+            return ge_is_readonly_git_branch(tk.tokens, gi)
+        }
+        return sub == "status" || sub == "log" || sub == "diff"
+            || sub == "show" || sub == "rev-parse"
+    }
+    if base == "blood" && start + 1 < tk.tokens.len() {
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        return sub == "check" || sub == "lint" || sub == "test"
+            || sub == "map" || sub == "show" || sub == "guide"
+    }
+    false
+}
+
+priv fn ge_matches_builtin_smartscript(slug: str, scrubbed_lo: str) -> bool {
+    if slug == "merge-closeout" {
+        return scrubbed_lo.contains("gh pr merge") && (scrubbed_lo.contains("git pull") || scrubbed_lo.contains("worktree remove"))
+    }
+    if slug == "retire-and-prune" {
+        return scrubbed_lo.contains("git worktree remove") && scrubbed_lo.contains("git worktree prune")
+    }
+    if slug == "seed-epic-tree" {
+        return scrubbed_lo.contains("gh issue create") && scrubbed_lo.contains("sub-issue")
+    }
+    if slug == "pre-pr-verify" {
+        return scrubbed_lo.contains("pytest") && scrubbed_lo.contains("check_public_hygiene")
+    }
+    if slug == "ci-unblock" {
+        return scrubbed_lo.contains("gh run rerun") || (scrubbed_lo.contains("gh run list") && scrubbed_lo.contains("rerun"))
+    }
+    if slug == "shift-rotate" {
+        return scrubbed_lo.contains("rotate-shift")
+    }
+    false
+}
+
+priv fn ge_val_array_matches_cmd(arr: std.json.Value, scrubbed_lo: str) -> bool {
+    if !arr.is_array() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= arr.len() { break false }
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let pat = ascii_lower(ge_trim(sv.to_owned()))
+                if !pat.is_empty() && scrubbed_lo.contains(pat) {
+                    break true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn ge_check_smartscript_adhoc_guard(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
+        return allow_decision()
+    }
+    // 1. Escape hatch
+    let cmd_lo = ascii_lower(event.command_line)
+    if cmd_lo.contains("# allow-adhoc")
+        || cmd_lo.contains("# fractalpus:allow-adhoc")
+        || cmd_lo.contains("--allow-adhoc")
+        || event.command_line.contains("FRACTALPUS_ALLOW_ADHOC=1")
+        || map_get_bool(root, "allow_adhoc")
+        || map_get_bool(root, "emergency_debug")
+    {
+        return allow_decision()
+    }
+    // 2. Read-only probe exclusion
+    let segs = ge_split_cmd_segments(event.command_line)
+    if !segs.is_empty() {
+        let all_ro = loop (i: u64 = 0) {
+            if i >= segs.len() { break true }
+            if !ge_is_readonly_probe_segment(segs[i]) {
+                break false
+            }
+            continue(i + 1)
+        }
+        if all_ro {
+            return allow_decision()
+        }
+    }
+    // 3. Config mode check
+    let .Some(cwd) = ge_resolve_guard_root(event) else { return allow_decision() }
+    let cfg = ge_load_fractalpus_cfg(cwd)
+    let mode = ""
+    for layer in cfg.layers {
+        if layer.get_view_str("smartscripts") is .Some(ss) {
+            if !ss.is_object() {
+                mode = ""
+            } else if ss.get_view("adhoc_interceptor") is .Some(ai) {
+                if !ai.is_object() || ai.get_view("mode") is .Some(_) {
+                    mode = ascii_lower(ge_trim(val_get_str(ai, "mode")))
+                }
+            }
+        }
+    }
+    if mode == "off" || mode == "advisory" { return allow_decision() }
+    let ss_dir = join_path(cwd, ".ops/smartscripts")
+    if !fs_exists(ss_dir) {
+        return allow_decision()
+    }
+    let scrubbed_lo = ascii_lower(ge_scrub_msg_flags(event.command_line))
+
+    // 4A. Real SmartScript layout: capability_index.json + <slug>/active.json + <slug>/v<N>.manifest.json
+    let idx_path = join_path(ss_dir, "capability_index.json")
+    if ge_read_json_file_map(idx_path) is .Some(idx_map) {
+        if idx_map.get_view_str("skills") is .Some(skills_val) {
+            if skills_val.is_array() {
+                loop (i: u64 = 0) {
+                    if i >= skills_val.len() { break }
+                    if skills_val.at_view(i) is .Some(sk) {
+                        if sk.is_object() {
+                            let slug_raw = val_get_str(sk, "slug")
+                            let slug = ascii_lower(ge_trim(if !slug_raw.is_empty() { slug_raw } else { val_get_str(sk, "skill_id") }))
+                            let health = ascii_lower(ge_trim(val_get_str(sk, "health_state")))
+                            let act_ver_s = val_get_str(sk, "active_version")
+                            let act_ver = if !act_ver_s.is_empty() {
+                                ge_trim(act_ver_s)
+                            } else if sk.get_view("active_version") is .Some(av_v) {
+                                match av_v.as_u64() { .Some(n) => topo_u64_to_str(n), .None => "" }
+                            } else { "" }
+                            if !slug.is_empty() && health == "healthy" && !act_ver.is_empty() {
+                                let act_path = join_path(ss_dir, "$slug/active.json")
+                                if ge_read_json_file_map(act_path) is .Some(act_map) {
+                                    let file_ver_s = map_get_str(act_map, "active_version")
+                                    let file_ver = if !file_ver_s.is_empty() {
+                                        ge_trim(file_ver_s)
+                                    } else if act_map.get_view_str("active_version") is .Some(fv_v) {
+                                        match fv_v.as_u64() { .Some(n) => topo_u64_to_str(n), .None => "" }
+                                    } else { "" }
+                                    let ver_ok = !file_ver.is_empty() && file_ver == act_ver
+                                    if ver_ok {
+                                        let m_path = join_path(ss_dir, "$slug/v$act_ver.manifest.json")
+                                        if ge_read_json_file_map(m_path) is .Some(m_map) {
+                                            let enabled = map_get_bool(m_map, "enabled")
+                                            let degraded = map_get_bool(m_map, "degraded")
+                                            let rb_dis = map_get_bool(m_map, "rollback_disabled")
+                                            let fails = map_get_u64(m_map, "consecutive_failures")
+                                            let mh = ascii_lower(ge_trim(map_get_str(m_map, "health_state")))
+                                            let mh_ok = mh.is_empty() || mh == "healthy"
+                                            if enabled && !degraded && !rb_dis && fails == 0 && mh_ok {
+                                                if ge_matches_builtin_smartscript(slug, scrubbed_lo) {
+                                                    return deny_decision(
+                                                        "smartscript_adhoc_intercept",
+                                                        "[SMARTSCRIPT-GUARD] Ad-hoc command matches healthy SmartScript '$slug'. Invoke it instead, or bypass with `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`.",
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+
+    // 4B. Direct *.json SmartScript spec files (skipping capability_index.json)
+    let entries = try {
+        std.sys.Fs.list(ss_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for ent in entries {
+        let fname = ent.name.clone()
+        if !fname.ends_with(".json") || fname == "capability_index.json" {
+            continue
+        }
+        let fpath = join_path(ss_dir, fname)
+        if ge_read_json_file_map(fpath) is .Some(sm) {
+            let status = ascii_lower(ge_trim(map_get_str(sm, "status")))
+            if status != "active" {
+                continue
+            }
+            if map_get_bool(sm, "degraded") || map_get_bool(sm, "rollback_disabled") || map_get_u64(sm, "consecutive_failures") > 0 {
+                continue
+            }
+            let matched = false
+            let arr_keys = ["match_commands", "patterns", "triggers", "adhoc_patterns"]
+            for ak in arr_keys {
+                if sm.get_view_str(ak) is .Some(av) {
+                    if ge_val_array_matches_cmd(av, scrubbed_lo) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                let cp = ascii_lower(ge_trim(map_get_str(sm, "command_prefix")))
+                if !cp.is_empty() && scrubbed_lo.contains(cp) {
+                    matched = true
+                }
+            }
+            if matched {
+                let s1 = ge_trim(map_get_str(sm, "slug"))
+                let s2 = ge_trim(map_get_str(sm, "name"))
+                let label = if !s1.is_empty() {
+                    s1
+                } else if !s2.is_empty() {
+                    s2
+                } else {
+                    ge_slice(fname, 0, fname.len() - 5)
+                }
+                return deny_decision(
+                    "smartscript_adhoc_intercept",
+                    "[SMARTSCRIPT-GUARD] Ad-hoc command matches active SmartScript '$label'. Invoke it instead, or bypass with `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`.",
+                )
+            }
+        }
+    }
+    allow_decision()
+}

@@ -1,0 +1,367 @@
+/// Pure byte/string helpers, injection telemetry scanning, and strict fixed-point
+/// [UNTRUSTED_WEB_CONTENT] fencing for browser_firewall.
+namespace fractalpus.kernel;
+
+// ============================================================================
+// Pure Byte/String Helpers, Injection Telemetry & Strict Content Fencing
+// ============================================================================
+
+pub fn bf_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn bf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn bf_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn bf_trim_lower(s: str) -> str {
+    let bs: [u8] = s;
+    let n: u64 = bs.len();
+    let start: u64 = 0u64;
+    while start < n && bf_is_ws(bs[start]) {
+        start += 1u64;
+    }
+    let end: u64 = n;
+    while end > start && bf_is_ws(bs[end - 1u64]) {
+        end -= 1u64;
+    }
+    let out: str = "";
+    let i: u64 = start;
+    while i < end {
+        let lb: u8 = bf_ascii_lower(bs[i]);
+        if lb < 128u8 {
+            out.push_byte(lb);
+        }
+        i += 1u64;
+    }
+    out
+}
+
+pub fn bf_lower_ascii_preserve_utf8(s: str) -> str {
+    let bs: [u8] = s;
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8);
+            i += 1u64;
+        } else if b < 128u8 {
+            out.push_byte(b);
+            i += 1u64;
+        } else {
+            // Preserve UTF-8 multi-byte sequence via slice
+            let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            };
+            let end: u64 = if i + step <= bs.len() { i + step } else { bs.len() };
+            out.push(s[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+pub fn bf_contains(hay: str, needle: str) -> bool {
+    std.text.find_sub_in(hay, 0u64, hay.len(), needle) is .Some(_)
+}
+
+pub fn bf_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    s[0u64..prefix.len()] == prefix
+}
+
+priv fn bf_count_occurrences(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + needle.len() <= hay.len() {
+        match std.text.find_sub_in(hay, pos, hay.len(), needle) {
+            .Some(hit) => {
+                count += 1u64;
+                pos = hit + needle.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    count
+}
+
+priv fn bf_match_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > bs.len() { return false }
+    let i: u64 = 0u64;
+    while i < pat.len() {
+        if bs[pos + i] != pat[i] { return false }
+        i += 1u64;
+    }
+    true
+}
+
+priv fn bf_count_css_prop_val(lo: str, prop: str, val: str, reject_zero_frac_or_digit: bool) -> u64 {
+    let bs: [u8] = lo;
+    let pb: [u8] = prop;
+    let vb: [u8] = val;
+    let hits: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + pb.len() <= bs.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), prop) {
+            .Some(hit) => {
+                let cur: u64 = hit + pb.len();
+                while cur < bs.len() && bf_is_ws(bs[cur]) {
+                    cur += 1u64;
+                }
+                if cur < bs.len() && bs[cur] == ':' {
+                    cur += 1u64;
+                    while cur < bs.len() && bf_is_ws(bs[cur]) {
+                        cur += 1u64;
+                    }
+                    if bf_match_at(bs, cur, vb) {
+                        let after: u64 = cur + vb.len();
+                        let ok: bool = if reject_zero_frac_or_digit {
+                            if after < bs.len() {
+                                let nb: u8 = bs[after];
+                                nb != '.' && !bf_is_digit(nb)
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if ok {
+                            hits += 1u64;
+                        }
+                    }
+                }
+                pos = hit + pb.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    hits
+}
+
+priv fn bf_count_aria_hidden(lo: str) -> u64 {
+    let bs: [u8] = lo;
+    let key: str = "aria-hidden";
+    let hits: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + key.len() <= bs.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), key) {
+            .Some(hit) => {
+                let cur: u64 = hit + key.len();
+                while cur < bs.len() && bf_is_ws(bs[cur]) {
+                    cur += 1u64;
+                }
+                if cur < bs.len() && bs[cur] == '=' {
+                    cur += 1u64;
+                    while cur < bs.len() && bf_is_ws(bs[cur]) {
+                        cur += 1u64;
+                    }
+                    if cur < bs.len() && (bs[cur] == '"' || bs[cur] == '\'') {
+                        cur += 1u64;
+                    }
+                    let tb: [u8] = "true";
+                    if bf_match_at(bs, cur, tb) {
+                        hits += 1u64;
+                    }
+                }
+                pos = hit + key.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    hits
+}
+
+priv fn bf_neutralize_fence_pass(s: str) -> str {
+    let lo: str = bf_lower_ascii_preserve_utf8(s);
+    let needle: str = "untrusted_web_content";
+    let nlen: u64 = needle.len();
+    let bs: [u8] = s;
+    let out: str = "";
+    let pos: u64 = 0u64;
+    while pos < s.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), needle) {
+            .Some(hit) => {
+                // Expand left over adjacent '[' and '/'
+                let start: u64 = hit;
+                if start >= 2u64 && bs[start - 2u64] == '[' && bs[start - 1u64] == '/' {
+                    start -= 2u64;
+                } else if start >= 1u64 && bs[start - 1u64] == '[' {
+                    start -= 1u64;
+                }
+                while start > pos && bs[start - 1u64] == '[' {
+                    start -= 1u64;
+                }
+                // Expand right over adjacent ']'
+                let end: u64 = hit + nlen;
+                while end < bs.len() && bs[end] == ']' {
+                    end += 1u64;
+                }
+                if start > pos {
+                    out.push(s[pos..start]);
+                }
+                out.push("REDACTED_FENCE");
+                pos = end;
+            }
+            .None => {
+                out.push(s[pos..s.len()]);
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn bf_sanitize_source_url(source_url: str) -> str {
+    let bs: [u8] = source_url;
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b <= 0x1fu8 || b == 0x7fu8 {
+            i += 1u64;
+            continue
+        }
+        if b == '"' {
+            out.push("'");
+            i += 1u64;
+        } else if b < 128u8 {
+            out.push_byte(b);
+            i += 1u64;
+        } else {
+            let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            };
+            let end: u64 = if i + step <= bs.len() { i + step } else { bs.len() };
+            out.push(source_url[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// Pure injection telemetry scanner (`needs {}`).
+pub fn bf_scan_injection_telemetry(raw_text: str) -> InjectionTelemetry needs {} {
+    let bs: [u8] = raw_text;
+    let n: u64 = bs.len();
+    let zw: u64 = 0u64;
+    let bidi: u64 = 0u64;
+    let utag: u64 = 0u64;
+
+    let i: u64 = 0u64;
+    while i < n {
+        let b0: u8 = bs[i];
+        if b0 == 0xe2u8 && i + 2u64 < n {
+            let b1: u8 = bs[i + 1u64];
+            let b2: u8 = bs[i + 2u64];
+            if b1 == 0x80u8 && (b2 == 0x8bu8 || b2 == 0x8cu8 || b2 == 0x8du8) {
+                zw += 1u64;
+                i += 3u64;
+                continue
+            }
+            if b1 == 0x80u8 && b2 >= 0xaau8 && b2 <= 0xaeu8 {
+                bidi += 1u64;
+                i += 3u64;
+                continue
+            }
+            if b1 == 0x81u8 && b2 >= 0xa6u8 && b2 <= 0xa9u8 {
+                bidi += 1u64;
+                i += 3u64;
+                continue
+            }
+        } else if b0 == 0xefu8 && i + 2u64 < n {
+            if bs[i + 1u64] == 0xbbu8 && bs[i + 2u64] == 0xbfu8 {
+                zw += 1u64;
+                i += 3u64;
+                continue
+            }
+        } else if b0 == 0xf3u8 && i + 3u64 < n {
+            if bs[i + 1u64] == 0xa0u8 {
+                let b2: u8 = bs[i + 2u64];
+                let b3: u8 = bs[i + 3u64];
+                if (b2 == 0x80u8 || b2 == 0x81u8) && b3 >= 0x80u8 && b3 <= 0xbfu8 {
+                    utag += 1u64;
+                    i += 4u64;
+                    continue
+                }
+            }
+        }
+        i += 1u64;
+    }
+
+    let lo: str = bf_lower_ascii_preserve_utf8(raw_text);
+    let hidden_css: u64 = bf_count_css_prop_val(lo, "display", "none", false)
+        + bf_count_css_prop_val(lo, "visibility", "hidden", false)
+        + bf_count_css_prop_val(lo, "opacity", "0", true)
+        + bf_count_css_prop_val(lo, "font-size", "0", true);
+    let aria_hits: u64 = bf_count_aria_hidden(lo);
+    let fence_hits: u64 = bf_count_occurrences(lo, "untrusted_web_content");
+    let comment_hits: u64 = bf_count_occurrences(raw_text, "<!--");
+
+    let susp: bool = (zw + bidi + utag + hidden_css + aria_hits + fence_hits) > 0u64;
+    InjectionTelemetry {
+        zero_width_count: zw,
+        bidi_override_count: bidi,
+        unicode_tag_count: utag,
+        hidden_css_hits: hidden_css,
+        aria_hidden_hits: aria_hits,
+        embedded_fence_tag_hits: fence_hits,
+        html_comment_count: comment_hits,
+        suspicious: susp,
+    }
+}
+
+/// Pure case-insensitive fixed-point `[UNTRUSTED_WEB_CONTENT]` fencer (`needs {}`).
+pub fn bf_fence_web_content_strict(payload: str, source_url: str) -> FencedWebContent needs {} {
+    let tel: InjectionTelemetry = bf_scan_injection_telemetry(payload);
+    let cur: str = payload.clone();
+    let pass: u64 = 0u64;
+    while pass < 16u64 {
+        let lo: str = bf_lower_ascii_preserve_utf8(cur);
+        if !bf_contains(lo, "untrusted_web_content") {
+            break
+        }
+        let next: str = bf_neutralize_fence_pass(cur);
+        if next == cur {
+            break
+        }
+        cur = next;
+        pass += 1u64;
+    }
+
+    let clean_url: str = bf_sanitize_source_url(source_url);
+    let out: str = "[UNTRUSTED_WEB_CONTENT source=\"";
+    out.push(clean_url);
+    out.push("\"]\n");
+    out.push(cur);
+    out.push("\n[/UNTRUSTED_WEB_CONTENT]");
+
+    FencedWebContent {
+        fenced_text: out,
+        source_url: clean_url,
+        telemetry: tel,
+    }
+}

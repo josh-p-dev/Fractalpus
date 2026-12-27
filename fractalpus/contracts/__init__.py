@@ -24,6 +24,18 @@ from fractalpus.contracts.web_asset_contract import (
     verify_web_asset_contract,
     verify_web_asset_contract_capsule,
 )
+from fractalpus.contracts.z3_fixedpoint_verifier import (
+    FixedPointVerdict,
+    RoundingMode,
+    int_div_round,
+    mul_div,
+    normalize_rounding_mode,
+    resolve_backend,
+    verify_conservation_invariant,
+    verify_monotonicity,
+    verify_mul_div_equivalence,
+    z3_available,
+)
 
 __all__ = [
     "SCHEMA_PREFLIGHT_EVENT",
@@ -46,4 +58,14 @@ __all__ = [
     "run_web_asset_contract_capsule",
     "verify_web_asset_contract",
     "verify_web_asset_contract_capsule",
+    "FixedPointVerdict",
+    "RoundingMode",
+    "int_div_round",
+    "mul_div",
+    "normalize_rounding_mode",
+    "resolve_backend",
+    "verify_conservation_invariant",
+    "verify_monotonicity",
+    "verify_mul_div_equivalence",
+    "z3_available",
 ]

@@ -228,6 +228,7 @@ class ElementRecord:
     base_confidence: float = 1.0
     drift_half_life_sec: float = DEFAULT_DRIFT_HALF_LIFE_SEC
     shared_reuse_count: int = 0
+    roi_norm_milli: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,7 @@ class SharedElementAnchor:
     exact_fingerprint_match: bool
     cross_app_reuse: bool
     shared_reuse_count: int
+    roi_norm_milli: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -327,6 +329,11 @@ def _row_to_record(
         if "shared_reuse_count" in row_keys and row["shared_reuse_count"] is not None
         else 0
     )
+    roi_norm_milli: tuple[int, int, int, int] | None = None
+    if "roi_norm_milli_json" in row_keys and row["roi_norm_milli_json"] is not None:
+        raw_roi = json.loads(row["roi_norm_milli_json"])
+        if isinstance(raw_roi, (list, tuple)) and len(raw_roi) == 4:
+            roi_norm_milli = (int(raw_roi[0]), int(raw_roi[1]), int(raw_roi[2]), int(raw_roi[3]))
 
     record = ElementRecord(
         id=int(row["id"]) if row["id"] is not None else None,
@@ -348,6 +355,7 @@ def _row_to_record(
         base_confidence=base_confidence,
         drift_half_life_sec=drift_half_life_sec,
         shared_reuse_count=shared_reuse_count,
+        roi_norm_milli=roi_norm_milli,
     )
     return record, bbox_valid
 
@@ -531,6 +539,7 @@ class ElementStore:
                     base_confidence REAL NOT NULL DEFAULT 1.0,
                     drift_half_life_sec REAL NOT NULL DEFAULT 86400.0,
                     shared_reuse_count INTEGER NOT NULL DEFAULT 0,
+                    roi_norm_milli_json TEXT,
                     UNIQUE(app_origin, route_pattern, element_key)
                 )
                 """
@@ -545,6 +554,7 @@ class ElementStore:
                 ("base_confidence", "REAL NOT NULL DEFAULT 1.0"),
                 ("drift_half_life_sec", f"REAL NOT NULL DEFAULT {DEFAULT_DRIFT_HALF_LIFE_SEC}"),
                 ("shared_reuse_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("roi_norm_milli_json", "TEXT"),
             )
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -585,10 +595,17 @@ class ElementStore:
         semantic_fingerprint: str | None = None,
         base_confidence: float = 1.0,
         drift_half_life_sec: float = DEFAULT_DRIFT_HALF_LIFE_SEC,
+        roi_norm_milli: tuple[int, int, int, int] | None = None,
     ) -> ElementRecord:
         """Insert or update an element record while preserving usage/failure counters."""
         bbox_json = json.dumps(bbox) if bbox is not None else None
         locator_json = json.dumps(locator) if locator is not None else None
+        roi_norm_milli_json: str | None = None
+        if roi_norm_milli is not None:
+            from fractalpus.cul.gta1_grounding_judge import RoiNormMilli
+
+            validated_roi = RoiNormMilli.from_tuple(roi_norm_milli)
+            roi_norm_milli_json = json.dumps(list(validated_roi.to_tuple()))
         ts = time.time() if last_verified_at is None else float(last_verified_at)
         norm_fp = (semantic_fingerprint or "").strip().lower()
         if not norm_fp:
@@ -620,8 +637,9 @@ class ElementStore:
                     semantic_fingerprint,
                     app_family,
                     base_confidence,
-                    drift_half_life_sec
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    drift_half_life_sec,
+                    roi_norm_milli_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(app_origin, route_pattern, element_key) DO UPDATE SET
                     role_tag = excluded.role_tag,
                     attrs = excluded.attrs,
@@ -633,7 +651,8 @@ class ElementStore:
                     semantic_fingerprint = excluded.semantic_fingerprint,
                     app_family = excluded.app_family,
                     base_confidence = excluded.base_confidence,
-                    drift_half_life_sec = excluded.drift_half_life_sec
+                    drift_half_life_sec = excluded.drift_half_life_sec,
+                    roi_norm_milli_json = excluded.roi_norm_milli_json
                 """,
                 (
                     app_origin,
@@ -650,6 +669,7 @@ class ElementStore:
                     norm_app_family,
                     clamped_base_conf,
                     clamped_half_life,
+                    roi_norm_milli_json,
                 ),
             )
             row = conn.execute(
@@ -659,7 +679,7 @@ class ElementStore:
                     attrs, visible_text, bbox_json, viewport_hash, locator_json,
                     use_count, fail_count, demoted, last_verified_at,
                     semantic_fingerprint, app_family, base_confidence,
-                    drift_half_life_sec, shared_reuse_count
+                    drift_half_life_sec, shared_reuse_count, roi_norm_milli_json
                 FROM ui_elements_meta
                 WHERE app_origin = ? AND route_pattern = ? AND element_key = ?
                 """,
@@ -736,7 +756,7 @@ class ElementStore:
                 m.attrs, m.visible_text, m.bbox_json, m.viewport_hash, m.locator_json,
                 m.use_count, m.fail_count, m.demoted, m.last_verified_at,
                 m.semantic_fingerprint, m.app_family, m.base_confidence,
-                m.drift_half_life_sec, m.shared_reuse_count,
+                m.drift_half_life_sec, m.shared_reuse_count, m.roi_norm_milli_json,
                 bm25(ui_elements_fts, 5.0, 3.0, 1.0) AS raw_bm25
             FROM ui_elements_fts
             CROSS JOIN ui_elements_meta m ON m.id = ui_elements_fts.rowid
@@ -855,7 +875,7 @@ class ElementStore:
                     attrs, visible_text, bbox_json, viewport_hash, locator_json,
                     use_count, fail_count, demoted, last_verified_at,
                     semantic_fingerprint, app_family, base_confidence,
-                    drift_half_life_sec, shared_reuse_count
+                    drift_half_life_sec, shared_reuse_count, roi_norm_milli_json
                 FROM ui_elements_meta
                 WHERE app_origin = ? AND route_pattern = ? AND element_key = ?
                 """,
@@ -1018,7 +1038,7 @@ class ElementStore:
                     attrs, visible_text, bbox_json, viewport_hash, locator_json,
                     use_count, fail_count, demoted, last_verified_at,
                     semantic_fingerprint, app_family, base_confidence,
-                    drift_half_life_sec, shared_reuse_count
+                    drift_half_life_sec, shared_reuse_count, roi_norm_milli_json
                 FROM ui_elements_meta
                 WHERE {where_sql}
             """
@@ -1053,6 +1073,7 @@ class ElementStore:
                             and record.app_origin != requesting_app_origin
                         ),
                         shared_reuse_count=record.shared_reuse_count,
+                        roi_norm_milli=record.roi_norm_milli,
                     )
                 )
 
@@ -1099,6 +1120,7 @@ class ElementStore:
                             and record.app_origin != requesting_app_origin
                         ),
                         shared_reuse_count=record.shared_reuse_count,
+                        roi_norm_milli=record.roi_norm_milli,
                     )
                 )
 

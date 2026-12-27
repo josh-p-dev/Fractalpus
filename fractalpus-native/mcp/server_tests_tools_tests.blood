@@ -1,0 +1,630 @@
+namespace fractalpus.mcp
+
+// Core workspace/inspection tools, bus tools, unified Octopus telemetry/brain/mesh tools,
+// and single-schema capability ledger telemetry tests (sections 11-14, 17).
+
+// =========================================================================
+// 11. Core workspace & inspection tools end-to-end (8 tools)
+// =========================================================================
+
+test "mcp core workspace and inspection tools end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-core-tools"
+            seed_mcp_repo(root)?
+
+            let (st_err, st_text) = call_tool_json(root, 30, "fractalpus_status", "{}")
+            assert !st_err
+            assert st_text.contains("Blood 2D MCP server")
+            assert st_text.contains("MCP Test Mission")
+
+            let (vit_err, vit_text) = call_tool_json(root, 31, "fractalpus_vitals", "{}")
+            assert !vit_err
+            assert vit_text.contains("ops_present")
+            assert vit_text.contains("unasked")
+
+            let (doc_err, doc_text) = call_tool_json(root, 32, "fractalpus_doctor", "{}")
+            assert !doc_err
+            assert doc_text.contains("checks")
+            assert doc_text.contains("healthy")
+
+            let (cap_err, cap_text) = call_tool_json(root, 33, "fractalpus_capabilities", "{}")
+            assert !cap_err
+            let cap_obj = match parse_json_obj_opt(cap_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(cap_obj, "ok", false)
+            assert secure_get_i64(cap_obj, "tool_count", 0i64) == 23i64
+            match cap_obj.get_view_str("tools") {
+                .Some(tv) => {
+                    assert tv.is_array()
+                    assert tv.len() == 23u64
+                },
+                .None => assert false,
+            }
+
+            let (arch_err, arch_text) = call_tool_json(root, 34, "fractalpus_architect_scan", "{\"subpath\":\"src\",\"line_threshold\":400}")
+            assert !arch_err
+            assert arch_text.contains("big_file.py")
+
+            let (mem_err, mem_text) = call_tool_json(root, 35, "fractalpus_memory_query", "{\"query\":\"federation\",\"glob\":\"*.md\"}")
+            assert !mem_err
+            assert mem_text.contains("scar.md")
+            assert !mem_text.contains("super_secret_env_marker")
+
+            let (ss_ok_err, ss_ok_text) = call_tool_json(root, 36, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\"}")
+            assert !ss_ok_err
+            assert ss_ok_text.contains("demo.json")
+
+            let (ss_bad_err, _) = call_tool_json(root, 37, "fractalpus_smartscript_run", "{\"mode\":\"execute\"}")
+            assert ss_bad_err
+
+            let (exo_err, exo_text) = call_tool_json(root, 38, "fractalpus_exorcise", "{\"line_threshold\":400}")
+            assert !exo_err
+            assert exo_text.contains("big_file.py")
+        }
+    }
+}
+
+test "mcp SmartScript validation requires parsed metadata and an exact skill ID" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-script-validation"
+            seed_mcp_repo(root)?
+            let dir = std.path.join(root, ".ops/smartscripts")
+            let manifest = std.path.join(dir, "v2.manifest.json")
+            std.sys.write_text(manifest, "{\"skill_id\":\"ship-build\",\"version\":2}")?
+            std.sys.write_text(std.path.join(dir, ".autonomic_jit_index.json"),
+                "{\"motif\":{\"skill_id\":\"ship-build\",\"occurrences\":3}}")?
+            std.sys.write_text(std.path.join(dir, "v2_script.py"), "pass\n")?
+            let (matched_err, matched) = call_tool_json(
+                root, 4101, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\",\"skill_id\":\"ship-build\"}",
+            )
+            assert !matched_err
+            assert matched.contains("\"validated\":true")
+            assert matched.contains("v2.manifest.json")
+            assert !matched.contains(".autonomic_jit_index.json")
+            assert !matched.contains("demo.json")
+
+            // A filename substring is not an exact metadata identifier.
+            let (missing_err, missing) = call_tool_json(
+                root, 4102, "fractalpus_smartscripts_run", "{\"mode\":\"dry_run\",\"skill_id\":\"dem\"}",
+            )
+            assert missing_err
+            assert missing.contains("\"validated\":false")
+            assert missing.contains("skill_not_found")
+
+            // A clean sibling must not mask a broken manifest.
+            std.sys.write_text(manifest, "{\"skill_id\":\"ship-build\"")?
+            let (broken_err, broken) = call_tool_json(root, 4103, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\"}")
+            assert broken_err
+            assert broken.contains("\"validated\":false")
+            assert broken.contains("invalid_metadata")
+            std.sys.write_text(manifest, "{\"skill_id\":7,\"id\":\"ship-build\"}")?
+            let (status_err, status) = call_tool_json(root, 4104, "fractalpus_smartscript_run", "{\"skill_id\":\"ship-build\"}")
+            assert !status_err
+            assert status.contains("\"validated\":false")
+            assert status.contains("\"scripts\":[]")
+            assert ledger_lines_for(root).len() == 4u64
+        }
+    }
+}
+
+// =========================================================================
+// 12. Bus tools and path traversal guards end-to-end
+// =========================================================================
+
+test "mcp bus and path traversal guards end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-bus-tools"
+            seed_mcp_repo(root)?
+
+            let (dir_err, dir_text) = call_tool_json(root, 39, "bus_directory", "{}")
+            assert !dir_err
+            assert dir_text.contains("portfolio")
+
+            let (send_err, send_text) = call_tool_json(
+                root,
+                40,
+                "bus_send",
+                "{\"topic\":\"wave-2d\",\"priority\":\"HIGH\",\"sender\":\"mcp-tests\",\"payload\":\"hello-bus\"}",
+            )
+            assert !send_err
+            assert send_text.contains("spooled")
+            assert send_text.contains("mcp-")
+
+            let inbox_dir = std.path.join(std.path.join(root, ".ops"), "bus_inbox")
+            let inbox_entries = std.sys.Fs.list(inbox_dir)?
+            let topic_files = 0u64
+            for entry in inbox_entries {
+                if entry.name.ends_with(".json") {
+                    assert has_nonempty_mcp_suffix(entry.name)
+                    topic_files += 1u64
+                }
+            }
+            assert topic_files == 1u64
+
+            let (inb_err, inb_text) = call_tool_json(root, 41, "bus_inbox", "{\"topic\":\"wave-2d\"}")
+            assert !inb_err
+            assert inb_text.contains("wave-2d")
+
+            match validate_safe_repo_path(root, "../etc/passwd") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".env") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".ssh/id_rsa") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            assert is_forbidden_capture_or_secret_path(".env")
+            assert is_forbidden_capture_or_secret_path(".ops/captures/snap.cul-capture.png")
+            assert is_forbidden_capture_or_secret_path(".ssh/id_rsa")
+
+            let (trav_err, _) = call_tool_json(root, 42, "fractalpus_architect_scan", "{\"subpath\":\"../etc\"}")
+            assert trav_err
+        }
+    }
+}
+
+// =========================================================================
+// 13. Unified Octopus telemetry, compilation, bench, tablets, radar
+// =========================================================================
+
+test "mcp census aggregates production lifecycle events across rotations and ranks idle and ROI correctly" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-census-production"
+            seed_mcp_repo(root)?
+            let path = std.path.join(root, ".ops/capability_ledger.jsonl")
+            // Closed segments can lack a trailing newline.
+            std.sys.write_text("$path.1", "{\"capability_id\":\"record\",\"state\":\"effective\"}\n{\"capability_id\":\"money\",\"state\":\"discovered\",\"cost_usd_saved\":0.5}")?
+            std.sys.write_text("$path.2", "{\"capability_id\":\"tokens\",\"state\":\"verified\",\"detail\":{\"tokens_saved_est\":200}}\n{\"capability_id\":\"money\",\"state\":\"executed\",\"detail\":{\"cost_usd_saved\":0.5}}")?
+            std.sys.write_text(path, "{\"capability_id\":\"idle\",\"state\":\"degraded\"}\n{\"capability_id\":\"tokens\",\"state\":\"invoked\"}\n{\"capability_id\":\"ran\",\"state\":\"executed\"}\n{\"capability_id\":\"record\",\"state\":\"effective\"}\n{\"capability_id\":\"ran\",\"state\":\"disabled\"}\n{\"capability_id\":\"ran\",\"state\":\"retired\"}\n{\"capability_id\":\"ran\",\"state\":\"quarantined\"}\n{\"capability_id\":\"ran\",\"state\":\"selected\"}\n{\"capability_id\":\"torn")?
+            let (failed, text) = call_tool_json(root, 5101, "octopus_census", "{}")
+            assert !failed
+            let obj = match parse_json_obj_opt(text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_i64(obj, "total_events", 0i64) == 12i64
+            assert secure_get_i64(obj, "total_invoked", 0i64) == 3i64
+            assert secure_get_i64(obj, "total_effective", 0i64) == 2i64
+            assert strip_spaces(text).contains("\"top_roi\":[\"money\",\"tokens\",\"record\",\"ran\",\"idle\"]")
+            assert strip_spaces(text).contains("\"autophagy_candidates\":[\"idle\"]")
+        }
+    }
+}
+
+test "mcp census respects the literal Python writer sidecar even with only rotated files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp_census_lock_")?
+        defer tmp.close_quiet()
+        let ops = std.path.join(tmp.path(), ".ops")
+        std.sys.Fs.make_dir_all(ops)?
+        let path = std.path.join(ops, "capability_ledger.jsonl")
+        std.sys.write_text("$path.1", "{\"capability_id\":\"rotated\",\"state\":\"enabled\"}")?
+        let blocked = {
+            let held = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+            defer release_ledger_file(move held)
+            std.sys.Fs.lock(held, .Exclusive)?
+            census_snapshot(ops, path, 50i64)
+        }
+        match blocked {
+            .Unreadable(reason) => assert reason == "ledger_lock_failed",
+            _ => assert false,
+        }
+        match census_snapshot(ops, path, 50i64) {
+            .Ok(raw) => assert raw.contains("rotated"),
+            _ => assert false,
+        }
+    }
+}
+
+test "mcp unified octopus telemetry and compilation tools end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-octo-tools"
+            seed_mcp_repo(root)?
+
+            // Generate a ledger event first
+            let (st_err, _) = call_tool_json(root, 50, "fractalpus_status", "{}")
+            assert !st_err
+
+            let (cen_err, cen_text) = call_tool_json(root, 51, "octopus_census", "{}")
+            assert !cen_err
+            assert cen_text.contains("fractalpus_status")
+            assert cen_text.contains("total_events")
+
+            // wave_compile disjoint
+            let (wc_ok_err, wc_ok_text) = call_tool_json(
+                root,
+                52,
+                "wave_compile",
+                "{\"targets\":[\"src/a.blood\",\"src/b.blood\"]}",
+            )
+            assert !wc_ok_err
+            assert strip_spaces(wc_ok_text).contains("\"disjoint\":true")
+
+            // wave_compile conflicting
+            let (wc_cf_err, wc_cf_text) = call_tool_json(
+                root,
+                53,
+                "wave_compile",
+                "{\"targets\":[\"src/shared.blood\",\"src/shared.blood\"]}",
+            )
+            assert !wc_cf_err
+            assert strip_spaces(wc_cf_text).contains("\"disjoint\":false")
+
+            // blood_bench
+            let (bb_err, bb_text) = call_tool_json(root, 54, "blood_bench", "{}")
+            assert !bb_err
+            assert bb_text.contains("demo_pkg")
+
+            // epistemic_tablets
+            let (et_err, et_text) = call_tool_json(root, 55, "epistemic_tablets", "{}")
+            assert !et_err
+            assert et_text.contains("t1.md")
+
+            // reopen_radar
+            let (rr_err, rr_text) = call_tool_json(root, 56, "reopen_radar", "{}")
+            assert !rr_err
+            assert rr_text.contains("scar-1")
+            assert rr_text.contains("rr-1")
+        }
+    }
+}
+
+// =========================================================================
+// 14. Unified Octopus brain, quality, mesh, and astra_sniper tools
+// =========================================================================
+
+test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-octo-dispatch"
+            seed_mcp_repo(root)?
+
+            // Seed fixture causal replay event so replay test verifies real fixture data
+            std.sys.write_text(
+                std.path.join(std.path.join(root, ".ops"), "causal_replay.jsonl"),
+                "{\"event_id\":\"cr-fixture-1\",\"cause\":\"roots_refresh\",\"outcome\":\"verified\"}\n",
+            )?
+
+            let (br_ok_err, br_ok_text) = call_tool_json(root, 60, "octopus_brain", "{\"action\":\"profile\"}")
+            assert !br_ok_err
+            let br_obj = match parse_json_obj_opt(br_ok_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(br_obj, "ok", false)
+            assert secure_get_str(br_obj, "action", "") == "profile"
+            assert secure_get_str(br_obj, "status", "") == "inspected"
+            assert !secure_get_bool(br_obj, "executed", true)
+            assert secure_get_str(br_obj, "state_excerpt", "").contains("balanced")
+
+            let (br_bad_err, br_bad_text) = call_tool_json(root, 61, "octopus_brain", "{\"action\":\"bogus\"}")
+            assert br_bad_err
+            assert br_bad_text.contains("unknown_brain_action")
+
+            let (q_ref_err, q_ref_text) = call_tool_json(root, 62, "octopus_quality", "{\"action\":\"reflex\",\"paths\":[\"src/small.py\"]}")
+            assert !q_ref_err
+            let q_ref_obj = match parse_json_obj_opt(q_ref_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_ref_obj, "action", "") == "reflex"
+            assert secure_get_bool(q_ref_obj, "passed", false)
+            assert secure_get_i64(q_ref_obj, "checked_paths", 0i64) == 1i64
+
+            // Negative reflex case: forbidden secret path must fail passed=false
+            let (q_ref_bad_err, q_ref_bad_text) = call_tool_json(root, 620, "octopus_quality", "{\"action\":\"reflex\",\"paths\":[\".env\"]}")
+            assert !q_ref_bad_err
+            let q_ref_bad_obj = match parse_json_obj_opt(q_ref_bad_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !secure_get_bool(q_ref_bad_obj, "passed", true)
+            assert secure_get_i64(q_ref_bad_obj, "checked_paths", 0i64) == 1i64
+
+            // Producer-to-verifier capsule round trip via federation_publish
+            let (gr_err, _) = call_tool_json(
+                root,
+                630,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_err
+            let (pub_err, pub_text) = call_tool_json(
+                root,
+                631,
+                "federation_publish",
+                "{\"peer\":\"peer-alpha\",\"content\":\"clean summary\"}",
+            )
+            assert !pub_err
+            let pub_obj = match parse_json_obj_opt(pub_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let cap_buf = std.bytes.Bytes.new()
+            match pub_obj.get_view_str("capsule") {
+                .Some(cv) => encode_json_val_into(mut cap_buf, cv),
+                .None => assert false,
+            }
+            let cap_json = cap_buf.to_str() ?? "{}"
+            let (q_cap_err, q_cap_text) = call_tool_json(
+                root,
+                63,
+                "octopus_quality",
+                "{\"action\":\"verify_capsule\",\"capsule\":${cap_json}}",
+            )
+            assert !q_cap_err
+            let q_cap_obj = match parse_json_obj_opt(q_cap_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_cap_obj, "action", "") == "verify_capsule"
+            assert secure_get_bool(q_cap_obj, "verified", false)
+            assert secure_get_bool(q_cap_obj, "schema_ok", false)
+            assert secure_get_bool(q_cap_obj, "content_ok", false)
+            assert secure_get_bool(q_cap_obj, "content_sha256_valid", false)
+            assert secure_get_bool(q_cap_obj, "digest_valid", false)
+
+            let (q_rep_err, q_rep_text) = call_tool_json(root, 64, "octopus_quality", "{\"action\":\"causal_replay\"}")
+            assert !q_rep_err
+            let q_rep_obj = match parse_json_obj_opt(q_rep_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_rep_obj, "source", "") == ".ops/causal_replay.jsonl"
+            assert secure_get_bool(q_rep_obj, "present", false)
+            assert secure_get_i64(q_rep_obj, "event_count", 0i64) == 1i64
+            match q_rep_obj.get_view_str("recent_events") {
+                .Some(ev) => {
+                    assert ev.is_array()
+                    assert ev.len() == 1u64
+                    match ev.at_view(0u64) {
+                        .Some(first) => match first.as_str_view() {
+                            .Some(sv) => assert sv.to_owned().contains("cr-fixture-1"),
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+
+            let (q_bad_err, q_bad_text) = call_tool_json(root, 65, "octopus_quality", "{\"action\":\"nope\"}")
+            assert q_bad_err
+            assert q_bad_text.contains("unknown_quality_action")
+
+            // Fixture-dependent route_task decisions (small sniper vs large multi-subsystem + banned model)
+            let (m_miss_err, m_miss_text) = call_tool_json(root, 659, "octopus_mesh", "{\"action\":\"route_task\"}")
+            assert m_miss_err
+            assert m_miss_text.contains("missing_route_inputs")
+
+            let (m_ok_err, m_ok_text) = call_tool_json(
+                root,
+                66,
+                "octopus_mesh",
+                "{\"action\":\"route_task\",\"files\":2,\"subsystems\":1,\"level\":\"l2\",\"gear\":\"high\"}",
+            )
+            assert !m_ok_err
+            let m_obj = match parse_json_obj_opt(m_ok_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_bool(m_obj, "ok", false)
+            assert secure_get_str(m_obj, "action", "") == "route_task"
+            assert secure_get_str(m_obj, "topology", "") == "SingleAgent"
+            assert secure_get_bool(m_obj, "use_sniper_fast_lane", false)
+            assert secure_get_i64(m_obj, "external_calls_made", -1i64) == 0i64
+
+            let (m_big_err, m_big_text) = call_tool_json(
+                root,
+                661,
+                "octopus_mesh",
+                "{\"action\":\"route_task\",\"files\":30,\"subsystems\":3,\"risk_high\":true}",
+            )
+            assert !m_big_err
+            let m_big_obj = match parse_json_obj_opt(m_big_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(m_big_obj, "topology", "") == "Heterogeneous4Tier"
+            assert !secure_get_bool(m_big_obj, "use_sniper_fast_lane", true)
+
+            let (m_ban_err, m_ban_text) = call_tool_json(
+                root,
+                662,
+                "octopus_mesh",
+                "{\"action\":\"route_task\",\"files\":2,\"requested_model\":\"claude-opus\"}",
+            )
+            assert m_ban_err
+            assert m_ban_text.contains("banned_model")
+
+            // Fixture-dependent quorum_decide (missing votes fails, diverse majority reaches consensus)
+            let (q_miss_err, q_miss_text) = call_tool_json(root, 663, "octopus_mesh", "{\"action\":\"quorum_decide\"}")
+            assert q_miss_err
+            assert q_miss_text.contains("missing_votes")
+
+            let (q_con_err, q_con_text) = call_tool_json(
+                root,
+                664,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"votes\":[{\"voter_id\":\"v1\",\"model_family\":\"gemini-4\",\"choice\":\"ship\",\"weight\":1.0},{\"voter_id\":\"v2\",\"model_family\":\"gpt-6\",\"choice\":\"ship\",\"weight\":1.0}]}",
+            )
+            assert !q_con_err
+            let q_con_obj = match parse_json_obj_opt(q_con_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_con_obj, "outcome", "") == "consensus"
+            assert secure_get_str(q_con_obj, "winner", "") == "ship"
+            assert secure_get_i64(q_con_obj, "distinct_families", 0i64) == 2i64
+
+            let (q_esc_err, q_esc_text) = call_tool_json(
+                root,
+                665,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"votes\":[{\"voter_id\":\"v1\",\"model_family\":\"gemini-4\",\"choice\":\"ship\",\"weight\":1.0},{\"voter_id\":\"v2\",\"model_family\":\"gemini-3\",\"choice\":\"ship\",\"weight\":1.0}]}",
+            )
+            assert !q_esc_err
+            let q_esc_obj = match parse_json_obj_opt(q_esc_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(q_esc_obj, "outcome", "") == "escalate"
+            assert secure_get_str(q_esc_obj, "reason", "") == "insufficient_model_diversity"
+
+            let (m_bad_err, m_bad_text) = call_tool_json(root, 67, "octopus_mesh", "{\"action\":\"nope\"}")
+            assert m_bad_err
+            assert m_bad_text.contains("unknown_mesh_action")
+
+            let (as_err, as_text) = call_tool_json(root, 68, "astra_sniper", "{}")
+            assert !as_err
+            let as_c = strip_spaces(as_text)
+            assert as_c.contains("\"peer_sniper_enabled\":false")
+            assert as_c.contains("\"ready_for_dispatch\":false")
+            assert as_c.contains("\"external_calls_made\":0")
+        }
+    }
+}
+
+// =========================================================================
+// 17. Honest single-schema .ops/capability_ledger.jsonl telemetry
+// =========================================================================
+
+test "mcp honest single-schema capability ledger telemetry" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-ledger-repo"
+            seed_mcp_repo(root)?
+
+            let session = McpSession.new(root)
+
+            let rejected = expect_some(handle_jsonrpc_line_session(mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":89,\"method\":\"tools/call\",\"params\":{\"name\":\"   \",\"arguments\":{}}}"))
+            assert rejected.contains("-32602")
+            let empty_args = std.SecureMap.new<str, std.json.Value>()?
+            let direct = dispatch_tool_call(root, " \t ", empty_args)
+            assert !direct.ok && direct.payload_json.contains("invalid_params")
+            assert !fs_exists_bool(std.path.join(root, ".ops/capability_ledger.jsonl"))
+
+            // Effective call
+            let (ok_err, _) = call_tool_session_json(mut session, 90, "fractalpus_status", "{}")
+            assert !ok_err
+
+            // Unknown tool -> invoked: true, effective: false
+            let (unk_err, _) = call_tool_session_json(mut session, 91, "nonexistent_tool", "{}")
+            assert unk_err
+
+            // Unsafe path -> invoked: true, effective: false
+            let (uns_err, _) = call_tool_session_json(mut session, 92, "fractalpus_architect_scan", "{\"subpath\":\"../etc\"}")
+            assert uns_err
+
+            // Plugin-dir rejection -> invoked: true, effective: false in session root (not plugin dir)
+            let ph = "/ho"
+            let plugin_dir = "${ph}me/u/.gemini/config/plugins/fractalpus"
+            let plugin_dir_json = json_str(plugin_dir)
+            let (plg_err, plg_text) = call_tool_session_json(
+                mut session,
+                93,
+                "fractalpus_status",
+                "{\"repo_root\":${plugin_dir_json}}",
+            )
+            assert plg_err
+            assert plg_text.contains("plugin_install_dir_forbidden")
+            assert !fs_exists_bool(std.path.join(plugin_dir, ".ops"))
+
+            // Consent-blocked federation_registry -> invoked: true, effective: false
+            let (reg_err, _) = call_tool_session_json(mut session, 94, "federation_registry", "{}")
+            assert reg_err
+
+            // Unknown octopus_brain action -> invoked: true, effective: false
+            let (br_err, _) = call_tool_session_json(mut session, 95, "octopus_brain", "{\"action\":\"invalid\"}")
+            assert br_err
+
+            let lines = ledger_lines_for(root)
+            // 1 effective call (2 rows: invoked + effective) + 5 failing/blocked calls (1 invoked row each) = 7 rows
+            assert lines.len() == 7u64
+
+            let l0 = strip_spaces(lines[0u64])
+            assert l0.contains("\"schema_version\":\"1.0\"")
+            assert l0.contains("\"kind\":\"mcp_tool\"")
+            assert l0.contains("\"organ\":\"fractalpus_status\"")
+            assert l0.contains("\"organ_id\":\"fractalpus_status\"")
+            assert l0.contains("\"capability_id\":\"fractalpus_status\"")
+            assert l0.contains("\"status\":\"invoked\"")
+            assert l0.contains("\"event_type\":\"invoked\"")
+
+            let l1 = strip_spaces(lines[1u64])
+            assert l1.contains("\"organ\":\"fractalpus_status\"")
+            assert l1.contains("\"status\":\"effective\"")
+            assert l1.contains("\"state\":\"effective\"")
+            assert l1.contains("\"event_type\":\"effective\"")
+
+            // All 5 failing/blocked entries MUST be honest (status="invoked" only, no "effective" row)
+            loop (i: u64 = 2) {
+                if i >= 7u64 { break }
+                let li = strip_spaces(lines[i])
+                assert li.contains("\"schema_version\":\"1.0\"")
+                assert li.contains("\"kind\":\"mcp_tool\"")
+                assert li.contains("\"status\":\"invoked\"")
+                assert li.contains("\"event_type\":\"invoked\"")
+                continue(i + 1u64)
+            }
+
+            // Uninitialized repo (no .ops/ dir) MUST NOT get .ops/ created
+            let uninit_root = "/mcp-uninit-no-ops"
+            std.sys.Fs.make_dir_all(uninit_root)?
+            let (uninit_err, _) = call_tool_json(uninit_root, 96, "fractalpus_status", "{}")
+            assert !uninit_err
+            assert !fs_exists_bool(std.path.join(uninit_root, ".ops"))
+
+            // Plugin install dir as explicit server root MUST NOT write ledger even if .ops/ exists
+            let plugin_v_root = "${ph}me/v/.gemini/config/plugins/fractalpus"
+            let plugin_with_ops = "${plugin_v_root}/.ops"
+            std.sys.Fs.make_dir_all(plugin_with_ops)?
+            let plugin_session = McpSession.new(plugin_v_root)
+            let (plg2_err, _) = call_tool_session_json(mut plugin_session, 97, "fractalpus_status", "{}")
+            assert plg2_err
+            assert !fs_exists_bool(std.path.join(plugin_with_ops, "capability_ledger.jsonl"))
+        }
+    }
+}

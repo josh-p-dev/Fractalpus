@@ -27,6 +27,20 @@ from fractalpus.cul.element_store import (
     ElementSearchHit,
     ElementStore,
 )
+from fractalpus.cul.gta1_grounding_judge import (
+    Gta1Candidate,
+    Gta1GroundingJudge,
+    Gta1JudgeConfig,
+    Gta1JudgeResult,
+    MonitorDpiGeometry,
+    RoiNormMilli,
+    ScreenSeekerZoomPlan,
+    build_screenseeker_zoom_plan,
+    judge_candidates_gta1,
+    px_box_to_roi_norm_milli,
+    roi_norm_milli_to_px_box,
+    verify_redacted_regions_black,
+)
 from fractalpus.cul.ghost_hands import (
     GhostHands,
     GhostHandsConfig,
@@ -168,6 +182,19 @@ __all__ = [
     "ElementRecord",
     "ElementSearchHit",
     "ElementStore",
+    # gta1_grounding_judge
+    "RoiNormMilli",
+    "MonitorDpiGeometry",
+    "px_box_to_roi_norm_milli",
+    "roi_norm_milli_to_px_box",
+    "verify_redacted_regions_black",
+    "Gta1Candidate",
+    "Gta1JudgeConfig",
+    "ScreenSeekerZoomPlan",
+    "Gta1JudgeResult",
+    "build_screenseeker_zoom_plan",
+    "judge_candidates_gta1",
+    "Gta1GroundingJudge",
     # native_bridge
     "MAX_MSG_BYTES",
     "DEFAULT_MAX_PENDING",

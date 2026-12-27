@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v4.1.0`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v5.0.0`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -15,9 +15,8 @@
 | **`v3.9.0`** | **The Awakened & Exorcised Organism** | Shipped | Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts. |
 | **`v3.9.5–v3.9.8`** | **Anti-Brick Shield, Native Blood Crates & Living MCP** | Shipped | 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B plugin staging + watchdog), `19`-crate `fractalpus-native/` Blood core (`v0.0.23`), Living MCP Server (`roots/list`), Day-0 Awakening, C5 Arrival Tablets, thread-safe discovery, and global `sys.modules` wipe ban. |
 | **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `19`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
-| **`v4.1.0`** | **Current Release Baseline** | **Shipped (Current)** | Active `v4.1.0` baseline (`95` CLI commands, `10` PCP roles, `25` skills, `19` native Blood crates). |
-| **`v5.0.0`** | **"Pure Blood"** | In Flight | 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`. |
-| **`v4.x / Future`** | **Downstream-Validated Unlocks & Consent-Gated Federation** | Planned | Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation. |
+| **`v5.0.0`** | **"Sovereign Yin-Yang Native-First"** | **Shipped (Current)** | Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer. |
+| **`v5.x / Future`** | **Downstream-Validated Unlocks & Consent-Gated Federation** | Planned | Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation. |
 
 ## Roadmap Graph
 
@@ -31,8 +30,8 @@ flowchart LR
     V390["v3.9.0: The Awakened and Exorcised Organism"]
     V398["v3.9.5-v3.9.8: Anti-Brick Shield, 19 Blood Crates and Living MCP"]
     V400["v4.0.0: FOOM - Full Octopus Online Moment"]
-    V500["v5.0.0: Pure Blood - 100% Zero-Python Static Binary"]
-    VFUT["v4.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]
+    V500["v5.0.0: Sovereign Yin-Yang Native-First"]
+    VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]
 
     V340 --> V350
     V350 --> V360
@@ -48,7 +47,7 @@ flowchart LR
 ## Active Strategic Epics & Offline Provenance
 
 - **`v4.0.0` — "FOOM" (Shipped):** Unified `19`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.
-- **`v5.0.0` — "Pure Blood" (In Flight):** 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.
+- **`v5.0.0` — "Sovereign Yin-Yang Native-First" (Shipped (Current)):** Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.
 - **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: 20`.
 - **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.
 - **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.

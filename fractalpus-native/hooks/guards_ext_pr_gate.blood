@@ -1,0 +1,636 @@
+namespace fractalpus_hooks
+
+// Guard 4 (PR Verify Gate): CWD simulation, guard root resolution, wrapper dir overrides, PR invocation eval, and gate entry.
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str, shell: GeShellKind) -> GeCwdSim needs { std.sys.Fs } {
+    let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
+    let old_pwd: Option<str> = .None
+    let dir_stack: Vec<str> = []
+    let changed = false
+    let chain_has_cd = false
+    let and_guarded_cd = false
+    let compound_depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= stop_idx || i >= segs.len() { break }
+        let seg = segs[i]
+        match seg.prev_op {
+            .Seq => {
+                if and_guarded_cd { return .Ambiguous }
+                chain_has_cd = false
+                and_guarded_cd = false
+            }
+            .Or => {
+                if chain_has_cd || and_guarded_cd { return .Ambiguous }
+            }
+            .Bg => {
+                if chain_has_cd || and_guarded_cd { return .Ambiguous }
+            }
+            .Start | .And | .Pipe => {}
+        }
+        let tk = ge_tokenize_pr_segment(seg.text, shell)
+        if !tk.ok {
+            return .Ambiguous
+        }
+        if !tk.tokens.is_empty() {
+            if ge_is_head_mutating_segment(tk.tokens) {
+                return .Ambiguous
+            }
+            let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tk.tokens[0])))
+            if first_lo == "if" || first_lo == "for" || first_lo == "while"
+                || first_lo == "until" || first_lo == "case" || first_lo == "select"
+            {
+                compound_depth += 1
+            } else if (first_lo == "fi" || first_lo == "done" || first_lo == "esac") && compound_depth > 0 {
+                compound_depth -= 1
+            }
+            let act = ge_extract_cd_action(tk.tokens, shell)
+            match act {
+                .NotCd => {}
+                _ => {
+                    if seg.in_group || compound_depth > 0 {
+                        return .Ambiguous
+                    }
+                    if seg.prev_op == .Or || seg.prev_op == .Pipe || seg.prev_op == .Bg {
+                        return .Ambiguous
+                    }
+                    if seg.next_op == .Pipe || seg.next_op == .Bg {
+                        return .Ambiguous
+                    }
+                    chain_has_cd = true
+                    if seg.prev_op == .And {
+                        and_guarded_cd = true
+                    }
+                    match act {
+                        .Unresolved => { return .Ambiguous }
+                        .ChdirPrev => {
+                            let .Some(prev) = old_pwd else { return .Ambiguous }
+                            let next_old = cur.clone()
+                            cur = prev
+                            old_pwd = .Some(next_old)
+                            changed = true
+                        }
+                        .Popd => {
+                            if dir_stack.is_empty() { return .Ambiguous }
+                            let prev = try { dir_stack.pop()? } catch { std.NotFound { .. } => { return .Ambiguous } }
+                            old_pwd = .Some(cur.clone())
+                            cur = prev
+                            changed = true
+                        }
+                        .Pushd(target) => {
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target, shell) else { return .Ambiguous }
+                            dir_stack.push(cur.clone())
+                            old_pwd = .Some(cur.clone())
+                            cur = next_canon
+                            changed = true
+                        }
+                        .Chdir(target) => {
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target, shell) else { return .Ambiguous }
+                            old_pwd = .Some(cur.clone())
+                            cur = next_canon
+                            changed = true
+                        }
+                        .NotCd => {}
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    if stop_idx < segs.len() {
+        match segs[stop_idx].prev_op {
+            .Seq => {
+                if and_guarded_cd { return .Ambiguous }
+            }
+            .Or => {
+                if chain_has_cd || and_guarded_cd { return .Ambiguous }
+            }
+            .Bg => {
+                if chain_has_cd || and_guarded_cd { return .Ambiguous }
+            }
+            .Start | .And | .Pipe => {}
+        }
+    }
+    if changed { .Changed(cur) } else { .Unchanged }
+}
+
+priv fn ge_find_git_root_unbounded(start_canon: str) -> Option<str> needs { std.sys.Fs } {
+    if ss_lstat_state(start_canon) != .Safe {
+        return .None
+    }
+    let root_len: u64 = if ss_is_win_drive_prefix(start_canon) { 3 } else { 1 }
+    let cur = start_canon.clone()
+    loop {
+        if ss_lstat_state(cur) == .Unsafe { return .None }
+        let marker = ss_lstat_state(join_path(cur, ".git"))
+        if marker == .Unsafe { return .None }
+        if marker == .Safe { return .Some(cur) }
+        if cur.len() <= root_len { break }
+        let parent = parent_dir(cur)
+        cur = if parent.len() < root_len { ge_slice(start_canon, 0, root_len) } else { parent }
+    }
+    .None
+}
+
+priv fn ge_canonical_git_common_dir(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(repo_root) else { return .None }
+    let .Some(git_canon) = ss_canonicalize_path(dirs.git_dir) else { return .None }
+    let .Some(common_canon) = ss_canonicalize_path(dirs.common_dir) else { return .None }
+    if ss_lstat_state(git_canon) != .Safe || ss_lstat_state(common_canon) != .Safe {
+        return .None
+    }
+    .Some(ss_canon_key(common_canon))
+}
+
+priv fn ge_resolve_pr_guard_root(
+    base_root: str,
+    event_cwd: str,
+    segs: Vec<GeCmdSeg>,
+    pr_seg_idx: u64,
+    shell: GeShellKind,
+) -> Option<str> needs { std.sys.Fs } {
+    let cd_dir = match ge_simulate_cwd_at(segs, pr_seg_idx, event_cwd, shell) {
+        .Unchanged => { return .Some(base_root.clone()) }
+        .Ambiguous => { return .None }
+        .Changed(d) => d,
+    }
+    let .Some(wt_root) = ge_find_git_root_unbounded(cd_dir) else {
+        return .None
+    }
+    if ss_canon_key(wt_root) == ss_canon_key(base_root) {
+        return .Some(base_root.clone())
+    }
+    // Allow linked worktrees that share the exact same canonical git commondir
+    // as the workspace repository, while failing closed on unrelated directories.
+    let .Some(base_common) = ge_canonical_git_common_dir(base_root) else { return .None }
+    let .Some(wt_common) = ge_canonical_git_common_dir(wt_root) else { return .None }
+    if base_common == wt_common {
+        return .Some(wt_root)
+    }
+    .None
+}
+
+priv fn ge_has_wrapper_dir_override_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> bool {
+    let i: u64 = from_idx
+    while i < cmd_start && i < tokens.len() {
+        let base = cmd_basename(ge_strip_leading_group_openers(ge_trim(tokens[i])))
+        if base == "env" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let et = ge_trim(strip_shell_quotes(tokens[i]))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
+                }
+                if elo == "--chdir" || elo.starts_with("--chdir=")
+                    || elo == "--split-string" || elo.starts_with("--split-string=")
+                {
+                    return true
+                }
+                if elo == "--unset" {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") && !et.starts_with("--") && et.len() >= 2 {
+                    // Walk short flags left-to-right: `-u` consumes the rest of the token as
+                    // variable name (e.g. `-uLC_NUMERIC` is NOT `-C`!).
+                    let takes_next = false
+                    loop (k: u64 = 1) {
+                        if k >= et.len() { break }
+                        let ch = et.byte(k)
+                        if ch == 67 || ch == 83 {
+                            return true
+                        }
+                        if ch == 117 {
+                            if k + 1 == et.len() { takes_next = true }
+                            break
+                        }
+                        continue(k + 1)
+                    }
+                    if takes_next {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if et.starts_with("-") || ge_is_env_assignment_tok(et) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "sudo" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                let wlo = ascii_lower(wt)
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if wlo == "--chdir" || wlo.starts_with("--chdir=")
+                    || wlo == "--chroot" || wlo.starts_with("--chroot=")
+                {
+                    return true
+                }
+                if wt.starts_with("-") && !wt.starts_with("--") && wt.len() >= 2 {
+                    let takes_next = false
+                    loop (k: u64 = 1) {
+                        if k >= wt.len() { break }
+                        let ch = wt.byte(k)
+                        if ch == 68 || ch == 82 {
+                            return true
+                        }
+                        if ge_byte_in_str(ch, "ugCph") {
+                            if k + 1 == wt.len() { takes_next = true }
+                            break
+                        }
+                        continue(k + 1)
+                    }
+                    if takes_next {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrInvocation> {
+    let (cf_end, start) = ge_find_cmd_start(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    let first_tok = ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[start])))
+    loop {
+        if first_tok.starts_with("(") || first_tok.starts_with("{") {
+            first_tok = ge_slice(first_tok, 1, first_tok.len())
+            continue
+        }
+        break
+    }
+    if cmd_basename(first_tok) != "gh" {
+        return .None
+    }
+    let prefix_env = ge_extract_prefix_env_state_range(tokens, cf_end, start)
+    let prefix_repo = ""
+    let prefix_invalid: Option<str> = if ge_has_wrapper_dir_override_range(tokens, cf_end, start) {
+        .Some("invocation-local directory override before gh")
+    } else if prefix_env.gh_host_invalid {
+        .Some("unsupported GH_HOST environment override")
+    } else {
+        .None
+    }
+    let ti: u64 = start + 1
+    // Skip any flags before `pr`.
+    loop {
+        if ti >= tokens.len() { return .None }
+        let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[ti])))
+        if tok == "--" { return .None }
+        if ge_parse_repo_flag_value(tok, tokens, ti, "") is .Some((raw_val, next_i)) {
+            if raw_val.is_empty() || raw_val.starts_with("-") || !prefix_repo.is_empty() {
+                if prefix_invalid is .None {
+                    prefix_invalid = .Some("empty or ambiguous explicit --repo")
+                }
+            } else {
+                prefix_repo = ge_normalize_gh_repo(raw_val)
+            }
+            ti = next_i
+            continue
+        }
+        if tok.starts_with("-") {
+            ti += 1
+            continue
+        }
+        if ascii_lower(tok) != "pr" {
+            return .None
+        }
+        ti += 1
+        break
+    }
+    // Skip any flags between `pr` and `create`/`merge` (including `-R`/`--repo`).
+    loop {
+        if ti >= tokens.len() { return .None }
+        let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[ti])))
+        if tok == "--" { return .None }
+        if ge_parse_repo_flag_value(tok, tokens, ti, "") is .Some((raw_val, next_i)) {
+            if raw_val.is_empty() || raw_val.starts_with("-") || !prefix_repo.is_empty() {
+                if prefix_invalid is .None {
+                    prefix_invalid = .Some("empty or ambiguous explicit --repo")
+                }
+            } else {
+                prefix_repo = ge_normalize_gh_repo(raw_val)
+            }
+            ti = next_i
+            continue
+        }
+        if tok.starts_with("-") {
+            ti += 1
+            continue
+        }
+        let sub = ascii_lower(tok)
+        if sub == "create" {
+            return .Some(.Create(seg_idx, ge_extract_pr_create_target(tokens, ti, move prefix_repo, move prefix_env, move prefix_invalid)))
+        }
+        if sub == "merge" {
+            return .Some(.Merge(seg_idx, ge_extract_pr_merge_target(tokens, ti, move prefix_repo, move prefix_env, move prefix_invalid)))
+        }
+        return .None
+    }
+}
+
+// ci_local.write_pre_pr_receipt binds verification to the exact target commit SHA.
+priv fn ge_check_ci_receipt_for_sha(
+    cwd: str,
+    expected_sha: str,
+    configured_repo: str,
+    repo: str,
+    required: bool,
+    merge: bool,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    // Validate explicit repository identity BEFORE any early return on optional/missing receipts.
+    if !repo.is_empty() && repo != configured_repo {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
+    }
+    let sha = ascii_lower(expected_sha)
+    let path = join_path(cwd, ".ops/pre_pr_receipts/$sha.json")
+    if sha.len() != 40 || !fs_exists(path) {
+        if !required { return allow_decision() }
+        if merge {
+            return deny_decision("pr_verify_gate_merge_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr merge`.")
+        }
+        return deny_decision("pr_verify_gate_create_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr create`.")
+    }
+    let .Some(rec) = ge_read_json_file_map(path) else {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Corrupt pre-PR receipt for HEAD.")
+    }
+    let ts = first_non_empty(map_get_str(rec, "timestamp_utc"), map_get_str(rec, "timestamp"))
+    if ascii_lower(ge_trim(map_get_str(rec, "head_sha"))) != sha || !map_get_bool(rec, "all_passed") || ge_trim(ts).is_empty() {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Expected a timestamped passing pre-PR receipt for HEAD $sha.")
+    }
+    allow_decision()
+}
+
+priv fn ge_eval_pr_invocation(
+    base_root: str,
+    event_cwd: str,
+    command_line: str,
+    segs: Vec<GeCmdSeg>,
+    inv: GePrInvocation,
+    shell: GeShellKind,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let seg_idx: u64 = match inv {
+        .Create(si, _) => si,
+        .Merge(si, _) => si,
+    }
+    let .Some(cwd) = ge_resolve_pr_guard_root(base_root, event_cwd, segs, seg_idx, shell) else {
+        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
+    }
+    let (policy, config_err) = ge_resolve_pr_gate_policy(base_root, cwd)
+    if config_err is .Some(why) {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Fail-closed on configuration error: $why.")
+    }
+    if !policy.enabled {
+        return allow_decision()
+    }
+    let require_create_receipt = policy.require_create_receipt
+    let require_merge_receipt = policy.require_merge_receipt
+    let configured_repo = policy.configured_repo
+    // Require a resolved Git repository root before applying optional merge defaults
+    // so scoped workspace fallbacks cannot silently skip an enclosing repo's policy.
+    if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
+        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve Git repository root within workspace.")
+    }
+    let inherited_env = ge_simulate_env_at(segs, seg_idx, shell)
+    if inherited_env.gh_host_invalid {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unsupported GH_HOST environment override.")
+    }
+    match inv {
+        .Create(_, target) => {
+            if target.invalid_reason is .Some(why) {
+                return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid `gh pr create` target option: $why.")
+            }
+            let effective_repo = if !target.repo.is_empty() {
+                target.repo
+            } else if !target.env_state.gh_repo.is_empty() {
+                target.env_state.gh_repo
+            } else if target.env_state.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else if target.env_state.gh_repo_unset {
+                ""
+            } else if inherited_env.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else {
+                inherited_env.gh_repo
+            }
+            if !target.head.is_empty() {
+                let raw_head = target.head
+                let colon_idx: u64 = loop (k: u64 = 0) {
+                    if k >= raw_head.len() || raw_head.byte(k) == 58 { break k }
+                    continue(k + 1)
+                }
+                let branch_raw = if colon_idx < raw_head.len() {
+                    ge_slice(raw_head, colon_idx + 1, raw_head.len())
+                } else {
+                    raw_head.clone()
+                }
+                let branch_name = if branch_raw.starts_with("refs/heads/") {
+                    ge_slice(branch_raw, 11, branch_raw.len())
+                } else {
+                    branch_raw
+                }
+                if branch_name == "main" || branch_name == "master" {
+                    return deny_decision(
+                        "pr_verify_gate_main_branch",
+                        "[PR-VERIFY-GATE] Cannot run `gh pr create` targeting main/master branch.",
+                    )
+                }
+                // `gh pr create --head` skips pushing and targets the live remote branch;
+                // an offline Fs-only hook cannot prove remote head freshness against cached refs.
+                if require_create_receipt {
+                    return deny_decision(
+                        "pr_verify_gate_head",
+                        "[PR-VERIFY-GATE] Explicit --head/-H '$raw_head' on `gh pr create` cannot verify live remote head freshness offline; checkout the verified branch and omit --head.",
+                    )
+                }
+            }
+            if ge_read_git_head_raw(cwd) is .Some(ht) {
+                if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
+                    return deny_decision(
+                        "pr_verify_gate_main_branch",
+                        "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
+                    )
+                }
+            }
+            let target_sha = ge_resolve_git_head_sha(cwd) ?? ""
+            // Inspect the complete command line so piped stdin bodies (`echo ... | gh pr create --body-file -`)
+            // cannot bypass prohibited P0 marker enforcement.
+            let cmd_lo = ascii_lower(command_line)
+            if cmd_lo.contains("forbidden_script_tag") || cmd_lo.contains("unexpected_script_tag_added") {
+                return deny_decision(
+                    "pr_verify_gate_p0_violation",
+                    "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
+                )
+            }
+            ge_check_ci_receipt_for_sha(cwd, target_sha, configured_repo, effective_repo, require_create_receipt, false)
+        }
+        .Merge(_, target) => {
+            if target.invalid_reason is .Some(why) {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Invalid `gh pr merge` target option: $why.")
+            }
+            let effective_repo = if !target.repo.is_empty() {
+                target.repo
+            } else if !target.env_state.gh_repo.is_empty() {
+                target.env_state.gh_repo
+            } else if target.env_state.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else if target.env_state.gh_repo_unset {
+                ""
+            } else if inherited_env.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else {
+                inherited_env.gh_repo
+            }
+            // Validate explicit repository identity against workspace config independently of receipt availability.
+            if !effective_repo.is_empty() && !configured_repo.is_empty() && effective_repo != configured_repo {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
+            }
+            let head_sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
+            let receipt_path = join_path(cwd, ".ops/pr_verify_receipt.json")
+            let has_legacy_receipt = fs_exists(receipt_path)
+            // When mandatory merge verification is active (or a legacy receipt exists) and
+            // `--match-head-commit <SHA>` is supplied, reject any SHA that conflicts with
+            // the checkout HEAD whose receipt is being validated.
+            if !target.match_head_commit.is_empty() && (require_merge_receipt || has_legacy_receipt) {
+                let mhc = target.match_head_commit
+                let matches_head = !head_sha.is_empty() && (head_sha == mhc || (mhc.len() >= 7 && head_sha.starts_with(mhc)))
+                if !matches_head {
+                    return deny_decision(
+                        "pr_verify_gate_merge",
+                        "[PR-VERIFY-GATE] Explicit --match-head-commit '$mhc' does not match verified checkout HEAD '$head_sha'.",
+                    )
+                }
+            }
+            if !has_legacy_receipt {
+                let ci_dec = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, effective_repo, require_merge_receipt, true)
+                if !ci_dec.allow {
+                    return ci_dec
+                }
+                // Mandatory CI-receipt-only merge MUST pin the exact 40-char verified commit SHA
+                // via `--match-head-commit <HEAD>` so GitHub refuses merging an unrelated PR head.
+                if require_merge_receipt && (target.match_head_commit.len() != 40 || target.match_head_commit != head_sha) {
+                    return deny_decision(
+                        "pr_verify_gate_merge",
+                        "[PR-VERIFY-GATE] Mandatory merge verification requires exact 40-char --match-head-commit matching verified HEAD '$head_sha'.",
+                    )
+                }
+                return allow_decision()
+            }
+            // An explicit legacy receipt must still bind this target (including GH_REPO), even if CI passed.
+            let .Some(rec) = ge_read_json_file_map(receipt_path) else {
+                return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
+            }
+            let eff_target = GeMergeTarget {
+                pr_number: target.pr_number,
+                repo: effective_repo,
+                match_head_commit: target.match_head_commit,
+                env_state: target.env_state,
+                invalid_reason: target.invalid_reason,
+            }
+            if ge_validate_merge_receipt(rec, cwd, eff_target) is .Some(why) {
+                return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
+            }
+            // A valid legacy receipt can stand alone when merge receipts are optional, but cannot override failed CI.
+            let ci_legacy = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, "", false, true)
+            if !ci_legacy.allow {
+                return ci_legacy
+            }
+            // Under mandatory merge verification, BOTH receipt paths require exact 40-char
+            // `--match-head-commit <HEAD>` so stale local receipts cannot merge an advanced remote PR head.
+            if require_merge_receipt && (eff_target.match_head_commit.len() != 40 || eff_target.match_head_commit != head_sha) {
+                return deny_decision(
+                    "pr_verify_gate_merge",
+                    "[PR-VERIFY-GATE] Mandatory merge verification requires exact 40-char --match-head-commit matching verified HEAD '$head_sha'.",
+                )
+            }
+            allow_decision()
+        }
+    }
+}
+
+pub fn ge_check_pr_verify_gate(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
+        return allow_decision()
+    }
+    let shell = ge_detect_shell_kind(root, event)
+    // Inspect original tokens. The generic message scrubber treats -m as a
+    // value-taking option, but gh pr merge -m 42 selects merge mode for PR 42.
+    let split = ge_split_cmd_segments_with_ops(event.command_line, shell)
+    if split.subst_mentions_pr {
+        return deny_decision(
+            "pr_verify_gate_workspace",
+            "[PR-VERIFY-GATE] Command substitution containing `gh pr` is rejected (fail-closed).",
+        )
+    }
+    let segs = split.segs
+    let invocations: Vec<GePrInvocation> = []
+    loop (si: u64 = 0) {
+        if si >= segs.len() { break }
+        let tk = ge_tokenize_pr_segment(segs[si].text, shell)
+        if !tk.ok {
+            if ge_text_mentions_gh_pr(segs[si].text) {
+                return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Unparseable `gh pr` command segment rejected (fail-closed).")
+            }
+            continue(si + 1)
+        }
+        if tk.tokens.is_empty() {
+            continue(si + 1)
+        }
+        if ge_extract_pr_invocation(si, tk.tokens) is .Some(inv) {
+            invocations.push(move inv)
+        }
+        continue(si + 1)
+    }
+    if invocations.is_empty() {
+        return allow_decision()
+    }
+    // Fail closed when ANY command/process/expandable-heredoc substitution accompanies
+    // a PR invocation (e.g. `gh pr create --title "$(git switch ...)"`).
+    if split.has_cmd_subst {
+        return deny_decision(
+            "pr_verify_gate_workspace",
+            "[PR-VERIFY-GATE] Command substitution alongside `gh pr` is rejected (fail-closed).",
+        )
+    }
+    let .Some(base_root) = ge_resolve_guard_root(event) else {
+        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
+    }
+    // Resolve and validate EACH PR invocation independently against its own working
+    // directory, control-flow state, target repository, explicit --head, and receipts.
+    for inv in invocations {
+        let decision = ge_eval_pr_invocation(base_root, event.cwd, event.command_line, segs, inv, shell)
+        if !decision.allow {
+            return decision
+        }
+    }
+    allow_decision()
+}

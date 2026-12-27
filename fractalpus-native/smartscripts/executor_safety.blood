@@ -1,0 +1,482 @@
+namespace smartscripts
+
+pub fn exec_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn exec_ascii_lower_norm_slash(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else if b == 92 {
+            out.push_byte(47)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_safe_identifier(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn check_no_path_traversal(path: str) fails { ExecError } {
+    let norm = exec_ascii_lower_norm_slash(path.trim())
+    if norm == ".." || norm.starts_with("../") || norm.ends_with("/..") || norm.contains("/../") {
+        fail .ForbiddenPath("rejected path traversal segment '..' in '${path}'")
+    }
+}
+
+pub fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") {
+        return true
+    }
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
+pub fn strip_utf8_bom_exec(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+// Pure-Blood FIPS 180-4 SHA-256 (zero std.crypto, zero std.Unsafe) used only for
+// non-secret file-freshness checks (expected_ci_status_sha256 parity).
+@overflow(wrap)
+pub fn sha256_hex(input: str) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg = std.bytes.Bytes.with_capacity(input.len() + 72)
+    msg.push_str(input)
+    let bit_len: u64 = input.len() * 8
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(bit_len)
+
+    let raw = msg.view_of()
+    let blocks = raw.len() / 64
+    let w: [u32; 64] = [0u32; 64]
+
+    for blk in 0..blocks {
+        let base = blk * 64
+        for i in 0..16 {
+            let off = base + i * 4
+            w[i] = (raw[off].to_u32() << 24)
+                | (raw[off + 1].to_u32() << 16)
+                | (raw[off + 2].to_u32() << 8)
+                | raw[off + 3].to_u32()
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3)
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+            let ch = (e & f) ^ ((e ^ 0xffff_ffffu32) & g)
+            let temp1 = h + s1 + ch + k[i] + w[i]
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += h
+    }
+
+    let state: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for word in state {
+        loop (shift: i64 = 28) {
+            if shift < 0 {
+                break
+            }
+            let nibble = ((word >> shift.to_u32()) & 0xfu32).to_u64()
+            out.push_byte(hex_digits.byte(nibble))
+            continue(shift - 4)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn check_bucket_a_safe(value: str) fails { ExecError } {
+    // Reject shell injection metacharacters.
+    if value.contains("&&") {
+        fail .ShellInjection("rejected shell metacharacter '&&' in '${value}'")
+    }
+    if value.contains("||") {
+        fail .ShellInjection("rejected shell metacharacter '||' in '${value}'")
+    }
+    if value.contains("$(") {
+        fail .ShellInjection("rejected shell metacharacter '$(' in '${value}'")
+    }
+    if value.contains(";") {
+        fail .ShellInjection("rejected shell metacharacter ';' in '${value}'")
+    }
+    if value.contains("|") {
+        fail .ShellInjection("rejected shell metacharacter '|' in '${value}'")
+    }
+    if value.contains("`") {
+        fail .ShellInjection("rejected shell metacharacter '`' in '${value}'")
+    }
+    if value.contains(">") {
+        fail .ShellInjection("rejected shell metacharacter '>' in '${value}'")
+    }
+    if value.contains("<") {
+        fail .ShellInjection("rejected shell metacharacter '<' in '${value}'")
+    }
+    if value.contains("\n") {
+        fail .ShellInjection("rejected newline control character in '${value}'")
+    }
+    if value.contains("\r") {
+        fail .ShellInjection("rejected carriage return control character in '${value}'")
+    }
+
+    // Reject forbidden credential/secret path patterns (case-insensitive, '/' normalized).
+    let low = exec_ascii_lower_norm_slash(value)
+    if low.contains(".env") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.env' in '${value}'")
+    }
+    if low.contains("id_rsa") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_rsa' in '${value}'")
+    }
+    if low.contains("id_ed25519") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_ed25519' in '${value}'")
+    }
+    if low.contains(".aws/credentials") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.aws/credentials' in '${value}'")
+    }
+    if low.contains(".ssh/") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.ssh/' in '${value}'")
+    }
+    if low.contains(".npmrc") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.npmrc' in '${value}'")
+    }
+    if low.contains(".netrc") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.netrc' in '${value}'")
+    }
+    if low.contains("secrets.json") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'secrets.json' in '${value}'")
+    }
+    if low.contains("credentials.json") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'credentials.json' in '${value}'")
+    }
+}
+
+pub fn interpolate_with_context(
+    tmpl: str,
+    inputs: std.SecureMap<str, TypedValue>,
+    ctx: std.SecureMap<str, str>,
+    item_opt: Option<str>,
+    strict_unresolved: bool,
+) -> str fails { ExecError } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let tlen = tmpl.len()
+    loop (pos: u64 = 0) {
+        if pos >= tlen {
+            break
+        }
+        let open_opt: Option<u64> = (try { tmpl.find_from("{{", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = tmpl[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = tmpl[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { tmpl.find_from("}}", open_idx + 2)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            if strict_unresolved {
+                fail .StepFailed("unclosed template placeholder in '${tmpl}'")
+            }
+            let rest: view str = tmpl[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = tmpl[open_idx + 2..close_idx]
+        let key = key_view.trim()
+        if key == "item" && item_opt is .Some(it) {
+            check_bucket_a_safe(it)?
+            out.push_str(it)
+        } else if inputs.get_view_str(key) is .Some(tv) {
+            let rendered = typed_value_to_str(tv)
+            check_bucket_a_safe(rendered)?
+            out.push_str(rendered)
+        } else if ctx.get_view_str(key) is .Some(cv) {
+            check_bucket_a_safe(cv)?
+            out.push_str(cv)
+        } else if key.starts_with("inputs.") {
+            let stripped: view str = key[7..]
+            if inputs.get_view_str(stripped) is .Some(tv2) {
+                let rendered2 = typed_value_to_str(tv2)
+                check_bucket_a_safe(rendered2)?
+                out.push_str(rendered2)
+            } else if strict_unresolved {
+                fail .StepFailed("unresolved template placeholder '{{${key}}}'")
+            } else {
+                let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+                out.push_str(raw_ph)
+            }
+        } else if strict_unresolved {
+            fail .StepFailed("unresolved template placeholder '{{${key}}}'")
+        } else {
+            let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+            out.push_str(raw_ph)
+        }
+        continue(close_idx + 2)
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+pub fn interpolate_template(tmpl: str, inputs: std.SecureMap<str, TypedValue>) -> str fails { ExecError } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let tlen = tmpl.len()
+    loop (pos: u64 = 0) {
+        if pos >= tlen {
+            break
+        }
+        let open_opt: Option<u64> = (try { tmpl.find_from("{{", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = tmpl[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = tmpl[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { tmpl.find_from("}}", open_idx + 2)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            let rest: view str = tmpl[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = tmpl[open_idx + 2..close_idx]
+        let key = key_view.trim()
+        if inputs.get_view_str(key) is .Some(tv) {
+            let rendered = typed_value_to_str(tv)
+            check_bucket_a_safe(rendered)?
+            out.push_str(rendered)
+        } else {
+            let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+            out.push_str(raw_ph)
+        }
+        continue(close_idx + 2)
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+pub fn lookup_condition_value(values: std.SecureMap<str, str>, field_path: str) -> Option<str> {
+    if values.get_view_str(field_path) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if field_path.starts_with("inputs.") {
+        let stripped: view str = field_path[7..]
+        if values.get_view_str(stripped) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    if field_path.starts_with("outputs.") {
+        let stripped: view str = field_path[8..]
+        if values.get_view_str(stripped) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn eval_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> bool {
+    if cond.operator == "empty" {
+        let .Some(actual) = lookup_condition_value(values, cond.field_path) else {
+            return true
+        }
+        return actual.trim().is_empty()
+    }
+    if cond.operator == "any_non_empty" {
+        let paths = cond.field_path.split(",")
+        for raw_p in paths {
+            let p = raw_p.trim()
+            if !p.is_empty() {
+                if lookup_condition_value(values, p) is .Some(v) {
+                    if !v.trim().is_empty() {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let actual_opt = lookup_condition_value(values, cond.field_path)
+    let .Some(actual) = actual_opt else {
+        return false
+    }
+    if cond.operator == "non_empty" {
+        return !actual.trim().is_empty()
+    }
+    if cond.operator == "list_non_empty" {
+        return !decode_list_items(actual).is_empty()
+    }
+    if cond.operator == "gt_zero" {
+        let parsed = std.num.parse_i64(actual.trim()) catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        return parsed > 0
+    }
+    if cond.operator == "safe_identifier" {
+        return is_safe_identifier(actual)
+    }
+    if cond.operator == "equals" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual == exp
+    }
+    if cond.operator == "not_equals" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual != exp
+    }
+    if cond.operator == "not_equals_field" {
+        let .Some(other_path) = cond.expected else {
+            return false
+        }
+        let .Some(other_val) = lookup_condition_value(values, other_path) else {
+            return false
+        }
+        return exec_ascii_lower(actual.trim()) != exec_ascii_lower(other_val.trim())
+    }
+    if cond.operator == "contains" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual.contains(exp)
+    }
+    false
+}
+
+pub fn new_secure_bool_map() -> std.SecureMap<str, bool> needs { std.sys.Random } fails { ExecError } {
+    std.SecureMap.new<str, bool>() catch {
+        std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+    }
+}
+
+pub fn is_forbidden_shell_launcher(program: str) -> bool {
+    let low = exec_ascii_lower_norm_slash(program.trim())
+    low == "sh"
+        || low == "bash"
+        || low == "cmd"
+        || low == "cmd.exe"
+        || low == "powershell"
+        || low == "pwsh"
+        || low.ends_with("/sh")
+        || low.ends_with("/bash")
+        || low.ends_with("/cmd.exe")
+        || low.ends_with("/powershell.exe")
+        || low.ends_with("/pwsh.exe")
+}
+
+pub fn record_output(
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+    key: str,
+    val: str,
+) {
+    outputs.insert(key.clone(), val.clone())
+    cond_values.insert("outputs.${key}", val.clone())
+    cond_values.insert(key.clone(), val.clone())
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}

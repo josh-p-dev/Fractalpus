@@ -797,6 +797,27 @@ class AutopilotDaemonSupervisor:
     def _timeout_for_subsystem(self, name: str) -> float:
         return self.subsystem_timeouts.get(name, self.subsystem_timeout_seconds)
 
+    def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
+        cadence = self.cadences[name]
+        with self._in_flight_lock:
+            existing = self._in_flight.get(name)
+            if existing is None:
+                return None
+            thread: threading.Thread = existing["thread"]
+            if thread.is_alive():
+                return SubsystemReceipt(
+                    name=name,
+                    ok=False,
+                    status="in_flight_timeout",
+                    ran_utc=_utc_iso(now_ts),
+                    duration_ms=0.0,
+                    cadence_sec=cadence,
+                    summary={"reason": "previous_execution_still_running"},
+                    error="previous_execution_still_running",
+                )
+            self._in_flight.pop(name, None)
+            return None
+
     def _start_isolated_subsystem(
         self,
         name: str,
@@ -829,6 +850,7 @@ class AutopilotDaemonSupervisor:
                 "cadence": cadence,
                 "now_ts": now_ts,
                 "t0": time.perf_counter(),
+                "finished_at": None,
                 "done": done_evt,
                 "summary": None,
                 "error": None,
@@ -840,7 +862,9 @@ class AutopilotDaemonSupervisor:
                 except Exception as exc:
                     state["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
-                    state["elapsed_ms"] = round((time.perf_counter() - state["t0"]) * 1000.0, 2)
+                    finished_at = time.perf_counter()
+                    state["finished_at"] = finished_at
+                    state["elapsed_ms"] = round((finished_at - state["t0"]) * 1000.0, 2)
                     done_evt.set()
                     with self._in_flight_lock:
                         if self._in_flight.get(name) is state:
@@ -866,12 +890,19 @@ class AutopilotDaemonSupervisor:
         name = str(state["name"])
         cadence = float(state["cadence"])
         now_ts = float(state["now_ts"])
+        t0 = float(state["t0"])
         done_evt: threading.Event = state["done"]
-        remaining = max(0.0, timeout_s - (time.perf_counter() - float(state["t0"])))
+        remaining = max(0.0, timeout_s - (time.perf_counter() - t0))
         finished = done_evt.wait(timeout=remaining)
         self._last_run_ts[name] = now_ts
-        if not finished:
-            elapsed_ms = round((time.perf_counter() - float(state["t0"])) * 1000.0, 2)
+        finished_at = state.get("finished_at")
+        elapsed_s = (
+            (float(finished_at) - t0)
+            if isinstance(finished_at, (int, float))
+            else (time.perf_counter() - t0)
+        )
+        if not finished or elapsed_s > timeout_s:
+            elapsed_ms = round(elapsed_s * 1000.0, 2)
             receipt = SubsystemReceipt(
                 name=name,
                 ok=False,
@@ -926,6 +957,10 @@ class AutopilotDaemonSupervisor:
         now_ts: float,
         force: bool,
     ) -> SubsystemReceipt:
+        stalled = self._check_stalled_in_flight(name, now_ts)
+        if stalled is not None:
+            self._last_receipts[name] = stalled.to_dict()
+            return stalled
         cadence = self.cadences[name]
         last_ts = self._last_run_ts.get(name)
         if not force and last_ts is not None and (now_ts - last_ts) < cadence:
@@ -974,6 +1009,11 @@ class AutopilotDaemonSupervisor:
         immediate_receipts: dict[str, SubsystemReceipt] = {}
 
         for name in self.active_subsystems:
+            stalled = self._check_stalled_in_flight(name, now_ts)
+            if stalled is not None:
+                self._last_receipts[name] = stalled.to_dict()
+                immediate_receipts[name] = stalled
+                continue
             cadence = self.cadences[name]
             last_ts = self._last_run_ts.get(name)
             if not force_all and last_ts is not None and (now_ts - last_ts) < cadence:
@@ -998,8 +1038,10 @@ class AutopilotDaemonSupervisor:
             else:
                 pending_states.append((name, started))
 
-        # Collect isolated worker results using each subsystem's bounded deadline.
-        for name, state in pending_states:
+        # Collect isolated worker results ordered by ascending deadline so tight budgets fail promptly.
+        for name, state in sorted(
+            pending_states, key=lambda item: self._timeout_for_subsystem(item[0])
+        ):
             receipt = self._finalize_isolated_subsystem(
                 state,
                 dry_run=dry_run,

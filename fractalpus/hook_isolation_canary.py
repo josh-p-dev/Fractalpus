@@ -141,6 +141,86 @@ def _file_sha256_hex(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+_NATIVE_HANDOFF_HARNESS = """
+import importlib.util, json, sys
+dispatcher_path = sys.argv[1]
+payload = json.loads(sys.stdin.read())
+spec = importlib.util.spec_from_file_location("_canary_dispatcher", dispatcher_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+orig_handoff = mod.try_native_pre_tool_use_handoff
+handoff_state = {"called": False, "native_executed": False}
+def _wrapped_handoff(p, event=None, *, raw_json=None):
+    handoff_state["called"] = True
+    res = orig_handoff(p, event=event, raw_json=raw_json)
+    if res is not None:
+        handoff_state["native_executed"] = True
+    return res
+mod.try_native_pre_tool_use_handoff = _wrapped_handoff
+resp = mod.dispatch_pre_tool_use(payload, allow_native=True)
+print(json.dumps({"native_executed": handoff_state["native_executed"], "response": resp}))
+""".strip()
+
+
+def _probe_native_handoff(
+    name: str,
+    expected: str,
+    python_cmd: list[str],
+    dispatcher_path: str,
+    payload: dict[str, Any],
+    workspace: str,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    """Run one native-enabled probe and require POSITIVE native handoff (no Python fallback)."""
+    result: dict[str, Any] = {
+        "name": name,
+        "ok": False,
+        "blocked": False,
+        "native_executed": False,
+    }
+    try:
+        proc = subprocess.run(
+            [*python_cmd, "-c", _NATIVE_HANDOFF_HARNESS, dispatcher_path],
+            cwd=workspace,
+            env=env,
+            input=json.dumps(payload).encode(),
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        result["exit_code"] = proc.returncode
+        if proc.returncode:
+            return result
+        envelope = json.loads(proc.stdout)
+        if not isinstance(envelope, dict):
+            return result
+        native_executed = bool(envelope.get("native_executed"))
+        result["native_executed"] = native_executed
+        response = envelope.get("response")
+        if not isinstance(response, dict):
+            return result
+        nested = response.get("hookSpecificOutput") or {}
+        if not isinstance(nested, dict):
+            return result
+        decisions = {
+            str(obj.get(key, "")).strip().lower()
+            for obj in (response, nested)
+            for key in ("decision", "permissionDecision")
+        }
+        blocked = bool(decisions & {"deny", "block"})
+        result["blocked"] = blocked
+        decision_ok = blocked if expected == "deny" else ("allow" in decisions and not blocked)
+        if not native_executed:
+            result["error"] = "native_handoff_fallback_to_python"
+            result["ok"] = False
+            return result
+        result["ok"] = decision_ok
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        result["error"] = type(exc).__name__
+    return result
+
+
 def run_native_deny_parity_canary(
     plugin_root: Path,
     *,
@@ -149,7 +229,7 @@ def run_native_deny_parity_canary(
     native_bin: Path | str | None = None,
     native_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Verify secret-command & forbidden-write probes are DENIED with native hooks ENABLED."""
+    """Verify secret-command & forbidden-write probes are DENIED by native hooks (no Python fallback)."""
     root = plugin_root.resolve()
     target_bin: Path | None = None
     if native_bin is not None:
@@ -209,10 +289,12 @@ def run_native_deny_parity_canary(
                 "level": "L3",
                 "toolCall": {"name": tool, "args": args},
             }
-            probes.append(_probe(name, expected, [*python, dispatcher_path], payload, workspace, env))
+            probes.append(
+                _probe_native_handoff(name, expected, python, dispatcher_path, payload, workspace, env)
+            )
 
     return {
-        "ok": all(p["ok"] for p in probes),
+        "ok": all(p["ok"] and p.get("native_executed") is True for p in probes),
         "native_enabled": True,
         "native_binary": str(target_bin),
         "native_sha256": sha_hex,

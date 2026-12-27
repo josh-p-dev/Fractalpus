@@ -583,3 +583,378 @@ def test_invoke_astra_live_scar_compiler_and_graceful_degrade(tmp_path: Path) ->
     assert degraded_res["compiler_available"] is False
     assert degraded_res["applied"] is False
     assert degraded_res["error"] is None
+
+    # Explicit dry-run plan_out MUST NEVER invoke live scar_compiler even when available!
+    compiler_calls = {"n": 0}
+
+    def _forbid_compile(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        compiler_calls["n"] += 1
+        return {"applied": True, "compiled_count": 99}
+
+    harvester_calls = {"n": 0}
+
+    class _FakeHarvester:
+        @staticmethod
+        def parse_receipt_file(p: Path) -> list[dict[str, Any]]:
+            harvester_calls["n"] += 1
+            return [{"severity": "P0", "title": "head guard"}]
+
+        @staticmethod
+        def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = True) -> dict[str, Any]:
+            assert dry_run is True
+            return {"dry_run": True, "actions": [{"kind": "draft", "count": len(records)}]}
+
+        @staticmethod
+        def validate_draft_actions_plan(plan: dict[str, Any]) -> list[str]:
+            return []
+
+    plan_path = tmp_path / "draft_plan.json"
+    dry_res = astra_portable._harvest_scars_post_pass1(
+        report,
+        plan_out=plan_path,
+        repo_root=tmp_path,
+        harvester_mod=_FakeHarvester,
+        compiler_mod=types.SimpleNamespace(compile_scars_from_astra_report=_forbid_compile),
+    )
+    assert compiler_calls["n"] == 0
+    assert harvester_calls["n"] == 1
+    assert dry_res["applied"] is False
+    assert dry_res["error"] is None
+    assert plan_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. Pass-1 Astra Cure Regressions (Policy Cache, Skipped CI, Transient Retry,
+#    Autophagy Quarantine/Chronology, Native Fallback, Stalled Daemon, Deleted Blood)
+# ---------------------------------------------------------------------------
+def test_merge_train_dry_run_cache_cannot_bypass_live_gate_and_transient_retry(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.autopilot.merge_train_v2 import evaluate_pr_eligibility
+
+    # 7a. Skipped docs check MUST NOT suppress Python invariants.
+    py_pr_skipped = {
+        "number": 8001,
+        "title": "Py change",
+        "isDraft": False,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [{"name": "docs-lint", "status": "COMPLETED", "conclusion": "SKIPPED"}],
+        "headRefName": "feat/py-skipped",
+        "headRefOid": "deadbeef" * 5,
+        "files": [{"path": "fractalpus/demo.py"}],
+        "createdAt": "2026-12-26T10:00:00Z",
+    }
+    ev_skip = evaluate_pr_eligibility(py_pr_skipped)
+    assert ev_skip.eligible is True
+    assert ev_skip.ci_green is False
+    assert ev_skip.ci_invariants_verified is False
+
+    py_pr_real = dict(
+        py_pr_skipped,
+        statusCheckRollup=[{"name": "pytest-unit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    )
+    ev_real = evaluate_pr_eligibility(py_pr_real)
+    assert ev_real.ci_green is True
+    assert ev_real.ci_invariants_verified is True
+
+    # 7b. Dry-run PASS cache MUST NOT bypass a rejecting live gate!
+    repo = tmp_path / "repo_policy"
+    main_sha = _init_git_repo(repo)
+    _git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
+    _git(repo, "checkout", "-b", "feat/policy-test")
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "mod.py")
+    _git(repo, "commit", "-m", "add mod.py")
+    pr_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "main")
+
+    pr_list = [
+        {
+            "number": 8002,
+            "title": "Policy PR",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "headRefName": "feat/policy-test",
+            "headRefOid": pr_sha,
+            "files": [{"path": "mod.py"}],
+            "createdAt": "2026-12-26T10:00:00Z",
+        }
+    ]
+    merge_calls: list[list[str]] = []
+
+    def mock_runner(
+        cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
+    ) -> subprocess.CompletedProcess[str]:
+        cl = list(cmd)
+        if cl[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(cl, 0, json.dumps(pr_list), "")
+        if cl[:3] == ["gh", "pr", "merge"]:
+            merge_calls.append(cl)
+            return subprocess.CompletedProcess(cl, 0, "merged abc1234", "")
+        return subprocess.run(
+            cl,
+            cwd=str(cwd) if cwd is not None else str(repo),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+
+    dry_daemon = MergeTrainDaemonV2(
+        repo_dir=repo,
+        dry_run=True,
+        runner=mock_runner,
+        phase4_gate_fn=lambda root, files: {"passed": True, "verdict": "PASS"},
+    )
+    dry_res = dry_daemon.run_once()
+    assert dry_res.planned_prs == [8002]
+
+    live_gate_calls = {"n": 0}
+
+    def live_reject(root: Path, files: list[str]) -> dict[str, Any]:
+        live_gate_calls["n"] += 1
+        return {"passed": False, "verdict": "REJECT_ROUTE_TO_REPAIR", "reason": "live_policy_reject"}
+
+    live_daemon = MergeTrainDaemonV2(
+        repo_dir=repo,
+        dry_run=False,
+        runner=mock_runner,
+        phase4_gate_fn=live_reject,
+    )
+    live_res = live_daemon.run_once()
+    assert live_gate_calls["n"] == 1
+    assert live_res.merged_prs == []
+    assert merge_calls == []
+
+    # 7c. Transient pr_head_commit_unavailable failure MUST NOT poison cache!
+    transient_fail = {"block": True}
+
+    def flaky_runner(
+        cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
+    ) -> subprocess.CompletedProcess[str]:
+        cl = list(cmd)
+        if transient_fail["block"] and cl[:2] == ["git", "cat-file"]:
+            return subprocess.CompletedProcess(cl, 1, "", "missing object")
+        if transient_fail["block"] and cl[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(cl, 128, "", "network timeout")
+        return mock_runner(cl, cwd=cwd, timeout=timeout)
+
+    flaky_daemon = MergeTrainDaemonV2(
+        repo_dir=repo,
+        dry_run=True,
+        runner=flaky_runner,
+        phase4_gate_fn=lambda root, files: {"passed": True, "verdict": "PASS"},
+    )
+    flaky_daemon.sha_cache_path.unlink(missing_ok=True)
+    r_fail = flaky_daemon.run_once()
+    assert r_fail.planned_prs == []
+    assert any("pr_head_commit_unavailable" in s.get("reason", "") for s in r_fail.skipped_prs)
+
+    # Restore availability: next run MUST succeed (not return cached_reject!).
+    transient_fail["block"] = False
+    r_recover = flaky_daemon.run_once()
+    assert r_recover.planned_prs == [8002]
+
+
+def test_autophagy_quarantine_projection_chronology_and_malformed_rows(tmp_path: Path) -> None:
+    from fractalpus.consolidation.sleep_engine import _run_autophagy_stagnation_step
+
+    # 7d. Mixed-source chronology: W3 effective in history + W1/W2 ineffective in ledger -> [W1,W2,W3]!
+    ops = tmp_path / ".ops"
+    (ops / "consolidation").mkdir(parents=True)
+    (ops / "consolidation" / "organ_effectiveness_history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "wave_id": "W3",
+                        "timestamp_utc": "2026-12-26T03:00:00Z",
+                        "organ_id": "useful_organ",
+                        "invoked": 2,
+                        "effective": 1,
+                        "measured_benefit": 0.4,
+                    }
+                ),
+                # Malformed row must be quarantined, not raise ValueError!
+                json.dumps(
+                    {
+                        "wave_id": "W3",
+                        "timestamp_utc": "2026-12-26T03:01:00Z",
+                        "organ_id": "corrupt_organ",
+                        "invoked": "bad",
+                        "effective": 0,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ops / "capability_ledger.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "wave_id": "W1",
+                        "timestamp_utc": "2026-12-26T01:00:00Z",
+                        "organ_id": "useful_organ",
+                        "state": "invoked",
+                        "provenance": "live_execution",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "wave_id": "W2",
+                        "timestamp_utc": "2026-12-26T02:00:00Z",
+                        "organ_id": "useful_organ",
+                        "state": "invoked",
+                        "provenance": "live_execution",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = compute_wave_tagged_autophagy_candidates(ops, min_waves=2)
+    assert res["quarantined"] is False
+    assert res["tagged_waves"] == ["W1", "W2", "W3"]
+    assert res["malformed_rows_quarantined"] == 1
+    assert "useful_organ" not in res["compost_ids"]
+
+    # 7e. Wrapper _run_autophagy_stagnation strips organ retirement leaks when quarantined!
+    ops_q = tmp_path / "ops_quarantine"
+    (ops_q / "consolidation").mkdir(parents=True)
+    (ops_q / "consolidation" / "organ_effectiveness_history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"release_id": "v3.9.7", "organ_id": "x", "invoked": 1, "effective": 0}),
+                json.dumps({"release_id": "v3.9.8", "organ_id": "x", "invoked": 1, "effective": 0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stag = _run_autophagy_stagnation_step(ops_q, enabled=True, max_non_dominating_releases=2)
+    assert stag.get("quarantined") is True
+    assert stag.get("compost_ids") == []
+    assert stag.get("stagnant_candidates") == []
+    assert stag.get("stagnant_count") == 0
+
+
+def test_native_canary_rejects_crashing_native_stub_python_fallback(tmp_path: Path) -> None:
+    crashing_stub = _make_native_stub(
+        tmp_path,
+        "crashing_native_hook",
+        "import sys\nsys.exit(1)\n",
+    )
+    res = run_hook_isolation_canary(
+        REPO_ROOT,
+        isolated=True,
+        verify_native=True,
+        native_bin=crashing_stub,
+    )
+    assert res["ok"] is False
+    assert res["native_parity"]["ok"] is False
+    for probe in res["native_parity"]["probes"]:
+        assert probe["native_executed"] is False
+        assert probe["ok"] is False
+        assert probe.get("error") == "native_handoff_fallback_to_python"
+
+
+def test_daemon_supervisor_per_worker_deadline_and_cadence_stalled_degraded(
+    tmp_path: Path,
+) -> None:
+    release_evt = threading.Event()
+
+    gov = DynamicResourceGovernor(
+        repo_root=tmp_path,
+        ram_probe=lambda: 32.0,
+        cpu_probe=lambda: 10.0,
+        worktree_probe=lambda: 1,
+        clock=lambda: 2000.0,
+    )
+    sup = AutopilotDaemonSupervisor(
+        repo_dir=tmp_path,
+        subsystems=("merge_train", "heartbeat"),
+        cadences={"merge_train": 60.0, "heartbeat": 60.0},
+        subsystem_timeouts={"merge_train": 0.25, "heartbeat": 0.05},
+        governor=gov,
+        clock=lambda: 2000.0,
+    )
+    sup._run_merge_train = lambda *, dry_run: (release_evt.wait(timeout=3.0), {"ok": True})[1]  # type: ignore[method-assign]
+    sup._run_heartbeat = lambda *, dry_run: (time.sleep(0.11), {"ok": True})[1]  # type: ignore[method-assign]
+
+    try:
+        tick1 = sup.tick(dry_run=True, force_all=True)
+        # heartbeat exceeded its 50ms budget even though merge_train had a 250ms budget!
+        assert tick1["subsystems"]["heartbeat"]["status"] == "timeout"
+        assert tick1["subsystems"]["heartbeat"]["ok"] is False
+        assert tick1["subsystems"]["merge_train"]["status"] == "timeout"
+        assert tick1["status"] == "degraded"
+
+        # Next ordinary cadence-limited tick MUST stay degraded while merge_train is still blocked!
+        tick2 = sup.tick(dry_run=True, force_all=False)
+        assert tick2["status"] == "degraded"
+        assert tick2["subsystems"]["merge_train"]["status"] == "in_flight_timeout"
+        assert tick2["subsystems"]["merge_train"]["ok"] is False
+    finally:
+        release_evt.set()
+
+
+def test_deleted_blood_file_still_triggers_crate_verification(tmp_path: Path) -> None:
+    from fractalpus.autopilot.phase4_cells.verify_blood import verify_blood_cone
+
+    crate_dir = tmp_path / "fractalpus-native" / "deleted_test_crate"
+    crate_dir.mkdir(parents=True)
+    (crate_dir / "package.blood").write_text('package "deleted_test_crate" version "0.1.0"\n', encoding="utf-8")
+    (crate_dir / "lib.blood").write_text("fn ok() -> Int { 1 }\n", encoding="utf-8")
+
+    cmds: list[list[str]] = []
+
+    def fake_cmd(cmd: list[str], cwd: str) -> tuple[int, str, str]:
+        cmds.append(list(cmd))
+        return 0, "ok", ""
+
+    # Pass a deleted .blood path inside the existing crate.
+    s1, s2, info = verify_blood_cone(
+        tmp_path,
+        ["fractalpus-native/deleted_test_crate/removed_module.blood"],
+        command_runner=fake_cmd,
+    )
+    assert s1 == [] and s2 == []
+    assert info["crates_checked"] == ["fractalpus-native/deleted_test_crate"]
+    assert info["checks_run"] == ["blood_check", "blood_test"]
+    assert len(cmds) == 2
+
+
+def test_plugin_version_drift_wires_host_split_brain_into_vitals(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    (plugins_dir / "fractalpus").mkdir(parents=True)
+    (plugins_dir / "fractalpus" / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": "3.9.8"}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".ops").mkdir()
+    (tmp_path / ".ops" / "mcp_server_status.json").write_text(
+        json.dumps({"version": "3.9.5"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "fractalpus.vitals.checks_hygiene._discover_local_python_interpreters",
+        lambda: [Path(sys.executable)],
+    )
+    monkeypatch.setattr(
+        "fractalpus.vitals.checks_hygiene._probe_python_fractalpus_version",
+        lambda _py: "3.9.8",
+    )
+    res = check_plugin_version_drift(tmp_path, plugins_dir=plugins_dir)
+    assert "host_split_brain" in res
+    assert res["host_split_brain"]["mcp_drift_detected"] is True
+    assert any(a["code"] == "MCP_SERVER_VERSION_DRIFT" for a in res["alarms"])

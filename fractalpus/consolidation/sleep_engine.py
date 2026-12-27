@@ -1410,9 +1410,27 @@ def _run_autophagy_stagnation_step(
         wave_autophagy = compute_wave_tagged_autophagy_candidates(ops_path, min_waves=2)
         payload = {"enabled": True, "status": "ok", **dict(result), "wave_autophagy": wave_autophagy}
         if wave_autophagy.get("quarantined"):
+            raw_candidates = payload.get("stagnant_candidates")
+            filtered_candidates = (
+                [
+                    item
+                    for item in raw_candidates
+                    if isinstance(item, dict)
+                    and str(item.get("kind") or "").lower() != "organ"
+                    and "organ_id" not in item
+                ]
+                if isinstance(raw_candidates, list)
+                else []
+            )
+            payload["stagnant_candidates"] = filtered_candidates
+            payload["stagnant_count"] = len(filtered_candidates)
+            payload["compost_ids"] = [
+                str(item["id"]) for item in filtered_candidates if isinstance(item.get("id"), str)
+            ]
             payload["borax_shelfware_organs"] = []
             payload["borax_shelfware_count"] = 0
             payload["quarantined"] = True
+            payload["quarantine_reason"] = wave_autophagy.get("quarantine_reason")
         return payload
     except Exception as exc:  # noqa: BLE001
         return {
@@ -3069,6 +3087,8 @@ def _row_has_verified_positive_signal(row: Mapping[str, Any]) -> bool:
         if not isinstance(container, Mapping):
             continue
         mb = container.get("measured_benefit")
+        if isinstance(mb, (int, float)) and not isinstance(mb, bool) and mb > 0:
+            return True
         if isinstance(mb, Mapping) and any(
             isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
             for v in mb.values()
@@ -3090,25 +3110,84 @@ def compute_wave_tagged_autophagy_candidates(
     """Compute 2-wave autophagy candidates STRICTLY from real ``wave_id``-tagged live rows.
 
     Enforces P0 quarantine: refuses to prune or flag any organ when fewer than
-    ``min_waves`` distinct genuinely ``wave_id``-tagged waves exist, and ignores
-    untagged or fake-effective historical rows.
+    ``min_waves`` distinct genuinely ``wave_id``-tagged waves exist, ignores
+    untagged/fake-effective historical rows, quarantines malformed numeric rows,
+    and orders waves chronologically across both history and ledger sources.
     """
     ops_path = Path(ops_dir)
     threshold = max(2, int(min_waves))
-    wave_order: list[str] = []
-    seen_waves: set[str] = set()
+    seen_index: dict[str, int] = {}
+    wave_first_ts: dict[str, float] = {}
     # organ_id -> {wave_id: [invoked, effective]}
     per_organ: dict[str, dict[str, list[int]]] = {}
     untagged_ignored = 0
+    malformed_rows_quarantined = 0
 
-    def _record_wave_id(wid: str) -> None:
-        if wid not in seen_waves:
-            seen_waves.add(wid)
-            wave_order.append(wid)
+    def _parse_row_ts(row: dict[str, Any]) -> float | None:
+        for key in ("timestamp_utc", "ts_utc", "recorded_at", "evaluated_utc", "timestamp", "ts"):
+            raw = row.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            if isinstance(raw, str):
+                text = raw.strip()
+                if not text:
+                    continue
+                try:
+                    return float(text)
+                except ValueError:
+                    pass
+                try:
+                    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.timestamp()
+                except ValueError:
+                    continue
+        return None
+
+    def _safe_nonneg_int(val: Any) -> int | None:
+        if val is None:
+            return 0
+        if isinstance(val, bool):
+            return 0
+        if isinstance(val, int):
+            return max(0, val)
+        if isinstance(val, float):
+            return max(0, int(val))
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                return 0
+            try:
+                return max(0, int(text))
+            except ValueError:
+                return None
+        return None
+
+    def _natural_wave_key(wid: str) -> tuple[tuple[int, int | str], ...]:
+        tokens: list[tuple[int, int | str]] = []
+        for part in re.split(r"(\d+)", wid.lower()):
+            if not part:
+                continue
+            if part.isdigit():
+                tokens.append((0, int(part)))
+            else:
+                tokens.append((1, part))
+        return tuple(tokens)
+
+    def _record_wave_id(wid: str, row_ts: float | None) -> None:
+        if wid not in seen_index:
+            seen_index[wid] = len(seen_index)
+        if row_ts is not None:
+            prev = wave_first_ts.get(wid)
+            if prev is None or row_ts < prev:
+                wave_first_ts[wid] = row_ts
 
     history_path = ops_path / "consolidation" / "organ_effectiveness_history.jsonl"
     for row in _iter_jsonl_safe(history_path):
-        if not _is_live_post_wave_input(row):
+        if not isinstance(row, dict) or not _is_live_post_wave_input(row):
             continue
         wid = _extract_real_wave_id(row)
         if not wid:
@@ -3117,16 +3196,21 @@ def compute_wave_tagged_autophagy_candidates(
         oid = str(row.get("organ_id") or row.get("capability_id") or row.get("id") or "").strip()
         if not oid:
             continue
-        _record_wave_id(wid)
-        inv = int(row.get("invoked") or 0) if not isinstance(row.get("invoked"), bool) else 0
-        raw_eff = int(row.get("effective") or 0) if not isinstance(row.get("effective"), bool) else 0
+        inv = _safe_nonneg_int(row.get("invoked"))
+        raw_eff = _safe_nonneg_int(row.get("effective"))
+        if inv is None or raw_eff is None:
+            malformed_rows_quarantined += 1
+            continue
+        _record_wave_id(wid, _parse_row_ts(row))
         eff = raw_eff if (raw_eff > 0 and ("measured_benefit" not in row or _row_has_verified_positive_signal(row))) else 0
         bucket = per_organ.setdefault(oid, {}).setdefault(wid, [0, 0])
-        bucket[0] += max(0, inv)
-        bucket[1] += max(0, eff)
+        bucket[0] += inv
+        bucket[1] += eff
 
     ledger_path = ops_path / "capability_ledger.jsonl"
     for row in _iter_jsonl_safe(ledger_path):
+        if not isinstance(row, dict):
+            continue
         state = str(row.get("state") or row.get("stage") or "").strip().lower()
         if state == "discovered":
             continue
@@ -3142,12 +3226,29 @@ def compute_wave_tagged_autophagy_candidates(
         oid = str(row.get("organ_id") or row.get("capability_id") or row.get("id") or "").strip().removeprefix("organ:").strip()
         if not oid:
             continue
-        _record_wave_id(wid)
+        _record_wave_id(wid, _parse_row_ts(row))
         inv_delta = 1 if state == "invoked" else 0
         eff_delta = 1 if (state == "effective" and _row_has_verified_positive_signal(row)) else 0
         bucket = per_organ.setdefault(oid, {}).setdefault(wid, [0, 0])
         bucket[0] += inv_delta
         bucket[1] += eff_delta
+
+    all_waves = list(seen_index.keys())
+    if all_waves and all(w in wave_first_ts for w in all_waves):
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (wave_first_ts[w], _natural_wave_key(w), seen_index[w]),
+        )
+    elif all_waves and all(any(ch.isdigit() for ch in w) for w in all_waves):
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (_natural_wave_key(w), wave_first_ts.get(w, float("inf")), seen_index[w]),
+        )
+    else:
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (wave_first_ts.get(w, float("inf")), _natural_wave_key(w), seen_index[w]),
+        )
 
     if len(wave_order) < threshold:
         return {
@@ -3157,6 +3258,7 @@ def compute_wave_tagged_autophagy_candidates(
             "tagged_waves_count": len(wave_order),
             "tagged_waves": wave_order,
             "untagged_rows_ignored": untagged_ignored,
+            "malformed_rows_quarantined": malformed_rows_quarantined,
             "candidates": [],
             "compost_ids": [],
         }
@@ -3191,6 +3293,7 @@ def compute_wave_tagged_autophagy_candidates(
         "tagged_waves_count": len(wave_order),
         "tagged_waves": wave_order,
         "untagged_rows_ignored": untagged_ignored,
+        "malformed_rows_quarantined": malformed_rows_quarantined,
         "candidates": candidates,
         "compost_ids": [c["organ_id"] for c in candidates],
     }
@@ -3464,11 +3567,23 @@ def run_post_wave_consolidation(
         elif dry_run:
             octopus_cycle_receipt = {"status": "skipped_dry_run", "ran": False}
 
-    wave_autophagy = (
-        compute_wave_tagged_autophagy_candidates(ops_path, min_waves=2)
-        if not repo_error
-        else {"quarantined": True, "quarantine_reason": "repo_error", "candidates": [], "compost_ids": []}
-    )
+    if repo_error:
+        wave_autophagy: dict[str, Any] = {
+            "quarantined": True,
+            "quarantine_reason": "repo_error",
+            "candidates": [],
+            "compost_ids": [],
+        }
+    else:
+        try:
+            wave_autophagy = compute_wave_tagged_autophagy_candidates(ops_path, min_waves=2)
+        except Exception as exc:  # noqa: BLE001
+            wave_autophagy = {
+                "quarantined": True,
+                "quarantine_reason": f"wave_autophagy_error:{type(exc).__name__}:{exc}",
+                "candidates": [],
+                "compost_ids": [],
+            }
 
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

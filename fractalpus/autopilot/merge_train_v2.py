@@ -6,6 +6,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -282,8 +283,91 @@ def _save_sha_verdict_cache(path: Path, entries: Mapping[str, dict[str, Any]]) -
         raise
 
 
-def _sha_cache_key(pr_number: int, head_sha: str, main_sha: str) -> str:
+def _sha_cache_key(
+    pr_number: int,
+    head_sha: str,
+    main_sha: str,
+    policy_fp: str = "",
+) -> str:
+    if policy_fp:
+        return f"{pr_number}:{head_sha}:{main_sha}:{policy_fp}"
     return f"{pr_number}:{head_sha}:{main_sha}"
+
+
+_INVARIANT_CI_CHECK_KEYWORDS: tuple[str, ...] = (
+    "pytest",
+    "test",
+    "invariant",
+    "python",
+    "ci_local",
+    "verify",
+    "quality",
+    "unit",
+    "hygiene",
+    "anti_theater",
+    "anti-theater",
+)
+_NON_INVARIANT_CI_KEYWORDS: tuple[str, ...] = (
+    "doc",
+    "docs",
+    "markdown",
+    "spell",
+    "label",
+    "cla",
+    "size",
+)
+_TRANSIENT_FAILURE_PREFIXES: tuple[str, ...] = (
+    "pr_head_commit_unavailable:",
+    "pr_eval_worktree_checkout_failed:",
+    "indexless_merge_tree_failed:",
+    "semantic_gate_exception:",
+    "TimeoutExpired:",
+    "OSError:",
+    "RuntimeError: pr_eval_worktree_checkout_failed:",
+)
+
+
+def _is_executed_success_check(check: dict[str, Any]) -> bool:
+    """Return True ONLY when a check actually executed and concluded SUCCESS (not SKIPPED/NEUTRAL)."""
+    if "state" in check and "conclusion" not in check:
+        return str(check.get("state") or "").upper() == "SUCCESS"
+    status = str(check.get("status") or "").upper()
+    conclusion = str(check.get("conclusion") or "").upper()
+    if status and status != "COMPLETED":
+        return False
+    return conclusion == "SUCCESS"
+
+
+def _has_verified_invariant_ci_checks(
+    checks: Sequence[dict[str, Any]],
+    files: Sequence[str],
+) -> bool:
+    """Return True only when relevant CI checks actually executed with SUCCESS."""
+    succeeded = [c for c in checks if _is_executed_success_check(c)]
+    if not succeeded:
+        return False
+    has_py = any(f.endswith(".py") for f in files)
+    if not has_py:
+        return True
+    for check in succeeded:
+        name = _check_name(check).lower()
+        if not name:
+            continue
+        if any(kw in name for kw in _INVARIANT_CI_CHECK_KEYWORDS):
+            is_docs_only = any(dk in name for dk in _NON_INVARIANT_CI_KEYWORDS) and not any(
+                strong in name for strong in ("pytest", "python", "invariant", "unit")
+            )
+            if not is_docs_only:
+                return True
+    return False
+
+
+def _is_transient_operational_failure(reason: str) -> bool:
+    """Return True if a failure reason indicates transient infra/IO failure (must NOT be cached)."""
+    text = str(reason or "").strip()
+    if not text:
+        return False
+    return any(text.startswith(prefix) for prefix in _TRANSIENT_FAILURE_PREFIXES)
 
 
 def _record_merkle_pr_merge(
@@ -453,6 +537,7 @@ class PREligibilityResult:
     body: str = ""
     head_sha: str = ""
     ci_green: bool = False
+    ci_invariants_verified: bool = False
 
 
 def evaluate_pr_eligibility(
@@ -588,7 +673,8 @@ def evaluate_pr_eligibility(
         title=title,
         body=body,
         head_sha=head_sha,
-        ci_green=bool(checks),
+        ci_green=any(_is_executed_success_check(c) for c in checks),
+        ci_invariants_verified=_has_verified_invariant_ci_checks(checks, files),
     )
 
 
@@ -1440,22 +1526,72 @@ class MergeTrainDaemonV2:
                 continue
         return False
 
-    def _probe_pr_merge_tree(self, base_ref: str, pr_ev: PREligibilityResult) -> tuple[bool, str]:
-        """Run <150ms indexless git merge-tree probe before checking out any PR worktree."""
+    def _verification_policy_fingerprint(self, pr_ev: PREligibilityResult) -> str:
+        """Compute a fingerprint separating dry-run/live mode and active verification policy."""
+        parts: dict[str, Any] = {
+            "mode": "dry_run" if self.dry_run else "live",
+            "ci_invariants_verified": bool(pr_ev.ci_invariants_verified),
+            "has_pipeline": self.pipeline is not None,
+        }
+        if self.pipeline is not None:
+            pipe = self.pipeline
+            parts["pipeline_type"] = f"{type(pipe).__module__}.{type(pipe).__qualname__}"
+            for attr in (
+                "enable_bon_mav",
+                "bon_mav_use_jev",
+                "enable_phase4_gate",
+                "phase4_run_lint_type",
+                "phase4_run_cone_tests",
+                "phase4_include_always_on_invariants",
+                "enable_conflict_auto_merge",
+                "conflict_driver",
+            ):
+                if hasattr(pipe, attr):
+                    parts[attr] = getattr(pipe, attr)
+            for fn_attr in (
+                "visual_gate_hook",
+                "diff_provider",
+                "phase4_gate_fn",
+                "conflict_resolver_fn",
+            ):
+                fn = getattr(pipe, fn_attr, None)
+                if fn is not None:
+                    parts[fn_attr] = (
+                        f"{getattr(fn, '__module__', '')}."
+                        f"{getattr(fn, '__qualname__', type(fn).__qualname__)}@{id(fn)}"
+                    )
+            if type(pipe) is not MergeVerifyPipeline:
+                parts["pipeline_id"] = id(pipe)
+        else:
+            try:
+                from fractalpus.autopilot.phase4_semantic_gate import verify_ast_merge  # type: ignore[import-not-found]
+
+                parts["semantic_gate_fn"] = (
+                    f"{getattr(verify_ast_merge, '__module__', '')}."
+                    f"{getattr(verify_ast_merge, '__qualname__', type(verify_ast_merge).__qualname__)}"
+                    f"@{id(verify_ast_merge)}"
+                )
+            except ImportError:
+                parts["semantic_gate_fn"] = "unavailable"
+        raw = json.dumps(parts, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _probe_pr_merge_tree(self, base_ref: str, pr_ev: PREligibilityResult) -> tuple[bool, str, bool]:
+        """Run <150ms indexless git merge-tree probe; returns ``(ok, reason, cacheable)``."""
         if not pr_ev.head_sha or not (self.repo_dir / ".git").exists():
-            return True, ""
+            return True, "", False
         if not self._ensure_pr_head_present(pr_ev):
-            return False, f"pr_head_commit_unavailable:{pr_ev.head_sha}"
+            return False, f"pr_head_commit_unavailable:{pr_ev.head_sha}", False
         try:
             from fractalpus.smartscripts.breakers import probe_indexless_merge_tree
         except ImportError:
-            return True, ""
+            return True, "", False
         probe = probe_indexless_merge_tree(self.repo_dir, base_ref, pr_ev.head_sha)
         if probe.get("has_conflict"):
-            return False, "indexless_merge_tree_conflict"
+            return False, "indexless_merge_tree_conflict", True
         if not probe.get("ok") and probe.get("mode") == "write-tree":
-            return False, f"indexless_merge_tree_failed:{str(probe.get('output') or '')[:200]}"
-        return True, ""
+            return False, f"indexless_merge_tree_failed:{str(probe.get('output') or '')[:200]}", False
+        return True, "", False
 
     def _evaluate_pr_in_isolated_worktree(
         self,
@@ -1652,13 +1788,18 @@ class MergeTrainDaemonV2:
         sha_cache_dirty = False
 
         for pr_ev in selected:
+            policy_fp = self._verification_policy_fingerprint(pr_ev)
             cache_key = (
-                _sha_cache_key(pr_ev.pr_number, pr_ev.head_sha, main_sha)
+                _sha_cache_key(pr_ev.pr_number, pr_ev.head_sha, main_sha, policy_fp)
                 if pr_ev.head_sha
                 else ""
             )
             cached_entry = sha_cache.get(cache_key) if cache_key else None
-            if isinstance(cached_entry, dict) and cached_entry.get("verdict") == "REJECT":
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("verdict") == "REJECT"
+                and not _is_transient_operational_failure(str(cached_entry.get("reason") or ""))
+            ):
                 result.skipped_prs.append(
                     {
                         "pr_number": pr_ev.pr_number,
@@ -1669,13 +1810,23 @@ class MergeTrainDaemonV2:
                 )
                 continue
 
-            cached_pass = isinstance(cached_entry, dict) and cached_entry.get("verdict") == "PASS"
+            cached_pass = (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("verdict") == "PASS"
+                and (self.dry_run or cached_entry.get("mode") == "live")
+            )
 
             if pr_ev.pr_number not in pre_verified_prs and not cached_pass:
-                probe_ok, probe_reason = self._probe_pr_merge_tree(base_ref, pr_ev)
+                probe_ok, probe_reason, probe_cacheable = self._probe_pr_merge_tree(base_ref, pr_ev)
                 if not probe_ok:
-                    if cache_key:
-                        sha_cache[cache_key] = {"verdict": "REJECT", "reason": probe_reason, "ts": ts}
+                    if cache_key and probe_cacheable:
+                        sha_cache[cache_key] = {
+                            "verdict": "REJECT",
+                            "reason": probe_reason,
+                            "mode": "dry_run" if self.dry_run else "live",
+                            "policy_fp": policy_fp,
+                            "ts": ts,
+                        }
                         sha_cache_dirty = True
                     result.skipped_prs.append(
                         {
@@ -1703,10 +1854,8 @@ class MergeTrainDaemonV2:
                             eval_fn=lambda eval_root: self.pipeline.verify(pr_ev, eval_repo_dir=eval_root),  # type: ignore[union-attr]
                         )
                     except Exception as exc:
+                        # Operational/checkout exceptions are transient — never poison the SHA cache.
                         err_reason = f"{type(exc).__name__}: {exc}"
-                        if cache_key:
-                            sha_cache[cache_key] = {"verdict": "REJECT", "reason": err_reason, "ts": ts}
-                            sha_cache_dirty = True
                         result.skipped_prs.append(
                             {
                                 "pr_number": pr_ev.pr_number,
@@ -1716,10 +1865,13 @@ class MergeTrainDaemonV2:
                         )
                         continue
                     if not verdict.approved:
-                        if cache_key:
+                        rej_reason = verdict.reason or verdict.escalation_reason
+                        if cache_key and not _is_transient_operational_failure(rej_reason):
                             sha_cache[cache_key] = {
                                 "verdict": "REJECT",
-                                "reason": verdict.reason or verdict.escalation_reason,
+                                "reason": rej_reason,
+                                "mode": "dry_run" if self.dry_run else "live",
+                                "policy_fp": policy_fp,
                                 "ts": ts,
                             }
                             sha_cache_dirty = True
@@ -1768,10 +1920,17 @@ class MergeTrainDaemonV2:
                         )
                         continue
                     if cache_key:
-                        sha_cache[cache_key] = {"verdict": "PASS", "reason": "approved", "ts": ts}
+                        sha_cache[cache_key] = {
+                            "verdict": "PASS",
+                            "reason": "approved",
+                            "mode": "dry_run" if self.dry_run else "live",
+                            "policy_fp": policy_fp,
+                            "ts": ts,
+                        }
                         sha_cache_dirty = True
                 else:
-                    ci_sha = pr_ev.head_sha if (pr_ev.ci_green and pr_ev.head_sha) else None
+                    ci_sha = pr_ev.head_sha if (pr_ev.ci_invariants_verified and pr_ev.head_sha) else None
+                    transient_exc = False
                     try:
                         gate_ok, gate_reason = self._evaluate_pr_in_isolated_worktree(
                             pr_ev,
@@ -1781,11 +1940,18 @@ class MergeTrainDaemonV2:
                         )
                     except Exception as exc:
                         gate_ok, gate_reason = False, f"{type(exc).__name__}: {exc}"
+                        transient_exc = True
                     if not gate_ok:
-                        if cache_key:
+                        if (
+                            cache_key
+                            and not transient_exc
+                            and not _is_transient_operational_failure(gate_reason)
+                        ):
                             sha_cache[cache_key] = {
                                 "verdict": "REJECT",
                                 "reason": gate_reason or "semantic_gate_rejected",
+                                "mode": "dry_run" if self.dry_run else "live",
+                                "policy_fp": policy_fp,
                                 "ts": ts,
                             }
                             sha_cache_dirty = True
@@ -1825,7 +1991,13 @@ class MergeTrainDaemonV2:
                         )
                         continue
                     if cache_key:
-                        sha_cache[cache_key] = {"verdict": "PASS", "reason": "approved", "ts": ts}
+                        sha_cache[cache_key] = {
+                            "verdict": "PASS",
+                            "reason": "approved",
+                            "mode": "dry_run" if self.dry_run else "live",
+                            "policy_fp": policy_fp,
+                            "ts": ts,
+                        }
                         sha_cache_dirty = True
 
             if self.dry_run:

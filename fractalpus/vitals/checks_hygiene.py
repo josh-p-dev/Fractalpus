@@ -156,8 +156,9 @@ def check_plugin_version_drift(
     plugin_json_path: Path | None = None,
     wheel_version: str | None = None,
     plugins_dir: Path | str | None = None,
+    include_host_split_brain: bool | None = None,
 ) -> dict[str, Any]:
-    """Detect whether the installed Fractalpus plugin lags the wheel or repo version."""
+    """Detect plugin/wheel/repo drift plus multi-Python/MCP host split-brain."""
     root = Path(repo_root).expanduser()
     target_plugin_json = (
         Path(plugin_json_path).expanduser()
@@ -174,6 +175,31 @@ def check_plugin_version_drift(
         else None
     )
     plugin_semver = _parse_semver(plugin_ver)
+
+    run_split_brain = (
+        include_host_split_brain
+        if include_host_split_brain is not None
+        else (plugin_json_path is None and wheel_version is None)
+    )
+
+    def _attach_split_brain(payload: dict[str, Any]) -> dict[str, Any]:
+        if not run_split_brain:
+            return payload
+        sb = check_host_split_brain(
+            root,
+            plugin_json_path=target_plugin_json,
+            plugins_dir=plugins_dir,
+        )
+        payload["host_split_brain"] = sb
+        sb_alarms = sb.get("alarms") if isinstance(sb, Mapping) else None
+        if isinstance(sb_alarms, list) and sb_alarms:
+            existing_alarms = list(payload.get("alarms") or [])
+            existing_alarms.extend(sb_alarms)
+            payload["alarms"] = existing_alarms
+            if payload.get("status") == "ok":
+                payload["status"] = "advisory"
+            payload["drift_detected"] = True
+        return payload
 
     if plugin_data is None or plugin_ver is None or plugin_semver is None:
         if plugin_data is None:
@@ -235,32 +261,36 @@ def check_plugin_version_drift(
                 ),
                 "remediation": remediation,
             }
-            return {
-                "status": "advisory",
-                "drift_detected": True,
-                "wheel_lags_plugin": True,
+            return _attach_split_brain(
+                {
+                    "status": "advisory",
+                    "drift_detected": True,
+                    "wheel_lags_plugin": True,
+                    "plugin_json_path": str(target_plugin_json),
+                    "plugin_version": plugin_ver,
+                    "wheel_version": resolved_wheel_ver,
+                    "repo_version": repo_ver,
+                    "target_version": plugin_ver,
+                    "target_source": "plugin",
+                    "remediation": remediation,
+                    "alarms": [alarm],
+                }
+            )
+        return _attach_split_brain(
+            {
+                "status": "ok",
+                "drift_detected": False,
+                "wheel_lags_plugin": False,
                 "plugin_json_path": str(target_plugin_json),
                 "plugin_version": plugin_ver,
                 "wheel_version": resolved_wheel_ver,
                 "repo_version": repo_ver,
-                "target_version": plugin_ver,
-                "target_source": "plugin",
-                "remediation": remediation,
-                "alarms": [alarm],
+                "target_version": target_version,
+                "target_source": target_source,
+                "remediation": None,
+                "alarms": [],
             }
-        return {
-            "status": "ok",
-            "drift_detected": False,
-            "wheel_lags_plugin": False,
-            "plugin_json_path": str(target_plugin_json),
-            "plugin_version": plugin_ver,
-            "wheel_version": resolved_wheel_ver,
-            "repo_version": repo_ver,
-            "target_version": target_version,
-            "target_source": target_source,
-            "remediation": None,
-            "alarms": [],
-        }
+        )
 
     remediation = "auto-remediated by hooks/session_start.py or run: fractalpus install --mode copy --force"
     alarm = {
@@ -272,18 +302,20 @@ def check_plugin_version_drift(
         ),
         "remediation": remediation,
     }
-    return {
-        "status": "advisory",
-        "drift_detected": True,
-        "plugin_json_path": str(target_plugin_json),
-        "plugin_version": plugin_ver,
-        "wheel_version": resolved_wheel_ver,
-        "repo_version": repo_ver,
-        "target_version": target_version,
-        "target_source": target_source,
-        "remediation": remediation,
-        "alarms": [alarm],
-    }
+    return _attach_split_brain(
+        {
+            "status": "advisory",
+            "drift_detected": True,
+            "plugin_json_path": str(target_plugin_json),
+            "plugin_version": plugin_ver,
+            "wheel_version": resolved_wheel_ver,
+            "repo_version": repo_ver,
+            "target_version": target_version,
+            "target_source": target_source,
+            "remediation": remediation,
+            "alarms": [alarm],
+        }
+    )
 
 
 def _discover_local_python_interpreters() -> list[Path]:

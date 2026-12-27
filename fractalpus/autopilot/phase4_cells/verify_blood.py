@@ -73,6 +73,7 @@ def verify_blood_cone(
     stage2: list[SemanticViolation] = []
     norm_files = sorted({_norm_rel(f) for f in blood_files if _norm_rel(f).endswith(".blood")})
     existing_files = [f for f in norm_files if (repo_root / f).is_file()]
+    deleted_files = [f for f in norm_files if f not in existing_files]
 
     for rel in existing_files:
         src = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
@@ -84,7 +85,8 @@ def verify_blood_cone(
         if delim_viols:
             stage1.extend(delim_viols)
 
-    crates = _discover_blood_crates(repo_root, existing_files)
+    # Discover crates across ALL changed .blood paths (including deletions inside existing crates).
+    crates = _discover_blood_crates(repo_root, norm_files)
     resolved_bin = _resolve_blood_bin(blood_bin)
     checks_run: list[str] = []
     crates_checked: list[str] = []
@@ -142,7 +144,8 @@ def verify_blood_cone(
 
     info: dict[str, Any] = {
         "ok": len(stage1) == 0 and len(stage2) == 0,
-        "blood_files": existing_files,
+        "blood_files": norm_files,
+        "deleted_blood_files": deleted_files,
         "blood_available": resolved_bin is not None or command_runner is not None,
         "crates_checked": crates_checked,
         "checks_run": checks_run,

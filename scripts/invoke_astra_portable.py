@@ -848,6 +848,47 @@ def _harvest_scars_post_pass1(
         else (base_root / ".ops" / "rsi" / "compiled_scar_rules.json")
     )
 
+    # Preserve explicit dry-run draft-plan contract: when plan_out is provided, NEVER apply live rules.
+    if plan_out is not None:
+        mod = harvester_mod if harvester_mod is not None else astra_scar_harvester
+        if mod is None:
+            return {
+                "path": str(plan_out),
+                "count": 0,
+                "error": "astra_scar_harvester_unavailable",
+                "applied": False,
+                "compiler_available": False,
+            }
+        try:
+            records = mod.parse_receipt_file(output_path)
+            plan = mod.build_draft_actions_plan(records, dry_run=True)
+            plan_errs = mod.validate_draft_actions_plan(plan)
+            if plan_errs:
+                return {
+                    "path": str(plan_out),
+                    "count": len(plan.get("actions", [])),
+                    "error": f"draft_actions_plan_invalid: {'; '.join(plan_errs)}",
+                    "applied": False,
+                    "compiler_available": False,
+                }
+            plan_out.parent.mkdir(parents=True, exist_ok=True)
+            plan_out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return {
+                "path": str(plan_out),
+                "count": len(plan.get("actions", [])),
+                "error": None,
+                "applied": False,
+                "compiler_available": False,
+            }
+        except Exception as exc:
+            return {
+                "path": str(plan_out),
+                "count": 0,
+                "error": f"{type(exc).__name__}: {exc}",
+                "applied": False,
+                "compiler_available": False,
+            }
+
     comp = compiler_mod
     if comp is None:
         try:
@@ -919,53 +960,13 @@ def _harvest_scars_post_pass1(
                 "compiler_available": True,
             }
 
-    if plan_out is None:
-        return {
-            "path": str(target_rules),
-            "count": 0,
-            "error": None,
-            "applied": False,
-            "compiler_available": False,
-        }
-
-    mod = harvester_mod if harvester_mod is not None else astra_scar_harvester
-    if mod is None:
-        return {
-            "path": str(plan_out),
-            "count": 0,
-            "error": "astra_scar_harvester_unavailable",
-            "applied": False,
-            "compiler_available": False,
-        }
-    try:
-        records = mod.parse_receipt_file(output_path)
-        plan = mod.build_draft_actions_plan(records, dry_run=True)
-        plan_errs = mod.validate_draft_actions_plan(plan)
-        if plan_errs:
-            return {
-                "path": str(plan_out),
-                "count": len(plan.get("actions", [])),
-                "error": f"draft_actions_plan_invalid: {'; '.join(plan_errs)}",
-                "applied": False,
-                "compiler_available": False,
-            }
-        plan_out.parent.mkdir(parents=True, exist_ok=True)
-        plan_out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return {
-            "path": str(plan_out),
-            "count": len(plan.get("actions", [])),
-            "error": None,
-            "applied": False,
-            "compiler_available": False,
-        }
-    except Exception as exc:
-        return {
-            "path": str(plan_out),
-            "count": 0,
-            "error": f"{type(exc).__name__}: {exc}",
-            "applied": False,
-            "compiler_available": False,
-        }
+    return {
+        "path": str(target_rules),
+        "count": 0,
+        "error": None,
+        "applied": False,
+        "compiler_available": False,
+    }
 
 
 def main(argv_in: Sequence[str] | None = None) -> int:

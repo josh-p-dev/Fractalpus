@@ -27,6 +27,12 @@ pub fn ap_loo_default_min_waves() -> u64 needs {} {
     3u64
 }
 
+/// Default minimum fair-integration invocations required before comparative retirement evaluation
+/// (Rev 62 Pillar 4: zero invocations = IntegrationGap / UnrealizedPotential, NEVER DELETE).
+pub fn ap_loo_default_min_fair_invocations() -> u64 needs {} {
+    3u64
+}
+
 // ---------------------------------------------------------------------------
 // Numeric, String, and JSON Formatting Helpers
 // ---------------------------------------------------------------------------
@@ -450,6 +456,7 @@ priv struct ApLooEntry {
     delete_allowed: bool,
     reason: str,
     tokens: u64,
+    utilization_state: str,
     invoked: u64,
     genuine_effective: u64,
     fake_effective_rejected: u64,
@@ -1745,6 +1752,7 @@ priv fn ap_loo_push_entry_array(mut out: str, entries: [ApLooEntry]) needs {} {
         ap_loo_push_kv_str(mut out, "path", e.path, true)
         ap_loo_push_kv_str(mut out, "reason", e.reason, true)
         ap_loo_push_kv_u64(mut out, "tokens", e.tokens, true)
+        ap_loo_push_kv_str(mut out, "utilization_state", e.utilization_state, true)
         ap_loo_push_kv_u64(mut out, "waves_observed", e.waves_observed, true)
         out.push("}")
     }
@@ -2421,6 +2429,7 @@ pub fn ap_loo_score_ledger_jsonl(
     }
 
     let deletions: Vec<ApLooEntry> = Vec.new()
+    let integration_gaps: Vec<ApLooEntry> = Vec.new()
     let kept: Vec<ApLooEntry> = Vec.new()
     let observe_more: Vec<ApLooEntry> = Vec.new()
     let protected: Vec<ApLooEntry> = Vec.new()
@@ -2430,10 +2439,13 @@ pub fn ap_loo_score_ledger_jsonl(
     let deleted_loss_delta_sum: f64 = 0.0
     let total_tokens_reclaimed: u64 = 0u64
 
+    let min_fair_inv: u64 = ap_loo_default_min_fair_invocations()
+
     let vals_ro: [ApLooOrgan] = organs.values_view()
     // Stage 1: evaluate every organ and collect canonical-path retention/protection constraints
     // so no canonical file can simultaneously receive conflicting decisions or double-count reclamation.
     let protected_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let retained_gap_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let retained_eff_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let retained_obs_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let retained_neutral_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
@@ -2525,6 +2537,13 @@ pub fn ap_loo_score_ledger_jsonl(
                 }
 
                 let is_prot: bool = st.safety_critical || ap_loo_is_safety_critical_path(st.path)
+                let util_state: str = if st.genuine_effective > 0u64 {
+                    "ACTIVE_EFFECTIVE"
+                } else if st.invoked == 0u64 {
+                    "UNREALIZED_POTENTIAL"
+                } else {
+                    "ACTIVE_LOW_EFFECT"
+                }
                 let action: str = ""
                 let delete_allowed: bool = false
                 let reason: str = ""
@@ -2533,6 +2552,13 @@ pub fn ap_loo_score_ledger_jsonl(
                     action = "PROTECT_SAFETY_INVARIANT"
                     delete_allowed = false
                     reason = "safety_critical_path_or_flag"
+                } else if st.invoked == 0u64 && st.genuine_effective == 0u64 {
+                    // Rev 62 Pillar 4 Hard Law: zero invocations provide ZERO evidence of
+                    // negative utility — classify as IntegrationGap / UNREALIZED_POTENTIAL,
+                    // never DELETE/compost/retire.
+                    action = "INTEGRATION_GAP"
+                    delete_allowed = false
+                    reason = "zero_invocations_unrealized_potential"
                 } else if waves_obs < min_waves {
                     action = "OBSERVE_MORE"
                     delete_allowed = false
@@ -2541,6 +2567,11 @@ pub fn ap_loo_score_ledger_jsonl(
                     action = "OBSERVE_MORE"
                     delete_allowed = false
                     reason = "insufficient_loo_evidence"
+                } else if st.invoked < min_fair_inv && (st.genuine_effective == 0u64 || (total_saved_ms < 0.0 && st.net_tokens_saved <= 0i64)) {
+                    // Fair-integration invocation floor required before comparative retirement.
+                    action = "OBSERVE_MORE"
+                    delete_allowed = false
+                    reason = "insufficient_fair_eval_invocations"
                 } else if (st.genuine_effective == 0u64 || (total_saved_ms < 0.0 && st.net_tokens_saved <= 0i64)) && mdl_delta < 0.0 {
                     action = "DELETE"
                     delete_allowed = true
@@ -2564,6 +2595,8 @@ pub fn ap_loo_score_ledger_jsonl(
                         .Some(cp) => {
                             if action == "PROTECT_SAFETY_INVARIANT" {
                                 protected_paths.insert(move cp, 1u64)
+                            } else if action == "INTEGRATION_GAP" {
+                                retained_gap_paths.insert(move cp, 1u64)
                             } else if action == "KEEP_EFFECTIVE" {
                                 retained_eff_paths.insert(move cp, 1u64)
                             } else if action == "OBSERVE_MORE" {
@@ -2584,6 +2617,7 @@ pub fn ap_loo_score_ledger_jsonl(
                     delete_allowed: delete_allowed,
                     reason: reason,
                     tokens: st.tokens,
+                    utilization_state: util_state,
                     invoked: st.invoked,
                     genuine_effective: st.genuine_effective,
                     fake_effective_rejected: st.fake_effective_rejected,
@@ -2613,6 +2647,7 @@ pub fn ap_loo_score_ledger_jsonl(
             .None => {},
             .Some(cp) => {
                 if protected_paths.index_of_str_opt(cp).is_some()
+                    || retained_gap_paths.index_of_str_opt(cp).is_some()
                     || retained_eff_paths.index_of_str_opt(cp).is_some()
                     || retained_obs_paths.index_of_str_opt(cp).is_some()
                     || retained_neutral_paths.index_of_str_opt(cp).is_some()
@@ -2696,7 +2731,11 @@ pub fn ap_loo_score_ledger_jsonl(
         } else if final_delete {
             match cp_opt {
                 .Some(cp) => {
-                    if retained_eff_paths.index_of_str_opt(cp).is_some() {
+                    if retained_gap_paths.index_of_str_opt(cp).is_some() {
+                        final_action = "INTEGRATION_GAP"
+                        final_delete = false
+                        final_reason = "shared_path_retained_by_integration_gap_organ"
+                    } else if retained_eff_paths.index_of_str_opt(cp).is_some() {
                         final_action = "KEEP_EFFECTIVE"
                         final_delete = false
                         final_reason = "shared_path_retained_by_effective_organ"
@@ -2753,6 +2792,7 @@ pub fn ap_loo_score_ledger_jsonl(
             delete_allowed: final_delete,
             reason: final_reason,
             tokens: e.tokens,
+            utilization_state: e.utilization_state.clone(),
             invoked: e.invoked,
             genuine_effective: e.genuine_effective,
             fake_effective_rejected: e.fake_effective_rejected,
@@ -2764,6 +2804,8 @@ pub fn ap_loo_score_ledger_jsonl(
         }
         if final_action == "PROTECT_SAFETY_INVARIANT" {
             protected.push(move out_entry)
+        } else if final_action == "INTEGRATION_GAP" {
+            integration_gaps.push(move out_entry)
         } else if final_action == "OBSERVE_MORE" {
             observe_more.push(move out_entry)
         } else if final_delete {
@@ -2850,6 +2892,9 @@ pub fn ap_loo_score_ledger_jsonl(
     ap_loo_push_entry_array(mut out, deletions.view_of())
     ap_loo_push_kv_u64(mut out, "dropped_kind_events", 0u64, true)
     ap_loo_push_kv_u64(mut out, "fake_effective_rejected", total_fake_effective_rejected, true)
+    ap_loo_push_kv_u64(mut out, "integration_gap_count", integration_gaps.len(), true)
+    out.push(",\"integration_gaps\":")
+    ap_loo_push_entry_array(mut out, integration_gaps.view_of())
     out.push(",\"kept\":")
     ap_loo_push_entry_array(mut out, kept.view_of())
     ap_loo_push_kv_u64(mut out, "kept_count", kept.len(), true)
@@ -2871,6 +2916,7 @@ pub fn ap_loo_score_ledger_jsonl(
 
     ap_loo_push_kv_f64(mut out, "lambda_tokens", lam, true)
     ap_loo_push_kv_u64(mut out, "malformed_events", malformed_events, true)
+    ap_loo_push_kv_u64(mut out, "min_fair_invocations", min_fair_inv, true)
     ap_loo_push_kv_u64(mut out, "min_waves", min_waves, true)
     ap_loo_push_kv_f64(mut out, "net_mdl_reduction", net_mdl_reduction, true)
     out.push(",\"observe_more\":")
@@ -2889,4 +2935,58 @@ pub fn ap_loo_score_ledger_jsonl(
     ap_loo_push_kv_u64(mut out, "valid_events", valid_events, true)
     out.push("}")
     out
+}
+
+test "autophagy_loo rev62 pillar4 zero invocation is integration gap never delete" {
+    assert ap_loo_default_min_fair_invocations() == 3u64
+
+    provide { std.sys.Random.Fixed } {
+        // Zero invocations across 10 waves with negative MDL delta MUST NEVER be deleted.
+        let uninvoked: [str] = [
+            "{\"organ_id\":\"unused_arm\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/unused_arm.py\",\"invoked\":0,\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let r_un: str = ap_loo_score_ledger_jsonl(uninvoked, 0.001, 3u64)?
+        assert r_un.contains("\"ok\":true")
+        assert r_un.contains("\"deletion_count\":0")
+        assert r_un.contains("\"integration_gap_count\":1")
+        assert r_un.contains("\"action\":\"INTEGRATION_GAP\"")
+        assert r_un.contains("\"utilization_state\":\"UNREALIZED_POTENTIAL\"")
+        assert r_un.contains("\"delete_allowed\":false")
+        assert r_un.contains("\"reason\":\"zero_invocations_unrealized_potential\"")
+        assert !r_un.contains("\"action\":\"DELETE\"")
+
+        // Below fair invocation floor (invoked=2 < 3) MUST NOT delete even with negative MDL delta.
+        let under_floor: [str] = [
+            "{\"organ_id\":\"under_inv\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/under_inv.py\",\"invoked\":2,\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let r_uf: str = ap_loo_score_ledger_jsonl(under_floor, 0.001, 3u64)?
+        assert r_uf.contains("\"ok\":true")
+        assert r_uf.contains("\"deletion_count\":0")
+        assert r_uf.contains("\"observe_more_count\":1")
+        assert r_uf.contains("\"action\":\"OBSERVE_MORE\"")
+        assert r_uf.contains("\"utilization_state\":\"ACTIVE_LOW_EFFECT\"")
+        assert r_uf.contains("\"reason\":\"insufficient_fair_eval_invocations\"")
+        assert !r_uf.contains("\"action\":\"DELETE\"")
+
+        // Shared file with an uninvoked INTEGRATION_GAP organ cannot be deleted by a co-resident organ.
+        let shared_gap: [str] = [
+            "{\"organ_id\":\"gap_co\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shared_gap.py\",\"invoked\":0,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"active_zero_co\",\"kind\":\"organ\",\"path\":\"./fractalpus/experimental\\\\shared_gap.py\",\"invoked\":5,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_sg: str = ap_loo_score_ledger_jsonl(shared_gap, 0.001, 3u64)?
+        assert r_sg.contains("\"ok\":true")
+        assert r_sg.contains("\"deletion_count\":0")
+        assert r_sg.contains("\"integration_gap_count\":2")
+        assert !r_sg.contains("\"action\":\"DELETE\"")
+
+        // Fairly integrated organ (invoked >= 3 across >= 3 waves) with negative MDL delta CAN be deleted.
+        let fair_del: [str] = [
+            "{\"organ_id\":\"fair_redundant\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/fair_red.py\",\"invoked\":5,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_fd: str = ap_loo_score_ledger_jsonl(fair_del, 0.001, 3u64)?
+        assert r_fd.contains("\"ok\":true")
+        assert r_fd.contains("\"deletion_count\":1")
+        assert r_fd.contains("\"action\":\"DELETE\"")
+        assert r_fd.contains("\"delete_allowed\":true")
+    }
 }

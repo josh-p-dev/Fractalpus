@@ -1,10 +1,18 @@
-# Upgrade & Migration Guide (`v3.5`–`v4.0.0` Rescue & Parity Healer)
+# Upgrade & Migration Guide (`v4.0.x -> v4.1.0` — "The Legible Net & Zero-Touch Sovereign Organism")
 
-> **Single Source of Truth** for upgrading or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
+> **Single Source of Truth** for upgrading to **`v4.1.0`** ("The Legible Net & Zero-Touch Sovereign Organism") or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
 
 ---
 
-## Why Upgrade & Heal Split-Brain Now
+## Why Upgrade to `v4.1.0` & Heal Split-Brain Now
+
+`v4.1.0` delivers six major upgrades alongside the universal `v3.5`–`v4.0.0` split-brain healer:
+
+- **`20/20` Native Blood Crates (`fractalpus-native self-test --json`):** Prebuilt, SHA-256-verified 3-OS native binary covering all `20/20` Blood crates with default-ON hot-path cutover and fail-closed pure-Python fallback.
+- **Yin-Yang 4-System Cognitive Stack (`setup-keys`):** Composes deterministic Blood S0 verification, calibrated Jev `1.16.0` S1 gates, embedded OpenRouter DeepSeek `V4.1-1214` S2 reasoning, and Agentic `L0–L4` orchestration via unified `fractalpus setup-keys`.
+- **Auto-Composer `smartscript.v2`:** Recursively composes deterministic commands, Jev S1 gates, Blood verifiers, and `embedded_s2` nodes into graduated `smartscript.v2` DAGs with `6/6` self-healing fleet packs.
+- **Zero-Touch Day-0 Habitation:** Cellular `session_start` split, `<10ms` SessionStart hydration, hereditary PCP, relocated plugin state, and hook liveness canary.
+- **Universal `v3.5–v4.0.0` Split-Brain Healer & `--local-main` Self-Upgrade:** Eliminates multi-Python split-brain, stale MCP `[WinError 32]` locks, `[WinError 3]` debris staging crashes (whitelist-only local staging), and `-I -S -B` hook canary confusion.
 
 Older `v3.5`–`v4.0.0` installations commonly hit four failure modes that this rescue healer eliminates:
 
@@ -46,9 +54,16 @@ bash ./install.sh --targets native --rescue
 
 ## Step 2: Standard GitHub / Wheel Upgrade
 
-If you prefer the CLI directly (or are upgrading a fleet):
+Install the pinned `v4.1.0` wheel directly (zero external dependencies):
+```bash
+pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v4.1.0/fractalpus-4.1.0-py3-none-any.whl
+```
+
+Or use the CLI directly (including fleet upgrades and `--local-main` self-upgrade):
 ```bash
 fractalpus upgrade --from-github --latest --auto-upgrade --migrate-legacy
+# Local repo self-upgrade (whitelist-only staging):
+fractalpus upgrade --local-main
 # Track main instead of a release tag:
 fractalpus upgrade --from-github --ref main --auto-upgrade
 # Windows without symlink permissions:

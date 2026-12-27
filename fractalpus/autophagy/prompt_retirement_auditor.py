@@ -11,6 +11,7 @@ Never deletes, rewrites, or mutates scanned source files.
 
 from __future__ import annotations
 
+import ast
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -19,6 +20,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import posixpath
 import re
 from typing import Any
 
@@ -27,12 +29,18 @@ from fractalpus.autophagy.runtime import (
     record_consumer_decision,
     score_organ_roi_from_ledger,
 )
+from fractalpus.consolidation.autophagy import (
+    extract_wave_id,
+    is_live_autophagy_event,
+    is_prevention_guard,
+)
 from fractalpus.effective_work import (
     DECISION_CONTRACT_SCHEMA,
     DECISION_EFFECT_SCHEMA,
     DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
     DEFAULT_MIN_FAIR_EVAL_WAVES,
     PROVENANCE_LIVE,
+    PROVENANCE_SYNTHETIC,
     STATUS_ACTIVE_EFFECTIVE,
     STATUS_ACTIVE_LOW_EFFECT,
     STATUS_INTEGRATION_GAP,
@@ -93,6 +101,26 @@ __all__ = [
 _CATEGORY_DUPLICATE = "duplicate_prose_rule"
 _CATEGORY_STALE_VERSION = "stale_version_reference"
 _CATEGORY_GATE_BACKED = "prose_duplicates_deterministic_gate"
+_NON_ORGAN_CAPABILITY_KINDS: frozenset[str] = frozenset(
+    {"smartscript", "skill", "mcp_tool", "command"}
+)
+_ARTIFACT_PATH_KEYS: tuple[str, ...] = (
+    "path",
+    "artifact_path",
+    "file_path",
+    "target_path",
+)
+_NON_LIVE_FLAGS: tuple[str, ...] = ("dry_run", "fixture", "synthetic_test")
+_SELF_CERT_FLAGS: tuple[str, ...] = (
+    "self_certified",
+    "certified_by_producer",
+    "producer_self_certified",
+    "producer_only",
+)
+_CONFIG_KEY_MARKERS: frozenset[str] = frozenset(
+    {"forbid_direct_code_edits_at", "forbidden_path_patterns"}
+)
+_FUNCTION_MARKERS: frozenset[str] = frozenset({"check_bus_child_wait_schedule"})
 
 _GUARD_SCAN_DIRS: tuple[str, ...] = (
     "hooks",
@@ -517,6 +545,85 @@ def detect_canonical_version(repo_root: Path | str) -> str:
     return fallback.lstrip("vV") or "0.0.0"
 
 
+def _normalize_artifact_identity(value: str, repo_root: Path | str | None) -> str:
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    while "//" in raw:
+        raw = raw.replace("//", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    norm_posix = posixpath.normpath(raw)
+    if norm_posix == ".":
+        return ""
+    if repo_root is not None:
+        try:
+            root_resolved = Path(repo_root).resolve()
+            cand = Path(raw)
+            cand_resolved = (
+                cand.resolve() if cand.is_absolute() else (root_resolved / cand).resolve()
+            )
+            try:
+                norm_posix = cand_resolved.relative_to(root_resolved).as_posix()
+            except ValueError:
+                norm_posix = cand_resolved.as_posix()
+        except (OSError, ValueError):
+            pass
+    return norm_posix.lower()
+
+
+def _sanitize_comparative_evidence(
+    comparative_evidence: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Validate standalone comparative evidence, rejecting unevaluated or non-live payloads."""
+    if not isinstance(comparative_evidence, Mapping):
+        return None
+    if (
+        comparative_evidence.get("evaluated") is False
+        or comparative_evidence.get("comparative_evaluated") is False
+    ):
+        return None
+
+    def _has_non_live_flag(mapping: Mapping[str, Any]) -> bool:
+        return any(mapping.get(flag) for flag in _NON_LIVE_FLAGS)
+
+    def _has_non_live_provenance(mapping: Mapping[str, Any]) -> bool:
+        for key in ("provenance", "source"):
+            if key in mapping and mapping.get(key) is not None:
+                val = mapping.get(key)
+                if normalize_provenance(val, default=PROVENANCE_SYNTHETIC) != PROVENANCE_LIVE:
+                    return True
+        return False
+
+    def _clean_container(mapping: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+        if _has_non_live_flag(mapping) or _has_non_live_provenance(mapping):
+            return (None, True)
+        cleaned = dict(mapping)
+        for comp_key in ("comparative_evaluation", "comparative_eval"):
+            if comp_key not in cleaned:
+                continue
+            nested = cleaned[comp_key]
+            if not isinstance(nested, Mapping):
+                continue
+            if _has_non_live_flag(nested) or _has_non_live_provenance(nested):
+                return (None, True)
+            if nested.get("evaluated") is False:
+                cleaned.pop(comp_key, None)
+        return (cleaned, False)
+
+    top_clean, rejected = _clean_container(comparative_evidence)
+    if rejected or top_clean is None:
+        return None
+    for nested_key in ("detail", "provenance"):
+        nested_val = top_clean.get(nested_key)
+        if isinstance(nested_val, Mapping):
+            sub_clean, sub_rejected = _clean_container(nested_val)
+            if sub_rejected or sub_clean is None:
+                return None
+            top_clean[nested_key] = sub_clean
+    return top_clean
+
+
 def classify_pillar4_retirement(
     *,
     organ_id: str,
@@ -537,14 +644,39 @@ def classify_pillar4_retirement(
     min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
 ) -> Pillar4Classification:
     """Classify an organ or artifact under strict fail-closed Pillar-4 retirement rules."""
+    if isinstance(wave_ids, (str, bytes, bytearray)):
+        raise TypeError(
+            "wave_ids must be a sequence of wave ID strings, not a scalar string or bytes"
+        )
     distinct_waves = (
         len({w.strip() for w in wave_ids if isinstance(w, str) and w.strip()})
         if wave_ids is not None
         else max(0, int(live_waves))
     )
-    norm_prov = normalize_provenance(provenance, default="synthetic_test")
+    norm_prov = normalize_provenance(provenance, default=PROVENANCE_SYNTHETIC)
     inv = max(0, int(invoked))
     eff = max(0, int(effective))
+
+    # 0. Protect known prevention guards BEFORE considering zero-invocation,
+    # provenance, or retirement evidence.
+    if is_prevention_guard(organ_id):
+        return Pillar4Classification(
+            organ_id=organ_id,
+            path=path,
+            status=STATUS_PROTECTED_IMMUTABLE_RAIL,
+            gap_type=None,
+            eligible_for_deletion=False,
+            reason=f"prevention_guard_protected:{organ_id}",
+            invoked=inv,
+            effective=eff,
+            live_waves=distinct_waves,
+            provenance=norm_prov,
+            immutable_protected=True,
+            ablation_proof=False,
+            exact_duplicate_proof=False,
+            diagnostic_checks=[],
+            recommended_action="keep_protected_guard",
+        )
 
     # 1. Fail-closed immutable rail check.
     protected, protect_reason = _is_path_immutable_safe(path, repo_root)
@@ -635,12 +767,15 @@ def classify_pillar4_retirement(
         (ablation_proof is True)
         or (ablation_num is not None and ablation_num <= 0.0)
     )
-    has_dup_proof = (
-        isinstance(exact_duplicate_of, str)
-        and bool(exact_duplicate_of.strip())
-        and exact_duplicate_of.strip() != organ_id
-    )
-    comp_ev = extract_comparative_evaluation_evidence(comparative_evidence)
+    has_dup_proof = False
+    if isinstance(exact_duplicate_of, str) and exact_duplicate_of.strip():
+        dup_norm = _normalize_artifact_identity(exact_duplicate_of, repo_root)
+        organ_norm = _normalize_artifact_identity(organ_id, repo_root)
+        path_norm = _normalize_artifact_identity(path, repo_root) if path else ""
+        if dup_norm and dup_norm != organ_norm and (not path_norm or dup_norm != path_norm):
+            has_dup_proof = True
+    sanitized_comp = _sanitize_comparative_evidence(comparative_evidence)
+    comp_ev = extract_comparative_evaluation_evidence(sanitized_comp)
 
     extra_payload: dict[str, Any] = {}
     if has_ablation_proof:
@@ -733,6 +868,94 @@ def classify_pillar4_retirement(
     )
 
 
+def _read_ledger_organ_evidence(ledger_path: Path) -> dict[str, dict[str, Any]]:
+    """Read-only scan of capability_ledger.jsonl for live provenance, waves, paths, and integration flags."""
+    evidence: dict[str, dict[str, Any]] = {}
+    if not ledger_path.is_file():
+        return evidence
+    try:
+        content = ledger_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return evidence
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+
+        kind_norm = str(record.get("kind") or "").strip().lower()
+        if kind_norm in _NON_ORGAN_CAPABILITY_KINDS:
+            continue
+
+        cap_raw = record.get("capability_id") or record.get("organ_id")
+        if not isinstance(cap_raw, str):
+            continue
+        cap_id = cap_raw.strip().removeprefix("organ:").strip()
+        if not cap_id:
+            continue
+
+        wave_id = extract_wave_id(record)
+        if not wave_id:
+            continue
+
+        entry = evidence.setdefault(
+            cap_id,
+            {
+                "live_invoked": 0,
+                "live_effective": 0,
+                "live_invoked_waves": set(),
+                "observed_non_live_provenance": None,
+                "artifact_paths": [],
+                "fair_integration_unwired": False,
+                "live_comparative_evidence": extract_comparative_evaluation_evidence(None),
+                "is_prevention_guard": False,
+            },
+        )
+        if is_prevention_guard(cap_id, record):
+            entry["is_prevention_guard"] = True
+
+        detail = record.get("detail")
+        prov = record.get("provenance")
+        for container in (record, detail, prov):
+            if not isinstance(container, Mapping):
+                continue
+            if container.get("fair_integration_wired") is False:
+                entry["fair_integration_unwired"] = True
+            for pkey in _ARTIFACT_PATH_KEYS:
+                pval = container.get(pkey)
+                if isinstance(pval, str):
+                    pstr = pval.strip()
+                    if pstr and pstr not in entry["artifact_paths"]:
+                        entry["artifact_paths"].append(pstr)
+
+        live = is_live_autophagy_event(record)
+        state = str(record.get("state") or record.get("stage") or "").strip().lower()
+        if live:
+            if state == "invoked":
+                entry["live_invoked"] += 1
+                entry["live_invoked_waves"].add(wave_id)
+            elif state == "effective":
+                entry["live_effective"] += 1
+            sanitized = _sanitize_comparative_evidence(record)
+            rec_comp = extract_comparative_evaluation_evidence(sanitized)
+            if rec_comp["evaluated"]:
+                entry["live_comparative_evidence"] = merge_comparative_evaluation_evidence(
+                    entry["live_comparative_evidence"], rec_comp
+                )
+        elif entry["observed_non_live_provenance"] is None:
+            entry["observed_non_live_provenance"] = normalize_provenance(
+                prov, default=PROVENANCE_SYNTHETIC
+            )
+
+    return evidence
+
+
 def audit_ledger_organs_pillar4(
     repo_root: Path | str,
     *,
@@ -742,6 +965,12 @@ def audit_ledger_organs_pillar4(
 ) -> dict[str, Any]:
     """Read-only Pillar-4 classification over organs scored from the capability ledger."""
     root = _validate_repo_root(repo_root)
+    ledger_path = (
+        Path(ops_dir) / "capability_ledger.jsonl"
+        if ops_dir is not None
+        else root / ".ops" / "capability_ledger.jsonl"
+    )
+    ledger_ev = _read_ledger_organ_evidence(ledger_path)
     roi = score_organ_roi_from_ledger(
         root,
         min_observation_waves=min_live_waves,
@@ -760,22 +989,65 @@ def audit_ledger_organs_pillar4(
 
     for organ_id in sorted(organ_scores):
         score = organ_scores[organ_id]
-        inv = int(score.get("invoked") or 0)
-        eff = int(score.get("effective") or 0)
-        waves = score.get("wave_ids")
-        obs_waves = int(score.get("observation_waves") or 0)
-        if score.get("organ_class") == "prevention_guard":
+        ev = ledger_ev.get(organ_id) or {}
+        live_inv = int(ev.get("live_invoked") or 0)
+        score_eff = int(score.get("effective") or 0)
+        live_eff = min(score_eff, int(ev.get("live_effective") or 0)) if live_inv > 0 else 0
+        live_invoked_waves = sorted(ev.get("live_invoked_waves") or ())
+        organ_provenance = (
+            PROVENANCE_LIVE
+            if live_inv > 0
+            else (ev.get("observed_non_live_provenance") or PROVENANCE_SYNTHETIC)
+        )
+
+        candidate_paths: list[str] = []
+        for p in ev.get("artifact_paths") or ():
+            if p not in candidate_paths:
+                candidate_paths.append(p)
+        for pkey in _ARTIFACT_PATH_KEYS:
+            pval = score.get(pkey)
+            if isinstance(pval, str):
+                pstr = pval.strip()
+                if pstr and pstr not in candidate_paths:
+                    candidate_paths.append(pstr)
+
+        chosen_path: str | None = candidate_paths[0] if candidate_paths else None
+        protected_path: str | None = None
+        for cand in candidate_paths:
+            is_prot, _ = _is_path_immutable_safe(cand, root)
+            if is_prot:
+                protected_path = cand
+                break
+        if protected_path is None:
+            id_prot, _ = _is_path_immutable_safe(organ_id, root)
+            if id_prot:
+                protected_path = organ_id
+        if protected_path is not None:
+            chosen_path = protected_path
+
+        fair_wired = not (
+            bool(ev.get("fair_integration_unwired"))
+            or score.get("fair_integration_wired") is False
+        )
+        live_comp_ev = ev.get("live_comparative_evidence")
+
+        is_guard = (
+            score.get("organ_class") == "prevention_guard"
+            or bool(ev.get("is_prevention_guard"))
+            or is_prevention_guard(organ_id)
+        )
+        if is_guard:
             cls = Pillar4Classification(
                 organ_id=organ_id,
-                path=None,
+                path=chosen_path,
                 status=STATUS_PROTECTED_IMMUTABLE_RAIL,
                 gap_type=None,
                 eligible_for_deletion=False,
-                reason=str(score.get("note") or "prevention_guard_protected"),
-                invoked=inv,
-                effective=eff,
-                live_waves=len(waves) if isinstance(waves, Sequence) else obs_waves,
-                provenance=PROVENANCE_LIVE,
+                reason=str(score.get("note") or f"prevention_guard_protected:{organ_id}"),
+                invoked=live_inv,
+                effective=live_eff,
+                live_waves=len(live_invoked_waves),
+                provenance=organ_provenance,
                 immutable_protected=True,
                 ablation_proof=False,
                 exact_duplicate_proof=False,
@@ -785,13 +1057,15 @@ def audit_ledger_organs_pillar4(
         else:
             cls = classify_pillar4_retirement(
                 organ_id=organ_id,
-                invoked=inv,
-                effective=eff,
-                live_waves=obs_waves,
-                wave_ids=waves if isinstance(waves, Sequence) else None,
-                provenance=PROVENANCE_LIVE,
+                invoked=live_inv,
+                effective=live_eff,
+                live_waves=len(live_invoked_waves),
+                wave_ids=live_invoked_waves,
+                provenance=organ_provenance,
+                path=chosen_path,
                 repo_root=root,
-                comparative_evidence=score.get("comparative_evidence"),
+                fair_integration_wired=fair_wired,
+                comparative_evidence=live_comp_ev,
                 min_live_waves=min_live_waves,
                 min_fair_eval_invocations=min_fair_eval_invocations,
             )
@@ -807,6 +1081,12 @@ def audit_ledger_organs_pillar4(
             active_low_effect.append(organ_id)
         elif cls.status == STATUS_ACTIVE_EFFECTIVE:
             active_effective.append(organ_id)
+
+    excluded_from_keep = set(retirement_candidates) | set(protected_organs) | set(integration_gaps)
+    raw_keep = [
+        o for o in (roi.get("keep_organs") or []) if isinstance(o, str) and o.strip()
+    ]
+    reconciled_keep = sorted((set(raw_keep) - excluded_from_keep) | set(active_effective))
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -827,7 +1107,7 @@ def audit_ledger_organs_pillar4(
             "tokens_saved_est": int(roi.get("tokens_saved_est") or 0),
             "ms_saved": float(roi.get("ms_saved") or 0.0),
             "protected_prevention_guards": list(roi.get("protected_prevention_guards") or []),
-            "keep_organs": list(roi.get("keep_organs") or []),
+            "keep_organs": reconciled_keep,
         },
     }
 
@@ -964,18 +1244,37 @@ def scan_stale_version_references(
             continue
         protected, _ = _is_path_immutable_safe(rel, root)
         for line_no, raw_line in _iter_prose_lines(text):
-            # Avoid flagging lines that already reference the canonical major or full version.
-            line_vers = [_parse_semver(m.group(1)) for m in _VERSION_TOKEN_RE.finditer(raw_line)]
-            if any(v is not None and v[0] >= canon_major for v in line_vers) or canon in raw_line:
+            # Exclude unrelated non-product versions BEFORE checking whether a current
+            # product version exempts this line.
+            product_matches = [
+                m
+                for m in _VERSION_TOKEN_RE.finditer(raw_line)
+                if not _is_non_product_version_match(raw_line, m)
+            ]
+            if not product_matches:
                 continue
-            for m in _VERSION_TOKEN_RE.finditer(raw_line):
+            has_current_product_version = any(
+                (v := _parse_semver(m.group(1))) is not None and v[0] >= canon_major
+                for m in product_matches
+            )
+            has_current_bare_canon = False
+            if canon and canon in raw_line:
+                for bm in re.finditer(re.escape(canon), raw_line):
+                    prefix = raw_line[max(0, bm.start() - 32) : bm.start()]
+                    prefix_no_v = re.sub(r"[vV]$", "", prefix)
+                    if not _NON_PRODUCT_PREFIX_RE.search(
+                        prefix
+                    ) and not _NON_PRODUCT_PREFIX_RE.search(prefix_no_v):
+                        has_current_bare_canon = True
+                        break
+            if has_current_product_version or has_current_bare_canon:
+                continue
+            for m in product_matches:
                 det_str = m.group(1)
                 det_tuple = _parse_semver(det_str)
                 if det_tuple is None or det_tuple[0] >= canon_major:
                     continue
                 if det_tuple[0] == 0 and "fractalpus" not in raw_line.lower():
-                    continue
-                if _is_non_product_version_match(raw_line, m):
                     continue
                 start, end = m.span()
                 ctx_start = max(0, start - 32)
@@ -1020,10 +1319,59 @@ def scan_stale_version_references(
     return findings
 
 
+def _collect_assign_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_assign_target_names(elt, out)
+
+
+def _analyze_guard_ast(tree: ast.AST) -> dict[str, set[str]]:
+    assigned_names: set[str] = set()
+    loaded_names: set[str] = set()
+    func_defs: set[str] = set()
+    lookup_keys: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _collect_assign_target_names(tgt, assigned_names)
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None:
+                _collect_assign_target_names(node.target, assigned_names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loaded_names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_defs.add(node.name)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            lookup_keys.add(node.args[0].value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            lookup_keys.add(node.slice.value)
+
+    return {
+        "assigned_names": assigned_names,
+        "loaded_names": loaded_names,
+        "func_defs": func_defs,
+        "lookup_keys": lookup_keys,
+    }
+
+
 def _index_active_guards(root: Path) -> dict[str, tuple[str, str]]:
-    """Map ``rule_id -> (guard_relpath, matched_marker)`` from real guard Python files."""
+    """Map ``rule_id -> (guard_relpath, matched_marker)`` via AST verification of real guards."""
     active: dict[str, tuple[str, str]] = {}
-    guard_files: list[tuple[str, str]] = []
+    guard_files: list[tuple[str, dict[str, set[str]]]] = []
     seen: set[str] = set()
     for subdir in _GUARD_SCAN_DIRS:
         base = root / subdir
@@ -1040,13 +1388,26 @@ def _index_active_guards(root: Path) -> dict[str, tuple[str, str]]:
                 content = py_file.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            guard_files.append((rel, content))
+            try:
+                tree = ast.parse(content, filename=rel)
+            except SyntaxError:
+                continue
+            guard_files.append((rel, _analyze_guard_ast(tree)))
 
     for spec in _GATE_RULE_SPECS:
         found: tuple[str, str] | None = None
-        for rel, content in guard_files:
+        for rel, info in guard_files:
             for marker in spec.guard_markers:
-                if marker in content:
+                if marker in _CONFIG_KEY_MARKERS:
+                    matched = marker in info["lookup_keys"]
+                elif marker in _FUNCTION_MARKERS:
+                    matched = marker in info["func_defs"]
+                else:
+                    matched = (
+                        marker in info["assigned_names"]
+                        and marker in info["loaded_names"]
+                    )
+                if matched:
                     found = (rel, marker)
                     break
             if found is not None:
@@ -1162,6 +1523,86 @@ def _build_contract_and_effect(
     return contract, effect, evaluation
 
 
+def _compute_deduped_savings(
+    findings: Sequence[PromptAuditFinding],
+) -> tuple[int, int, int]:
+    """Compute (lines, chars, tokens) saved without double-counting overlapping source lines."""
+    line_chars: dict[tuple[str, int], float] = {}
+    line_tokens: dict[tuple[str, int], float] = {}
+    for f in findings:
+        start = min(f.line_start, f.line_end)
+        end = max(f.line_start, f.line_end)
+        span = max(1, end - start + 1)
+        per_chars = f.estimated_chars / span
+        per_tokens = f.estimated_tokens_saved / span
+        for ln in range(start, end + 1):
+            key = (f.path, ln)
+            if per_chars > line_chars.get(key, 0.0):
+                line_chars[key] = per_chars
+            if per_tokens > line_tokens.get(key, 0.0):
+                line_tokens[key] = per_tokens
+    return (
+        len(line_chars),
+        int(round(sum(line_chars.values()))),
+        int(round(sum(line_tokens.values()))),
+    )
+
+
+def _resolve_consumer_decision_delta(
+    consumer_decision_delta: Mapping[str, Any] | None,
+) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Validate an explicit downstream consumer decision delta receipt.
+
+    Returns ``(is_valid_live_delta, before, after, consumer_id)``.
+    Self-certified, synthetic, dry-run, fixture, or no-op deltas return ``False``.
+    """
+    if not isinstance(consumer_decision_delta, Mapping):
+        return (False, None, None, DEFAULT_CONSUMER_ID)
+    if any(consumer_decision_delta.get(k) for k in _SELF_CERT_FLAGS):
+        return (False, None, None, DEFAULT_CONSUMER_ID)
+    if any(consumer_decision_delta.get(k) for k in _NON_LIVE_FLAGS):
+        return (False, None, None, DEFAULT_CONSUMER_ID)
+    if (
+        "provenance" in consumer_decision_delta
+        and consumer_decision_delta.get("provenance") is not None
+        and normalize_provenance(
+            consumer_decision_delta.get("provenance"), default=PROVENANCE_SYNTHETIC
+        )
+        != PROVENANCE_LIVE
+    ):
+        return (False, None, None, DEFAULT_CONSUMER_ID)
+
+    raw_consumer = (
+        consumer_decision_delta.get("consumer_id")
+        or consumer_decision_delta.get("identified_consumer")
+        or DEFAULT_CONSUMER_ID
+    )
+    consumer_id = str(raw_consumer).strip() or DEFAULT_CONSUMER_ID
+    if consumer_id == PRODUCER_ID:
+        return (False, None, None, DEFAULT_CONSUMER_ID)
+
+    has_before = "before" in consumer_decision_delta
+    has_after = "after" in consumer_decision_delta
+    if has_before and has_after:
+        b_raw = consumer_decision_delta["before"]
+        a_raw = consumer_decision_delta["after"]
+        if b_raw == a_raw:
+            return (False, None, None, DEFAULT_CONSUMER_ID)
+        b_dict = dict(b_raw) if isinstance(b_raw, Mapping) else {"value": b_raw}
+        a_dict = dict(a_raw) if isinstance(a_raw, Mapping) else {"value": a_raw}
+        return (True, b_dict, a_dict, consumer_id)
+
+    if consumer_decision_delta.get("changed") is True:
+        return (
+            True,
+            {"decision_changed": False},
+            {"decision_changed": True},
+            consumer_id,
+        )
+
+    return (False, None, None, DEFAULT_CONSUMER_ID)
+
+
 def audit_prompt_retirement(
     repo_root: Path | str,
     *,
@@ -1170,6 +1611,7 @@ def audit_prompt_retirement(
     emit_telemetry: bool = False,
     ops_dir: Path | str | None = None,
     execution_id: str = "",
+    consumer_decision_delta: Mapping[str, Any] | None = None,
 ) -> PromptAuditReport:
     """Run all read-only prompt-retirement scanners and produce a receipted report."""
     root = _validate_repo_root(repo_root)
@@ -1188,23 +1630,35 @@ def audit_prompt_retirement(
         [*dup_findings, *ver_findings, *gate_findings],
         key=lambda f: (f.path, f.line_start, f.category, f.finding_id),
     )
-    total_tokens = sum(f.estimated_tokens_saved for f in findings)
-    total_lines = sum(f.estimated_lines for f in findings)
-    total_chars = sum(f.estimated_chars for f in findings)
+    total_lines, total_chars, total_tokens = _compute_deduped_savings(findings)
 
-    before_state = {"findings_count": 0, "estimated_tokens_saved": 0}
-    after_state = {
+    diag_state = {
         "findings_count": len(findings),
         "duplicate_count": len(dup_findings),
         "stale_version_count": len(ver_findings),
         "gate_backed_prose_count": len(gate_findings),
         "estimated_tokens_saved": total_tokens,
     }
+    valid_delta, delta_before, delta_after, delta_consumer_id = (
+        _resolve_consumer_decision_delta(consumer_decision_delta)
+    )
+    if valid_delta and delta_before is not None and delta_after is not None:
+        effect_before = delta_before
+        effect_after = delta_after
+        effect_changed = True
+        effect_consumer = delta_consumer_id
+    else:
+        effect_before = diag_state
+        effect_after = dict(diag_state)
+        effect_changed = False
+        effect_consumer = DEFAULT_CONSUMER_ID
+
     contract, effect, gate_eval = _build_contract_and_effect(
         activation_mechanism="prompt_retirement_audit",
-        before=before_state,
-        after=after_state,
-        changed=bool(findings),
+        before=effect_before,
+        after=effect_after,
+        changed=effect_changed,
+        consumer_id=effect_consumer,
     )
 
     hash_payload = {
@@ -1230,11 +1684,11 @@ def audit_prompt_retirement(
         record_consumer_decision(
             target_ops,
             producer=PRODUCER_ID,
-            consumer=DEFAULT_CONSUMER_ID,
+            consumer=effect_consumer,
             phase="prompt_audit",
             event="prompt_retirement_audit_completed",
-            before=before_state,
-            after={**after_state, "receipt_sha256": receipt_sha},
+            before=effect_before,
+            after=effect_after,
             execution_id=execution_id,
             provenance=PROVENANCE_LIVE,
         )
@@ -1299,6 +1753,7 @@ def audit_session_start_budget(
     emit_telemetry: bool = False,
     ops_dir: Path | str | None = None,
     execution_id: str = "",
+    consumer_decision_delta: Mapping[str, Any] | None = None,
 ) -> SessionStartBudgetReport:
     """Measure read-only session-start prompt/hook token budgets and dedup opportunities."""
     root = _validate_repo_root(repo_root)
@@ -1397,18 +1852,32 @@ def audit_session_start_budget(
             )
         )
 
-    before_state = {"total_estimated_tokens": total_tokens, "duplicate_lines": 0}
-    after_state = {
+    diag_state = {
         "total_estimated_tokens": total_tokens,
         "estimated_dedup_tokens_saved": dedup_tokens_saved,
         "duplicate_lines": len(duplicate_lines),
         "opportunities_count": len(opportunities),
     }
+    valid_delta, delta_before, delta_after, delta_consumer_id = (
+        _resolve_consumer_decision_delta(consumer_decision_delta)
+    )
+    if valid_delta and delta_before is not None and delta_after is not None:
+        effect_before = delta_before
+        effect_after = delta_after
+        effect_changed = True
+        effect_consumer = delta_consumer_id
+    else:
+        effect_before = diag_state
+        effect_after = dict(diag_state)
+        effect_changed = False
+        effect_consumer = DEFAULT_CONSUMER_ID
+
     contract, effect, _gate_eval = _build_contract_and_effect(
         activation_mechanism="session_start_budget_audit",
-        before=before_state,
-        after=after_state,
-        changed=bool(opportunities),
+        before=effect_before,
+        after=effect_after,
+        changed=effect_changed,
+        consumer_id=effect_consumer,
     )
 
     hash_payload = {
@@ -1430,11 +1899,11 @@ def audit_session_start_budget(
         record_consumer_decision(
             target_ops,
             producer=PRODUCER_ID,
-            consumer=DEFAULT_CONSUMER_ID,
+            consumer=effect_consumer,
             phase="session_start_budget",
             event="session_start_budget_audit_completed",
-            before=before_state,
-            after={**after_state, "receipt_sha256": receipt_sha},
+            before=effect_before,
+            after=effect_after,
             execution_id=execution_id,
             provenance=PROVENANCE_LIVE,
         )

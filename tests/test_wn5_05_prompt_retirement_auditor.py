@@ -91,12 +91,11 @@ def _add_real_style_guard_files(repo: Path) -> None:
         "\n".join(
             [
                 '"""Safety guard."""',
-                "_FORCE_PUSH_RE = r'git push --force'",
-                "_NO_VERIFY_RE = r'git (?:push|commit).*--no-verify'",
-                "block_force_push = True",
-                "# Blocks --no-verify and git push --force",
-                'DENY_FORCE = "never force-push"',
-                'DENY_NO_VERIFY = "--no-verify"',
+                "import re",
+                "_FORCE_PUSH_RE = re.compile(r'git push --force')",
+                "_NO_VERIFY_RE = re.compile(r'git (?:push|commit).*--no-verify')",
+                "def enforce(cmd: str) -> bool:",
+                "    return bool(_FORCE_PUSH_RE.search(cmd) or _NO_VERIFY_RE.search(cmd))",
                 "",
             ]
         ),
@@ -117,9 +116,9 @@ def _add_real_style_guard_files(repo: Path) -> None:
         "\n".join(
             [
                 '"""Prevents direct source edits by L1/L2 coordinators."""',
-                'forbid_direct_code_edits_at = ("l1", "l2")',
-                '_DIRECT_EDIT_TOOLS_LOWER = {"edit_file", "write_file"}',
-                'l2_delegation = True',
+                "def check_topology(topo: dict, tier: str) -> bool:",
+                '    forbidden = topo.get("forbid_direct_code_edits_at") or ()',
+                "    return tier in forbidden",
                 "",
             ]
         ),
@@ -583,8 +582,8 @@ def test_audit_prompt_retirement_contracts_determinism_and_bad_roots(
     assert r1.decision_contract["schema_version"] == DECISION_CONTRACT_SCHEMA
     assert r1.decision_effect["schema_version"] == DECISION_EFFECT_SCHEMA
     assert isinstance(r1.effect_gate_evaluation["gates"], dict)
-    assert all(r1.effect_gate_evaluation["gates"].values())
-    assert r1.effect_gate_evaluation["effective_state"] == "EFFECTIVE"
+    assert r1.effect_gate_evaluation["effective_state"] == "INVOKED"
+    assert r1.effect_gate_evaluation["operational_credit"] == 0.0
 
     # Mutating a prompt file changes the deterministic receipt.
     _write_text(repo / "pcp" / "extra.md", "- Additional unique prompt rule text here.\n")
@@ -720,3 +719,534 @@ def test_live_repository_read_only_scans_succeed_and_never_mark_deletable() -> N
     assert budget.total_lines > 0
     assert len(budget.surfaces) > 0
     assert re.fullmatch(r"[0-9a-f]{64}", budget.receipt_sha256)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for all 14 gpt-6.3-astra review findings
+# ---------------------------------------------------------------------------
+
+
+def _by_organ_id(audit: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        item["organ_id"]: item
+        for item in audit.get("classifications", [])
+        if isinstance(item, dict) and "organ_id" in item
+    }
+
+
+def _write_ledger(ops_dir: Path, rows: list[dict[str, Any]]) -> Path:
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    ledger_path.write_text(
+        "\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""),
+        encoding="utf-8",
+    )
+    return ledger_path
+
+
+# Finding #1: Provenance-less legacy ledger records do NOT upgrade to live_execution.
+def test_regression_01_legacy_provenance_less_ledger_cannot_retire_or_inflate(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = []
+    for wave in ("w1", "w2", "w3"):
+        legacy = {
+            "schema_version": "1.0",
+            "organ_id": "legacy_organ",
+            "capability_id": "legacy_organ",
+            "kind": "organ",
+            "event_type": "invoked",
+            "state": "invoked",
+            "stage": "invoked",
+            "execution_id": f"exec-legacy-{wave}",
+            "ts_utc": "2026-12-27T00:00:00Z",
+            "detail": {"wave_id": wave, "comparative_eval": {"marginal_utility": -1.0}},
+        }
+        rows.append(legacy)
+    # Mix 1 live invoked row with provenance-less rows for a second organ.
+    mixed_legacy = {
+        "schema_version": "1.0",
+        "organ_id": "mixed_organ",
+        "capability_id": "mixed_organ",
+        "kind": "organ",
+        "event_type": "invoked",
+        "state": "invoked",
+        "stage": "invoked",
+        "execution_id": "exec-mixed-legacy-w2",
+        "ts_utc": "2026-12-27T00:00:00Z",
+        "detail": {"wave_id": "w2", "comparative_eval": {"marginal_utility": -1.0}},
+    }
+    rows.extend(
+        [
+            _ledger_record(
+                "mixed_organ",
+                state="invoked",
+                wave_id="w1",
+                detail={"comparative_eval": {"marginal_utility": -1.0}},
+            ),
+            mixed_legacy,
+            mixed_legacy,
+        ]
+    )
+    _write_ledger(ops_dir, rows)
+
+    audit = pra.audit_ledger_organs_pillar4(
+        tmp_path,
+        ops_dir=ops_dir,
+        min_live_waves=2,
+        min_fair_eval_invocations=2,
+    )
+    by_id = _by_organ_id(audit)
+    assert by_id["legacy_organ"]["eligible_for_deletion"] is False
+    assert by_id["legacy_organ"]["provenance"] != "live_execution"
+    assert by_id["legacy_organ"]["invoked"] == 0
+    assert by_id["legacy_organ"]["live_waves"] == 0
+
+    assert by_id["mixed_organ"]["eligible_for_deletion"] is False
+    assert by_id["mixed_organ"]["invoked"] == 1
+    assert by_id["mixed_organ"]["live_waves"] == 1
+
+
+# Finding #2: Public classifier protects known prevention guards even without path.
+def test_regression_02_public_classifier_protects_prevention_guard_without_path() -> None:
+    res = pra.classify_pillar4_retirement(
+        organ_id="guard_universal_safety",
+        invoked=0,
+        effective=0,
+        live_waves=5,
+        provenance="synthetic_test",
+        ablation_marginal_utility=-9.0,
+        exact_duplicate_of="rules/other.md",
+    )
+    assert res.status == pra.STATUS_PROTECTED_IMMUTABLE_RAIL
+    assert res.immutable_protected is True
+    assert res.eligible_for_deletion is False
+    assert res.recommended_action == "keep_protected_guard"
+    assert "guard_universal_safety" in res.reason
+
+
+# Finding #3: Ledger immutable artifact path checking (organ_id and detail.path).
+def test_regression_03_ledger_protects_immutable_organ_id_and_detail_paths(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        _ledger_record(
+            "AGENTS.md",
+            state="invoked",
+            wave_id="w1",
+            detail={"comparative_eval": {"marginal_utility": -1.0}},
+        ),
+        _ledger_record("AGENTS.md", state="invoked", wave_id="w2"),
+        _ledger_record("AGENTS.md", state="invoked", wave_id="w2"),
+        _ledger_record(
+            "disguised_rail_organ",
+            state="invoked",
+            wave_id="w1",
+            detail={
+                "path": "hooks/guard_universal_safety.py",
+                "comparative_eval": {"marginal_utility": -1.0},
+            },
+        ),
+        _ledger_record(
+            "disguised_rail_organ",
+            state="invoked",
+            wave_id="w2",
+            detail={"path": "hooks/guard_universal_safety.py"},
+        ),
+        _ledger_record(
+            "disguised_rail_organ",
+            state="invoked",
+            wave_id="w2",
+            detail={"path": "hooks/guard_universal_safety.py"},
+        ),
+    ]
+    _write_ledger(ops_dir, rows)
+
+    audit = pra.audit_ledger_organs_pillar4(
+        tmp_path,
+        ops_dir=ops_dir,
+        min_live_waves=2,
+        min_fair_eval_invocations=2,
+    )
+    by_id = _by_organ_id(audit)
+    assert by_id["AGENTS.md"]["status"] == pra.STATUS_PROTECTED_IMMUTABLE_RAIL
+    assert by_id["AGENTS.md"]["immutable_protected"] is True
+    assert by_id["AGENTS.md"]["eligible_for_deletion"] is False
+
+    assert by_id["disguised_rail_organ"]["status"] == pra.STATUS_PROTECTED_IMMUTABLE_RAIL
+    assert by_id["disguised_rail_organ"]["immutable_protected"] is True
+    assert by_id["disguised_rail_organ"]["eligible_for_deletion"] is False
+    assert by_id["disguised_rail_organ"]["path"] == "hooks/guard_universal_safety.py"
+
+
+# Finding #4: Only invoked live waves count toward fair integration.
+def test_regression_04_only_live_invoked_waves_count_toward_fair_integration(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        _ledger_record(
+            "one_invoked_two_available",
+            state="invoked",
+            wave_id="w1",
+            detail={"comparative_eval": {"marginal_utility": -0.8}},
+        ),
+        _ledger_record("one_invoked_two_available", state="invoked", wave_id="w1"),
+        _ledger_record("one_invoked_two_available", state="invoked", wave_id="w1"),
+        _ledger_record("one_invoked_two_available", state="available", wave_id="w2"),
+        _ledger_record("one_invoked_two_available", state="available", wave_id="w3"),
+    ]
+    _write_ledger(ops_dir, rows)
+
+    audit = pra.audit_ledger_organs_pillar4(
+        tmp_path,
+        ops_dir=ops_dir,
+        min_live_waves=2,
+        min_fair_eval_invocations=3,
+    )
+    entry = _by_organ_id(audit)["one_invoked_two_available"]
+    assert entry["live_waves"] == 1
+    assert entry["eligible_for_deletion"] is False
+
+
+# Finding #5: Explicit detail.fair_integration_wired=False veto blocks retirement.
+def test_regression_05_ledger_fair_integration_unwired_veto_blocks_retirement(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        _ledger_record(
+            "unwired_ledger_organ",
+            state="invoked",
+            wave_id="w1",
+            detail={
+                "fair_integration_wired": False,
+                "comparative_eval": {"marginal_utility": -1.0},
+            },
+        ),
+        _ledger_record("unwired_ledger_organ", state="invoked", wave_id="w1"),
+        _ledger_record("unwired_ledger_organ", state="invoked", wave_id="w2"),
+        _ledger_record("unwired_ledger_organ", state="invoked", wave_id="w2"),
+    ]
+    _write_ledger(ops_dir, rows)
+
+    audit = pra.audit_ledger_organs_pillar4(
+        tmp_path,
+        ops_dir=ops_dir,
+        min_live_waves=2,
+        min_fair_eval_invocations=3,
+    )
+    entry = _by_organ_id(audit)["unwired_ledger_organ"]
+    assert entry["eligible_for_deletion"] is False
+    assert "unwired" in entry["reason"].lower() or "not_wired" in entry["reason"].lower()
+
+
+# Finding #6: Unevaluated or synthetic standalone comparative_evidence is rejected.
+@pytest.mark.parametrize(
+    "bad_comp",
+    [
+        {"evaluated": False, "negative_marginal_utility": True, "marginal_utility": -1.0},
+        {"comparative_evaluated": False, "redundant": True, "marginal_utility": -0.5},
+        {"provenance": "synthetic_test", "comparative_evaluated": True, "harmful": True},
+        {"provenance": "dry_run", "comparative_evaluated": True, "redundant": True},
+        {"synthetic_test": True, "comparative_evaluated": True, "harmful": True},
+        {"comparative_eval": {"evaluated": False, "marginal_utility": -2.0}},
+    ],
+)
+def test_regression_06_rejects_unevaluated_or_synthetic_comparative_evidence(
+    bad_comp: dict[str, Any],
+) -> None:
+    res = pra.classify_pillar4_retirement(
+        organ_id="bad_comp_organ",
+        invoked=6,
+        effective=0,
+        live_waves=3,
+        provenance="live_execution",
+        comparative_evidence=bad_comp,
+    )
+    assert res.eligible_for_deletion is False
+    assert res.status != pra.STATUS_RETIREMENT_CANDIDATE
+
+
+# Finding #7: Self-referencing duplicate proof comparing normalized paths/identities.
+@pytest.mark.parametrize(
+    "self_dup",
+    [
+        "rules/abc.md",
+        "./rules/abc.md",
+        "rules\\abc.md",
+        "RULES//abc.md",
+    ],
+)
+def test_regression_07_rejects_self_referencing_duplicate_proof(self_dup: str) -> None:
+    res = pra.classify_pillar4_retirement(
+        organ_id="dup_self_organ",
+        path="rules/abc.md",
+        invoked=6,
+        effective=0,
+        live_waves=3,
+        exact_duplicate_of=self_dup,
+    )
+    assert res.exact_duplicate_proof is False
+    assert res.eligible_for_deletion is False
+
+
+# Finding #8: No self-certification on audit_prompt_retirement / audit_session_start_budget.
+def test_regression_08_requires_live_consumer_decision_delta_for_effective(
+    tmp_path: Path,
+) -> None:
+    repo = _build_minimal_prompt_repo(tmp_path)
+    _add_real_style_guard_files(repo)
+
+    # Default scan without delta must stay INVOKED / 0.0.
+    default_report = pra.audit_prompt_retirement(repo, emit_telemetry=False)
+    assert default_report.findings
+    assert default_report.effect_gate_evaluation["effective_state"] == "INVOKED"
+    assert default_report.effect_gate_evaluation["operational_credit"] == 0.0
+
+    # Synthetic / self-certified / no-op deltas remain non-effective.
+    for bad_delta in (
+        {"before": {"k": 1}, "after": {"k": 1}, "consumer_id": "downstream.consumer"},
+        {"before": {"k": 0}, "after": {"k": 1}, "provenance": "synthetic_test"},
+        {"before": {"k": 0}, "after": {"k": 1}, "self_certified": True},
+        {"before": {"k": 0}, "after": {"k": 1}, "consumer_id": pra.PRODUCER_ID},
+    ):
+        bad_report = pra.audit_prompt_retirement(
+            repo,
+            emit_telemetry=False,
+            consumer_decision_delta=bad_delta,
+        )
+        assert bad_report.effect_gate_evaluation["effective_state"] == "INVOKED"
+        assert bad_report.effect_gate_evaluation["operational_credit"] == 0.0
+
+    # Valid non-self-certified live delta with before != after earns EFFECTIVE / 1.0.
+    good_delta = {
+        "consumer_id": "downstream.pruner_planner",
+        "provenance": "live_execution",
+        "before": {"queued_prs": 0},
+        "after": {"queued_prs": 1},
+    }
+    eff_report = pra.audit_prompt_retirement(
+        repo,
+        emit_telemetry=False,
+        consumer_decision_delta=good_delta,
+    )
+    assert eff_report.effect_gate_evaluation["effective_state"] == "EFFECTIVE"
+    assert eff_report.effect_gate_evaluation["operational_credit"] == 1.0
+
+    # Session-start budget mirrors the same contract.
+    _write_text(repo / "AGENTS.md", "# root\n")
+    budget_default = pra.audit_session_start_budget(repo, emit_telemetry=False)
+    assert budget_default.decision_effect["claimed_state"] == "INVOKED"
+    assert budget_default.decision_effect["behavioral_delta"]["changed"] is False
+
+    budget_eff = pra.audit_session_start_budget(
+        repo,
+        emit_telemetry=False,
+        consumer_decision_delta=good_delta,
+    )
+    assert budget_eff.decision_effect["claimed_state"] == "EFFECTIVE"
+    assert budget_eff.decision_effect["behavioral_delta"]["changed"] is True
+
+
+# Finding #9: Empty-repo / 0-findings telemetry writes invoked, NEVER effective.
+def test_regression_09_empty_repo_telemetry_never_emits_effective(
+    tmp_path: Path,
+) -> None:
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    ops_dir = empty_repo / ".ops"
+
+    report = pra.audit_prompt_retirement(
+        empty_repo,
+        emit_telemetry=True,
+        ops_dir=ops_dir,
+        execution_id="exec-empty-prompt",
+    )
+    assert report.findings == []
+    assert report.effect_gate_evaluation["effective_state"] == "INVOKED"
+
+    budget = pra.audit_session_start_budget(
+        empty_repo,
+        emit_telemetry=True,
+        ops_dir=ops_dir,
+        execution_id="exec-empty-budget",
+    )
+    assert budget.opportunities == []
+    assert budget.decision_effect["claimed_state"] == "INVOKED"
+
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    assert ledger_path.is_file()
+    rows = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows
+    states = {r.get("state") for r in rows}
+    assert "invoked" in states
+    assert "effective" not in states
+
+
+# Finding #10: Scalar string/bytes wave_ids raises TypeError.
+@pytest.mark.parametrize("bad_waves", ["w1", b"w1", bytearray(b"w1")])
+def test_regression_10_scalar_wave_ids_raises_type_error(bad_waves: Any) -> None:
+    with pytest.raises(TypeError, match="wave_ids"):
+        pra.classify_pillar4_retirement(
+            organ_id="scalar_wave_organ",
+            invoked=5,
+            effective=0,
+            wave_ids=bad_waves,
+            ablation_marginal_utility=-1.0,
+        )
+
+
+# Finding #11: Reconcile retirement_candidates with ledger_summary.keep_organs.
+def test_regression_11_reconciles_retirement_candidates_and_keep_organs(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        _ledger_record(
+            "dual_signal_organ",
+            state="invoked",
+            wave_id="w1",
+            detail={"comparative_eval": {"marginal_utility": -0.5, "redundant": True}},
+        ),
+        _ledger_record("dual_signal_organ", state="effective", wave_id="w1"),
+        _ledger_record("dual_signal_organ", state="invoked", wave_id="w2"),
+        _ledger_record(
+            "dual_signal_organ",
+            state="invoked",
+            wave_id="w2",
+            detail={"comparative_eval": {"marginal_utility": -0.5, "redundant": True}},
+        ),
+        _ledger_record("dual_signal_organ", state="effective", wave_id="w2"),
+    ]
+    _write_ledger(ops_dir, rows)
+
+    audit = pra.audit_ledger_organs_pillar4(
+        tmp_path,
+        ops_dir=ops_dir,
+        min_live_waves=2,
+        min_fair_eval_invocations=3,
+    )
+    retire_set = set(audit["retirement_candidates"])
+    keep_set = set(audit["ledger_summary"]["keep_organs"])
+    assert retire_set.isdisjoint(keep_set)
+    assert "dual_signal_organ" in retire_set
+    assert "dual_signal_organ" not in keep_set
+
+
+# Finding #12: AST-based guard verification rejects non-enforcing mentions.
+def test_regression_12_ast_guard_verification_rejects_decoys_and_accepts_real(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "ast_repo"
+    _write_text(
+        repo / "rules" / "security.md",
+        "\n".join(
+            [
+                "Never commit API keys or secrets to the repository.",
+                "L1 and L2 coordinators must not directly edit source files.",
+                "",
+            ]
+        ),
+    )
+    # Decoys: substring _KV_SECRET_RE, comment, string literal, dead unused assignment,
+    # config key only in a tuple constant (never .get/subscripted).
+    _write_text(
+        repo / "hooks" / "decoy_guards.py",
+        "\n".join(
+            [
+                "import re",
+                "# _SECRET_RE and forbid_direct_code_edits_at in comment",
+                '_KV_SECRET_RE = re.compile(r"key=val")',
+                '_SECRET_RE = re.compile(r"unused_dead_assignment")',
+                'MENTIONS = ("_SECRET_RE", "forbid_direct_code_edits_at")',
+                "def redact(s: str) -> str:",
+                '    return _KV_SECRET_RE.sub("***", s)',
+                "",
+            ]
+        ),
+    )
+    assert pra.scan_gate_backed_prose_reminders(repo) == []
+
+    # SyntaxError file is skipped fail-closed without crashing.
+    _write_text(repo / "hooks" / "broken_guard.py", "def broken(:\n")
+    assert pra.scan_gate_backed_prose_reminders(repo) == []
+
+    # Real enforcing guard with used _SECRET_RE and .get("forbid_direct_code_edits_at").
+    _write_text(
+        repo / "hooks" / "real_guard.py",
+        "\n".join(
+            [
+                "import re",
+                '_SECRET_RE = re.compile(r"sk-[a-z0-9]+")',
+                "def scan(text: str, topo: dict) -> bool:",
+                '    return bool(_SECRET_RE.search(text)) or bool(topo.get("forbid_direct_code_edits_at"))',
+                "",
+            ]
+        ),
+    )
+    findings = pra.scan_gate_backed_prose_reminders(repo)
+    matched_markers = {f.metadata.get("guard_marker") for f in findings}
+    assert "_SECRET_RE" in matched_markers
+    assert "forbid_direct_code_edits_at" in matched_markers
+    assert all(f.related_paths == ["hooks/real_guard.py"] for f in findings)
+
+
+# Finding #13: Overlapping savings deduplication by unique (path, line_no).
+def test_regression_13_deduplicates_overlapping_line_savings(tmp_path: Path) -> None:
+    repo = tmp_path / "overlap_repo"
+    _write_text(repo / "pyproject.toml", '[project]\nname = "demo"\nversion = "5.0.0"\n')
+    _write_text(
+        repo / "rules" / "overlap.md",
+        "Never pass --no-verify and never force-push to shared branches.\n",
+    )
+    _write_text(
+        repo / "hooks" / "guard_universal_safety.py",
+        "\n".join(
+            [
+                "import re",
+                "_NO_VERIFY_RE = re.compile(r'--no-verify')",
+                "_FORCE_PUSH_RE = re.compile(r'--force')",
+                "def check(cmd: str) -> bool:",
+                "    return bool(_NO_VERIFY_RE.search(cmd) or _FORCE_PUSH_RE.search(cmd))",
+                "",
+            ]
+        ),
+    )
+    report = pra.audit_prompt_retirement(repo, emit_telemetry=False)
+    assert report.gate_backed_prose_count == 2
+    assert len(report.findings) == 2
+    assert report.total_estimated_lines_saved == 1
+    raw_tokens = sum(f.estimated_tokens_saved for f in report.findings)
+    raw_chars = sum(f.estimated_chars for f in report.findings)
+    assert report.total_estimated_tokens_saved < raw_tokens
+    assert report.total_estimated_chars_saved < raw_chars
+
+
+# Finding #14: Non-product version filtering happens BEFORE suppression check.
+def test_regression_14_non_product_version_does_not_suppress_stale_product_version(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "ver_repo"
+    _write_text(repo / "pyproject.toml", '[project]\nname = "demo"\nversion = "5.0.0"\n')
+    _write_text(
+        repo / "rules" / "versions.md",
+        "\n".join(
+            [
+                "Use Fractalpus v4.0 with Node v20.0.",
+                "Use Fractalpus v4.0 on Node v5.0.0.",
+                "Current release is v5.0.0 (older docs said v4.0).",
+                "",
+            ]
+        ),
+    )
+    findings = pra.scan_stale_version_references(repo)
+    lines_flagged = [f.line_start for f in findings]
+    assert lines_flagged == [1, 2]
+    assert all(f.metadata.get("detected_version") == "v4.0" for f in findings)

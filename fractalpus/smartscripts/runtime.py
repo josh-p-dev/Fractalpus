@@ -370,20 +370,20 @@ def classify_execution_failure(
     combined_err = f"{error_message}\n{stderr}\n{out_err}\n{out_stderr}".lower()
     combined_all = f"{combined_err}\n{stdout}".lower()
 
-    is_post_commit_ctx = (
-        skill_id == "merge-closeout"
-        or (
-            failed_step_index is not None
-            and commit_point_index is not None
-            and failed_step_index >= commit_point_index
-        )
+    is_strictly_post_commit = (
+        failed_step_index is not None
+        and commit_point_index is not None
+        and failed_step_index > commit_point_index
     )
-    if out_map.get("post_commit_nonfatal") is True or (
-        out_map.get("partial_cleanup_warning") and (exit_code in (None, 0))
-    ):
-        return FAILURE_CLASS_POST_COMMIT_NONFATAL
-    if is_post_commit_ctx and any(m in combined_all for m in _POST_COMMIT_NONFATAL_MARKERS):
-        return FAILURE_CLASS_POST_COMMIT_NONFATAL
+    has_commit_evidence = (
+        out_map.get("post_commit_nonfatal") is True
+        or out_map.get("already_merged") is True
+    )
+    if is_strictly_post_commit and has_commit_evidence:
+        if out_map.get("post_commit_nonfatal") is True or any(
+            m in combined_all for m in _POST_COMMIT_NONFATAL_MARKERS
+        ):
+            return FAILURE_CLASS_POST_COMMIT_NONFATAL
 
     if exit_code in _TRANSIENT_EXIT_CODES or any(m in combined_all for m in _TRANSIENT_MARKERS):
         return FAILURE_CLASS_TRANSIENT
@@ -963,14 +963,27 @@ class SmartScriptRuntime:
             argv = resolved_params.get("argv")
             if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
                 ok, reason = False, "shell step requires non-empty list of string argv"
-            elif (jit_root := context.get("jit_root")) is not None:
-                from .autonomic_jit_distiller import jit_argv_rejection_reason
+            else:
+                jit_root = context.get("jit_root")
+                if jit_root is not None:
+                    from .autonomic_jit_distiller import jit_argv_rejection_reason
 
-                # Rendered values and filesystem links can change since compilation.
-                rejection = jit_argv_rejection_reason(argv, jit_root)
-                if rejection:
-                    ok, reason = False, rejection
-                else:
+                    # Rendered values and filesystem links can change since compilation.
+                    rejection = jit_argv_rejection_reason(argv, jit_root)
+                    if rejection:
+                        ok, reason = False, rejection
+                if ok and any("<USER_HOME>" in tok for tok in argv):
+                    from .autonomic_jit_distiller import resolve_user_home_in_argv
+
+                    expanded_argv, resolve_err = resolve_user_home_in_argv(
+                        argv,
+                        repo_root=jit_root,
+                    )
+                    if resolve_err:
+                        ok, reason = False, resolve_err
+                    else:
+                        resolved_params = {**resolved_params, "argv": expanded_argv}
+                if ok and jit_root is not None:
                     resolved_params = {**resolved_params, "cwd": str(jit_root)}
         if not ok:
             return {
@@ -2135,9 +2148,10 @@ class SmartScriptRuntime:
                     aggregate_outputs.update(result["outputs"])
                     continue
 
+                can_auto_heal = bool(auto_heal) and version is None and not is_dry_run
                 active_healer = self.healer
                 should_invoke_healer = (
-                    (auto_heal or half_open_probe or failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT)
+                    can_auto_heal
                     and (not is_jit or context.get("shell_started"))
                 )
                 if active_healer is None and failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT and should_invoke_healer:
@@ -2170,12 +2184,16 @@ class SmartScriptRuntime:
                     if getattr(heal_result, "healed", False):
                         heal_step_outputs = list(getattr(heal_result, "step_outputs", []) or [])
                         combined_outputs = heal_step_outputs if heal_step_outputs else list(step_outputs)
+                        healed_ver = getattr(heal_result, "new_version", None)
+                        healed_mpath_raw = getattr(heal_result, "new_manifest_path", None)
+                        target_ver = int(healed_ver) if healed_ver is not None else manifest.version
+                        target_mpath = Path(healed_mpath_raw) if healed_mpath_raw else manifest_path
                         if _has_live_work(combined_outputs):
                             self._update_health_on_success(
                                 manifest.skill_id,
-                                manifest.version,
-                                manifest=manifest,
-                                manifest_path=manifest_path,
+                                target_ver,
+                                manifest=None if healed_ver is not None else manifest,
+                                manifest_path=target_mpath,
                             )
                         healed_receipt = SmartScriptExecutionReceipt(
                             receipt_id=uuid.uuid4().hex,
@@ -2376,7 +2394,7 @@ class SmartScriptRuntime:
                     provenance=effective_provenance,
                     ledger_path=target_ledger,
                 )
-            if auto_heal and self.healer is not None and manifest.steps:
+            if auto_heal and version is None and self.healer is not None and manifest.steps:
                 from fractalpus.smartscripts.healer import StepFailureContext
 
                 last_step = manifest.steps[-1]
@@ -2401,12 +2419,16 @@ class SmartScriptRuntime:
                 total_tokens += int(getattr(heal_result, "tokens_used", 0) or 0)
                 if getattr(heal_result, "healed", False):
                     healed_step_outputs = list(getattr(heal_result, "step_outputs", step_outputs))
+                    healed_ver = getattr(heal_result, "new_version", None)
+                    healed_mpath_raw = getattr(heal_result, "new_manifest_path", None)
+                    target_ver = int(healed_ver) if healed_ver is not None else manifest.version
+                    target_mpath = Path(healed_mpath_raw) if healed_mpath_raw else manifest_path
                     if _has_live_work(healed_step_outputs):
                         self._update_health_on_success(
                             manifest.skill_id,
-                            manifest.version,
-                            manifest=manifest,
-                            manifest_path=manifest_path,
+                            target_ver,
+                            manifest=None if healed_ver is not None else manifest,
+                            manifest_path=target_mpath,
                         )
                     healed_receipt = SmartScriptExecutionReceipt(
                         receipt_id=uuid.uuid4().hex,
@@ -2766,9 +2788,14 @@ def shadow_verify_skill(
                 dry_run=False,
                 provenance=manifest.provenance,
             )
-            matched = bool(rec.success) and (
-                fx_expected is None
-                or all(k in rec.outputs and rec.outputs[k] == v for k, v in fx_expected.items())
+            matched = (
+                bool(rec.success)
+                and not bool(rec.healed)
+                and rec.version == manifest.version
+                and (
+                    fx_expected is None
+                    or all(k in rec.outputs and rec.outputs[k] == v for k, v in fx_expected.items())
+                )
             )
             fixture_results.append({"index": idx, "passed": matched, "receipt_id": rec.receipt_id})
             if not matched:

@@ -28,6 +28,7 @@ __all__ = [
     "is_autonomic_jit_enabled",
     "jit_argv_rejection_reason",
     "normalize_user_home_in_argv",
+    "resolve_user_home_in_argv",
     "sanitize_and_parse_command",
     "split_and_sanitize_shell_chain",
     "process_post_tool_use",
@@ -42,6 +43,23 @@ _USER_HOME_PREFIX_RE = re.compile(
 )
 _PLAIN_TEXT_EXIT_CODE_RE = re.compile(
     r"(?i)\bcommand\s+exited\s+with\s+(?:exit\s+)?code\s+(-?\d+)\b"
+)
+_CHAIN_FAILURE_MARKER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?im)(?:^|\n)\s*fatal\s*:"),
+    re.compile(r"(?im)(?:^|\n)\s*error\s*:"),
+    re.compile(r"(?im)traceback\s*\(most recent call last\)"),
+    re.compile(
+        r"(?im)(?:^|\n)\s*(?:exception|syntaxerror|typeerror|valueerror|runtimeerror|"
+        r"importerror|modulenotfounderror|filenotfounderror|permissionerror|oserror|"
+        r"assertionerror|attributeerror|keyerror|nameerror|subprocesserror)\s*:"
+    ),
+    re.compile(r"(?i)\bcommand\s+exited\s+with\s+(?:exit\s+)?code\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bexit(?:ed)?\s+(?:with\s+)?(?:status|code)\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bfailed\s+with\s+exit\s+code\s+[1-9]\d*\b"),
+    re.compile(r"(?i)\bnot recognized as (?:an internal or external command|the name of a cmdlet)"),
+    re.compile(r"(?i)\bcommand not found\b"),
+    re.compile(r"(?i)\bno such file or directory\b"),
+    re.compile(r"(?i)\bunrecognized arguments?\b"),
 )
 
 SHELL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -346,6 +364,133 @@ def normalize_user_home_in_argv(
                 tok = _USER_HOME_PREFIX_RE.sub("<USER_HOME>", tok)
         normalized.append(tok)
     return normalized, None
+
+
+def resolve_user_home_in_argv(
+    argv: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+    user_home: Path | None = None,
+) -> tuple[list[str], str | None]:
+    """Expand ``<USER_HOME>`` placeholders back to ``Path.home()`` at replay time.
+
+    Fail-closed: verifies tool allowlist, rejects ``..`` traversal and forbidden
+    segments, and re-runs Bucket-A text, output-path, and inline-interpreter checks
+    AFTER expansion.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return [], "invalid_argv"
+    if any(not isinstance(tok, str) or not tok for tok in argv):
+        return [], "invalid_token"
+    if not any("<USER_HOME>" in tok for tok in argv):
+        return list(argv), None
+
+    exe_norm = _normalize_executable(argv[0])
+    if exe_norm not in USER_HOME_ALLOWLIST_TOOLS:
+        return [], "user_home_tool_not_allowlisted"
+
+    home_root = (user_home if user_home is not None else Path.home()).resolve()
+    home_str = str(home_root).rstrip("/\\")
+    expanded_argv: list[str] = []
+    for tok in argv:
+        if "<USER_HOME>" in tok:
+            expanded = tok.replace("<USER_HOME>", home_str)
+            if os.name != "nt":
+                expanded = expanded.replace("\\", "/")
+            path_part = expanded.split("=", 1)[-1]
+            segments = [seg for seg in path_part.replace("\\", "/").split("/") if seg]
+            if ".." in segments:
+                return [], "user_home_path_traversal"
+            if _path_has_forbidden_segment(path_part):
+                return [], "forbidden_host_user_path"
+            bucket_err = _bucket_a_text_rejection_reason(expanded)
+            if bucket_err:
+                return [], bucket_err
+            expanded_argv.append(expanded)
+        else:
+            expanded_argv.append(tok)
+
+    bucket_all = _bucket_a_text_rejection_reason(" ".join(expanded_argv))
+    if bucket_all:
+        return [], bucket_all
+
+    output_err = _check_output_paths(expanded_argv, repo_root)
+    if output_err:
+        return [], output_err
+
+    passthrough_err = _check_inline_interpreter_passthrough(exe_norm, expanded_argv)
+    if passthrough_err:
+        return [], passthrough_err
+
+    return expanded_argv, None
+
+
+def _has_unconditional_semicolon(command: str) -> bool:
+    """Return True if ``command`` contains an unquoted ``;`` separator."""
+    in_single = False
+    in_double = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and os.name != "nt" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\" and os.name != "nt" and i + 1 < n:
+            i += 2
+            continue
+        elif ch == ";":
+            return True
+        i += 1
+    return False
+
+
+def _payload_has_masked_segment_failure(payload: Mapping[str, Any]) -> bool:
+    """Detect error/fatal/traceback markers in result text/stderr of unconditional `;` chains."""
+    texts: list[str] = []
+    pending: list[Mapping[str, Any]] = [payload]
+    seen_ids: set[int] = set()
+    while pending:
+        obj = pending.pop()
+        obj_id = id(obj)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+        for key in ("stderr", "error", "error_message", "stdout", "output", "text", "message", *_RESULT_KEYS):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                if key == "stderr":
+                    texts.append(val)
+                    # Non-empty stderr containing failure hints indicates a masked error.
+                    low = val.lower()
+                    if any(
+                        hint in low
+                        for hint in ("error", "fatal", "traceback", "failed", "exception", "not found", "denied")
+                    ):
+                        return True
+                else:
+                    texts.append(val)
+            elif isinstance(val, Mapping) and val:
+                pending.append(val)
+    for text in texts:
+        for pat in _CHAIN_FAILURE_MARKER_RES:
+            if pat.search(text):
+                return True
+    return False
 
 
 def _has_unquoted_shell_metacharacters(command: str) -> str | None:
@@ -1086,6 +1231,11 @@ def process_post_tool_use(
     safe, argv_steps, reject_reason = split_and_sanitize_shell_chain(raw_command, repo_root=root)
     if not safe:
         return {"status": "rejected", "reason": reject_reason}
+
+    # Unconditional `;` chains can mask an earlier segment failure behind a final 0 exit.
+    if len(argv_steps) > 1 and _has_unconditional_semicolon(raw_command):
+        if _payload_has_masked_segment_failure(payload):
+            return {"status": "skipped", "reason": "unconditional_chain_masked_failure"}
 
     # Step 5: Fast normalized WAL recording (one atomic step per chained subcommand)
     session_id = _extract_session_id(payload)

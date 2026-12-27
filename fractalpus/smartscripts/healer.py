@@ -27,6 +27,7 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
     mint_patched_version,
+    refresh_capability_index,
     validate_step_safety,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -109,7 +110,7 @@ _UNRECOGNIZED_FLAG_RE = re.compile(
 _HELP_FLAG_RE = re.compile(r"(?:^|[\s,\[])(--[a-zA-Z0-9][a-zA-Z0-9_-]*)")
 _SAFE_HELP_CLIS: frozenset[str] = frozenset({"fractalpus", "git", "gh", "python", "python3", "py"})
 _SUBCOMMAND_FLAG_DRIFT_MAP: dict[tuple[str, str], dict[str, str]] = {
-    ("bus", "send"): {"--cid": "--to", "--conversation-id": "--to"},
+    ("bus", "send"): {"--cid": "--to"},
     ("bus", "retire"): {"--cid": "--conversation-id", "--arch": "--archive"},
     ("bus", "rebind"): {"--from": "--from-parent", "--to": "--to-parent"},
     ("pr", "merge"): {"--squash-merge": "--squash"},
@@ -462,10 +463,19 @@ def _repair_cli_argv_drift(
     # 1. Bare positional UUID / lane_id after `bus retire` -> `--conversation-id <id>`
     for idx, tok in enumerate(new_argv):
         if tok == "retire" and idx > 0 and new_argv[idx - 1] == "bus":
-            if "--conversation-id" not in new_argv[idx + 1 :]:
+            tail_tokens = new_argv[idx + 1 :]
+            has_conv_flag = any(
+                t in ("--conversation-id", "--cid")
+                or t.startswith("--conversation-id=")
+                or t.startswith("--cid=")
+                for t in tail_tokens
+            )
+            if not has_conv_flag:
                 for pos in range(idx + 1, len(new_argv)):
                     cand = new_argv[pos]
                     if cand.startswith("-"):
+                        continue
+                    if pos > idx + 1 and new_argv[pos - 1].startswith("-"):
                         continue
                     if _UUID_OR_LANE_RE.match(cand):
                         new_argv.insert(pos, "--conversation-id")
@@ -477,15 +487,37 @@ def _repair_cli_argv_drift(
     for (parent_cmd, sub_cmd), mapping in _SUBCOMMAND_FLAG_DRIFT_MAP.items():
         for idx in range(len(new_argv) - 1):
             if new_argv[idx] == parent_cmd and new_argv[idx + 1] == sub_cmd:
+                if (parent_cmd, sub_cmd) == ("bus", "send"):
+                    tail_tokens = new_argv[idx + 2 :]
+                    # Preserve legacy `bus send --conversation-id ...` and `--msg ...` invocations.
+                    if any(
+                        t in ("--msg", "--conversation-id")
+                        or t.startswith("--msg=")
+                        or t.startswith("--conversation-id=")
+                        for t in tail_tokens
+                    ):
+                        break
+                rewrote_cid_to_to = False
                 for pos in range(idx + 2, len(new_argv)):
                     tok = new_argv[pos]
                     for bad_flag, good_flag in mapping.items():
                         if tok == bad_flag:
                             new_argv[pos] = good_flag
                             applied.append({"from": bad_flag, "to": good_flag})
+                            if (parent_cmd, sub_cmd) == ("bus", "send") and bad_flag == "--cid":
+                                rewrote_cid_to_to = True
                         elif tok.startswith(f"{bad_flag}="):
                             new_argv[pos] = f"{good_flag}={tok.split('=', 1)[1]}"
                             applied.append({"from": bad_flag, "to": good_flag})
+                            if (parent_cmd, sub_cmd) == ("bus", "send") and bad_flag == "--cid":
+                                rewrote_cid_to_to = True
+                if rewrote_cid_to_to:
+                    has_kind = any(
+                        t == "--kind" or t.startswith("--kind=") for t in new_argv[idx + 2 :]
+                    )
+                    if not has_kind:
+                        new_argv.extend(["--kind", "STATUS"])
+                        applied.append({"from": "", "to": "--kind STATUS"})
                 break
 
     # 3. Validate against known CLI subcommands / `--help` when argparse flags an unrecognized option
@@ -1510,7 +1542,8 @@ class SelfHealingEngine:
         if not any("baseline_tokens" in output for output in step_outputs):
             return HealResult(healed=False, error_message="no_live_steps_executed", tokens_used=total_tokens)
 
-        # Activation replaces active.json, so serialize it with retirement.
+        # Activation replaces active.json, so serialize minting + health reset +
+        # capability index refresh together under `_health_lock`.
         with _health_lock(skill_dir):
             state, _, _ = _health_snapshot(skill_dir, manifest.version)
             if state not in ("healthy", "degraded", "cooling"):
@@ -1522,7 +1555,51 @@ class SelfHealingEngine:
                 heal_reason=proposal.reason,
                 heal_patch=proposal.patch_diff,
             )
-        self._reset_health(skill_dir, manifest.skill_id, manifest.version)
+            now_iso = _utc_now_iso()
+            health = _load_health(skill_dir, manifest.skill_id)
+            health.update(
+                {
+                    "skill_id": manifest.skill_id,
+                    "version": int(new_manifest.version),
+                    "health_state": "healthy",
+                    "degraded": False,
+                    "consecutive_failures": 0,
+                    "transient_failures": 0,
+                    "structural_failures": 0,
+                    "cooling_until_utc": "",
+                    "half_open_probe": False,
+                    "last_recovery_utc": now_iso,
+                }
+            )
+            for ver_key in (str(manifest.version), str(new_manifest.version)):
+                existing_entry = health["versions"].get(ver_key)
+                if not isinstance(existing_entry, dict):
+                    existing_entry = {}
+                existing_entry["consecutive_failures"] = 0
+                existing_entry["degraded"] = False
+                existing_entry.setdefault("last_failure_utc", "")
+                existing_entry.setdefault("last_error", "")
+                health["versions"][ver_key] = existing_entry
+            _save_health_atomic(skill_dir, health)
+
+            active_path = skill_dir / "active.json"
+            if active_path.is_file():
+                try:
+                    active_data = json.loads(active_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    active_data = {"skill_id": manifest.skill_id}
+                if not isinstance(active_data, dict):
+                    active_data = {"skill_id": manifest.skill_id}
+                active_data["active_version"] = int(new_manifest.version)
+                active_data["health_state"] = "healthy"
+                active_data["degraded"] = False
+                active_data["consecutive_failures"] = 0
+                _write_json_atomic(active_path, active_data)
+
+            try:
+                refresh_capability_index(runtime.store.store_dir)
+            except Exception:
+                pass
 
         return HealResult(
             healed=True,

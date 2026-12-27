@@ -376,23 +376,67 @@ def _remove_linked_worktrees_and_branch(
     root: Path,
     branch_name: str,
     linked_worktrees: Sequence[Path],
+    *,
+    expected_head_sha: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Detach/remove linked worktrees holding ``branch_name``, then delete the local branch."""
+    """Safely remove clean, HEAD-verified linked worktrees holding ``branch_name``,
+    then delete the local branch only when zero warnings occurred.
+
+    Never invokes ``git worktree remove --force``.
+    """
     cleaned: list[str] = []
     warnings: list[str] = []
+    expected = expected_head_sha.strip().lower()
     for wt_path in linked_worktrees:
-        rc_rm, out_rm, err_rm = _run_cmd(["git", "worktree", "remove", str(wt_path)], cwd=root)
-        if rc_rm != 0:
-            rc_rm, out_rm, err_rm = _run_cmd(
-                ["git", "worktree", "remove", "--force", str(wt_path)],
-                cwd=root,
+        if not expected:
+            warnings.append(
+                f"worktree_unverified_head({wt_path}): missing expected/PR head SHA; preserving worktree"
             )
+            continue
+
+        rc_head, out_head, err_head = _run_cmd(
+            ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
+            cwd=root,
+        )
+        actual_head = out_head.strip().lower()
+        if rc_head != 0 or not actual_head:
+            warnings.append(
+                f"worktree_head_check_failed({wt_path}): {err_head or out_head or 'unable to read HEAD'}"
+            )
+            continue
+        if not (
+            actual_head == expected
+            or actual_head.startswith(expected)
+            or expected.startswith(actual_head)
+        ):
+            warnings.append(
+                f"worktree_head_mismatch({wt_path}): expected {expected_head_sha.strip()}, got {out_head.strip()}"
+            )
+            continue
+
+        rc_st, out_st, err_st = _run_cmd(
+            ["git", "-C", str(wt_path), "status", "--porcelain"],
+            cwd=root,
+        )
+        if rc_st != 0:
+            warnings.append(
+                f"worktree_status_check_failed({wt_path}): {err_st or out_st or 'status failed'}"
+            )
+            continue
+        if out_st.strip():
+            warnings.append(
+                f"worktree_dirty_preserved({wt_path}): uncommitted or untracked changes present"
+            )
+            continue
+
+        rc_rm, out_rm, err_rm = _run_cmd(["git", "worktree", "remove", str(wt_path)], cwd=root)
         if rc_rm == 0:
             cleaned.append(str(wt_path))
         else:
             warnings.append(f"worktree_remove({wt_path}): {err_rm or out_rm}")
+
     branch = branch_name.strip()
-    if branch:
+    if branch and not warnings:
         rc_br, out_br, err_br = _run_cmd(["git", "branch", "-d", branch], cwd=root)
         if rc_br != 0 and "not found" not in (err_br or out_br).lower():
             warnings.append(f"branch_delete({branch}): {err_br or out_br}")
@@ -543,6 +587,7 @@ def _fleet_merge_squash_and_pull(
 
     head_ref_name = str(pr_meta.get("head_ref_name") or "").strip()
     already_merged = bool(pr_meta.get("already_merged", False))
+    expected_wt_sha = expected_head_sha.strip() or head_sha.strip() or pr_head_oid
     linked_worktrees = _find_linked_worktrees_for_branch(root, head_ref_name) if head_ref_name else []
     cleaned_worktrees: list[str] = []
     cleanup_warnings: list[str] = []
@@ -550,7 +595,10 @@ def _fleet_merge_squash_and_pull(
     if already_merged:
         if linked_worktrees or head_ref_name:
             cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
-                root, head_ref_name, linked_worktrees
+                root,
+                head_ref_name,
+                linked_worktrees,
+                expected_head_sha=expected_wt_sha,
             )
     else:
         resolved_head_sha = head_sha.strip() or pr_head_oid
@@ -583,7 +631,7 @@ def _fleet_merge_squash_and_pull(
             if any(marker in combined for marker in _ALREADY_MERGED_OR_WORKTREE_MARKERS):
                 # Confirm the PR is genuinely MERGED on GitHub before treating local cleanup as non-fatal.
                 rc_v, out_v, _ = _run_cmd(
-                    ["gh", "pr", "view", str(pr_number), "--json", "state,headRefName"],
+                    ["gh", "pr", "view", str(pr_number), "--json", "state,headRefName,headRefOid"],
                     cwd=root,
                 )
                 confirmed_merged = False
@@ -594,6 +642,8 @@ def _fleet_merge_squash_and_pull(
                             confirmed_merged = str(vdata.get("state") or "").strip().upper() == "MERGED"
                             if not head_ref_name:
                                 head_ref_name = str(vdata.get("headRefName") or "").strip()
+                            if not expected_wt_sha:
+                                expected_wt_sha = str(vdata.get("headRefOid") or "").strip()
                     except json.JSONDecodeError:
                         confirmed_merged = False
                 if confirmed_merged:
@@ -604,7 +654,10 @@ def _fleet_merge_squash_and_pull(
                         else []
                     )
                     cleaned_worktrees, post_warnings = _remove_linked_worktrees_and_branch(
-                        root, head_ref_name, linked_worktrees
+                        root,
+                        head_ref_name,
+                        linked_worktrees,
+                        expected_head_sha=expected_wt_sha,
                     )
                     cleanup_warnings.append(
                         f"post_merge_cleanup_warning: {(err_txt or out).strip()}"
@@ -616,7 +669,10 @@ def _fleet_merge_squash_and_pull(
                 return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
         elif linked_worktrees:
             cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
-                root, head_ref_name, linked_worktrees
+                root,
+                head_ref_name,
+                linked_worktrees,
+                expected_head_sha=resolved_head_sha or expected_wt_sha,
             )
 
     rc_co, out_co, err_co = _run_cmd(["git", "checkout", base_branch], cwd=root)
@@ -1512,27 +1568,58 @@ def _resolve_blood_bin(root: Path) -> str | None:
     return None
 
 
+def _is_python_or_packaging_path(rel_path: str) -> bool:
+    """Return True when a changed path affects Python code, packaging, or CI workflows."""
+    norm = str(rel_path).replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    base = low.rsplit("/", 1)[-1]
+    if low.endswith(".py") or low.endswith(".pyi"):
+        return True
+    if base == "pyproject.toml" or base.startswith("setup.") or base.startswith("requirements"):
+        return True
+    if low.startswith(".github/workflows/"):
+        return True
+    return False
+
+
 def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str]]]:
-    blood_files = [f for f in changed_files if f.endswith(".blood") and (root / f).is_file()]
+    blood_files = [f for f in changed_files if f.endswith(".blood")]
     if not blood_files:
         return []
-    blood_bin = _resolve_blood_bin(root)
-    if not blood_bin:
-        return [("blood_check", [])]
 
     targets: list[str] = []
     seen: set[str] = set()
+    resolved_root = root.resolve()
     for rel in blood_files:
-        cur = (root / rel).parent
-        target = rel
-        while cur != root and cur.parent != cur:
+        file_path = root / rel
+        cur = file_path.parent
+        target: str | None = None
+        while True:
             if (cur / "package.blood").is_file():
-                target = str(cur.relative_to(root)).replace("\\", "/")
+                try:
+                    rel_pkg = cur.resolve().relative_to(resolved_root)
+                    target = "." if str(rel_pkg) in ("", ".") else str(rel_pkg).replace("\\", "/")
+                except ValueError:
+                    target = str(cur.relative_to(root)).replace("\\", "/") if cur != root else "."
+                break
+            if cur == root or cur.parent == cur:
                 break
             cur = cur.parent
-        if target not in seen:
+        if target is None:
+            if file_path.is_file():
+                target = rel
+            elif (root / "workspace.blood").is_file():
+                target = "."
+        if target is not None and target not in seen:
             seen.add(target)
             targets.append(target)
+
+    if not targets:
+        return []
+
+    blood_bin = _resolve_blood_bin(root)
+    if not blood_bin:
+        return [("blood_check", [])]
 
     blood_checks: list[tuple[str, list[str]]] = []
     for target in targets:
@@ -1569,7 +1656,7 @@ def _fleet_pre_pr_checks(
     resolved_base = resolve_base_ref(root, effective_base) if is_git_repo else effective_base
     changed_files = _list_pre_pr_changed_files(root, resolved_base) if is_git_repo else []
     has_blood_changes = any(f.endswith(".blood") for f in changed_files)
-    has_py_changes = any(f.endswith(".py") for f in changed_files)
+    has_py_changes = any(_is_python_or_packaging_path(f) for f in changed_files)
     explicit_pytest_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
     skip_python_scans = bool(changed_files) and (not has_py_changes) and (not explicit_pytest_targets)
 

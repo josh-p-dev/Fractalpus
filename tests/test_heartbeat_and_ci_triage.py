@@ -8,6 +8,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
 
 from fractalpus.autopilot.ci_triage_v2 import (
     CITriageSniperV2,
@@ -103,8 +107,8 @@ class TestHeartbeatSupervisorDaemon:
         mtime = now - silence_sec
         os.utime(log_file, (mtime, mtime))
 
-        wt = tmp_path / "wt" / cid
-        wt.mkdir(parents=True, exist_ok=True)
+        _, wt = _init_temp_git_repo_with_worktree(tmp_path / "wt" / cid)
+        _set_git_index_mtime(wt, mtime)
         card = {
             "cid": cid,
             "status": status,
@@ -145,6 +149,7 @@ class TestHeartbeatSupervisorDaemon:
             governor=gov,
             subprocess_runner=fake_runner,
             active_process_checker=lambda _: False,
+            live_state_checker=lambda _cid: "IDLE",
             clock=lambda: clock_now[0],
         )
 
@@ -152,8 +157,15 @@ class TestHeartbeatSupervisorDaemon:
         r1 = daemon.run_once()
         assert len(r1["actions"]) == 1
         assert r1["actions"][0]["action"] == "nudge"
-        assert invoked[0][:4] == ["fractalpus", "bus", "send", "--cid"]
-        assert invoked[0][4] == cid
+        assert invoked[0][:7] == [
+            "fractalpus",
+            "bus",
+            "send",
+            "--to",
+            cid,
+            "--kind",
+            "HEARTBEAT_ALERT",
+        ]
 
         # Pass 2: advance 120s (total 250s silence) -> rescue sniper + retire --archive
         clock_now[0] += 120.0

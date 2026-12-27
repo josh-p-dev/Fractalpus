@@ -65,6 +65,19 @@ priv fn hb_has_active_child(s: HbState) -> bool {
     s.child is HbChildPhase.Active
 }
 
+// P2 #1: Stale `canceled == true` never bypasses active anti-reap guards.
+// A terminal receipt only lifts the idle grace period.
+priv fn hb_guard_blocks_reap(
+    is_terminal: bool,
+    is_unknown_or_running: bool,
+    in_rotation_grace: bool,
+    in_idle_coord_sniper_grace: bool,
+    canceled: bool,
+) -> bool {
+    let _ = canceled
+    is_unknown_or_running || in_rotation_grace || (!is_terminal && in_idle_coord_sniper_grace)
+}
+
 priv fn hb_can_reap_parent(m: HbModel, s: HbState) -> bool {
     if s.parent is HbParentPhase.Done || s.parent is HbParentPhase.Reaped || s.parent is HbParentPhase.StandingBy {
         return false

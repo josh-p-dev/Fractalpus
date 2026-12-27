@@ -147,7 +147,7 @@ test "route unknown command" {
 }
 
 test "stdio capture run_cli version" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["--version"])?
@@ -165,7 +165,7 @@ test "stdio capture run_cli version" {
 }
 
 test "stdio capture run_cli health json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["health", "--json"])?
@@ -183,7 +183,7 @@ test "stdio capture run_cli health json" {
 }
 
 test "stdio capture run_cli capabilities json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["capabilities", "--json"])?
@@ -201,7 +201,7 @@ test "stdio capture run_cli capabilities json" {
 }
 
 test "stdio capture run_cli self-test json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["self-test", "--json"])?
@@ -221,7 +221,7 @@ test "stdio capture run_cli self-test json" {
 }
 
 test "stdio capture run_cli board version and health" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let c1 = run_cli(["board", "--version"])?
@@ -239,7 +239,7 @@ test "stdio capture run_cli board version and health" {
 }
 
 test "stdio capture run_cli unknown_cmd" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["unknown_cmd"])?

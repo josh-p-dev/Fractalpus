@@ -608,6 +608,14 @@ priv struct ExpiredScopeTotal {
     amount: i64,
 }
 
+priv fn _ledger_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(std.i64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
 pub fn ledger_settle_all_expired(
     mut engine: BudgetLedgerEngine,
     now_sec: i64,
@@ -634,14 +642,44 @@ pub fn ledger_settle_all_expired(
         while i < rows.rows.len() {
             let scope_key = _ledger_val_str(rows.cell(i, 0))
             let amount = _ledger_val_i64(rows.cell(i, 1))
+            if amount < 0 {
+                return ExpireAllResult {
+                    ok: false,
+                    settled_count: 0,
+                    released_amount: 0,
+                    error: "negative_reservation_amount",
+                }
+            }
+            let next_released = match _ledger_checked_add_i64(released_amount, amount) {
+                .Some(v) => v,
+                .None => {
+                    return ExpireAllResult {
+                        ok: false,
+                        settled_count: 0,
+                        released_amount: 0,
+                        error: "aggregate_overflow",
+                    }
+                },
+            }
             settled_count += 1
-            released_amount += amount
+            released_amount = next_released
 
             let found = false
             let j: u64 = 0
             while j < totals.len() {
                 if totals[j].scope_key == scope_key {
-                    totals[j].amount += amount
+                    let next_scope_total = match _ledger_checked_add_i64(totals[j].amount, amount) {
+                        .Some(v) => v,
+                        .None => {
+                            return ExpireAllResult {
+                                ok: false,
+                                settled_count: 0,
+                                released_amount: 0,
+                                error: "aggregate_overflow",
+                            }
+                        },
+                    }
+                    totals[j].amount = next_scope_total
                     found = true
                     break
                 }
@@ -674,8 +712,7 @@ pub fn ledger_settle_all_expired(
                 }
             }
             let cur_reserved = _ledger_val_i64(s_rows.cell(0, 0))
-            let next_reserved = cur_reserved - totals[k].amount
-            if next_reserved < 0 {
+            if cur_reserved < totals[k].amount {
                 return ExpireAllResult {
                     ok: false,
                     settled_count: 0,
@@ -683,6 +720,7 @@ pub fn ledger_settle_all_expired(
                     error: "negative_reserved",
                 }
             }
+            let next_reserved = cur_reserved - totals[k].amount
             new_reserveds.push(next_reserved)
             k += 1
         }

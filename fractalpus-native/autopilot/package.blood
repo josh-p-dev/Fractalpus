@@ -6,4 +6,14 @@ Package {
         Dep { name: "verify", source: .Blood },
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
     ]
+    ffi: Ffi {
+        symbols: [
+            "CreateProcessW",
+            "CloseHandle",
+            "GetLastError",
+            "GetDiskFreeSpaceExW",
+            "Sleep",
+        ]
+        windows: Link { libs: ["kernel32"] }
+    }
 }

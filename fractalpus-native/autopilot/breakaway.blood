@@ -1,5 +1,8 @@
 namespace autopilot
 
+pub const RPC_CLIENT_MAX_FRAME_BYTES: u64 = 65536
+pub const RPC_CLIENT_DEFAULT_TIMEOUT_MS: u64 = 2000
+
 @derive(Eq, Show)
 pub enum AutopilotError {
     SpawnFailed { msg: str },
@@ -46,6 +49,183 @@ pub struct PingReceipt {
     pub pong: bool,
     pub latency_us: u64,
     pub raw_response: str,
+}
+
+priv fn keep<T>(_v: T) {}
+
+// CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | DETACHED_PROCESS.
+// A job that denies breakaway cannot guarantee independent daemon lifetime.
+pub const WIN32_BREAKAWAY_FLAGS: u32 = 0x09000008u32
+
+@repr(C)
+priv struct WinStartupInfoW {
+    cb: u32,
+    _pad0: u32,
+    lp_reserved: u64,
+    lp_desktop: u64,
+    lp_title: u64,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    _pad1: u32,
+    lp_reserved2: u64,
+    h_std_input: u64,
+    h_std_output: u64,
+    h_std_error: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct WinProcessInformation {
+    h_process: u64,
+    h_thread: u64,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+shareable extern service Win32Kernel32 {
+    @target(os: "windows")
+    fn create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attr: u64,
+        thread_attr: u64,
+        inherit_handles: i32,
+        creation_flags: u32,
+        env: u64,
+        @ptr cwd: Option<[u16]>,
+        startup_info: WinStartupInfoW,
+        mut proc_info: WinProcessInformation,
+    ) -> i32 = "CreateProcessW";
+    @target(os: "windows")
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    fn get_disk_free_space_ex_w(
+        @ptr dir_name: [u16],
+        @ptr mut free_bytes_available: [u64],
+        @ptr mut total_bytes: [u64],
+        @ptr mut total_free_bytes: [u64],
+    ) -> i32 = "GetDiskFreeSpaceExW";
+    @target(os: "windows")
+    fn sleep_ms(dw_milliseconds: u32) = "Sleep";
+}
+
+priv fn win32_zero_startup_info() -> WinStartupInfoW {
+    WinStartupInfoW {
+        cb: 104u32,
+        _pad0: 0u32,
+        lp_reserved: 0u64,
+        lp_desktop: 0u64,
+        lp_title: 0u64,
+        dw_x: 0u32,
+        dw_y: 0u32,
+        dw_x_size: 0u32,
+        dw_y_size: 0u32,
+        dw_x_count_chars: 0u32,
+        dw_y_count_chars: 0u32,
+        dw_fill_attribute: 0u32,
+        dw_flags: 0u32,
+        w_show_window: 0u16,
+        cb_reserved2: 0u16,
+        _pad1: 0u32,
+        lp_reserved2: 0u64,
+        h_std_input: 0u64,
+        h_std_output: 0u64,
+        h_std_error: 0u64,
+    }
+}
+
+priv fn win32_zero_process_info() -> WinProcessInformation {
+    WinProcessInformation {
+        h_process: 0u64,
+        h_thread: 0u64,
+        dw_process_id: 0u32,
+        dw_thread_id: 0u32,
+    }
+}
+
+priv fn win32_spawn_breakaway_impl(
+    program: str,
+    cmd_args: Vec<str>,
+    cwd: str,
+) -> u32 needs { Win32Kernel32 } fails { AutopilotError } {
+    let cmd_str = std.sys.win_build_command_line(program, cmd_args)
+    let cmd_w = std.sys.utf8_to_utf16_nul(cmd_str)
+    defer keep(cmd_w)
+
+    let has_cwd = !cwd.is_empty()
+    let cwd_w: Vec<u16> = if has_cwd {
+        std.sys.utf8_to_utf16_nul(cwd)
+    } else {
+        []
+    }
+    defer keep(cwd_w)
+    let cwd_opt: Option<[u16]> = if has_cwd {
+        .Some(cwd_w.view_of())
+    } else {
+        .None
+    }
+
+    let si = win32_zero_startup_info()
+    let pi = win32_zero_process_info()
+    let ok = Win32Kernel32.create_process_w(
+        .None,
+        mut cmd_w.view_of_mut(),
+        0u64,
+        0u64,
+        0i32,
+        WIN32_BREAKAWAY_FLAGS,
+        0u64,
+        cwd_opt,
+        si,
+        mut pi,
+    )
+    if ok == 0i32 {
+        let err = Win32Kernel32.get_last_error()
+        fail .SpawnFailed { msg: "CreateProcessW failed (error=$err)" }
+    }
+    if pi.h_thread != 0u64 {
+        let _ = Win32Kernel32.close_handle(pi.h_thread)
+    }
+    if pi.h_process != 0u64 {
+        let _ = Win32Kernel32.close_handle(pi.h_process)
+    }
+    pi.dw_process_id
+}
+
+priv fn win32_disk_free_bytes_impl(path: str) -> u64 needs { Win32Kernel32 } fails { AutopilotError } {
+    let norm = normalize_windows_disk_path(path)
+    let dir_w = std.sys.utf8_to_utf16_nul(norm)
+    defer keep(dir_w)
+
+    let avail: Vec<u64> = [0u64]
+    let total: Vec<u64> = [0u64]
+    let total_free: Vec<u64> = [0u64]
+    let ok = Win32Kernel32.get_disk_free_space_ex_w(
+        dir_w.view_of(),
+        mut avail.view_of_mut(),
+        mut total.view_of_mut(),
+        mut total_free.view_of_mut(),
+    )
+    if ok == 0i32 {
+        let err = Win32Kernel32.get_last_error()
+        fail .DiskQueryFailed { msg: "GetDiskFreeSpaceExW failed for '$norm' (error=$err)" }
+    }
+    avail[0]
+}
+
+priv fn platform_sleep_ms(ms: u32) needs { std.sys.Clock } {
+    // Use std.sys.Clock.sleep (never WSAPoll with 0 fds on Windows).
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
 }
 
 priv fn json_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
@@ -97,32 +277,247 @@ priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-priv fn extract_windows_drive(path: str) -> Option<str> {
-    if path.len() >= 2 {
-        let b0 = path.byte(0)
-        let b1 = path.byte(1)
-        if is_ascii_alpha(b0) && b1 == ':' {
-            let letter: view str = path[0..1]
-            return .Some("${letter}:")
-        }
-    }
-    .None
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
 }
 
-priv fn parse_first_u64_digits(text: str) -> Option<u64> {
-    let digits: str = ""
-    let started = false
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if is_ascii_digit(b) {
-            digits.push(text[i..(i + 1)])
-            started = true
-        } else if started && b == ',' {
-            // Skip thousands separator inside a number
-        } else if started {
-            break
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
         }
     }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn normalize_windows_disk_path(path: str) -> str {
+    let p = path.replace("/", "\\")
+    // Drive-letter root: "C:" -> "C:\"
+    if p.len() == 2 && is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' {
+        return "${p}\\"
+    }
+    // UNC directories require a trailing separator. Preserve the full path:
+    // a descendant may be a mount point, and extended UNC has a longer prefix.
+    if p.starts_with("\\\\") && !p.ends_with("\\") {
+        return "${p}\\"
+    }
+    p.clone()
+}
+
+pub fn canonicalize_daemon_path(cwd: str, path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ""
+    }
+    let flavor = std.path.host_flavor()
+    let is_win = std.os.target() is .Windows
+    let anchored = if !cwd.is_empty() {
+        let is_full = if is_win {
+            std.path.has_win_prefix(path)
+        } else {
+            std.path.is_abs_in(flavor, path)
+        }
+        if is_full { path.clone() } else { std.path.join_in(flavor, cwd, path) }
+    } else {
+        path.clone()
+    }
+
+    let cur = anchored.clone()
+    let tail: Vec<str> = []
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let res = try std.sys.Fs.resolve(cur)
+        if res is .Ok(base_abs) {
+            let acc = base_abs
+            let i = tail.len()
+            while i > 0u64 {
+                i = i - 1u64
+                acc = std.path.join_in(flavor, acc, tail[i])
+            }
+            return std.path.normalize_in(flavor, acc)
+        }
+        let parent_res = try std.path.parent_in(flavor, cur)
+        let name_res = try std.path.file_name_in(flavor, cur)
+        match (parent_res, name_res) {
+            (.Ok(p), .Ok(n)) => {
+                if p.is_empty() || p == cur || n.is_empty() {
+                    break
+                }
+                tail.push(n)
+                cur = p
+            },
+            _ => break,
+        }
+        steps = steps + 1u64
+    }
+
+    let needs_cwd = if is_win {
+        !std.path.has_win_prefix(anchored)
+    } else {
+        !std.path.is_abs_in(flavor, anchored)
+    }
+    if needs_cwd {
+        let cwd_res = try std.sys.Fs.resolve(".")
+        if cwd_res is .Ok(cwd_abs) {
+            return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd_abs, anchored))
+        }
+    }
+    std.path.normalize_in(flavor, anchored)
+}
+
+pub fn daemon_paths_match(actual: str, expected: str) -> bool {
+    // Backslashes and surrounding spaces are literal POSIX filename bytes.
+    if !(std.os.target() is .Windows) {
+        return !actual.is_empty() && actual == expected
+    }
+    let norm_actual = normalize_daemon_path(actual)
+    let norm_expected = normalize_daemon_path(expected)
+    if norm_actual.is_empty() || norm_expected.is_empty() {
+        return false
+    }
+    ascii_lower_str(norm_actual) == ascii_lower_str(norm_expected)
+}
+
+priv fn normalize_daemon_path(path: str) -> str {
+    let raw = path.replace("\\", "/")
+    if raw.starts_with("//?/") && raw.len() >= 6 && is_ascii_alpha(raw.byte(4)) && raw.byte(5) == ':' {
+        raw = raw[4..raw.len()].clone()
+    }
+    let norm = std.path.normalize_in(.Windows, raw)
+    let s = norm.replace("\\", "/")
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    if end == 0 {
+        return ""
+    }
+    s[0..end].clone()
+}
+
+// Match thousands separator at byte offset `i`:
+//   1 = comma (,)
+//   2 = ASCII space (0x20)
+//   3 = NBSP (U+00A0 = 0xC2 0xA0)
+//   4 = narrow NBSP (U+202F = 0xE2 0x80 0xAF)
+// Returns (sep_kind, byte_len) or (0, 0) if not a separator.
+priv fn match_thousands_sep(text: str, i: u64) -> (u8, u64) {
+    if i >= text.len() {
+        return (0u8, 0u64)
+    }
+    let b0 = text.byte(i)
+    if b0 == ',' {
+        return (1u8, 1u64)
+    }
+    if b0 == ' ' {
+        return (2u8, 1u64)
+    }
+    if b0 == 0xC2u8 && i + 1 < text.len() && text.byte(i + 1) == 0xA0u8 {
+        return (3u8, 2u64)
+    }
+    if b0 == 0xE2u8 && i + 2 < text.len() && text.byte(i + 1) == 0x80u8 && text.byte(i + 2) == 0xAFu8 {
+        return (4u8, 3u64)
+    }
+    (0u8, 0u64)
+}
+
+priv fn is_ws_at(text: str, i: u64) -> (bool, u64) {
+    if i >= text.len() {
+        return (false, 0u64)
+    }
+    let b0 = text.byte(i)
+    if b0 == ' ' || b0 == '\t' {
+        return (true, 1u64)
+    }
+    if b0 == 0xC2u8 && i + 1 < text.len() && text.byte(i + 1) == 0xA0u8 {
+        return (true, 2u64)
+    }
+    if b0 == 0xE2u8 && i + 2 < text.len() && text.byte(i + 1) == 0x80u8 && text.byte(i + 2) == 0xAFu8 {
+        return (true, 3u64)
+    }
+    (false, 0u64)
+}
+
+// Strict grouped integer parser for fsutil byte counts.
+// Supports ungrouped digits OR 3-digit grouping with ONE consistent separator
+// among: ',' (ASCII comma), ' ' (ASCII space), U+00A0 (NBSP), U+202F (narrow NBSP).
+// Rejects malformed grouping such as "12 34", "12,3456", "1234,567", or mixed separators.
+priv fn parse_first_u64_digits(text: str) -> Option<u64> {
+    let i: u64 = 0
+    // Skip whitespace only. Signs and unrelated label text are ambiguous.
+    while i < text.len() && !is_ascii_digit(text.byte(i)) {
+        let (ws, width) = is_ws_at(text, i)
+        if !ws { return .None }
+        i = i + width
+    }
+    if i >= text.len() {
+        return .None
+    }
+
+    let digits: str = ""
+    let first_group_len: u64 = 0
+    while i < text.len() && is_ascii_digit(text.byte(i)) {
+        digits.push(text[i..(i + 1)])
+        first_group_len = first_group_len + 1
+        i = i + 1
+    }
+
+    let (sep_kind, sep_len) = match_thousands_sep(text, i)
+    if sep_kind != 0u8 {
+        // Peek after separator to see if another digit follows.
+        let after_sep = i + sep_len
+        if after_sep < text.len() && is_ascii_digit(text.byte(after_sep)) {
+            // Grouping detected: first group must be 1..3 digits.
+            if first_group_len < 1 || first_group_len > 3 {
+                return .None
+            }
+            let locked_sep = sep_kind
+            while i < text.len() {
+                let (sk, sl) = match_thousands_sep(text, i)
+                if sk == 0u8 {
+                    break
+                }
+                let next_pos = i + sl
+                if next_pos >= text.len() || !is_ascii_digit(text.byte(next_pos)) {
+                    // Trailing space/separator before non-digit (e.g. "12 345 bytes"): stop cleanly.
+                    break
+                }
+                if sk != locked_sep {
+                    // Mixed thousands separators (e.g. "12,345 678"): reject.
+                    return .None
+                }
+                i = next_pos
+                let group_len: u64 = 0
+                while i < text.len() && is_ascii_digit(text.byte(i)) {
+                    digits.push(text[i..(i + 1)])
+                    group_len = group_len + 1
+                    i = i + 1
+                }
+                if group_len != 3 {
+                    // Malformed grouping (e.g. "12 34" or "12,3456"): reject.
+                    return .None
+                }
+            }
+        }
+    }
+
+    // Reject ambiguous trailing digits after whitespace (e.g., mixed sep or malformed tail).
+    while i < text.len() {
+        let (ws, width) = is_ws_at(text, i)
+        if !ws { break }
+        i = i + width
+    }
+    if i < text.len() && text.byte(i) != '(' && text[i..text.len()].trim() != "bytes" {
+        return .None
+    }
+
     if digits.is_empty() {
         return .None
     }
@@ -134,7 +529,7 @@ priv fn parse_first_u64_digits(text: str) -> Option<u64> {
     }
 }
 
-priv fn parse_fsutil_free_bytes(stdout: str) -> Option<u64> {
+pub fn parse_fsutil_free_bytes(stdout: str) -> Option<u64> {
     let lines = stdout.lines()
     // Prefer a line containing "free" (or "avail") with a colon-delimited byte count.
     for i in 0..lines.len() {
@@ -144,23 +539,11 @@ priv fn parse_fsutil_free_bytes(stdout: str) -> Option<u64> {
             let colon_res = try line.find(":")
             if colon_res is .Ok(idx) {
                 let after: view str = line[(idx + 1)..line.len()]
-                if parse_first_u64_digits(after) is .Some(n) {
-                    return .Some(n)
-                }
+                return parse_first_u64_digits(after)
             }
         }
     }
-    // Fallback: first line containing a colon followed by a numeric byte count.
-    for i in 0..lines.len() {
-        let line = lines[i]
-        let colon_res = try line.find(":")
-        if colon_res is .Ok(idx) {
-            let after: view str = line[(idx + 1)..line.len()]
-            if parse_first_u64_digits(after) is .Some(n) {
-                return .Some(n)
-            }
-        }
-    }
+    // Never substitute total volume size for an unknown free byte count.
     .None
 }
 
@@ -179,7 +562,9 @@ priv fn parse_df_pk_free_bytes(stdout: str) -> Option<u64> {
         }
     }
     // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted-on
-    if cols.len() >= 4 {
+    // A filesystem name containing whitespace shifts Used into column 3.
+    // Require the capacity marker before trusting Available for pruning.
+    if cols.len() >= 6 && cols[4].ends_with("%") {
         let kb_res: Option<u64> = try std.num.parse_u64(cols[3])
         if kb_res is .Some(kb) {
             return try {
@@ -192,7 +577,7 @@ priv fn parse_df_pk_free_bytes(stdout: str) -> Option<u64> {
     .None
 }
 
-pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process } {
+pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process, Win32Kernel32 } {
     fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError } {
         if program.is_empty() {
             fail .SpawnFailed { msg: "empty program path" }
@@ -200,6 +585,9 @@ pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process } {
         let cmd_args: Vec<str> = []
         for i in 0..args.len() {
             cmd_args.push(args[i].clone())
+        }
+        if std.os.target() is .Windows {
+            return win32_spawn_breakaway_impl(program, cmd_args, cwd)?
         }
         let cmd = std.sys.command(program)
         cmd.args = cmd_args
@@ -234,32 +622,17 @@ pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process } {
     }
 }
 
-pub layer DiskSpace.Host: DiskSpace needs { std.sys.Process } {
+pub layer DiskSpace.Host: DiskSpace needs { std.sys.Process, Win32Kernel32 } {
     fn free_bytes(path: str) -> u64 fails { AutopilotError } {
         if path.is_empty() {
             fail .DiskQueryFailed { msg: "empty path" }
         }
-        if extract_windows_drive(path) is .Some(drive) {
-            // Strictly validated [A-Za-z]: drive letter, argv-only invocation.
-            let args: Vec<str> = ["volume", "diskfree", drive]
-            let cmd = std.sys.command("fsutil")
-            cmd.args = args
-            cmd.stdout = .Capture
-            cmd.stderr = .Capture
-            let out = try {
-                std.sys.Process.run(cmd)?
-            } catch {
-                std.sys.Nonzero { .. } => fail .DiskQueryFailed { msg: "fsutil exited nonzero" },
-                e => fail .DiskQueryFailed { msg: "fsutil failed: $e" },
-            }
-            let .Some(bytes) = parse_fsutil_free_bytes(out.stdout) else {
-                fail .DiskQueryFailed { msg: "could not parse fsutil diskfree output" }
-            }
-            return bytes
+        if std.os.target() is .Windows {
+            return win32_disk_free_bytes_impl(path)?
         }
-
-        // POSIX / non-Windows fallback: argv-only `df -Pk <path>`.
-        let args: Vec<str> = ["-Pk", path.clone()]
+        // POSIX / non-Windows: argv-only `df -Pk <path>`.
+        let operand = if path.starts_with("-") { "./$path" } else { path.clone() }
+        let args: Vec<str> = ["-Pk", operand]
         let cmd = std.sys.command("df")
         cmd.args = args
         cmd.stdout = .Capture
@@ -277,67 +650,210 @@ pub layer DiskSpace.Host: DiskSpace needs { std.sys.Process } {
     }
 }
 
-pub fn rpc_send_line(port: u16, json_line: str) -> str needs { std.sys.Net } fails { AutopilotError } {
+priv fn timespec_from_ms(ms: u64) -> std.os.Timespec {
+    let sec_u64 = ms / 1000u64
+    let rem_ms = ms % 1000u64
+    std.os.Timespec {
+        sec: sec_u64.to_i64(),
+        nsec: (rem_ms * 1_000_000u64).to_i64(),
+    }
+}
+
+pub fn rpc_send_line_with_timeout(
+    port: u16,
+    json_line: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { AutopilotError } {
     if port == 0 {
         fail .RpcFailed { msg: "invalid port 0" }
     }
+    if max_bytes == 0 {
+        fail .RpcFailed { msg: "invalid max_bytes 0" }
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     let addr = std.sys.SocketAddr.localhost(port)
-    let timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    let connect_timeout = timespec_from_ms(timeout_ms)
     let fd = try {
-        std.sys.Net.connect(addr, .Some(timeout))?
+        std.sys.Net.connect(addr, .Some(connect_timeout))?
     } catch {
         e => fail .RpcFailed { msg: "connect failed on 127.0.0.1:$port: $e" },
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    let tx = std.bytes.Bytes.with_capacity(json_line.len() + 1)
-    tx.push_str(json_line)
-    if !json_line.ends_with("\n") {
-        tx.push_byte('\n')
-    }
-    let total = tx.len()
-    let sent: u64 = 0
-    while sent < total {
-        let n = try {
-            std.sys.Net.send_from(fd, tx, sent)?
-        } catch {
-            e => fail .RpcFailed { msg: "send failed on 127.0.0.1:$port: $e" },
-        }
-        if n == 0 {
-            fail .RpcFailed { msg: "send returned 0 bytes on 127.0.0.1:$port" }
-        }
-        sent = sent + n
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .RpcFailed { msg: "set_nonblocking failed on 127.0.0.1:$port: $e" },
     }
 
-    let response: str = ""
-    while true {
-        let chunk = std.bytes.Bytes.with_capacity(4096)
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut chunk, 65536)?
-        } catch {
-            e => fail .RpcFailed { msg: "recv failed on 127.0.0.1:$port: $e" },
-        }
-        if n == 0 {
-            break
-        }
-        let text = try {
-            chunk.to_str()?
-        } catch {
-            std.Malformed { .. } => fail .RpcFailed { msg: "invalid utf8 in rpc response" },
-        }
-        response.push(text)
-        let nl_res = try response.find("\n")
-        if nl_res is .Ok(nl_idx) {
-            return response[0..nl_idx].trim()
-        }
-    }
+    let tok = std.sys.Token { raw: 1u64 }
 
-    response.trim()
+    provide { std.sys.Poll.Live } {
+        let poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            e => fail .RpcFailed { msg: "poll open failed: $e" },
+        }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+
+        try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                tok,
+                std.sys.Interest.of(.Writable),
+            )?
+        } catch {
+            e => fail .RpcFailed { msg: "poll register failed: $e" },
+        }
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        }
+
+        let tx = std.bytes.Bytes.with_capacity(json_line.len() + 1)
+        tx.push_str(json_line)
+        if !json_line.ends_with("\n") {
+            tx.push_byte('\n')
+        }
+        let total = tx.len()
+        let sent: u64 = 0
+        let events: Vec<std.sys.PollEvent> = []
+
+        while sent < total {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                fail .RpcFailed { msg: "rpc timeout waiting for response" }
+            }
+            let send_res = try std.sys.Net.send_from(fd, tx, sent)
+            match send_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        fail .RpcFailed { msg: "send returned 0 bytes on 127.0.0.1:$port" }
+                    }
+                    sent = sent + n
+                },
+                .Err(_e) => {
+                    let rem_now = std.sys.Clock.now()
+                    if rem_now >= deadline_ns {
+                        fail .RpcFailed { msg: "rpc timeout waiting for response" }
+                    }
+                    let rem_ns = deadline_ns - rem_now
+                    events.clear()
+                    let ready = try {
+                        std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))?
+                    } catch {
+                        pe => fail .RpcFailed { msg: "poll wait failed during send: $pe" },
+                    }
+                    if ready == 0 {
+                        fail .RpcFailed { msg: "rpc timeout waiting for response" }
+                    }
+                    for i in 0..events.len() {
+                        if events[i].error {
+                            fail .RpcFailed { msg: "socket error during send on 127.0.0.1:$port" }
+                        }
+                    }
+                },
+            }
+        }
+
+        try {
+            std.sys.Poll.modify_fd(
+                mut poller,
+                fd.borrow(),
+                tok,
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            e => fail .RpcFailed { msg: "poll modify failed: $e" },
+        }
+
+        let response = std.bytes.Bytes.new()
+        while true {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                fail .RpcFailed { msg: "rpc timeout waiting for response" }
+            }
+            let rem_ns = deadline_ns - now
+            events.clear()
+            let ready = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))?
+            } catch {
+                pe => fail .RpcFailed { msg: "poll wait failed during recv: $pe" },
+            }
+            if ready == 0 {
+                fail .RpcFailed { msg: "rpc timeout waiting for response" }
+            }
+
+            let want_max: u64 = if response.len() < max_bytes {
+                let left = max_bytes - response.len() + 1u64
+                if left < 4096u64 { left } else { 4096u64 }
+            } else {
+                1u64
+            }
+            let chunk = std.bytes.Bytes.with_capacity(want_max)
+            let recv_res = try std.sys.Net.recv_upto(fd, mut chunk, want_max)
+            match recv_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        fail .RpcFailed { msg: "rpc response ended before newline" }
+                    }
+                    let bytes = chunk.view_of()
+                    for i in 0u64..n {
+                        if bytes[i] == '\n' {
+                            let line = try {
+                                response.to_str()?
+                            } catch {
+                                std.Malformed { .. } => fail .RpcFailed { msg: "invalid utf8 in rpc response" },
+                            }
+                            return line.trim()
+                        }
+                        if response.len() >= max_bytes {
+                            fail .RpcFailed { msg: "rpc response exceeded max frame size" }
+                        }
+                        response.push_byte(bytes[i])
+                    }
+                },
+                .Err(e) => {
+                    let after_now = std.sys.Clock.now()
+                    if after_now >= deadline_ns {
+                        fail .RpcFailed { msg: "rpc timeout waiting for response" }
+                    }
+                    let had_err = false
+                    for i in 0..events.len() {
+                        if events[i].error {
+                            had_err = true
+                        }
+                    }
+                    if had_err {
+                        fail .RpcFailed { msg: "recv failed on 127.0.0.1:$port: $e" }
+                    }
+                },
+            }
+        }
+
+        fail .RpcFailed { msg: "missing rpc response" }
+    }
+}
+
+pub fn rpc_send_line(port: u16, json_line: str) -> str needs { std.sys.Net, std.sys.Clock } fails { AutopilotError } {
+    rpc_send_line_with_timeout(port, json_line, RPC_CLIENT_DEFAULT_TIMEOUT_MS, RPC_CLIENT_MAX_FRAME_BYTES)?
 }
 
 pub fn rpc_ping(port: u16) -> PingReceipt needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { AutopilotError } {
+    rpc_ping_with_timeout(port, RPC_CLIENT_DEFAULT_TIMEOUT_MS)?
+}
+
+priv fn rpc_ping_with_timeout(port: u16, timeout_ms: u64) -> PingReceipt needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { AutopilotError } {
     let t0 = std.sys.Clock.now()
-    let raw = rpc_send_line(port, "{\"op\":\"ping\"}\n")?
+    let raw = rpc_send_line_with_timeout(
+        port,
+        "{\"op\":\"ping\"}\n",
+        timeout_ms,
+        RPC_CLIENT_MAX_FRAME_BYTES,
+    )?
     let t1 = std.sys.Clock.now()
     let latency_us: u64 = if t1 >= t0 { (t1 - t0) / 1000 } else { 0 }
 
@@ -372,8 +888,73 @@ pub fn rpc_ping(port: u16) -> PingReceipt needs { std.sys.Net, std.sys.Clock, st
     }
 }
 
-pub fn rpc_status(port: u16) -> str needs { std.sys.Net } fails { AutopilotError } {
+pub fn rpc_ping_matches(
+    port: u16,
+    expected_db_path: str,
+    expected_lock_path: str,
+) -> PingReceipt needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { AutopilotError } {
+    rpc_ping_identity(port, expected_db_path, expected_lock_path, 0, RPC_CLIENT_DEFAULT_TIMEOUT_MS)?
+}
+
+priv fn rpc_ping_identity(
+    port: u16,
+    expected_db_path: str,
+    expected_lock_path: str,
+    expected_pid: i64,
+    timeout_ms: u64,
+) -> PingReceipt needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { AutopilotError } {
+    let ping = rpc_ping_with_timeout(port, timeout_ms)?
+    if !ping.ok || !ping.pong {
+        ping.ok = false
+        return ping
+    }
+    let parsed_ping: Option<std.SecureMap<str, std.json.Value>> = try std.json.decode_secure_map<std.json.Value>(ping.raw_response)
+    let .Some(pm) = parsed_ping else {
+        ping.ok = false
+        return ping
+    }
+    let actual_db = json_get_str(pm, "db_path", "")
+    let actual_lock = json_get_str(pm, "lock_path", "")
+    if json_get_i64(pm, "port", 0) != port.to_i64()
+        || (expected_pid > 0 && json_get_i64(pm, "pid", 0) != expected_pid) {
+        ping.ok = false
+        return ping
+    }
+    if !daemon_paths_match(actual_db, expected_db_path) {
+        return PingReceipt {
+            ok: false,
+            pong: ping.pong,
+            latency_us: ping.latency_us,
+            raw_response: ping.raw_response,
+        }
+    }
+    if !expected_lock_path.is_empty() && !daemon_paths_match(actual_lock, expected_lock_path) {
+        return PingReceipt {
+            ok: false,
+            pong: ping.pong,
+            latency_us: ping.latency_us,
+            raw_response: ping.raw_response,
+        }
+    }
+
+    ping
+}
+
+pub fn rpc_status(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { AutopilotError } {
     rpc_send_line(port, "{\"op\":\"status\"}\n")?
+}
+
+priv fn read_text_opt(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ""
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    text.trim()
 }
 
 pub fn read_lock_metadata(lock_path: str) -> Option<SingletonMetadata> needs { std.sys.Fs, std.sys.Random } {
@@ -421,15 +1002,115 @@ pub fn read_lock_metadata(lock_path: str) -> Option<SingletonMetadata> needs { s
     })
 }
 
-pub fn start_breakaway_daemon(
+priv fn check_ready_candidate(
+    text: str,
     cfg: BreakawayStartConfig,
+    pre_spawn_epoch: i64,
+    spawned_pid: u32,
+    require_ok_field: bool,
+    deadline_ns: u64,
+) -> Option<StartReceipt> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if text.is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.decode_secure_map<std.json.Value>(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    if require_ok_field && !json_get_bool(parsed, "ok", false) {
+        return .None
+    }
+    let port_i64 = json_get_i64(parsed, "port", 0)
+    if port_i64 <= 0 || port_i64 > 65535 {
+        return .None
+    }
+    let port = port_i64.to_u16()
+    let db_path = json_get_str(parsed, "db_path", "")
+    if !daemon_paths_match(db_path, cfg.db_path) {
+        return .None
+    }
+    let lock_path = json_get_str(parsed, "lock_path", "")
+    if !lock_path.is_empty() && !cfg.lock_path.is_empty() && !daemon_paths_match(lock_path, cfg.lock_path) {
+        return .None
+    }
+    let started_epoch = json_get_i64(parsed, "started_epoch", 0)
+    if started_epoch < pre_spawn_epoch || (cfg.port != 0 && cfg.port != port) {
+        return .None
+    }
+    let pid_i64 = json_get_i64(parsed, "pid", 0)
+    if pid_i64 <= 0 || pid_i64 != spawned_pid.to_i64() {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return .None }
+    let remaining_ms = (deadline_ns - now) / 1_000_000u64
+    if remaining_ms == 0 { return .None }
+    let ping_res = try rpc_ping_identity(port, cfg.db_path, cfg.lock_path, pid_i64, remaining_ms)
+    if ping_res is .Ok(ping) {
+        if ping.ok && ping.pong {
+            return .Some(StartReceipt {
+                ok: true,
+                already_running: false,
+                pid: spawned_pid,
+                port,
+                ping_latency_us: ping.latency_us,
+                error: "",
+            })
+        }
+    }
+    .None
+}
+
+// Metadata paths passed to serve are interpreted in the child's working directory.
+// Resolve only the parent's reads here, keeping the RPC identity and child argv identical.
+priv fn start_metadata_path(cwd: str, path: str) -> str {
+    if cwd.is_empty() || path.is_empty() || path.starts_with("/") {
+        return path.clone()
+    }
+    if std.os.target() is .Windows {
+        if path.starts_with("\\") || (path.len() >= 2 && path.byte(1) == ':') {
+            return path.clone()
+        }
+    }
+    std.path.join(cwd, path)
+}
+
+pub fn start_breakaway_daemon_with_timeout(
+    cfg: BreakawayStartConfig,
+    ready_timeout_ms: u64,
 ) -> StartReceipt needs { DetachedProcess, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } fails { AutopilotError } {
-    if read_lock_metadata(cfg.lock_path) is .Some(meta) {
-        if meta.port > 0 {
-            let ping_res = try rpc_ping(meta.port)
+    let canon_db = canonicalize_daemon_path(cfg.cwd, cfg.db_path)
+    let canon_lock = canonicalize_daemon_path(cfg.cwd, cfg.lock_path)
+    let lock_file = canon_lock.clone()
+    let ready_file = if cfg.ready_file.is_empty() {
+        ""
+    } else {
+        canonicalize_daemon_path(cfg.cwd, cfg.ready_file)
+    }
+    let canon_cfg = cfg.clone()
+    canon_cfg.db_path = canon_db.clone()
+    canon_cfg.lock_path = canon_lock.clone()
+    if !ready_file.is_empty() {
+        canon_cfg.ready_file = ready_file.clone()
+    }
+    if read_lock_metadata(lock_file) is .Some(meta) {
+        if meta.port > 0 && meta.pid > 0 && daemon_paths_match(meta.db_path, canon_db) {
+            let ping_res = try rpc_ping_identity(meta.port, canon_db, canon_lock, meta.pid.to_i64(), RPC_CLIENT_DEFAULT_TIMEOUT_MS)
             if ping_res is .Ok(ping) {
                 if ping.ok && ping.pong {
                     let existing_pid: u32 = if meta.pid > 0 { meta.pid.to_u32() } else { 0 }
+                    if cfg.port != 0 && meta.port != cfg.port {
+                        return StartReceipt {
+                            ok: false,
+                            already_running: true,
+                            pid: existing_pid,
+                            port: meta.port,
+                            ping_latency_us: ping.latency_us,
+                            error: "singleton_port_mismatch",
+                        }
+                    }
                     return StartReceipt {
                         ok: true,
                         already_running: true,
@@ -443,21 +1124,26 @@ pub fn start_breakaway_daemon(
         }
     }
 
+    // Snapshot pre-spawn wall epoch and any stale ready/lock file contents.
+    let pre_spawn_epoch: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    let prev_ready_text = read_text_opt(ready_file)
+    let prev_lock_text = read_text_opt(lock_file)
+
     let argv: Vec<str> = [
         "autopilot",
         "serve",
         "--db",
-        cfg.db_path.clone(),
+        canon_db.clone(),
         "--lock",
-        cfg.lock_path.clone(),
+        canon_lock.clone(),
     ]
     if cfg.port > 0 {
         argv.push("--port")
         argv.push("${cfg.port}")
     }
-    if !cfg.ready_file.is_empty() {
+    if !ready_file.is_empty() {
         argv.push("--ready-file")
-        argv.push(cfg.ready_file.clone())
+        argv.push(ready_file.clone())
     }
     if !cfg.shifts_dir.is_empty() {
         argv.push("--shifts-dir")
@@ -472,12 +1158,46 @@ pub fn start_breakaway_daemon(
     }
 
     let pid = DetachedProcess.spawn_breakaway(cfg.binary_path, argv.view_of(), cfg.cwd)?
+    let deadline_ns = std.sys.Clock.now() + ready_timeout_ms * 1_000_000u64
+
+    // Perform at least one readiness poll even if ready_timeout_ms == 0.
+    while true {
+        if !ready_file.is_empty() {
+            let ready_text = read_text_opt(ready_file)
+            if !ready_text.is_empty() && (prev_ready_text.is_empty() || ready_text != prev_ready_text) {
+                if check_ready_candidate(ready_text, canon_cfg, pre_spawn_epoch, pid, true, deadline_ns) is .Some(receipt) {
+                    return receipt
+                }
+            }
+        }
+        if !canon_lock.is_empty() {
+            let lock_text = read_text_opt(lock_file)
+            if !lock_text.is_empty() && (prev_lock_text.is_empty() || lock_text != prev_lock_text) {
+                if check_ready_candidate(lock_text, canon_cfg, pre_spawn_epoch, pid, false, deadline_ns) is .Some(receipt) {
+                    return receipt
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        platform_sleep_ms(25u32)
+    }
+
     StartReceipt {
-        ok: true,
+        ok: false,
         already_running: false,
         pid,
-        port: cfg.port,
+        port: 0,
         ping_latency_us: 0,
-        error: "",
+        error: "startup_readiness_timeout",
     }
+}
+
+pub fn start_breakaway_daemon(
+    cfg: BreakawayStartConfig,
+) -> StartReceipt needs { DetachedProcess, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } fails { AutopilotError } {
+    start_breakaway_daemon_with_timeout(cfg, 5000u64)?
 }

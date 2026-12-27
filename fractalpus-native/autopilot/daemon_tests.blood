@@ -56,7 +56,7 @@ test "scanner waiting parent standing_by nudge and 240s alert" {
         let _ = try std.sys.Fs.make_dir_all(shifts_dir)
         let _ = try std.sys.Fs.make_dir_all(inbox_dir)
 
-        let alert_path = std.path.join(std.path.join(inbox_dir, "cid-l2"), "heartbeat_cid-alert.json")
+        let alert_path = std.path.join(inbox_dir, "cid-l2.jsonl")
 
         _write_str(
             std.path.join(shifts_dir, "01_l1.json"),
@@ -355,5 +355,433 @@ test "handle_rpc_line dispatch and shutdown" {
         let (resp_shut, shut6) = handle_rpc_line(mut engine, cfg, "{\"op\":\"shutdown\"}")
         assert shut6
         assert std.text.contains(resp_shut, "\"shutting_down\":true")
+    }
+}
+
+priv fn _dt_escape_json(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else {
+            let one: Vec<u8> = [c]
+            out.push(std.text.from_utf8_lossy(one.view_of()))
+        }
+    }
+    out
+}
+
+priv fn _dt_json_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn _dt_json_get_u16(m: std.SecureMap<str, std.json.Value>, key: str) -> u16 {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_u64(value.text)?.to_u16()
+            } catch {
+                std.Malformed { .. } => 0u16,
+                std.Overflow { .. } => 0u16,
+            },
+            _ => 0u16,
+        },
+        .None => 0u16,
+    }
+}
+
+priv fn _dt_wait_ready_port(ready_file: str) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for _attempt in 0u64..100u64 {
+        let exists = try { std.sys.Fs.exists(ready_file)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let text = try {
+                std.sys.Fs.read_text(ready_file)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.time.sleep(std.time.millis(20))
+                    continue
+                },
+                std.Malformed { .. } => {
+                    std.time.sleep(std.time.millis(20))
+                    continue
+                },
+            }
+            if !text.is_empty() {
+                let parsed = try {
+                    std.json.decode_secure_map<std.json.Value>(text)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        std.time.sleep(std.time.millis(20))
+                        continue
+                    },
+                    std.sys.IoError { .. } => {
+                        std.time.sleep(std.time.millis(20))
+                        continue
+                    },
+                }
+                let port = _dt_json_get_u16(parsed, "port")
+                if port > 0u16 {
+                    return port
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    0u16
+}
+
+priv fn _dt_read_all_response(client: std.os.Fd) -> str needs { std.sys.Net } {
+    let out: str = ""
+    for _step in 0u64..64u64 {
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.Net.recv_upto(client, mut buf, 4096)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk = try { buf.to_str()? } catch { std.Malformed { .. } => break }
+        out.push(chunk)
+        if std.text.contains(out, "\n") {
+            break
+        }
+    }
+    out
+}
+
+priv fn _dt_make_test_cfg(base: str, db_path: str, lock_path: str, ready_file: str) -> DaemonConfig {
+    DaemonConfig {
+        db_path: db_path.clone(),
+        lock_path: lock_path.clone(),
+        port: 0u16,
+        ready_file: ready_file.clone(),
+        shifts_dir: std.path.join(base, "shifts"),
+        inbox_dir: std.path.join(base, "inbox"),
+        nudge_sec: 120,
+        rescue_sec: 240,
+        default_budget: 1000,
+        state_file: std.path.join(base, "nudge_state.json"),
+    }
+}
+
+test "handle_rpc_line ping status red_zone_scan watch settle_all_expired and pure refusals" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_rpc_ext") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db_path = std.path.join(base, "rpc_ext.db")
+        let lock_path = std.path.join(base, "rpc_ext.lock")
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let subs_path = std.path.join(base, "subscriptions.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        let engine = ledger_open(db_path, 1000) catch {
+            _ => { assert false; return }
+        }
+        defer ledger_close(move engine)
+
+        let cfg = _dt_make_test_cfg(base, db_path, lock_path, "")
+
+        // ping
+        let (resp_ping, stop_ping) = handle_rpc_line(mut engine, cfg, "{\"op\":\"ping\"}")
+        assert !stop_ping
+        assert std.text.contains(resp_ping, "\"ok\":true")
+        assert std.text.contains(resp_ping, "\"pong\":true")
+        assert std.text.contains(resp_ping, "\"pid\":")
+        assert std.text.contains(resp_ping, "\"port\":")
+        assert std.text.contains(resp_ping, "\"db_path\":")
+        assert std.text.contains(resp_ping, "\"lock_path\":")
+
+        // status
+        let (resp_status, stop_status) = handle_rpc_line(mut engine, cfg, "{\"op\":\"status\"}")
+        assert !stop_status
+        assert std.text.contains(resp_status, "\"ok\":true")
+        assert std.text.contains(resp_status, "\"status\":\"running\"")
+        assert std.text.contains(resp_status, "\"pid\":")
+        assert std.text.contains(resp_status, "\"port\":")
+        assert std.text.contains(resp_status, "\"db_path\":")
+        assert std.text.contains(resp_status, "\"lock_path\":")
+
+        // red_zone_scan
+        _write_str(
+            std.path.join(shifts_dir, "01_rz.json"),
+            "{\"cid\":\"cid-rz\",\"parent_cid\":\"cid-p1\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"red_zone\":true,\"compactions\":5,\"steps\":100}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        let esc_shifts = _dt_escape_json(shifts_dir)
+        let esc_inbox = _dt_escape_json(inbox_dir)
+        let rz_req = "{\"op\":\"red_zone_scan\",\"shifts_dir\":\"$esc_shifts\",\"inbox_dir\":\"$esc_inbox\",\"now_sec\":1700000500}"
+        let (resp_rz, stop_rz) = handle_rpc_line(mut engine, cfg, rz_req)
+        assert !stop_rz
+        assert std.text.contains(resp_rz, "\"ok\":true")
+        assert std.text.contains(resp_rz, "\"red_zone_detected\":1")
+
+        // watch_pr, watch_release, watch_remove
+        let esc_subs = _dt_escape_json(subs_path)
+        let pr_req = "{\"op\":\"watch_pr\",\"subscriptions_path\":\"$esc_subs\",\"pr\":\"42\",\"notify\":\"@cos\",\"repo\":\"owner/repo\",\"now_sec\":1000}"
+        let (resp_pr, stop_pr) = handle_rpc_line(mut engine, cfg, pr_req)
+        assert !stop_pr
+        assert std.text.contains(resp_pr, "\"ok\":true") || std.text.contains(resp_pr, "\"id\":")
+        let pr_map = std.json.decode_secure_map<std.json.Value>(resp_pr) catch { _ => { assert false; return } }
+        let pr_id = _dt_json_get_str(pr_map, "id")
+        assert !pr_id.is_empty()
+
+        let rel_req = "{\"op\":\"watch_release\",\"subscriptions_path\":\"$esc_subs\",\"tag\":\"v1.2.3\",\"notify\":\"@cos\",\"repo\":\"owner/repo\",\"now_sec\":1000}"
+        let (resp_rel, stop_rel) = handle_rpc_line(mut engine, cfg, rel_req)
+        assert !stop_rel
+        let rel_map = std.json.decode_secure_map<std.json.Value>(resp_rel) catch { _ => { assert false; return } }
+        let rel_id = _dt_json_get_str(rel_map, "id")
+        assert !rel_id.is_empty()
+
+        let rem_req = "{\"op\":\"watch_remove\",\"subscriptions_path\":\"$esc_subs\",\"id\":\"$pr_id\"}"
+        let (resp_rem, stop_rem) = handle_rpc_line(mut engine, cfg, rem_req)
+        assert !stop_rem
+        assert std.text.contains(resp_rem, "\"ok\":true")
+        assert std.text.contains(resp_rem, "\"removed\":true")
+
+        let rem_missing_req = "{\"op\":\"watch_remove\",\"subscriptions_path\":\"$esc_subs\",\"id\":\"does-not-exist-id\"}"
+        let (resp_rem_missing, stop_rem_missing) = handle_rpc_line(mut engine, cfg, rem_missing_req)
+        assert !stop_rem_missing
+        assert std.text.contains(resp_rem_missing, "\"ok\":true")
+        assert std.text.contains(resp_rem_missing, "\"removed\":false")
+
+        // settle_all_expired
+        let (resp_init, _) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"init_scope\",\"scope_key\":\"exp-s\",\"total_budget\":500}"
+        )
+        assert std.text.contains(resp_init, "\"ok\":true")
+
+        let (resp_res, _) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"reserve\",\"reservation_id\":\"exp-r1\",\"agent_id\":\"a1\",\"scope_key\":\"exp-s\",\"amount\":150,\"ttl_sec\":10,\"now_sec\":1000}"
+        )
+        assert std.text.contains(resp_res, "\"ok\":true")
+
+        let (resp_settle, stop_settle) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"settle_all_expired\",\"now_sec\":1020}"
+        )
+        assert !stop_settle
+        assert std.text.contains(resp_settle, "\"ok\":true")
+        assert std.text.contains(resp_settle, "\"settled_count\":1")
+
+        let (resp_sum, _) = handle_rpc_line(
+            mut engine,
+            cfg,
+            "{\"op\":\"summary\",\"scope_key\":\"exp-s\"}"
+        )
+        assert std.text.contains(resp_sum, "\"conservation_ok\":true")
+
+        // Pure dispatch refusal for service-backed ticks
+        let (resp_ci, stop_ci) = handle_rpc_line(mut engine, cfg, "{\"op\":\"ci_watcher_tick\"}")
+        assert !stop_ci
+        assert std.text.contains(resp_ci, "service_unavailable_in_pure_dispatch")
+
+        let (resp_wd, stop_wd) = handle_rpc_line(mut engine, cfg, "{\"op\":\"hook_watchdog_tick\"}")
+        assert !stop_wd
+        assert std.text.contains(resp_wd, "service_unavailable_in_pure_dispatch")
+
+        let (resp_dr, stop_dr) = handle_rpc_line(mut engine, cfg, "{\"op\":\"disk_reaper_tick\"}")
+        assert !stop_dr
+        assert std.text.contains(resp_dr, "service_unavailable_in_pure_dispatch")
+    }
+}
+
+priv struct _DtLoopbackResult {
+    got_port: u16,
+    connected_all: bool,
+    slow_resp: str,
+    big_resp: str,
+    shut_resp: str,
+}
+
+priv fn _dt_run_loopback_client(ready_file: str) -> _DtLoopbackResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let slow_resp = ""
+    let big_resp = ""
+    let shut_resp = ""
+    let connected_all = false
+    let got_port = _dt_wait_ready_port(ready_file)
+    if got_port > 0u16 {
+        let addr = std.sys.SocketAddr.localhost(got_port)
+
+        // (a) Slowloris read_timeout: partial JSON line without newline
+        let slow_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+        match slow_res {
+            .Ok(slow_client) => {
+                let _ = try std.sys.Net.send(slow_client, std.bytes.of_str("{\"op\":\"pi").view_of())
+                slow_resp = _dt_read_all_response(slow_client)
+                std.sys.Net.close_quiet(move slow_client)
+            },
+            .Err(_) => (),
+        }
+
+        // (b) >64 KiB frame_too_large: send 70000 'a' bytes in chunks without newline
+        let big_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+        match big_res {
+            .Ok(big_client) => {
+                let chunk_vec: Vec<u8> = Vec.with_capacity(4096)
+                for _i in 0u64..4096u64 {
+                    chunk_vec.push('a')
+                }
+                let sent_total: u64 = 0u64
+                while sent_total < 70000u64 {
+                    let send_res = try std.sys.Net.send(big_client, chunk_vec.view_of())
+                    match send_res {
+                        .Ok(_) => {
+                            sent_total = sent_total + 4096u64
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                big_resp = _dt_read_all_response(big_client)
+                std.sys.Net.close_quiet(move big_client)
+            },
+            .Err(_) => (),
+        }
+
+        // (c) Clean shutdown
+        let shut_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+        match shut_res {
+            .Ok(shut_client) => {
+                let _ = try std.sys.Net.send(shut_client, std.bytes.of_str("{\"op\":\"shutdown\"}\n").view_of())
+                shut_resp = _dt_read_all_response(shut_client)
+                std.sys.Net.close_quiet(move shut_client)
+                connected_all = true
+            },
+            .Err(_) => (),
+        }
+    }
+    _DtLoopbackResult {
+        got_port,
+        connected_all,
+        slow_resp,
+        big_resp,
+        shut_resp,
+    }
+}
+
+test "run_rpc_server_with_services loopback slowloris timeout frame_too_large and clean shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_loopback") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db_path = std.path.join(base, "loopback.db")
+        let lock_path = std.path.join(base, "loopback.lock")
+        let ready_file = std.path.join(base, "ready.json")
+
+        let cfg = _dt_make_test_cfg(base, db_path, lock_path, ready_file)
+        // Only the scheduled service can emit this alert. No red_zone_scan RPC is sent.
+        std.sys.Fs.make_dir_all(cfg.shifts_dir) catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all(cfg.inbox_dir) catch { _ => { assert false; return } }
+        _write_str(
+            std.path.join(cfg.shifts_dir, "01_rz.json"),
+            "{\"cid\":\"cid-rz\",\"parent_cid\":\"cid-p1\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"red_zone\":true,\"compactions\":5,\"steps\":100}"
+        ) catch { _ => { assert false; return } }
+        let scheduled_alert = std.path.join(cfg.inbox_dir, "cid-p1.jsonl")
+        let svc = DaemonServiceConfig {
+            base: cfg,
+            binary_path: "",
+            live_dir: "",
+            prev_known_good_dir: "",
+            l0_inbox_dir: "",
+            watchdog_interval_sec: 0,
+            subscriptions_path: "",
+            ci_base_interval_sec: 0,
+            ci_max_interval_sec: 0,
+            repo_path: "",
+            worktree_path: "",
+            blood_bin: "blood",
+            min_free_bytes_threshold: 0u64,
+            inbox_ttl_sec: 0,
+            blood_cache_max_gb: 0u64,
+            reaper_interval_sec: 0,
+            heartbeat_interval_sec: 0,
+            red_zone_interval_sec: 1,
+        }
+
+        let res = _DtLoopbackResult {
+            got_port: 0u16,
+            connected_all: false,
+            slow_resp: "",
+            big_resp: "",
+            shut_resp: "",
+        }
+        let server_exit: u8 = 255
+
+        scope {
+            let client_task = fork { _dt_run_loopback_client(ready_file) }
+            server_exit = run_rpc_server_with_services(svc)
+            res = std.tasks.Task.join_ok(move client_task)
+        }
+
+        assert res.got_port > 0u16
+        assert res.connected_all
+        assert std.text.contains(res.slow_resp, "read_timeout")
+        assert std.text.contains(res.big_resp, "frame_too_large")
+        assert std.text.contains(res.shut_resp, "\"shutting_down\":true")
+        assert server_exit == 0u8
+        let alert = std.sys.Fs.read_text(scheduled_alert) catch { _ => { assert false; return } }
+        assert std.text.contains(alert, "\"recipient_cid\":\"cid-p1\"")
+    }
+}
+
+test "live daemon refuses service overrides and commits only to its configured subscription store" {
+    provide { std.sys.Host, Win32Kernel32 } {
+        let td = std.r#test.TempDir.with_prefix("fp_service_scope") catch { _ => { assert false; return } }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db = std.path.join(base, "service.db")
+        let cfg = _dt_make_test_cfg(base, db, std.path.join(base, "service.lock"), "")
+        let svc = default_service_config(cfg)
+        let engine = ledger_open(db, 1000) catch { _ => { assert false; return } }
+        defer ledger_close(move engine)
+        let store = std.path.join(base, "watches.json")
+        svc.subscriptions_path = store.clone()
+        let bad = _dt_escape_json(std.path.join(base, "other.json"))
+        let forbidden: Vec<str> = [
+            "{\"op\":\"watch_pr\",\"pr\":\"41\",\"repo\":\"org/proj\",\"notify\":\"c1\",\"subscriptions_path\":\"$bad\"}",
+            "{\"op\":\"heartbeat_scan\",\"state_file\":\"$bad\"}",
+            "{\"op\":\"hook_watchdog_tick\",\"binary_path\":\"$bad\"}",
+            "{\"op\":\"disk_reaper_tick\",\"blood_bin\":\"$bad\"}",
+            "{\"op\":\"ci_watcher_tick\",\"inbox_dir\":\"$bad\"}",
+            "{\"op\":\"settle_all_expired\",\"now_sec\":123456789}",
+            "{\"op\":\"red_zone_scan\",\"shifts_dir\":\"$bad\"}",
+        ]
+        for i in 0u64..forbidden.len() {
+            let (resp, stop) = handle_rpc_line_with_context(mut engine, cfg, svc, 1, 12, forbidden[i])
+            assert !stop && std.text.contains(resp, "service_override_denied")
+        }
+        let (disabled, _) = handle_rpc_line_with_context(mut engine, cfg, svc, 1, 12, "{\"op\":\"hook_watchdog_tick\"}")
+        assert std.text.contains(disabled, "hook_watchdog_disabled")
+        let (registered, _) = handle_rpc_line_with_context(mut engine, cfg, svc, 1, 12,
+            "{\"op\":\"watch_pr\",\"pr\":\"42\",\"repo\":\"org/proj\",\"notify\":\"c1\"}")
+        let stored = std.sys.Fs.read_text(store) catch { _ => { assert false; return } }
+        assert std.text.contains(registered, "org/proj")
+        assert std.text.contains(stored, "org/proj")
+        assert !std.text.contains(stored, "\"41\"")
+        let other_exists = std.sys.Fs.exists(std.path.join(base, "other.json")) catch { _ => { assert false; return } }
+        assert !other_exists
     }
 }

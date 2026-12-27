@@ -1,0 +1,1032 @@
+namespace autopilot
+
+priv fn _f4_write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn _f4_read_str(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn _f4_contains(haystack: str, needle: str) -> bool {
+    let res = try haystack.find(needle)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv layer ArchiveTarget.Record: ArchiveTarget needs { std.sys.Fs } {
+    fn archive_card(cid: str, card_path: str) -> bool fails { std.sys.IoError } {
+        let dir = std.path.parent(card_path) ?? "."
+        let log_path = std.path.join(dir, "_archived_cids.log")
+        let exists = std.sys.Fs.exists(log_path)?
+        let prev = if exists {
+            try {
+                std.sys.Fs.read_text(log_path)?
+            } catch {
+                std.Malformed { .. } => {
+                    assert false
+                    return false
+                },
+                _ => ?,
+            }
+        } else {
+            ""
+        }
+        let next = "${prev}${cid}\n"
+        std.sys.Fs.rename(card_path, std.text.concat(card_path, ".archived"))?
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(next).view_of())?
+        true
+    }
+}
+
+// 1. Exact boundary rotation grace 899s vs 900s via bus_directory.json rebound_at_utc
+test "f4 rotation grace boundary 899s vs 900s via bus_directory rebound_at_utc" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_rot_bnd") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        // rebound_at_utc = 2026-12-26T18:00:00Z = 1798308000
+        _f4_write_str(
+            std.path.join(base, "bus_directory.json"),
+            "{\"entries\":{\"domain-lead\":{\"role_key\":\"domain-lead\",\"conversation_id\":\"cid-parent-new\",\"previous_cids\":[\"cid-parent-old\"],\"rebound_at_utc\":\"2026-12-26T18:00:00Z\"}}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Child pointing at previous_cids entry -> protected at +899s, alerted at +900s
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_child.json"),
+            "{\"cid\":\"cid-child-rot\",\"parent_cid\":\"cid-parent-old\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":500}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec_899 = scan_shifts(shifts_dir, inbox_dir, 1798308899, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec_899.ok
+        assert rec_899.alerted_240s == 0u64
+        let saw_grace_899 = false
+        for i in 0u64..rec_899.actions.len() {
+            if rec_899.actions[i].cid == "cid-child-rot" && rec_899.actions[i].action == "skip_shift_rotation_grace" {
+                saw_grace_899 = true
+            }
+        }
+        assert saw_grace_899
+        let parent_inbox = std.path.join(inbox_dir, "cid-parent-new.jsonl")
+        let early = std.sys.Fs.exists(parent_inbox) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert !early
+
+        let rec_900 = scan_shifts(shifts_dir, inbox_dir, 1798308900, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec_900.ok
+        assert rec_900.alerted_240s == 1u64
+        let message = _f4_read_str(parent_inbox) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(message, "\"child_cid\":\"cid-child-rot\"")
+        assert _f4_contains(message, "\"to\":\"cid-parent-new\"")
+    }
+}
+
+// 2. Waiting parent protection when 500s-silent child is under <900s rotation grace (alerted at 900s)
+test "f4 waiting parent protected by child under rotation grace until 900s" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_wait_rot") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        _f4_write_str(
+            std.path.join(base, "bus_directory.json"),
+            "{\"entries\":{\"l2-lead\":{\"role_key\":\"l2-lead\",\"conversation_id\":\"cid-wait-child\",\"previous_cids\":[],\"rebound_at_utc\":\"2026-12-26T18:00:00Z\"}}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_parent.json"),
+            "{\"cid\":\"cid-wait-parent\",\"parent_cid\":\"cid-l0\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":600}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "02_child.json"),
+            "{\"cid\":\"cid-wait-child\",\"parent_cid\":\"cid-wait-parent\",\"level\":\"L2\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":500}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec_899 = scan_shifts(shifts_dir, inbox_dir, 1798308899, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec_899.waiting_parents_protected == 1u64
+        assert rec_899.alerted_240s == 0u64
+
+        let rec_900 = scan_shifts(shifts_dir, inbox_dir, 1798308900, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec_900.alerted_240s == 2u64
+    }
+}
+
+// 3. Exact boundary IDLE coordinator/sniper grace 7199s vs 7200s
+test "f4 idle coord sniper boundary 7199s vs 7200s" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_idle_bnd") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_7199.json"),
+            "{\"cid\":\"cid-sniper-7199\",\"parent_cid\":\"cid-l0\",\"level\":\"L2\",\"role\":\"rescue_sniper\",\"status\":\"running\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":7199}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "02_7200.json"),
+            "{\"cid\":\"cid-sniper-7200\",\"parent_cid\":\"cid-l0\",\"level\":\"L2\",\"role\":\"rescue_sniper\",\"status\":\"running\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":7200}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_shifts(shifts_dir, inbox_dir, 1798310000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.alerted_240s == 1u64
+        let saw_7199_skip = false
+        let saw_7200_alert = false
+        for i in 0u64..rec.actions.len() {
+            let a = rec.actions[i]
+            if a.cid == "cid-sniper-7199" && a.action == "skip_idle_coordinator_or_sniper_grace" {
+                saw_7199_skip = true
+            }
+            if a.cid == "cid-sniper-7200" && a.action == "alert_parent_240s" {
+                saw_7200_alert = true
+            }
+        }
+        assert saw_7199_skip
+        assert saw_7200_alert
+        let messages = _f4_read_str(std.path.join(inbox_dir, "cid-l0.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(messages, "cid-sniper-7200")
+        assert !_f4_contains(messages, "cid-sniper-7199")
+    }
+}
+
+// 4. Exercise destructive archive by moving eligible cards out of the active set.
+test "f4 reap_orphan_cards enforces all anti-reap guards and fresh DONE check" {
+    provide { std.sys.Host } {
+        provide { ArchiveTarget.Record } {
+            let td = std.r#test.TempDir.with_prefix("fp_f4_reap") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let shifts_dir = std.path.join(base, "shifts")
+            let done_out = std.path.join(base, "done_out")
+            let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+            let _ = try std.sys.Fs.make_dir_all(done_out)
+            _f4_write_str(std.path.join(done_out, "DONE.json"), "{\"conversation_id\":\"cid-done-fresh\",\"status\":\"completed\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let now_sec: i64 = 1798310000
+            _f4_write_str(
+                std.path.join(shifts_dir, "01_running.json"),
+                "{\"cid\":\"cid-running\",\"run_state\":\"RUNNING\",\"active\":true,\"silence_age_sec\":9999}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "02_unknown.json"),
+                "{\"cid\":\"cid-unknown\",\"run_state\":\"UNKNOWN\",\"active\":true,\"silence_age_sec\":9999}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "03_rot.json"),
+                "{\"cid\":\"cid-rot\",\"run_state\":\"IDLE\",\"role\":\"worker\",\"active\":true,\"silence_age_sec\":9999,\"parent_rotated_epoch\":1798309500}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "04_idle_coord.json"),
+                "{\"cid\":\"cid-idle-coord\",\"level\":\"L1\",\"role\":\"domain_lead\",\"run_state\":\"IDLE\",\"active\":true,\"silence_age_sec\":3000}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "05_done_fresh.json"),
+                "{\"cid\":\"cid-done-fresh\",\"run_state\":\"IDLE\",\"active\":true,\"silence_age_sec\":10,\"output_dir\":${std.json.encode(done_out)}}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "06_stale_term.json"),
+                "{\"cid\":\"cid-stale-term\",\"run_state\":\"ARCHIVED\",\"active\":false,\"retired\":true,\"silence_age_sec\":9999}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "07_done_running.json"),
+                "{\"cid\":\"live\",\"run_state\":\"RUNNING\",\"done\":true}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "08_invalid.json"),
+                "{\"cid\":\"invalid\",\"run_state\":\"ERR(timeout)\",\"silence_age_sec\":9999}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "09_rotating.json"),
+                "{\"cid\":\"rotating\",\"run_state\":\"IDLE\",\"done\":true,\"rotated_epoch\":1798310001}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+            _f4_write_str(
+                std.path.join(shifts_dir, "10_reused.json"),
+                "{\"cid\":\"new-worker\",\"run_state\":\"IDLE\",\"is_sniper\":true,\"silence_age_sec\":4000,\"output_dir\":${std.json.encode(done_out)}}"
+            ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+            let elig = filter_reap_eligible_cards(shifts_dir, now_sec, 3600) catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            assert elig.len() == 2u64
+
+            let rec = reap_orphan_cards(shifts_dir, now_sec, 3600) catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            assert rec.ok
+            assert rec.scanned == 10u64
+            assert rec.archived.len() == 2u64
+            assert rec.skipped.len() == 8u64
+            assert rec.false_reaps == 0u64
+            let moved = _f4_read_str(std.path.join(shifts_dir, "05_done_fresh.json.archived")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+            }
+            assert _f4_contains(moved, "cid-done-fresh")
+            let protected = _f4_read_str(std.path.join(shifts_dir, "10_reused.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+            }
+            assert _f4_contains(protected, "new-worker")
+
+            let log = _f4_read_str(std.path.join(shifts_dir, "_archived_cids.log")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+            }
+            assert _f4_contains(log, "cid-done-fresh")
+            assert _f4_contains(log, "cid-stale-term")
+            assert !_f4_contains(log, "cid-running")
+            assert !_f4_contains(log, "cid-unknown")
+            assert !_f4_contains(log, "cid-rot")
+            assert !_f4_contains(log, "cid-idle-coord")
+        }
+    }
+}
+
+// 5. Stale canceled=true non-bypass on ALL 3 conflicting combinations
+test "f4 stale canceled true cannot bypass active anti-reap guards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_cancel") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        let now_sec: i64 = 1798310000
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_unk_c.json"),
+            "{\"cid\":\"cid-unk-c\",\"parent_cid\":\"cid-l0\",\"run_state\":\"UNKNOWN\",\"active\":true,\"canceled\":true,\"silence_age_sec\":900}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "02_rot_c.json"),
+            "{\"cid\":\"cid-rot-c\",\"parent_cid\":\"cid-l0\",\"run_state\":\"IDLE\",\"role\":\"worker\",\"active\":true,\"canceled\":true,\"silence_age_sec\":900,\"parent_rotated_epoch\":1798309500}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "03_idle_c.json"),
+            "{\"cid\":\"cid-idle-c\",\"parent_cid\":\"cid-l0\",\"level\":\"L1\",\"role\":\"domain_lead\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":true,\"silence_age_sec\":1000}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_shifts(shifts_dir, inbox_dir, now_sec, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.alerted_240s == 0u64
+        assert rec.nudged_120s == 0u64
+
+        // Also confirm destructive archive eligibility blocks all 3 stale-canceled cards.
+        let e1 = evaluate_archive_eligibility(std.path.join(shifts_dir, "01_unk_c.json"), shifts_dir, now_sec, 100)
+        let e2 = evaluate_archive_eligibility(std.path.join(shifts_dir, "02_rot_c.json"), shifts_dir, now_sec, 100)
+        let e3 = evaluate_archive_eligibility(std.path.join(shifts_dir, "03_idle_c.json"), shifts_dir, now_sec, 100)
+        assert !e1.eligible
+        assert !e2.eligible
+        assert !e3.eligible
+        assert hb_guard_blocks_reap(false, true, false, false, true)
+        assert hb_guard_blocks_reap(false, false, true, false, true)
+        assert hb_guard_blocks_reap(false, false, false, true, true)
+        assert hb_guard_blocks_reap(true, true, true, true, true)
+        assert !hb_guard_blocks_reap(true, false, false, true, true)
+    }
+}
+
+// 6. L0 direct child alerting (L0 itself skipped, L1 child properly alerted > 900s)
+test "f4 l0 direct child alerts while l0 itself is protected" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_l0_kid") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_l0.json"),
+            "{\"cid\":\"cid-l0-root\",\"parent_cid\":\"\",\"level\":\"L0\",\"role\":\"chief\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":9999}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "02_l1.json"),
+            "{\"cid\":\"cid-l1-direct\",\"parent_cid\":\"cid-l0-root\",\"level\":\"L1\",\"role\":\"worker\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":1200}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_shifts(shifts_dir, inbox_dir, 1798310000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.alerted_240s == 1u64
+        let saw_l1_alert = false
+        let saw_l0_action = false
+        for i in 0u64..rec.actions.len() {
+            if rec.actions[i].cid == "cid-l1-direct" && rec.actions[i].action == "alert_parent_240s" {
+                saw_l1_alert = true
+            }
+            if rec.actions[i].cid == "cid-l0-root" {
+                saw_l0_action = true
+            }
+        }
+        assert saw_l1_alert
+        assert !saw_l0_action
+
+        let l0_elig = evaluate_archive_eligibility(std.path.join(shifts_dir, "01_l0.json"), shifts_dir, 1798310000, 100)
+        assert !l0_elig.eligible
+    }
+}
+
+// 7. CID-keyed RED detection, rebound-parent immediate delivery, cooldown expiry re-alert at 900s
+test "f4 red zone cid-keyed state parent rebound and 900s cooldown re-alert" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_red") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let art_dir = std.path.join(base, "art")
+        let scratch_dir = std.path.join(art_dir, "scratch")
+        let state_file = std.path.join(base, "rz_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+        let _ = try std.sys.Fs.make_dir_all(scratch_dir)
+
+        _f4_write_str(
+            std.path.join(scratch_dir, ".fractalpus_shift_state.json"),
+            "{\"cid-rz-child\":{\"last_zone\":\"red\",\"level\":\"red\",\"max_steps\":450,\"compactions\":5,\"last_reasons\":[\"max_steps=450\"]}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_rz.json"),
+            "{\"cid\":\"cid-rz-child\",\"parent_cid\":\"cid-parent-a\",\"level\":\"L1\",\"role\":\"lead\",\"active\":true,\"artifact_dir\":${std.json.encode(art_dir)}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Tick 1: alerts both child and parent-a
+        let r1 = scan_red_zone_alerts(shifts_dir, inbox_dir, 10000, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r1.ok
+        assert r1.red_zone_detected == 1u64
+        assert r1.alerts_emitted == 2u64
+
+        // Tick 2 at +500s (< 900s): both deduped
+        let r2 = scan_red_zone_alerts(shifts_dir, inbox_dir, 10500, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r2.alerts_emitted == 0u64
+        assert r2.deduped_skipped == 2u64
+
+        // The directory updates before the shift card. Only parent-b needs a new alert.
+        _f4_write_str(
+            std.path.join(base, "bus_directory.json"),
+            "{\"entries\":{\"p\":{\"conversation_id\":\"cid-parent-b\",\"previous_cids\":[\"cid-parent-a\"],\"rebound_epoch\":10600}}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        let r3 = scan_red_zone_alerts(shifts_dir, inbox_dir, 10600, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r3.alerts_emitted == 1u64
+        assert r3.deduped_skipped == 1u64
+        let message = _f4_read_str(std.path.join(inbox_dir, "cid-parent-b.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(message, "\"to\":\"cid-parent-b\"")
+
+        // Tick 4 at +900s: child cooldown expired -> re-alerts child!
+        let r4 = scan_red_zone_alerts(shifts_dir, inbox_dir, 10900, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r4.alerts_emitted == 1u64
+    }
+}
+
+// 8. Canonical <inbox_dir>/<safe_recipient>.jsonl content assertions + parent recipient ID on RED copy
+test "f4 canonical jsonl envelope dedup and parent recipient id on red copy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_jsonl") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_rz.json"),
+            "{\"cid\":\"cid-rz-env\",\"parent_cid\":\"cid-parent-env\",\"level\":\"L1\",\"role\":\"lead\",\"active\":true,\"zone\":\"RED\",\"compactions\":4,\"steps\":420,\"silence_age_sec\":300}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let _ = scan_red_zone_alerts(shifts_dir, inbox_dir, 18000, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        // Run scan_shifts twice to verify idempotency_key dedup on heartbeat rescue jsonl too.
+        let _ = scan_shifts(shifts_dir, inbox_dir, 18000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let _ = scan_shifts(shifts_dir, inbox_dir, 18000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+
+        let parent_jsonl = _f4_read_str(std.path.join(inbox_dir, "cid-parent-env.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(parent_jsonl, "\"recipient_key\":\"cid-parent-env\"")
+        assert _f4_contains(parent_jsonl, "\"to\":\"cid-parent-env\"")
+        assert _f4_contains(parent_jsonl, "\"recipient_cid\":\"cid-parent-env\"")
+        assert _f4_contains(parent_jsonl, "\"priority\":\"URGENT\"")
+        assert _f4_contains(parent_jsonl, "\"idempotency_key\":")
+
+        // Verify heartbeat rescue alert was deduped (only 1 HEARTBEAT_ALERT line + 1 HANDOFF line = 2 lines total).
+        let lines = parent_jsonl.trim().lines()
+        assert lines.len() == 2u64
+    }
+}
+
+// 9. Symlink containment rejection (explicit skip only if OS denies symlink creation)
+test "f4 symlink containment rejects symlink target when supported" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_sym") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let outside = std.path.join(base, "outside.json")
+        let link_path = std.path.join(shifts_dir, "01_link.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        _f4_write_str(outside, "{\"cid\":\"cid-secret\",\"active\":false}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+
+        let cmd = if std.os.target() is .Windows {
+            let win = std.sys.command("cmd")
+            win.args = ["/c", "mklink", link_path.replace("/", "\\"), outside.replace("/", "\\")]
+            win
+        } else {
+            let posix = std.sys.command("ln")
+            posix.args = ["-s", outside.clone(), link_path.clone()]
+            posix
+        }
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let mk_status = try {
+            let _ = std.sys.Process.run(cmd)?
+            "created"
+        } catch {
+            std.sys.Nonzero { output } => {
+                let msg = "${output.stderr} ${output.stdout}"
+                std.sys.Stdio.eprintln("F4_MKLINK_MSG=${msg}")
+                if _f4_contains(msg, "privilege") || _f4_contains(msg, "Access is denied") || _f4_contains(msg, "not held") || _f4_contains(msg, "denied") {
+                    "skip_privilege"
+                } else {
+                    "setup_error"
+                }
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("F4_MKLINK_MSG=io_error")
+                "setup_error"
+            },
+        }
+        if mk_status == "skip_privilege" {
+            std.sys.Stdio.eprintln("F4_SYMLINK_TEST_EXPLICIT_SKIP=mklink_privilege_unavailable")
+            return
+        }
+        if mk_status != "created" {
+            assert false
+            return
+        }
+
+        assert !is_safe_no_symlink_path(link_path)
+        assert !ensure_no_symlink_ancestors(shifts_dir, link_path)
+        let ev = evaluate_archive_eligibility(link_path, shifts_dir, 1798310000, 100)
+        assert !ev.eligible
+        assert ev.guard_violation
+    }
+}
+
+// 10. Complete Windows device name & char validation with zero fallback to unknown_child
+test "f4 windows device name and invalid char validation rejects explicitly" {
+    assert !is_valid_cid_slug("COM\u{00B9}.txt")
+    assert !is_valid_cid_slug("LPT\u{00B3}")
+    assert !is_valid_cid_slug("CONIN$")
+    assert !is_valid_cid_slug("CONOUT$")
+    assert !is_valid_cid_slug("CLOCK$")
+    assert !is_valid_cid_slug("COM0")
+    assert !is_valid_cid_slug("LPT0")
+    assert !is_valid_cid_slug("cid|bad")
+    assert !is_valid_cid_slug("cid<x>")
+    assert !is_valid_cid_slug("cid?")
+    assert !is_valid_cid_slug("cid*")
+    assert !is_valid_cid_slug("trailing.")
+    assert !is_valid_cid_slug("trailing ")
+    assert !is_valid_cid_slug("-trimmed")
+    assert !is_valid_cid_slug("trimmed_")
+    assert !is_valid_cid_slug("rewritten+key")
+    assert is_valid_cid_slug("cid-valid-123")
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_badid") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        _f4_write_str(
+            std.path.join(shifts_dir, "01_bad.json"),
+            "{\"cid\":\"cid|bad\",\"parent_cid\":\"cid-l0\",\"active\":true,\"silence_age_sec\":999}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_shifts(shifts_dir, inbox_dir, 1798310000, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.alerted_240s == 0u64
+        let saw_reject = false
+        for i in 0u64..rec.actions.len() {
+            if rec.actions[i].action == "reject_invalid_identifier" && rec.actions[i].alert_path == "" {
+                saw_reject = true
+            }
+        }
+        assert saw_reject
+        let unknown_exists = try { std.sys.Fs.exists(std.path.join(inbox_dir, "unknown_child.jsonl"))? } catch { std.sys.IoError { .. } => false }
+        assert !unknown_exists
+    }
+}
+
+test "f4 parent card rotation protects destructive archive and missing run state stays unknown" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_par") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let shifts = std.path.join(td.path(), "shifts")
+        let child = std.path.join(shifts, "child.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(std.path.join(shifts, "parent.json"), "{\"cid\":\"parent\",\"rotated_epoch\":10000}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        _f4_write_str(child, "{\"cid\":\"child\",\"parent_cid\":\"parent\",\"run_state\":\"IDLE\",\"silence_age_sec\":9999}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let guarded = evaluate_archive_eligibility(child, shifts, 10899, 3600)
+        assert !guarded.eligible
+        assert guarded.reason == "guard_rotation_grace"
+        assert evaluate_archive_eligibility(child, shifts, 10900, 3600).eligible
+        _f4_write_str(child, "{\"cid\":\"child\",\"silence_age_sec\":9999}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert !evaluate_archive_eligibility(child, shifts, 10900, 3600).eligible
+    }
+}
+
+test "f4 busy parent inbox records partial RED delivery and retries one pending event across buckets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_busy") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let shifts = std.path.join(td.path(), "shifts")
+        let inbox = std.path.join(td.path(), "inbox")
+        let state = std.path.join(td.path(), "state.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
+        _f4_write_str(std.path.join(shifts, "c.json"), "{\"cid\":\"child\",\"parent_cid\":\"parent\",\"zone\":\"RED\",\"silence_age_sec\":500}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        // P1 #8: Lock sentinel parity — passing `parent.jsonl` creates `.parent.jsonl.lock` (NOT `.parent.jsonl.lock.lock`)
+        let parent_jsonl = std.path.join(inbox, "parent.jsonl")
+        let lock_opt = std.sys.Fs.try_lock_path(parent_jsonl, .Exclusive) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let lock = match move lock_opt {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        let sibling_lock_exists = std.sys.Fs.exists(std.path.join(inbox, ".parent.jsonl.lock")) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let double_lock_exists = std.sys.Fs.exists(std.path.join(inbox, ".parent.jsonl.lock.lock")) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert sibling_lock_exists
+        assert !double_lock_exists
+        let first = try scan_shifts(shifts, inbox, 1799, 120, 240, state)
+        std.sys.Fs.Lock.release(move lock)
+        match first {
+            .Ok(r) => {
+                assert !r.ok
+                assert r.alerted_240s == 0u64
+            },
+            .Err(_) => { assert false; return },
+        }
+        let pending = _f4_read_str(state) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(pending, "red_zone_pending:child:parent")
+        let retry = scan_shifts(shifts, inbox, 1801, 120, 240, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert retry.ok
+        assert retry.alerted_240s == 1u64
+        let parent = _f4_read_str(std.path.join(inbox, "parent.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(parent, "red_zone:child:parent:1")
+        assert _f4_contains(parent, "HEARTBEAT_ALERT")
+        assert parent.trim().lines().len() == 2u64
+        let child = _f4_read_str(std.path.join(inbox, "child.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert child.trim().lines().len() == 1u64
+    }
+}
+
+test "f4 default state survives a bucket boundary and competing scanners cannot reset it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_shared") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let shifts = std.path.join(td.path(), "shifts")
+        let inbox = std.path.join(td.path(), "inbox")
+        let state = std.path.join(shifts, ".autopilot-delivery")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        assert !ensure_no_symlink_ancestors(shifts, std.text.concat(shifts, "/../outside.json"))
+        _f4_write_str(std.path.join(shifts, "c.json"), "{\"cid\":\"red\",\"zone\":\"RED\",\"silence_age_sec\":5}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let first = scan_red_zone_alerts(shifts, inbox, 1799, "") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert first.alerts_emitted == 1u64
+        let before = _f4_read_str(state) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        let lock_opt = std.sys.Fs.try_lock_path(state, .Exclusive) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let lock = match move lock_opt {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+        let busy = try scan_shifts(shifts, inbox, 2700, 120, 240, "")
+        std.sys.Fs.Lock.release(move lock)
+        match busy {
+            .Ok(_) => { assert false; return },
+            .Err(_) => (),
+        }
+        let after = _f4_read_str(state) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert before == after
+        let second = scan_shifts(shifts, inbox, 1800, 120, 240, "") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert second.ok
+        let messages = _f4_read_str(std.path.join(inbox, "red.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert messages.trim().lines().len() == 1u64
+        _f4_write_str(state, "{broken") catch { std.sys.IoError { .. } => { assert false; return } }
+        let corrupt = try scan_red_zone_alerts(shifts, inbox, 2700, "")
+        match corrupt {
+            .Ok(_) => { assert false; return },
+            .Err(_) => (),
+        }
+        let retained = _f4_read_str(state) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert retained == "{broken"
+    }
+}
+
+// 11. P1 #3 + #7 + #8: Failed nudge enqueue does NOT mark nudged or enable canceled_after_nudge escalation;
+// successful nudge durably enqueues valid CommsEnvelopeV1 HEARTBEAT_ALERT under .<cid>.jsonl.lock.
+test "f4 failed nudge enqueue blocks nudged state and escalation then delivers v1 envelope" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_nudge") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts = std.path.join(base, "shifts")
+        let inbox = std.path.join(base, "inbox")
+        let state = std.path.join(base, "state.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let child_card = std.path.join(shifts, "01_child.json")
+        _f4_write_str(
+            child_card,
+            "{\"cid\":\"cid-nudge-child\",\"parent_cid\":\"cid-nudge-parent\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":150}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Hold exclusive lock on child inbox via exact shared sentinel `.cid-nudge-child.jsonl.lock`.
+        let child_jsonl = std.path.join(inbox, "cid-nudge-child.jsonl")
+        let lock_opt = std.sys.Fs.try_lock_path(child_jsonl, .Exclusive) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let lock = match move lock_opt {
+            .Some(l) => l,
+            .None => { assert false; return },
+        }
+
+        // Tick 1: Nudge enqueue fails -> ok=false, nudged_120s=0, action=retry_nudge.
+        let r1 = scan_shifts(shifts, inbox, 1798310000, 120, 240, state) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+                return
+            }
+        }
+        assert !r1.ok
+        assert r1.nudged_120s == 0u64
+        let saw_retry = false
+        for i in 0u64..r1.actions.len() {
+            if r1.actions[i].cid == "cid-nudge-child" && r1.actions[i].action == "retry_nudge" {
+                saw_retry = true
+            }
+        }
+        assert saw_retry
+        let state_exists_1 = std.sys.Fs.exists(state) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+                return
+            }
+        }
+        if state_exists_1 {
+            let st1 = _f4_read_str(state) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.sys.Fs.Lock.release(move lock)
+                    assert false
+                    return
+                }
+            }
+            assert !_f4_contains(st1, "cid-nudge-child")
+        }
+
+        // Tick 2: Child flips to canceled=true while still locked -> MUST NOT escalate to parent!
+        _f4_write_str(
+            child_card,
+            "{\"cid\":\"cid-nudge-child\",\"parent_cid\":\"cid-nudge-parent\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":true,\"silence_age_sec\":150}"
+        ) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+                return
+            }
+        }
+        let r2 = scan_shifts(shifts, inbox, 1798310010, 120, 240, state) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+                return
+            }
+        }
+        std.sys.Fs.Lock.release(move lock)
+        assert !r2.ok
+        assert r2.alerted_240s == 0u64
+        let parent_exists_early = std.sys.Fs.exists(std.path.join(inbox, "cid-nudge-parent.jsonl")) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert !parent_exists_early
+
+        // Tick 3: Inbox unlocked -> durable V1 HEARTBEAT_ALERT nudge lands in child inbox!
+        let r3 = scan_shifts(shifts, inbox, 1798310020, 120, 240, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r3.ok
+        assert r3.nudged_120s == 1u64
+        let nudge_raw = _f4_read_str(child_jsonl) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(nudge_raw, "\"schema_version\":\"1.0\"")
+        assert _f4_contains(nudge_raw, "\"envelope_id\":")
+        assert _f4_contains(nudge_raw, "\"timestamp_utc\":")
+        assert _f4_contains(nudge_raw, "\"idempotency_key\":")
+        assert _f4_contains(nudge_raw, "\"to\":\"cid-nudge-child\"")
+        assert _f4_contains(nudge_raw, "\"kind\":\"HEARTBEAT_ALERT\"")
+        assert _f4_contains(nudge_raw, "\"priority\":\"URGENT\"")
+        assert _f4_contains(nudge_raw, "\"message\":")
+        assert _f4_contains(nudge_raw, "\"body\":")
+        assert _f4_contains(nudge_raw, "\"payload\":{")
+        assert _f4_contains(nudge_raw, "\"sender_cid\":\"autopilot-scanner\"")
+        assert _f4_contains(nudge_raw, "\"sender_role\":\"scanner\"")
+        // Confirm zero double-lock sentinel `.lock.lock` artifact.
+        let double_lock = std.sys.Fs.exists(std.path.join(inbox, ".cid-nudge-child.jsonl.lock.lock")) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert !double_lock
+
+        // Tick 4: Now that durable nudge landed, canceled child escalates to parent!
+        let r4 = scan_shifts(shifts, inbox, 1798310030, 120, 240, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r4.ok
+        assert r4.alerted_240s == 1u64
+        let parent_raw = _f4_read_str(std.path.join(inbox, "cid-nudge-parent.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(parent_raw, "canceled_after_nudge")
+        assert _f4_contains(parent_raw, "\"sender_cid\":\"autopilot-scanner\"")
+    }
+}
+
+// 12. P1 #14: Production launch-generated sniper card (`"sniper": true`, plain title, L3 builder)
+test "f4 launch sniper field protects idle L3 builder until 7200s" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_sniper") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts = std.path.join(base, "shifts")
+        let inbox = std.path.join(base, "inbox")
+        let state = std.path.join(base, "state.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Exact launch.py production shape: `"sniper": true`, NO `is_sniper`, NO `[sniper]` in title!
+        let card_1800 = std.path.join(shifts, "01_launch_sniper_1800.json")
+        _f4_write_str(
+            card_1800,
+            "{\"schema_version\":\"1.0\",\"conversation_id\":\"cid-prod-sniper-1800\",\"parent_conversation_id\":\"cid-l2\",\"level\":\"L3\",\"role\":\"builder\",\"title\":\"Fix scanner lock parity\",\"run_state\":\"IDLE\",\"active\":true,\"sniper\":true,\"silence_age_sec\":1800}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        let card_7200 = std.path.join(shifts, "02_launch_sniper_7200.json")
+        _f4_write_str(
+            card_7200,
+            "{\"schema_version\":\"1.0\",\"conversation_id\":\"cid-prod-sniper-7200\",\"parent_conversation_id\":\"cid-l2\",\"level\":\"L3\",\"role\":\"builder\",\"title\":\"Fix scanner lock parity\",\"run_state\":\"IDLE\",\"active\":true,\"sniper\":true,\"silence_age_sec\":7200}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let elig_1800 = evaluate_archive_eligibility(card_1800, shifts, 1798310000, 1800)
+        assert !elig_1800.eligible
+        assert elig_1800.reason == "guard_idle_coord_or_sniper_grace"
+        let elig_7200 = evaluate_archive_eligibility(card_7200, shifts, 1798310000, 1800)
+        assert elig_7200.eligible
+
+        let rec = scan_shifts(shifts, inbox, 1798310000, 120, 240, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.alerted_240s == 1u64
+        let saw_skip = false
+        let saw_alert = false
+        for i in 0u64..rec.actions.len() {
+            if rec.actions[i].cid == "cid-prod-sniper-1800" && rec.actions[i].action == "skip_idle_coordinator_or_sniper_grace" {
+                saw_skip = true
+            }
+            if rec.actions[i].cid == "cid-prod-sniper-7200" && rec.actions[i].action == "alert_parent_240s" {
+                saw_alert = true
+            }
+        }
+        assert saw_skip
+        assert saw_alert
+    }
+}
+
+// 13. P1 #17: rebind -> same-CID register -> 899s preserves rotation grace
+test "f4 rebind then same-cid register preserves rotation grace at 899s" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_rebind") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts = std.path.join(base, "shifts")
+        let inbox = std.path.join(base, "inbox")
+        let state = std.path.join(base, "state.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Simulates `rebind_logical_role` at 2026-12-26T18:00:00Z (1798308000) followed by
+        // same-CID `register_entry` updating `updated_at_utc` while preserving `rebound_at_utc`.
+        _f4_write_str(
+            std.path.join(base, "bus_directory.json"),
+            "{\"entries\":{\"scanner-lead\":{\"role_key\":\"scanner-lead\",\"conversation_id\":\"cid-rebind-live\",\"previous_cids\":[\"cid-rebind-prev\"],\"rebound_at_utc\":\"2026-12-26T18:00:00Z\",\"updated_at_utc\":\"2026-12-26T18:05:00Z\"}}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Card has NO rotated_epoch/rebound_at_utc field of its own (L3 worker so 7200s IDLE coord grace doesn't mask the 899/900s boundary).
+        let card_path = std.path.join(shifts, "01_rebound.json")
+        _f4_write_str(
+            card_path,
+            "{\"conversation_id\":\"cid-rebind-live\",\"parent_conversation_id\":\"cid-l0\",\"level\":\"L3\",\"role\":\"worker\",\"run_state\":\"IDLE\",\"active\":true,\"silence_age_sec\":5000}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let e_899 = evaluate_archive_eligibility(card_path, shifts, 1798308899, 1800)
+        assert !e_899.eligible
+        assert e_899.reason == "guard_rotation_grace"
+
+        let r_899 = scan_shifts(shifts, inbox, 1798308899, 120, 240, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert r_899.alerted_240s == 0u64
+        let saw_rot_skip = false
+        for i in 0u64..r_899.actions.len() {
+            if r_899.actions[i].cid == "cid-rebind-live" && r_899.actions[i].action == "skip_shift_rotation_grace" {
+                saw_rot_skip = true
+            }
+        }
+        assert saw_rot_skip
+
+        let e_900 = evaluate_archive_eligibility(card_path, shifts, 1798308900, 1800)
+        assert e_900.eligible
+    }
+}
+
+// 14. P1 #18: Unmodified production-shaped minted card detected as RED via canonical temp-state discovery
+test "f4 red zone detects unmodified production minted card via canonical temp state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_f4_minted_rz") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts = std.path.join(base, "shifts")
+        let inbox = std.path.join(base, "inbox")
+        let state = std.path.join(base, "rz_state.json")
+        std.sys.Fs.make_dir_all(shifts) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let cid = "cid-f4-minted-rz-probe"
+        let tmp_dir = match std.sys.Env.var("TEMP") {
+            .Some(v) => if v.trim() != "" { v.trim() } else { "/tmp" },
+            .None => match std.sys.Env.var("TMP") {
+                .Some(v) => if v.trim() != "" { v.trim() } else { "/tmp" },
+                .None => "/tmp",
+            },
+        }
+        let temp_state = std.path.join(tmp_dir, "fractalpus_shift_state_${cid}.json")
+        _f4_write_str(
+            temp_state,
+            "{\"${cid}\":{\"last_zone\":\"red\",\"level\":\"red\",\"compactions\":4,\"steps\":412}}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Fs.remove(temp_state) }
+
+        // Exact `scripts/pcp_engine.py:626-662` minted card shape — ZERO injected artifact_dir/brain_dir/zone/compactions/steps!
+        _f4_write_str(
+            std.path.join(shifts, "${cid}.json"),
+            "{\"schema_version\":\"1.0\",\"conversation_id\":\"${cid}\",\"level\":\"L1\",\"role\":\"coordinator\",\"model\":\"test-model\",\"slot\":\"slot-1\",\"title\":\"Shift 1\",\"parent_conversation_id\":\"cid-minted-parent\",\"workspace_root\":\"\",\"brief_file\":\"\",\"child_manifest\":\"\",\"deliverable_path\":\"\",\"done_sentinel\":\"\",\"handoff_file\":\"\",\"predecessor_cid\":\"\",\"successor_cid\":\"\",\"handoff_ack_path\":\"\",\"rebound_children\":[],\"transferred_watches\":[],\"drain_custodian_cid\":\"\",\"epic_issue\":\"\",\"ticket_issue\":\"\",\"custom_layers\":[],\"custom_pins\":[],\"created_utc\":\"2026-12-26T18:00:00Z\",\"updated_utc\":\"2026-12-26T18:00:00Z\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_red_zone_alerts(shifts, inbox, 20000, state) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.ok
+        assert rec.red_zone_detected == 1u64
+        assert rec.alerts_emitted == 2u64
+        let parent_raw = _f4_read_str(std.path.join(inbox, "cid-minted-parent.jsonl")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return }
+        }
+        assert _f4_contains(parent_raw, "\"schema_version\":\"1.0\"")
+        assert _f4_contains(parent_raw, "\"kind\":\"HANDOFF\"")
+        assert _f4_contains(parent_raw, "\"message\":")
+        assert _f4_contains(parent_raw, "\"body\":")
+        assert _f4_contains(parent_raw, "\"sender_cid\":\"autopilot-scanner\"")
+    }
+}

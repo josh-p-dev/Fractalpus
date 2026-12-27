@@ -209,7 +209,16 @@ def test_orphan_reaper_integration_preserves_l0_l1(tmp_path: Path, monkeypatch: 
 
     pinned_calls: list[tuple[str, bool, bool]] = []
 
+    (shifts_dir / "unknown.json").write_text(
+        json.dumps({"conversation_id": "cid-unknown", "level": "L3", "retired": True}),
+        encoding="utf-8",
+    )
+
     class _FakeOrgBus:
+        @staticmethod
+        def get_conv_state(cid: str) -> str:
+            return "UNKNOWN" if cid == "cid-unknown" else "IDLE"
+
         @staticmethod
         def _apply_conversation_pin(cid: str, *, pinned: bool, archived: bool) -> None:
             pinned_calls.append((cid, pinned, archived))
@@ -222,6 +231,7 @@ def test_orphan_reaper_integration_preserves_l0_l1(tmp_path: Path, monkeypatch: 
     receipt = sup._dispatch_subsystem("orphan_reaper", dry_run=False, now_ts=time.time(), force=True)
 
     assert receipt.ok is True
+    assert receipt.summary["skipped_unknown"] == ["cid-unknown"]
     reaped_cids = {item["conversation_id"] for item in receipt.summary.get("reaped", [])}
     assert reaped_cids == {"cid-l2-done", "cid-l3-orphan"}
     assert "cid-l0" not in reaped_cids

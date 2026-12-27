@@ -32,8 +32,22 @@ priv fn _ct_empty_start_config(lock_path: str, port: u16, cwd: str) -> Breakaway
 
 priv layer DetachedProcess.SpawnPid4242: DetachedProcess {
     fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError } {
-        if program.is_empty() || cwd.is_empty() || args.len() == 0 {
-            fail AutopilotError.SpawnFailed { msg: "invalid spawn args" }
+        if program != "fractalpus-native" || cwd.is_empty() {
+            fail AutopilotError.SpawnFailed { msg: "invalid spawn program or cwd" }
+        }
+        if args.len() < 14u64 {
+            fail AutopilotError.SpawnFailed { msg: "missing expected breakaway argv flags" }
+        }
+        if args[0] != "autopilot"
+            || args[1] != "serve"
+            || args[2] != "--db"
+            || args[4] != "--lock"
+            || args[6] != "--port"
+            || args[7] != "51234"
+            || args[8] != "--ready-file"
+            || args[10] != "--shifts-dir"
+            || args[12] != "--inbox-dir" {
+            fail AutopilotError.SpawnFailed { msg: "unexpected breakaway argv flags" }
         }
         4242u32
     }
@@ -106,7 +120,7 @@ priv layer HookCanaryRunner.SecretFail: HookCanaryRunner {
 priv layer HookCanaryRunner.IsolationPass: HookCanaryRunner {
     fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
         let _ = binary_path
-        CanaryExecResult { exit_code: 0, stdout: "{\"ok\":true,\"healthy\":true,\"strict\":true}", stderr: "" }
+        CanaryExecResult { exit_code: 0, stdout: "{\"ok\":true,\"healthy\":true,\"strict\":true,\"benign_allow_ok\":true,\"secret_block_ok\":true,\"inline_secret_block_ok\":true}", stderr: "" }
     }
     fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
         let _ = binary_path
@@ -209,7 +223,7 @@ test "breakaway start_breakaway_daemon spawns when no valid lock" {
             let base = td.path()
             let cfg = _ct_empty_start_config(std.path.join(base, "daemon.lock"), 51234u16, base)
 
-            let receipt = start_breakaway_daemon(cfg) catch {
+            let receipt = start_breakaway_daemon_with_timeout(cfg, 0u64) catch {
                 _ => {
                     assert false
                     StartReceipt {
@@ -222,116 +236,61 @@ test "breakaway start_breakaway_daemon spawns when no valid lock" {
                     }
                 }
             }
-            assert receipt.ok
+            // SpawnPid4242 verifies exact breakaway argv flags and returns pid 4242;
+            // since the mock does not launch a real daemon writing ready.json, readiness times out cleanly.
+            assert !receipt.ok
             assert !receipt.already_running
             assert receipt.pid == 4242u32
-            assert receipt.port == 51234u16
+            assert receipt.error == "startup_readiness_timeout"
         }
     }
 }
 
-priv fn _ct_wait_for_port_file(port_file: str) -> u16 needs { std.sys.Fs, std.sys.Clock } {
-    let start = std.sys.Clock.now()
-    let deadline_ns = 5_000_000_000u64
-    while true {
-        let txt_opt: Option<str> = try std.sys.Fs.read_text(port_file)
-        if txt_opt is .Some(txt) {
-            let trimmed = txt.trim()
-            if !trimmed.is_empty() {
-                let parsed_opt: Option<u16> = try std.num.parse_u16(trimmed)
-                if parsed_opt is .Some(parsed) {
-                    if parsed > 0u16 {
-                        return parsed
-                    }
-                }
-            }
-        }
-        let elapsed = std.sys.Clock.now() - start
-        if elapsed > deadline_ns {
-            return 0u16
-        }
-    }
-    0u16
-}
-
-test "breakaway loopback rpc_ping and already_running skips spawn" {
+test "rpc_server handle_rpc_line status unknown_op and malformed_json" {
     provide { std.sys.Host } {
-        provide { DetachedProcess.AssertNone } {
-            let td = std.r#test.TempDir.with_prefix("fp_ct_loopback") catch {
-                std.sys.IoError { .. } => { assert false; return }
-            }
-            defer { let _ = try std.r#test.TempDir.close(move td) }
-            let base = td.path()
-            let port_file = std.path.join(base, "rpc_port.txt")
-
-            let py_script = "import os,socket,sys; pf=sys.argv[1]; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(8); s.settimeout(10.0); tmp=pf+'.tmp'; open(tmp,'w').write(str(s.getsockname()[1])); os.replace(tmp,pf); seen=0\nfor _ in range(2):\n c,_=s.accept(); c.settimeout(5.0); d=c.recv(4096).decode('utf-8','ignore')\n if '\"ping\"' in d: c.sendall(b'{\"ok\":true,\"pong\":true}\\n'); seen+=1\n c.close()\ns.close(); sys.exit(0 if seen==2 else 3)"
-            let cmd = std.sys.command("python")
-            cmd.args = ["-u", "-c", py_script, port_file.clone()]
-            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-                _ => { assert false; return }
-            }
-            child.close_stdin()
-
-            let port = _ct_wait_for_port_file(port_file)
-            if port == 0u16 {
-                child.abort()
-                assert false
-                return
-            }
-            assert port > 0u16
-
-            // 1) Direct rpc_ping against the real loopback listener
-            let ping = rpc_ping(port) catch {
-                _ => {
-                    child.abort()
-                    assert false
-                    return
-                }
-            }
-            assert ping.ok
-            assert ping.pong
-            assert ping.latency_us < 500_000u64
-            assert _ct_contains(ping.raw_response, "\"pong\":true")
-            std.sys.Stdio.eprintln("MEASURED_RPC_PING_LATENCY_US=${ping.latency_us}")
-
-            // 2) start_breakaway_daemon with live lock metadata must detect already_running and NOT spawn
-            let lock_path = std.path.join(base, "live.lock")
-            let meta = SingletonMetadata {
-                pid: 7777,
-                started_utc: "2026-12-26T18:00:00Z",
-                started_epoch: 1798308000,
-                port,
-                db_path: std.path.join(base, "autopilot.db"),
-            }
-            _ct_write_str(lock_path, std.json.encode(meta)) catch {
-                std.sys.IoError { .. } => {
-                    child.abort()
-                    assert false
-                    return
-                }
-            }
-            let cfg = _ct_empty_start_config(lock_path, port, base)
-            let start_rec = start_breakaway_daemon(cfg) catch {
-                _ => {
-                    child.abort()
-                    assert false
-                    return
-                }
-            }
-            assert start_rec.ok
-            assert start_rec.already_running
-            assert start_rec.pid == 7777u32
-            assert start_rec.port == port
-            std.sys.Stdio.eprintln("MEASURED_START_PING_LATENCY_US=${start_rec.ping_latency_us}")
-
-            let out = child.close() catch {
-                _ => { assert false; return }
-            }
-            match out.status {
-                .Code { code } => assert code == 0,
-                _ => assert false,
-            }
+        let td = std.r#test.TempDir.with_prefix("fp_ct_rpc_direct") catch {
+            std.sys.IoError { .. } => { assert false; return }
         }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let db_path = std.path.join(base, "rpc_test.db")
+        let lock_path = std.path.join(base, "rpc_test.lock")
+        let engine = ledger_open(db_path, 1000) catch {
+            _ => { assert false; return }
+        }
+        defer ledger_close(move engine)
+
+        let cfg = DaemonConfig {
+            db_path: db_path.clone(),
+            lock_path: lock_path.clone(),
+            port: 0u16,
+            ready_file: std.path.join(base, "ready.json"),
+            shifts_dir: std.path.join(base, "shifts"),
+            inbox_dir: std.path.join(base, "inbox"),
+            nudge_sec: 120,
+            rescue_sec: 240,
+            default_budget: 1000,
+            state_file: std.path.join(base, "state.json"),
+        }
+
+        let (status_resp, stop_status) = handle_rpc_line(mut engine, cfg, "{\"op\":\"status\"}")
+        assert !stop_status
+        assert _ct_contains(status_resp, "\"ok\":true")
+        assert _ct_contains(status_resp, "\"status\":\"running\"")
+
+        let (bad_resp, stop_bad) = handle_rpc_line(mut engine, cfg, "{not-json")
+        assert !stop_bad
+        assert _ct_contains(bad_resp, "\"ok\":false")
+        assert _ct_contains(bad_resp, "\"error\":\"malformed_json\"")
+
+        let (unk_resp, stop_unk) = handle_rpc_line(mut engine, cfg, "{\"op\":\"no_such_op\"}")
+        assert !stop_unk
+        assert _ct_contains(unk_resp, "\"ok\":false")
+        assert _ct_contains(unk_resp, "\"error\":\"unknown_op\"")
+
+        let (shut_resp, stop_shut) = handle_rpc_line(mut engine, cfg, "{\"op\":\"shutdown\"}")
+        assert stop_shut
+        assert _ct_contains(shut_resp, "\"shutting_down\":true")
     }
 }
 
@@ -453,11 +412,19 @@ test "hook_watchdog recursive rollback restores nested subdirectories" {
 
             let prev_sub = std.path.join(prev_dir, "sub")
             let prev_deep = std.path.join(prev_sub, "deep")
+            let prev_hooks = std.path.join(prev_dir, "hooks")
             let live_sub = std.path.join(live_dir, "sub")
             let live_deep = std.path.join(live_sub, "deep")
             let _ = try std.sys.Fs.make_dir_all(prev_deep)
+            let _ = try std.sys.Fs.make_dir_all(prev_hooks)
             let _ = try std.sys.Fs.make_dir_all(live_sub)
 
+            _ct_write_str(std.path.join(prev_dir, "plugin.json"), "{\"name\":\"fractalpus\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(prev_hooks, "hooks.json"), "{\"hooks\":[]}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
             _ct_write_str(std.path.join(prev_sub, "nested.blood"), "NESTED_GOOD") catch {
                 std.sys.IoError { .. } => { assert false; return }
             }
@@ -484,7 +451,7 @@ test "hook_watchdog recursive rollback restores nested subdirectories" {
             assert rec.ok
             assert !rec.healthy
             assert rec.rolled_back
-            assert rec.rolled_back_files.len() == 2u64
+            assert rec.rolled_back_files.len() == 4u64
 
             let restored_nested = _ct_read_str(std.path.join(live_sub, "nested.blood")) catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
@@ -518,19 +485,41 @@ test "hook_watchdog rejects symlink during rollback when supported" {
                 std.sys.IoError { .. } => { assert false; return }
             }
 
-            let cmd = std.sys.command("cmd")
-            cmd.args = ["/c", "mklink", link_path, target_file]
+            let cmd = if std.os.target() is .Windows {
+                let win = std.sys.command("cmd")
+                win.args = ["/d", "/c", "mklink", link_path.replace("/", "\\"), target_file.replace("/", "\\")]
+                win
+            } else {
+                let posix = std.sys.command("ln")
+                posix.args = ["-s", target_file, link_path]
+                posix
+            }
             cmd.stdout = .Capture
             cmd.stderr = .Capture
-            let mk_ok = try {
+            let mk_status = try {
                 let _ = std.sys.Process.run(cmd)?
-                true
+                "created"
             } catch {
-                std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+                std.sys.Nonzero { output } => {
+                    let msg = "${output.stderr} ${output.stdout}"
+                    if _ct_contains(msg, "privilege") || _ct_contains(msg, "Access is denied") || _ct_contains(msg, "not held") {
+                        "skip_privilege"
+                    } else {
+                        std.sys.Stdio.eprintln("SYMLINK_TEST_SETUP_ERROR=${msg}")
+                        "setup_error"
+                    }
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("SYMLINK_TEST_SETUP_ERROR=io_error")
+                    "setup_error"
+                },
             }
-            if !mk_ok {
+            if mk_status == "skip_privilege" {
                 std.sys.Stdio.eprintln("SYMLINK_TEST_SKIPPED=mklink_privilege_unavailable")
-                assert true
+                return
+            }
+            if mk_status != "created" {
+                assert false
                 return
             }
 
@@ -541,14 +530,17 @@ test "hook_watchdog rejects symlink during rollback when supported" {
                 l0_inbox_dir: inbox_dir,
                 interval_sec: 30,
             }
-            let failed_cleanly = try {
-                let _ = run_hook_watchdog_tick(cfg, 1798308500)?
-                false
-            } catch {
-                AutopilotError.RollbackFailed { .. } => true,
-                AutopilotError.SpawnFailed { .. } | AutopilotError.DiskQueryFailed { .. } | AutopilotError.RpcFailed { .. } | AutopilotError.Io { .. } => false,
+            let rec = run_hook_watchdog_tick(cfg, 1798308500) catch {
+                _ => {
+                    assert false
+                    return
+                }
             }
-            assert failed_cleanly
+            assert !rec.ok
+            assert !rec.healthy
+            assert !rec.rolled_back
+            assert rec.alert_path != ""
+            assert _ct_contains(rec.reason, "rollback_failed")
         }
     }
 }
@@ -568,17 +560,14 @@ test "hook_watchdog rejects unsafe reserved name during rollback when supported"
             let _ = try std.sys.Fs.make_dir_all(prev_dir)
 
             let con_path = std.path.join(prev_dir, "CON.txt")
-            let ext_path = "\\\\?\\${con_path}"
-            let created = try {
-                std.sys.Fs.write_atomic(ext_path, std.bytes.of_str("UNSAFE").view_of())?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
+            let ext_path = if std.os.target() is .Windows {
+                let win_path = con_path.replace("/", "\\")
+                "\\\\?\\${win_path}"
+            } else {
+                con_path
             }
-            if !created {
-                std.sys.Stdio.eprintln("UNSAFE_ENTRY_ROLLBACK_TEST_SKIPPED=os_blocked_reserved_name")
-                assert !is_safe_entry_name("CON.txt")
-                return
+            std.sys.Fs.write_atomic(ext_path, std.bytes.of_str("UNSAFE").view_of()) catch {
+                std.sys.IoError { .. } => { assert false; return }
             }
 
             let cfg = WatchdogConfig {
@@ -588,14 +577,17 @@ test "hook_watchdog rejects unsafe reserved name during rollback when supported"
                 l0_inbox_dir: inbox_dir,
                 interval_sec: 30,
             }
-            let failed_cleanly = try {
-                let _ = run_hook_watchdog_tick(cfg, 1798308600)?
-                false
-            } catch {
-                AutopilotError.RollbackFailed { .. } => true,
-                AutopilotError.SpawnFailed { .. } | AutopilotError.DiskQueryFailed { .. } | AutopilotError.RpcFailed { .. } | AutopilotError.Io { .. } => false,
+            let rec = run_hook_watchdog_tick(cfg, 1798308600) catch {
+                _ => {
+                    assert false
+                    return
+                }
             }
-            assert failed_cleanly
+            assert !rec.ok
+            assert !rec.healthy
+            assert !rec.rolled_back
+            assert rec.alert_path != ""
+            assert _ct_contains(rec.reason, "rollback_failed")
         }
     }
 }
@@ -652,9 +644,16 @@ test "hook_watchdog rolls back and alerts l0 on benign allow failure" {
             let live_dir = std.path.join(base, "live")
             let prev_dir = std.path.join(base, "prev")
             let inbox_dir = std.path.join(base, "l0_inbox")
+            let prev_hooks = std.path.join(prev_dir, "hooks")
             let _ = try std.sys.Fs.make_dir_all(live_dir)
-            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_hooks)
 
+            _ct_write_str(std.path.join(prev_dir, "plugin.json"), "{\"name\":\"fractalpus\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(prev_hooks, "hooks.json"), "{\"hooks\":[]}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
             _ct_write_str(std.path.join(prev_dir, "pre_tool_use.blood"), "GOOD_VERSION") catch {
                 std.sys.IoError { .. } => { assert false; return }
             }
@@ -690,8 +689,8 @@ test "hook_watchdog rolls back and alerts l0 on benign allow failure" {
             assert !rec.benign_allow_ok
             assert rec.secret_block_ok
             assert rec.rolled_back
-            assert rec.rolled_back_files.len() == 1u64
-            assert rec.rolled_back_files[0] == "pre_tool_use.blood"
+            assert rec.rolled_back_files.len() == 3u64
+            assert rec.rolled_back_files.contains("pre_tool_use.blood")
             assert rec.alert_path != ""
 
             let restored = _ct_read_str(std.path.join(live_dir, "pre_tool_use.blood")) catch {
@@ -702,9 +701,10 @@ test "hook_watchdog rolls back and alerts l0 on benign allow failure" {
             let alert_text = _ct_read_str(rec.alert_path) catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
             }
-            assert _ct_contains(alert_text, "\"envelope_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
+            assert _ct_contains(alert_text, "\"recipient_key\":\"@l0\"")
+            assert _ct_contains(alert_text, "\"kind\":\"HEARTBEAT_ALERT\"")
+            assert _ct_contains(alert_text, "\"event_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
             assert _ct_contains(alert_text, "\"priority\":\"URGENT\"")
-            assert _ct_contains(alert_text, "\"recipient\":\"@l0\"")
         }
     }
 }
@@ -720,9 +720,16 @@ test "hook_watchdog rolls back and alerts l0 on secret block failure" {
             let live_dir = std.path.join(base, "live")
             let prev_dir = std.path.join(base, "prev")
             let inbox_dir = std.path.join(base, "l0_inbox")
+            let prev_hooks = std.path.join(prev_dir, "hooks")
             let _ = try std.sys.Fs.make_dir_all(live_dir)
-            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_hooks)
 
+            _ct_write_str(std.path.join(prev_dir, "plugin.json"), "{\"name\":\"fractalpus\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(prev_hooks, "hooks.json"), "{\"hooks\":[]}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
             _ct_write_str(std.path.join(prev_dir, "policy.json"), "{\"mode\":\"strict\"}") catch {
                 std.sys.IoError { .. } => { assert false; return }
             }
@@ -758,7 +765,7 @@ test "hook_watchdog rolls back and alerts l0 on secret block failure" {
             assert rec.benign_allow_ok
             assert !rec.secret_block_ok
             assert rec.rolled_back
-            assert rec.rolled_back_files.len() == 1u64
+            assert rec.rolled_back_files.len() == 3u64
             assert rec.alert_path != ""
 
             let restored = _ct_read_str(std.path.join(live_dir, "policy.json")) catch {
@@ -769,9 +776,10 @@ test "hook_watchdog rolls back and alerts l0 on secret block failure" {
             let alert_text = _ct_read_str(rec.alert_path) catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
             }
-            assert _ct_contains(alert_text, "\"envelope_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
+            assert _ct_contains(alert_text, "\"recipient_key\":\"@l0\"")
+            assert _ct_contains(alert_text, "\"kind\":\"HEARTBEAT_ALERT\"")
+            assert _ct_contains(alert_text, "\"event_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
             assert _ct_contains(alert_text, "\"priority\":\"URGENT\"")
-            assert _ct_contains(alert_text, "\"recipient\":\"@l0\"")
         }
     }
 }
@@ -817,26 +825,7 @@ test "disk_reaper above threshold skips prune but settles expired budget" {
                     inbox_ttl_sec: 60,
                     blood_cache_max_gb: 4u64,
                 }
-                let rec = run_disk_reaper_tick(cfg, mut engine, wall_sec + 3600) catch {
-                    _ => {
-                        assert false
-                        DiskReaperReceipt {
-                            ok: false,
-                            pressure_triggered: true,
-                            repo_free_bytes: 0,
-                            worktree_free_bytes: 0,
-                            min_free_bytes: 0,
-                            threshold_bytes: 0,
-                            worktree_pruned: true,
-                            expired_inbox_removed: 99,
-                            blood_cache_pruned: true,
-                            expired_reservations_settled: 0,
-                            released_budget_amount: 0,
-                            actions: [],
-                            epoch_sec: 0,
-                        }
-                    }
-                }
+                let rec = run_disk_reaper_tick(cfg, mut engine, wall_sec + 3600)
                 assert rec.ok
                 assert !rec.pressure_triggered
                 assert !rec.worktree_pruned
@@ -872,8 +861,21 @@ test "disk_reaper below threshold prunes commands stale inbox and settles multi-
                 let inbox_dir = std.path.join(base, "inbox")
                 let _ = try std.sys.Fs.make_dir_all(inbox_dir)
                 let stale_json = std.path.join(inbox_dir, "stale.json")
+                let pending_json = std.path.join(inbox_dir, "pending.json")
                 let keep_txt = std.path.join(inbox_dir, "keep.txt")
-                _ct_write_str(stale_json, "{\"msg\":\"old\"}") catch {
+                let archive = std.path.join(inbox_dir, "archive")
+                std.sys.Fs.make_dir_all(archive) catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                let archived = std.path.join(archive, "old.json")
+                let archived_bytes = "{\"conversation_id\":\"a1\",\"status\":\"acknowledged\"}"
+                _ct_write_str(archived, archived_bytes) catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                _ct_write_str(stale_json, "{\"conversation_id\":\"a1\",\"status\":\"acknowledged\",\"msg\":\"old\"}") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                _ct_write_str(pending_json, "{\"status\":\"pending\",\"msg\":\"keep\"}") catch {
                     std.sys.IoError { .. } => { assert false; return }
                 }
                 _ct_write_str(keep_txt, "not json") catch {
@@ -915,26 +917,7 @@ test "disk_reaper below threshold prunes commands stale inbox and settles multi-
                     blood_cache_max_gb: 4u64,
                 }
                 let now_sec = wall_sec + 3600
-                let rec = run_disk_reaper_tick(cfg, mut engine, now_sec) catch {
-                    _ => {
-                        assert false
-                        DiskReaperReceipt {
-                            ok: false,
-                            pressure_triggered: false,
-                            repo_free_bytes: 0,
-                            worktree_free_bytes: 0,
-                            min_free_bytes: 0,
-                            threshold_bytes: 0,
-                            worktree_pruned: false,
-                            expired_inbox_removed: 0,
-                            blood_cache_pruned: false,
-                            expired_reservations_settled: 0,
-                            released_budget_amount: 0,
-                            actions: [],
-                            epoch_sec: 0,
-                        }
-                    }
-                }
+                let rec = run_disk_reaper_tick(cfg, mut engine, now_sec)
                 assert rec.ok
                 assert rec.pressure_triggered
                 assert rec.worktree_pruned
@@ -950,11 +933,16 @@ test "disk_reaper below threshold prunes commands stale inbox and settles multi-
                 assert _ct_contains(log_text, "git worktree prune")
                 assert _ct_contains(log_text, "blood-test-bin cache prune --max-gb 4")
 
-                // Stale .json deleted, non-.json kept
+                // Stale terminal .json deleted, pending .json and non-.json kept
                 let stale_exists = try { std.sys.Fs.exists(stale_json)? } catch { std.sys.IoError { .. } => true }
+                let pending_exists = try { std.sys.Fs.exists(pending_json)? } catch { std.sys.IoError { .. } => false }
                 let keep_exists = try { std.sys.Fs.exists(keep_txt)? } catch { std.sys.IoError { .. } => false }
                 assert !stale_exists
+                assert pending_exists
                 assert keep_exists
+                assert (_ct_read_str(archived) ?? "") == archived_bytes
+                let archive_lock = std.path.join(archive, ".reaper.lock")
+                assert !(std.sys.Fs.exists(archive_lock) ?? true)
 
                 // Exact budget conservation across both scopes
                 let sum_a = ledger_summary(mut engine, "scope-a") catch {
@@ -980,7 +968,7 @@ test "disk_reaper below threshold prunes commands stale inbox and settles multi-
 
                 // Fresh inbox file stays intact when inbox_ttl_sec exceeds elapsed offset
                 let fresh_json = std.path.join(inbox_dir, "fresh.json")
-                _ct_write_str(fresh_json, "{\"msg\":\"fresh\"}") catch {
+                _ct_write_str(fresh_json, "{\"conversation_id\":\"a1\",\"status\":\"acknowledged\",\"msg\":\"fresh\"}") catch {
                     std.sys.IoError { .. } => { assert false; return }
                 }
                 let cfg_fresh = DiskReaperConfig {
@@ -992,26 +980,7 @@ test "disk_reaper below threshold prunes commands stale inbox and settles multi-
                     inbox_ttl_sec: 7200,
                     blood_cache_max_gb: 4u64,
                 }
-                let rec_fresh = run_disk_reaper_fs_only(cfg_fresh, now_sec) catch {
-                    _ => {
-                        assert false
-                        DiskReaperReceipt {
-                            ok: false,
-                            pressure_triggered: false,
-                            repo_free_bytes: 0,
-                            worktree_free_bytes: 0,
-                            min_free_bytes: 0,
-                            threshold_bytes: 0,
-                            worktree_pruned: false,
-                            expired_inbox_removed: 99,
-                            blood_cache_pruned: false,
-                            expired_reservations_settled: 0,
-                            released_budget_amount: 0,
-                            actions: [],
-                            epoch_sec: 0,
-                        }
-                    }
-                }
+                let rec_fresh = run_disk_reaper_fs_only(cfg_fresh, now_sec)
                 assert rec_fresh.ok
                 assert rec_fresh.pressure_triggered
                 assert rec_fresh.expired_inbox_removed == 0u64
@@ -1061,9 +1030,16 @@ test "hook_watchdog primary isolation-canary fail triggers rollback and l0 alert
             let live_dir = std.path.join(base, "live")
             let prev_dir = std.path.join(base, "prev")
             let inbox_dir = std.path.join(base, "l0_inbox")
+            let prev_hooks = std.path.join(prev_dir, "hooks")
             let _ = try std.sys.Fs.make_dir_all(live_dir)
-            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_hooks)
 
+            _ct_write_str(std.path.join(prev_dir, "plugin.json"), "{\"name\":\"fractalpus\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(prev_hooks, "hooks.json"), "{\"hooks\":[]}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
             _ct_write_str(std.path.join(prev_dir, "hook.blood"), "KNOWN_GOOD_CANARY") catch {
                 std.sys.IoError { .. } => { assert false; return }
             }
@@ -1085,7 +1061,7 @@ test "hook_watchdog primary isolation-canary fail triggers rollback and l0 alert
             assert !rec.healthy
             assert rec.rolled_back
             assert _ct_contains(rec.reason, "isolation_canary_failed")
-            assert rec.rolled_back_files.len() == 1u64
+            assert rec.rolled_back_files.len() == 3u64
             assert rec.alert_path != ""
 
             let restored = _ct_read_str(std.path.join(live_dir, "hook.blood")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>" }

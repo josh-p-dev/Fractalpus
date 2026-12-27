@@ -6,6 +6,8 @@ namespace fractalpus_hooks
 pub struct InboxSplitResult {
     pub urgent_entries: Vec<str>,
     pub remaining_lines: Vec<str>,
+    pub used_bytes: u64,
+    pub overflowed: bool,
 }
 
 priv fn post_is_edit_tool(tool_lower: str) -> bool {
@@ -173,12 +175,17 @@ priv fn post_pick_first(obj: std.json.Value, keys: [str], fallback: str) -> str 
     fallback.clone()
 }
 
-priv fn dedup_and_filter_urgent(
+priv fn dedup_and_filter_urgent_budgeted(
     raw_text: str,
     mut seen: std.SecureMap<str, bool>,
+    max_bytes: u64,
+    initial_used_bytes: u64,
+    allow_overflow_first: bool,
 ) -> InboxSplitResult {
     let urgent_entries: Vec<str> = []
     let remaining_lines: Vec<str> = []
+    let used_bytes = initial_used_bytes
+    let overflowed = false
     let lines = raw_text.lines()
 
     for line in lines {
@@ -203,12 +210,13 @@ priv fn dedup_and_filter_urgent(
         let prio = post_get_str_nested_or_top(obj, "priority")
         let kind = post_get_str_nested_or_top(obj, "kind")
         if is_urgent_record(prio, kind) {
+            if overflowed {
+                remaining_lines.push(move trimmed)
+                continue
+            }
             let idem = post_get_str_top_or_nested(obj, "idempotency_key")
-            if !idem.is_empty() {
-                if seen.contains_str(idem) {
-                    continue
-                }
-                seen.insert(move idem, true)
+            if !idem.is_empty() && seen.contains_str(idem) {
+                continue
             }
             let prio_up = if prio.trim().is_empty() {
                 "URGENT"
@@ -239,8 +247,29 @@ priv fn dedup_and_filter_urgent(
             entry.push_str(sender)
             entry.push_str(" | ")
             entry.push_str(msg)
-            let entry_s = entry.to_str() ?? ""
-            urgent_entries.push(move entry_s)
+            let entry_raw = entry.to_str() ?? ""
+            let safe_entry = redact_secrets(entry_raw, 0)
+            let sep_cost: u64 = if used_bytes > 0 { 1 } else { 0 }
+            let fits_budget = max_bytes == 0 || (used_bytes + sep_cost + safe_entry.len() <= max_bytes)
+            if !fits_budget {
+                if allow_overflow_first && used_bytes == 0 && urgent_entries.is_empty() {
+                    let trunc_entry = redact_secrets(entry_raw, max_bytes)
+                    if !idem.is_empty() {
+                        seen.insert(move idem, true)
+                    }
+                    used_bytes = trunc_entry.len()
+                    urgent_entries.push(move trunc_entry)
+                } else {
+                    overflowed = true
+                    remaining_lines.push(move trimmed)
+                }
+                continue
+            }
+            if !idem.is_empty() {
+                seen.insert(move idem, true)
+            }
+            used_bytes = used_bytes + sep_cost + safe_entry.len()
+            urgent_entries.push(move safe_entry)
         } else {
             remaining_lines.push(move trimmed)
         }
@@ -249,7 +278,16 @@ priv fn dedup_and_filter_urgent(
     InboxSplitResult {
         urgent_entries: urgent_entries,
         remaining_lines: remaining_lines,
+        used_bytes: used_bytes,
+        overflowed: overflowed,
     }
+}
+
+priv fn dedup_and_filter_urgent(
+    raw_text: str,
+    mut seen: std.SecureMap<str, bool>,
+) -> InboxSplitResult {
+    dedup_and_filter_urgent_budgeted(raw_text, mut seen, 0, 0, true)
 }
 
 priv fn post_match_at(s: str, pos: u64, needle: str) -> bool {

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -344,7 +345,14 @@ def test_pure_python_fallbacks_importable() -> None:
 
 
 @pytest.fixture(scope="session")
-def autopilot_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def autopilot_binary(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    prebuilt = os.environ.get("BLOOD_AUTOPILOT_BIN")
+    if prebuilt:
+        binary = Path(prebuilt).resolve()
+        assert binary.is_file(), f"Missing standalone autopilot binary at {binary}"
+        yield binary
+        return
+
     blood_bin = _discover_blood_bin()
     if blood_bin is None:
         pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
@@ -647,14 +655,22 @@ def test_waiting_parent_shift_card_replay_cli_and_rpc(autopilot_binary: Path, tm
     assert cli_receipt["nudged_120s"] == 1
     assert cli_receipt["alerted_240s"] == 1
 
-    cli_alert_path = cli_inbox / "cid-l2-active" / "heartbeat_cid-l3-alert.json"
-    assert cli_alert_path.is_file(), f"Missing durable HEARTBEAT_ALERT at {cli_alert_path}"
-    cli_alert = json.loads(cli_alert_path.read_text(encoding="utf-8"))
-    assert cli_alert["envelope_type"] == "HEARTBEAT_ALERT"
-    assert cli_alert["priority"] == "URGENT"
-    assert cli_alert["child_cid"] == "cid-l3-alert"
-    assert cli_alert["parent_cid"] == "cid-l2-active"
-    assert cli_alert["canceled"] is True
+    def _assert_heartbeat_inbox(inbox: Path) -> None:
+        path = inbox / "cid-l2-active.jsonl"
+        assert list(inbox.rglob("*.jsonl")) == [path]
+        [record] = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert record["recipient_key"] == "cid-l2-active"
+        alert = record["envelope"]
+        assert record["idempotency_key"] == alert["idempotency_key"] != ""
+        assert alert["recipient_cid"] == alert["to"] == "cid-l2-active"
+        assert alert["kind"] == "HEARTBEAT_ALERT"
+        assert alert["priority"] == "URGENT"
+        assert alert["status"] == "pending"
+        assert alert["child_cid"] == "cid-l3-alert"
+        assert alert["parent_cid"] == "cid-l2-active"
+        assert alert["canceled"] is True
+
+    _assert_heartbeat_inbox(cli_inbox)
 
     # B. Verify via live RPC `heartbeat_scan`
     rpc_inbox = tmp_path / "inbox_rpc"
@@ -709,13 +725,7 @@ def test_waiting_parent_shift_card_replay_cli_and_rpc(autopilot_binary: Path, tm
         assert rpc_receipt["nudged_120s"] == 1
         assert rpc_receipt["alerted_240s"] == 1
 
-        rpc_alert_path = rpc_inbox / "cid-l2-active" / "heartbeat_cid-l3-alert.json"
-        assert rpc_alert_path.is_file(), f"Missing RPC HEARTBEAT_ALERT at {rpc_alert_path}"
-        rpc_alert = json.loads(rpc_alert_path.read_text(encoding="utf-8"))
-        assert rpc_alert["envelope_type"] == "HEARTBEAT_ALERT"
-        assert rpc_alert["priority"] == "URGENT"
-        assert rpc_alert["child_cid"] == "cid-l3-alert"
-        assert rpc_alert["parent_cid"] == "cid-l2-active"
+        _assert_heartbeat_inbox(rpc_inbox)
 
         _rpc_call(port, {"op": "shutdown"})
         assert proc.wait(timeout=15) == 0

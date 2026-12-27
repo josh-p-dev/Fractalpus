@@ -763,8 +763,12 @@ def _collect_post_output(
         extras["symbolGuard"] = resp["symbolGuard"]
 
 
-def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch a parsed PostToolUse payload through all active post-hooks in-process."""
+def _get_native_cutover() -> Any:
+    return _load_sibling_module("native_cutover")
+
+
+def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
+    """Dispatch a parsed PostToolUse payload through native Blood fast-path and active post-hooks."""
     env = _get_envelope()
     if not isinstance(payload, dict) or not payload:
         return {}
@@ -778,7 +782,30 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     inject_steps: list[Any] = []
     extras: dict[str, Any] = {}
 
-    # 1. post_tool_use (capture any stdout JSON emitted by optional spool filter)
+    native_handled_done = False
+    if allow_native and tool_lower in _POST_TOOL_USE_TOOLS:
+        try:
+            nc = _get_native_cutover()
+            probe_user = os.environ.get("FRACTALPUS_NATIVE_PROBE_USER_BINS", "").strip().lower() in _OPT_OUT_TRUTHY
+            native_res = nc.try_native_hook_phase("post-tool-use", payload, event=event, include_user_bins=probe_user)
+            if native_res.ok and isinstance(native_res.response, dict):
+                _collect_post_output(
+                    native_res.response,
+                    additional_contexts,
+                    system_messages,
+                    inject_steps,
+                    extras,
+                )
+                if (
+                    native_res.response.get("commsPush")
+                    or native_res.response.get("done_wake")
+                    or (native_res.certified_s0 and not nc.is_double_check_s0_enabled())
+                ):
+                    native_handled_done = True
+        except Exception as exc:
+            _warn_degraded("native_cutover", exc)
+
+    # 1. post_tool_use (preserves Python-only reread telemetry, DONE audit & output spooling)
     if tool_lower in _POST_TOOL_USE_TOOLS:
         try:
             ptu_mod = _load_sibling_module("post_tool_use")
@@ -853,21 +880,22 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
 
-    # 4. Optional _stop_push_hook / stop_push_hook (L0 Comms-v2 cellular hook-in; silent skip if absent)
+    # 4. Optional _stop_push_hook / stop_push_hook (single-owner DONE delivery: skip if native already handled DONE)
     stop_mod = None
-    try:
-        stop_mod = _load_sibling_module("_stop_push_hook")
-    except (FileNotFoundError, ImportError):
+    if not native_handled_done:
         try:
-            stop_mod = _load_sibling_module("stop_push_hook")
+            stop_mod = _load_sibling_module("_stop_push_hook")
         except (FileNotFoundError, ImportError):
-            stop_mod = None
+            try:
+                stop_mod = _load_sibling_module("stop_push_hook")
+            except (FileNotFoundError, ImportError):
+                stop_mod = None
+            except Exception as exc:
+                stop_mod = None
+                _warn_degraded("stop_push_hook", exc)
         except Exception as exc:
             stop_mod = None
-            _warn_degraded("stop_push_hook", exc)
-    except Exception as exc:
-        stop_mod = None
-        _warn_degraded("_stop_push_hook", exc)
+            _warn_degraded("_stop_push_hook", exc)
     if stop_mod is not None:
         handler = getattr(stop_mod, "handle_post_tool_or_stop", None) or getattr(
             stop_mod, "handle_event", None

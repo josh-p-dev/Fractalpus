@@ -389,39 +389,20 @@ def _auto_probe_candidates(ws_root: Path) -> list[Path]:
     return out
 
 
+def _get_native_cutover() -> Any:
+    return _load_sibling_module("native_cutover")
+
+
 def resolve_verified_native_hook_binary(
     payload: dict[str, Any] | None = None,
     event: Any | None = None,
 ) -> Path | None:
     """Resolve and SHA-256-verify the optional `fractalpus-native` hook binary."""
-    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_BLOOD"):
-        return None
-
-    explicit_raw = os.environ.get("FRACTALPUS_NATIVE_HOOK_BIN", "").strip()
-    if explicit_raw:
-        bin_path = Path(explicit_raw).expanduser()
-        if not bin_path.is_file():
-            _log_stderr("native hook rejected", f"FRACTALPUS_NATIVE_HOOK_BIN not found: {bin_path.name}")
-            return None
-        return _verify_native_candidate(bin_path, allow_env=True)
-
-    ws_strs = _extract_workspace_candidates(payload, event=event)
-    ws_roots: list[Path] = [Path(w) for w in ws_strs]
-    ws_roots.append(_HOOKS_DIR.parent)
-
-    seen_roots: set[str] = set()
-    for ws_root in ws_roots:
-        key = str(ws_root)
-        if key in seen_roots:
-            continue
-        seen_roots.add(key)
-        for candidate in _auto_probe_candidates(ws_root):
-            try:
-                if candidate.is_file():
-                    return _verify_native_candidate(candidate, allow_env=False)
-            except OSError:
-                continue
-    return None
+    return _get_native_cutover().resolve_verified_native_hook_binary(
+        payload,
+        event=event,
+        include_user_bins=_is_truthy_env("FRACTALPUS_NATIVE_PROBE_USER_BINS"),
+    )
 
 
 def _response_has_inbox_marker(resp: dict[str, Any]) -> bool:
@@ -821,83 +802,25 @@ _NATIVE_CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 def _is_unified_native_binary(bin_path: Path) -> bool:
     """Return True for unified `fractalpus-native` binaries (`hooks pre-tool-use`)."""
-    stem_lower = bin_path.stem.lower()
-    if stem_lower in _STANDALONE_HOOKS_STEMS:
-        return False
-    name = bin_path.name.lower()
-    is_non_binary = name.endswith((".json", ".txt", ".md", ".sha256", ".sig")) or (
-        "manifest" in name or "sha256sums" in name
-    )
-    if is_non_binary:
-        return False
-    return stem_lower == "fractalpus-native" or (
-        name.startswith("fractalpus-native-") and "hooks" not in name
-    )
+    return bool(_get_native_cutover().is_unified_native_binary(bin_path))
 
 
 def _build_native_pre_tool_use_cmd(bin_path: Path) -> list[str]:
     """Build argv for unified `fractalpus-native` (`hooks pre-tool-use`) vs standalone/legacy binary."""
-    if _is_unified_native_binary(bin_path):
-        return [str(bin_path), "hooks", "pre-tool-use"]
-    return [str(bin_path), "pre-tool-use"]
+    return list(_get_native_cutover().build_native_hook_cmd(bin_path, "pre-tool-use"))
 
 
 def check_native_hook_binary_capabilities(bin_path: Path) -> dict[str, Any]:
     """Probe a verified native binary for unified `hooks` subcommand support (cached by mtime+size)."""
-    resolved = bin_path.resolve()
-    try:
-        st = resolved.stat()
-        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
-    except OSError:
-        cache_key = None
-    if cache_key is not None:
-        cached = _NATIVE_CAPABILITY_CACHE.get(cache_key)
-        if cached is not None:
-            return dict(cached)
-
-    is_standalone = not _is_unified_native_binary(resolved)
-    result: dict[str, Any] = {
-        "ok": True,
-        "unified": not is_standalone,
-        "supports_hooks_subcommand": not is_standalone,
-        "argv": _build_native_pre_tool_use_cmd(resolved),
-        "probed": False,
-    }
-    if not is_standalone:
-        try:
-            proc = subprocess.run(
-                [str(resolved), "capabilities"],
-                capture_output=True,
-                shell=False,
-                timeout=_NATIVE_HANDOFF_TIMEOUT_S,
-                creationflags=_WIN32_NO_WINDOW,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                parsed = json.loads(proc.stdout.decode("utf-8-sig").strip())
-                if isinstance(parsed, dict):
-                    result["probed"] = True
-                    domains = parsed.get("domains") or parsed.get("crates") or parsed.get("capabilities")
-                    if isinstance(domains, list):
-                        norm_domains = {str(d).strip().lower() for d in domains}
-                        if norm_domains and "hooks" not in norm_domains:
-                            result["supports_hooks_subcommand"] = False
-                            result["ok"] = False
-                    if parsed.get("unified") is False:
-                        result["unified"] = False
-        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            # Lightweight/custom shims may not implement `capabilities`; keep unified `hooks pre-tool-use` argv.
-            pass
-
-    if cache_key is not None:
-        if len(_NATIVE_CAPABILITY_CACHE) > 64:
-            _NATIVE_CAPABILITY_CACHE.clear()
-        _NATIVE_CAPABILITY_CACHE[cache_key] = dict(result)
-    return result
+    return dict(_get_native_cutover().check_native_hook_binary_capabilities(bin_path))
 
 
 def _build_native_pre_tool_use_argv(bin_path: Path) -> list[str]:
     """Return the exact CLI argv to invoke PreToolUse on a verified native binary."""
     return _build_native_pre_tool_use_cmd(bin_path)
+
+
+_VERIFIED_NATIVE_RESP_IDS: set[int] = set()
 
 
 def try_native_pre_tool_use_handoff(
@@ -908,42 +831,21 @@ def try_native_pre_tool_use_handoff(
     drain_inbox: bool = True,
 ) -> dict[str, Any] | None:
     """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` (or standalone/legacy) binary."""
-    bin_path = resolve_verified_native_hook_binary(payload, event=event)
-    if bin_path is None:
-        return None
-    stdin_bytes = (
-        raw_json
-        if raw_json is not None
-        else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    nc = _get_native_cutover()
+    res = nc.try_native_hook_phase(
+        "pre-tool-use",
+        payload,
+        event=event,
+        raw_json=raw_json,
+        include_user_bins=_is_truthy_env("FRACTALPUS_NATIVE_PROBE_USER_BINS"),
     )
-    argv = _build_native_pre_tool_use_argv(bin_path)
-    try:
-        proc = subprocess.run(
-            argv,
-            input=stdin_bytes,
-            capture_output=True,
-            shell=False,
-            timeout=_NATIVE_HANDOFF_TIMEOUT_S,
-            creationflags=_WIN32_NO_WINDOW,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        _log_stderr("native hook execution failed", f"{type(exc).__name__}: {exc}")
+    if not res.ok or not isinstance(res.response, dict):
         return None
-
-    if proc.returncode != 0:
-        _log_stderr("native hook non-zero exit", f"rc={proc.returncode} cmd={' '.join(argv[1:])}")
-        return None
-
-    try:
-        stdout_text = proc.stdout.decode("utf-8-sig").strip()
-        native_resp = json.loads(stdout_text)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        _log_stderr("native hook invalid JSON stdout", f"{type(exc).__name__}: {exc}")
-        return None
-
-    if not isinstance(native_resp, dict):
-        _log_stderr("native hook invalid response type", f"expected dict, got {type(native_resp).__name__}")
-        return None
+    native_resp = res.response
+    if res.certified_s0:
+        if len(_VERIFIED_NATIVE_RESP_IDS) > 128:
+            _VERIFIED_NATIVE_RESP_IDS.clear()
+        _VERIFIED_NATIVE_RESP_IDS.add(id(native_resp))
 
     if _is_deny_response(native_resp):
         return native_resp
@@ -1092,15 +994,20 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     if allow_native:
         native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
         if native_resp is not None:
+            certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
+            _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
             if _is_deny_response(native_resp):
                 return native_resp
-            # Defense-in-depth: a native ALLOW can NEVER bypass Bucket-A pure-stdlib safety.
-            safety_deny = _run_universal_safety_guard(event, env, payload=payload)
-            if safety_deny is not None:
-                return safety_deny
-            stale_deny = _run_shift_staleness_pre_tool_use(payload)
-            if stale_deny is not None:
-                return stale_deny
+            # v5.0.0 S0 re-scan composting: only skip Python S0 guards when a real
+            # SHA-256-verified native binary certified S0 ALLOW (and not double-checking).
+            # Uncertified/monkeypatched dicts still run defense-in-depth safety & staleness.
+            if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
+                safety_deny = _run_universal_safety_guard(event, env, payload=payload)
+                if safety_deny is not None:
+                    return safety_deny
+                stale_deny = _run_shift_staleness_pre_tool_use(payload)
+                if stale_deny is not None:
+                    return stale_deny
             if not _response_has_inbox_marker(native_resp):
                 urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
                 if urgent_inbox_ctx:

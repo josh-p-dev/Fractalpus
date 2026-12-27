@@ -5,7 +5,7 @@ Pure Python 3.10+ standard library implementation (`python -I` compatible).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -15,10 +15,15 @@ from typing import Any, Mapping, Sequence
 import uuid
 
 from fractalpus.causal_replay import (
+    CAUSAL_BLAME_LEDGER_FILENAME,
+    CAUSAL_BLAME_SCHEMA_VERSION,
     BlameScore,
     CausalNode,
     CausalSCM,
     ExecutionDAG,
+    append_causal_blame_record,
+    compute_failure_signature,
+    load_causal_blame_records,
     sanitize_text,
 )
 from fractalpus.octopus_reflexes.paths import repo_path
@@ -200,7 +205,7 @@ def _extract_error_signals(
             add_signal("hook_guard", line)
             continue
 
-        if m_gen := _GENERIC_ERROR_RE.match(line):
+        if _GENERIC_ERROR_RE.match(line):
             add_signal("error_line", line)
             continue
 
@@ -496,6 +501,7 @@ class ImmuneReflexResult:
     recommended_actions: list[str]
     causal_replay: dict[str, Any]
     ledger_events: list[dict[str, Any]]
+    recurring_blame: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -509,7 +515,50 @@ class ImmuneReflexResult:
             "recommended_actions": list(self.recommended_actions),
             "causal_replay": json.loads(json.dumps(self.causal_replay, default=str)),
             "ledger_events": json.loads(json.dumps(self.ledger_events, default=str)),
+            "recurring_blame": json.loads(json.dumps(self.recurring_blame, default=str)),
         }
+
+
+def _aggregate_recurring_blame(
+    *,
+    failure_signature: str,
+    prior_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize historical causal blame records sharing ``failure_signature``."""
+    label_totals: dict[str, float] = {}
+    prior_ids: list[str] = []
+    for rec in prior_records:
+        bid = str(rec.get("blame_id") or "").strip()
+        if bid:
+            prior_ids.append(bid)
+        scores = rec.get("blame_scores")
+        if isinstance(scores, list):
+            for s in scores:
+                if not isinstance(s, Mapping):
+                    continue
+                key = str(s.get("label") or s.get("node_id") or "").strip()
+                if not key:
+                    continue
+                try:
+                    resp = float(s.get("responsibility") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if resp > 0.0:
+                    label_totals[key] = label_totals.get(key, 0.0) + resp
+    ranked = sorted(label_totals.items(), key=lambda kv: (-kv[1], kv[0]))
+    recurring_roots = [
+        {"cause": cause, "cumulative_responsibility": round(total, 6)}
+        for cause, total in ranked[:5]
+    ]
+    prior_count = len(prior_records)
+    return {
+        "failure_signature": failure_signature,
+        "prior_count": prior_count,
+        "repeat_count": prior_count + 1,
+        "is_repeated_signature": prior_count > 0,
+        "prior_blame_ids": prior_ids[-20:],
+        "recurring_root_causes": recurring_roots,
+    }
 
 
 def run_failure_immune_reflex(
@@ -524,6 +573,7 @@ def run_failure_immune_reflex(
     trace_events: list[dict[str, Any]] | None = None,
     replay_out_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
+    blame_ledger_path: Path | str | None = None,
     execution_id: str | None = None,
 ) -> ImmuneReflexResult:
     """Capture, sanitize, causally analyze, bundle, and ledger-log a failure."""
@@ -622,6 +672,26 @@ def run_failure_immune_reflex(
         "reproduced": reproduced,
     }
 
+    failure_signature = compute_failure_signature(
+        failure_category=failure_category,
+        failure_source=sanitized_source,
+        error_signals=error_signals,
+        command=sanitized_command,
+    )
+    blame_target = repo_path(
+        root_path,
+        blame_ledger_path or (ledger_target.parent / CAUSAL_BLAME_LEDGER_FILENAME),
+    )
+    prior_blame_records = load_causal_blame_records(
+        blame_target.parent,
+        failure_signature=failure_signature,
+        ledger_path=blame_target,
+    )
+    recurring_blame = _aggregate_recurring_blame(
+        failure_signature=failure_signature,
+        prior_records=prior_blame_records,
+    )
+
     base_out = repo_path(root_path, replay_out_dir or ".ops/causal_replays")
     bundle_dir = repo_path(root_path, base_out / replay_id)
 
@@ -678,6 +748,36 @@ def run_failure_immune_reflex(
         json.dumps(manifest_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     ).encode("utf-8")
     outputs["manifest.json"].write_bytes(manifest_bytes)
+
+    primary_blame = blame_dicts[0] if blame_dicts else None
+    blame_record = {
+        "schema_version": CAUSAL_BLAME_SCHEMA_VERSION,
+        "blame_id": replay_id,
+        "recorded_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": sanitized_source,
+        "failure_category": failure_category,
+        "failure_signature": failure_signature,
+        "exit_code": int(exit_code),
+        "outcome_verified": True,
+        "actual_defect": int(exit_code) != 0,
+        "blame_scores": blame_dicts,
+        "root_causes": root_causes,
+        "primary_blame_node": primary_blame["node_id"] if primary_blame else "",
+        "primary_blame_responsibility": primary_blame["responsibility"] if primary_blame else 0.0,
+        "counterfactual_reproduced": reproduced,
+    }
+    append_causal_blame_record(blame_target.parent, blame_record, ledger_path=blame_target)
+    if recurring_blame["is_repeated_signature"]:
+        (bundle_dir / "recurring_blame.json").write_text(
+            json.dumps(recurring_blame, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        top_causes = [r["cause"] for r in recurring_blame["recurring_root_causes"][:3]]
+        cause_hint = ", ".join(top_causes) if top_causes else sanitized_source
+        recommended_actions.append(
+            f"Repeated failure signature {failure_signature} (seen {recurring_blame['repeat_count']}x): "
+            f"prioritize recurring causal driver(s): {cause_hint}."
+        )
 
     elapsed_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
     tokens_saved_est = max(
@@ -741,4 +841,5 @@ def run_failure_immune_reflex(
         recommended_actions=recommended_actions,
         causal_replay=causal_replay_payload,
         ledger_events=[invoked_event, effective_event],
+        recurring_blame=recurring_blame,
     )

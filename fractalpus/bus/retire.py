@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import math
@@ -230,6 +230,468 @@ def _resolve_active_gear(
     return "unknown"
 
 
+_DECISION_EFFECT_KEYS: tuple[str, ...] = (
+    "decision_contract",
+    "decision_effect",
+    "decision_contracts",
+    "decision_effects",
+    "operational_credit",
+    "downstream_consumed",
+    "claimed_state",
+    "decision_state",
+    "operational_state",
+    "decision_effect_state",
+)
+
+
+def _has_nested_unconsumed_veto(src: Mapping[str, Any]) -> bool:
+    if src.get("downstream_consumed") is False:
+        return True
+    for nested_key in ("decision_contract", "decision_effect", "detail"):
+        nested = src.get(nested_key)
+        if isinstance(nested, Mapping) and nested.get("downstream_consumed") is False:
+            return True
+    for list_key in ("decision_contracts", "decision_effects"):
+        items = src.get(list_key)
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, Mapping) and entry.get("downstream_consumed") is False:
+                    return True
+    return False
+
+
+def _evaluate_retire_decision_effect(
+    compatible_sources: Sequence[dict[str, Any]],
+    *,
+    merged_out: bool,
+    rolled_back: bool,
+) -> dict[str, Any]:
+    """Enforce DecisionEffectV1 operational_credit discipline without overwriting vetoes."""
+    has_fields = any(
+        k in src and src[k] is not None
+        for src in compatible_sources
+        for k in _DECISION_EFFECT_KEYS
+    )
+    if not has_fields:
+        return {
+            "decision_effect_enforced": False,
+            "operational_credit": 0.0,
+            "decision_effect_state": "UNVERIFIED_MERGE_ONLY" if merged_out else "UNVERIFIED",
+            "decision_effect_gate_failures": [],
+        }
+    if rolled_back:
+        return {
+            "decision_effect_enforced": True,
+            "operational_credit": 0.0,
+            "decision_effect_state": "ROLLED_BACK",
+            "decision_effect_gate_failures": ["rolled_back"],
+        }
+
+    try:
+        from fractalpus.effective_work import evaluate_decision_effect_gates
+    except Exception:
+        return {
+            "decision_effect_enforced": True,
+            "operational_credit": 0.0,
+            "decision_effect_state": "INVOKED" if merged_out else "AVAILABLE",
+            "decision_effect_gate_failures": ["decision_effect_evaluator_unavailable"],
+        }
+
+    explicit_unconsumed = any(_has_nested_unconsumed_veto(src) for src in compatible_sources)
+    failures: list[str] = []
+    pairs: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] = []
+
+    # Collect producer / default_on vetoes across ALL compatible sources so no overwrite can hide them.
+    all_producers: set[str] = set()
+    has_default_on_false = False
+    for src in compatible_sources:
+        containers: list[Mapping[str, Any]] = [src]
+        for nk in ("decision_contract", "decision_effect", "detail"):
+            if isinstance(src.get(nk), Mapping):
+                containers.append(src[nk])
+        for lk in ("decision_contracts", "decision_effects"):
+            if src.get(lk) is not None and not isinstance(src.get(lk), list):
+                failures.append(f"invalid_{lk}:must_be_list")
+            elif isinstance(src.get(lk), list):
+                for entry in src[lk]:
+                    if not isinstance(entry, Mapping):
+                        failures.append(f"invalid_{lk}:entry_must_be_object")
+                    else:
+                        containers.append(entry)
+        for m in containers:
+            if m.get("default_on") is False:
+                has_default_on_false = True
+            for pk in ("producer_id", "producer", "organ_id", "capability_id"):
+                pv = m.get(pk)
+                if isinstance(pv, str) and pv.strip():
+                    all_producers.add(pv.strip())
+
+        c_raw = src.get("decision_contract")
+        e_raw = src.get("decision_effect")
+        if c_raw is not None and not isinstance(c_raw, dict):
+            failures.append("invalid_decision_contract:must_be_object")
+            c_raw = None
+        if e_raw is not None and not isinstance(e_raw, dict):
+            failures.append("invalid_decision_effect:must_be_object")
+            e_raw = None
+        if c_raw is not None or e_raw is not None:
+            pairs.append((src, c_raw, e_raw))
+
+        c_list = [x for x in (src.get("decision_contracts") or []) if isinstance(x, dict)]
+        e_list = [x for x in (src.get("decision_effects") or []) if isinstance(x, dict)]
+        if c_list or e_list:
+            matched_c: set[int] = set()
+            for e_entry in e_list:
+                e_prod = str(e_entry.get("producer_id") or e_entry.get("organ_id") or "").strip()
+                pair_c: dict[str, Any] | None = None
+                for ci, c_entry in enumerate(c_list):
+                    if ci in matched_c:
+                        continue
+                    c_prod = str(c_entry.get("producer_id") or c_entry.get("organ_id") or "").strip()
+                    if (e_prod and e_prod == c_prod) or (len(c_list) == 1 and len(e_list) == 1):
+                        pair_c = c_entry
+                        matched_c.add(ci)
+                        break
+                pairs.append((src, pair_c, e_entry))
+            for ci, c_entry in enumerate(c_list):
+                if ci not in matched_c:
+                    pairs.append((src, c_entry, None))
+
+        if not (c_raw is not None or e_raw is not None or c_list or e_list) and any(
+            k in src and src[k] is not None for k in _DECISION_EFFECT_KEYS
+        ):
+            pairs.append((src, None, None))
+
+    if has_default_on_false:
+        failures.append("missing_default_on_activation")
+    if len(all_producers) > 1:
+        failures.append("conflicting_producer_id")
+    if explicit_unconsumed:
+        failures.append("downstream_not_consumed")
+
+    eval_states: list[str] = []
+    all_credited = bool(pairs) and not failures
+    for src, c_item, e_item in pairs:
+        gate_res = evaluate_decision_effect_gates(src, contract=c_item, effect=e_item)
+        failures.extend(str(f) for f in (gate_res.get("gate_failures") or []))
+        eff_state = str(gate_res.get("effective_state") or "AVAILABLE")
+        eval_states.append(eff_state)
+        if float(gate_res.get("operational_credit") or 0.0) <= 0.0:
+            all_credited = False
+
+    dedup_failures = list(dict.fromkeys(failures))
+    if explicit_unconsumed or not all_credited or dedup_failures:
+        fallback_state = next(
+            (s for s in eval_states if s not in {"CONSUMED", "EFFECTIVE"}),
+            "INVOKED" if merged_out else "AVAILABLE",
+        )
+        return {
+            "decision_effect_enforced": True,
+            "operational_credit": 0.0,
+            "decision_effect_state": fallback_state,
+            "decision_effect_gate_failures": dedup_failures,
+        }
+
+    return {
+        "decision_effect_enforced": True,
+        "operational_credit": 1.0,
+        "decision_effect_state": "EFFECTIVE",
+        "decision_effect_gate_failures": [],
+    }
+
+
+def _extract_predicted_defect_prob(sources: Sequence[dict[str, Any]]) -> float | None:
+    for src in sources:
+        for key in ("predicted_defect_prob", "failure_probability", "predicted_prob"):
+            raw = src.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+                if math.isfinite(val) and 0.0 <= val <= 1.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _attribute_and_record_causal_blame_on_retire(
+    *,
+    target_ops: pathlib.Path,
+    shift_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run CausalSCM blame attribution on retired outcomes and feed Brier calibration."""
+    if not target_ops.exists() or not shift_records:
+        return {"blame_records_emitted": 0, "brier_outcomes_emitted": 0, "blame_ids": []}
+
+    from fractalpus.calibration.brier_tracker import record_causal_blame_outcome
+    from fractalpus.causal_replay import (
+        append_causal_blame_record,
+        build_retire_causal_blame_record,
+    )
+
+    blame_emitted = 0
+    brier_emitted = 0
+    blame_ids: list[str] = []
+    outcomes_path = target_ops / "calibration_outcomes.jsonl"
+
+    for rec in shift_records:
+        is_verified = rec.get("outcome_verified") is True
+        is_rolled_back = rec.get("rolled_back") is True
+        if not is_verified and not is_rolled_back:
+            continue
+        blame_rec = build_retire_causal_blame_record(
+            conversation_id=str(rec.get("conversation_id") or ""),
+            wave_id=str(rec.get("wave_id") or ""),
+            role=str(rec.get("role") or "coordinator"),
+            level=str(rec.get("level") or "L2"),
+            model=str(rec.get("model") or ""),
+            active_gear=str(rec.get("active_gear") or "unknown"),
+            pr_number=rec.get("pr_number"),
+            candidate_sha=str(rec.get("candidate_sha") or ""),
+            outcome_verified=is_verified,
+            retirement_only=not is_verified,
+            verified_pass=bool(rec.get("passed", False)),
+            rolled_back=is_rolled_back,
+            merged=bool(rec.get("merged", False)),
+            ci_passed=rec.get("ci_passed") if rec.get("ci_evaluated") else None,
+            first_pass_ci=rec.get("first_pass_ci") if rec.get("ci_evaluated") else None,
+            independent_verifier_passed=(
+                rec.get("independent_verifier_passed") if rec.get("verifier_evaluated") else None
+            ),
+            verifier_verdict=str(rec.get("verifier_verdict") or ""),
+            operational_credit=float(rec.get("operational_credit") or 0.0),
+            decision_effect_state=str(rec.get("decision_effect_state") or ""),
+            decision_effect_enforced=bool(rec.get("decision_effect_enforced", False)),
+            predicted_prob=rec.get("predicted_prob"),
+            failure_source="retire",
+        )
+        append_causal_blame_record(target_ops, blame_rec)
+        blame_emitted += 1
+        blame_ids.append(blame_rec["blame_id"])
+        rec["blame_id"] = blame_rec["blame_id"]
+        rec["primary_blame_node"] = blame_rec["primary_blame_node"]
+        rec["primary_blame_responsibility"] = blame_rec["primary_blame_responsibility"]
+        rec["failure_signature"] = blame_rec["failure_signature"]
+        try:
+            if record_causal_blame_outcome(blame_rec, outcomes_path=outcomes_path) is not None:
+                brier_emitted += 1
+        except Exception as exc:
+            _log_degraded_hook("brier_tracker", exc, ops_dir=target_ops)
+
+    return {
+        "blame_records_emitted": blame_emitted,
+        "brier_outcomes_emitted": brier_emitted,
+        "blame_ids": blame_ids,
+    }
+
+
+def _transfer_integration_backlog_custody_on_retire(
+    *,
+    target_ops: pathlib.Path,
+    retired_cids: list[str],
+    cards_by_cid: dict[str, dict[str, Any]],
+    ctx: dict[str, Any],
+    successor_owner: str = "org",
+) -> dict[str, Any]:
+    """Transactionally transfer open backlog items from retiring workers without drops."""
+    from fractalpus.effective_work import (
+        INTEGRATION_BACKLOG_FILENAME,
+        INTEGRATION_BACKLOG_SCHEMA_VERSION,
+        STATUS_INTEGRATION_GAP,
+        STATUS_UNREALIZED_POTENTIAL,
+        _atomic_write_json,
+        _backlog_lock,
+        _read_backlog_strict,
+    )
+
+    backlog_path = target_ops / INTEGRATION_BACKLOG_FILENAME
+    staged_items: list[tuple[str, dict[str, Any]]] = []
+    for cid in retired_cids:
+        card = cards_by_cid.get(cid, {})
+        for key in ("staged_backlog_items", "integration_backlog_items", "unrealized_potential_items"):
+            raw_list = card.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if isinstance(item, dict):
+                        staged_items.append((cid, item))
+    for key in ("staged_backlog_items", "integration_backlog_items", "unrealized_potential_items"):
+        raw_list = ctx.get(key)
+        if isinstance(raw_list, list):
+            fallback_cid = retired_cids[0] if retired_cids else "unknown"
+            for item in raw_list:
+                if isinstance(item, dict):
+                    staged_items.append((fallback_cid, item))
+
+    if not backlog_path.is_file() and not staged_items:
+        return {
+            "ok": True,
+            "transferred_count": 0,
+            "transferred_item_ids": [],
+            "preserved_open_count": 0,
+            "skipped": "no_backlog",
+        }
+
+    departing_tokens: set[str] = set()
+    for cid in retired_cids:
+        c = cid.strip()
+        if not c:
+            continue
+        departing_tokens.update({c.lower(), f"worker:{c}".lower()})
+        card = cards_by_cid.get(cid, {})
+        slot_val = str(card.get("slot") or ctx.get("slot") or "").strip()
+        if slot_val:
+            departing_tokens.update(
+                {slot_val.lower(), f"worker:{slot_val}".lower(), f"slot:{slot_val}".lower()}
+            )
+        for owner_key in ("owner", "worker_id"):
+            ov = str(card.get(owner_key) or "").strip()
+            if ov and ov.lower() != "org":
+                departing_tokens.add(ov.lower())
+    for owner_key in ("owner", "worker_id"):
+        ov = str(ctx.get(owner_key) or "").strip()
+        if ov and ov.lower() != "org":
+            departing_tokens.add(ov.lower())
+
+    requested_successor = str(
+        ctx.get("successor_owner") or ctx.get("transfer_owner_to") or successor_owner or "org"
+    ).strip() or "org"
+    new_owner = "org" if requested_successor.lower() in departing_tokens else requested_successor
+    now = _utc_now_iso()
+    target_ops.mkdir(parents=True, exist_ok=True)
+    transferred_ids: list[str] = []
+
+    with _backlog_lock(backlog_path):
+        data = _read_backlog_strict(backlog_path)
+        raw_entries = data.get("entries") or {}
+        if not isinstance(raw_entries, dict):
+            raise ValueError(f"Invalid backlog entries container at {backlog_path}")
+        store: dict[str, dict[str, Any]] = {}
+        for k, v in raw_entries.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                raise ValueError(f"Malformed integration backlog entry {k!r} at {backlog_path}")
+            store[k] = dict(v)
+        before_open_ids = {
+            k for k, v in store.items() if str(v.get("status") or "open").strip().lower() not in {"resolved", "closed", "done"}
+        }
+        changed = False
+
+        for item_id, entry in store.items():
+            status_norm = str(entry.get("status") or "open").strip().lower()
+            if status_norm in {"resolved", "closed", "done"}:
+                continue
+            cur_owner = str(entry.get("owner") or "").strip()
+            if cur_owner.lower() in departing_tokens:
+                prev_owners = [
+                    str(x) for x in (entry.get("previous_owners") or []) if isinstance(x, str) and x.strip()
+                ]
+                if cur_owner and cur_owner != new_owner and cur_owner not in prev_owners:
+                    prev_owners.append(cur_owner)
+                sources = [
+                    str(x) for x in (entry.get("sources") or []) if isinstance(x, str) and x.strip()
+                ]
+                if "worker_retire_custody_transfer" not in sources:
+                    sources.append("worker_retire_custody_transfer")
+                entry["owner"] = new_owner
+                entry["owner_scope"] = "org"
+                entry["previous_owners"] = prev_owners
+                entry["operational_credit"] = 0.0
+                entry["compost_eligible"] = False
+                entry["sources"] = sources
+                entry["last_seen_utc"] = now
+                entry["transferred_at_utc"] = now
+                entry["custody_transfer_count"] = int(entry.get("custody_transfer_count") or 0) + 1
+                transferred_ids.append(item_id)
+                changed = True
+
+        for src_cid, raw in staged_items:
+            item_id = str(raw.get("item_id") or raw.get("organ_id") or raw.get("id") or "").strip()
+            if not item_id:
+                continue
+            prev = store.get(item_id)
+            if prev is not None:
+                prev_status = str(prev.get("status") or "open").strip().lower()
+                if prev_status in {"resolved", "closed", "done"}:
+                    continue
+                prev_owner = str(prev.get("owner") or "").strip()
+                if prev_owner and prev_owner.lower() != "org" and prev_owner.lower() not in departing_tokens:
+                    # Do not steal custody from another active worker.
+                    continue
+                prev_base = dict(prev)
+            else:
+                prev_base = {}
+            prev_owners = [
+                str(x) for x in (prev_base.get("previous_owners") or []) if isinstance(x, str) and x.strip()
+            ]
+            departing_label = f"worker:{src_cid}"
+            if departing_label != new_owner and departing_label not in prev_owners:
+                prev_owners.append(departing_label)
+            sources = [str(x) for x in (prev_base.get("sources") or []) if isinstance(x, str) and x.strip()]
+            if "worker_retire_custody_transfer" not in sources:
+                sources.append("worker_retire_custody_transfer")
+            store[item_id] = {
+                **prev_base,
+                "item_id": item_id,
+                "organ_id": str(raw.get("organ_id") or prev_base.get("organ_id") or item_id),
+                "kind": str(raw.get("kind") or prev_base.get("kind") or "organ"),
+                "rel_path": str(raw.get("rel_path") or prev_base.get("rel_path") or ""),
+                "classification": str(raw.get("classification") or prev_base.get("classification") or STATUS_UNREALIZED_POTENTIAL),
+                "gap_type": str(raw.get("gap_type") or prev_base.get("gap_type") or STATUS_INTEGRATION_GAP),
+                "status": "open",
+                "owner": new_owner,
+                "owner_scope": "org",
+                "previous_owners": prev_owners,
+                "operational_credit": 0.0,
+                "compost_eligible": False,
+                "recommended_action": str(raw.get("recommended_action") or prev_base.get("recommended_action") or "diagnose_and_integrate"),
+                "diagnostic_checks": [
+                    str(c) for c in (raw.get("diagnostic_checks") or prev_base.get("diagnostic_checks") or ["check_trigger", "check_discovery", "check_consumer"])
+                    if isinstance(c, str) and c.strip()
+                ],
+                "reason": str(raw.get("reason") or prev_base.get("reason") or ""),
+                "depends_on": [
+                    str(d) for d in (raw.get("depends_on") or prev_base.get("depends_on") or [])
+                    if isinstance(d, str) and d.strip()
+                ],
+                "sources": sources,
+                "first_seen_utc": str(prev_base.get("first_seen_utc") or now),
+                "last_seen_utc": now,
+                "transferred_at_utc": now,
+            }
+            if item_id not in transferred_ids:
+                transferred_ids.append(item_id)
+            changed = True
+
+        after_open_ids = {
+            k for k, v in store.items() if str(v.get("status") or "open").strip().lower() not in {"resolved", "closed", "done"}
+        }
+        dropped = before_open_ids - after_open_ids
+        if dropped:
+            raise RuntimeError(f"Backlog custody transfer would drop open item(s): {sorted(dropped)}")
+
+        if changed:
+            payload: dict[str, Any] = {
+                **data,
+                "schema_version": data.get("schema_version") or INTEGRATION_BACKLOG_SCHEMA_VERSION,
+                "owner_scope": "org",
+                "updated_at_utc": now,
+                "entry_count": len(store),
+                "open_count": len(after_open_ids),
+                "entries": store,
+            }
+            _atomic_write_json(backlog_path, payload)
+
+    return {
+        "ok": True,
+        "path": str(backlog_path),
+        "transferred_count": len(transferred_ids),
+        "transferred_item_ids": transferred_ids,
+        "preserved_open_count": len(after_open_ids),
+        "total_entry_count": len(store),
+        "successor_owner": new_owner,
+    }
+
+
 def _extract_verified_outcome_evidence(
     card: dict[str, Any],
     ctx: dict[str, Any],
@@ -359,6 +821,10 @@ def _extract_verified_outcome_evidence(
             "verified_pass": False,
             "reward_scalar": 0.0,
             "verified_non_pr_outcome": False,
+            "operational_credit": 0.0,
+            "decision_effect_state": "UNVERIFIED",
+            "decision_effect_enforced": False,
+            "decision_effect_gate_failures": [],
         }
 
     ci_passed = _verified_flag("ci_passed")
@@ -423,6 +889,13 @@ def _extract_verified_outcome_evidence(
             "verified_pass": False,
             "reward_scalar": 0.0,
             "verified_non_pr_outcome": False,
+            "operational_credit": 0.0,
+            "decision_effect_state": "UNVERIFIED",
+            "decision_effect_enforced": False,
+            "decision_effect_gate_failures": [],
+            "ci_evaluated": False,
+            "verifier_evaluated": False,
+            "predicted_prob": _extract_predicted_defect_prob(compatible_sources),
         }
 
     merged_out = bool(merged is True)
@@ -437,11 +910,17 @@ def _extract_verified_outcome_evidence(
     # A retry may merge after first-pass CI failure. An explicit verifier
     # rejection still defeats both merge and non-PR credit.
     non_pr_success = verified_non_pr_outcome and iv_out and ci_passed is not False
+    decision_info = _evaluate_retire_decision_effect(
+        compatible_sources,
+        merged_out=merged_out,
+        rolled_back=effective_rolled_back,
+    )
     verified_success = (
         not effective_rolled_back
         and independent_verifier_passed is not False
         and _verified_flag("verified_pass") is not False
         and (merged_out or non_pr_success)
+        and (not decision_info["decision_effect_enforced"] or decision_info["operational_credit"] > 0.0)
     )
     return {
         "outcome_verified": True,
@@ -458,6 +937,13 @@ def _extract_verified_outcome_evidence(
         "verified_pass": verified_success,
         "reward_scalar": 1.0 if verified_success else 0.0,
         "verified_non_pr_outcome": verified_non_pr_outcome,
+        "operational_credit": decision_info["operational_credit"],
+        "decision_effect_state": decision_info["decision_effect_state"],
+        "decision_effect_enforced": decision_info["decision_effect_enforced"],
+        "decision_effect_gate_failures": decision_info["decision_effect_gate_failures"],
+        "ci_evaluated": (ci_passed is not None or explicit_first_pass_ci is not None),
+        "verifier_evaluated": (independent_verifier_passed is not None or bool(verifier_verdict)),
+        "predicted_prob": _extract_predicted_defect_prob(compatible_sources),
     }
 
 
@@ -516,13 +1002,17 @@ def _update_thompson_bandit_on_retire(
         complexity_bucket = normalize_complexity_bucket(
             rec.get("complexity_bucket") or rec.get("risk_tier") or gear
         )
+        causal_ok = not (
+            rec.get("decision_effect_enforced") is True
+            and float(rec.get("operational_credit") or 0.0) <= 0.0
+        )
         obs = BanditObservation(
             gear=gear,
             level=str(rec.get("level") or "L2"),
             role=str(rec.get("role") or "coordinator"),
             complexity_bucket=complexity_bucket,
             repo_stack=repo_stack,
-            pass_at_1=bool(rec.get("passed", False)) and not rec.get("rolled_back"),
+            pass_at_1=bool(rec.get("passed", False)) and not rec.get("rolled_back") and causal_ok,
             cost_usd=measured_cost(rec),
             latency_s=rec.get("latency_s"),
             source="retire_hook",
@@ -613,10 +1103,15 @@ def _update_pareto_bandit_on_retire(
         try:
             if rec.get("rolled_back") is True:
                 direct_reward = 0.0
+            elif (
+                rec.get("decision_effect_enforced") is True
+                and float(rec.get("operational_credit") or 0.0) <= 0.0
+            ):
+                direct_reward = 0.0
             elif rec.get("reward_scalar") is not None and not isinstance(rec.get("reward_scalar"), bool):
                 direct_reward = float(rec.get("reward_scalar"))
             else:
-                direct_reward = 1.0 if bool(rec.get("passed", False) or rec.get("merged", False)) else 0.0
+                direct_reward = 1.0 if bool(rec.get("passed", False)) else 0.0
             if not math.isfinite(direct_reward):
                 continue
             raw_usd = rec.get("actual_usd")
@@ -1020,6 +1515,9 @@ def _run_post_retire_hooks(
         "role_outcomes_emitted": 0,
         "thompson_updates": 0,
         "pareto_bandit_updates": 0,
+        "causal_blame_records_emitted": 0,
+        "brier_outcomes_emitted": 0,
+        "backlog_transferred_count": 0,
         "cage_cal_entries": 0,
         "auto_evolve_ran": False,
         "speciation_ran": False,
@@ -1047,6 +1545,7 @@ def _run_post_retire_hooks(
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
     shift_records: list[dict[str, Any]] = []
+    cards_by_cid: dict[str, dict[str, Any]] = {}
     prior_costs: dict[str, float] = {}
     if cids and (actual_usd_arg is None or len(cids) > 1):
         try:
@@ -1063,6 +1562,7 @@ def _run_post_retire_hooks(
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
+            cards_by_cid[cid] = card if isinstance(card, dict) else {}
             res_id = str(card.get("budget_reservation_id") or "").strip()
             if not res_id and len(cids) == 1 and explicit_res_id:
                 res_id = explicit_res_id
@@ -1189,6 +1689,16 @@ def _run_post_retire_hooks(
                     "rolled_back": evidence["rolled_back"],
                     "outcome_verified": evidence["outcome_verified"],
                     "reward_scalar": evidence["reward_scalar"],
+                    "operational_credit": evidence["operational_credit"],
+                    "decision_effect_state": evidence["decision_effect_state"],
+                    "decision_effect_enforced": evidence["decision_effect_enforced"],
+                    "ci_passed": evidence["ci_passed"],
+                    "first_pass_ci": evidence["first_pass_ci"],
+                    "ci_evaluated": evidence.get("ci_evaluated", False),
+                    "merged": evidence["merged"],
+                    "independent_verifier_passed": evidence["independent_verifier_passed"],
+                    "verifier_evaluated": evidence.get("verifier_evaluated", False),
+                    "predicted_prob": evidence.get("predicted_prob"),
                     "wave_id": resolved_wave_id,
                     "actual_usd": usd_val,
                     "latency_s": latency_s,
@@ -1235,6 +1745,16 @@ def _run_post_retire_hooks(
 
     if target_ops.exists() and shift_records:
         try:
+            blame_report = _attribute_and_record_causal_blame_on_retire(
+                target_ops=target_ops,
+                shift_records=shift_records,
+            )
+            result["causal_blame"] = blame_report
+            result["causal_blame_records_emitted"] = blame_report["blame_records_emitted"]
+            result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
+        except Exception as exc:
+            _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
+        try:
             result["thompson_updates"] = _update_thompson_bandit_on_retire(
                 target_ops=target_ops,
                 repo_root=repo_root,
@@ -1257,6 +1777,21 @@ def _run_post_retire_hooks(
         )
         result["auto_evolve_ran"] = auto_evolve_ran
         result["speciation_ran"] = speciation_ran
+
+    if target_ops.exists() and cids:
+        try:
+            custody_res = _transfer_integration_backlog_custody_on_retire(
+                target_ops=target_ops,
+                retired_cids=cids,
+                cards_by_cid=cards_by_cid,
+                ctx=ctx,
+            )
+            result["backlog_custody_transfer"] = custody_res
+            result["backlog_transferred_count"] = int(custody_res.get("transferred_count") or 0)
+        except Exception as exc:
+            result["ok"] = False
+            result["backlog_custody_transfer"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            _log_degraded_hook("integration_backlog_custody", exc, ops_dir=target_ops)
 
     if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and cids:
         try:
@@ -1517,6 +2052,31 @@ def _order_batch_cids_bottom_up(
     for cid in ordered_input:
         _visit(cid)
     return result
+
+
+def _extract_confirmed_retired_cids(requested_cid: str, res: Any) -> list[str]:
+    """Extract only confirmed-retired root and descendant CIDs from a retire tree result."""
+    confirmed: list[str] = []
+    root_ok, _ = _is_root_retired(requested_cid, res)
+    if root_ok:
+        r_cid = str((res.get("retired") if isinstance(res, dict) else None) or requested_cid).strip()
+        if r_cid and r_cid not in confirmed:
+            confirmed.append(r_cid)
+    if isinstance(res, dict):
+        for key in ("retired_descendants", "descendants"):
+            raw = res.get(key)
+            if not isinstance(raw, list):
+                continue
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    c = item.strip()
+                    if c not in confirmed:
+                        confirmed.append(c)
+                elif isinstance(item, dict) and item.get("ok") is not False and not item.get("skipped"):
+                    c = str(item.get("conversation_id") or item.get("retired") or item.get("cid") or "").strip()
+                    if c and c not in confirmed:
+                        confirmed.append(c)
+    return confirmed
 
 
 def execute_batch_retire(
@@ -2229,11 +2789,12 @@ def cmd_retire(args: argparse.Namespace) -> int:
             if ob._is_budget_or_leakage_error(exc):
                 raise
             print(f"[stigmergic-bridge] warn: post_retire_settle failed ({exc})", file=sys.stderr, flush=True)
-    _run_post_retire_hooks(
+    confirmed_cids = _extract_confirmed_retired_cids(cid_arg, result)
+    post_retire_res = _run_post_retire_hooks(
         repo_root=resolved_repo,
         ops_dir=retire_ops_dir,
         wave_id=wave_id_arg,
-        retired_cids=[cid_arg],
+        retired_cids=confirmed_cids,
         slot=slot_arg,
         dry_run=dry_run_flag,
         context={
@@ -2246,6 +2807,8 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
         },
     )
+    if isinstance(result, dict):
+        result["post_retire"] = post_retire_res
     if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
         try:
             ob._best_effort_reap_orphans(
@@ -2256,7 +2819,12 @@ def cmd_retire(args: argparse.Namespace) -> int:
         except Exception as exc:
             _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
     print(json.dumps(result), flush=True)
-    return 1 if result.get("descendant_errors") else 0
+    custody_failed = (
+        isinstance(post_retire_res, dict)
+        and isinstance(post_retire_res.get("backlog_custody_transfer"), dict)
+        and post_retire_res["backlog_custody_transfer"].get("ok") is False
+    )
+    return 1 if (result.get("descendant_errors") or custody_failed) else 0
 
 
 def cmd_close_wave(args: argparse.Namespace) -> int:

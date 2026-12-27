@@ -1302,7 +1302,18 @@ _LEDGER_STATES = (
 )
 PROVENANCE_LIVE: str = "live_execution"
 PROVENANCE_SYNTHETIC: str = "synthetic_test"
+PROVENANCE_UNKNOWN: str = "unknown"
 VALID_PROVENANCES: frozenset[str] = frozenset({PROVENANCE_LIVE, PROVENANCE_SYNTHETIC})
+_NON_LIVE_FLAGS: tuple[str, ...] = ("dry_run", "fixture", "synthetic_test")
+_NON_LIVE_SOURCES: frozenset[str] = frozenset({
+    PROVENANCE_SYNTHETIC,
+    PROVENANCE_UNKNOWN,
+    "dry_run",
+    "fixture",
+    "test",
+    "mock",
+    "stub",
+})
 _LEDGER_TAIL_BYTES = 262_144  # 256 KB tail-bounded read for <50ms lookup
 _LEDGER_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
@@ -1365,33 +1376,44 @@ def _normalize_provenance_and_metadata(
     detail: Mapping[str, Any] | None = None,
     details: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
+    promote_legacy_dict_to_live: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Normalize provenance into a canonical string and fold structured fields into metadata.
+    """Normalize provenance into a canonical string without promoting non-live inputs.
 
-    Ensures all new ledger rows emit canonical string provenance (``"live_execution"``
-    or ``"synthetic_test"``) while preserving any structured metadata passed via legacy
-    dict ``provenance`` or explicit ``detail`` / ``details`` / ``metadata`` mappings.
+    Preserves non-live provenance values (``"synthetic_test"``, ``"dry_run"``,
+    ``"fixture"``, ``"unknown"``) and non-live flags in mappings so synthetic/test
+    rows never masquerade as ``"live_execution"``. Structured fields from legacy
+    dict ``provenance`` or explicit ``detail`` / ``details`` / ``metadata`` are
+    folded into the returned metadata dict.
     """
     merged: dict[str, Any] = {}
-    canonical_prov = PROVENANCE_LIVE
+    canonical_prov = PROVENANCE_UNKNOWN
 
     if isinstance(provenance, Mapping):
         merged.update(dict(provenance))
         raw_source = provenance.get("source")
-        if isinstance(raw_source, str) and raw_source.strip() in VALID_PROVENANCES:
-            canonical_prov = raw_source.strip()
-        elif provenance.get("synthetic_test") is True:
-            canonical_prov = PROVENANCE_SYNTHETIC
+        if isinstance(raw_source, str) and raw_source.strip():
+            cleaned_src = raw_source.strip()
+            if cleaned_src in VALID_PROVENANCES or cleaned_src.lower() in _NON_LIVE_SOURCES:
+                canonical_prov = cleaned_src
+            elif promote_legacy_dict_to_live:
+                canonical_prov = PROVENANCE_LIVE
+        elif promote_legacy_dict_to_live and provenance:
+            canonical_prov = PROVENANCE_LIVE
     elif isinstance(provenance, str):
         cleaned = provenance.strip()
-        if cleaned in VALID_PROVENANCES:
+        if cleaned:
             canonical_prov = cleaned
-        elif cleaned:
-            merged.setdefault("raw_provenance", cleaned)
 
     for mapping in (metadata, details, detail):
         if isinstance(mapping, Mapping):
             merged.update(dict(mapping))
+
+    for flag in _NON_LIVE_FLAGS:
+        if merged.get(flag):
+            if canonical_prov == PROVENANCE_LIVE or canonical_prov == PROVENANCE_UNKNOWN:
+                canonical_prov = flag
+            break
 
     return canonical_prov, merged
 
@@ -1408,6 +1430,7 @@ def normalize_ledger_record(record: Mapping[str, Any]) -> dict[str, Any]:
         detail=raw_detail,
         details=raw_details,
         metadata=raw_metadata,
+        promote_legacy_dict_to_live=False,
     )
     out["provenance"] = canonical_prov
     if merged_meta or "detail" in out or "metadata" in out:
@@ -1604,6 +1627,7 @@ def record_capability_event(
         detail=detail,
         details=details,
         metadata=metadata,
+        promote_legacy_dict_to_live=True,
     )
     event_id = f"evt_{uuid.uuid4().hex[:16]}"
     record: dict[str, Any] = {

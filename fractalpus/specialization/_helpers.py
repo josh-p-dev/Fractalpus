@@ -257,7 +257,7 @@ def _local_fit_score(
     score = _clamp(fit, 0.0, 1.0)
     _emit_specialization_capability_receipt(
         "organ:specialization_selector",
-        effective=score > 0.0,
+        effective=False,
         detail={
             "organ": "specialization_selector",
             "action": "_local_fit_score",

@@ -265,7 +265,12 @@ def summarize_native_ledger(
             effective += 1
             bucket["effective"] += 1
             try:
-                saved = float(detail.get("saved_ms", metadata.get("saved_ms", 0.0)))
+                saved = float(
+                    detail.get(
+                        "saved_ms",
+                        metadata.get("saved_ms", legacy_provenance.get("saved_ms", 0.0)),
+                    )
+                )
             except (TypeError, ValueError):
                 saved = 0.0
             total_saved_ms += saved

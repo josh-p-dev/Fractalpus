@@ -2493,25 +2493,33 @@ def _dispatch_optional_consent_and_memory(
             mod = existing
             _CONSENT_AND_MEMORY_MOD = mod
         else:
-            mod_path = Path(__file__).resolve().parent / "session_start_consent_and_memory.py"
-            if not mod_path.is_file():
-                return ""
             try:
-                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
-                if spec is None or spec.loader is None:
-                    return ""
-                loaded = importlib.util.module_from_spec(spec)
-                sys.modules[mod_name] = loaded
-                try:
-                    spec.loader.exec_module(loaded)
-                except Exception:
-                    sys.modules.pop(mod_name, None)
-                    raise
-                mod = loaded
+                from hooks import session_start_consent_and_memory as _scm_pkg_mod
+
+                mod = _scm_pkg_mod
                 _CONSENT_AND_MEMORY_MOD = mod
-            except Exception as exc:  # noqa: BLE001
-                _record_degraded_organ("session_start_consent_and_memory", exc, context="module_load", ops_dir=ops_dir)
-                return ""
+            except ImportError:
+                mod = None
+            if mod is None:
+                mod_path = Path(__file__).resolve().parent / "session_start_consent_and_memory.py"
+                if not mod_path.is_file():
+                    return ""
+                try:
+                    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                    if spec is None or spec.loader is None:
+                        return ""
+                    loaded = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = loaded
+                    try:
+                        spec.loader.exec_module(loaded)
+                    except Exception:
+                        sys.modules.pop(mod_name, None)
+                        raise
+                    mod = loaded
+                    _CONSENT_AND_MEMORY_MOD = mod
+                except Exception as exc:  # noqa: BLE001
+                    _record_degraded_organ("session_start_consent_and_memory", exc, context="module_load", ops_dir=ops_dir)
+                    return ""
     runner = getattr(mod, "run_session_start_hook", None)
     if not callable(runner):
         return ""

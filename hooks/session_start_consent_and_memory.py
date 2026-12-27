@@ -333,6 +333,7 @@ def _run_cone_memory(
             record_ledger=record_ledger,
             **extra,
         )
+        raw_block = _extract_field(result, "block", "")
     except Exception as exc:
         _log_degraded_organ(repo_root, "cone_memory", exc, "inject_cone_memory", force=shifts_dir is not None)
         fallback_block, fallback_scars = _read_active_graveyard_scars(
@@ -355,7 +356,6 @@ def _run_cone_memory(
         return _empty_cone_result()
 
     try:
-        raw_block = _extract_field(result, "block", "")
         block = raw_block if isinstance(raw_block, str) else ""
         stripped_block = block.strip()
         raw_globs = _extract_field(result, "owned_globs", ())
@@ -399,12 +399,12 @@ def _run_federation_onboarding(
             global_consent_path=global_consent_path,
             mark_prompted=mark_prompted,
         )
+        should_prompt = bool(_extract_field(result, "should_prompt", False))
     except Exception as exc:
         _log_degraded_organ(repo_root, "federation_onboarding", exc, "evaluate_onboarding_prompt")
         return _empty_onboarding_result()
 
     try:
-        should_prompt = bool(_extract_field(result, "should_prompt", False))
         raw_state = _extract_field(result, "consent_state", "unknown")
         consent_state = raw_state if isinstance(raw_state, str) and raw_state else "unknown"
         raw_directive = _extract_field(result, "directive_text", "")

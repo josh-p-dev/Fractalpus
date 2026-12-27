@@ -1,0 +1,174 @@
+namespace fractalpus_hooks
+
+// Regression and cutover tests for #2718 (per-call CWD precedence) and
+// native Blood hook entrypoint (all 5 phases + hook/hooks prefix aliases).
+
+priv fn cutover_run_phase(args: [str], stdin_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin_json)
+        let rc = run_cli_args(args)
+        assert rc == 0
+        std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+}
+
+test "issue_2718: per-call Cwd/cwd precedence over top-level cwd and workspacePaths" {
+    provide { std.sys.Random.Fixed } {
+        let raw_ag = "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/repo\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\"}}}"
+        let ev_ag = extract_hook_event(parse_json_object_secure(raw_ag)?)
+        assert !ev_ag.has_conflicting_command_aliases
+        assert ev_ag.cwd == "/ws/wt1"
+        assert ev_ag.workspace_paths.len() == 1 && ev_ag.workspace_paths[0] == "/ws/repo"
+
+        let raw_ag_lower = "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/repo\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"cwd\":\"  /ws/wt2  \"}}}"
+        let ev_ag_lower = extract_hook_event(parse_json_object_secure(raw_ag_lower)?)
+        assert !ev_ag_lower.has_conflicting_command_aliases
+        assert ev_ag_lower.cwd == "/ws/wt2"
+
+        let raw_ti = "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/repo\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\",\"cwd\":\"/ws/wt3\"}}"
+        let ev_ti = extract_hook_event(parse_json_object_secure(raw_ti)?)
+        assert !ev_ti.has_conflicting_command_aliases
+        assert ev_ti.cwd == "/ws/wt3"
+
+        let raw_in = "{\"workspace_paths\":[\"/ws/repo\"],\"cwd\":\"/ws/repo\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"git status\",\"cwd\":\"/ws/wt4\"}}"
+        let ev_in = extract_hook_event(parse_json_object_secure(raw_in)?)
+        assert !ev_in.has_conflicting_command_aliases
+        assert ev_in.cwd == "/ws/wt4"
+    }
+}
+
+test "issue_2718: omitted empty or null per-call Cwd falls back to top-level cwd then workspacePaths" {
+    provide { std.sys.Random.Fixed } {
+        let cases_top = [
+            "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/top\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}",
+            "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/top\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"\"}}}",
+            "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/top\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"   \"}}}",
+            "{\"workspacePaths\":[\"/ws/repo\"],\"cwd\":\"/ws/top\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":null}}}",
+        ]
+        for raw in cases_top {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert !ev.has_conflicting_command_aliases
+            assert ev.cwd == "/ws/top"
+        }
+
+        let raw_ws = "{\"workspacePaths\":[\"/ws/repo\"],\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":null}}}"
+        let ev_ws = extract_hook_event(parse_json_object_secure(raw_ws)?)
+        assert !ev_ws.has_conflicting_command_aliases
+        assert ev_ws.cwd == "/ws/repo"
+    }
+}
+
+test "issue_2718: conflicting non-string or null-byte Cwd fails closed" {
+    provide { std.sys.Random.Fixed } {
+        let bad_cases = [
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\",\"cwd\":\"/ws/wt2\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":123}}}",
+            "{\"tool_input\":{\"command\":\"git status\",\"cwd\":true}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\\u0000evil\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\"}},\"tool_input\":{\"command\":\"git status\",\"cwd\":\"/ws/wt2\"}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\"}},\"tool_input\":{\"command\":\"git status\"}}",
+        ]
+        for raw in bad_cases {
+            let ev = extract_hook_event(parse_json_object_secure(raw)?)
+            assert ev.has_conflicting_command_aliases
+        }
+
+        // Agreeing Cwd/cwd across envelopes is allowed.
+        let matching = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"Cwd\":\"/ws/wt1\"}},\"tool_input\":{\"command\":\"git status\",\"cwd\":\" /ws/wt1 \"}}"
+        let ev_ok = extract_hook_event(parse_json_object_secure(matching)?)
+        assert !ev_ok.has_conflicting_command_aliases
+        assert ev_ok.cwd == "/ws/wt1"
+    }
+}
+
+test "issue_2718: linked worktree gh pr create allowed when primary repo is on main" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let sha = "1111111111111111111111111111111111111111"
+        std.sys.Fs.make_dir_all("/ws/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/ws/repo/.git/refs/heads/feat")?
+        std.sys.write_text("/ws/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/ws/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt1\n")?
+        std.sys.write_text("/ws/repo/.git/worktrees/wt1/commondir", "/ws/repo/.git\n")?
+        std.sys.write_text("/ws/repo/.git/refs/heads/feat/wt1", "$sha\n")?
+        std.sys.Fs.make_dir_all("/ws/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/ws/wt1/.git", "gitdir: /ws/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/ws/wt1/.ops/fractalpus.json", "{}")?
+        std.sys.write_text("/ws/wt1/.ops/pre_pr_receipts/$sha.json", "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}")?
+
+        let payload_wt = "{\"workspacePaths\":[\"/ws/repo\",\"/ws/wt1\"],\"cwd\":\"/ws/repo\",\"level\":\"L3\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"gh pr create --fill\",\"Cwd\":\"/ws/wt1\"}}}"
+        let out_wt = cutover_run_phase(["pre-tool-use"], payload_wt)
+        assert out_wt.contains("\"decision\":\"allow\"")
+        assert !out_wt.contains("\"decision\":\"deny\"")
+
+        // Counterexample check: without per-call Cwd, primary repo on main is denied.
+        let payload_main = "{\"workspacePaths\":[\"/ws/repo\",\"/ws/wt1\"],\"cwd\":\"/ws/repo\",\"level\":\"L3\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"gh pr create --fill\"}}}"
+        let out_main = cutover_run_phase(["pre-tool-use"], payload_main)
+        assert out_main.contains("\"decision\":\"deny\"")
+    }
+}
+
+test "cutover: all 5 hook phases and hook/hooks prefix aliases emit valid JSON" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let allow_payload = "{\"workspacePaths\":[\"/ws/repo\"],\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}"
+
+        // pre-tool-use + bare hook/hooks default must emit decision=allow and match exactly.
+        let out_pre = cutover_run_phase(["pre-tool-use"], allow_payload).trim()
+        let parsed_pre = parse_json_object_secure(out_pre)?
+        assert map_get_str(parsed_pre, "decision") == "allow"
+        assert cutover_run_phase(["hook", "pre-tool-use"], allow_payload).trim() == out_pre
+        assert cutover_run_phase(["hooks", "pre-tool-use"], allow_payload).trim() == out_pre
+        assert cutover_run_phase(["hook"], allow_payload).trim() == out_pre
+        assert cutover_run_phase(["hooks"], allow_payload).trim() == out_pre
+
+        // post-tool-use on clean benign input (isolated MemFs per call to avoid JIT WAL motif accumulation) emits {} and matches prefixed aliases.
+        let out_post = provide { std.sys.MemFs() } { cutover_run_phase(["post-tool-use"], allow_payload).trim() }
+        let parsed_post = parse_json_object_secure(out_post)?
+        assert parsed_post.is_empty()
+        let out_post_hook = provide { std.sys.MemFs() } { cutover_run_phase(["hook", "post-tool-use"], allow_payload).trim() }
+        assert out_post_hook == out_post
+        let out_post_hooks = provide { std.sys.MemFs() } { cutover_run_phase(["hooks", "post-tool-use"], allow_payload).trim() }
+        assert out_post_hooks == out_post
+
+        let out_inv = cutover_run_phase(["pre-invocation"], allow_payload).trim()
+        let parsed_inv = parse_json_object_secure(out_inv)?
+        assert map_get_str(parsed_inv, "decision") != "deny"
+        assert cutover_run_phase(["hook", "pre-invocation"], allow_payload).trim() == out_inv
+        assert cutover_run_phase(["hooks", "pre-invocation"], allow_payload).trim() == out_inv
+
+        // session-start and stop emit valid non-deny JSON objects and match prefixed aliases.
+        let out_start = cutover_run_phase(["session-start"], allow_payload).trim()
+        let parsed_start = parse_json_object_secure(out_start)?
+        assert map_get_str(parsed_start, "decision") != "deny"
+        assert cutover_run_phase(["hook", "session-start"], allow_payload).trim() == out_start
+        assert cutover_run_phase(["hooks", "session-start"], allow_payload).trim() == out_start
+
+        let out_stop = cutover_run_phase(["stop"], allow_payload).trim()
+        let parsed_stop = parse_json_object_secure(out_stop)?
+        assert map_get_str(parsed_stop, "decision") != "deny"
+        assert cutover_run_phase(["hook", "stop"], allow_payload).trim() == out_stop
+        assert cutover_run_phase(["hooks", "stop"], allow_payload).trim() == out_stop
+    }
+}
+
+test "cutover: pre-tool-use fails closed on Bucket-A violations via direct and hook prefix" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ghp_prefix = "ghp_"
+        let fake_tok = "${ghp_prefix}1234567890abcdef1234567890abcdef1234"
+        let denies = [
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo $fake_tok\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force origin feat/x\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --no-verify origin feat/x\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push origin main\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf /\"}}}",
+            "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"pkill python\"}}}",
+            "{\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\".env\"}}}",
+            "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":30,\"Prompt\":\"check status\"}}}",
+        ]
+        for payload in denies {
+            let out1 = cutover_run_phase(["pre-tool-use"], payload)
+            assert out1.contains("\"decision\":\"deny\"")
+            let out2 = cutover_run_phase(["hook", "pre-tool-use"], payload)
+            assert out2.contains("\"decision\":\"deny\"")
+        }
+    }
+}

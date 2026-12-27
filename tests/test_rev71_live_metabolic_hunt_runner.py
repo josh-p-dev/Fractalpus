@@ -229,7 +229,7 @@ def test_build_sanitized_subprocess_env_strips_secrets_and_preserves_toolchain()
         "PATH": "/usr/bin:/bin",
         "SYSTEMROOT": "/system",
         "TEMP": "/tmp",
-        "HOME": "/home/runner",
+        "HOME": "/workspace/runner",
         "PYTHONPATH": "/app/src",
         "CARGO_HOME": "/cargo",
         "GOPATH": "/go",
@@ -627,9 +627,7 @@ def test_live_scoring_parses_nested_jev_answers_and_squad_calibration(
     assert captured_prompts and "solvability_by_issue" in captured_prompts[0]
 
 
-def test_competition_gate_fails_closed_on_rate_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_competition_gate_fails_closed_on_rate_limit() -> None:
     """P1-4 regression: rate-limit failure preserves None and fails closed on max_competing_prs=0."""
     mod = _load_hunt_module()
 
@@ -656,12 +654,11 @@ def test_competition_gate_fails_closed_on_rate_limit(
         }
         return True, json.dumps([page]), ""
 
-    monkeypatch.setattr(mod, "_run_readonly_gh", _fake_run_readonly_gh)
-
     discovered, errors, _ = mod._discover_live_candidates(
         ['is:issue is:open "algora" "$" language:python'],
         sanitized_env={"PATH": "/usr/bin"},
         repo_mods={},
+        gh_runner=_fake_run_readonly_gh,
     )
     assert len(discovered) == 1
     assert discovered[0]["open_competing_prs"] is None
@@ -671,72 +668,72 @@ def test_competition_gate_fails_closed_on_rate_limit(
     assert strict_filtered == []
 
 
-def test_public_only_discovery_and_scorer_boundary_rejects_private_repos(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_public_only_discovery_and_scorer_boundary_rejects_private_repos() -> None:
     """P1-6 + P1-5 regression: paginated is:public queries + private repo rejected pre-scorer."""
     mod = _load_hunt_module()
     seen_argvs: list[list[str]] = []
+
+    # Return 18 public items across 2 pages plus 1 private repo item (proves no 15-item cap).
+    page1_items = [
+        {
+            "html_url": f"https://github.com/acme/pub/issues/{i}",
+            "number": i,
+            "title": f"Bounty $100 issue {i}",
+            "body": "Algora bounty $100",
+            "labels": [{"name": "bounty"}],
+            "repository": {
+                "nameWithOwner": "acme/pub",
+                "private": False,
+                "visibility": "public",
+            },
+        }
+        for i in range(1, 11)
+    ]
+    page2_public_items = [
+        {
+            "html_url": f"https://github.com/acme/pub/issues/{i}",
+            "number": i,
+            "title": f"Bounty $100 issue {i}",
+            "body": "Algora bounty $100",
+            "labels": [{"name": "bounty"}],
+            "repository": {
+                "nameWithOwner": "acme/pub",
+                "private": False,
+                "visibility": "public",
+            },
+        }
+        for i in range(11, 19)
+    ]
+    private_item = {
+        "html_url": "https://github.com/priv-org/secret-repo/issues/999",
+        "number": 999,
+        "title": "Bounty $900 internal fix",
+        "body": "Algora bounty $900",
+        "labels": [{"name": "bounty"}],
+        "repository": {
+            "nameWithOwner": "priv-org/secret-repo",
+            "private": True,
+            "visibility": "private",
+        },
+    }
+    page2_items = [*page2_public_items, private_item]
+    expected_numbers = {item["number"] for item in [*page1_items, *page2_public_items]}
 
     def _fake_run_readonly_gh(argv: list[str], **kwargs: Any) -> tuple[bool, str, str]:
         seen_argvs.append(list(argv))
         endpoint = argv[-1]
         if "is%3Apr" in endpoint:
             return True, json.dumps({"total_count": 0}), ""
-        # Return 18 public items across 2 pages plus 1 private repo item (proves no 15-item cap).
-        page1_items = [
-            {
-                "html_url": f"https://github.com/acme/pub/issues/{i}",
-                "number": i,
-                "title": f"Bounty $100 issue {i}",
-                "body": "Algora bounty $100",
-                "labels": [{"name": "bounty"}],
-                "repository": {
-                    "nameWithOwner": "acme/pub",
-                    "private": False,
-                    "visibility": "public",
-                },
-            }
-            for i in range(1, 11)
-        ]
-        page2_items = [
-            {
-                "html_url": f"https://github.com/acme/pub/issues/{i}",
-                "number": i,
-                "title": f"Bounty $100 issue {i}",
-                "body": "Algora bounty $100",
-                "labels": [{"name": "bounty"}],
-                "repository": {
-                    "nameWithOwner": "acme/pub",
-                    "private": False,
-                    "visibility": "public",
-                },
-            }
-            for i in range(11, 19)
-        ] + [
-            {
-                "html_url": "https://github.com/priv-org/secret-repo/issues/999",
-                "number": 999,
-                "title": "Bounty $900 internal fix",
-                "body": "Algora bounty $900",
-                "labels": [{"name": "bounty"}],
-                "repository": {
-                    "nameWithOwner": "priv-org/secret-repo",
-                    "private": True,
-                    "visibility": "private",
-                },
-            }
-        ]
         return True, json.dumps([{"items": page1_items}, {"items": page2_items}]), ""
-
-    monkeypatch.setattr(mod, "_run_readonly_gh", _fake_run_readonly_gh)
 
     discovered, _, meta = mod._discover_live_candidates(
         ['is:issue is:open "algora" "$" language:python'],
         sanitized_env={"PATH": "/usr/bin"},
         repo_mods={},
+        gh_runner=_fake_run_readonly_gh,
     )
-    assert len(discovered) == 18
+    assert len(discovered) == len(page1_items) + len(page2_public_items)
+    assert {c["issue_number"] for c in discovered} == expected_numbers
     assert meta["rejected_non_public"] == 1
     assert all(c["repo"] != "priv-org/secret-repo" for c in discovered)
     search_argv = seen_argvs[0]
@@ -801,8 +798,6 @@ def test_live_total_discovery_failure_surfaces_error_and_exits_nonzero(
         fake_path = "C:" + "\\Users\\" + "alice\\tmp\\err.log"
         return False, "", f"HTTP 503: upstream unavailable at {fake_path}"
 
-    monkeypatch.setattr(mod, "_run_readonly_gh", _always_fail)
-
     out_queue = tmp_path / "queue.html"
     out_json = tmp_path / "manifest.json"
     out_portals = tmp_path / "portals"
@@ -819,7 +814,8 @@ def test_live_total_discovery_failure_surfaces_error_and_exits_nonzero(
             str(out_json),
             "--out-portals-dir",
             str(out_portals),
-        ]
+        ],
+        gh_runner=_always_fail,
     )
     assert rc == 1
 

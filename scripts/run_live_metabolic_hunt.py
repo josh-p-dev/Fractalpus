@@ -19,7 +19,7 @@ Safety invariants (Tier-B rail):
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import html
@@ -28,7 +28,6 @@ import math
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 import subprocess
 from typing import Any
@@ -292,11 +291,6 @@ class TierBViolationError(ValueError):
 
 def _import_repo_modules() -> dict[str, Any]:
     """Optionally load Fractalpus modules without clobbering ``sys.modules``."""
-    repo_root = Path(__file__).resolve().parents[1]
-    repo_str = str(repo_root)
-    if (repo_root / "fractalpus").is_dir() and repo_str not in sys.path:
-        sys.path.insert(0, repo_str)
-
     loaded: dict[str, Any] = {}
     try:
         from fractalpus.sovereign import squad_process as _sp
@@ -1552,13 +1546,15 @@ def _fetch_competing_pr_count(
     issue_number: int,
     *,
     sanitized_env: Mapping[str, str],
+    gh_runner: Callable[..., tuple[bool, str, str]] | None = None,
 ) -> tuple[int | None, str | None]:
     """Read-only GET check for open PRs referencing ``issue_number`` (fail-closed)."""
     if not _SAFE_REPO_RE.match(repo):
         return None, f"competing PR check skipped for invalid repo ({repo})"
     encoded_q = quote(f"repo:{repo} is:pr is:open {issue_number}", safe="")
     argv = ["gh", "api", f"search/issues?q={encoded_q}&per_page=1"]
-    ok, stdout, stderr = _run_readonly_gh(argv, sanitized_env=sanitized_env, timeout_s=12.0)
+    runner = gh_runner or _run_readonly_gh
+    ok, stdout, stderr = runner(argv, sanitized_env=sanitized_env, timeout_s=12.0)
     if not ok:
         detail = _redact_diagnostic_text(stderr or "non-zero exit")[:160]
         return None, f"competing PR lookup failed ({repo}#{issue_number}): {detail}"
@@ -1600,6 +1596,7 @@ def _verify_repo_is_public(
     *,
     sanitized_env: Mapping[str, str],
     repo_visibility_cache: dict[str, bool],
+    gh_runner: Callable[..., tuple[bool, str, str]] | None = None,
 ) -> tuple[bool, str | None]:
     """Verify repository visibility is public (fail-closed) before hosted scoring."""
     repo_obj = raw_item.get("repository")
@@ -1629,7 +1626,8 @@ def _verify_repo_is_public(
     if repo in repo_visibility_cache:
         return repo_visibility_cache[repo], None
 
-    ok, stdout, stderr = _run_readonly_gh(
+    runner = gh_runner or _run_readonly_gh
+    ok, stdout, stderr = runner(
         ["gh", "api", f"repos/{repo}"],
         sanitized_env=sanitized_env,
         timeout_s=12.0,
@@ -1930,12 +1928,14 @@ def _discover_live_candidates(
     *,
     sanitized_env: Mapping[str, str],
     repo_mods: Mapping[str, Any],
+    gh_runner: Callable[..., tuple[bool, str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Discover real public OSS bounty issues via paginated read-only ``gh api`` calls."""
     seen_urls: set[str] = set()
     discovered: list[dict[str, Any]] = []
     errors: list[str] = []
     repo_visibility_cache: dict[str, bool] = {}
+    runner = gh_runner or _run_readonly_gh
 
     def _run_query(q: str) -> tuple[str, bool, str, str]:
         public_q = _ensure_public_query(q)
@@ -1947,7 +1947,7 @@ def _discover_live_candidates(
             "--slurp",
             f"search/issues?q={encoded_q}&per_page=100",
         ]
-        ok, out, err = _run_readonly_gh(argv, sanitized_env=sanitized_env, timeout_s=20.0)
+        ok, out, err = runner(argv, sanitized_env=sanitized_env, timeout_s=20.0)
         return public_q, ok, out, err
 
     query_workers = _resolve_concurrency(len(queries), repo_mods)
@@ -2006,6 +2006,7 @@ def _discover_live_candidates(
                 raw,
                 sanitized_env=sanitized_env,
                 repo_visibility_cache=repo_visibility_cache,
+                gh_runner=runner,
             )
             if vis_err:
                 errors.append(vis_err)
@@ -2042,6 +2043,7 @@ def _discover_live_candidates(
                 str(cand["repo"]),
                 int(cand["issue_number"]),
                 sanitized_env=sanitized_env,
+                gh_runner=runner,
             )
             cand["open_competing_prs"] = count
             return pr_err
@@ -2081,6 +2083,7 @@ def run_hunt(
     queries: Sequence[str] | None = None,
     top: int | None = None,
     max_competing_prs: int | None = None,
+    gh_runner: Callable[..., tuple[bool, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Execute a dry-run or live read-only metabolic bounty hunt."""
     norm_mode = str(mode).strip().lower()
@@ -2124,6 +2127,7 @@ def run_hunt(
             effective_queries,
             sanitized_env=sanitized_env,
             repo_mods=repo_mods,
+            gh_runner=gh_runner,
         )
         concurrency_used = int(discovery_meta.get("concurrency_used", 1) or 1)
         queries_total = int(discovery_meta.get("queries_total", len(effective_queries)))
@@ -2256,7 +2260,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    gh_runner: Callable[..., tuple[bool, str, str]] | None = None,
+) -> int:
     """CLI entrypoint for the live metabolic bounty hunt runner."""
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -2270,6 +2278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         queries=args.queries,
         top=args.top,
         max_competing_prs=args.max_competing_prs,
+        gh_runner=gh_runner,
     )
     if mode == "live" and manifest.get("discovery_status") == "failed":
         return 1

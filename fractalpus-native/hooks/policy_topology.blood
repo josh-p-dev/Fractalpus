@@ -231,15 +231,8 @@ priv fn evaluate_topology_pre_tool(event: HookEvent, level: str, topo: TopoConfi
         }
     }
 
-    if tool == "schedule" {
-        if lvl == "L0" || lvl == "L1" || lvl == "L2" {
-            return deny_decision(
-                "topology_schedule_blocked",
-                "[FRACTAL-TOPOLOGY GUARD] schedule polling is blocked at coordinator levels; rely on reactive push wakeups.",
-            )
-        }
-    }
-
+    // ge_check_schedule_guard uses the original arguments to distinguish
+    // standing daemon crons from polling timers before topology runs.
     if tool == "invoke_subagent" {
         if lvl == "L0" || lvl == "L1" || lvl == "L2" {
             let st = ascii_lower(event.subagent_type.trim())

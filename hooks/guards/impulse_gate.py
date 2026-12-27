@@ -128,7 +128,7 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
     if hygiene_script.is_file():
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-B", str(hygiene_script), "--repo", str(root)],
+                [sys.executable, "-I", "-S", "-B", str(hygiene_script), "--repo", str(root), "--only-violations"],
                 cwd=str(root),
                 capture_output=True,
                 text=True,

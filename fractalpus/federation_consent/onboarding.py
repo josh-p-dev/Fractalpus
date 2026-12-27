@@ -6,8 +6,10 @@ Pure Python 3.10+ stdlib only. Safe under ``python -I``. Zero network calls.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+import uuid
 
 from .consent_store import (
     load_consent_record,
@@ -15,6 +17,7 @@ from .consent_store import (
     should_emit_onboarding_prompt,
 )
 
+CAPABILITY_ID = "federation_consent"
 ONBOARDING_TAG = "[FEDERATION_CONSENT_ONBOARDING]"
 CONSENT_CHOICES: tuple[str, ...] = (
     "Grant for all my local Fractalpus repos",
@@ -127,3 +130,39 @@ def evaluate_onboarding_prompt(
         directive_text=_build_directive_text(trigger),
         ask_question_payload=payload,
     )
+
+
+def build_onboarding_ledger_records(
+    directive: OnboardingDirective,
+    *,
+    trigger: str = "SessionStart",
+    elapsed_ms: float = 0.0,
+    execution_id: str = "",
+    provenance: str = "live_execution",
+) -> list[dict[str, Any]]:
+    """Build canonical capability ledger records (zero-I/O) for SessionStart batching."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    invoked_id = uuid.uuid4().hex
+    emitted_chars = len(directive.directive_text.strip()) if directive.should_prompt else 0
+    detail = {
+        "consent_state": directive.consent_state,
+        "should_prompt": bool(directive.should_prompt),
+        "trigger": str(trigger),
+        "chars": emitted_chars,
+        "elapsed_ms": round(max(0.0, float(elapsed_ms)), 3),
+    }
+    base = {
+        "schema_version": "1.0",
+        "timestamp_utc": now_iso,
+        "execution_id": str(execution_id),
+        "capability_id": CAPABILITY_ID,
+        "organ": CAPABILITY_ID,
+        "organ_id": CAPABILITY_ID,
+        "kind": "organ",
+        "provenance": str(provenance),
+        "detail": detail,
+    }
+    records = [{**base, "event_id": invoked_id, "parent_event_id": None, "stage": "invoked", "state": "invoked"}]
+    if directive.should_prompt and emitted_chars > 0:
+        records.append({**base, "event_id": uuid.uuid4().hex, "parent_event_id": invoked_id, "stage": "effective", "state": "effective"})
+    return records

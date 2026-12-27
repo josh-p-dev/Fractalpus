@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import importlib
 import importlib.util
 import json
 import os
@@ -193,13 +194,13 @@ _TELEMETRY_TOOLS: frozenset[str] = frozenset({
 def _is_deny_response(resp: Any) -> bool:
     if not isinstance(resp, dict):
         return False
-    if str(resp.get("decision") or "").strip().lower() == "deny":
+    if str(resp.get("decision") or "").strip().lower() in {"deny", "block"}:
         return True
     hso = resp.get("hookSpecificOutput")
     if isinstance(hso, dict):
-        if str(hso.get("permissionDecision") or "").strip().lower() == "deny":
+        if str(hso.get("permissionDecision") or "").strip().lower() in {"deny", "block"}:
             return True
-        if str(hso.get("decision") or "").strip().lower() == "deny":
+        if str(hso.get("decision") or "").strip().lower() in {"deny", "block"}:
             return True
     return False
 
@@ -270,26 +271,27 @@ def _extract_workspace_candidates(payload: dict[str, Any] | None, event: Any | N
 
 
 def _lookup_expected_sha256_from_sums(bin_path: Path) -> str | None:
-    sums_path = bin_path.parent / "SHA256SUMS.txt"
-    try:
-        if not sums_path.is_file():
-            return None
-        text = sums_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return None
     target_name = bin_path.name
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for filename in ("SHA256SUMS.txt", "fractalpus-native-SHA256SUMS.txt"):
+        sums_path = bin_path.parent / filename
+        try:
+            if not sums_path.is_file():
+                continue
+            text = sums_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
             continue
-        match = _SHA256SUM_LINE_RE.match(stripped)
-        if not match:
-            continue
-        digest_hex = match.group(1).lower()
-        raw_entry = match.group(2).strip()
-        entry_base = Path(raw_entry.replace("\\", "/")).name
-        if raw_entry == target_name or entry_base == target_name:
-            return digest_hex
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _SHA256SUM_LINE_RE.match(stripped)
+            if not match:
+                continue
+            digest_hex = match.group(1).lower()
+            raw_entry = match.group(2).strip()
+            entry_base = Path(raw_entry.replace("\\", "/")).name
+            if raw_entry == target_name or entry_base == target_name:
+                return digest_hex
     return None
 
 
@@ -810,13 +812,82 @@ def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) ->
         return ""
 
 
+_STANDALONE_HOOKS_STEMS: frozenset[str] = frozenset({
+    "fractalpus-hooks",
+    "fractalpus-native-hooks",
+})
+_NATIVE_CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def check_native_hook_binary_capabilities(bin_path: Path) -> dict[str, Any]:
+    """Probe a verified native binary for unified `hooks` subcommand support (cached by mtime+size)."""
+    resolved = bin_path.resolve()
+    try:
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        cached = _NATIVE_CAPABILITY_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+    stem_lower = resolved.stem.lower()
+    is_standalone = stem_lower in _STANDALONE_HOOKS_STEMS
+    result: dict[str, Any] = {
+        "ok": True,
+        "unified": not is_standalone,
+        "supports_hooks_subcommand": not is_standalone,
+        "argv": [str(resolved), "pre-tool-use"] if is_standalone else [str(resolved), "hooks", "pre-tool-use"],
+        "probed": False,
+    }
+    if not is_standalone:
+        try:
+            proc = subprocess.run(
+                [str(resolved), "capabilities"],
+                capture_output=True,
+                shell=False,
+                timeout=_NATIVE_HANDOFF_TIMEOUT_S,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = json.loads(proc.stdout.decode("utf-8-sig").strip())
+                if isinstance(parsed, dict):
+                    result["probed"] = True
+                    domains = parsed.get("domains") or parsed.get("crates") or parsed.get("capabilities")
+                    if isinstance(domains, list):
+                        norm_domains = {str(d).strip().lower() for d in domains}
+                        if norm_domains and "hooks" not in norm_domains:
+                            result["supports_hooks_subcommand"] = False
+                            result["ok"] = False
+                    if parsed.get("unified") is False:
+                        result["unified"] = False
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            # Lightweight/custom shims may not implement `capabilities`; keep unified `hooks pre-tool-use` argv.
+            pass
+
+    if cache_key is not None:
+        if len(_NATIVE_CAPABILITY_CACHE) > 64:
+            _NATIVE_CAPABILITY_CACHE.clear()
+        _NATIVE_CAPABILITY_CACHE[cache_key] = dict(result)
+    return result
+
+
+def _build_native_pre_tool_use_argv(bin_path: Path) -> list[str]:
+    """Return the exact CLI argv to invoke PreToolUse on a verified native binary."""
+    if bin_path.stem.lower() in _STANDALONE_HOOKS_STEMS:
+        return [str(bin_path), "pre-tool-use"]
+    return [str(bin_path), "hooks", "pre-tool-use"]
+
+
 def try_native_pre_tool_use_handoff(
     payload: dict[str, Any],
     event: Any | None = None,
     *,
     raw_json: bytes | None = None,
+    drain_inbox: bool = True,
 ) -> dict[str, Any] | None:
-    """Attempt dual-mode handoff to verified `fractalpus-native pre-tool-use` binary."""
+    """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` binary."""
     bin_path = resolve_verified_native_hook_binary(payload, event=event)
     if bin_path is None:
         return None
@@ -825,9 +896,10 @@ def try_native_pre_tool_use_handoff(
         if raw_json is not None
         else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     )
+    argv = _build_native_pre_tool_use_argv(bin_path)
     try:
         proc = subprocess.run(
-            [str(bin_path), "pre-tool-use"],
+            argv,
             input=stdin_bytes,
             capture_output=True,
             shell=False,
@@ -839,7 +911,7 @@ def try_native_pre_tool_use_handoff(
         return None
 
     if proc.returncode != 0:
-        _log_stderr("native hook non-zero exit", f"rc={proc.returncode}")
+        _log_stderr("native hook non-zero exit", f"rc={proc.returncode} cmd={' '.join(argv[1:])}")
         return None
 
     try:
@@ -856,11 +928,124 @@ def try_native_pre_tool_use_handoff(
     if _is_deny_response(native_resp):
         return native_resp
 
-    if not _response_has_inbox_marker(native_resp):
+    if drain_inbox and not _response_has_inbox_marker(native_resp):
         urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
         if urgent_inbox_ctx:
             _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
     return native_resp
+
+
+def _load_guard_cell(name: str) -> Any:
+    """Lazy-load a single cell from `hooks/guards/` without importing all guards or mutating `sys.path`."""
+    cache_key = f"guards.{name}"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    _ensure_hooks_package()
+    guards_dir = _HOOKS_DIR / "guards"
+    pkg_init = guards_dir / "__init__.py"
+    guards_pkg_key = "hooks.guards"
+    existing_pkg = sys.modules.get(guards_pkg_key)
+    pkg_matches = False
+    if existing_pkg is not None and getattr(existing_pkg, "__file__", None):
+        try:
+            pkg_matches = Path(existing_pkg.__file__).resolve() == pkg_init.resolve()
+        except OSError:
+            pkg_matches = False
+    if not pkg_matches:
+        pkg_spec = importlib.util.spec_from_file_location(
+            guards_pkg_key,
+            str(pkg_init),
+            submodule_search_locations=[str(guards_dir)],
+        )
+        if pkg_spec is None or pkg_spec.loader is None:
+            raise ImportError(f"Cannot load hooks.guards package from {pkg_init}")
+        guards_pkg = importlib.util.module_from_spec(pkg_spec)
+        sys.modules[guards_pkg_key] = guards_pkg
+        setattr(sys.modules["hooks"], "guards", guards_pkg)
+        try:
+            pkg_spec.loader.exec_module(guards_pkg)
+        except Exception:
+            sys.modules.pop(guards_pkg_key, None)
+            raise
+    full_name = f"{guards_pkg_key}.{name}"
+    cell_path = guards_dir / f"{name}.py"
+    existing = sys.modules.get(full_name)
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == cell_path.resolve():
+                _MODULE_CACHE[cache_key] = existing
+                return existing
+        except OSError:
+            pass
+    module = importlib.import_module(full_name)
+    _MODULE_CACHE[cache_key] = module
+    return module
+
+
+def _run_bucket_a_secret_scan(
+    event: Any,
+    env: Any,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run pure-stdlib Bucket-A secret/path scan from `octopus_quality_reflex_guard` (fail-closed)."""
+    try:
+        qmod = _load_guard_cell("octopus_quality_reflex_guard")
+        tool_args = event.tool_input if isinstance(getattr(event, "tool_input", None), dict) else {}
+        changed_files, file_contents, diff_text = qmod._extract_targets_and_contents(
+            payload if isinstance(payload, dict) else {},
+            tool_args,
+        )
+        command = str(qmod._extract_command_text(tool_args) or "")
+        rule = qmod._scan_bucket_a(changed_files, file_contents, diff_text, command)
+        if rule:
+            return env.format_hook_response(
+                decision="deny",
+                reason=f"[PRE-TOOL-USE DISPATCHER] [{rule}] Blocked by Bucket-A safety scanner.",
+                harness=event.harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+    except Exception as exc:
+        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+        _log_stderr("bucket_a secret scan failed (fail-closed)", detail)
+        return env.format_hook_response(
+            decision="deny",
+            reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: Bucket-A safety scan error ({detail}).",
+            harness=event.harness,
+            event_type=env.EventType.PRE_TOOL_USE,
+        )
+    return None
+
+
+def _run_universal_safety_guard(
+    event: Any,
+    env: Any,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run Bucket-A pure-stdlib `guard_universal_safety` + secret scan (fail-closed on deny or error)."""
+    tool_lower = str(event.tool_name or "").strip().lower()
+    if tool_lower not in _SAFETY_TOOLS and tool_lower != "":
+        return None
+    try:
+        safety_mod = _load_sibling_module("guard_universal_safety")
+        safety_res = safety_mod._evaluate_hook_event(event)
+        if isinstance(safety_res, dict) and str(safety_res.get("decision") or "").lower() in {"deny", "block"}:
+            return env.format_hook_response(
+                decision="deny",
+                reason=str(safety_res.get("reason") or "Blocked by universal safety guard."),
+                harness=event.harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+    except Exception as exc:
+        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+        _log_stderr("guard_universal_safety failed (fail-closed)", detail)
+        return env.format_hook_response(
+            decision="deny",
+            reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: guard_universal_safety error ({detail}).",
+            harness=event.harness,
+            event_type=env.EventType.PRE_TOOL_USE,
+        )
+    return _run_bucket_a_secret_scan(event, env, payload=payload)
 
 
 def _run_shift_staleness_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -885,13 +1070,21 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
     if allow_native:
-        native_resp = try_native_pre_tool_use_handoff(payload, event=event)
+        native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
         if native_resp is not None:
             if _is_deny_response(native_resp):
                 return native_resp
+            # Defense-in-depth: a native ALLOW can NEVER bypass Bucket-A pure-stdlib safety.
+            safety_deny = _run_universal_safety_guard(event, env, payload=payload)
+            if safety_deny is not None:
+                return safety_deny
             stale_deny = _run_shift_staleness_pre_tool_use(payload)
             if stale_deny is not None:
                 return stale_deny
+            if not _response_has_inbox_marker(native_resp):
+                urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+                if urgent_inbox_ctx:
+                    _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
             return native_resp
 
     tool_lower = str(event.tool_name or "").strip().lower()
@@ -901,26 +1094,9 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     extras: dict[str, Any] = {}
 
     # 1. guard_universal_safety (fail-closed)
-    if tool_lower in _SAFETY_TOOLS or tool_lower == "":
-        try:
-            safety_mod = _load_sibling_module("guard_universal_safety")
-            safety_res = safety_mod._evaluate_hook_event(event)
-            if isinstance(safety_res, dict) and str(safety_res.get("decision") or "").lower() == "deny":
-                return env.format_hook_response(
-                    decision="deny",
-                    reason=str(safety_res.get("reason") or "Blocked by universal safety guard."),
-                    harness=event.harness,
-                    event_type=env.EventType.PRE_TOOL_USE,
-                )
-        except Exception as exc:
-            detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
-            _log_stderr("guard_universal_safety failed (fail-closed)", detail)
-            return env.format_hook_response(
-                decision="deny",
-                reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: guard_universal_safety error ({detail}).",
-                harness=event.harness,
-                event_type=env.EventType.PRE_TOOL_USE,
-            )
+    safety_deny = _run_universal_safety_guard(event, env, payload=payload)
+    if safety_deny is not None:
+        return safety_deny
 
     # 1.5 shift_staleness_guard (RED-zone auto-rotation hard gate, short-circuit on deny)
     stale_deny = _run_shift_staleness_pre_tool_use(payload)

@@ -8,6 +8,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
+
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
@@ -99,6 +104,7 @@ def _make_daemon(
         governor=gov,
         subprocess_runner=fake_runner,
         active_process_checker=fake_proc_check,
+        live_state_checker=lambda _cid: "IDLE",
         parent_push_dispatcher=(
             (lambda pcid, payload: parent_pushes.append((pcid, payload)))
             if parent_pushes is not None
@@ -272,7 +278,8 @@ def test_genuinely_stalled_leaf_is_nudged_then_rescued_retired_and_escalated(tmp
     clock_now = [1_700_001_000.0]
     shifts_dir = tmp_path / "shifts"
     brain_dir = tmp_path / "brain"
-    wt = tmp_path / "wt" / "stalled-leaf"
+    _, wt = _init_temp_git_repo_with_worktree(tmp_path / "wt")
+    _set_git_index_mtime(wt, clock_now[0] - 140)
 
     _write_card_and_transcript(
         shifts_dir,
@@ -302,7 +309,15 @@ def test_genuinely_stalled_leaf_is_nudged_then_rescued_retired_and_escalated(tmp
     r1 = daemon.run_once()
     assert len(r1["actions"]) == 1
     assert r1["actions"][0]["action"] == "nudge"
-    assert invoked[0][:5] == ["fractalpus", "bus", "send", "--cid", "leaf-stalled-1"]
+    assert invoked[0][:7] == [
+        "fractalpus",
+        "bus",
+        "send",
+        "--to",
+        "leaf-stalled-1",
+        "--kind",
+        "HEARTBEAT_ALERT",
+    ]
     assert pushes == []
 
     # Pass 2: advance 120s (total 260s >= 240s) -> rescue + retire + parent push escalation

@@ -265,6 +265,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
+        no_worktree_pool=True,
     )
     rc_one = bus_launch.cmd_launch_one(args_one, org_bus_mod=stub_ob)
     assert rc_one == 0
@@ -315,6 +316,7 @@ def test_launch_injects_push_dont_poll_mandate_for_single_and_manifest(tmp_path:
         disk_warn_gb=None,
         disk_block_gb=None,
         ignore_disk_guard=True,
+        no_worktree_pool=True,
     )
     rc_m = bus_launch.cmd_launch(args_manifest, org_bus_mod=stub_ob)
     assert rc_m == 0
@@ -391,6 +393,10 @@ def test_closed_loop_thompson_pareto_and_cage_cal_launch_to_retire(tmp_path: pat
             "active_gear": "cruise",
             "actual_usd": 0.04,
             "wall_seconds": 12.5,
+            "pr_number": 9001,
+            "candidate_sha": "sha9001",
+            "ci_passed": True,
+            "merged": True,
             "voter_records": voters,
             "communication_edges": edges,
         },
@@ -423,6 +429,10 @@ def test_closed_loop_thompson_pareto_and_cage_cal_launch_to_retire(tmp_path: pat
             "model": selected_model,
             "active_gear": "cruise",
             "actual_usd": 0.03,
+            "pr_number": 9002,
+            "candidate_sha": "sha9002",
+            "ci_passed": True,
+            "merged": True,
         },
     )
     ts2 = json.loads(ts_path.read_text(encoding="utf-8"))
@@ -1003,14 +1013,25 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
     live_states = {
         "l0-new": "RUNNING",
         "l0-old": "IDLE",
-        "l1-old": "UNKNOWN",
+        "l1-old": "IDLE",
         "l2-running": "RUNNING",
         "l2-zombie": "IDLE",
         "l2-done": "IDLE",
+        "ws-orphan-idle": "IDLE",
+        "ws-orphan-running": "RUNNING",
     }
     pin_calls: list[tuple[str, bool, bool]] = []
 
     def _fake_call_cs(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "GetConversation":
+            cid = payload["conversationId"]
+            return {
+                "conversation": {
+                    "id": cid,
+                    "annotations": {"pinned": False},
+                    "state": {"runState": "RUN_STATE_" + live_states[cid]},
+                }
+            }
         if method == "ListConversations":
             return {
                 "conversations": [
@@ -1052,6 +1073,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
         repo_root=str(tmp_path),
         dry_run=False,
         stale_zombie_minutes=30.0,
+        shift_rotation_grace_seconds=0.0,
         include_workspace_sweep=True,
         org_bus_mod=fake_ob,
     )
@@ -1147,7 +1169,7 @@ def test_retire_tree_protects_running_rebound_excluded_children_and_auto_reaps(
             return {
                 "conversation": {
                     "id": cid,
-                    "annotations": {"title": cid, "pinned": True, "archived": False},
+                    "annotations": {"title": cid, "pinned": cid == "parent-old", "archived": False},
                     "state": {"runState": state_map.get(cid, "RUN_STATE_IDLE")},
                 }
             }
@@ -1197,7 +1219,7 @@ def test_retire_tree_protects_running_rebound_excluded_children_and_auto_reaps(
             "conversation_id": "auto-reap-zombie",
             "level": "L2",
             "slot": "l2_auto_zombie",
-            "launch_utc": _iso_offset(hours=-2),
+            "launch_utc": _iso_offset(hours=-3),
         },
     )
     cs_updates.clear()

@@ -244,8 +244,12 @@ def test_budget_ledger_sqlite_and_jsonl_ingestion(tmp_path: Path) -> None:
                 "level": "worker",
                 "role": "builder",
                 "model": "gemini-helium-low",
+                "outcome_verified": True,
+                "pr_number": 1001,
+                "candidate_sha": "sha1001",
                 "first_pass_ci": True,
                 "merged": True,
+                "reward_scalar": 1.0,
                 "wall_seconds": 12.0,
                 "budget_reservation_id": handle.reservation_id,
                 "conversation_id": "conv-123",
@@ -260,6 +264,8 @@ def test_budget_ledger_sqlite_and_jsonl_ingestion(tmp_path: Path) -> None:
                 "role_id": "builder",
                 "task_family": "python",
                 "conversation_id": "conv-123",
+                "outcome_verified": True,
+                "pr_number": 1001,
                 "ci_passed": True,
                 "verified_pass": True,
                 "first_pass_merge": True,
@@ -276,7 +282,10 @@ def test_budget_ledger_sqlite_and_jsonl_ingestion(tmp_path: Path) -> None:
                 "role": "verifier",
                 "complexity_bucket": "medium",
                 "repo_stack": "rust",
+                "outcome_verified": True,
+                "pr_number": 1002,
                 "pass_at_1": True,
+                "verified_pass": True,
                 "cost_usd": 0.08,
                 "wall_seconds": 18.0,
             }
@@ -336,8 +345,11 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
             "id": "jev-call-99",
             "model": "jev-1.16.0",
             "answers": {
-                "gear": {"value": "cruise", "confidence": 0.91},
-                "rationale": {"value": "standard edit"},
+                "gear": {
+                    "value": "cruise",
+                    "confidence": 0.91,
+                    "rationale": "standard edit",
+                },
             },
         }
     )
@@ -366,11 +378,14 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
                 "role": "builder",
                 "complexity_bucket": "medium",
                 "repo_stack": "python",
+                "outcome_verified": True,
+                "pr_number": 2000 + idx,
                 "pass_at_1": True,
+                "verified_pass": True,
                 "cost_usd": 0.01,
                 "wall_seconds": 4.0,
             }
-            for _ in range(5)
+            for idx in range(5)
         ],
     )
     ledger_path = warm_ops / "routing_ledger.jsonl"

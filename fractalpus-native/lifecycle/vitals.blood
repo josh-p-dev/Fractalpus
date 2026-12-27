@@ -1,0 +1,421 @@
+namespace fractalpus_lifecycle
+
+// Lightweight repository vitals snapshot for Fractalpus.
+// Pure safe Blood v0.0.23 — reuses detect_stacks (init.blood),
+// detect_os_name (effects.blood), and DiskSpace (effects.blood).
+
+pub struct VitalsOptions {
+    pub repo_root: str,
+    pub json_out: bool,
+    pub plugin_dir: str,
+    pub hooks_path: str,
+}
+
+pub struct VitalsReport {
+    pub os: str,
+    pub repo_root: str,
+    pub binary_mode: str,
+    pub stacks: Vec<str>,
+    pub hooks_wired: bool,
+    pub disk_free_bytes: Option<u64>,
+    pub disk_probe_error: str,
+    pub smartscripts_count: u64,
+    pub ledger_total: u64,
+    pub ledger_invoked: u64,
+    pub ledger_effective: u64,
+    pub federation_consent: str,
+    pub mission_active: bool,
+}
+
+// --- Private helpers (prefixed vit_ to avoid namespace collisions) ---
+
+priv fn vit_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn vit_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn vit_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !vit_fs_exists(path) {
+        return .None
+    }
+    try {
+        let content = std.sys.Fs.read_text(path)?
+        .Some(content)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn vit_parse_json_map(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    let cleaned = vit_strip_utf8_bom(raw).trim()
+    if cleaned.is_empty() {
+        return .None
+    }
+    try {
+        let m = std.json.decode_secure_map<std.json.Value>(cleaned)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn vit_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn vit_is_value_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn vit_value_is_truthy(v: std.json.Value) -> bool {
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    if v.as_u64() is .Some(n) {
+        return n > 0u64
+    }
+    false
+}
+
+priv fn vit_check_hooks_wired(opts: VitalsOptions) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let target_path = if !opts.hooks_path.is_empty() {
+        opts.hooks_path.clone()
+    } else {
+        let repo_hooks = std.path.join(opts.repo_root, "hooks.json")
+        if vit_fs_exists(repo_hooks) {
+            repo_hooks
+        } else if !opts.plugin_dir.is_empty() {
+            std.path.join(opts.plugin_dir, "hooks.json")
+        } else {
+            repo_hooks
+        }
+    }
+
+    let raw_opt = vit_read_text_opt(target_path)
+    let .Some(raw) = raw_opt else { return false }
+    validate_hooks_json_wiring(raw) == HooksWiringStatus.Wired
+}
+
+priv fn vit_count_smartscripts(repo_root: str) -> u64 needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(repo_root, ".ops"), "smartscripts")
+    if !vit_fs_exists(dir) {
+        return 0u64
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let count: u64 = 0u64
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn vit_read_federation_consent(repo_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let cfg_path = std.path.join(std.path.join(repo_root, ".ops"), "fractalpus.json")
+    let raw_opt = vit_read_text_opt(cfg_path)
+    let .Some(raw) = raw_opt else { return "unasked" }
+    let m_opt = vit_parse_json_map(raw)
+    let .Some(m) = m_opt else { return "unasked" }
+    let fed_opt = m.get_view_str("federation")
+    let .Some(fed) = fed_opt else { return "unasked" }
+    let cs_opt = fed.get_view("consent_state")
+    let .Some(cs) = cs_opt else { return "unasked" }
+    match cs.as_str_view() {
+        .Some(sv) => {
+            let val = sv.trim()
+            if val.is_empty() { "unasked" } else { val }
+        }
+        .None => "unasked",
+    }
+}
+
+priv fn vit_check_mission_active(repo_root: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let mission_path = std.path.join(std.path.join(repo_root, ".ops"), "MISSION.json")
+    let raw_opt = vit_read_text_opt(mission_path)
+    let .Some(raw) = raw_opt else { return false }
+    let m_opt = vit_parse_json_map(raw)
+    let .Some(m) = m_opt else { return false }
+    let status = vit_map_get_str(m, "status")
+    let scope_repo = vit_map_get_str(m, "scope_repo").trim()
+    let superseded = false
+    if m.get_view_str("superseded_by") is .Some(sv) {
+        if !vit_is_value_null(sv) {
+            superseded = true
+        }
+    }
+    status == "active" && !scope_repo.is_empty() && !superseded
+}
+
+@derive(Copy)
+priv struct VitLedgerStats {
+    total: u64,
+    invoked: u64,
+    effective: u64,
+}
+
+priv fn vit_read_ledger_stats(repo_root: str) -> VitLedgerStats needs { std.sys.Fs, std.sys.Random } {
+    let ledger_path = std.path.join(std.path.join(repo_root, ".ops"), "capability_ledger.jsonl")
+    let raw_opt = vit_read_text_opt(ledger_path)
+    let .Some(raw) = raw_opt else {
+        return VitLedgerStats {
+            total: 0u64,
+            invoked: 0u64,
+            effective: 0u64,
+        }
+    }
+    let total: u64 = 0u64
+    let invoked: u64 = 0u64
+    let effective: u64 = 0u64
+    let lines = raw.split("\n")
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        total = total + 1u64
+        if vit_parse_json_map(trimmed) is .Some(rec) {
+            if rec.get_view_str("invoked") is .Some(iv) {
+                if vit_value_is_truthy(iv) {
+                    invoked = invoked + 1u64
+                }
+            }
+            if rec.get_view_str("effective") is .Some(ev) {
+                if vit_value_is_truthy(ev) {
+                    effective = effective + 1u64
+                }
+            }
+        }
+    }
+    VitLedgerStats {
+        total,
+        invoked,
+        effective,
+    }
+}
+
+priv fn vit_join_str_vec(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            out = "$out$sep"
+        }
+        let s = items[i].clone()
+        out = "$out$s"
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn vit_json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            out = "$out,"
+        }
+        let esc = json_escape(items[i].clone())
+        out = "$out\"$esc\""
+        continue(i + 1u64)
+    }
+    "$out]"
+}
+
+// --- Public API ---
+
+pub fn parse_vitals_args(args: [str]) -> VitalsOptions fails { LifecycleError } {
+    let repo_root = "."
+    let json_out = false
+    let plugin_dir = ""
+    let hooks_path = ""
+
+    let n = args.len()
+    loop (idx: u64 = 0u64) {
+        if idx >= n {
+            break
+        }
+        let arg = args[idx].clone()
+        match arg {
+            "--repo" => {
+                if idx + 1u64 >= n {
+                    fail .InvalidArgs { msg: "missing value for --repo" }
+                }
+                repo_root = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            "--json" => {
+                json_out = true
+                continue(idx + 1u64)
+            }
+            "--plugin-dir" => {
+                if idx + 1u64 >= n {
+                    fail .InvalidArgs { msg: "missing value for --plugin-dir" }
+                }
+                plugin_dir = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            "--hooks-path" => {
+                if idx + 1u64 >= n {
+                    fail .InvalidArgs { msg: "missing value for --hooks-path" }
+                }
+                hooks_path = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            _ => {
+                fail .InvalidArgs { msg: "unknown vitals flag: $arg" }
+            }
+        }
+    }
+
+    VitalsOptions {
+        repo_root,
+        json_out,
+        plugin_dir,
+        hooks_path,
+    }
+}
+
+pub fn run_vitals(opts: VitalsOptions) -> VitalsReport needs { std.sys.Fs, std.sys.Random, DiskSpace } {
+    let os = detect_os_name()
+    let stacks = detect_stacks(opts.repo_root)
+    let hooks_wired = vit_check_hooks_wired(opts)
+    let disk_free_bytes: Option<u64> = .None
+    let disk_probe_error = ""
+    try {
+        let free_b = DiskSpace.free_bytes(opts.repo_root)?
+        disk_free_bytes = .Some(free_b)
+    } catch {
+        LifecycleError.IoError { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.CryptoError { msg } => { disk_probe_error = msg },
+        LifecycleError.NetworkError { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.IntegrityMismatch { .. } => { disk_probe_error = "integrity mismatch" },
+        LifecycleError.CanaryFailed { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.RollbackFailed { msg } => { disk_probe_error = msg },
+        LifecycleError.InvalidArgs { msg } => { disk_probe_error = msg },
+        LifecycleError.ConfigError { msg } => { disk_probe_error = msg },
+    }
+    let smartscripts_count = vit_count_smartscripts(opts.repo_root)
+    let ledger = vit_read_ledger_stats(opts.repo_root)
+    let federation_consent = vit_read_federation_consent(opts.repo_root)
+    let mission_active = vit_check_mission_active(opts.repo_root)
+
+    VitalsReport {
+        os,
+        repo_root: opts.repo_root.clone(),
+        binary_mode: "pure_blood_native",
+        stacks,
+        hooks_wired,
+        disk_free_bytes,
+        disk_probe_error,
+        smartscripts_count,
+        ledger_total: ledger.total,
+        ledger_invoked: ledger.invoked,
+        ledger_effective: ledger.effective,
+        federation_consent,
+        mission_active,
+    }
+}
+
+pub fn format_vitals_report(report: VitalsReport, json_out: bool) -> str {
+    if json_out {
+        let os_e = json_escape(report.os)
+        let repo_e = json_escape(report.repo_root)
+        let mode_e = json_escape(report.binary_mode)
+        let stacks_j = vit_json_str_array(report.stacks)
+        let hooks_s = if report.hooks_wired { "true" } else { "false" }
+        let disk_j = match report.disk_free_bytes {
+            .Some(b) => "$b",
+            .None => "null",
+        }
+        let disk_err_j = if report.disk_probe_error.is_empty() {
+            "null"
+        } else {
+            let err_e = json_escape(report.disk_probe_error)
+            "\"$err_e\""
+        }
+        let fed_e = json_escape(report.federation_consent)
+        let mission_s = if report.mission_active { "true" } else { "false" }
+        return "{\"os\":\"$os_e\",\"repo_root\":\"$repo_e\",\"binary_mode\":\"$mode_e\",\"stacks\":$stacks_j,\"hooks_wired\":$hooks_s,\"disk_free_bytes\":$disk_j,\"disk_probe_error\":$disk_err_j,\"smartscripts_count\":${report.smartscripts_count},\"ledger_total\":${report.ledger_total},\"ledger_invoked\":${report.ledger_invoked},\"ledger_effective\":${report.ledger_effective},\"federation_consent\":\"$fed_e\",\"mission_active\":$mission_s}"
+    }
+
+    let stacks_str = if report.stacks.is_empty() {
+        "none"
+    } else {
+        vit_join_str_vec(report.stacks, ", ")
+    }
+    let disk_str = match report.disk_free_bytes {
+        .Some(b) => {
+            let free_mb = b / 1048576u64
+            "${free_mb}MB ($b bytes)"
+        }
+        .None => {
+            let err_msg = if report.disk_probe_error.is_empty() { "unknown error" } else { report.disk_probe_error.clone() }
+            "unavailable ($err_msg)"
+        }
+    }
+    let hooks_s = if report.hooks_wired { "wired" } else { "unwired" }
+    let mission_s = if report.mission_active { "active" } else { "inactive" }
+    "fractalpus vitals (${report.binary_mode})\n  os: ${report.os}\n  repo_root: ${report.repo_root}\n  stacks: $stacks_str\n  hooks: $hooks_s\n  disk_free: $disk_str\n  smartscripts: ${report.smartscripts_count}\n  ledger: total=${report.ledger_total} invoked=${report.ledger_invoked} effective=${report.ledger_effective}\n  federation_consent: ${report.federation_consent}\n  mission: $mission_s\n"
+}
+
+pub fn run_vitals_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, DiskSpace } {
+    let opts = try {
+        parse_vitals_args(args)?
+    } catch {
+        LifecycleError.InvalidArgs { msg } => {
+            std.sys.Stdio.eprintln("fractalpus vitals: $msg")
+            return 2u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus vitals: invalid arguments")
+            return 2u8
+        }
+    }
+
+    let report = run_vitals(opts)
+    let disk_ok = report.disk_free_bytes.is_some()
+    let body = format_vitals_report(report, opts.json_out)
+    let _wrote = try {
+        if opts.json_out {
+            std.sys.Stdio.write_out("$body\n")?
+        } else {
+            std.sys.Stdio.write_out(body)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if disk_ok { 0u8 } else { 1u8 }
+}

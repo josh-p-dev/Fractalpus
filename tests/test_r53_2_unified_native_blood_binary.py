@@ -69,7 +69,28 @@ from fractalpus import status_reader
 SHIM_PATH = REPO_ROOT / "hooks" / "native_hook_shim.py"
 POST_DISPATCHER_PATH = REPO_ROOT / "hooks" / "post_tool_use_dispatcher.py"
 RELEASE_YML_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
-REAL_UNIFIED_EXE = Path("C:/Fractalpus-ops-fast/blood_db_r53_2/fractalpus-native.exe")
+
+
+def _resolve_real_unified_exe() -> Path | None:
+    env_val = os.environ.get("FRACTALPUS_UNIFIED_NATIVE_BIN", "").strip()
+    if env_val:
+        return Path(env_val)
+    native_bin_dir = REPO_ROOT / ".ops" / "native_bin"
+    candidates: list[Path] = []
+    try:
+        candidates.append(
+            native_bin_dir / installed_binary_name(UNIFIED_BINARY_TARGET, resolve_host_platform())
+        )
+    except ValueError:
+        pass
+    for fallback_name in ("fractalpus-native.exe", "fractalpus-native"):
+        candidate = native_bin_dir / fallback_name
+        if candidate not in candidates:
+            candidates.append(candidate)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _sample_hooks_config() -> dict[str, Any]:
@@ -367,11 +388,10 @@ def test_semantic_parity_post_tool_use_preserved_on_python(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    not REAL_UNIFIED_EXE.is_file(),
-    reason=f"Real unified release binary not present at {REAL_UNIFIED_EXE}",
-)
 def test_e2e_real_unified_release_binary_full_lifecycle(tmp_path: Path) -> None:
+    real_exe = _resolve_real_unified_exe()
+    if real_exe is None or not real_exe.is_file():
+        pytest.skip(f"Real unified release binary not present ({real_exe!r})")
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     hooks_json = _write_hooks_json(tmp_path / "hooks" / "hooks.json")
@@ -398,7 +418,7 @@ def test_e2e_real_unified_release_binary_full_lifecycle(tmp_path: Path) -> None:
 
     # Step 1: Clean install of REAL unified fractalpus-native.exe from dist with SHA256SUMS.txt
     dist_dir = tmp_path / "dist"
-    _stage_dist_binary(dist_dir, REAL_UNIFIED_EXE, UNIFIED_BINARY_TARGET, "1.0.0")
+    _stage_dist_binary(dist_dir, real_exe, UNIFIED_BINARY_TARGET, "1.0.0")
     installer = NativeBinaryInstaller(install_root=tmp_path / "bin")
     install_res = installer.install_from_dist(
         dist_dir,
@@ -797,12 +817,13 @@ def test_p0_3_cross_domain_argv_rejected_cwd_and_status_reader(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    if not REAL_UNIFIED_EXE.is_file():
-        pytest.skip(f"Real unified Blood binary unavailable at {REAL_UNIFIED_EXE}")
+    real_exe = _resolve_real_unified_exe()
+    if real_exe is None or not real_exe.is_file():
+        pytest.skip(f"Real unified Blood binary unavailable ({real_exe!r})")
 
     # Cross-domain argv injection MUST be rejected before any native spawn.
     with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
-        build_domain_argv(REAL_UNIFIED_EXE, "status", ["memory", "decay"])
+        build_domain_argv(real_exe, "status", ["memory", "decay"])
 
     # Status adapter is genuinely registered in OracleCutoverGate.
     gate = OracleCutoverGate(tmp_path)
@@ -850,7 +871,7 @@ def test_p0_3_cross_domain_argv_rejected_cwd_and_status_reader(
     # 1. Cleanly install the real compiled unified binary into a temp install_root.
     dist_dir = tmp_path / "dist"
     install_root = tmp_path / "bin"
-    _stage_dist_binary(dist_dir, REAL_UNIFIED_EXE, UNIFIED_BINARY_TARGET, "1.0.0")
+    _stage_dist_binary(dist_dir, real_exe, UNIFIED_BINARY_TARGET, "1.0.0")
     manager = NativeCutoverManager(repo_dir, install_root=install_root)
     install_res = manager.installer.install_from_dist(
         dist_dir,
@@ -1694,33 +1715,60 @@ with tempfile.TemporaryDirectory() as td:
         "memory",
         "mcp",
         "oracle_rsi",
-        "board_ship",
+        "board_ship_lease",
+        "board_ship_disjoint",
+        "board_ship_browser_mcp",
         "octopus_brain",
         "quality_gates",
         "wire_mesh",
+        "sys_ffi",
         "cli",
     ]
+    expected_count = 17
+    assert len(expected_crates) == expected_count
     good_crates = [{"crate": name, "passed": True} for name in expected_crates]
-    invented_crates = [{"crate": f"invented_{i}", "passed": True} for i in range(14)]
-    dup_crates = [{"crate": "kernel", "passed": True} for _ in range(14)]
+    invented_crates = [{"crate": f"invented_{i}", "passed": True} for i in range(expected_count)]
+    dup_crates = [{"crate": "kernel", "passed": True} for _ in range(expected_count)]
     base = {
-        "version": json.dumps({"ok": True, "unified": True}),
-        "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": good_crates}),
+        "version": json.dumps({"ok": True, "unified": True, "crates": expected_count}),
+        "self-test": json.dumps(
+            {"ok": True, "passed": expected_count, "total": expected_count, "crates": good_crates}
+        ),
         "benign": json.dumps({"decision": "allow"}),
         "unsafe": json.dumps({"decision": "deny"}),
     }
 
     assert _run_smoke(base).returncode == 0
-    assert _run_smoke({**base, "version": json.dumps({"ok": False, "unified": True})}).returncode != 0
+    for key in ("passed", "total"):
+        receipt = json.loads(base["self-test"])
+        receipt[key] = 17.0
+        assert _run_smoke({**base, "self-test": json.dumps(receipt)}).returncode != 0
+    for case, malformed in (
+        ("benign", {"decision": "allow", "permissionDecision": "ask"}),
+        ("unsafe", {"decision": "deny", "ok": False}),
+        ("unsafe", {"decision": ["allow"], "permissionDecision": "deny"}),
+        ("unsafe", {}),
+    ):
+        assert _run_smoke({**base, case: json.dumps(malformed)}).returncode != 0
+    assert _run_smoke({**base, "version": json.dumps({"ok": False, "unified": True, "crates": expected_count})}).returncode != 0
+    assert _run_smoke({**base, "version": json.dumps({"ok": True, "unified": True})}).returncode != 0
+    assert _run_smoke({**base, "version": json.dumps({"ok": True, "unified": True, "crates": 14})}).returncode != 0
+    assert _run_smoke({**base, "version": json.dumps({"ok": True, "unified": True, "crates": True})}).returncode != 0
     assert (
         _run_smoke({**base, "unsafe": json.dumps({"decision": "allow", "reason": "nothing blocked"})}).returncode
         != 0
     )
     assert (
+        _run_smoke({**base, "unsafe": json.dumps({"decision": "allow", "permissionDecision": "deny"})}).returncode
+        != 0
+    )
+    assert (
         _run_smoke(
             {
                 **base,
-                "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": dup_crates}),
+                "self-test": json.dumps(
+                    {"ok": True, "passed": expected_count, "total": expected_count, "crates": dup_crates}
+                ),
             }
         ).returncode
         != 0
@@ -1729,31 +1777,36 @@ with tempfile.TemporaryDirectory() as td:
         _run_smoke(
             {
                 **base,
-                "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": invented_crates}),
+                "self-test": json.dumps(
+                    {"ok": True, "passed": expected_count, "total": expected_count, "crates": invented_crates}
+                ),
             }
         ).returncode
         != 0
     )
+    assert _run_smoke({**base, "benign": json.dumps({})}).returncode != 0
+    assert _run_smoke({**base, "benign": json.dumps({"ok": True})}).returncode != 0
     assert _run_smoke({**base, "benign": json.dumps({"ok": False})}).returncode != 0
     assert _run_smoke({**base, "benign": json.dumps({"error": "boom"})}).returncode != 0
 
-    if REAL_UNIFIED_EXE.is_file():
+    real_exe = _resolve_real_unified_exe()
+    if real_exe is not None and real_exe.is_file():
         real_version = subprocess.run(
-            [str(REAL_UNIFIED_EXE), "version", "--json"],
+            [str(real_exe), "version", "--json"],
             capture_output=True,
             text=True,
             timeout=15,
             check=True,
         ).stdout
         real_self_test = subprocess.run(
-            [str(REAL_UNIFIED_EXE), "self-test", "--json"],
+            [str(real_exe), "self-test", "--json"],
             capture_output=True,
             text=True,
             timeout=30,
             check=True,
         ).stdout
         real_benign = subprocess.run(
-            [str(REAL_UNIFIED_EXE), "hooks", "safety"],
+            [str(real_exe), "hooks", "safety"],
             input=json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}}),
             capture_output=True,
             text=True,
@@ -1761,7 +1814,7 @@ with tempfile.TemporaryDirectory() as td:
             check=True,
         ).stdout
         real_unsafe = subprocess.run(
-            [str(REAL_UNIFIED_EXE), "hooks", "safety"],
+            [str(real_exe), "hooks", "safety"],
             input=json.dumps(
                 {"tool_name": "run_command", "tool_input": {"command": "git push --force origin main"}}
             ),

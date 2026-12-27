@@ -57,7 +57,7 @@ Only configure trusted executables. An external server must advertise `capabilit
 
 ## Formal Verification (`pkg/verify`)
 
-`pkg/verify` checks the abstract models below. The compiled pytest cases exercise filesystem locking, acquisition tokens and the MCP transport separately.
+`pkg/verify` checks the abstract models below. The native Blood crate tests (`board_ship/lease`, `board_ship/disjoint`, `board_ship/browser_mcp`) exercise filesystem locking, acquisition tokens, glob overlap analysis, and MCP transport policy directly, while the retained Python security regression test (`tests/test_bb6_native_security_concurrency_interop.py`) covers `pinned_fetch.py` transport peer verification.
 
 - **`board_ship/lease/verify_tests.blood`** (`LmModel`):
   - Exhaustively proves mutual exclusion, holder ownership, and stale-TTL reclaim safety.
@@ -79,22 +79,33 @@ Only configure trusted executables. An external server must advertise `capabilit
 
 ## Static hazard checks
 
-`tests/test_blood_2f_board_ship_e2e.py` checks three source-level hazards across the crates. Each compiled test fixture also allocates and prunes its own Blood store.
+`.github/workflows/blood-ci.yml` enforces source-level hazard guards across all crates under `fractalpus-native/` on every PR and push:
 
-- **Zero `std.Unsafe`** across all crates.
+- **Zero `std.Unsafe`** across all crates (outside approved `sys_ffi/` roots).
 - **Zero unaudited crypto/TLS** (`std.crypto`, `pkg/tls`, `pkg/jwt`, `pkg/merkle`, `pkg/bls`, `pkg/kzg`, `pkg/secp256k1`).
 - **Zero unseeded `std.Map` / `std.Set` / `std.OrderedMap`** on untrusted payloads (`std.SecureMap` is used where map lookups touch untrusted JSON).
 
 ## Running Tests
 
 ```bash
-# Cross-crate static hazard guards + combined E2E workflow
-pytest tests/test_blood_2f_board_ship_e2e.py -v
+# Pure-Python security regression (pinned_fetch.py rejects changed peer before TLS)
+pytest tests/test_bb6_native_security_concurrency_interop.py -k pinned_transport -v
 
-# Individual crate suites
-pytest tests/test_blood_2f_board_ship_lease.py -v
-pytest tests/test_blood_2f_board_ship_disjoint.py -v
-pytest tests/test_blood_2f_board_ship_browser_mcp.py -v
+# Native Blood crate suites (run in CI via .github/workflows/blood-ci.yml)
+cd fractalpus-native
+blood --db "${TMPDIR:-/tmp}/blood-db" test board_ship/lease
+blood --db "${TMPDIR:-/tmp}/blood-db" test board_ship/disjoint
+blood --db "${TMPDIR:-/tmp}/blood-db" test board_ship/browser_mcp
 ```
 
-Set `BLOOD_BIN` (or `FRACTALPUS_BLOOD_BIN`) or ensure `blood` is on `PATH` to run compiled native binary tests.
+PowerShell equivalent (Windows):
+
+```powershell
+cd fractalpus-native
+$bloodDb = Join-Path $env:TEMP 'blood-db'
+blood --db $bloodDb test board_ship/lease
+blood --db $bloodDb test board_ship/disjoint
+blood --db $bloodDb test board_ship/browser_mcp
+```
+
+Set `BLOOD_BIN` (or `FRACTALPUS_BLOOD_BIN`) or ensure `blood` is on `PATH` to run native Blood crate tests.

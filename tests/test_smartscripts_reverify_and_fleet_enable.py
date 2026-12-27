@@ -371,17 +371,24 @@ def test_step_index_fallback_handles_missing_step_index_in_healer_and_canary(
 
 
 def test_legacy_windows_backslash_path_preserved_on_nt(
-    tmp_path: Path,
     monkeypatch,
 ) -> None:
     import fractalpus.smartscripts.runtime as rt_mod
 
-    store_dir = tmp_path / ".ops" / "smartscripts"
-    _write_legacy_day0_skill(store_dir, "win-path-skill", [r'tool "C:\data\input.txt"'])
+    raw = {
+        "schema_version": "1.0",
+        "skill_id": "win-path-skill",
+        "workflow_name": "win-path-skill",
+        "version": 1,
+        "steps": [{"command": r'tool "C:\data\input.txt"', "kind": "shell"}],
+    }
+    # Scope os.name patch strictly to pure dict/shlex normalization (no pathlib.Path calls on POSIX CI).
     monkeypatch.setattr(rt_mod.os, "name", "nt")
-    store = SmartScriptStore(store_dir, include_builtin=False)
-    manifest, _, _ = store.load_manifest("win-path-skill")
-    assert manifest.steps[0].params == {"argv": ["tool", r"C:\data\input.txt"]}
+    normalized, signed_missing = rt_mod._normalize_legacy_manifest_dict(
+        raw, skill_id="win-path-skill", default_version=1
+    )
+    assert signed_missing is False
+    assert normalized["steps"][0]["params"] == {"argv": ["tool", r"C:\data\input.txt"]}
 
 
 def test_canary_aborts_healthy_auto_enable_on_concurrent_degradation(
@@ -429,8 +436,6 @@ def test_canary_write_failure_does_not_report_auto_enabled_and_tolerates_bad_utf
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import fractalpus.smartscripts.canary as canary_mod
-
     repo = _init_minimal_repo(tmp_path / "repo")
     store_dir = repo / ".ops" / "smartscripts"
     fleet_ops.materialize_fleet_skill("ci-unblock", store_dir)
@@ -440,21 +445,22 @@ def test_canary_write_failure_does_not_report_auto_enabled_and_tolerates_bad_utf
     raw["enabled"] = False
     mp.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    orig_write = canary_mod._atomic_write_json
+    # Fail at the real OS rename boundary when persisting v1.manifest.json (zero private-helper mocks).
+    orig_replace = os.replace
 
-    def _fail_manifest_write(path: Path, payload: dict) -> None:
-        if path == mp:
+    def _fail_manifest_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst) == mp:
             raise OSError("simulated disk full")
-        orig_write(path, payload)
+        orig_replace(src, dst)
 
-    monkeypatch.setattr(canary_mod, "_atomic_write_json", _fail_manifest_write)
+    monkeypatch.setattr(os, "replace", _fail_manifest_replace)
     canary = SmartScriptCanary(repo, store_dir=store_dir)
     report = canary.probe_and_heal_skill("ci-unblock", heal=True)
     assert report.auto_enabled is False
     assert SmartScriptManifest.load(mp).enabled is False
 
     # Corrupt UTF-8 bytes in inactive v1.manifest.json must not crash recovery of v2.
-    monkeypatch.setattr(canary_mod, "_atomic_write_json", orig_write)
+    monkeypatch.setattr(os, "replace", orig_replace)
     v2, v2_src = fleet_ops.build_fleet_manifest("ci-unblock", version=2)
     (sdir / "v2_script.py").write_text(v2_src, encoding="utf-8")
     v2.save(sdir / "v2.manifest.json")

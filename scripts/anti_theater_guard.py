@@ -788,7 +788,12 @@ def _is_git_repo(repo_root: Path) -> bool:
 
 
 def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) -> str | None:
-    """Resolve diff base for Must-Be-Wired gate; returns None when not inside a git repo."""
+    """Resolve diff base for Must-Be-Wired gate; returns None when not inside a git repo.
+
+    Falls back to ``HEAD`` only for single-commit root repositories (e.g. Day-1
+    downstream repos without ``origin/main`` or ``main``); multi-commit repos
+    without a resolvable base remain strictly fail-closed (return ``None``).
+    """
     if requested_diff_base and requested_diff_base.strip():
         return requested_diff_base.strip()
     candidates: list[str] = []
@@ -810,6 +815,19 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
                 return ref
         except (OSError, subprocess.SubprocessError):
             return None
+    try:
+        count_proc = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if count_proc.returncode == 0 and count_proc.stdout.strip() == "1":
+            return "HEAD"
+    except (OSError, subprocess.SubprocessError):
+        return None
     return None
 
 

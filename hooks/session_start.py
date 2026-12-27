@@ -538,6 +538,19 @@ def build_compounding_heartbeat() -> str:
     return _COMPOUNDING_HEARTBEAT
 
 
+def build_triad_readiness_hint() -> str:
+    """Return 1-line cached 4-System Yin-Yang readiness hint (<0.2ms, zero network calls)."""
+    has_key = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    if not has_key:
+        try:
+            has_key = (Path.home() / ".fractalpus" / "secrets.json").is_file()
+        except OSError:
+            has_key = False
+    if has_key:
+        return "Triad: Blood S0 | Jev S1 | DeepSeek V4.1-1214 S2 (ready)"
+    return "Triad: Blood S0 | Jev S1 | DeepSeek V4.1-1214 S2 (set OPENROUTER_API_KEY to unlock $0.02/1M embedded S2)"
+
+
 _AUTONOMIC_BOOTSTRAP_MOD: Any = None
 
 
@@ -3275,6 +3288,7 @@ def _build_session_injection_with_pending(
         header_bits.append(portfolio_digest)
     header_bits.append(_AUTONOMIC_REFLEX)
     header_bits.append(compounding_heartbeat)
+    header_bits.append(build_triad_readiness_hint())
     t_ss0 = time.perf_counter()
     ss_now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     ss_exec_id = f"ss_{hashlib.sha256(f'{ss_now_iso}:{cid}:{ws_root}'.encode('utf-8')).hexdigest()[:12]}"

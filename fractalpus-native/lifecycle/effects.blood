@@ -550,6 +550,19 @@ priv fn eff_split_ws_tokens(s: str) -> Option<Vec<str>> {
                     return .None
                 }
             } else {
+                // Reject unquoted shell redirections, pipelines, command separators, subshells, and expansions.
+                if b == '<'
+                    || b == '>'
+                    || b == '|'
+                    || b == '&'
+                    || b == ';'
+                    || b == '('
+                    || b == ')'
+                    || b == '`'
+                    || b == '$'
+                {
+                    return .None
+                }
                 tok_buf.push_byte(b)
                 i = i + 1u64
             }

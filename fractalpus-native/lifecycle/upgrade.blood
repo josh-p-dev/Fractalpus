@@ -280,10 +280,14 @@ priv fn random_hex_nonce() -> str needs { std.sys.Random } fails { LifecycleErro
 /// Resolves the canonical installation directory without ever defaulting to a CWD-relative path.
 /// Order: explicit `--install-root` -> resolved parent of `self_path()` -> platform standard bin dir.
 pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LifecycleError } {
-    let raw_trimmed = trim_ascii_ws(explicit_root)
-    if !raw_trimmed.is_empty() {
-        let trimmed = trim_trailing_slashes(raw_trimmed)
-        if trimmed.is_empty() || (trimmed.len() == 2u64 && trimmed.byte(1) == ':') {
+    if !explicit_root.is_empty() {
+        let raw_trimmed = trim_ascii_ws(explicit_root)
+        if raw_trimmed.is_empty() {
+            fail .InvalidArgs { msg: "refusing whitespace-only --install-root" }
+        }
+        let norm = upg_normalize_lexical(raw_trimmed)
+        let trimmed = trim_trailing_slashes(norm)
+        if norm == "/" || trimmed.is_empty() || (trimmed.len() == 2u64 && trimmed.byte(1) == ':') {
             fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
         }
         return trimmed
@@ -383,10 +387,11 @@ priv fn require_flag_value(args: [str], idx: u64, flag: str) -> str fails { Life
         fail .InvalidArgs { msg: "missing value for flag ${flag}" }
     }
     let val = args[next_idx]
-    if val.len() == 0u64 {
+    let trimmed = trim_ascii_ws(val)
+    if trimmed.len() == 0u64 {
         fail .InvalidArgs { msg: "empty value for flag ${flag}" }
     }
-    if val.starts_with("-") {
+    if trimmed.starts_with("-") {
         fail .InvalidArgs { msg: "flag ${flag} received flag-shaped value '${val}' instead of an explicit argument" }
     }
     val.clone()
@@ -661,16 +666,75 @@ priv fn upg_path_parent(norm_path: str) -> str {
     "."
 }
 
-priv fn upg_paths_overlap(a_raw: str, b_raw: str) -> bool {
-    let a = upg_normalize_lexical(a_raw)
-    let b = upg_normalize_lexical(b_raw)
-    if a.is_empty() || b.is_empty() {
+priv fn upg_path_is_same_or_under(cand_raw: str, base_raw: str) -> bool {
+    let c = upg_normalize_lexical(cand_raw)
+    let b = upg_normalize_lexical(base_raw)
+    if c.is_empty() || b.is_empty() {
         return false
     }
-    if a == b || a == "/" || b == "/" {
+    if c == b || b == "/" {
         return true
     }
-    a.starts_with("${b}/") || b.starts_with("${a}/")
+    c.starts_with("${b}/")
+}
+
+priv fn upg_split_path_segments(raw: str) -> Vec<str> {
+    let s = normalize_slashes(raw)
+    let rest = if s.starts_with("/") {
+        s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        s[3..].clone()
+    } else {
+        s
+    }
+    let parts = rest.split("/")
+    let out: Vec<str> = []
+    let n = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let seg = parts[i].clone()
+        if !seg.is_empty() && seg != "." {
+            out.push(move seg)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn upg_prepend_segments(front: Vec<str>, back: Vec<str>, back_start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(front.len() + (back.len() - back_start))
+    let flen = front.len()
+    loop (i: u64 = 0u64) {
+        if i >= flen {
+            break
+        }
+        out.push(front[i].clone())
+        continue(i + 1u64)
+    }
+    let blen = back.len()
+    loop (j: u64 = back_start) {
+        if j >= blen {
+            break
+        }
+        out.push(back[j].clone())
+        continue(j + 1u64)
+    }
+    out
+}
+
+priv fn upg_join_step(cur: str, seg: str) -> str {
+    if cur == "." || cur.is_empty() {
+        return seg.clone()
+    }
+    if cur == "/" {
+        return "/${seg}"
+    }
+    if cur.ends_with("/") {
+        return "${cur}${seg}"
+    }
+    "${cur}/${seg}"
 }
 
 priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { std.sys.Fs } fails { LifecycleError } {
@@ -678,10 +742,48 @@ priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { 
     let resolved_prev = std.sys.Fs.resolve(prev_dir) catch {
         std.sys.IoError { .. } => norm_prev.clone(),
     }
-    let cur = link_path.clone()
-    loop (hops: u64 = 0u64) {
+    let norm_link = normalize_slashes(link_path)
+    let cur = if norm_link.starts_with("/") {
+        "/"
+    } else if norm_link.len() >= 3u64 && norm_link.byte(1) == ':' && norm_link.byte(2) == '/' {
+        norm_link[0..3].clone()
+    } else {
+        "."
+    }
+    let queue: Vec<str> = upg_split_path_segments(norm_link)
+    let idx: u64 = 0u64
+    let hops: u64 = 0u64
+    while idx < queue.len() {
+        let seg = queue[idx].clone()
+        idx = idx + 1u64
+        if seg == ".." {
+            cur = upg_path_parent(cur)
+            let cur_res = std.sys.Fs.resolve(cur) catch {
+                std.sys.IoError { .. } => cur.clone(),
+            }
+            if upg_path_is_same_or_under(cur, norm_prev)
+                || upg_path_is_same_or_under(cur, resolved_prev)
+                || upg_path_is_same_or_under(cur_res, norm_prev)
+                || upg_path_is_same_or_under(cur_res, resolved_prev)
+            {
+                fail .IoError {
+                    path: link_path.clone(),
+                    msg: "refusing symlink targeting rollback snapshot directory",
+                }
+            }
+            continue
+        }
+        let next = upg_join_step(cur, seg)
+        if upg_path_is_same_or_under(next, norm_prev)
+            || upg_path_is_same_or_under(next, resolved_prev)
+        {
+            fail .IoError {
+                path: link_path.clone(),
+                msg: "refusing symlink targeting rollback snapshot directory",
+            }
+        }
         let is_sym = try {
-            let st = std.sys.Fs.lstat(cur)?
+            let st = std.sys.Fs.lstat(next)?
             st.kind == std.sys.FileKind.Symlink
         } catch {
             std.sys.IoError { kind, path: ep } => {
@@ -692,41 +794,42 @@ priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { 
                 }
             },
         }
-        if !is_sym {
-            break
-        }
-        if hops >= 16u64 {
-            fail .IoError {
-                path: link_path.clone(),
-                msg: "symlink chain exceeded maximum depth while checking rollback snapshot dependency",
+        if is_sym {
+            hops = hops + 1u64
+            if hops > 32u64 {
+                fail .IoError {
+                    path: link_path.clone(),
+                    msg: "symlink chain exceeded maximum depth while checking rollback snapshot dependency",
+                }
             }
+            let target = try {
+                std.sys.Fs.read_link(next)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read symlink target ($kind)" },
+            }
+            let t_norm = normalize_slashes(target)
+            if t_norm.starts_with("/") {
+                cur = "/"
+            } else if t_norm.len() >= 3u64 && t_norm.byte(1) == ':' && t_norm.byte(2) == '/' {
+                cur = t_norm[0..3].clone()
+            }
+            let t_segs = upg_split_path_segments(t_norm)
+            queue = upg_prepend_segments(t_segs, queue, idx)
+            idx = 0u64
+            continue
         }
-        let target = try {
-            std.sys.Fs.read_link(cur)?
-        } catch {
-            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read symlink target ($kind)" },
+        cur = next
+        let cur_res = std.sys.Fs.resolve(cur) catch {
+            std.sys.IoError { .. } => cur.clone(),
         }
-        let cand = if upg_is_abs_path(target) {
-            upg_normalize_lexical(target)
-        } else {
-            let parent = upg_path_parent(cur)
-            upg_normalize_lexical("${parent}/${target}")
-        }
-        let resolved_cand = std.sys.Fs.resolve(cand) catch {
-            std.sys.IoError { .. } => cand.clone(),
-        }
-        if upg_paths_overlap(cand, norm_prev)
-            || upg_paths_overlap(cand, resolved_prev)
-            || upg_paths_overlap(resolved_cand, norm_prev)
-            || upg_paths_overlap(resolved_cand, resolved_prev)
+        if upg_path_is_same_or_under(cur_res, norm_prev)
+            || upg_path_is_same_or_under(cur_res, resolved_prev)
         {
             fail .IoError {
                 path: link_path.clone(),
                 msg: "refusing symlink targeting rollback snapshot directory",
             }
         }
-        cur = cand
-        continue(hops + 1u64)
     }
 }
 
@@ -801,9 +904,10 @@ priv fn run_upgrade_activation_locked(
     upg_validate_symlink_not_in_prev(plan.live_bin, prev_dir)?
     upg_validate_symlink_not_in_prev(plan.alias_bin, prev_dir)?
 
-    // Step 10: Snapshot previous known-good binary + alias + symlink identity + POSIX mode.
+    // Step 10: Snapshot previous known-good binary + alias + symlink identity + POSIX mode + referent bytes.
     let had_prev = path_exists_strict(plan.live_bin)?
     let prev_bin_symlink_target = ""
+    let prev_bin_referent_bytes: Option<Vec<u8>> = .None
     let prev_mode: u16 = 493u16
     if had_prev {
         let lst = try {
@@ -818,6 +922,11 @@ priv fn run_upgrade_activation_locked(
             } catch {
                 std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing live binary symlink ($kind)" },
             }
+            prev_bin_referent_bytes = try {
+                .Some(std.sys.Fs.read(plan.live_bin)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
         } else {
             if lst.mode != 0u16 {
                 prev_mode = lst.mode
@@ -828,6 +937,7 @@ priv fn run_upgrade_activation_locked(
 
     let had_prev_alias = path_exists_strict(plan.alias_bin)?
     let prev_alias_symlink_target = ""
+    let prev_alias_referent_bytes: Option<Vec<u8>> = .None
     let prev_alias_mode: u16 = 493u16
     if had_prev_alias {
         ensure_prev_dir_safe(prev_dir)?
@@ -841,6 +951,11 @@ priv fn run_upgrade_activation_locked(
                 std.sys.Fs.read_link(plan.alias_bin)?
             } catch {
                 std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias symlink ($kind)" },
+            }
+            prev_alias_referent_bytes = try {
+                .Some(std.sys.Fs.read(plan.alias_bin)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
             }
         } else {
             if ast.mode != 0u16 {
@@ -968,6 +1083,20 @@ priv fn run_upgrade_activation_locked(
                         }
                     },
                 }
+                if prev_bin_referent_bytes is .Some(exp_ref) {
+                    let act_ref = try {
+                        std.sys.Fs.read(plan.live_bin)?
+                    } catch {
+                        std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                            msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
+                        },
+                    }
+                    if !bytes_equal_exact(exp_ref, act_ref) {
+                        fail .RollbackFailed {
+                            msg: "restored symlink binary ${plan.live_bin} failed referent byte verification",
+                        }
+                    }
+                }
             } else {
                 write_atomic_from_file(prev_bin, plan.live_bin) catch {
                     e => fail .RollbackFailed {
@@ -1003,6 +1132,22 @@ priv fn run_upgrade_activation_locked(
         }
 
         restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
+        if !prev_alias_symlink_target.is_empty() {
+            if prev_alias_referent_bytes is .Some(exp_alias_ref) {
+                let act_alias_ref = try {
+                    std.sys.Fs.read(plan.alias_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                        msg: "failed to read restored alias symlink referent ${ep} for rollback verification ($kind)",
+                    },
+                }
+                if !bytes_equal_exact(exp_alias_ref, act_alias_ref) {
+                    fail .RollbackFailed {
+                        msg: "restored alias symlink ${plan.alias_bin} failed referent byte verification",
+                    }
+                }
+            }
+        }
 
         let fail_msg = if had_prev {
             "Post-swap verification failed; rolled back and verified previous known-good binary and alias"

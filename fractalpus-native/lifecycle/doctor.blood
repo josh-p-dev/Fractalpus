@@ -555,7 +555,10 @@ priv fn doc_normalize_path_lexical(raw: str) -> str {
     }
     let prefix = ""
     let rest = s.clone()
-    if s.starts_with("/") {
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
         prefix = "/"
         rest = s[1..].clone()
     } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
@@ -656,11 +659,19 @@ priv fn doc_is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn doc_resolve_path_physical(raw_path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(raw_path) catch {
+        std.sys.IoError { .. } => raw_path.clone(),
+    }
+    doc_normalize_path_lexical(resolved)
+}
+
 /// Resolves the primary repository root for a linked git worktree, matching
 /// `scripts/config_loader.py:resolve_primary_repo_root` and `fractalpus/doctor.py:1984-2043`.
+/// Resolves symlinks physically BEFORE collapsing `..` segments.
 /// Returns `.None` for normal repos, submodules, bare repos, self-loops, or non-git dirs.
 priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std.sys.Fs } {
-    let norm_repo = doc_normalize_path_lexical(repo_root)
+    let norm_repo = doc_resolve_path_physical(repo_root)
     let dot_git = doc_normalize_path_lexical(std.path.join(norm_repo, ".git"))
     if !doc_is_file(dot_git) {
         return .None
@@ -685,11 +696,12 @@ priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std
     if raw_gitdir.is_empty() {
         return .None
     }
-    let gitdir_path = if doc_is_abs_path(raw_gitdir) {
-        doc_normalize_path_lexical(raw_gitdir)
+    let gitdir_joined = if doc_is_abs_path(raw_gitdir) {
+        doc_normalize_slashes(raw_gitdir)
     } else {
-        doc_normalize_path_lexical(std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir)))
+        std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir))
     }
+    let gitdir_path = doc_resolve_path_physical(gitdir_joined)
 
     let commondir_file = doc_normalize_path_lexical(std.path.join(gitdir_path, "commondir"))
     if !doc_is_file(commondir_file) {
@@ -700,11 +712,12 @@ priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std
     if cd_text.is_empty() {
         return .None
     }
-    let common_git_dir = if doc_is_abs_path(cd_text) {
-        doc_normalize_path_lexical(cd_text)
+    let common_joined = if doc_is_abs_path(cd_text) {
+        doc_normalize_slashes(cd_text)
     } else {
-        doc_normalize_path_lexical(std.path.join(gitdir_path, doc_normalize_slashes(cd_text)))
+        std.path.join(gitdir_path, doc_normalize_slashes(cd_text))
     }
+    let common_git_dir = doc_resolve_path_physical(common_joined)
 
     if common_git_dir.is_empty() {
         return .None
@@ -1190,9 +1203,10 @@ priv fn doc_check_hooks_wiring(opts: DoctorOptions) -> DoctorCheck needs { std.s
 
 priv fn doc_check_mission_authority(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
     let mission_path = std.path.join(std.path.join(repo_root, ".ops"), "MISSION.json")
-    let raw_opt = doc_read_text_opt(mission_path)
-    let .Some(raw) = raw_opt else {
-        return doc_make_check("mission_authority", "warn", "missing .ops/MISSION.json", false)
+    let raw = match doc_read_file_strict(mission_path) {
+        .Missing => return doc_make_check("mission_authority", "warn", "missing .ops/MISSION.json", false),
+        .Unreadable { msg } => return doc_make_check("mission_authority", "fail", "unreadable .ops/MISSION.json ($msg)", false),
+        .Present { content } => content,
     }
     let m_opt = doc_parse_json_map(raw)
     let .Some(m) = m_opt else {
@@ -1327,9 +1341,10 @@ priv fn doc_value_is_truthy(v: std.json.Value) -> bool {
 
 priv fn doc_check_capability_ledger(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
     let ledger_path = std.path.join(std.path.join(repo_root, ".ops"), "capability_ledger.jsonl")
-    let raw_opt = doc_read_text_opt(ledger_path)
-    let .Some(raw) = raw_opt else {
-        return doc_make_check("capability_ledger", "pass", "absent (.ops/capability_ledger.jsonl)", false)
+    let raw = match doc_read_file_strict(ledger_path) {
+        .Missing => return doc_make_check("capability_ledger", "pass", "absent (.ops/capability_ledger.jsonl)", false),
+        .Unreadable { msg } => return doc_make_check("capability_ledger", "fail", "unreadable .ops/capability_ledger.jsonl ($msg)", false),
+        .Present { content } => content,
     }
 
     let lines = raw.split("\n")
@@ -1384,9 +1399,10 @@ priv fn doc_check_plugin_conflicts(plugin_dir: str) -> DoctorCheck needs { std.s
     }
 
     let manifest_path = std.path.join(plugin_dir, "plugin.json")
-    let raw_opt = doc_read_text_opt(manifest_path)
-    let .Some(raw) = raw_opt else {
-        return doc_make_check("plugin_conflicts", "fail", "missing plugin.json in $plugin_dir", false)
+    let raw = match doc_read_file_strict(manifest_path) {
+        .Missing => return doc_make_check("plugin_conflicts", "fail", "missing plugin.json in $plugin_dir", false),
+        .Unreadable { msg } => return doc_make_check("plugin_conflicts", "fail", "unreadable plugin.json in $plugin_dir ($msg)", false),
+        .Present { content } => content,
     }
     let m_opt = doc_parse_json_map(raw)
     let .Some(m) = m_opt else {

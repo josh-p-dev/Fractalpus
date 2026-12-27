@@ -170,6 +170,130 @@ function Test-PathsOverlap {
     return $false
 }
 
+function Get-ReparseTargetOrNull {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        return $null
+    }
+    $isReparse = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if (-not $isReparse) {
+        return $null
+    }
+    $targetProp = $item.PSObject.Properties['Target']
+    if ($null -ne $targetProp -and $null -ne $targetProp.Value) {
+        if ($targetProp.Value -is [System.Array] -and $targetProp.Value.Length -gt 0) {
+            return [string]$targetProp.Value[0]
+        }
+        $ts = [string]$targetProp.Value
+        if (-not [string]::IsNullOrWhiteSpace($ts)) {
+            return $ts
+        }
+    }
+    throw ("Unable to inspect reparse point target for '{0}'." -f $Path)
+}
+
+function Test-PathIsSameOrUnder {
+    param(
+        [Parameter(Mandatory = $true)][string]$Candidate,
+        [Parameter(Mandatory = $true)][string]$Base
+    )
+    $c = Get-NormalizedPath -Path $Candidate
+    $b = Get-NormalizedPath -Path $Base
+    if ([string]::Equals($c, $b, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $bPrefix = $b.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    return $c.StartsWith($bPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-PathTraversesDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$RawPath,
+        [Parameter(Mandatory = $true)][string]$ForbiddenDir
+    )
+    $forbLex = Get-NormalizedPath -Path $ForbiddenDir
+    $forbPhys = Resolve-PhysicalPathForOverlap -Path $ForbiddenDir
+
+    $fullRaw = [System.IO.Path]::GetFullPath($RawPath)
+    $root = [System.IO.Path]::GetPathRoot($fullRaw)
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        throw ("Unable to determine path root for '{0}'." -f $RawPath)
+    }
+    $cur = $root.TrimEnd('\', '/')
+    if ($cur.Length -eq 2 -and $cur[1] -eq ':') {
+        $cur = $cur + '\'
+    }
+    $rest = $fullRaw.Substring($root.Length)
+    $segs = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($part in ($rest -split '[\\/]')) {
+        if (-not [string]::IsNullOrEmpty($part) -and $part -ne '.') {
+            $segs.Add($part)
+        }
+    }
+
+    $hops = 0
+    while ($segs.Count -gt 0) {
+        $seg = $segs[0]
+        $segs.RemoveAt(0)
+        if ($seg -eq '..') {
+            $parent = Split-Path -Path $cur -Parent
+            if (-not [string]::IsNullOrWhiteSpace($parent)) {
+                $cur = $parent
+            }
+            if ((Test-PathIsSameOrUnder -Candidate $cur -Base $forbLex) -or (Test-PathIsSameOrUnder -Candidate $cur -Base $forbPhys)) {
+                return $true
+            }
+            continue
+        }
+        $next = Join-Path $cur $seg
+        if ((Test-PathIsSameOrUnder -Candidate $next -Base $forbLex) -or (Test-PathIsSameOrUnder -Candidate $next -Base $forbPhys)) {
+            return $true
+        }
+        $reparseTarget = Get-ReparseTargetOrNull -Path $next
+        if ($null -ne $reparseTarget) {
+            $hops++
+            if ($hops -gt 32) {
+                throw ("Refusing path '{0}': reparse/symlink chain exceeded maximum depth (32)." -f $RawPath)
+            }
+            $tClean = $reparseTarget
+            if ($tClean.StartsWith('\??\', [System.StringComparison]::Ordinal)) {
+                $tClean = $tClean.Substring(4)
+            } elseif ($tClean.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+                $tClean = $tClean.Substring(4)
+            }
+            $tRoot = [System.IO.Path]::GetPathRoot($tClean)
+            $tParts = New-Object 'System.Collections.Generic.List[string]'
+            if (-not [string]::IsNullOrWhiteSpace($tRoot) -and [System.IO.Path]::IsPathRooted($tClean)) {
+                $cur = $tRoot.TrimEnd('\', '/')
+                if ($cur.Length -eq 2 -and $cur[1] -eq ':') {
+                    $cur = $cur + '\'
+                }
+                $tRest = $tClean.Substring($tRoot.Length)
+            } else {
+                $tRest = $tClean
+            }
+            foreach ($tp in ($tRest -split '[\\/]')) {
+                if (-not [string]::IsNullOrEmpty($tp) -and $tp -ne '.') {
+                    $tParts.Add($tp)
+                }
+            }
+            for ($k = $tParts.Count - 1; $k -ge 0; $k--) {
+                $segs.Insert(0, $tParts[$k])
+            }
+            continue
+        }
+        $cur = $next
+        if (Test-Path -LiteralPath $cur) {
+            $curPhys = Resolve-PhysicalPathForOverlap -Path $cur
+            if ((Test-PathIsSameOrUnder -Candidate $curPhys -Base $forbLex) -or (Test-PathIsSameOrUnder -Candidate $curPhys -Base $forbPhys)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
 function Assert-NonOverlappingDestinations {
     param(
         [Parameter(Mandatory = $true)][string]$InstallDirPath,
@@ -177,20 +301,20 @@ function Assert-NonOverlappingDestinations {
         [Parameter(Mandatory = $true)][string]$PrevDirPath,
         [string]$StagingRootPath = ''
     )
-    if (Test-PathsOverlap -PathA $InstallDirPath -PathB $PluginDirPath) {
+    if ((Test-PathsOverlap -PathA $InstallDirPath -PathB $PluginDirPath) -or (Test-PathTraversesDir -RawPath $InstallDirPath -ForbiddenDir $PluginDirPath) -or (Test-PathTraversesDir -RawPath $PluginDirPath -ForbiddenDir $InstallDirPath)) {
         throw ("Refusing overlapping InstallDir ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $InstallDirPath, $PluginDirPath)
     }
-    if (Test-PathsOverlap -PathA $PrevDirPath -PathB $PluginDirPath) {
+    if ((Test-PathsOverlap -PathA $PrevDirPath -PathB $PluginDirPath) -or (Test-PathTraversesDir -RawPath $PrevDirPath -ForbiddenDir $PluginDirPath) -or (Test-PathTraversesDir -RawPath $PluginDirPath -ForbiddenDir $PrevDirPath)) {
         throw ("Refusing overlapping rollback snapshot ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $PrevDirPath, $PluginDirPath)
     }
     if (-not [string]::IsNullOrWhiteSpace($StagingRootPath)) {
-        if (Test-PathsOverlap -PathA $InstallDirPath -PathB $StagingRootPath) {
+        if ((Test-PathsOverlap -PathA $InstallDirPath -PathB $StagingRootPath) -or (Test-PathTraversesDir -RawPath $InstallDirPath -ForbiddenDir $StagingRootPath) -or (Test-PathTraversesDir -RawPath $StagingRootPath -ForbiddenDir $InstallDirPath)) {
             throw ("Refusing overlapping InstallDir ('{0}') and staging root ('{1}'); destinations must be disjoint trees." -f $InstallDirPath, $StagingRootPath)
         }
-        if (Test-PathsOverlap -PathA $PrevDirPath -PathB $StagingRootPath) {
+        if ((Test-PathsOverlap -PathA $PrevDirPath -PathB $StagingRootPath) -or (Test-PathTraversesDir -RawPath $PrevDirPath -ForbiddenDir $StagingRootPath) -or (Test-PathTraversesDir -RawPath $StagingRootPath -ForbiddenDir $PrevDirPath)) {
             throw ("Refusing overlapping rollback snapshot ('{0}') and staging root ('{1}'); destinations must be disjoint trees." -f $PrevDirPath, $StagingRootPath)
         }
-        if (Test-PathsOverlap -PathA $StagingRootPath -PathB $PluginDirPath) {
+        if ((Test-PathsOverlap -PathA $StagingRootPath -PathB $PluginDirPath) -or (Test-PathTraversesDir -RawPath $StagingRootPath -ForbiddenDir $PluginDirPath) -or (Test-PathTraversesDir -RawPath $PluginDirPath -ForbiddenDir $StagingRootPath)) {
             throw ("Refusing overlapping staging root ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $StagingRootPath, $PluginDirPath)
         }
     }
@@ -1130,14 +1254,35 @@ function Assert-SymlinkNotTargetingPrevDir {
     if ($null -eq $symTarget) {
         return
     }
-    $candidate = if ([System.IO.Path]::IsPathRooted($symTarget)) {
-        $symTarget
+    if (Test-PathTraversesDir -RawPath $Path -ForbiddenDir $PrevDir) {
+        throw ("Refusing installation: symlink '{0}' traverses or targets rollback snapshot directory '{1}' ('{2}')." -f $Path, $PrevDir, $symTarget)
+    }
+}
+
+function Test-AliasTargetDependsOnNative {
+    param(
+        [Parameter(Mandatory = $true)][string]$AliasPath,
+        [Parameter(Mandatory = $true)][string]$AliasTarget,
+        [Parameter(Mandatory = $true)][string]$LiveBinary
+    )
+    $aliasDir = Split-Path -Path $AliasPath -Parent
+    $liveNorm = Get-NormalizedPath -Path $LiveBinary
+    $liveLeaf = Split-Path -Path $liveNorm -Leaf
+    if ([string]::Equals($AliasTarget, $liveLeaf, [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($AliasTarget, ('.\' + $liveLeaf), [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($AliasTarget, ('./' + $liveLeaf), [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $cand = if ([System.IO.Path]::IsPathRooted($AliasTarget)) {
+        Get-NormalizedPath -Path $AliasTarget
     } else {
-        Join-Path (Split-Path -Path $Path -Parent) $symTarget
+        Get-NormalizedPath -Path (Join-Path $aliasDir $AliasTarget)
     }
-    if (Test-PathsOverlap -PathA $candidate -PathB $PrevDir) {
-        throw ("Refusing installation: symlink '{0}' targets rollback snapshot directory '{1}' ('{2}')." -f $Path, $PrevDir, $symTarget)
+    if ([string]::Equals($cand, $liveNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
     }
+    if (Test-PathsOverlap -PathA $cand -PathB $liveNorm) {
+        return $true
+    }
+    return $false
 }
 
 function New-RollbackSnapshot {
@@ -1161,6 +1306,14 @@ function New-RollbackSnapshot {
     $prevAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
     $prevBinIsSymlink = ($null -ne $prevBinTarget)
     $prevAliasIsSymlink = ($null -ne $prevAliasTarget)
+    $prevBinReferentSha = $null
+    $prevAliasReferentSha = $null
+    if ($prevBinIsSymlink -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
+        $prevBinReferentSha = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    }
+    if ($prevAliasIsSymlink -and (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
+        $prevAliasReferentSha = (Get-FileHash -LiteralPath $AliasBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    }
     $hasPrevBin = $prevBinIsSymlink -or (Test-Path -LiteralPath $LiveBinary -PathType Leaf)
     $hasPrevAlias = $prevAliasIsSymlink -or (Test-Path -LiteralPath $AliasBinary -PathType Leaf)
     $hasPrevPlugin = $IncludePlugin -and (Test-Path -LiteralPath $TargetPluginDir -PathType Container)
@@ -1183,8 +1336,10 @@ function New-RollbackSnapshot {
             has_plugin = $hasPrevPlugin
             binary_is_symlink = $prevBinIsSymlink
             binary_symlink_target = $prevBinTarget
+            binary_referent_sha256 = $prevBinReferentSha
             alias_is_symlink = $prevAliasIsSymlink
             alias_symlink_target = $prevAliasTarget
+            alias_referent_sha256 = $prevAliasReferentSha
             install_dir = (Split-Path -Path $LiveBinary -Parent)
             native_binary = $LiveBinary
             alias_binary = $AliasBinary
@@ -1207,14 +1362,16 @@ function New-RollbackSnapshot {
             Remove-Item -LiteralPath $prevOld -Recurse -Force
         }
         return @{
-            PrevDir            = $prevDir
-            HasPrevBinary      = $hasPrevBin
-            HasPrevAlias       = $hasPrevAlias
-            HasPrevPlugin      = $hasPrevPlugin
-            PrevBinaryIsSymlink = $prevBinIsSymlink
-            PrevBinaryTarget   = $prevBinTarget
-            PrevAliasIsSymlink = $prevAliasIsSymlink
-            PrevAliasTarget    = $prevAliasTarget
+            PrevDir               = $prevDir
+            HasPrevBinary         = $hasPrevBin
+            HasPrevAlias          = $hasPrevAlias
+            HasPrevPlugin         = $hasPrevPlugin
+            PrevBinaryIsSymlink   = $prevBinIsSymlink
+            PrevBinaryTarget      = $prevBinTarget
+            PrevBinaryReferentSha = $prevBinReferentSha
+            PrevAliasIsSymlink    = $prevAliasIsSymlink
+            PrevAliasTarget       = $prevAliasTarget
+            PrevAliasReferentSha  = $prevAliasReferentSha
         }
     } finally {
         if (Test-Path -LiteralPath $tmpPrev) {
@@ -1263,10 +1420,17 @@ function Restore-FromSnapshot {
                     }
                     [void](New-Item -ItemType SymbolicLink -Path $LiveBinary -Target $Snapshot.PrevBinaryTarget -Force)
                     $restoredTarget = Get-SymlinkTargetOrNull -Path $LiveBinary
-                    if ([string]::Equals($restoredTarget, $Snapshot.PrevBinaryTarget, [System.StringComparison]::Ordinal)) {
-                        $nativeRestoredVerified = $true
-                    } else {
+                    if (-not [string]::Equals($restoredTarget, $Snapshot.PrevBinaryTarget, [System.StringComparison]::Ordinal)) {
                         $rollbackErrors.Add("Restored binary symlink target mismatch for '$LiveBinary'.")
+                    } elseif (-not [string]::IsNullOrWhiteSpace($Snapshot.PrevBinaryReferentSha)) {
+                        $actualRefSha = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        if (-not [string]::Equals($actualRefSha, $Snapshot.PrevBinaryReferentSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $rollbackErrors.Add("Restored binary symlink referent SHA-256 mismatch for '$LiveBinary'.")
+                        } else {
+                            $nativeRestoredVerified = $true
+                        }
+                    } else {
+                        $nativeRestoredVerified = $true
                     }
                 } catch {
                     $rollbackErrors.Add("Failed to restore binary symlink '$LiveBinary' -> '$($Snapshot.PrevBinaryTarget)': $($_.Exception.Message)")
@@ -1310,24 +1474,37 @@ function Restore-FromSnapshot {
             }
         } elseif ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
             try {
-                Remove-Item -LiteralPath $LiveBinary -Force
+                Remove-Item -LiteralPath $LiveBinary -Force -ErrorAction Stop
+                $nativeRestoredVerified = $true
             } catch {
                 $rollbackErrors.Add("Failed to remove failed fresh binary '$LiveBinary': $($_.Exception.Message)")
             }
+        } else {
+            $nativeRestoredVerified = $true
         }
     }
 
     if ($BinaryWasSwapped -or $AliasWasSwapped) {
         if ($Snapshot.HasPrevAlias) {
             if ($Snapshot.PrevAliasIsSymlink) {
-                try {
-                    [void](New-Item -ItemType SymbolicLink -Path $AliasBinary -Target $Snapshot.PrevAliasTarget -Force)
-                    $restoredAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
-                    if (-not [string]::Equals($restoredAliasTarget, $Snapshot.PrevAliasTarget, [System.StringComparison]::Ordinal)) {
-                        $rollbackErrors.Add("Restored alias symlink target mismatch for '$AliasBinary'.")
+                $aliasDependsOnNative = Test-AliasTargetDependsOnNative -AliasPath $AliasBinary -AliasTarget $Snapshot.PrevAliasTarget -LiveBinary $LiveBinary
+                if ($aliasDependsOnNative -and (-not $nativeRestoredVerified)) {
+                    $rollbackErrors.Add("Refusing to restore dependent alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)' because native binary restoration was not verified.")
+                } else {
+                    try {
+                        [void](New-Item -ItemType SymbolicLink -Path $AliasBinary -Target $Snapshot.PrevAliasTarget -Force)
+                        $restoredAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
+                        if (-not [string]::Equals($restoredAliasTarget, $Snapshot.PrevAliasTarget, [System.StringComparison]::Ordinal)) {
+                            $rollbackErrors.Add("Restored alias symlink target mismatch for '$AliasBinary'.")
+                        } elseif (-not [string]::IsNullOrWhiteSpace($Snapshot.PrevAliasReferentSha)) {
+                            $actualAliasRefSha = (Get-FileHash -LiteralPath $AliasBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                            if (-not [string]::Equals($actualAliasRefSha, $Snapshot.PrevAliasReferentSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $rollbackErrors.Add("Restored alias symlink referent SHA-256 mismatch for '$AliasBinary'.")
+                            }
+                        }
+                    } catch {
+                        $rollbackErrors.Add("Failed to restore alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)': $($_.Exception.Message)")
                     }
-                } catch {
-                    $rollbackErrors.Add("Failed to restore alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)': $($_.Exception.Message)")
                 }
             } else {
                 $snapAlias = Join-Path $Snapshot.PrevDir 'fractalpus.exe'

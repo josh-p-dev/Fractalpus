@@ -129,18 +129,23 @@ priv layer ForbidAllProcess: std.sys.Process {
     fn exit(_code: u8) { () }
 }
 
-/// Process layer verifying curl is only invoked for https:// URLs and enforces --proto =https.
+/// Process layer verifying curl is only invoked for https:// URLs and enforces BOTH
+/// `--proto =https` AND `--proto-redir =https`.
 priv layer RecordingHttpsProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let saw_proto_https = false
+        let saw_proto_redir_https = false
         let saw_https_url = false
         let n = cmd.args.len()
         loop (i: u64 = 0u64) {
             if i >= n {
                 break
             }
-            if cmd.args[i] == "=https" {
+            if cmd.args[i] == "--proto" && i + 1u64 < n && cmd.args[i + 1u64] == "=https" {
                 saw_proto_https = true
+            }
+            if cmd.args[i] == "--proto-redir" && i + 1u64 < n && cmd.args[i + 1u64] == "=https" {
+                saw_proto_redir_https = true
             }
             if cmd.args[i].starts_with("https://") {
                 saw_https_url = true
@@ -154,7 +159,7 @@ priv layer RecordingHttpsProcess: std.sys.Process {
             }
             continue(i + 1u64)
         }
-        if !saw_proto_https || !saw_https_url {
+        if !saw_proto_https || !saw_proto_redir_https || !saw_https_url {
             return std.sys.Output {
                 status: std.sys.Exit.Code { code: 2u8 },
                 stdout: "",
@@ -527,9 +532,24 @@ test "upgrade_arg_guards_and_zero_mutation_modes" {
     }
     assert alias_name_rejected
 
-    // Explicit filesystem-root --install-root must fail closed with InvalidArgs (never fall back to self_path).
+    // Explicit filesystem-root or whitespace-only --install-root must fail closed with InvalidArgs.
+    let ws_arg_rejected = try {
+        let _o = parse_upgrade_args(["--install-root", "   "])?
+        false
+    } catch {
+        LifecycleError.InvalidArgs { .. } => true,
+        LifecycleError.IoError { .. }
+        | LifecycleError.CryptoError { .. }
+        | LifecycleError.NetworkError { .. }
+        | LifecycleError.IntegrityMismatch { .. }
+        | LifecycleError.CanaryFailed { .. }
+        | LifecycleError.RollbackFailed { .. }
+        | LifecycleError.ConfigError { .. } => false,
+    }
+    assert ws_arg_rejected
+
     provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
-        let bad_roots = ["/", "///", "C:/", "C:\\"]
+        let bad_roots = ["/", "///", "/.", "/a/..", "C:/", "C:\\", "   "]
         for br in bad_roots {
             let root_rejected = try {
                 let _r = resolve_install_root(br)?
@@ -969,6 +989,9 @@ test "hook_validator_rejects_echo_and_normalizes_versions" {
 
         let comment_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python #/pre_tool_use_dispatcher.py\"}]}}"
         assert validate_hooks_json_wiring(comment_py) == HooksWiringStatus.Unwired
+
+        let redir_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python </dev/null/pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(redir_py) == HooksWiringStatus.Unwired
 
         // Arbitrary metadata under hooks.metadata must NOT qualify as executable hook wiring!
         let meta_only = "{\"hooks\":{\"metadata\":{\"command\":\"fractalpus hooks pre-tool-use\"}}}"
@@ -1412,9 +1435,11 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
         assert chk_rel.status == "fail"
         assert chk_rel.detail.contains("l1=gemini-4-neon-high")
 
-        // Unreadable (invalid UTF-8) policy override MUST fail closed (never treated as absent).
+        // Unreadable (invalid UTF-8) policy override, mission, and capability ledger MUST fail closed.
         let bad_cfg: Vec<u8> = [255u8, 254u8]
         std.sys.Fs.write("linked_rel/.ops/fractalpus.local.json", bad_cfg)?
+        std.sys.Fs.write("linked_rel/.ops/MISSION.json", bad_cfg)?
+        std.sys.Fs.write("linked_rel/.ops/capability_ledger.jsonl", bad_cfg)?
         let rep_unreadable = run_doctor(DoctorOptions {
             repo_root: "linked_rel",
             fix: false,
@@ -1431,6 +1456,18 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
         }
         assert chk_unr.status == "fail"
         assert chk_unr.detail.contains("unreadable .ops/fractalpus.local.json")
+        let .Some(chk_unr_m) = t_find_check(rep_unreadable.checks, "mission_authority") else {
+            assert false
+            return
+        }
+        assert chk_unr_m.status == "fail"
+        assert chk_unr_m.detail.contains("unreadable .ops/MISSION.json")
+        let .Some(chk_unr_l) = t_find_check(rep_unreadable.checks, "capability_ledger") else {
+            assert false
+            return
+        }
+        assert chk_unr_l.status == "fail"
+        assert chk_unr_l.detail.contains("unreadable .ops/capability_ledger.jsonl")
     }
 }
 
@@ -1543,8 +1580,8 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         std.sys.Fs.remove("install_dir/fractalpus")?
         t_write_text("install_dir/fractalpus", "DIFFERENT_ALIAS_BYTES")?
         provide {
-            PlatformProvider.Fixed(linux_target),
-            ExternalHttps.Mock(https_map),
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
             TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
             CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
         } {
@@ -1565,5 +1602,34 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         }
         assert t_read_text("install_dir/.prev_known_good/fractalpus")? == "SNAPSHOT_REFERENT_BYTES"
         assert t_read_text("install_dir/fractalpus-native")? == "SNAPSHOT_REFERENT_BYTES"
+
+        // Intermediate snapshot traversal (hop -> .prev_known_good/sub, native -> hop/../fractalpus)
+        // MUST ALSO be refused BEFORE mutating .prev_known_good!
+        std.sys.Fs.make_dir_all("install_dir/.prev_known_good/sub")?
+        std.sys.Fs.symlink(".prev_known_good/sub", "install_dir/hop")?
+        std.sys.Fs.remove("install_dir/fractalpus-native")?
+        std.sys.Fs.symlink("hop/../fractalpus", "install_dir/fractalpus-native")?
+        provide {
+            PlatformProvider.Fixed(linux_target),
+            ExternalHttps.Mock(https_map),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
+        } {
+            let hop_dep_msg = try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+                ""
+            } catch {
+                LifecycleError.IoError { msg, .. } => msg,
+                LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => "WRONG_ERR",
+            }
+            assert hop_dep_msg == "refusing symlink targeting rollback snapshot directory"
+        }
+        assert t_read_text("install_dir/.prev_known_good/fractalpus")? == "SNAPSHOT_REFERENT_BYTES"
     }
 }

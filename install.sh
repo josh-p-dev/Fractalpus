@@ -298,21 +298,184 @@ physical_paths_overlap() {
     return 1
 }
 
-validate_non_overlapping_destinations() {
-    if physical_paths_overlap "$INSTALL_DIR" "$PLUGIN_DIR"; then
-        die "Refusing overlapping --install-dir ('${INSTALL_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
+path_is_same_or_under() {
+    local p="${1%/}"
+    local base="${2%/}"
+    [ -n "$p" ] || p="/"
+    [ -n "$base" ] || base="/"
+    if [ "$p" = "$base" ] || [ "$base" = "/" ]; then
+        return 0
     fi
-    if physical_paths_overlap "$PREV_DIR" "$PLUGIN_DIR"; then
+    case "$p" in
+        "${base}/"*) return 0 ;;
+    esac
+    return 1
+}
+
+resolve_physical_path_deepest() {
+    local p="$1"
+    local ex="$p" tail=""
+    while [ ! -e "$ex" ] && [ ! -L "$ex" ] && [ "$ex" != "/" ]; do
+        if [ -z "$tail" ]; then
+            tail="$(basename "$ex")"
+        else
+            tail="$(basename "$ex")/${tail}"
+        fi
+        ex="$(dirname "$ex")"
+    done
+    if [ -d "$ex" ]; then
+        ex="$(cd -P "$ex" && pwd -P)" \
+            || die "Failed to physically resolve existing directory '${ex}'."
+    elif [ -e "$ex" ] && [ ! -L "$ex" ]; then
+        local par
+        par="$(cd -P "$(dirname "$ex")" && pwd -P)" \
+            || die "Failed to physically resolve parent directory of '${ex}'."
+        if [ "$par" = "/" ]; then
+            ex="/$(basename "$ex")"
+        else
+            ex="${par}/$(basename "$ex")"
+        fi
+    fi
+    if [ -z "$tail" ]; then
+        printf '%s' "$ex"
+    elif [ "$ex" = "/" ]; then
+        printf '/%s' "$tail"
+    else
+        printf '%s/%s' "$ex" "$tail"
+    fi
+}
+
+path_traverses_dir() {
+    # Returns 0 iff walking raw_path left-to-right across every intermediate component,
+    # symlink hop, and '..' segment enters or equals forbidden_dir (before collapsing '..').
+    local raw_path="$1"
+    local forbidden_dir="$2"
+    local forb_lex forb_phys
+    forb_lex="$(canonicalize_parent_preserve_leaf "$forbidden_dir")"
+    forb_phys="$(resolve_physical_path_deepest "$forb_lex")"
+
+    local cur="" rest="" seg="" next="" target="" cur_phys=""
+    local hops=0
+    case "$raw_path" in
+        /*)
+            cur="/"
+            rest="${raw_path#/}"
+            ;;
+        *)
+            cur="$(pwd -P)"
+            rest="$raw_path"
+            ;;
+    esac
+
+    if path_is_same_or_under "$cur" "$forb_lex" || path_is_same_or_under "$cur" "$forb_phys" \
+        || { [ -e "$forb_phys" ] && [ "$cur" -ef "$forb_phys" ]; }; then
+        return 0
+    fi
+
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                seg="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                seg="$rest"
+                rest=""
+                ;;
+        esac
+        case "$seg" in
+            ""|.)
+                continue
+                ;;
+            ..)
+                cur="$(dirname "$cur")"
+                if [ -d "$cur" ]; then
+                    cur="$(cd -P "$cur" && pwd -P)" \
+                        || die "Failed to physically resolve directory '${cur}'."
+                fi
+                if path_is_same_or_under "$cur" "$forb_lex" || path_is_same_or_under "$cur" "$forb_phys" \
+                    || { [ -e "$forb_phys" ] && [ "$cur" -ef "$forb_phys" ]; }; then
+                    return 0
+                fi
+                continue
+                ;;
+        esac
+        if [ "$cur" = "/" ]; then
+            next="/${seg}"
+        else
+            next="${cur}/${seg}"
+        fi
+        if path_is_same_or_under "$next" "$forb_lex" || path_is_same_or_under "$next" "$forb_phys" \
+            || { [ -e "$forb_phys" ] && [ "$next" -ef "$forb_phys" ]; }; then
+            return 0
+        fi
+        if [ -L "$next" ]; then
+            hops=$((hops + 1))
+            if [ "$hops" -gt 32 ]; then
+                die "Refusing path '${raw_path}': symlink chain exceeded maximum depth (32)."
+            fi
+            target="$(readlink "$next")" \
+                || die "Failed to read symlink target for '${next}'."
+            case "$target" in
+                /*)
+                    cur="/"
+                    if [ -n "$rest" ]; then
+                        rest="${target#/}/${rest}"
+                    else
+                        rest="${target#/}"
+                    fi
+                    ;;
+                *)
+                    if [ -n "$rest" ]; then
+                        rest="${target}/${rest}"
+                    else
+                        rest="${target}"
+                    fi
+                    ;;
+            esac
+            continue
+        fi
+        cur="$next"
+        if [ -d "$cur" ]; then
+            cur_phys="$(cd -P "$cur" && pwd -P)" \
+                || die "Failed to physically resolve directory '${cur}'."
+            if path_is_same_or_under "$cur_phys" "$forb_lex" || path_is_same_or_under "$cur_phys" "$forb_phys" \
+                || { [ -e "$forb_phys" ] && [ "$cur_phys" -ef "$forb_phys" ]; }; then
+                return 0
+            fi
+            cur="$cur_phys"
+        fi
+    done
+    return 1
+}
+
+validate_non_overlapping_destinations() {
+    if physical_paths_overlap "$INSTALL_DIR" "$PLUGIN_DIR" \
+        || path_traverses_dir "$INSTALL_DIR" "$PLUGIN_DIR" \
+        || path_traverses_dir "$PLUGIN_DIR" "$INSTALL_DIR" \
+        || { [ -n "${RAW_INSTALL_DIR:-}" ] && path_traverses_dir "$RAW_INSTALL_DIR" "$PLUGIN_DIR"; } \
+        || { [ -n "${RAW_PLUGIN_DIR:-}" ] && path_traverses_dir "$RAW_PLUGIN_DIR" "$INSTALL_DIR"; }; then
+        die "Refusing overlapping or plugin-dependent --install-dir ('${INSTALL_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
+    fi
+    if physical_paths_overlap "$PREV_DIR" "$PLUGIN_DIR" \
+        || path_traverses_dir "$PREV_DIR" "$PLUGIN_DIR" \
+        || path_traverses_dir "$PLUGIN_DIR" "$PREV_DIR"; then
         die "Refusing overlapping rollback snapshot ('${PREV_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
     fi
     if [ -n "${STAGING_PARENT:-}" ]; then
-        if physical_paths_overlap "$INSTALL_DIR" "$STAGING_PARENT"; then
+        if physical_paths_overlap "$INSTALL_DIR" "$STAGING_PARENT" \
+            || path_traverses_dir "$INSTALL_DIR" "$STAGING_PARENT" \
+            || path_traverses_dir "$STAGING_PARENT" "$INSTALL_DIR"; then
             die "Refusing overlapping --install-dir ('${INSTALL_DIR}') and staging directory ('${STAGING_PARENT}'); destinations must be disjoint trees."
         fi
-        if physical_paths_overlap "$PREV_DIR" "$STAGING_PARENT"; then
+        if physical_paths_overlap "$PREV_DIR" "$STAGING_PARENT" \
+            || path_traverses_dir "$PREV_DIR" "$STAGING_PARENT" \
+            || path_traverses_dir "$STAGING_PARENT" "$PREV_DIR"; then
             die "Refusing overlapping rollback snapshot ('${PREV_DIR}') and staging directory ('${STAGING_PARENT}'); destinations must be disjoint trees."
         fi
-        if physical_paths_overlap "$STAGING_PARENT" "$PLUGIN_DIR"; then
+        if physical_paths_overlap "$STAGING_PARENT" "$PLUGIN_DIR" \
+            || path_traverses_dir "$STAGING_PARENT" "$PLUGIN_DIR" \
+            || path_traverses_dir "$PLUGIN_DIR" "$STAGING_PARENT"; then
             die "Refusing overlapping staging directory ('${STAGING_PARENT}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
         fi
     fi
@@ -1121,6 +1284,16 @@ validate_plugin_subtree_safe() {
     if [ -d "$target" ]; then
         die "Refusing to sync plugin file over directory: ${target}"
     fi
+    # Reject any nested symlinks inside replaceable plugin subtrees (pcp, skills, rules).
+    local nested_sym=""
+    for item in pcp skills rules; do
+        if [ -d "${PLUGIN_DIR}/${item}" ]; then
+            nested_sym="$(find "${PLUGIN_DIR}/${item}" -type l 2>/dev/null | head -n 1 || true)"
+            if [ -n "$nested_sym" ]; then
+                die "Refusing plugin destination containing nested symlink: ${nested_sym}"
+            fi
+        fi
+    done
 }
 
 plugin_root_has_syncable_assets() {
@@ -1210,30 +1383,32 @@ validate_prev_dir_safe() {
     fi
 }
 
+compute_sha256_value() {
+    local file_path="$1"
+    if [ -z "${SHA256_TOOL:-}" ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            SHA256_TOOL="sha256sum"
+        elif command -v shasum >/dev/null 2>&1; then
+            SHA256_TOOL="shasum"
+        else
+            return 1
+        fi
+    fi
+    if [ "$SHA256_TOOL" = "sha256sum" ]; then
+        sha256sum "$file_path" | awk '{print tolower($1)}'
+    else
+        shasum -a 256 "$file_path" | awk '{print tolower($1)}'
+    fi
+}
+
 validate_symlink_not_in_prev() {
     local link_path="$1"
-    local cur="$link_path"
-    local hops=0 target next_path
-    while [ -L "$cur" ]; do
-        hops=$((hops + 1))
-        if [ "$hops" -gt 16 ]; then
-            die "Refusing installation: symlink chain at '${link_path}' exceeded maximum depth."
-        fi
-        target="$(readlink "$cur")" \
-            || die "Failed to read symlink target for '${cur}'."
-        case "$target" in
-            /*)
-                next_path="$(canonicalize_parent_preserve_leaf "$target")"
-                ;;
-            *)
-                next_path="$(canonicalize_parent_preserve_leaf "$(dirname "$cur")/${target}")"
-                ;;
-        esac
-        if physical_paths_overlap "$next_path" "$PREV_DIR"; then
-            die "Refusing installation: symlink '${link_path}' targets rollback snapshot directory '${PREV_DIR}' ('${target}')."
-        fi
-        cur="$next_path"
-    done
+    if [ ! -L "$link_path" ]; then
+        return 0
+    fi
+    if path_traverses_dir "$link_path" "$PREV_DIR"; then
+        die "Refusing installation: symlink '${link_path}' traverses or targets rollback snapshot directory '${PREV_DIR}'."
+    fi
 }
 
 replace_symlink_atomic() {
@@ -1273,8 +1448,10 @@ snapshot_prev_known_good() {
     HAD_PREV_BIN=0
     HAD_PREV_BIN_TYPE="none"
     HAD_PREV_BIN_TARGET=""
+    HAD_PREV_BIN_REFERENT_SHA=""
     HAD_PREV_ALIAS_TYPE="none"
     HAD_PREV_ALIAS_TARGET=""
+    HAD_PREV_ALIAS_REFERENT_SHA=""
     HAD_PREV_PLUGIN=0
 
     if [ -L "$native_bin" ]; then
@@ -1282,6 +1459,10 @@ snapshot_prev_known_good() {
             || die "Failed to read existing native binary symlink target."
         printf '%s' "$HAD_PREV_BIN_TARGET" > "${prev_new}/fractalpus-native.symlink_target" \
             || die "Failed to record existing native binary symlink target in .prev_known_good."
+        if [ -f "$native_bin" ]; then
+            HAD_PREV_BIN_REFERENT_SHA="$(compute_sha256_value "$native_bin")" \
+                || die "Failed to compute pre-mutation referent SHA-256 for '${native_bin}'."
+        fi
         HAD_PREV_BIN_TYPE="symlink"
         HAD_PREV_BIN=1
     elif [ -f "$native_bin" ]; then
@@ -1296,6 +1477,10 @@ snapshot_prev_known_good() {
             || die "Failed to read existing alias symlink target."
         printf '%s' "$HAD_PREV_ALIAS_TARGET" > "${prev_new}/fractalpus.symlink_target" \
             || die "Failed to record existing alias symlink target in .prev_known_good."
+        if [ -f "$alias_bin" ]; then
+            HAD_PREV_ALIAS_REFERENT_SHA="$(compute_sha256_value "$alias_bin")" \
+                || die "Failed to compute pre-mutation referent SHA-256 for '${alias_bin}'."
+        fi
         HAD_PREV_ALIAS_TYPE="symlink"
     elif [ -f "$alias_bin" ]; then
         cp -p "$alias_bin" "${prev_new}/fractalpus" \
@@ -1330,35 +1515,130 @@ snapshot_prev_known_good() {
     fi
 }
 
+alias_target_depends_on_native() {
+    local target="$1"
+    local native_bin="$2"
+    local resolved_target=""
+    case "$target" in
+        /*)
+            resolved_target="$(canonicalize_parent_preserve_leaf "$target")"
+            ;;
+        *)
+            resolved_target="$(canonicalize_parent_preserve_leaf "${INSTALL_DIR}/${target}")"
+            ;;
+    esac
+    if [ "$resolved_target" = "$native_bin" ] || [ "$target" = "fractalpus-native" ] || [ "$target" = "./fractalpus-native" ]; then
+        return 0
+    fi
+    if [ -e "$native_bin" ] && [ -e "$resolved_target" ] && [ "$resolved_target" -ef "$native_bin" ]; then
+        return 0
+    fi
+    return 1
+}
+
 restore_from_prev() {
     set +e
     printf 'Rolling back to previous known-good state...\n' >&2
     local native_bin="${INSTALL_DIR}/fractalpus-native"
     local alias_bin="${INSTALL_DIR}/fractalpus"
+    local rb_errors=0
+    local native_restored_ok=0
+    local sym_target="" actual_target="" actual_sha=""
+
+    # Remove potentially failed alias first so it never points at a failed binary during rollback.
+    if [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+        if ! rm -f "$alias_bin" || [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+            printf 'Rollback error: failed to remove mutated alias %s.\n' "$alias_bin" >&2
+            rb_errors=$((rb_errors + 1))
+        fi
+    fi
+
+    # Restore plugin first if mutated so no installation path depends on stale plugin state.
+    if [ "${PLUGIN_MUTATED:-0}" -eq 1 ]; then
+        if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
+            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+                printf 'Rollback error: failed to cleanly remove mutated plugin directory %s before restore.\n' "$PLUGIN_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! mkdir -p "$(dirname "$PLUGIN_DIR")" || ! cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"; then
+                printf 'Rollback error: failed to restore plugin directory %s from %s/plugin.\n' "$PLUGIN_DIR" "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            fi
+        elif [ "$HAD_PREV_PLUGIN" -eq 0 ] && [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ]; then
+            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+                printf 'Rollback error: failed to remove partially created plugin directory %s.\n' "$PLUGIN_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            fi
+        fi
+    fi
 
     case "$HAD_PREV_BIN_TYPE" in
         symlink)
             mkdir -p "$INSTALL_DIR"
-            if [ -n "$HAD_PREV_BIN_TARGET" ]; then
-                replace_symlink_atomic "$HAD_PREV_BIN_TARGET" "$native_bin"
-            elif [ -f "${PREV_DIR}/fractalpus-native.symlink_target" ]; then
-                replace_symlink_atomic "$(cat "${PREV_DIR}/fractalpus-native.symlink_target")" "$native_bin"
+            sym_target="$HAD_PREV_BIN_TARGET"
+            if [ -z "$sym_target" ] && [ -f "${PREV_DIR}/fractalpus-native.symlink_target" ]; then
+                sym_target="$(cat "${PREV_DIR}/fractalpus-native.symlink_target")"
+            fi
+            if [ -z "$sym_target" ]; then
+                printf 'Rollback error: missing recorded symlink target for %s.\n' "$native_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! replace_symlink_atomic "$sym_target" "$native_bin"; then
+                printf 'Rollback error: failed to restore native symlink %s -> %s.\n' "$native_bin" "$sym_target" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                actual_target="$(readlink "$native_bin" 2>/dev/null || true)"
+                if [ "$actual_target" != "$sym_target" ]; then
+                    printf 'Rollback error: restored native symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
+                    rb_errors=$((rb_errors + 1))
+                elif [ -n "${HAD_PREV_BIN_REFERENT_SHA:-}" ]; then
+                    actual_sha="$(compute_sha256_value "$native_bin" 2>/dev/null || true)"
+                    if [ "$actual_sha" != "$HAD_PREV_BIN_REFERENT_SHA" ]; then
+                        printf 'Rollback error: restored native symlink referent SHA-256 mismatch.\n' >&2
+                        rb_errors=$((rb_errors + 1))
+                    else
+                        native_restored_ok=1
+                    fi
+                else
+                    native_restored_ok=1
+                fi
             fi
             ;;
         file)
-            if [ -f "${PREV_DIR}/fractalpus-native" ]; then
-                mkdir -p "$INSTALL_DIR"
-                cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
-                    && mv -f "${native_bin}.rollback.$$" "$native_bin"
+            if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
+                printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! mkdir -p "$INSTALL_DIR" \
+                || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
+                || ! mv -f "${native_bin}.rollback.$$" "$native_bin" \
+                || ! cmp -s "${PREV_DIR}/fractalpus-native" "$native_bin"; then
+                rm -f "${native_bin}.rollback.$$" 2>/dev/null || true
+                printf 'Rollback error: failed to restore and verify native binary %s.\n' "$native_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                native_restored_ok=1
             fi
             ;;
         none|*)
-            if [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "${PREV_DIR}/fractalpus-native" ]; then
-                mkdir -p "$INSTALL_DIR"
-                cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
-                    && mv -f "${native_bin}.rollback.$$" "$native_bin"
-            elif [ "$HAD_PREV_BIN" -eq 0 ]; then
-                rm -f "$native_bin"
+            if [ "$HAD_PREV_BIN" -eq 1 ]; then
+                if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
+                    printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
+                    rb_errors=$((rb_errors + 1))
+                elif ! mkdir -p "$INSTALL_DIR" \
+                    || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
+                    || ! mv -f "${native_bin}.rollback.$$" "$native_bin" \
+                    || ! cmp -s "${PREV_DIR}/fractalpus-native" "$native_bin"; then
+                    rm -f "${native_bin}.rollback.$$" 2>/dev/null || true
+                    printf 'Rollback error: failed to restore and verify native binary %s.\n' "$native_bin" >&2
+                    rb_errors=$((rb_errors + 1))
+                else
+                    native_restored_ok=1
+                fi
+            else
+                if ! rm -f "$native_bin" || [ -e "$native_bin" ] || [ -L "$native_bin" ]; then
+                    printf 'Rollback error: failed to remove failed fresh native binary %s.\n' "$native_bin" >&2
+                    rb_errors=$((rb_errors + 1))
+                else
+                    native_restored_ok=1
+                fi
             fi
             ;;
     esac
@@ -1366,37 +1646,57 @@ restore_from_prev() {
     case "$HAD_PREV_ALIAS_TYPE" in
         symlink)
             mkdir -p "$INSTALL_DIR"
-            if [ -n "$HAD_PREV_ALIAS_TARGET" ]; then
-                replace_symlink_atomic "$HAD_PREV_ALIAS_TARGET" "$alias_bin"
-            elif [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
-                replace_symlink_atomic "$(cat "${PREV_DIR}/fractalpus.symlink_target")" "$alias_bin"
+            sym_target="$HAD_PREV_ALIAS_TARGET"
+            if [ -z "$sym_target" ] && [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
+                sym_target="$(cat "${PREV_DIR}/fractalpus.symlink_target")"
+            fi
+            if [ -z "$sym_target" ]; then
+                printf 'Rollback error: missing recorded symlink target for alias %s.\n' "$alias_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            elif alias_target_depends_on_native "$sym_target" "$native_bin" && [ "$native_restored_ok" -ne 1 ]; then
+                printf 'Rollback error: refusing to restore alias symlink %s -> %s because native binary restoration was not verified.\n' "$alias_bin" "$sym_target" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! replace_symlink_atomic "$sym_target" "$alias_bin"; then
+                printf 'Rollback error: failed to restore alias symlink %s -> %s.\n' "$alias_bin" "$sym_target" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                actual_target="$(readlink "$alias_bin" 2>/dev/null || true)"
+                if [ "$actual_target" != "$sym_target" ]; then
+                    printf 'Rollback error: restored alias symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
+                    rb_errors=$((rb_errors + 1))
+                elif [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ]; then
+                    actual_sha="$(compute_sha256_value "$alias_bin" 2>/dev/null || true)"
+                    if [ "$actual_sha" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
+                        printf 'Rollback error: restored alias symlink referent SHA-256 mismatch.\n' >&2
+                        rb_errors=$((rb_errors + 1))
+                    fi
+                fi
             fi
             ;;
         file)
-            if [ -f "${PREV_DIR}/fractalpus" ]; then
-                mkdir -p "$INSTALL_DIR"
-                cp -p "${PREV_DIR}/fractalpus" "${alias_bin}.rollback.$$" \
-                    && mv -f "${alias_bin}.rollback.$$" "$alias_bin"
+            if [ ! -f "${PREV_DIR}/fractalpus" ]; then
+                printf 'Rollback error: snapshot alias missing at %s/fractalpus.\n' "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! mkdir -p "$INSTALL_DIR" \
+                || ! cp -p "${PREV_DIR}/fractalpus" "${alias_bin}.rollback.$$" \
+                || ! mv -f "${alias_bin}.rollback.$$" "$alias_bin" \
+                || ! cmp -s "${PREV_DIR}/fractalpus" "$alias_bin"; then
+                rm -f "${alias_bin}.rollback.$$" 2>/dev/null || true
+                printf 'Rollback error: failed to restore and verify alias file %s.\n' "$alias_bin" >&2
+                rb_errors=$((rb_errors + 1))
             fi
             ;;
         none|*)
-            rm -f "$alias_bin"
+            if [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+                if ! rm -f "$alias_bin" || [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+                    printf 'Rollback error: failed to remove failed fresh alias %s.\n' "$alias_bin" >&2
+                    rb_errors=$((rb_errors + 1))
+                fi
+            fi
             ;;
     esac
 
-    if [ "${PLUGIN_MUTATED:-0}" -eq 1 ]; then
-        if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
-            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
-                printf 'Rollback error: failed to cleanly remove mutated plugin directory %s before restore.\n' "$PLUGIN_DIR" >&2
-            elif ! mkdir -p "$(dirname "$PLUGIN_DIR")" || ! cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"; then
-                printf 'Rollback error: failed to restore plugin directory %s from %s/plugin.\n' "$PLUGIN_DIR" "$PREV_DIR" >&2
-            fi
-        elif [ "$HAD_PREV_PLUGIN" -eq 0 ] && [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ]; then
-            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
-                printf 'Rollback error: failed to remove partially created plugin directory %s.\n' "$PLUGIN_DIR" >&2
-            fi
-        fi
-    fi
+    [ "$rb_errors" -eq 0 ]
 }
 
 flock_fd_nonblocking() {
@@ -1508,7 +1808,12 @@ release_install_lock() {
 cleanup() {
     local exit_code=$?
     if [ "${ROLLBACK_ARMED:-0}" -eq 1 ]; then
-        restore_from_prev
+        if ! restore_from_prev; then
+            printf 'RollbackFailed: one or more rollback restoration steps failed.\n' >&2
+            if [ "$exit_code" -eq 0 ]; then
+                exit_code=1
+            fi
+        fi
     fi
     release_install_lock
     if [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; then
@@ -1522,30 +1827,88 @@ cleanup() {
 
 rc_has_path_entry() {
     local rc_file="$1"
-    local target="$2"
+    local target="${2%/}"
+    [ -n "$target" ] || target="/"
     awk -v dir="$target" '
-        /^[[:space:]]*#/ { next }
-        {
-            line = $0
-            while (match(line, /(^|[[:space:];&|])(export[[:space:]]+)?PATH\+?=/) > 0) {
-                rhs = substr(line, RSTART + RLENGTH)
-                seg = rhs
-                if (match(seg, /[;#]/) > 0) {
-                    seg = substr(seg, 1, RSTART - 1)
+        function strip_comments(raw,    i, n, ch, prev, in_sq, in_dq, esc, out) {
+            n = length(raw)
+            in_sq = 0; in_dq = 0; esc = 0; out = ""
+            for (i = 1; i <= n; i++) {
+                ch = substr(raw, i, 1)
+                if (esc) {
+                    out = out ch
+                    esc = 0
+                    continue
                 }
-                start = 1
-                dlen = length(dir)
-                while ((idx = index(substr(seg, start), dir)) > 0) {
-                    pos = start + idx - 1
-                    prev = (pos > 1) ? substr(seg, pos - 1, 1) : ""
-                    after = substr(seg, pos + dlen, 1)
-                    prev_ok = (prev == "" || prev == "=" || prev == ":" || prev == "\"" || prev == "'"'"'" || prev == " " || prev == "\t")
-                    after_ok = (after == "" || after == ":" || after == "\"" || after == "'"'"'" || after == " " || after == "\t")
-                    if (prev_ok && after_ok) {
+                if (ch == "\\" && !in_sq) {
+                    out = out ch
+                    esc = 1
+                    continue
+                }
+                if (ch == "'"'"'" && !in_dq) {
+                    in_sq = !in_sq
+                    out = out ch
+                    continue
+                }
+                if (ch == "\"" && !in_sq) {
+                    in_dq = !in_dq
+                    out = out ch
+                    continue
+                }
+                if (ch == "#" && !in_sq && !in_dq) {
+                    prev = (i > 1) ? substr(raw, i - 1, 1) : ""
+                    if (i == 1 || prev ~ /[ \t;&|]/) {
+                        break
+                    }
+                }
+                out = out ch
+            }
+            return out
+        }
+        function read_rhs_value(s,    i, n, ch, in_sq, in_dq, esc, val) {
+            n = length(s)
+            in_sq = 0; in_dq = 0; esc = 0; val = ""
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (esc) {
+                    val = val ch
+                    esc = 0
+                    continue
+                }
+                if (ch == "\\" && !in_sq) {
+                    esc = 1
+                    continue
+                }
+                if (ch == "'"'"'" && !in_dq) {
+                    in_sq = !in_sq
+                    continue
+                }
+                if (ch == "\"" && !in_sq) {
+                    in_dq = !in_dq
+                    continue
+                }
+                if (!in_sq && !in_dq && ch ~ /[ \t;&|]/) {
+                    break
+                }
+                val = val ch
+            }
+            return val
+        }
+        {
+            line = strip_comments($0)
+            while (match(line, /(^|[ \t;&|])(export[ \t]+)?PATH\+?=/) > 0) {
+                rhs = substr(line, RSTART + RLENGTH)
+                val = read_rhs_value(rhs)
+                cnt = split(val, entries, ":")
+                for (k = 1; k <= cnt; k++) {
+                    e = entries[k]
+                    while (length(e) > 1 && substr(e, length(e), 1) == "/") {
+                        e = substr(e, 1, length(e) - 1)
+                    }
+                    if (e == dir) {
                         found = 1
                         exit 0
                     }
-                    start = pos + 1
                 }
                 line = rhs
             }
@@ -1587,6 +1950,8 @@ main() {
     parse_args "$@"
     detect_platform
 
+    RAW_INSTALL_DIR="$INSTALL_DIR"
+    RAW_PLUGIN_DIR="$PLUGIN_DIR"
     INSTALL_DIR="$(canonicalize_parent_preserve_leaf "$INSTALL_DIR")"
     PLUGIN_DIR="$(canonicalize_parent_preserve_leaf "$PLUGIN_DIR")"
     if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ]; then

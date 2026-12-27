@@ -240,17 +240,15 @@ def test_compiled_tablet_truncation_unreadable_and_zero_eligible_fail_closed(
     ineligible = run_arrival_tablets(repo, target_paths=["README.md"], tablet_ids=["T-ASTRA-EXECTEST"])
     assert ineligible.verdict == "BLOCKED_P0"
 
-    # PermissionError while reading a matching file fails closed.
-    import fractalpus.epistemic.arrival_tablets as tablets_mod
+    # PermissionError at the filesystem boundary while reading a matching file fails closed.
+    orig_read_bytes = Path.read_bytes
 
-    orig_read = tablets_mod._read_source
-
-    def _deny(path: Path) -> bytes:
-        if path.name == "m_000.py":
+    def _deny(self: Path) -> bytes:
+        if self.name == "m_000.py":
             raise PermissionError("access denied")
-        return orig_read(path)
+        return orig_read_bytes(self)
 
-    monkeypatch.setattr(tablets_mod, "_read_source", _deny)
+    monkeypatch.setattr(Path, "read_bytes", _deny)
     denied = run_arrival_tablets(repo, target_paths=["pkg/m_000.py"], tablet_ids=["T-ASTRA-EXECTEST"])
     assert denied.verdict == "BLOCKED_P0"
     assert any("cannot inspect source" in e for e in denied.diffs[0].evidence)

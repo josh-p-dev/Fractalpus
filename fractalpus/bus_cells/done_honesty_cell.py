@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -17,6 +18,60 @@ from org_bus_supervisor import _read_json_dict_quiet
 
 def _is_nonempty_str(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
+
+
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.done_honesty_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
@@ -704,6 +759,16 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         "decision_effect": decision_effect_info,
         "warning_count": len(warnings),
     }
+    _emit_cell_decision_effect(
+        action="assess_done_honesty",
+        consumer_id="org_bus.honesty_gate_consumer",
+        activation_mechanism="scripts/org_bus.py:validate_done_sentinel",
+        before="unassessed_done",
+        after=f"honesty_assessed:warnings={len(warnings)}",
+        receipt_id=f"honesty:{path.name}",
+        effective=True,
+        detail={"warning_count": len(warnings), "signal_first": signal_first},
+    )
     return {
         "warnings": warnings,
         "signal_first": signal_first,

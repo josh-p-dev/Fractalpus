@@ -14,6 +14,61 @@ from ._shared import get_org_bus
 _HTTP_STATUS_RE = re.compile(r"\bHTTP(?:\s+Error)?\s+(\d{3})\b")
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.durable_inbox_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _resolve_bus_inbox_dir(inbox_dir: pathlib.Path | str | None = None) -> pathlib.Path:
     if inbox_dir is not None and str(inbox_dir).strip():
         return pathlib.Path(inbox_dir)
@@ -93,6 +148,10 @@ def write_durable_inbox_sentinel(
     idem_key = str(idempotency_key or "").strip()
     sup_id = str(supersedes_id or "").strip()
 
+    existing_path: pathlib.Path | None = None
+    existing_msg_id: str | None = None
+    sentinel_path: pathlib.Path | None = None
+
     with ob._manifest_file_lock(target_dir / f".{safe_cid}.inbox.lock"):
         if idem_key or message_id:
             for existing in sorted(target_dir.glob("*.json")):
@@ -106,50 +165,84 @@ def write_durable_inbox_sentinel(
                     continue
                 if str(edata.get("conversation_id") or "").strip() != clean_cid:
                     continue
-                if idem_key and str(edata.get("idempotency_key") or "").strip() == idem_key:
-                    return existing
-                if message_id and str(edata.get("message_id") or "").strip() == msg_id:
-                    return existing
+                if (idem_key and str(edata.get("idempotency_key") or "").strip() == idem_key) or (
+                    message_id and str(edata.get("message_id") or "").strip() == msg_id
+                ):
+                    existing_msg_id = str(edata.get("message_id") or "").strip() or msg_id
+                    existing_path = existing
+                    break
 
-        if sup_id:
-            sup_utc = ob._utc_now_iso()
-            for existing in sorted(target_dir.glob("*.json")):
-                if not existing.is_file():
-                    continue
-                try:
-                    edata = json.loads(existing.read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError, TypeError):
-                    continue
-                if not isinstance(edata, dict):
-                    continue
-                if str(edata.get("conversation_id") or "").strip() != clean_cid:
-                    continue
-                if str(edata.get("message_id") or "").strip() == sup_id:
-                    est = str(edata.get("status") or "").strip().lower()
-                    if est not in {"acknowledged", "superseded"}:
-                        updated = dict(edata)
-                        updated["status"] = "superseded"
-                        updated["superseded_by"] = msg_id
-                        updated["superseded_utc"] = sup_utc
-                        ob._atomic_write_json(existing, updated)
+        if existing_path is None:
+            if sup_id:
+                sup_utc = ob._utc_now_iso()
+                for existing in sorted(target_dir.glob("*.json")):
+                    if not existing.is_file():
+                        continue
+                    try:
+                        edata = json.loads(existing.read_text(encoding="utf-8-sig"))
+                    except (OSError, ValueError, TypeError):
+                        continue
+                    if not isinstance(edata, dict):
+                        continue
+                    if str(edata.get("conversation_id") or "").strip() != clean_cid:
+                        continue
+                    if str(edata.get("message_id") or "").strip() == sup_id:
+                        est = str(edata.get("status") or "").strip().lower()
+                        if est not in {"acknowledged", "superseded"}:
+                            updated = dict(edata)
+                            updated["status"] = "superseded"
+                            updated["superseded_by"] = msg_id
+                            updated["superseded_utc"] = sup_utc
+                            ob._atomic_write_json(existing, updated)
 
-        sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
-        payload: dict[str, Any] = {
-            "message_id": msg_id,
-            "conversation_id": clean_cid,
-            "message": str(text),
-            "ts_utc": ob._utc_now_iso(),
-            "transport": "durable_inbox",
-            "http_status": http_status,
-            "error": str(error),
-            "status": "queued",
-        }
-        if idem_key:
-            payload["idempotency_key"] = idem_key
-        if sup_id:
-            payload["supersedes_id"] = sup_id
-        ob._atomic_write_json(sentinel_path, payload)
-        return sentinel_path
+            sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
+            payload: dict[str, Any] = {
+                "message_id": msg_id,
+                "conversation_id": clean_cid,
+                "message": str(text),
+                "ts_utc": ob._utc_now_iso(),
+                "transport": "durable_inbox",
+                "http_status": http_status,
+                "error": str(error),
+                "status": "queued",
+            }
+            if idem_key:
+                payload["idempotency_key"] = idem_key
+            if sup_id:
+                payload["supersedes_id"] = sup_id
+            ob._atomic_write_json(sentinel_path, payload)
+
+    ops_parent = target_dir.parent if target_dir.name == "bus_inbox" else None
+    if existing_path is not None:
+        dedup_id = existing_msg_id or msg_id
+        _emit_cell_decision_effect(
+            action="write_durable_inbox_sentinel",
+            consumer_id="org_bus.inbox_writer_consumer",
+            activation_mechanism="scripts/org_bus.py:write_durable_inbox_sentinel",
+            before="already_queued",
+            after=f"deduplicated:{dedup_id}",
+            receipt_id=dedup_id,
+            effective=False,
+            crashed=False,
+            ops_dir=ops_parent,
+            detail={"idempotency_hit": True},
+        )
+        return existing_path
+
+    assert sentinel_path is not None
+    _emit_cell_decision_effect(
+        action="write_durable_inbox_sentinel",
+        consumer_id="org_bus.inbox_writer_consumer",
+        activation_mechanism="scripts/org_bus.py:write_durable_inbox_sentinel",
+        before="undelivered",
+        after=f"queued:{msg_id}",
+        receipt_id=msg_id,
+        effective=True,
+        crashed=False,
+        ops_dir=ops_parent,
+        detail={"idempotency_hit": False},
+    )
+    return sentinel_path
 
 
 def read_durable_inbox(
@@ -215,6 +308,17 @@ def read_durable_inbox(
                 except OSError:
                     pass
             messages.append(entry)
+    _emit_cell_decision_effect(
+        action="read_durable_inbox",
+        consumer_id="org_bus.inbox_reader_consumer",
+        activation_mechanism="scripts/org_bus.py:read_durable_inbox",
+        before="queued",
+        after=f"read:{len(messages)}:ack={ack}:full={full}",
+        receipt_id=f"inbox_read:{clean_cid}:{len(messages)}",
+        effective=bool(messages),
+        crashed=False,
+        ops_dir=target_dir.parent if target_dir.name == "bus_inbox" else None,
+    )
     return messages
 
 
@@ -259,6 +363,17 @@ def scan_durable_inbox(
         entry = dict(data)
         entry["inbox_path"] = str(p)
         grouped.setdefault(cid, []).append(entry)
+    _emit_cell_decision_effect(
+        action="scan_durable_inbox",
+        consumer_id="org_bus.inbox_scanner_consumer",
+        activation_mechanism="scripts/org_bus.py:scan_durable_inbox",
+        before="unscanned",
+        after=f"scanned:{len(grouped)}_cids",
+        receipt_id=f"inbox_scan:{len(grouped)}",
+        effective=bool(grouped),
+        crashed=False,
+        ops_dir=target_dir.parent if target_dir.name == "bus_inbox" else None,
+    )
     return grouped
 
 

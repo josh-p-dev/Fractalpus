@@ -300,7 +300,16 @@ def test_batch_retire_partial_failure_honesty_and_exit_code(
     _patch_retire_runtime(monkeypatch, fake_ob, state)
 
     args = _parse_retire_args(
-        ["--cids", "cid-ok-1", "cid-bad", "cid-ok-2", "cid-desc-warn", "--repo-root", str(tmp_path)]
+        [
+            "--cids",
+            "cid-ok-1",
+            "cid-bad",
+            "cid-ok-2",
+            "cid-desc-warn",
+            *(["--no-recursive"] if use_parallel else []),
+            "--repo-root",
+            str(tmp_path),
+        ]
     )
     rc = retire_mod.cmd_retire(args)
     assert rc == 1
@@ -431,6 +440,231 @@ def _probe_cli_isolated(argv: list[str]) -> dict[str, Any]:
     )
     meta["proc_rc"] = proc.returncode
     return meta
+
+
+def test_batch_retire_excluded_root_not_counted_or_cleaned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_ob, state = _make_fake_org_bus(tmp_path)
+
+    def _supervisor_retire(
+        target_cid: str,
+        *,
+        exclude_cids: list[str] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        state["retire_calls"].append(
+            {"conversation_id": target_cid, "exclude_cids": list(exclude_cids or [])}
+        )
+        if target_cid in (exclude_cids or []):
+            return {
+                "retired": "",
+                "new_title": "",
+                "archived": False,
+                "cards_updated": [],
+                "skipped_shift_successors": [target_cid],
+            }
+        return {
+            "retired": target_cid,
+            "conversation_id": target_cid,
+            "archived": True,
+            "cards_updated": [],
+        }
+
+    fake_ob.retire_conversation_tree = _supervisor_retire
+    _patch_retire_runtime(monkeypatch, fake_ob, state)
+
+    rc = retire_mod.cmd_retire(
+        _parse_retire_args(
+            ["--cids", "cid-a", "cid-b", "--exclude-cid", "cid-b", "--repo-root", str(tmp_path)]
+        )
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert [r["conversation_id"] for r in payload["retired"]] == ["cid-a"]
+    assert payload["retired_count"] == 1
+    assert state["post_retire_cids"] == ["cid-a"]
+    assert any(
+        e["conversation_id"] == "cid-b" and e["error"] == "root_excluded_or_skipped"
+        for e in payload["errors"]
+    )
+
+
+def test_batch_retire_overlapping_parent_child_bottom_up_single_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_ob, state = _make_fake_org_bus(tmp_path)
+    fake_ob._load_shift_cards_map = lambda *_a, **_kw: {
+        "cid-parent": {"conversation_id": "cid-parent"},
+        "cid-child": {"conversation_id": "cid-child", "parent_cid": "cid-parent"},
+    }
+    _patch_retire_runtime(monkeypatch, fake_ob, state)
+
+    rc = retire_mod.cmd_retire(
+        _parse_retire_args(["--cids", "cid-parent", "cid-child", "--repo-root", str(tmp_path)])
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [c["conversation_id"] for c in state["retire_calls"]] == ["cid-child", "cid-parent"]
+    assert "cid-parent" in state["retire_calls"][0]["exclude_cids"]
+    assert "cid-child" in state["retire_calls"][1]["exclude_cids"]
+    assert payload["requested_cids"] == ["cid-child", "cid-parent"]
+    assert payload["retired_count"] == 2
+
+
+def test_batch_retire_real_parallel_pool_drains_inflight_before_hooks() -> None:
+    import threading
+
+    from fractalpus.bus_parallel import parallel_retire_tree
+
+    events: list[str] = []
+    ev_lock = threading.Lock()
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+
+    def _retire_one(cid: str) -> dict[str, Any]:
+        with ev_lock:
+            events.append(f"start:{cid}")
+        if cid == "cid-slow":
+            slow_started.set()
+            release_slow.wait(timeout=2.0)
+        with ev_lock:
+            events.append(f"end:{cid}")
+        return {"retired": cid, "conversation_id": cid}
+
+    def _short_timeout_pool(cids: list[str], fn: Any, **_kw: Any) -> list[Any]:
+        # Force timeout on the real ThreadPoolExecutor path while keeping retries from caller.
+        assert _kw.get("retries") == 0
+        t = threading.Timer(0.15, release_slow.set)
+        t.start()
+        return parallel_retire_tree(
+            cids,
+            fn,
+            max_workers=2,
+            timeout_s=0.05,
+            retries=_kw["retries"],
+            retry_backoff_s=0.0,
+        )
+
+    def _post_retire(cids: list[str]) -> dict[str, Any]:
+        with ev_lock:
+            events.append(f"hook:{','.join(sorted(cids))}")
+        assert slow_started.is_set()
+        assert release_slow.is_set()
+        return {"ok": True, "retired_count": len(cids)}
+
+    payload, rc = retire_mod.execute_batch_retire(
+        ["cid-slow", "cid-fast"],
+        retire_one_fn=_retire_one,
+        parallel_retire_fn=_short_timeout_pool,
+        post_retire_fn=_post_retire,
+        reap_orphans_fn=lambda: events.append("reap"),
+        archive=True,
+        recursive=False,
+    )
+    assert rc == 0
+    assert payload["retired_count"] == 2
+    assert events.count("start:cid-slow") == 1
+    assert events.index("end:cid-slow") < events.index("hook:cid-fast,cid-slow")
+    assert events.index("hook:cid-fast,cid-slow") < events.index("reap")
+
+
+def test_batch_retire_all_failed_skips_post_retire_and_reap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_ob, state = _make_fake_org_bus(
+        tmp_path,
+        fail_cids={
+            "cid-f1": RuntimeError("boom 1"),
+            "cid-f2": RuntimeError("boom 2"),
+        },
+    )
+    _patch_retire_runtime(monkeypatch, fake_ob, state)
+
+    rc = retire_mod.cmd_retire(
+        _parse_retire_args(["--cids", "cid-f1", "cid-f2", "--repo-root", str(tmp_path)])
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["retired_count"] == 0
+    assert payload["post_retire"]["skipped"] == "no_retirements"
+    assert state["post_retire_cids"] == []
+    assert state["reap_calls"] == []
+    assert payload["summary"]["reap_orphans"] is False
+    assert payload["summary"]["worktree_cleanup"] is False
+
+
+def test_batch_retire_budget_reservation_single_forward_and_multi_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_ob, state = _make_fake_org_bus(tmp_path)
+    _patch_retire_runtime(monkeypatch, fake_ob, state)
+
+    # Multi-CID with explicit --budget-reservation-id fails before mutation
+    rc_multi = retire_mod.cmd_retire(
+        _parse_retire_args(
+            [
+                "--cids",
+                "cid-1",
+                "cid-2",
+                "--budget-reservation-id",
+                "res-123",
+                "--repo-root",
+                str(tmp_path),
+            ]
+        )
+    )
+    assert rc_multi == 2
+    assert state["retire_calls"] == []
+    assert "budget-reservation-id" in json.loads(capsys.readouterr().err)["error"]
+
+    # Single-CID batch forwards reservation_id to BudgetLedger settlement
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    settled: list[tuple[str, bool]] = []
+
+    class _FakeLedger:
+        def reap_expired(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def _fake_finalize(_ledger: Any, res_id: str, *, ok: bool, **_kw: Any) -> None:
+        settled.append((res_id, ok))
+
+    fake_ob.get_budget_ledger = lambda *_a, **_kw: _FakeLedger()
+    fake_ob.budget_finalize_launch = _fake_finalize
+    rc_single = retire_mod.cmd_retire(
+        _parse_retire_args(
+            [
+                "--cids",
+                "cid-only",
+                "--budget-reservation-id",
+                "res-only",
+                "--repo-root",
+                str(tmp_path),
+            ]
+        )
+    )
+    assert rc_single == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["post_retire"]["budget_settled"] == ["res-only"]
+    assert settled == [("res-only", True)]
+
+
+def test_fast_bus_dispatch_ignores_global_help_flag() -> None:
+    import fractalpus.cli as fcli
+
+    assert fcli._dispatch_bus_fast(["--help", "retire"]) is None
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -1446,6 +1447,78 @@ def resolve_retire_targets(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _is_root_retired(target_cid: str, res: Any) -> tuple[bool, str]:
+    """Verify that ``retire_conversation_tree`` confirmed retiring ``target_cid``."""
+    del target_cid
+    if not isinstance(res, dict):
+        return False, "invalid_retire_response"
+    if res.get("ok") is False:
+        return False, str(res.get("error") or "retire_failed")
+    if str(res.get("status") or "").strip().lower() == "draining":
+        return False, "root_draining"
+    if "retired" in res and not str(res.get("retired") or "").strip():
+        if res.get("skipped_shift_successors"):
+            return False, "root_excluded_or_skipped"
+        return False, "root_not_retired"
+    return True, ""
+
+
+def _order_batch_cids_bottom_up(
+    batch_cids: Sequence[str],
+    cards_map: dict[str, Any] | None,
+) -> list[str]:
+    """Order ``batch_cids`` so descendants precede ancestors (safe on cycles/missing links)."""
+    ordered_input = list(batch_cids)
+    if len(ordered_input) <= 1 or not isinstance(cards_map, dict) or not cards_map:
+        return ordered_input
+    index_by_cid = {cid: idx for idx, cid in enumerate(ordered_input)}
+    batch_set = set(index_by_cid)
+    parent_by_cid: dict[str, str] = {}
+    for cid, card in cards_map.items():
+        if not isinstance(card, dict):
+            continue
+        c_key = str(cid or "").strip()
+        if not c_key:
+            continue
+        p_val = str(
+            card.get("parent_conversation_id")
+            or card.get("parent_cid")
+            or card.get("parent")
+            or ""
+        ).strip()
+        if p_val and p_val != c_key:
+            parent_by_cid[c_key] = p_val
+
+    children_in_batch: dict[str, list[str]] = {cid: [] for cid in ordered_input}
+    for cid in ordered_input:
+        cur = parent_by_cid.get(cid)
+        seen: set[str] = {cid}
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in batch_set:
+                children_in_batch[cur].append(cid)
+                break
+            cur = parent_by_cid.get(cur)
+
+    result: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(cid: str) -> None:
+        if cid in visited or cid in visiting:
+            return
+        visiting.add(cid)
+        for child in sorted(children_in_batch.get(cid, ()), key=lambda c: index_by_cid[c]):
+            _visit(child)
+        visiting.discard(cid)
+        visited.add(cid)
+        result.append(cid)
+
+    for cid in ordered_input:
+        _visit(cid)
+    return result
+
+
 def execute_batch_retire(
     batch_cids: Sequence[str],
     *,
@@ -1506,31 +1579,85 @@ def execute_batch_retire(
     errors: list[dict[str, Any]] = []
     retired_cids: list[str] = []
 
-    if parallel_retire_fn is not None and len(requested) > 1:
+    def _record_result(l_cid: str, res: Any) -> None:
+        confirmed, reason = _is_root_retired(l_cid, res)
+        if not confirmed:
+            err_entry: dict[str, Any] = {
+                "conversation_id": l_cid,
+                "error": reason,
+            }
+            if isinstance(res, dict):
+                if res.get("skipped_shift_successors"):
+                    err_entry["skipped_shift_successors"] = res["skipped_shift_successors"]
+                if res.get("status"):
+                    err_entry["status"] = res["status"]
+            errors.append(err_entry)
+            return
+        retired_entries.append(
+            {"conversation_id": l_cid, "ok": True, "result": res}
+        )
+        retired_cids.append(l_cid)
+        if isinstance(res, dict) and res.get("descendant_errors"):
+            errors.append(
+                {
+                    "conversation_id": l_cid,
+                    "error": "descendant_retire_errors",
+                    "descendant_errors": res["descendant_errors"],
+                }
+            )
+
+    if parallel_retire_fn is not None and len(requested) > 1 and not recursive:
+        lock = threading.Lock()
+        in_flight: dict[str, threading.Event] = {}
+        worker_outcomes: dict[str, tuple[bool, Any]] = {}
+
+        def _guarded_retire_one(l_cid: str) -> dict[str, Any]:
+            with lock:
+                if l_cid in in_flight:
+                    raise RuntimeError(f"retire_already_in_flight: {l_cid}")
+                ev = threading.Event()
+                in_flight[l_cid] = ev
+            try:
+                val = retire_one_fn(l_cid)
+            except Exception as exc:
+                with lock:
+                    worker_outcomes[l_cid] = (False, f"{type(exc).__name__}: {exc}")
+                raise
+            else:
+                with lock:
+                    worker_outcomes[l_cid] = (True, val)
+                return val
+            finally:
+                ev.set()
+
         rpc_results = parallel_retire_fn(
             requested,
-            retire_one_fn,
+            _guarded_retire_one,
             max_workers=8,
             timeout_s=30.0,
-            retries=1,
-            retry_backoff_s=0.5,
+            retries=0,
+            retry_backoff_s=0.0,
         )
+        # Drain every in-flight mutation thread before running hooks or cleanup.
+        with lock:
+            pending_events = list(in_flight.values())
+        for ev in pending_events:
+            ev.wait()
+        with lock:
+            settled_outcomes = dict(worker_outcomes)
+
+        seen_items: set[str] = set()
         for r in rpc_results:
             l_cid = str(getattr(r, "item", "") or "")
-            if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), dict):
-                res = r.value
-                retired_entries.append(
-                    {"conversation_id": l_cid, "ok": True, "result": res}
-                )
-                retired_cids.append(l_cid)
-                if res.get("descendant_errors"):
-                    errors.append(
-                        {
-                            "conversation_id": l_cid,
-                            "error": "descendant_retire_errors",
-                            "descendant_errors": res["descendant_errors"],
-                        }
-                    )
+            seen_items.add(l_cid)
+            if l_cid in settled_outcomes:
+                ok_val, payload_val = settled_outcomes[l_cid]
+                if ok_val:
+                    _record_result(l_cid, payload_val)
+                else:
+                    errors.append({"conversation_id": l_cid, "error": str(payload_val)})
+            elif getattr(r, "ok", False):
+                _record_result(l_cid, getattr(r, "value", None))
             else:
                 errors.append(
                     {
@@ -1538,22 +1665,21 @@ def execute_batch_retire(
                         "error": str(getattr(r, "error", None) or "retire_failed"),
                     }
                 )
+        for l_cid in requested:
+            if l_cid not in seen_items:
+                if l_cid in settled_outcomes:
+                    ok_val, payload_val = settled_outcomes[l_cid]
+                    if ok_val:
+                        _record_result(l_cid, payload_val)
+                    else:
+                        errors.append({"conversation_id": l_cid, "error": str(payload_val)})
+                else:
+                    errors.append({"conversation_id": l_cid, "error": "retire_missing_result"})
     else:
         for l_cid in requested:
             try:
                 res = retire_one_fn(l_cid)
-                retired_entries.append(
-                    {"conversation_id": l_cid, "ok": True, "result": res}
-                )
-                retired_cids.append(l_cid)
-                if isinstance(res, dict) and res.get("descendant_errors"):
-                    errors.append(
-                        {
-                            "conversation_id": l_cid,
-                            "error": "descendant_retire_errors",
-                            "descendant_errors": res["descendant_errors"],
-                        }
-                    )
+                _record_result(l_cid, res)
             except Exception as exc:
                 errors.append(
                     {
@@ -1562,14 +1688,16 @@ def execute_batch_retire(
                     }
                 )
 
-    post_retire = (
-        post_retire_fn(retired_cids)
-        if callable(post_retire_fn)
-        else {"ok": True, "retired_count": len(retired_cids)}
-    )
-
-    if archive and not skip_auto_reap and callable(reap_orphans_fn):
-        reap_orphans_fn()
+    if retired_cids:
+        post_retire = (
+            post_retire_fn(retired_cids)
+            if callable(post_retire_fn)
+            else {"ok": True, "retired_count": len(retired_cids)}
+        )
+        if archive and not skip_auto_reap and callable(reap_orphans_fn):
+            reap_orphans_fn()
+    else:
+        post_retire = {"ok": True, "skipped": "no_retirements", "retired_count": 0}
 
     payload = {
         "batch": True,
@@ -1586,8 +1714,8 @@ def execute_batch_retire(
             "all_succeeded": len(errors) == 0,
             "archive": archive,
             "recursive": recursive,
-            "reap_orphans": bool(archive and not skip_auto_reap),
-            "worktree_cleanup": not skip_worktree_cleanup,
+            "reap_orphans": bool(archive and not skip_auto_reap and retired_cids),
+            "worktree_cleanup": bool(not skip_worktree_cleanup and retired_cids),
         },
         "post_retire": post_retire,
     }
@@ -1642,7 +1770,13 @@ def cmd_retire(args: argparse.Namespace) -> int:
         explicit_shifts_dir=shifts_dir_arg or None,
     )
 
-    def _call_retire_tree(target_cid: str, *, manifest_path_val: str = "") -> dict[str, Any]:
+    def _call_retire_tree(
+        target_cid: str,
+        *,
+        manifest_path_val: str = "",
+        exclude_cids_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_excludes = exclude_cids_arg if exclude_cids_override is None else exclude_cids_override
         try:
             return ob.retire_conversation_tree(
                 target_cid,
@@ -1653,7 +1787,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 repo_root=repo_root_arg,
                 manifest_path=manifest_path_val,
                 cascade_active=cascade_active_flag,
-                exclude_cids=exclude_cids_arg,
+                exclude_cids=eff_excludes,
             )
         except TypeError:
             return ob.retire_conversation_tree(
@@ -1670,6 +1804,51 @@ def cmd_retire(args: argparse.Namespace) -> int:
         return _call_retire_tree(target_cid, manifest_path_val=manifest_arg)
 
     if mode == "batch":
+        res_id_arg = str(getattr(args, "budget_reservation_id", "") or "").strip()
+        if res_id_arg and len(batch_cids) > 1:
+            print(
+                json.dumps(
+                    {
+                        "error": (
+                            "--budget-reservation-id cannot be combined with multiple "
+                            "batch conversation IDs; retire individually or omit it."
+                        ),
+                        "conflicting_flags": ["--budget-reservation-id", "--cids"],
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
+        ordered_batch_cids = list(batch_cids)
+        if recursive_flag and len(ordered_batch_cids) > 1:
+            try:
+                cards_for_order = ob._load_shift_cards_map(
+                    resolved_shifts_dir,
+                    repo_root=resolved_repo,
+                )
+            except Exception:
+                cards_for_order = {}
+            ordered_batch_cids = _order_batch_cids_bottom_up(
+                ordered_batch_cids,
+                cards_for_order,
+            )
+
+        def _retire_batch_cid(target_cid: str) -> dict[str, Any]:
+            if recursive_flag and len(ordered_batch_cids) > 1:
+                sibling_excludes = list(
+                    dict.fromkeys(
+                        [*exclude_cids_arg, *(c for c in ordered_batch_cids if c != target_cid)]
+                    )
+                )
+                return _call_retire_tree(
+                    target_cid,
+                    manifest_path_val=manifest_arg,
+                    exclude_cids_override=sibling_excludes,
+                )
+            return _retire_one_cid(target_cid)
+
         skip_reap = _should_skip_auto_reap(args)
         skip_wt_cleanup = bool(getattr(args, "no_worktree_cleanup", False))
 
@@ -1684,6 +1863,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                     "mode": "batch_cids",
                     "manifest": manifest_arg or None,
                     "shifts_dir": shifts_dir_arg,
+                    "reservation_id": res_id_arg if len(ordered_batch_cids) == 1 else "",
                     "rollback_budget": bool(getattr(args, "rollback_budget", False)),
                     "actual_usd": getattr(args, "actual_usd", None),
                     "skip_worktree_cleanup": skip_wt_cleanup,
@@ -1701,8 +1881,8 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
 
         payload, rc = execute_batch_retire(
-            batch_cids,
-            retire_one_fn=_retire_one_cid,
+            ordered_batch_cids,
+            retire_one_fn=_retire_batch_cid,
             parallel_retire_fn=getattr(ob, "parallel_retire_tree", None),
             post_retire_fn=_batch_post_retire,
             reap_orphans_fn=_batch_reap_orphans,

@@ -1837,7 +1837,7 @@ def _dispatch_bus_fast(bus_args: list[str]) -> int | None:
     """
     if not bus_args:
         return None
-    subcmd = next((tok for tok in bus_args if not tok.startswith("-")), None)
+    subcmd = bus_args[0]
     if subcmd not in ("retire", "status"):
         return None
 

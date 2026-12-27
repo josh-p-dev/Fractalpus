@@ -1,0 +1,164 @@
+namespace fractalpus_intel
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct NoulVector {
+    pub ambiguous_intent: bool,
+    pub missing_context: bool,
+    pub novel_architecture: bool,
+    pub security_sensitive: bool,
+    pub cross_subsystem: bool,
+    pub low_confidence: bool,
+    pub contradictory_evidence: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RouteRequest {
+    pub files_touched: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub deterministic: bool,
+    pub shortlist_check: bool,
+    pub semantic_synthesis: bool,
+    pub confidence_bps: u64,
+    pub nouls: NoulVector,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteDecision {
+    pub ok: bool,
+    pub outcome: str,
+    pub target_layer: str,
+    pub reason: str,
+    pub fired_nouls_count: u64,
+    pub fired_nouls: Vec<str>,
+    pub estimated_micro_usd: u64,
+    pub scoreboard_line: str,
+}
+
+pub fn empty_nouls() -> NoulVector needs {} {
+    NoulVector {
+        ambiguous_intent: false,
+        missing_context: false,
+        novel_architecture: false,
+        security_sensitive: false,
+        cross_subsystem: false,
+        low_confidence: false,
+        contradictory_evidence: false,
+    }
+}
+
+pub fn parse_nouls_csv(csv: str) -> NoulVector needs {} {
+    let ambiguous_intent = false
+    let missing_context = false
+    let novel_architecture = false
+    let security_sensitive = false
+    let cross_subsystem = false
+    let low_confidence = false
+    let contradictory_evidence = false
+    if csv.is_empty() {
+        return empty_nouls()
+    }
+    for raw_tok in csv.split(",") {
+        let tok = raw_tok.trim().lower()
+        if tok == "ambiguous_intent" { ambiguous_intent = true }
+        else if tok == "missing_context" { missing_context = true }
+        else if tok == "novel_architecture" { novel_architecture = true }
+        else if tok == "security_sensitive" { security_sensitive = true }
+        else if tok == "cross_subsystem" { cross_subsystem = true }
+        else if tok == "low_confidence" { low_confidence = true }
+        else if tok == "contradictory_evidence" { contradictory_evidence = true }
+    }
+    NoulVector {
+        ambiguous_intent,
+        missing_context,
+        novel_architecture,
+        security_sensitive,
+        cross_subsystem,
+        low_confidence,
+        contradictory_evidence,
+    }
+}
+
+priv fn collect_fired_nouls(n: NoulVector) -> Vec<str> needs {} {
+    let fired: Vec<str> = []
+    if n.ambiguous_intent { fired.push("ambiguous_intent") }
+    if n.missing_context { fired.push("missing_context") }
+    if n.novel_architecture { fired.push("novel_architecture") }
+    if n.security_sensitive { fired.push("security_sensitive") }
+    if n.cross_subsystem { fired.push("cross_subsystem") }
+    if n.low_confidence { fired.push("low_confidence") }
+    if n.contradictory_evidence { fired.push("contradictory_evidence") }
+    fired
+}
+
+pub fn route_cascade(req: RouteRequest) -> RouteDecision needs {} {
+    let fired = collect_fired_nouls(req.nouls)
+    let fired_n = fired.len()
+
+    // Law 3 & Law 4: 3 consequential outcomes ("act", "escalate", "hold")
+    // 1. "hold" (cannot_tell band)
+    let in_cannot_tell_band = req.confidence_bps >= 4000u64 && req.confidence_bps <= 6000u64
+    if req.nouls.contradictory_evidence
+        || (req.nouls.missing_context && req.nouls.ambiguous_intent)
+        || (in_cannot_tell_band && req.nouls.low_confidence)
+    {
+        let sb = format_scoreboard("human_or_parent_clarify", "hold", req.tokens_in, req.tokens_out)
+        return RouteDecision {
+            ok: true,
+            outcome: "hold",
+            target_layer: "human_or_parent_clarify",
+            reason: "cannot_tell_band",
+            fired_nouls_count: fired_n,
+            fired_nouls: fired,
+            estimated_micro_usd: sb.micro_usd,
+            scoreboard_line: sb.summary_line,
+        }
+    }
+
+    // 2. "escalate" (novel multi-file architecture or fired Noul uncertainty -> Agentic L0-L4)
+    if req.nouls.novel_architecture
+        || req.nouls.cross_subsystem
+        || req.nouls.security_sensitive
+        || req.files_touched > 20u64
+        || fired_n >= 2u64
+    {
+        let sb = format_scoreboard("agentic_l0_l4", "escalate", req.tokens_in, req.tokens_out)
+        return RouteDecision {
+            ok: true,
+            outcome: "escalate",
+            target_layer: "agentic_l0_l4",
+            reason: "fired_noul_or_multi_file_architecture",
+            fired_nouls_count: fired_n,
+            fired_nouls: fired,
+            estimated_micro_usd: sb.micro_usd,
+            scoreboard_line: sb.summary_line,
+        }
+    }
+
+    // 3. "act" -> Blood S0 ($0) | Jev 1.16.0 S1 ($0.021-$0.042/1M) | DeepSeek V4.1-1214 S2 ($0.02/$0.10/1M)
+    let target = if req.deterministic && fired_n == 0u64 {
+        "blood_s0"
+    } else if req.shortlist_check && fired_n == 0u64 {
+        "jev_s1"
+    } else {
+        "deepseek_s2"
+    }
+    let reason = if target == "blood_s0" {
+        "deterministic_zero_cost"
+    } else if target == "jev_s1" {
+        "calibrated_shortlist_gut_check"
+    } else {
+        "semantic_synthesis_s2"
+    }
+    let sb = format_scoreboard(target, "act", req.tokens_in, req.tokens_out)
+    RouteDecision {
+        ok: true,
+        outcome: "act",
+        target_layer: target,
+        reason,
+        fired_nouls_count: fired_n,
+        fired_nouls: fired,
+        estimated_micro_usd: sb.micro_usd,
+        scoreboard_line: sb.summary_line,
+    }
+}

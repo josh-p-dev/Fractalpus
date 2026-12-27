@@ -21,6 +21,7 @@ Package {
         Dep { name: "wire_mesh", source: .Path { path: "../wire_mesh" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "fractalpus_humanizer", source: .Path { path: "../humanizer" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "fractalpus_podcast", source: .Path { path: "../podcast" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "fractalpus_intel", source: .Path { path: "../intel" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

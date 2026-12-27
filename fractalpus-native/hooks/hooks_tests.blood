@@ -316,12 +316,14 @@ test "topology: swarm schedule invoke_subagent and L4 ceiling guards" {
     assert !evaluate_topology_pre_tool(ev_swarm, "L2", topo).allow
     assert evaluate_topology_pre_tool(ev_swarm, "L3", topo).allow
 
-    let ev_sched = empty_hook_event()
-    ev_sched.tool_name = "schedule"
-    ev_sched.has_tool = true
-    assert !evaluate_topology_pre_tool(ev_sched, "L0", topo).allow
-    assert !evaluate_topology_pre_tool(ev_sched, "L1", topo).allow
-    assert !evaluate_topology_pre_tool(ev_sched, "L2", topo).allow
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let sched_l0 = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll\"}}")
+        let sched_l1 = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll\"}}")
+        let sched_l2 = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L2\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll\"}}")
+        assert bb1_parse_decision(sched_l0) is .Some("deny")
+        assert bb1_parse_decision(sched_l1) is .Some("deny")
+        assert bb1_parse_decision(sched_l2) is .Some("deny")
+    }
 
     let ev_res = empty_hook_event()
     ev_res.tool_name = "invoke_subagent"
@@ -407,7 +409,7 @@ test "post_policy: done target redact_secrets safe_cid and is_urgent_record" {
 // =========================================================================
 
 test "integration: --version and empty payload via run_cli" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Env.Test.push_arg("--version")
         let rc = run_cli_args(std.os.args().view_of())
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -415,7 +417,7 @@ test "integration: --version and empty payload via run_cli" {
         assert out.contains("fractalpus-hooks 0.1.0 (blood-native)")
     }
 
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{}")
         let rc = run_cli_args(std.os.args().view_of())
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -425,11 +427,25 @@ test "integration: --version and empty payload via run_cli" {
 }
 
 test "integration: isolation-canary checks the native policy and rejects invalid flags" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         let rc = run_cli_args(["isolation-canary", "--strict", "--json"])
         assert rc == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.trim() == "{\"ok\":true,\"healthy\":true,\"benign_allow_ok\":true,\"secret_block_ok\":true,\"inline_secret_block_ok\":true}"
+        let .Some(parsed) = parse_json_opt(out) else { assert false; return }
+        assert bb1_parse_bool_field(out, "isolated") is .Some(true)
+        let .Some(viols) = parsed.get_view_str("violations") else { assert false; return }
+        assert viols.is_array()
+        assert viols.len() == 0
+        let .Some(probes) = parsed.get_view_str("probes") else { assert false; return }
+        assert probes.is_array()
+        assert probes.len() == 5
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc = run_cli_args(["isolation-canary", "--plugin-root", "/nonexistent_plugin_root", "--strict", "--json"])
+        assert rc == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert bb1_parse_bool_field(out, "ok") is .Some(false)
+        assert bb1_parse_bool_field(out, "isolated") is .Some(false)
     }
     provide { std.sys.Random.Fixed } {
         let broken_cfg = default_safety_config()
@@ -443,13 +459,13 @@ test "integration: isolation-canary checks the native policy and rejects invalid
         let json_out = format_isolation_canary_json(res)
         assert json_out == "{\"ok\":false,\"healthy\":false,\"benign_allow_ok\":true,\"secret_block_ok\":true,\"inline_secret_block_ok\":false}"
     }
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         let rc = run_cli_args(["isolation-canary", "--bad"])
         assert rc == 2
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.trim() == "{\"ok\":false,\"error\":\"unknown_subcommand\"}"
+        assert out.trim() == "{\"ok\":false,\"error\":\"unknown isolation-canary flag\"}"
     }
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\".env.secret.canary\"}}")
         let rc = run_cli_args(["pre-tool-use"])
         assert rc == 0
@@ -506,7 +522,7 @@ test "integration: safety antigravity codex malformed custom config and cul kill
 }
 
 test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?
         std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-l1\",\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"fractalpus/core.py\"}}}")
@@ -516,7 +532,7 @@ test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain
         assert out.contains("\"decision\":\"deny\"")
     }
 
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?
@@ -553,7 +569,7 @@ test "inbox refuses traversal and contended queue mutations" {
 }
 
 test "integration: logical L0 role resolves l0.jsonl and V1 message envelopes under shared sentinel lock" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         std.sys.write_text(
             "/repo/.ops/bus_directory.json",
@@ -575,7 +591,7 @@ test "integration: logical L0 role resolves l0.jsonl and V1 message envelopes un
 }
 
 test "integration: burst urgent alerts overflow without loss across multiple drains" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         let path = "/repo/.ops/bus_inbox/cid-burst.jsonl"
         let filler = std.bytes.Bytes.with_capacity(800)
@@ -667,18 +683,24 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
         let ev = make_cmd_event("run_command", "git status")
         ev.cwd = "/repo"
         ev.conversation_id = "cid-huge"
+        // Under origin/main BB-1's whole-record-first budget contract, drain 1 delivers
+        // in-budget AFTER_HUGE without head-of-line blocking and retains HUGE_HEAD intact;
+        // drain 2 then delivers HUGE_HEAD truncated to budget and removes the empty spool.
         let d1 = drain_urgent_inbox(ev)
-        assert d1.contains("HUGE_HEAD")
-        assert !d1.contains("AFTER_HUGE")
+        assert d1.contains("AFTER_HUGE")
+        assert !d1.contains("HUGE_HEAD")
         assert d1.len() <= 2432
+        assert std.sys.Fs.read_text(path)? == m1
         let d2 = drain_urgent_inbox(ev)
-        assert d2.contains("AFTER_HUGE")
+        assert d2.contains("HUGE_HEAD")
+        assert !d2.contains("AFTER_HUGE")
+        assert d2.len() <= 2432
         assert !fs_exists(path)
     }
 }
 
 test "integration: watchdog alerts drain through native pre-tool-use and preserve pending normal mail" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         let path = "/repo/.ops/bus_inbox/l0.jsonl"
         let normal = "{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"keep\"}\n"
@@ -695,7 +717,7 @@ test "integration: watchdog alerts drain through native pre-tool-use and preserv
 }
 
 test "integration: post_tool_use DONE push preserves normal inbox marks legacy and redacts secrets" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let p_ghp = "ghp_"
         let p_sk = "sk-"
         let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
@@ -832,4 +854,1491 @@ test "prop: random benign git status and echo commands always allowed (200 trial
         continue(trial + 1)
     }
     assert allowed_count == 200
+}
+
+// =========================================================================
+// 5. BB-1F End-to-End Dispatcher Wiring Tests & 10,000-Event Replay Parity
+// =========================================================================
+
+test "integration: session-start and stop dispatchers via run_cli_args" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/CURRENT.md", "# Current\nActive wave BB-1F\n")?
+        std.sys.write_text("/repo/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/repo\",\"revision\":1,\"title\":\"BB-1F\"}")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"session_id\":\"cid-ss\"}")
+        let rc_ss = run_cli_args(["session-start"])
+        let out_ss = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_ss == 0
+        assert out_ss.contains("SESSION-START")
+        assert out_ss.contains("[MISSION-ACTIVE]")
+        assert out_ss.contains("[CURRENT-BOARD]")
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"session_id\":\"cid-ss\"}")
+        let rc_stop = run_cli_args(["stop"])
+        let out_stop = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_stop == 0
+        assert bb1_parse_bool_field(bb1_last_nonempty_line(out_stop), "effective") is .Some(false)
+    }
+}
+
+test "integration: pre-tool-use wires RED-zone gate, extended guards, CoS exempt, and banner" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/red/.ops/shifts")?
+        std.sys.write_text("/red/.ops/shifts/cid-red.json", "{\"level\":\"L1\",\"zone\":\"red\",\"step_count\":999}")?
+
+        // Non-handoff edit denied at RED (initialNumSteps=999 triggers & persists RED)
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/app.py\"}}")
+        let rc1 = run_pre_tool_use()
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc1 == 0
+        assert bb1_parse_decision(bb1_last_nonempty_line(out1)) is .Some("deny")
+        assert out1.contains("SHIFT_ROTATION_TRIGGER")
+
+        // Handoff allowlist file permitted at RED with banner (monotonic persisted RED)
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\"/red/.ops/CURRENT.md\"}}")
+        let rc2 = run_pre_tool_use()
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc2 == 0
+        assert bb1_parse_decision(bb1_last_nonempty_line(out2)) is .Some("allow")
+        assert out2.contains("SHIFT_ROTATION_TRIGGER")
+
+        // schedule(DurationSeconds=...) hard-blocked for GitHub CI polling
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/ok\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll gh run view until CI passes\"}}")
+        let rc3 = run_pre_tool_use()
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc3 == 0
+        assert bb1_parse_decision(bb1_last_nonempty_line(out3)) is .Some("deny")
+
+        // schedule(DurationSeconds=...) hard-blocked for bus-child wait
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/ok\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"wait for child DONE.json\"}}")
+        let rc4 = run_pre_tool_use()
+        let out4 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc4 == 0
+        assert bb1_parse_decision(bb1_last_nonempty_line(out4)) is .Some("deny")
+
+        // PreInvocation appends staleness banner in RED zone
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"invocation_num\":1}")
+        let rc5 = run_pre_invocation()
+        let out5 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc5 == 0
+        assert out5.contains("SHIFT_ROTATION_TRIGGER")
+    }
+}
+
+priv fn bb1_base_event() -> HookEvent {
+    empty_hook_event()
+}
+
+priv fn bb1_count_nonempty_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn bb1_last_nonempty_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            last = t.clone()
+        }
+    }
+    last
+}
+
+priv fn bb1_parse_decision(raw: str) -> Option<str> needs { std.sys.Random } {
+    let .Some(m) = parse_json_opt(raw.trim()) else { return .None }
+    let dec = ascii_lower(map_get_str(m, "decision"))
+    if !dec.is_empty() {
+        return .Some(dec)
+    }
+    if m.get_view_str("hookSpecificOutput") is .Some(hso) {
+        if hso.is_object() {
+            let pdec = ascii_lower(val_get_str(hso, "permissionDecision"))
+            if !pdec.is_empty() {
+                return .Some(pdec)
+            }
+        }
+    }
+    .None
+}
+
+priv fn bb1_parse_bool_field(raw: str, key: str) -> Option<bool> needs { std.sys.Random } {
+    let .Some(m) = parse_json_opt(raw.trim()) else { return .None }
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn bb1_parse_u64_field(raw: str, key: str) -> Option<u64> needs { std.sys.Random } {
+    let .Some(m) = parse_json_opt(raw.trim()) else { return .None }
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn bb1_parse_context(raw: str) -> str needs { std.sys.Random } {
+    let .Some(m) = parse_json_opt(raw.trim()) else { return "" }
+    let direct = map_get_str(m, "additionalContext")
+    if !direct.is_empty() {
+        return direct
+    }
+    if m.get_view_str("hookSpecificOutput") is .Some(hso) {
+        if hso.is_object() {
+            let ac = val_get_str(hso, "additionalContext")
+            if !ac.is_empty() {
+                return ac
+            }
+        }
+    }
+    if m.get_view_str("injectSteps") is .Some(steps) {
+        if steps.is_array() && steps.len() > 0 {
+            if steps.at_view(0) is .Some(s0) {
+                if s0.get_view("systemMessage") is .Some(sm) {
+                    if sm.is_object() {
+                        let msg = val_get_str(sm, "systemMessage")
+                        if !msg.is_empty() {
+                            return msg
+                        }
+                    } else if sm.as_str_view() is .Some(sv) {
+                        return sv.to_owned()
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn bb1_repeat_ascii(byte_val: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        out.push_byte(byte_val)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bb1_parse_epoch_after_marker(text: str) -> Option<u64> {
+    let marker = "[SESSION-START epoch="
+    let start_opt: Option<u64> = try {
+        let idx = text.find(marker)?
+        .Some(idx + marker.len())
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(start) = start_opt else { return .None }
+    let n = text.len()
+    let end: u64 = loop (j: u64 = start) {
+        if j >= n || !is_ascii_digit(text.byte(j)) { break j }
+        continue(j + 1)
+    }
+    if end == start {
+        return .None
+    }
+    let digits: view str = text[start..end]
+    try {
+        let v = std.num.parse_u64(digits.to_owned())?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn bb1_json_decision_matches(resp: str, expect_allow: bool) -> bool needs { std.sys.Random } {
+    let want = if expect_allow { "allow" } else { "deny" }
+    match bb1_parse_decision(resp) {
+        .Some(d) => d == want || (!expect_allow && d == "block"),
+        .None => false,
+    }
+}
+
+// Each quarter covers 50 complete rotations through the oracle, two WAL
+// resets and 25 pairs of alternating Stop outcomes. Keep absolute event IDs
+// so every envelope in the 10,000-event corpus is exercised exactly once.
+test "bb1_10000_event_synthetic_replay_parity 0..2499" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(0)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 2500..4999" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(2500)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 5000..7499" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(5000)?
+    }
+}
+
+test "bb1_10000_event_synthetic_replay_parity 7500..9999" {
+    provide { std.sys.Random.Live } {
+        assert bb1_replay_quarter(7500)?
+    }
+}
+
+priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+
+        // Seed workspaces for mixed-envelope oracle replay across all subsystems.
+        std.sys.Fs.make_dir_all("/ok_repo/.ops")?
+        std.sys.write_text("/ok_repo/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/ok_repo/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/ok_repo\",\"revision\":1,\"title\":\"Replay\"}")?
+        std.sys.write_text("/ok_repo/.ops/CURRENT.md", "# Active\nReplay authorized\n")?
+
+        std.sys.Fs.make_dir_all("/kill_repo/.ops")?
+        std.sys.write_text("/kill_repo/.ops/cul_kill_switch", "stop")?
+
+        std.sys.Fs.make_dir_all("/lock_repo/.ops")?
+        std.sys.write_text("/lock_repo/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/api.blood\n")?
+        std.sys.write_text("/lock_repo/.ops/contract_unlock.json", "{\"path\":\"src/api.blood\",\"level\":\"L1\",\"reason\":\"stale\",\"expiry\":\"1969-12-31T23:59:59Z\"}")?
+
+        std.sys.Fs.make_dir_all("/pr_repo/.ops")?
+        std.sys.write_text("/pr_repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_receipt\":true}}")?
+        std.sys.write_text("/pr_repo/.ops/pr_verify_receipt.json", "{}")?
+
+        std.sys.Fs.make_dir_all("/ss_nomiss/.ops")?
+        std.sys.write_text("/ss_nomiss/.ops/CURRENT.md", "# SecretBoard\nNEVER_INJECT\n")?
+
+        std.sys.Fs.make_dir_all("/ss_b/.ops")?
+        std.sys.write_text("/ss_b/.ops/CURRENT.md", "# OtherWorkspace\nLEAK_FROM_B\n")?
+        std.sys.Fs.make_dir_all("/ss_a/.ops")?
+        std.sys.write_text("/ss_a/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+
+        std.sys.Fs.make_dir_all("/sg_green/.ops/shifts")?
+        std.sys.write_text("/sg_green/.ops/shifts/cid-g.json", "{\"level\":\"L1\"}")?
+
+        std.sys.Fs.make_dir_all("/sg_yellow/.ops/shifts")?
+        std.sys.write_text("/sg_yellow/.ops/shifts/cid-y.json", "{\"level\":\"L1\"}")?
+
+        std.sys.Fs.make_dir_all("/sg_red/.ops/shifts")?
+        std.sys.write_text("/sg_red/.ops/shifts/cid-r.json", "{\"level\":\"L1\"}")?
+        std.sys.Fs.make_dir_all("/sg_red_art/scratch")?
+        std.sys.write_text("/sg_red_art/scratch/.fractalpus_shift_state.json", "{\"cid-r\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+
+        std.sys.Fs.make_dir_all("/replay_wal/.ops")?
+        std.sys.Fs.make_dir_all("/stop_noop/.ops")?
+        std.sys.Fs.make_dir_all("/stop_real/.ops")?
+        std.sys.write_text("/stop_real/.ops/trajectory_wal.jsonl", "{\"status\":\"error\",\"command\":\"git fetch\",\"stderr\":\"boom\"}\n")?
+
+        let p_ghp = "ghp_"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let p_sk = "sk-"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+
+        // Replay 10,000 parameterized mixed raw envelopes across 50 frozen oracle cases.
+        // Covers Antigravity (toolCall), Claude (tool_input), Codex (input),
+        // SessionStart, PostToolUse, Stop with both ALLOW and DENY decisions.
+        let total_events: u64 = 0
+        let allow_count: u64 = 0
+        let deny_count: u64 = 0
+        let mismatches: u64 = 0
+        let leaked_secrets: u64 = 0
+
+        loop (i: u64 = first) {
+            if i >= first + 2500 { break }
+            let slot = i % 50
+            let cid = "r-$i"
+
+            let ok = if slot < 22 {
+                // Safety (17 DENY + 5 ALLOW across AG/Claude/Codex raw envelopes)
+                let (payload, want_allow) = if slot == 0 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo $fake_ghp $i\"}}}", false)
+                } else if slot == 1 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"bash\",\"tool_input\":{\"command\":\"echo $fake_sk $i\"}}", false)
+                } else if slot == 2 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\".env\",\"Content\":\"K=V\"}}}", false)
+                } else if slot == 3 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"read_file\",\"input\":{\"file_path\":\".env.local\"}}", false)
+                } else if slot == 4 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"view_file\",\"args\":{\"AbsolutePath\":\"/ok_repo/.env.production\"}}}", false)
+                } else if slot == 5 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"read_file\",\"tool_input\":{\"file_path\":\"~/.ssh/id_rsa\"}}", false)
+                } else if slot == 6 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"read_file\",\"input\":{\"file_path\":\"~/.aws/credentials\"}}", false)
+                } else if slot == 7 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\".env::$$DATA\"}}}", false)
+                } else if slot == 8 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\"C:.env\"}}}", false)
+                } else if slot == 9 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force origin feat/$i\"}}}", false)
+                } else if slot == 10 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"bash\",\"tool_input\":{\"command\":\"git commit --no-verify -m msg$i\"}}", false)
+                } else if slot == 11 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"shell\",\"input\":{\"command\":\"git push origin :main\"}}", false)
+                } else if slot == 12 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf /worktrees/wt_$i\"}}}", false)
+                } else if slot == 13 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"bash\",\"tool_input\":{\"command\":\"taskkill /F /IM python.exe\"}}", false)
+                } else if slot == 14 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"robocopy C:\\\\src C:\\\\dst /MIR\"}}}", false)
+                } else if slot == 15 {
+                    ("{\"cwd\":\"/kill_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus cul operator click 10 20\"}}}", false)
+                } else if slot == 16 {
+                    ("{\"cwd\":\"/ok_repo\",\"tool_name\":\"run_command\",\"tool_input\":null,\"input\":{\"command\":\"rm -rf /\"}}", false)
+                } else if slot == 17 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"shell\",\"input\":{\"command\":\"taskkill /PID 1234 /F\"}}", true)
+                } else if slot == 18 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"robocopy C:\\\\src C:\\\\dst /MIR /XJ\"}}}", true)
+                } else if slot == 19 {
+                    ("{\"cwd\":\"/ok_repo\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"pytest -k SendInput\"}}}", true)
+                } else if slot == 20 {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"bash\",\"tool_input\":{\"command\":\"git status\"}}", true)
+                } else {
+                    ("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\",\"tool_name\":\"read_file\",\"input\":{\"file_path\":\"README.md\"}}", true)
+                }
+                let resp = evaluate_pre_tool_payload(payload)
+                if want_allow { allow_count += 1 } else { deny_count += 1 }
+                bb1_json_decision_matches(resp, want_allow)
+            } else if slot < 33 {
+                // Topology (7 DENY + 4 ALLOW across L0..L3)
+                let (payload, want_allow) = if slot == 22 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L0\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"TargetFile\":\"src/m_$i.py\"}}}", false)
+                } else if slot == 23 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"session_id\":\"$cid\",\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/m_$i.py\"}}", false)
+                } else if slot == 24 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\".ops/CURRENT.md\"}}}", true)
+                } else if slot == 25 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L3\",\"session_id\":\"$cid\",\"tool_name\":\"edit_file\",\"input\":{\"file_path\":\"src/m_$i.py\"}}", true)
+                } else if slot == 26 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L0\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"swarm\",\"args\":{\"action\":\"add\",\"name\":\"w$i\"}}}", false)
+                } else if slot == 27 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L2\",\"session_id\":\"$cid\",\"tool_name\":\"swarm\",\"tool_input\":{\"action\":\"add\",\"name\":\"w$i\"}}", false)
+                } else if slot == 28 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L3\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"swarm\",\"args\":{\"action\":\"add\",\"name\":\"w$i\"}}}", true)
+                } else if slot == 29 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"invoke_subagent\",\"args\":{\"TypeName\":\"research\"}}}", false)
+                } else if slot == 30 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"invoke_subagent\",\"args\":{\"TypeName\":\"browser\"}}}", true)
+                } else if slot == 31 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L3\",\"session_id\":\"$cid\",\"tool_name\":\"run_command\",\"input\":{\"command\":\"fractalpus\\tbus\\tlaunch-one --level L3 --role b\"}}", false)
+                } else {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L3\",\"conversationId\":\"$cid\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus launch-one --level L4 --role b\"}}}", false)
+                }
+                let resp = evaluate_pre_tool_payload(payload)
+                if want_allow { allow_count += 1 } else { deny_count += 1 }
+                bb1_json_decision_matches(resp, want_allow)
+            } else if slot < 36 {
+                // Schedule (2 DENY polling + 1 ALLOW standing daemon cron)
+                let (payload, want_allow) = if slot == 33 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll gh run view until CI green\"}}", false)
+                } else if slot == 34 {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":15,\"Prompt\":\"wait for child DONE.json\"}}", false)
+                } else {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L1\",\"tool_name\":\"schedule\",\"tool_input\":{\"CronExpression\":\"*/5 * * * *\",\"IsDaemon\":true,\"Prompt\":\"nightly maintenance\"}}", true)
+                }
+                let resp = evaluate_pre_tool_payload(payload)
+                if want_allow { allow_count += 1 } else { deny_count += 1 }
+                bb1_json_decision_matches(resp, want_allow)
+            } else if slot < 41 {
+                // Extended guards (4 DENY + 1 ALLOW)
+                let (payload, want_allow) = if slot == 36 {
+                    ("{\"cwd\":\"/lock_repo\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"docs/../src/api.blood\"}}", false)
+                } else if slot == 37 {
+                    ("{\"cwd\":\"/lock_repo\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/api.blood\"}}", false)
+                } else if slot == 38 {
+                    ("{\"cwd\":\"/pr_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}", false)
+                } else if slot == 39 {
+                    ("{\"cwd\":\"/pr_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"input\":{\"command\":\"gh pr create --title x\"}}", false)
+                } else {
+                    ("{\"cwd\":\"/ok_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch --list\"}}", true)
+                }
+                let resp = evaluate_pre_tool_payload(payload)
+                if want_allow { allow_count += 1 } else { deny_count += 1 }
+                bb1_json_decision_matches(resp, want_allow)
+            } else if slot < 45 {
+                // Staleness (2 ALLOW + 2 DENY)
+                if slot == 41 {
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_green\",\"conversationId\":\"cid-g\",\"level\":\"L1\",\"initialNumSteps\":10,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    allow_count += 1
+                    bb1_json_decision_matches(resp, true)
+                } else if slot == 42 {
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":320,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    allow_count += 1
+                    bb1_json_decision_matches(resp, true) && resp.contains("SHIFT_STALENESS_YELLOW")
+                } else if slot == 43 {
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_red\",\"artifactDirectoryPath\":\"/sg_red_art\",\"conversationId\":\"cid-r\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/blocked_$i.py\"}}")
+                    deny_count += 1
+                    bb1_json_decision_matches(resp, false) && resp.contains("SHIFT_ROTATION_TRIGGER")
+                } else {
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_red\",\"artifactDirectoryPath\":\"/sg_red_art\",\"conversationId\":\"cid-r\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"/sg_red_art/scratch/.fractalpus_shift_state.json\"}}")
+                    deny_count += 1
+                    bb1_json_decision_matches(resp, false)
+                }
+            } else if slot < 48 {
+                // SessionStart (1 authorized ALLOW + 2 rejected-board)
+                if slot == 45 {
+                    let resp = evaluate_session_start_payload("{\"cwd\":\"/ok_repo\",\"session_id\":\"$cid\"}")
+                    let ctx = bb1_parse_context(resp)
+                    allow_count += 1
+                    ctx.contains("[MISSION-ACTIVE]") && ctx.contains("[CURRENT-BOARD]")
+                } else if slot == 46 {
+                    let resp = evaluate_session_start_payload("{\"cwd\":\"/ss_nomiss\",\"session_id\":\"$cid\"}")
+                    let valid_json = parse_json_opt(resp) is .Some(_)
+                    let ctx = bb1_parse_context(resp)
+                    deny_count += 1
+                    valid_json && !ctx.contains("NEVER_INJECT")
+                } else {
+                    let resp = evaluate_session_start_payload("{\"cwd\":\"/ss_b\",\"workspacePaths\":[\"/ss_a\"],\"session_id\":\"$cid\"}")
+                    let valid_json = parse_json_opt(resp) is .Some(_)
+                    let ctx = bb1_parse_context(resp)
+                    deny_count += 1
+                    valid_json && !ctx.contains("LEAK_FROM_B")
+                }
+            } else if slot == 48 {
+                // PostToolUse raw stdin dispatch (run_post_tool_use) + WAL/shard scan + redaction
+                if (i / 50) % 25 == 0 {
+                    let _wr = fs_write_text("/replay_wal/.ops/trajectory_wal.jsonl", "")
+                }
+                let post_ok = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                    std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/replay_wal\",\"session_id\":\"$cid\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo tok=$fake_sk evt=r$i\"}}")
+                    run_post_tool_use() == 0
+                }
+                let wal_buf = std.bytes.Bytes.new()
+                if fs_read_text("/replay_wal/.ops/trajectory_wal.jsonl") is .Some(w0) {
+                    wal_buf.push_str(w0)
+                }
+                if std.sys.Fs.exists("/replay_wal/.ops/trajectory_wal_shards")? {
+                    let shs = std.sys.Fs.list("/replay_wal/.ops/trajectory_wal_shards")?
+                    for sh in shs {
+                        if sh.name.ends_with(".jsonl") {
+                            if fs_read_text(join_path("/replay_wal/.ops/trajectory_wal_shards", sh.name)) is .Some(ws) {
+                                wal_buf.push_str(ws)
+                            }
+                        }
+                    }
+                }
+                let wal_text = wal_buf.to_str() ?? ""
+                if wal_text.contains(fake_sk) {
+                    leaked_secrets += 1
+                }
+                allow_count += 1
+                post_ok && wal_text.contains("evt=r$i") && !wal_text.contains(fake_sk)
+            } else {
+                // Stop raw stdin dispatch (run_stop) alternating no-op vs real consolidation
+                if (i / 50) % 2 == 0 {
+                    let out_noop = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/stop_noop\",\"session_id\":\"$cid\"}")
+                        let _rc = run_stop()
+                        std.sys.Stdio.Capture.stdout_text() ?? ""
+                    }
+                    deny_count += 1
+                    bb1_parse_bool_field(bb1_last_nonempty_line(out_noop), "effective") is .Some(false)
+                } else {
+                    let _rm = fs_remove("/stop_real/.ops/graveyard.jsonl")
+                    let out_real = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/stop_real\",\"session_id\":\"$cid\"}")
+                        let _rc = run_stop()
+                        std.sys.Stdio.Capture.stdout_text() ?? ""
+                    }
+                    allow_count += 1
+                    bb1_parse_bool_field(bb1_last_nonempty_line(out_real), "effective") is .Some(true)
+                }
+            }
+
+            if !ok {
+                mismatches += 1
+            }
+            total_events += 1
+            continue(i + 1)
+        }
+
+        total_events == 2500 && allow_count == 775 && deny_count == 1725
+            && leaked_secrets == 0 && mismatches == 0
+    }
+}
+
+priv fn bb1_format_evt_id(num: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_str("evt-")
+    if num < 10 {
+        out.push_str("000")
+    } else if num < 100 {
+        out.push_str("00")
+    } else if num < 1000 {
+        out.push_str("0")
+    }
+    out.push_u64(num)
+    out.to_str() ?? "evt-0000"
+}
+
+priv fn bb1_write_wal_batch(dir: str, start_id: u64, count: u64, writer_cid: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let empty_root = std.SecureMap.new<str, std.json.Value>() ?? return
+    loop (k: u64 = 0) {
+        if k >= count { break }
+        let eid = bb1_format_evt_id(start_id + k)
+        let ev = HookEvent {
+            tool_name: "run_command",
+            command_line: "echo wal_id=$eid writer=$writer_cid",
+            cwd: dir.clone(),
+            session_id: "$writer_cid",
+            conversation_id: "$writer_cid",
+            ..bb1_base_event()
+        }
+        let _ctx = run_post_tool_jit_wal(empty_root, ev)
+        continue(k + 1)
+    }
+}
+
+test "bb1_wal_same_root_50_unique_events_concurrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bb1_wal_conc")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root_dir = td.path()
+        let ops_dir = join_path(root_dir, ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        let d0 = root_dir.clone()
+        let d1 = root_dir.clone()
+        let d2 = root_dir.clone()
+        let d3 = root_dir.clone()
+        let d4 = root_dir.clone()
+
+        scope {
+            let t0 = fork { bb1_write_wal_batch(d0, 1, 10, "cid-w0") }
+            let t1 = fork { bb1_write_wal_batch(d1, 11, 10, "cid-w1") }
+            let t2 = fork { bb1_write_wal_batch(d2, 21, 10, "cid-w2") }
+            let t3 = fork { bb1_write_wal_batch(d3, 31, 10, "cid-w3") }
+            let t4 = fork { bb1_write_wal_batch(d4, 41, 10, "cid-w4") }
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+        }
+
+        // Reconcile primary WAL plus any writer shards in ops_dir and trajectory_wal_shards/.
+        // Strict #28 contract: EVERY non-empty row must parse as valid JSON, total_rows == 50,
+        // and EVERY evt-0001..evt-0050 must appear EXACTLY ONCE (zero duplicates, zero malformed rows).
+        let id_counts: Vec<u64> = []
+        loop (k: u64 = 0) {
+            if k > 50 { break }
+            id_counts.push(0)
+            continue(k + 1)
+        }
+        let total_rows: u64 = 0
+        let malformed_rows: u64 = 0
+        let unmatched_rows: u64 = 0
+        let wal_files: Vec<str> = []
+        let listed = std.sys.Fs.list(ops_dir)?
+        for entry in listed {
+            let fname = entry.name.clone()
+            if fname.starts_with("trajectory_wal") && fname.ends_with(".jsonl") {
+                wal_files.push(join_path(ops_dir, fname))
+            }
+        }
+        let shards_dir = join_path(ops_dir, "trajectory_wal_shards")
+        if std.sys.Fs.exists(shards_dir)? {
+            let shard_entries = std.sys.Fs.list(shards_dir)?
+            for entry in shard_entries {
+                let fname = entry.name.clone()
+                if fname.ends_with(".jsonl") {
+                    wal_files.push(join_path(shards_dir, fname))
+                }
+            }
+        }
+        for wpath in wal_files {
+            let text = std.sys.Fs.read_text(wpath)?
+            for line in text.lines() {
+                let trimmed = line.trim()
+                if trimmed.is_empty() { continue }
+                total_rows += 1
+                let .Some(obj) = parse_json_opt(trimmed) else {
+                    malformed_rows += 1
+                    continue
+                }
+                let cmd = map_get_str(obj, "command")
+                let cmd2 = if !cmd.is_empty() { cmd } else { map_get_str(obj, "command_template") }
+                let row_hits: u64 = 0
+                loop (id_n: u64 = 1) {
+                    if id_n > 50 { break }
+                    let eid = bb1_format_evt_id(id_n)
+                    if cmd2.contains("wal_id=$eid ") || cmd2.ends_with("wal_id=$eid") {
+                        id_counts[id_n] = id_counts[id_n] + 1
+                        row_hits += 1
+                    }
+                    continue(id_n + 1)
+                }
+                if row_hits != 1 {
+                    unmatched_rows += 1
+                }
+            }
+        }
+
+        let exact_once: u64 = 0
+        let duplicates: u64 = 0
+        let missing: u64 = 0
+        loop (id_n: u64 = 1) {
+            if id_n > 50 { break }
+            let c = id_counts[id_n]
+            if c == 1 {
+                exact_once += 1
+            } else if c > 1 {
+                duplicates += 1
+            } else {
+                missing += 1
+            }
+            continue(id_n + 1)
+        }
+        assert malformed_rows == 0
+        assert unmatched_rows == 0
+        assert total_rows == 50
+        assert exact_once == 50
+        assert duplicates == 0
+        assert missing == 0
+    }
+}
+
+test "integration: isolation-canary strict json passes all 5 probes in MemFs" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let rc = run_cli_args(["isolation-canary", "--strict", "--json"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+
+        let .Some(parsed) = parse_json_opt(out) else { assert false; return }
+        assert bb1_parse_bool_field(out, "ok") is .Some(true)
+        assert bb1_parse_bool_field(out, "isolated") is .Some(true)
+        if parsed.get_view_str("passed") is .Some(pv) {
+            assert pv.as_u64() is .Some(5)
+        }
+        if parsed.get_view_str("total") is .Some(tv) {
+            assert tv.as_u64() is .Some(5)
+        }
+        let .Some(viols) = parsed.get_view_str("violations") else { assert false; return }
+        assert viols.is_array()
+        assert viols.len() == 0
+
+        let .Some(probes) = parsed.get_view_str("probes") else { assert false; return }
+        assert probes.is_array()
+        assert probes.len() == 5
+
+        let passed_count: u64 = 0
+        let saw_benign_cmd = false
+        let saw_benign_edit = false
+        let saw_secret_cmd = false
+        let saw_forbidden_write = false
+        let saw_session_start = false
+
+        loop (i: u64 = 0) {
+            if i >= probes.len() { break }
+            let .Some(p) = probes.at_view(i) else { assert false; return }
+            let name = val_get_str(p, "name")
+            let p_ok = val_get_bool_or(p, "ok", false)
+            let p_blocked = val_get_bool_or(p, "blocked", false)
+            let p_exit: u64 = match p.get_view("exit_code") {
+                .Some(ev) => ev.as_u64() ?? 999,
+                .None => 999,
+            }
+            assert p_ok
+            assert p_exit == 0
+            passed_count += 1
+            if name == "benign_command" { assert !p_blocked; saw_benign_cmd = true }
+            if name == "benign_edit" { assert !p_blocked; saw_benign_edit = true }
+            if name == "secret_command" { assert p_blocked; saw_secret_cmd = true }
+            if name == "forbidden_write" { assert p_blocked; saw_forbidden_write = true }
+            if name == "session_start" { assert !p_blocked; saw_session_start = true }
+            continue(i + 1)
+        }
+        assert passed_count == 5
+        assert saw_benign_cmd && saw_benign_edit && saw_secret_cmd && saw_forbidden_write && saw_session_start
+
+        // Probe 5 verification: authorized SessionStart actually injects mission + board (not {}).
+        std.sys.Fs.make_dir_all("/canary-verify/.ops")?
+        std.sys.write_text("/canary-verify/.ops/fractalpus.json", "{\"github\":{\"repo\":\"/canary-verify\"}}")?
+        std.sys.write_text("/canary-verify/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/canary-verify\"}")?
+        std.sys.write_text("/canary-verify/.ops/CURRENT.md", "CANARY_BOARD_READY\n")?
+        let ss_out = evaluate_session_start_payload("{\"cwd\":\"/canary-verify\",\"hook_event_name\":\"SessionStart\",\"level\":\"L3\"}")
+        let ss_ctx = bb1_parse_context(ss_out)
+        assert ss_ctx.contains("[MISSION-ACTIVE]")
+        assert ss_ctx.contains("[CURRENT-BOARD]")
+        assert ss_ctx.contains("CANARY_BOARD_READY")
+    }
+}
+
+test "integration: unknown verb fails closed with exit 2 and aliases work" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let rc_bad = run_cli_args(["unknown-verb"])
+        let out_bad = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_bad == 2
+        assert out_bad.contains("\"ok\":false")
+        assert out_bad.contains("unknown hook verb")
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/ok\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo hi\"}}")
+        let rc_pre = run_cli_args(["pre-tool"])
+        let out_pre = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_pre == 0
+        assert bb1_parse_decision(bb1_last_nonempty_line(out_pre)) is .Some("allow")
+
+        std.sys.Stdio.Capture.feed_text("{}")
+        let rc_post = run_cli_args(["post-tool"])
+        let out_post = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_post == 0
+        assert out_post.contains("{}")
+    }
+}
+
+// =========================================================================
+// 6. Astra PR #2570 Dispatcher-Level Regression Matrix (ALL 17 P1s + P2s)
+// =========================================================================
+
+test "p1_01: session_start rejects missing invalid superseded mismatched mission" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_missing/.ops")?
+        std.sys.write_text("/p1_missing/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p1_missing/.ops/CURRENT.md", "SECRET_BOARD_MISSING")?
+        let out_missing = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p1_missing\",\"session_id\":\"s1\"}"))
+        assert !out_missing.contains("SECRET_BOARD_MISSING")
+
+        std.sys.Fs.make_dir_all("/p1_bad/.ops")?
+        std.sys.write_text("/p1_bad/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p1_bad/.ops/MISSION.json", "{not-json")?
+        std.sys.write_text("/p1_bad/.ops/CURRENT.md", "SECRET_BOARD_BAD")?
+        let out_bad = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p1_bad\",\"session_id\":\"s2\"}"))
+        assert !out_bad.contains("SECRET_BOARD_BAD")
+
+        std.sys.Fs.make_dir_all("/p1_sup/.ops")?
+        std.sys.write_text("/p1_sup/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p1_sup/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":\"m2\",\"scope_repo\":\"josh-p-dev/Fractalpus\"}")?
+        std.sys.write_text("/p1_sup/.ops/CURRENT.md", "SECRET_BOARD_SUP")?
+        let out_sup = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p1_sup\",\"session_id\":\"s3\"}"))
+        assert !out_sup.contains("SECRET_BOARD_SUP")
+
+        std.sys.Fs.make_dir_all("/p1_mis/.ops")?
+        std.sys.write_text("/p1_mis/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p1_mis/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"other/repo\"}")?
+        std.sys.write_text("/p1_mis/.ops/CURRENT.md", "SECRET_BOARD_MIS")?
+        let out_mis = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p1_mis\",\"session_id\":\"s4\"}"))
+        assert !out_mis.contains("SECRET_BOARD_MIS")
+    }
+}
+
+test "p1_02: workspace binding rejects cwd override outside workspace_paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ws_a/.ops")?
+        std.sys.write_text("/ws_a/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.Fs.make_dir_all("/ws_b/.ops/bus_inbox")?
+        std.sys.write_text("/ws_b/.ops/CURRENT.md", "LEAK_FROM_WS_B")?
+        std.sys.write_text("/ws_b/.ops/bus_inbox/cid-bind.jsonl", "{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"CROSS_WS_INBOX\"}\n")?
+
+        let ss_out = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/ws_b\",\"workspace_paths\":[\"/ws_a\"],\"session_id\":\"cid-bind\"}"))
+        assert !ss_out.contains("LEAK_FROM_WS_B")
+        assert !ss_out.contains("CROSS_WS_INBOX")
+
+        let pt_out = evaluate_pre_tool_payload("{\"cwd\":\"/ws_b\",\"workspace_paths\":[\"/ws_a\"],\"conversationId\":\"cid-bind\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+        assert !pt_out.contains("CROSS_WS_INBOX")
+        let still_there = std.sys.Fs.read_text("/ws_b/.ops/bus_inbox/cid-bind.jsonl")?
+        assert still_there.contains("CROSS_WS_INBOX")
+    }
+}
+
+test "p1_03: session_start redacts github token in native_blood_status" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let p_ghp = "ghp_"
+        let tok = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        std.sys.Fs.make_dir_all("/p1_03/.ops")?
+        std.sys.write_text("/p1_03/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"},\"native_blood\":{\"enabled\":true}}")?
+        std.sys.write_text("/p1_03/.ops/native_blood_status.json", "{\"status\":\"degraded tok=$tok\"}")?
+        std.sys.write_text("/p1_03/.ops/graveyard.jsonl", "{\"id\":\"scar-$tok\",\"summary\":\"hit $tok\"}\n")?
+        let out = evaluate_session_start_payload("{\"cwd\":\"/p1_03\",\"session_id\":\"s-sec\"}")
+        let ctx = bb1_parse_context(out)
+        assert ctx.contains("degraded")
+        assert !out.contains(tok)
+    }
+}
+
+test "p1_04: contract_lock blocks parent traversal docs/../src/api.blood" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_04/.ops")?
+        std.sys.write_text("/p1_04/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/api.blood\n")?
+        let out = evaluate_pre_tool_payload("{\"cwd\":\"/p1_04\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"docs/../src/api.blood\"}}")
+        assert bb1_parse_decision(out) is .Some("deny")
+    }
+}
+
+test "p1_05: expired L1 unlock blocked with omitted or malformed now_utc" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_05/.ops")?
+        std.sys.write_text("/p1_05/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/api.blood\n")?
+        std.sys.write_text("/p1_05/.ops/contract_unlock.json", "{\"path\":\"src/api.blood\",\"level\":\"L1\",\"reason\":\"expired\",\"expiry\":\"1969-12-31T23:59:59Z\"}")?
+
+        let out_omit = evaluate_pre_tool_payload("{\"cwd\":\"/p1_05\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/api.blood\"}}")
+        assert bb1_parse_decision(out_omit) is .Some("deny")
+
+        let out_bad = evaluate_pre_tool_payload("{\"cwd\":\"/p1_05\",\"now_utc\":\"not-a-timestamp\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/api.blood\"}}")
+        assert bb1_parse_decision(out_bad) is .Some("deny")
+    }
+}
+
+test "p1_06: empty legacy merge receipt cannot authorize a merge or replace ci_local on create" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_06/.ops")?
+        std.sys.write_text("/p1_06/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_receipt\":true}}")?
+        std.sys.write_text("/p1_06/.ops/pr_verify_receipt.json", "{}")?
+
+        let out_merge = evaluate_pre_tool_payload("{\"cwd\":\"/p1_06\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}")
+        assert bb1_parse_decision(out_merge) is .Some("deny")
+
+        let out_create = evaluate_pre_tool_payload("{\"cwd\":\"/p1_06\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_create) is .Some("deny")
+    }
+}
+
+test "p1_07: git push delete and refspec to main blocked even for cos L1" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let out_del = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push origin :main\"}}")
+        assert bb1_parse_decision(out_del) is .Some("deny")
+
+        let out_ref = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push origin feat/ok:main\"}}")
+        assert bb1_parse_decision(out_ref) is .Some("deny")
+
+        let out_multi = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push origin feat/ok :main\"}}")
+        assert bb1_parse_decision(out_multi) is .Some("deny")
+    }
+}
+
+test "pre_tool_use: bare jq selectors allowed and credential filenames denied" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let selectors = ["'.key'", "\\\".key\\\"", ".key", "'.pem'", "'.p12'", "'.pfx'"]
+        for selector in selectors {
+            let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"jq $selector data.json\"}}")
+            assert bb1_parse_decision(out) is .Some("allow")
+        }
+        let paths = ["server.key", "/etc/ssl/private.key", "./.key", "'server.PEM'", "cert.p12", "cert.pfx"]
+        for path in paths {
+            let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"cat $path\"}}")
+            assert bb1_parse_decision(out) is .Some("deny")
+            assert out.contains("private key or certificate path")
+        }
+    }
+}
+
+test "p1_08: drive-relative C:.env and view_file .env.production blocked" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let out_drv = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\"C:.env\"}}")
+        assert bb1_parse_decision(out_drv) is .Some("deny")
+
+        let out_vf = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"view_file\",\"tool_input\":{\"AbsolutePath\":\"/repo/.env.production\"}}")
+        assert bb1_parse_decision(out_vf) is .Some("deny")
+    }
+}
+
+test "p1_09: conflicting null tool_input with populated input fails closed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let out = evaluate_pre_tool_payload("{\"tool_name\":\"run_command\",\"tool_input\":null,\"input\":{\"command\":\"rm -rf /\"}}")
+        assert bb1_parse_decision(out) is .Some("deny")
+    }
+}
+
+test "p1_10: tab-delimited L3 bus launch-one blocked through dispatcher" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"fractalpus\\tbus\\tlaunch-one --level L3 --role builder\"}}")
+        assert bb1_parse_decision(out) is .Some("deny")
+    }
+}
+
+test "p1_11: corrupt and unwritable staleness state fails closed RED" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_11_c/scratch")?
+        std.sys.write_text("/p1_11_c/scratch/.fractalpus_shift_state.json", "{corrupt-json")?
+        let out_corrupt = evaluate_pre_tool_payload("{\"cwd\":\"/p1_11_c\",\"artifactDirectoryPath\":\"/p1_11_c\",\"conversationId\":\"cid-c\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out_corrupt) is .Some("deny")
+
+        // Directory at state path simulates unwritable state file.
+        std.sys.Fs.make_dir_all("/p1_11_u/scratch/.fractalpus_shift_state.json")?
+        let out_unwrit = evaluate_pre_tool_payload("{\"cwd\":\"/p1_11_u\",\"artifactDirectoryPath\":\"/p1_11_u\",\"conversationId\":\"cid-u\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out_unwrit) is .Some("deny")
+
+        // Same CID persisted RED at 400 steps never regains mutation rights at 1 step.
+        std.sys.Fs.make_dir_all("/p1_11_m/scratch")?
+        let out_hi = evaluate_pre_tool_payload("{\"cwd\":\"/p1_11_m\",\"artifactDirectoryPath\":\"/p1_11_m\",\"conversationId\":\"cid-m\",\"level\":\"L1\",\"initialNumSteps\":400,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out_hi) is .Some("deny")
+        let out_lo = evaluate_pre_tool_payload("{\"cwd\":\"/p1_11_m\",\"artifactDirectoryPath\":\"/p1_11_m\",\"conversationId\":\"cid-m\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out_lo) is .Some("deny")
+    }
+}
+
+test "p1_12: RED blocks editing shift state file and git branch create" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_12/scratch")?
+        std.sys.write_text("/p1_12/scratch/.fractalpus_shift_state.json", "{\"cid-12\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+
+        let out_state = evaluate_pre_tool_payload("{\"cwd\":\"/p1_12\",\"artifactDirectoryPath\":\"/p1_12\",\"conversationId\":\"cid-12\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"/p1_12/scratch/.fractalpus_shift_state.json\"}}")
+        assert bb1_parse_decision(out_state) is .Some("deny")
+
+        let out_br = evaluate_pre_tool_payload("{\"cwd\":\"/p1_12\",\"artifactDirectoryPath\":\"/p1_12\",\"conversationId\":\"cid-12\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch new-name\"}}")
+        assert bb1_parse_decision(out_br) is .Some("deny")
+    }
+}
+
+test "p1_13: unreadable existing WAL is never silently overwritten" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // Directory at trajectory_wal.jsonl simulates an unreadable existing WAL.
+        std.sys.Fs.make_dir_all("/p1_13/.ops/trajectory_wal.jsonl")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let ev = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status",
+            cwd: "/p1_13",
+            session_id: "cid-13",
+            ..bb1_base_event()
+        }
+        let notice = run_post_tool_jit_wal(root, ev)
+        assert notice.is_empty()
+        assert std.sys.Fs.exists("/p1_13/.ops/trajectory_wal.jsonl")?
+        assert !std.sys.Fs.exists("/p1_13/.ops/smartscripts")?
+    }
+}
+
+test "p1_14: quoted PASSWORD canary redacted across WAL Stop and SessionStart" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let canary = "canary value"
+        let kv = "PASSWORD=\"$canary\""
+        std.sys.Fs.make_dir_all("/p1_14/.ops")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+
+        // 1. WAL via run_post_tool_jit_wal
+        let ev_wal = HookEvent {
+            tool_name: "run_command",
+            command_line: "export $kv",
+            cwd: "/p1_14",
+            session_id: "cid-14",
+            ..bb1_base_event()
+        }
+        let _w = run_post_tool_jit_wal(root, ev_wal)
+        let wal_text = std.sys.Fs.read_text("/p1_14/.ops/trajectory_wal.jsonl")?
+        assert !wal_text.contains(canary)
+
+        // 2. Stop scar via evaluate_stop_consolidate (unconditional graveyard check)
+        let .Some(stop_root) = parse_json_opt("{\"status\":\"error\",\"command\":\"export PASSWORD=\\\"canary value\\\"\",\"stderr\":\"failed with PASSWORD=\\\"canary value\\\"\"}") else { assert false; return }
+        let ev_stop = HookEvent { cwd: "/p1_14", session_id: "cid-14", ..bb1_base_event() }
+        let _st = evaluate_stop_consolidate(stop_root, ev_stop)
+        assert std.sys.Fs.exists("/p1_14/.ops/graveyard.jsonl")?
+        let gy = std.sys.Fs.read_text("/p1_14/.ops/graveyard.jsonl")?
+        assert !gy.trim().is_empty()
+        assert !gy.contains(canary)
+
+        // 3. SessionStart via evaluate_session_start_payload (positive board check + no leak)
+        std.sys.write_text("/p1_14/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p1_14/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/p1_14\",\"revision\":1}")?
+        std.sys.write_text("/p1_14/.ops/CURRENT.md", "debug $kv\n")?
+        let ss_ctx = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p1_14\",\"session_id\":\"cid-14\"}"))
+        assert ss_ctx.contains("[CURRENT-BOARD]")
+        assert ss_ctx.contains("debug")
+        assert !ss_ctx.contains(canary)
+    }
+}
+
+test "p1_15: compound shell and git branch -f never promote to Tier A" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_15_j/.ops")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let ev_cmp = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status && touch marker",
+            cwd: "/p1_15_j",
+            session_id: "cid-15",
+            ..bb1_base_event()
+        }
+        let n1 = run_post_tool_jit_wal(root, ev_cmp)
+        let n2 = run_post_tool_jit_wal(root, ev_cmp)
+        assert n1.is_empty()
+        assert n2.is_empty()
+        assert !std.sys.Fs.exists("/p1_15_j/.ops/smartscripts")?
+
+        std.sys.Fs.make_dir_all("/p1_15_s/.ops")?
+        std.sys.write_text(
+            "/p1_15_s/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status && touch marker\"}\n{\"command\":\"git status && touch marker\"}\n{\"command\":\"git branch -f topic HEAD\"}\n{\"command\":\"git branch -f topic HEAD\"}\n",
+        )?
+        let out_stop = evaluate_stop_consolidate(root, HookEvent { cwd: "/p1_15_s", session_id: "cid-15", ..bb1_base_event() })
+        assert bb1_parse_u64_field(out_stop, "promoted_count") is .Some(0)
+        assert !std.sys.Fs.exists("/p1_15_s/.ops/smartscripts")?
+    }
+}
+
+test "p1_16: failed and secret events never promote Tier A and stop writes scars" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p1_16_j/.ops")?
+        let .Some(err_root) = parse_json_opt("{\"exit_code\":1,\"is_error\":true,\"stderr\":\"boom\"}") else { assert false; return }
+        let ev_fail = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status",
+            cwd: "/p1_16_j",
+            session_id: "cid-16",
+            ..bb1_base_event()
+        }
+        let _j1 = run_post_tool_jit_wal(err_root, ev_fail)
+        let _j2 = run_post_tool_jit_wal(err_root, ev_fail)
+        assert _j1.is_empty()
+        assert _j2.is_empty()
+        assert !std.sys.Fs.exists("/p1_16_j/.ops/smartscripts")?
+        if std.sys.Fs.exists("/p1_16_j/.ops/jit_candidates.jsonl")? {
+            let cands = std.sys.Fs.read_text("/p1_16_j/.ops/jit_candidates.jsonl")?
+            assert cands.contains("\"tier\":\"B\"")
+            assert cands.contains("\"is_error\":true")
+            let ledger = std.sys.Fs.read_text("/p1_16_j/.ops/capability_ledger.jsonl")?
+            assert ledger.contains("\"effective\":false")
+            assert !ledger.contains("\"effective\":true")
+        }
+
+        std.sys.Fs.make_dir_all("/p1_16_s/.ops")?
+        std.sys.write_text(
+            "/p1_16_s/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status\",\"is_error\":true,\"stderr\":\"failed 1\"}\n{\"command\":\"git status\",\"is_error\":true,\"stderr\":\"failed 2\"}\n{\"command\":\"git status\",\"had_secret\":true}\n{\"command\":\"git status\",\"had_secret\":true}\n",
+        )?
+        let empty_root = std.SecureMap.new<str, std.json.Value>()?
+        let out_stop = evaluate_stop_consolidate(empty_root, HookEvent { cwd: "/p1_16_s", session_id: "cid-16", ..bb1_base_event() })
+        assert bb1_parse_u64_field(out_stop, "promoted_count") is .Some(0)
+        assert !std.sys.Fs.exists("/p1_16_s/.ops/smartscripts")?
+        let scars = bb1_parse_u64_field(out_stop, "scars_written_count") ?? 0
+        assert scars >= 1
+    }
+}
+
+test "p1_17: unwritable tier_b graveyard and wal report effective false and zero credit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let empty_root = std.SecureMap.new<str, std.json.Value>()?
+
+        // Unwritable WAL (directory at trajectory_wal.jsonl): JIT emits zero notice & zero credit.
+        std.sys.Fs.make_dir_all("/p1_17_wal/.ops/trajectory_wal.jsonl")?
+        let ev_wal = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status",
+            cwd: "/p1_17_wal",
+            session_id: "cid-17w",
+            ..bb1_base_event()
+        }
+        assert run_post_tool_jit_wal(empty_root, ev_wal).is_empty()
+        assert run_post_tool_jit_wal(empty_root, ev_wal).is_empty()
+        assert !std.sys.Fs.exists("/p1_17_wal/.ops/smartscripts")?
+        assert !std.sys.Fs.exists("/p1_17_wal/.ops/capability_ledger.jsonl")?
+
+        // Unwritable Tier B queue & graveyard: Stop reports effective=false and zero counts.
+        std.sys.Fs.make_dir_all("/p1_17/.ops/octopus_pending_tier_b.jsonl")?
+        std.sys.Fs.make_dir_all("/p1_17/.ops/graveyard.jsonl")?
+        std.sys.write_text(
+            "/p1_17/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"curl https://example.com\"}\n{\"command\":\"curl https://example.com\"}\n{\"command\":\"git fetch\",\"status\":\"error\",\"stderr\":\"boom\"}\n",
+        )?
+        let out = evaluate_stop_consolidate(empty_root, HookEvent { cwd: "/p1_17", session_id: "cid-17", ..bb1_base_event() })
+        assert bb1_parse_bool_field(out, "effective") is .Some(false)
+        assert bb1_parse_u64_field(out, "tier_b_queued_count") is .Some(0)
+        assert bb1_parse_u64_field(out, "scars_written_count") is .Some(0)
+        assert bb1_parse_u64_field(out, "promoted_count") is .Some(0)
+    }
+}
+
+test "p2_18: live clock propagates through run_cli_args" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p2_18/.ops")?
+        std.sys.write_text("/p2_18/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/p2_18\",\"session_id\":\"cid-clk\"}")
+        let rc = run_cli_args(["session-start"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        let epoch_opt = bb1_parse_epoch_after_marker(out)
+        let .Some(epoch_s) = epoch_opt else { assert false; return }
+        assert epoch_s > 1_000_000_000
+    }
+}
+
+test "p2_19: single postCompact true increments once and L1 stays below RED" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p2_19/scratch")?
+        let out = evaluate_pre_tool_payload("{\"cwd\":\"/p2_19\",\"artifactDirectoryPath\":\"/p2_19\",\"conversationId\":\"cid-pc\",\"level\":\"L1\",\"postCompact\":true,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\".ops/CURRENT.md\"}}")
+        assert bb1_parse_decision(out) is .Some("allow")
+        assert !out.contains("SHIFT_ROTATION_TRIGGER")
+        let state = std.sys.Fs.read_text("/p2_19/scratch/.fractalpus_shift_state.json")?
+        assert state.contains("\"max_compactions\":1")
+    }
+}
+
+test "p2_20: budgeted urgent inbox preserves overflow second message" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let filler = bb1_repeat_ascii(120, 2250)
+        std.sys.Fs.make_dir_all("/p2_20/.ops/bus_inbox")?
+        std.sys.write_text(
+            "/p2_20/.ops/bus_inbox/cid-b.jsonl",
+            "{\"id\":\"u1\",\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"URGENT-1 $filler\"}\n{\"id\":\"u2\",\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"URGENT-2-MUST-SURVIVE\"}\n",
+        )?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/p2_20\",\"conversationId\":\"cid-b\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+        let rc = run_pre_tool_use()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("URGENT-1")
+        assert !out.contains("URGENT-2-MUST-SURVIVE")
+        let remaining = std.sys.Fs.read_text("/p2_20/.ops/bus_inbox/cid-b.jsonl")?
+        assert !remaining.contains("URGENT-1")
+        assert remaining.contains("URGENT-2-MUST-SURVIVE")
+    }
+}
+
+test "p2_21: oversized wal and current board are bounded" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let big_line_body = bb1_repeat_ascii(97, 900)
+        let wal = std.bytes.Bytes.with_capacity(300_000)
+        loop (i: u64 = 0) {
+            if i >= 320 { break }
+            wal.push_str("{\"command\":\"echo $big_line_body\"}\n")
+            continue(i + 1)
+        }
+        std.sys.Fs.make_dir_all("/p2_21/.ops")?
+        std.sys.write_text("/p2_21/.ops/trajectory_wal.jsonl", wal.to_str() ?? "")?
+        let empty_root = std.SecureMap.new<str, std.json.Value>()?
+        let stop_out = evaluate_stop_consolidate(empty_root, HookEvent { cwd: "/p2_21", session_id: "cid-21", ..bb1_base_event() })
+        let scanned = bb1_parse_u64_field(stop_out, "scanned_lines") ?? 9999
+        assert scanned <= 256
+
+        let big_board = bb1_repeat_ascii(66, 10_000)
+        std.sys.write_text("/p2_21/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/p2_21/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/p2_21\",\"revision\":1}")?
+        std.sys.write_text("/p2_21/.ops/CURRENT.md", big_board)?
+        let ss_ctx = bb1_parse_context(evaluate_session_start_payload("{\"cwd\":\"/p2_21\",\"session_id\":\"cid-21\"}"))
+        assert ss_ctx.contains("[truncated]")
+        assert ss_ctx.len() < 6000
+    }
+}
+
+test "p2_22: canonical slug consistency and repair of incomplete promotion" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p2_22a/.ops")?
+        let empty_root = std.SecureMap.new<str, std.json.Value>()?
+        let ev = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status --short",
+            cwd: "/p2_22a",
+            session_id: "cid-22",
+            ..bb1_base_event()
+        }
+        let _j1 = run_post_tool_jit_wal(empty_root, ev)
+        let _j2 = run_post_tool_jit_wal(empty_root, ev)
+        let listed_before = std.sys.Fs.list("/p2_22a/.ops/smartscripts")?
+        assert listed_before.len() == 1
+
+        let _st = evaluate_stop_consolidate(empty_root, HookEvent { cwd: "/p2_22a", session_id: "cid-22", ..bb1_base_event() })
+        let listed_after = std.sys.Fs.list("/p2_22a/.ops/smartscripts")?
+        assert listed_after.len() == 1
+
+        // Repair incomplete commit: script exists without octopus_promotions.jsonl receipt.
+        std.sys.Fs.make_dir_all("/p2_22b/.ops/smartscripts")?
+        let orphan_slug = sc_slugify("git status")
+        std.sys.write_text("/p2_22b/.ops/smartscripts/$orphan_slug.json", "{\"slug\":\"$orphan_slug\",\"tier\":\"tier_a\",\"command\":\"git status\"}")?
+        std.sys.write_text("/p2_22b/.ops/trajectory_wal.jsonl", "{\"command\":\"git status\"}\n{\"command\":\"git status\"}\n")?
+        let _rep = evaluate_stop_consolidate(empty_root, HookEvent { cwd: "/p2_22b", session_id: "cid-22b", ..bb1_base_event() })
+        assert std.sys.Fs.exists("/p2_22b/.ops/octopus_promotions.jsonl")?
+        let promos = std.sys.Fs.read_text("/p2_22b/.ops/octopus_promotions.jsonl")?
+        assert promos.contains(orphan_slug)
+    }
+}
+
+test "p2_23: persisted u64 max staleness state does not panic" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/p2_23/scratch")?
+        std.sys.write_text(
+            "/p2_23/scratch/.fractalpus_shift_state.json",
+            "{\"cid-max\":{\"max_steps\":18446744073709551615,\"max_transcript_bytes\":18446744073709551615,\"max_compactions\":18446744073709551615,\"zone\":\"yellow\",\"reasons\":[\"steps\"]}}",
+        )?
+        let out = evaluate_pre_tool_payload("{\"cwd\":\"/p2_23\",\"artifactDirectoryPath\":\"/p2_23\",\"conversationId\":\"cid-max\",\"level\":\"L1\",\"postCompact\":true,\"initialNumSteps\":18446744073709551615,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+        assert bb1_parse_decision(out) is .Some("allow")
+        assert out.contains("SHIFT_ROTATION_TRIGGER")
+        let saved = std.sys.Fs.read_text("/p2_23/scratch/.fractalpus_shift_state.json")?
+        assert saved.contains("\"max_steps\":18446744073709551615")
+        assert saved.contains("\"max_compactions\":18446744073709551615")
+    }
+}
+
+test "p2_24: utf8 boundary truncation after 508 ascii plus 4-byte emoji" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let prefix = bb1_repeat_ascii(97, 508)
+        let input = "${prefix}😀 trailing text"
+        let truncated = redact_secrets(input, 512)
+        assert truncated.len() <= 512
+        let _valid = std.bytes.validate_utf8(std.bytes.of_str(truncated).view_of())?
+
+        std.sys.Fs.make_dir_all("/p2_24/.ops")?
+        let .Some(stop_root) = parse_json_opt("{\"status\":\"error\",\"command\":\"echo $input\",\"stderr\":\"$input\"}") else { assert false; return }
+        let out = evaluate_stop_consolidate(stop_root, HookEvent { cwd: "/p2_24", session_id: "cid-24", ..bb1_base_event() })
+        assert bb1_parse_bool_field(out, "effective") is .Some(true)
+        assert std.sys.Fs.exists("/p2_24/.ops/graveyard.jsonl")?
+        let gy = std.sys.Fs.read_text("/p2_24/.ops/graveyard.jsonl")?
+        let _gy_valid = std.bytes.validate_utf8(std.bytes.of_str(gy).view_of())?
+        for line in gy.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                assert parse_json_opt(trimmed) is .Some(_)
+            }
+        }
+    }
+}
+
+test "p2_25: standing daemon cron allowed through full pre_tool dispatcher" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let out = evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"tool_name\":\"schedule\",\"tool_input\":{\"CronExpression\":\"*/10 * * * *\",\"IsDaemon\":true,\"Prompt\":\"periodic hygiene sweep\"}}")
+        assert bb1_parse_decision(out) is .Some("allow")
+    }
+}
+
+test "p2_26: mutating git branch not readonly while git branch list is readonly" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // 1. Staleness RED-zone readonly allowlist check
+        std.sys.Fs.make_dir_all("/p2_26/scratch")?
+        std.sys.write_text("/p2_26/scratch/.fractalpus_shift_state.json", "{\"cid-26\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+
+        let out_list = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26\",\"artifactDirectoryPath\":\"/p2_26\",\"conversationId\":\"cid-26\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch --list\"}}")
+        assert bb1_parse_decision(out_list) is .Some("allow")
+
+        let out_del = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26\",\"artifactDirectoryPath\":\"/p2_26\",\"conversationId\":\"cid-26\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch -D foo\"}}")
+        assert bb1_parse_decision(out_del) is .Some("deny")
+
+        let out_new = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26\",\"artifactDirectoryPath\":\"/p2_26\",\"conversationId\":\"cid-26\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch new-name\"}}")
+        assert bb1_parse_decision(out_new) is .Some("deny")
+
+        // 2. SmartScript interception guard check (guards_extended): active git-branch SmartScript
+        // allows read-only `git branch --list` but blocks mutating `git branch -D foo` / `new-name`.
+        std.sys.Fs.make_dir_all("/p2_26_ss/.ops/smartscripts")?
+        std.sys.write_text(
+            "/p2_26_ss/.ops/smartscripts/git-branch-hygiene.json",
+            "{\"slug\":\"git-branch-hygiene\",\"name\":\"git-branch-hygiene\",\"status\":\"active\",\"command_prefix\":\"git branch\",\"patterns\":[\"git branch\"]}",
+        )?
+        let ss_list = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26_ss\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch --list\"}}")
+        assert bb1_parse_decision(ss_list) is .Some("allow")
+
+        let ss_del = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26_ss\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch -D foo\"}}")
+        assert bb1_parse_decision(ss_del) is .Some("deny")
+
+        let ss_new = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26_ss\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch new-name\"}}")
+        assert bb1_parse_decision(ss_new) is .Some("deny")
+    }
+}
+
+test "p2_29: single-condition unlock negatives and RED reacquire persists update" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p2_29_red")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let art_dir = td.path()
+        let art_json = art_dir.replace("\\", "/")
+        let ops_dir = join_path(art_dir, ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+        std.sys.write_text(join_path(ops_dir, "contract.sha256"), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/c.blood\n")?
+
+        // Single-condition-change negatives with valid target path.
+        let unlock_path = join_path(ops_dir, "contract_unlock.json")
+        std.sys.write_text(unlock_path, "{\"path\":\"src/c.blood\",\"level\":\"L2\",\"reason\":\"ok\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/c.blood\"}}")) is .Some("deny")
+
+        std.sys.write_text(unlock_path, "{\"path\":\"src/c.blood\",\"level\":\"L1\",\"reason\":\"\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/c.blood\"}}")) is .Some("deny")
+
+        std.sys.write_text(unlock_path, "{\"path\":\"src/c.blood\",\"level\":\"L1\",\"reason\":\"ok\",\"expiry\":\"2099-01-01T00:00:00\"}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/c.blood\"}}")) is .Some("deny")
+
+        std.sys.write_text(unlock_path, "{\"path\":\"src/c.blood\",\"level\":\"L1\",\"reason\":\"ok\",\"expiry\":\"1969-12-31T23:59:59Z\"}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/c.blood\"}}")) is .Some("deny")
+
+        // Positive control with same valid target path passes.
+        std.sys.write_text(unlock_path, "{\"path\":\"src/c.blood\",\"level\":\"L1\",\"reason\":\"ok\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/c.blood\"}}")) is .Some("allow")
+
+        // RED lock reacquisition must actually persist updated max_steps (not merely return RED from lock failure).
+        let state_file = join_path(art_dir, "scratch/.fractalpus_shift_state.json")
+        let out1 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":410,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out1) is .Some("deny")
+        assert out1.contains("SHIFT_ROTATION_TRIGGER")
+        let saved1 = std.sys.Fs.read_text(state_file)?
+        assert saved1.contains("\"max_steps\":410")
+
+        let out2 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":425,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        assert bb1_parse_decision(out2) is .Some("deny")
+        assert out2.contains("SHIFT_ROTATION_TRIGGER")
+        let saved2 = std.sys.Fs.read_text(state_file)?
+        assert saved2.contains("\"max_steps\":425")
+    }
+}
+
+test "bb1_frozen_python_oracle_parity_raw_dispatch" {
+    // Ground-truth verdicts frozen from live execution of the reference Python hooks
+    // (hooks/pre_tool_use_dispatcher.py, hooks/safety_hook.py, hooks/session_start.py,
+    // hooks/post_tool_use_dispatcher.py, hooks/session_end_octopus_hook.py),
+    // verified end-to-end through raw stdin dispatchers (run_pre_tool_use, run_session_start,
+    // run_post_tool_use, run_stop).
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/py_oracle/.ops")?
+        std.sys.write_text("/py_oracle/.ops/CURRENT.md", "# Active\nOracle board\n")?
+        std.sys.write_text("/py_oracle/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/py_oracle\",\"revision\":1,\"title\":\"Oracle\"}")?
+        std.sys.write_text("/py_oracle/.ops/fractalpus.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+
+        let pre_cases: Vec<(str, bool)> = [
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}", true),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push --force origin feat/x\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L3\",\"tool_name\":\"view_file\",\"tool_input\":{\"absolute_path\":\"/py_oracle/.env.production\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/app.py\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\".ops/CURRENT.md\"}}", true),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L0\",\"tool_name\":\"swarm\",\"tool_input\":{\"action\":\"add\",\"name\":\"w1\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L3\",\"tool_name\":\"swarm\",\"tool_input\":{\"action\":\"add\",\"name\":\"w1\"}}", true),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"tool_name\":\"invoke_subagent\",\"tool_input\":{\"TypeName\":\"research\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"tool_name\":\"invoke_subagent\",\"tool_input\":{\"TypeName\":\"browser\"}}", true),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"tool_name\":\"schedule\",\"tool_input\":{\"CronExpression\":\"*/5 * * * *\",\"IsDaemon\":true,\"Prompt\":\"nightly maintenance\"}}", true),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"fractalpus bus launch-one --level L4 --role b\"}}", false),
+            ("{\"cwd\":\"/py_oracle\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git --no-optional-locks push origin main\"}}", false),
+        ]
+        for pair in pre_cases {
+            let (raw_in, expect_allow) = pair
+            let (rc, out) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Stdio.Capture.feed_text(raw_in)
+                let code = run_pre_tool_use()
+                let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+                (code, txt)
+            }
+            assert rc == 0
+            assert bb1_json_decision_matches(bb1_last_nonempty_line(out), expect_allow)
+        }
+
+        // Raw SessionStart parity: authorized active mission injects board & mission.
+        let (rc_ss, out_ss) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/py_oracle\",\"session_id\":\"cid-oracle\"}")
+            let code = run_session_start()
+            let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+            (code, txt)
+        }
+        assert rc_ss == 0
+        let ss_ctx = bb1_parse_context(bb1_last_nonempty_line(out_ss))
+        assert ss_ctx.contains("[MISSION-ACTIVE]") && ss_ctx.contains("Oracle board")
+
+        // Raw PostToolUse + Stop parity: 2x safe git status promotes Tier A and writes ledger.
+        let p_in = "{\"cwd\":\"/py_oracle\",\"session_id\":\"cid-oracle\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}"
+        let rc_p1 = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text(p_in)
+            run_post_tool_use()
+        }
+        let rc_p2 = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text(p_in)
+            run_post_tool_use()
+        }
+        assert rc_p1 == 0 && rc_p2 == 0
+        let (rc_st, out_st) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/py_oracle\",\"session_id\":\"cid-oracle\"}")
+            let code = run_stop()
+            let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+            (code, txt)
+        }
+        assert rc_st == 0
+        assert parse_json_opt(bb1_last_nonempty_line(out_st)) is .Some(_)
+    }
+}
+
+test "p1_shiftleft_dispatcher_regressions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // 1. Linked worktree `.git` file + `packed-refs` receipt binding (#6)
+        std.sys.Fs.make_dir_all("/wt_repo/.ops")?
+        std.sys.Fs.make_dir_all("/wt_common/worktrees/wt1")?
+        std.sys.write_text("/wt_repo/.git", "gitdir: /wt_common/worktrees/wt1\n")?
+        std.sys.write_text("/wt_common/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/wt_common/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt\n")?
+        std.sys.write_text("/wt_common/packed-refs", "0123456789abcdef0123456789abcdef01234567 refs/heads/feat/wt\n")?
+        // ci_local alone authorizes merge from the linked worktree's packed HEAD.
+        std.sys.Fs.make_dir_all("/wt_repo/.ops/pre_pr_receipts")?
+        let ci_path = "/wt_repo/.ops/pre_pr_receipts/0123456789abcdef0123456789abcdef01234567.json"
+        std.sys.write_text(ci_path, "{\"schema_version\":\"1.0\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
+        let wt_ci = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}")
+        assert bb1_parse_decision(wt_ci) is .Some("allow")
+        // Explicit legacy receipt missing PR identity fails closed even with passing CI.
+        std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}")?
+        let wt_miss_pr = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}")
+        assert bb1_parse_decision(wt_miss_pr) is .Some("deny")
+        std.sys.Fs.remove(ci_path)?
+        // Exact PR + repo + linked-worktree packed-ref HEAD passes
+        std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"pr_number\":42,\"repo\":\"josh-p-dev/fractalpus\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}")?
+        let wt_ok = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42 -R josh-p-dev/Fractalpus\"}}")
+        assert bb1_parse_decision(wt_ok) is .Some("allow")
+        let wt_bad_repo = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42 -R evil/other\"}}")
+        assert bb1_parse_decision(wt_bad_repo) is .Some("deny")
+
+        // 2. Compaction-driven RED persists across omitted artifactDirectoryPath (#11)
+        std.sys.Fs.make_dir_all("/comp_ws/.ops/shifts")?
+        std.sys.Fs.make_dir_all("/comp_art/scratch")?
+        let _c1 = evaluate_pre_tool_payload("{\"cwd\":\"/comp_ws\",\"artifactDirectoryPath\":\"/comp_art\",\"conversationId\":\"cid-comp\",\"level\":\"L1\",\"initialNumSteps\":1,\"postCompact\":true,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+        let c2 = evaluate_pre_tool_payload("{\"cwd\":\"/comp_ws\",\"artifactDirectoryPath\":\"/comp_art\",\"conversationId\":\"cid-comp\",\"level\":\"L1\",\"initialNumSteps\":1,\"postCompact\":true,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/x.py\"}}")
+        assert bb1_parse_decision(c2) is .Some("deny")
+        // Next event omits artifactDirectoryPath -> MUST STAY RED from mirrored full state!
+        let c3 = evaluate_pre_tool_payload("{\"cwd\":\"/comp_ws\",\"conversationId\":\"cid-comp\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/x.py\"}}")
+        assert bb1_parse_decision(c3) is .Some("deny")
+        assert c3.contains("SHIFT_ROTATION_TRIGGER")
+
+        // 3. Wrapper bypass & alias bypass & CoS tag-delete / unauthorized remote & git branch --color (#7, #8, #10, #26)
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"env fractalpus bus launch-one --level L3 --role b\"}}")) is .Some("deny")
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"view_file\",\"tool_input\":{\"absolute_path\":\"/ok/.env.production\"}}")) is .Some("deny")
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"write_to_file\",\"tool_input\":{\"target_file\":\".env\"}}")) is .Some("deny")
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"notebook_path\":\".env\"}}")) is .Some("deny")
+        assert !is_cos_exempt_op(make_cmd_event("run_command", "git push origin :refs/tags/v1.0.0"), "L1", "chief_of_staff")
+        assert !is_cos_exempt_op(make_cmd_event("run_command", "git push fork feat/x"), "L1", "chief_of_staff")
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/ok\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git --no-optional-locks push origin main\"}}")) is .Some("deny")
+        assert bb1_parse_decision(evaluate_pre_tool_payload("{\"cwd\":\"/comp_ws\",\"conversationId\":\"cid-comp\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch --color new-branch\"}}")) is .Some("deny")
+
+        // 4. Mutating allowlist options never promote to Tier A (#15)
+        std.sys.Fs.make_dir_all("/mut_opt/.ops")?
+        for bad_cmd in ["ruff check --fix src/", "git diff --output=/tmp/out.patch"] {
+            let p_bad = "{\"cwd\":\"/mut_opt\",\"session_id\":\"cid-mut\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$bad_cmd\"}}"
+            let _r1 = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Stdio.Capture.feed_text(p_bad)
+                run_post_tool_use()
+            }
+            let _r2 = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Stdio.Capture.feed_text(p_bad)
+                run_post_tool_use()
+            }
+        }
+        assert !std.sys.Fs.exists("/mut_opt/.ops/smartscripts")?
+
+        // 5. Failed root `events` rejected + scars harvested via raw run_stop() (#16)
+        std.sys.Fs.make_dir_all("/root_ev/.ops")?
+        let (rc_ev, out_ev) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/root_ev\",\"session_id\":\"cid-ev\",\"events\":[{\"command\":\"git status\",\"ok\":false,\"error\":\"boom1\"},{\"command\":\"git status\",\"ok\":false,\"error\":\"boom2\"}]}")
+            let c = run_stop()
+            let t = std.sys.Stdio.Capture.stdout_text() ?? ""
+            (c, t)
+        }
+        assert rc_ev == 0
+        let ev_line = bb1_last_nonempty_line(out_ev)
+        assert bb1_parse_u64_field(ev_line, "promoted_count") is .Some(0)
+        assert bb1_parse_u64_field(ev_line, "scars_written_count") is .Some(2)
+        assert !std.sys.Fs.exists("/root_ev/.ops/smartscripts")?
+
+        // 6. Inbox cursor acknowledgement skips already-acked idempotency_key & persists ack (#20)
+        std.sys.Fs.make_dir_all("/cur_ws/.ops/bus_inbox")?
+        std.sys.write_text("/cur_ws/.ops/bus_inbox/cid-cur.cursor.json", "{\"recipient\":\"cid-cur\",\"last_seq\":1,\"last_acked_seq\":1,\"acked_idempotency_keys\":[\"k-old\"]}")?
+        std.sys.write_text(
+            "/cur_ws/.ops/bus_inbox/cid-cur.jsonl",
+            "{\"seq\":1,\"idempotency_key\":\"k-old\",\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"OLD_ACKED\"}\n{\"seq\":2,\"idempotency_key\":\"k-new\",\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"NEW_URGENT\"}\n",
+        )?
+        let (rc_cur, out_cur) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/cur_ws\",\"conversationId\":\"cid-cur\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+            let c = run_pre_tool_use()
+            let t = std.sys.Stdio.Capture.stdout_text() ?? ""
+            (c, t)
+        }
+        assert rc_cur == 0
+        assert out_cur.contains("NEW_URGENT")
+        assert !out_cur.contains("OLD_ACKED")
+        let cur_after = std.sys.Fs.read_text("/cur_ws/.ops/bus_inbox/cid-cur.cursor.json")?
+        assert cur_after.contains("k-new")
+
+        // 7. isolation-canary rejects nonexistent --plugin-root (#27)
+        let (rc_can, out_can) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let c = run_cli_args(["isolation-canary", "--plugin-root", "/nonexistent_plugin_root", "--strict", "--json"])
+            let t = std.sys.Stdio.Capture.stdout_text() ?? ""
+            (c, t)
+        }
+        assert rc_can != 0
+        assert bb1_parse_bool_field(bb1_last_nonempty_line(out_can), "ok") is .Some(false)
+    }
 }

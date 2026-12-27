@@ -1047,7 +1047,8 @@ class SquadBlueprintV1:
                 entry["ticket_issue"] = tickets[idx % len(tickets)]
                 entry["ticket_issues"] = list(tickets)
             if base_output_dir:
-                entry["output_dir"] = f"{base_output_dir.rstrip('/\\')}/{member.slot_suffix}"
+                _sep = "/\\"
+                entry["output_dir"] = f"{base_output_dir.rstrip(_sep)}/{member.slot_suffix}"
             if parent_cid:
                 entry["parent_cid"] = parent_cid
             entries.append(entry)

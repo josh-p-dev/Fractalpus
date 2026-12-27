@@ -55,6 +55,7 @@ from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVe
 from fractalpus.effective_work import is_live_event
 from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
 from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
 
 SCHEMA_VERSION = "1.0"
@@ -2676,6 +2677,7 @@ def _stage3_worktree_and_blood_prune(
         text=True,
         timeout=_rem(10.0),
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if list_proc.returncode != 0:
         errors.append(f"git worktree list failed: {list_proc.stderr.strip()}")
@@ -2693,6 +2695,7 @@ def _stage3_worktree_and_blood_prune(
             text=True,
             timeout=_rem(5.0),
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         has_main_ref = main_ref_proc.returncode == 0
         if main_ref_proc.returncode not in (0, 1):
@@ -2740,6 +2743,7 @@ def _stage3_worktree_and_blood_prune(
             text=True,
             timeout=_rem(10.0),
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         status_lines = status_proc.stdout.splitlines()
         if status_proc.returncode != 0 or any(not line.startswith("# ") for line in status_lines):
@@ -2759,6 +2763,7 @@ def _stage3_worktree_and_blood_prune(
             text=True,
             timeout=_rem(10.0),
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         is_merged = anc_head.returncode == 0
         if anc_head.returncode not in (0, 1):
@@ -2770,6 +2775,7 @@ def _stage3_worktree_and_blood_prune(
                 text=True,
                 timeout=_rem(10.0),
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             is_merged = anc_main.returncode == 0
             if anc_main.returncode not in (0, 1):
@@ -2797,6 +2803,7 @@ def _stage3_worktree_and_blood_prune(
                     text=True,
                     timeout=_rem(15.0),
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
             if rm_proc.returncode == 0:
                 pruned_worktrees.append(wt_str)
@@ -2847,6 +2854,7 @@ def _stage3_worktree_and_blood_prune(
             text=True,
             timeout=_rem(15.0),
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         blood_cache_prune = {
             "blood_present": True,
@@ -3068,6 +3076,7 @@ def run_post_wave_consolidation(
                 errors="replace",
                 timeout=min(10.0, remaining),
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if root.returncode:
                 repo_error = f"git rev-parse failed: {root.stderr.strip()}"

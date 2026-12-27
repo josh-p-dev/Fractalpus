@@ -23,12 +23,30 @@ priv fn write_json_line(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+@derive(Copy, Eq)
+priv enum FsPresence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+priv fn fs_presence(path: str) -> FsPresence needs { std.sys.Fs } {
     try {
-        std.sys.Fs.exists(path)?
+        if std.sys.Fs.exists(path)? {
+            .Present
+        } else {
+            .Absent
+        }
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .Absent,
+            _ => .Unknown,
+        }
     }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    fs_presence(path) == .Present
 }
 
 priv fn fs_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -100,6 +118,12 @@ priv fn fs_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn is_drive_relative_path(p: str) -> bool {
+    let n = p.len()
+    n >= 2 && is_ascii_alpha(p.byte(0)) && p.byte(1) == 58
+        && (n == 2 || (p.byte(2) != 47 && p.byte(2) != 92))
+}
+
 priv fn is_abs_path(p: str) -> bool {
     let n = p.len()
     if n == 0 {
@@ -109,7 +133,7 @@ priv fn is_abs_path(p: str) -> bool {
     if b0 == 47 || b0 == 92 {
         return true
     }
-    if n >= 2 && p.byte(1) == 58 {
+    if n >= 3 && p.byte(1) == 58 && (p.byte(2) == 47 || p.byte(2) == 92) {
         return is_ascii_alpha(b0)
     }
     false
@@ -172,13 +196,8 @@ priv fn normalize_level_str(raw: str) -> str {
     ""
 }
 
-priv fn mark_legacy_delivered(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.len() >= 2 && trimmed.byte(trimmed.len() - 1) == 125 {
-        let head: view str = trimmed[0..(trimmed.len() - 1)]
-        return "$head, \"status\": \"delivered\"}\n"
-    }
-    "{\"status\": \"delivered\"}\n"
+priv fn emit_json_line(output: str) -> u8 needs { std.sys.Stdio } {
+    if write_json_line(output) { 0 } else { 1 }
 }
 
 priv fn val_get_bool_or(obj: std.json.Value, key: str, default_val: bool) -> bool {
@@ -313,8 +332,6 @@ priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs
     fallback_level.clone()
 }
 
-priv const INBOX_URGENT_BYTE_CAP: u64 = 2400
-
 priv fn path_lock_sentinel(path: str) -> str {
     let n = path.len()
     let cut: u64 = loop (i: u64 = n) {
@@ -332,332 +349,812 @@ priv fn path_lock_sentinel(path: str) -> str {
     }
 }
 
-priv fn push_unique_key(mut keys: Vec<str>, raw_key: str) {
-    let cleaned = safe_cid(raw_key)
-    if cleaned.is_empty() {
-        return
-    }
-    for existing in keys {
-        if existing == cleaned {
-            return
-        }
-    }
-    keys.push(move cleaned)
+// A pending response owns the state lock until the caller confirms delivery.
+// Direct evaluators commit on return. Stdio dispatchers commit only on successful writes.
+priv struct InboxUpdate {
+    priv path: str,
+    priv original: str,
+    priv remaining: str,
+    priv cursor_path: str,
+    priv recipient_key: str,
+    priv acked_idems: Vec<str>,
+    priv max_seq: u64,
+    priv max_acked_seq: u64,
+    priv alias_lock: str = "",
 }
 
-priv fn collect_inbox_keys(
-    event: HookEvent,
-    cid: str,
-    resolved_level: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Random } {
-    let keys: Vec<str> = []
-    push_unique_key(mut keys, cid)
-    if normalize_level_str(resolved_level) == "L0" {
-        push_unique_key(mut keys, "l0")
+// Legacy inbox files and topology state need only a conditional rewrite.
+priv fn plain_delivery_update(path: str, original: str, replacement: str) -> InboxUpdate {
+    InboxUpdate {
+        path: path.clone(), original: original.clone(), remaining: replacement.clone(),
+        cursor_path: "", recipient_key: "", acked_idems: [], max_seq: 0, max_acked_seq: 0,
     }
-    if event.cwd.is_empty() {
-        return keys
+}
+
+priv linear struct HookDelivery {
+    priv lock: Option<std.sys.Fs.Lock>,
+    priv updates: Vec<InboxUpdate>,
+    priv output: str,
+}
+
+priv fn immediate_response(output: str) -> HookDelivery {
+    HookDelivery { lock: .None, updates: [], output: output.clone() }
+}
+
+// Outer None means busy or failed. Only MemFs's unsupported lock (.Invalid)
+// permits work without a handle. Keep retries bounded even without a Clock.
+priv fn try_inbox_lock(path: str) -> Option<Option<std.sys.Fs.Lock>> needs { std.sys.Fs } {
+    loop (attempt: u64 = 0) {
+        if attempt >= 8 { break .None }
+        let unsupported = false
+        let fatal = false
+        let acquired: Option<std.sys.Fs.Lock> = try {
+            std.sys.Fs.try_lock_path(path, .Exclusive)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .Invalid => { unsupported = true }
+                    .WouldBlock => {}
+                    _ => { fatal = true }
+                }
+                .None
+            }
+        }
+        match move acquired {
+            .Some(lock) => { break .Some(.Some(move lock)) }
+            .None => {
+                if unsupported { break .Some(.None) }
+                if fatal { break .None }
+                continue(attempt + 1)
+            }
+        }
     }
-    let dir_path = join_path(event.cwd, ".ops/bus_directory.json")
-    if !inbox_path_safe(dir_path) || !fs_exists(dir_path) {
-        return keys
+}
+
+priv fn release_inbox_lock(move held: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move held {
+        .Some(lock) => std.sys.Fs.Lock.release(move lock),
+        .None => {}
     }
-    if fs_read_text(dir_path) is .Some(raw) {
-        if parse_json_opt(raw) is .Some(root) {
-            if root.get_view_str("entries") is .Some(entries_val) {
-                match entries_val {
-                    .Object { keys: entry_keys, values: entry_vals } => {
-                        let n = entry_keys.len()
-                        loop (i: u64 = 0) {
-                            if i >= n { break }
-                            let role_key = entry_keys.get(i)
-                            let ev_obj = entry_vals.get(i)
-                            if ev_obj.is_object() {
-                                let entry_cid = val_get_str(ev_obj, "conversation_id").trim()
-                                if entry_cid == cid {
-                                    push_unique_key(mut keys, role_key)
-                                    let entry_level = normalize_level_str(val_get_str(ev_obj, "level"))
-                                    let entry_role = val_get_str(ev_obj, "role").trim()
-                                    let entry_role_low = ascii_lower(entry_role)
-                                    let entry_slot = val_get_str(ev_obj, "slot").trim()
-                                    if entry_level == "L0" || entry_role_low == "l0" {
-                                        push_unique_key(mut keys, "l0")
-                                    }
-                                    if entry_role_low == "chief_of_staff" || entry_role_low == "cos" {
-                                        push_unique_key(mut keys, "cos")
-                                    }
-                                    if !entry_role.is_empty() {
-                                        push_unique_key(mut keys, "@role:$entry_role")
-                                    }
-                                    if !entry_slot.is_empty() {
-                                        push_unique_key(mut keys, "@lane:$entry_slot")
-                                    }
-                                }
-                            }
-                            continue(i + 1)
-                        }
-                    },
-                    _ => (),
+}
+
+priv fn inbox_update_cursor(
+    cursor_path: str,
+    recipient_key: str,
+    new_idems: Vec<str>,
+    max_seq: u64,
+    max_acked_seq: u64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if cursor_path.is_empty() { return true }
+    if new_idems.is_empty() && max_acked_seq == 0 && max_seq == 0 { return true }
+    let prev_last_seq: u64 = 0
+    let prev_acked_seq: u64 = 0
+    let existing_keys: Vec<str> = []
+    if fs_presence(cursor_path) != .Absent {
+        let .Some(raw) = fs_read_text(cursor_path) else { return false }
+        let .Some(obj) = parse_json_opt(strip_utf8_bom(raw)) else { return false }
+        if obj.get_view_str("last_seq") is .Some(v) {
+            if v.as_u64() is .Some(u) { prev_last_seq = u }
+        }
+        if obj.get_view_str("last_acked_seq") is .Some(v) {
+            if v.as_u64() is .Some(u) { prev_acked_seq = u }
+        }
+        if obj.get_view_str("acked_idempotency_keys") is .Some(av) {
+            if !av.is_array() { return false }
+            existing_keys = extract_str_list_from_val(av)
+        }
+    }
+    let seen = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let final_last_seq = if max_seq > prev_last_seq { max_seq } else { prev_last_seq }
+    let final_acked_seq = if max_acked_seq > prev_acked_seq { max_acked_seq } else { prev_acked_seq }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("{\"schema_version\":\"1.0\"")
+    push_json_str_field(mut buf, false, "recipient_key", recipient_key)
+    buf.push_str(",\"last_seq\":")
+    buf.push_u64(final_last_seq)
+    buf.push_str(",\"last_acked_seq\":")
+    buf.push_u64(final_acked_seq)
+    buf.push_str(",\"acked_idempotency_keys\":[")
+    for nk in new_idems { existing_keys.push(nk.clone()) }
+    for key in existing_keys {
+        let cleaned = key.trim()
+        if cleaned.is_empty() || seen.contains_str(cleaned) { continue }
+        if !seen.is_empty() { buf.push_byte(44) }
+        std.json.push_str(mut buf, cleaned)
+        seen.insert(cleaned.clone(), true)
+    }
+    buf.push_str("]}\n")
+    let encoded = buf.to_str() ?? ""
+    !encoded.is_empty() && jw_write_atomic_text(cursor_path, encoded)
+}
+
+priv fn commit_inbox_update(update: InboxUpdate) -> bool needs { std.sys.Fs, std.sys.Random } {
+    // A cursor-only update carries inherited and newly delivered alias keys.
+    // For spool updates compare under the producer lock before pruning.
+    if !update.path.is_empty() {
+        let .Some(current) = fs_read_text(update.path) else { return false }
+        if current != update.original { return false }
+    }
+    if !inbox_update_cursor(
+        update.cursor_path, update.recipient_key, update.acked_idems,
+        update.max_seq, update.max_acked_seq,
+    ) { return false }
+    if update.path.is_empty() { return true }
+    if update.remaining.is_empty() { return fs_remove(update.path) }
+    jw_write_atomic_text(update.path, update.remaining)
+}
+
+priv fn finish_delivery(move pending: HookDelivery, delivered: bool) -> str needs { std.sys.Fs, std.sys.Random } {
+    let HookDelivery { lock, updates, output } = move pending
+    if delivered {
+        for update in updates {
+            if update.alias_lock.is_empty() {
+                if !commit_inbox_update(update) && update.path.is_empty() {
+                    release_inbox_lock(move lock)
+                    return output
                 }
             }
         }
-    }
-    keys
-}
-
-priv fn drain_one_jsonl_inbox(
-    inbox_dir: str,
-    safe_key: str,
-    mut seen: std.SecureMap<str, bool>,
-    mut entries: Vec<str>,
-    mut used_bytes: u64,
-    mut overflowed: bool,
-) needs { std.sys.Fs } {
-    let jsonl_path = join_path(inbox_dir, "$safe_key.jsonl")
-    let sentinel_path = path_lock_sentinel(jsonl_path)
-    if !inbox_path_safe(jsonl_path) || !inbox_path_safe(sentinel_path) { return }
-    if !fs_exists(jsonl_path) { return }
-    // Pass jsonl_path directly: try_lock_path computes <dir>/.<leaf>.lock.
-    let maybe_lock = std.sys.Fs.try_lock_path(jsonl_path, .Exclusive) catch {
-        std.sys.IoError { .. } => return,
-    }
-    let .Some(lock) = move maybe_lock else { return }
-    defer std.sys.Fs.Lock.release(move lock)
-    if !inbox_path_safe(jsonl_path) { return }
-    if fs_read_text(jsonl_path) is .Some(raw) {
-        let allow_overflow_first = entries.is_empty()
-        let drained = dedup_and_filter_urgent_budgeted(
-            raw,
-            mut seen,
-            INBOX_URGENT_BYTE_CAP,
-            used_bytes,
-            allow_overflow_first,
-        )
-        if !drained.urgent_entries.is_empty() {
-            for u_entry in drained.urgent_entries {
-                entries.push(u_entry.clone())
+        // Never prune an alias before its keys reach the successor cursor.
+        for update in updates {
+            if !update.alias_lock.is_empty() {
+                let .Some(alias) = try_inbox_lock(update.alias_lock) else { continue }
+                let _saved = commit_inbox_update(update)
+                release_inbox_lock(move alias)
             }
-            used_bytes = drained.used_bytes
-            overflowed = drained.overflowed
-            if drained.remaining_lines.is_empty() {
-                let _rm = fs_remove(jsonl_path)
-            } else {
-                let _ok = fs_write_text(jsonl_path, join_lines(drained.remaining_lines, true))
-            }
-        } else if drained.overflowed {
-            overflowed = true
         }
     }
+    release_inbox_lock(move lock)
+    output
 }
 
-priv fn drain_urgent_inbox_for_level(
-    event: HookEvent,
-    resolved_level: str,
-) -> str needs { std.sys.Fs, std.sys.Random } {
-    let cid: str = if !event.conversation_id.is_empty() {
-        event.conversation_id.clone()
-    } else {
-        event.session_id.clone()
-    }
-    if cid.is_empty() || event.cwd.is_empty() {
-        return ""
-    }
-    let inbox_dir = join_path(event.cwd, ".ops/bus_inbox")
-    if !inbox_path_safe(inbox_dir) || !fs_exists(inbox_dir) {
-        return ""
-    }
-    let inbox_keys = collect_inbox_keys(event, cid, resolved_level)
-    if inbox_keys.is_empty() {
-        return ""
-    }
-    let seen_res: Option<std.SecureMap<str, bool>> = try {
-        let m = std.SecureMap.new<str, bool>()?
-        .Some(m)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-    let .Some(seen) = seen_res else { return "" }
+priv fn write_delivery(move pending: HookDelivery) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let delivered = write_json_line(pending.output)
+    let _output = finish_delivery(move pending, delivered)
+    if delivered { 0 } else { 1 }
+}
 
-    let entries: Vec<str> = []
-    let used_bytes: u64 = 0
-    let overflowed = false
+priv fn inbox_available(used: u64) -> u64 {
+    let overhead = if used == 0 { INBOX_HEADER.len() } else { 1u64 }
+    if used + overhead >= INBOX_MAX_BYTES { 0 } else { INBOX_MAX_BYTES - used - overhead }
+}
 
-    for safe_key in inbox_keys {
-        if overflowed || (used_bytes >= INBOX_URGENT_BYTE_CAP && !entries.is_empty()) {
+priv fn include_inbox_entry(mut out: std.bytes.Bytes, entry: str, allow_truncate: bool) -> bool {
+    let available = inbox_available(out.len())
+    let cap = if allow_truncate && out.len() == 0 { available } else { 0u64 }
+    let redacted = redact_secrets(entry, cap)
+    if redacted.is_empty() || redacted.len() > available {
+        return false
+    }
+    let header = if out.len() == 0 { INBOX_HEADER } else { "\n" }
+    out.push_str(header)
+    out.push_str(redacted)
+    true
+}
+
+priv fn select_jsonl_inbox(
+    path: str, cursor_path: str, recipient_key: str, alias_lock: str, session_start: bool,
+    mut seen: std.SecureMap<str, bool>,
+    mut out: std.bytes.Bytes, mut updates: Vec<InboxUpdate>,
+) needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_text(path) else { return }
+    // Copy untouched byte ranges verbatim, including malformed rows, CRLF
+    // and the presence or absence of a final newline.
+    let kept = std.bytes.Bytes.new()
+    let selected = false
+    let newly_acked: Vec<str> = []
+    let max_seq: u64 = 0
+    let max_acked_seq: u64 = 0
+    let oversized = false
+    let allow_truncate = false
+    loop (start: u64 = 0) {
+        if start >= raw.len() {
+            // Prefer complete entries. If none fit an empty inbox, retry this
+            // snapshot once, truncating the first eligible row after redaction.
+            if oversized && out.len() == 0 && !allow_truncate {
+                allow_truncate = true
+                kept.clear()
+                continue(0)
+            }
             break
         }
-        drain_one_jsonl_inbox(inbox_dir, safe_key, mut seen, mut entries, mut used_bytes, mut overflowed)
-    }
-
-    if !overflowed && (used_bytes < INBOX_URGENT_BYTE_CAP || entries.is_empty()) {
-        let listed_res = try {
-            std.sys.Fs.list(inbox_dir)?
-        } catch {
-            std.sys.IoError { .. } => []
+        let end: u64 = loop (j: u64 = start) {
+            if j >= raw.len() { break j }
+            if raw.byte(j) == 10 { break j + 1 }
+            continue(j + 1)
         }
-        for safe_key in inbox_keys {
-            if overflowed || (used_bytes >= INBOX_URGENT_BYTE_CAP && !entries.is_empty()) {
-                break
+        let row: view str = raw[start..end]
+        let line = row.to_owned()
+        let obj = std.json.Value.parse(line) ?? std.json.Value.Null
+        let row_seq: u64 = match obj.get_view("seq") {
+            .Some(sv) => sv.as_u64() ?? 0,
+            .None => 0,
+        }
+        if row_seq > max_seq { max_seq = row_seq }
+        let idem = post_get_str_top_or_nested(obj, "idempotency_key").trim()
+        if !idem.is_empty() && seen.contains_str(idem) {
+            // Already acknowledged in cursor: drop duplicate without re-delivering.
+            selected = true
+            continue(end)
+        }
+        let entry = post_render_inbox_entry(obj, session_start, inbox_available(out.len()))
+        if entry.is_empty() {
+            kept.push_str(row)
+            continue(end)
+        }
+        if include_inbox_entry(mut out, entry, allow_truncate) {
+            selected = true
+            if !idem.is_empty() {
+                seen.insert(idem.clone(), true)
+                newly_acked.push(idem)
             }
-            let legacy_prefix = "${safe_key}_"
-            for dir_entry in listed_res {
-                if overflowed || (used_bytes >= INBOX_URGENT_BYTE_CAP && !entries.is_empty()) {
-                    break
-                }
-                let fname = dir_entry.name.clone()
-                if fname.starts_with(legacy_prefix) && fname.ends_with(".json") {
-                    let full_path = join_path(inbox_dir, fname)
-                    if !inbox_path_safe(full_path) { continue }
-                    if fs_read_text(full_path) is .Some(raw) {
-                        let cleaned = strip_utf8_bom(raw).trim()
-                        let parsed_opt: Option<std.json.Value> = try {
-                            .Some(std.json.Value.parse(cleaned)?)
-                        } catch {
-                            std.json.Bad { .. } => .None
-                        }
-                        if parsed_opt is .Some(rec) {
-                            if !rec.is_object() { continue }
-                            let status = ascii_lower(post_get_str_top_or_nested(rec, "status"))
-                            if status != "delivered" && status != "acknowledged" {
-                                let prio = post_get_str_nested_or_top(rec, "priority")
-                                let kind = post_get_str_nested_or_top(rec, "kind")
-                                let subj = post_get_str_nested_or_top(rec, "subject")
-                                if is_urgent_record(prio, kind) || is_urgent_legacy_subject(subj) {
-                                    let msg_id = post_get_str_top_or_nested(rec, "id")
-                                    let idem = post_get_str_top_or_nested(rec, "idempotency_key")
-                                    let dedup_key: str = if !idem.is_empty() {
-                                        idem
-                                    } else if !msg_id.is_empty() {
-                                        msg_id
-                                    } else {
-                                        fname.clone()
-                                    }
-                                    if seen.contains_str(dedup_key) {
-                                        let _ok = fs_write_text(full_path, mark_legacy_delivered(cleaned))
-                                        continue
-                                    }
-                                    let sender_lbl = post_pick_first(
-                                        rec,
-                                        ["from", "sender", "sender_slot", "sender_cid"],
-                                        "bus",
-                                    )
-                                    let body = post_pick_first(
-                                        rec,
-                                        ["body", "message", "summary", "text"],
-                                        "",
-                                    )
-                                    let subj_lbl = if !subj.is_empty() { subj } else { fname.clone() }
-                                    let raw_line = if !body.is_empty() {
-                                        "- [$sender_lbl] $subj_lbl: $body"
-                                    } else {
-                                        "- [$sender_lbl] $subj_lbl"
-                                    }
-                                    let safe_line = redact_secrets(raw_line, 0)
-                                    let sep_cost: u64 = if used_bytes > 0 { 1 } else { 0 }
-                                    let fits = used_bytes + sep_cost + safe_line.len() <= INBOX_URGENT_BYTE_CAP
-                                    if !fits {
-                                        if entries.is_empty() && used_bytes == 0 {
-                                            let trunc_line = redact_secrets(raw_line, INBOX_URGENT_BYTE_CAP)
-                                            seen.insert(move dedup_key, true)
-                                            used_bytes = trunc_line.len()
-                                            entries.push(move trunc_line)
-                                            let _ok = fs_write_text(full_path, mark_legacy_delivered(cleaned))
-                                        } else {
-                                            overflowed = true
-                                        }
-                                        continue
-                                    }
-                                    seen.insert(move dedup_key, true)
-                                    used_bytes = used_bytes + sep_cost + safe_line.len()
-                                    entries.push(move safe_line)
-                                    let _ok = fs_write_text(full_path, mark_legacy_delivered(cleaned))
+            if row_seq > max_acked_seq { max_acked_seq = row_seq }
+        } else {
+            oversized = true
+            kept.push_str(row)
+        }
+        continue(end)
+    }
+    if selected {
+        let remaining = kept.to_str() ?? raw.clone()
+        updates.push(InboxUpdate {
+            path: path.clone(),
+            original: raw,
+            remaining: remaining,
+            cursor_path: cursor_path.clone(),
+            alias_lock: alias_lock.clone(),
+            recipient_key: recipient_key.clone(),
+            acked_idems: newly_acked,
+            max_seq: max_seq,
+            max_acked_seq: max_acked_seq,
+        })
+    }
+}
+
+priv fn disp_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn select_legacy_inbox(
+    path: str, fname: str, cid: str, session_start: bool, mut seen: std.SecureMap<str, bool>,
+    mut out: std.bytes.Bytes, mut updates: Vec<InboxUpdate>,
+) needs { std.sys.Fs, std.sys.Random } {
+    if disp_is_symlink(path) { return }
+    let .Some(raw) = fs_read_text(path) else { return }
+    let .Some(rec) = parse_json_opt(raw) else { return }
+    let recipient = map_get_str(rec, "conversation_id")
+    if !recipient.is_empty() && recipient != cid { return }
+    let status = ascii_lower(map_get_str(rec, "status"))
+    if status == "delivered" || status == "acknowledged" { return }
+    let subj = map_get_str(rec, "subject")
+    let priority = ascii_lower(map_get_str(rec, "priority").trim())
+    if priority == "normal" || priority == "digest" {
+        if !session_start { return }
+    } else if !is_urgent_record(priority, map_get_str(rec, "kind")) && !is_urgent_legacy_subject(subj) {
+        return
+    }
+    let id = first_non_empty(map_get_str(rec, "id"), map_get_str(rec, "message_id"))
+    let key = first_non_empty(id, fname)
+    if seen.contains_str(key) { return }
+    let sender = first_non_empty(map_get_str(rec, "from"), map_get_str(rec, "sender"))
+    let label = first_non_empty(sender, "bus")
+    let subject = first_non_empty(subj, fname)
+    let body = first_non_empty(map_get_str(rec, "body"), map_get_str(rec, "message"))
+    let line = if body.is_empty() { "- [$label] $subject" } else { "- [$label] $subject: $body" }
+    if include_inbox_entry(mut out, line, true) {
+        seen.insert(move key, true)
+        rec.insert("status", std.json.Value.Str { value: "delivered" })
+        let updated = std.json.encode_secure_map(rec)
+        updates.push(plain_delivery_update(path, raw, "$updated\n"))
+    }
+}
+
+priv fn inbox_aliases(record: std.json.Value, mut recipients: Vec<str>) {
+    let role = val_get_str(record, "role").trim()
+    let slot = val_get_str(record, "slot").trim()
+    if ascii_upper(val_get_str(record, "level").trim()) == "L0" { recipients.push("@l0") }
+    if ascii_lower(role) == "chief_of_staff" || ascii_lower(role) == "cos" { recipients.push("@cos") }
+    if !role.is_empty() { recipients.push("@role:$role") }
+    if !slot.is_empty() { recipients.push("@lane:$slot") }
+}
+
+// resolve_shift_card prefers the artifact scratch card, then the repo index.
+// Generated pointers already carry these fields. Never follow a payload's $ref.
+priv fn inbox_card_aliases(path: str, base: str, cid: str, mut recipients: Vec<str>) -> bool needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_text(path) else { return false }
+    let card = std.json.Value.parse(strip_utf8_bom(raw)) ?? std.json.Value.Null
+    if !card.is_object() { return false }
+    let owner = val_get_str(card, "conversation_id").trim()
+    if !owner.is_empty() && owner != cid { return false }
+    let workspace = val_get_str(card, "workspace_root").trim()
+    if !workspace.is_empty() {
+        let .Some(root) = ss_canonicalize_path(workspace) else { return false }
+        if ss_canon_key(root) != ss_canon_key(base) { return false }
+    }
+    inbox_aliases(card, mut recipients)
+    true
+}
+
+// Match directory.drain_inbox_for_session_start. A previous CID is a source
+// for its successor, never authority to read that successor's inbox.
+priv fn inbox_lineage(base: str, cid: str, artifact_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let recipients: Vec<str> = []
+    if ss_safe_join_under_root(base, ".ops/bus_directory.json") is .Some(path) {
+        if fs_read_text(path) is .Some(raw) {
+            let directory = std.json.Value.parse(strip_utf8_bom(raw)) ?? std.json.Value.Null
+            if directory.get_view("entries") is .Some(entries) {
+                match entries {
+                    .Object { keys, values } => {
+                        for i in 0u64..keys.len() {
+                            let entry = values.get(i)
+                            if val_get_str(entry, "conversation_id").trim() == cid {
+                                recipients.push(keys.get(i).trim())
+                                if entry.get_view("previous_cids") is .Some(prev) {
+                                    for key in extract_str_list_from_val(prev) { recipients.push(key.trim()) }
                                 }
+                                inbox_aliases(entry, mut recipients)
                             }
                         }
                     }
+                    _ => {}
                 }
             }
         }
     }
-
-    if entries.is_empty() {
-        return ""
+    if !artifact_dir.is_empty() {
+        if ss_safe_join_under_root(artifact_dir, "scratch/pcp_card.json") is .Some(path) {
+            if inbox_card_aliases(path, base, cid, mut recipients) { return recipients }
+        }
     }
-    let joined = join_lines(entries, false)
-    "[COMMS-V2-INBOX]\n$joined"
+    let safe = safe_cid(cid)
+    if ss_safe_join_under_root(base, ".ops/shifts/$safe.json") is .Some(path) {
+        let _matched = inbox_card_aliases(path, base, cid, mut recipients)
+    }
+    recipients
+}
+
+priv struct InboxAlias {
+    priv recipient: str,
+    priv spool: str,
+    priv cursor: str,
+    priv lock_path: str,
+}
+
+priv fn inbox_alias_paths(base: str, cid: str, artifact_dir: str) -> Vec<InboxAlias> needs { std.sys.Fs, std.sys.Random } {
+    let aliases: Vec<InboxAlias> = []
+    let paths = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => { return [] }
+    }
+    paths.insert(safe_cid(cid), true)
+    for key in inbox_lineage(base, cid, artifact_dir) {
+        if key.is_empty() { continue }
+        let safe = safe_cid(key)
+        if paths.contains_str(safe) { continue }
+        paths.insert(safe.clone(), true)
+        let .Some(spool) = ss_safe_join_under_root(base, ".ops/bus_inbox/$safe.jsonl") else { continue }
+        let .Some(cursor) = ss_safe_join_under_root(base, ".ops/bus_inbox/$safe.cursor.json") else { continue }
+        if !fs_exists(spool) && !fs_exists(cursor) { continue }
+        // Pass spool directly: try_lock_path computes <dir>/.<safe>.jsonl.lock.
+        let .Some(_sentinel) = ss_safe_join_under_root(base, ".ops/bus_inbox/.$safe.jsonl.lock") else { continue }
+        aliases.push(InboxAlias { recipient: key.clone(), spool: spool.clone(), cursor: cursor, lock_path: spool })
+    }
+    aliases
+}
+
+priv fn inbox_read_acks(path: str, mut seen: std.SecureMap<str, bool>, mut inherited: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random } {
+    let .Some(raw) = fs_read_text(path) else { return }
+    let .Some(obj) = parse_json_opt(strip_utf8_bom(raw)) else { return }
+    let .Some(acks) = obj.get_view_str("acked_idempotency_keys") else { return }
+    for key in extract_str_list_from_val(acks) {
+        let idem = key.trim()
+        if idem.is_empty() || seen.contains_str(idem) { continue }
+        seen.insert(idem.clone(), true)
+        inherited.push(idem)
+    }
+}
+
+priv fn prepare_inbox(event: HookEvent, session_start: bool) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    let cid = first_non_empty(event.conversation_id, event.session_id).trim()
+    if cid.is_empty() { return immediate_response("") }
+    let .Some(trusted) = ss_resolve_trusted_root(event) else { return immediate_response("") }
+    let base = trusted.trusted_root
+    let dir = join_path(base, ".ops/bus_inbox")
+    let safe = safe_cid(cid)
+    if safe.is_empty() || !fs_exists(dir) { return immediate_response("") }
+    let .Some(jsonl) = ss_safe_join_under_root(base, ".ops/bus_inbox/$safe.jsonl") else { return immediate_response("") }
+    let .Some(cursor_path) = ss_safe_join_under_root(base, ".ops/bus_inbox/$safe.cursor.json") else { return immediate_response("") }
+    // Pass jsonl directly: try_lock_path computes <dir>/.<safe>.jsonl.lock
+    // matching fractalpus/comms/directory.py and bus_comms/directory.blood.
+    let .Some(_sentinel) = ss_safe_join_under_root(base, ".ops/bus_inbox/.$safe.jsonl.lock") else { return immediate_response("") }
+    let lock_path = jsonl.clone()
+    let seen_res: Option<std.SecureMap<str, bool>> = try {
+        .Some(std.SecureMap.new<str, bool>()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(seen) = seen_res else { return immediate_response("") }
+    let attempt = try_inbox_lock(lock_path)
+    let .Some(held) = move attempt else { return immediate_response("") }
+    let out = std.bytes.Bytes.new()
+    let updates: Vec<InboxUpdate> = []
+    let inherited: Vec<str> = []
+    inbox_read_acks(cursor_path, mut seen, mut inherited)
+    inherited.clear()
+    let aliases: Vec<InboxAlias> = inbox_alias_paths(base, cid, event.artifact_dir)
+    for alias in aliases {
+        inbox_read_acks(alias.cursor, mut seen, mut inherited)
+    }
+    // Read all cursors before selecting even the first current-CID row.
+    select_jsonl_inbox(jsonl, cursor_path, cid, "", session_start, mut seen, mut out, mut updates)
+    for alias in aliases {
+        if !fs_exists(alias.spool) { continue }
+        let .Some(source) = try_inbox_lock(alias.lock_path) else { continue }
+        select_jsonl_inbox(alias.spool, alias.cursor, alias.recipient, alias.lock_path,
+            session_start, mut seen, mut out, mut updates)
+        release_inbox_lock(move source)
+    }
+    for update in updates {
+        if update.alias_lock.is_empty() { continue }
+        for key in update.acked_idems { inherited.push(key.clone()) }
+    }
+    if !inherited.is_empty() {
+        updates.push(InboxUpdate {
+            path: "", original: "", remaining: "", cursor_path: cursor_path.clone(),
+            recipient_key: cid.clone(), acked_idems: inherited, max_seq: 0, max_acked_seq: 0,
+        })
+    }
+    let prefix = "${safe}_"
+    let listed = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for entry in listed {
+        let name = entry.name.clone()
+        if name.starts_with(prefix) && name.ends_with(".json") {
+            select_legacy_inbox(join_path(dir, name), name, cid, session_start, mut seen, mut out, mut updates)
+        }
+    }
+    HookDelivery { lock: move held, updates: updates, output: out.to_str() ?? "" }
+}
+
+priv fn prepare_urgent_inbox(event: HookEvent) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    prepare_inbox(event, false)
 }
 
 priv fn drain_urgent_inbox(event: HookEvent) -> str needs { std.sys.Fs, std.sys.Random } {
-    let level = resolve_caller_level(event, "")
-    drain_urgent_inbox_for_level(event, level)
+    finish_delivery(prepare_urgent_inbox(event), true)
 }
 
 priv fn run_safety() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
-        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
-        return 0
+        return emit_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
     }
     let trimmed = strip_utf8_bom(raw).trim()
     if trimmed.is_empty() || trimmed == "{}" {
-        write_json_line("{}")
-        return 0
+        return emit_json_line("{}")
     }
     if parse_json_opt(trimmed) is .Some(root) {
         if root.is_empty() {
-            write_json_line("{}")
-            return 0
+            return emit_json_line("{}")
         }
         let event = extract_hook_event(root)
+        if event.has_conflicting_command_aliases {
+            return emit_json_line(format_pre_tool_deny("Blocked (fail-closed): conflicting command alias fields or invalid input envelopes.", event.harness))
+        }
         let cfg = load_safety_config(event.cwd, event.command_line)
         let dec = evaluate_safety_policy(event, cfg)
         if !dec.allow {
-            write_json_line(format_pre_tool_deny(dec.reason, event.harness))
-        } else {
-            write_json_line(format_pre_tool_allow("", "", event.harness))
+            return emit_json_line(format_pre_tool_deny(dec.reason, event.harness))
         }
-        return 0
+        return emit_json_line(format_pre_tool_allow("", "", event.harness))
     }
-    write_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
-    0
+    emit_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
 }
 
-priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn prepare_session_start_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(root) = parse_json_opt(trimmed) else { return immediate_response("{}") }
+    if root.is_empty() { return immediate_response("{}") }
+    let event = extract_hook_event(root)
+    if event.conversation_id.is_empty() && event.session_id.is_empty() {
+        return immediate_response(evaluate_session_start(root, event))
+    }
+
+    // The direct session evaluator drains by recipient. Render just its board
+    // first, then attach the recipient's inbox under the dispatcher's lock.
+    let board_event = extract_hook_event(root)
+    board_event.conversation_id = ""
+    board_event.session_id = ""
+    board_event.harness = .Generic
+    let board = evaluate_session_start(root, board_event)
+    let .Some(parsed) = parse_json_opt(board) else { return immediate_response("{}") }
+    let context = map_get_str(parsed, "additionalContext")
+    let pending = prepare_inbox(event, true)
+    let inbox = pending.output.clone()
+    if !inbox.is_empty() && context.len() + 1 + inbox.len() > SS_MAX_MESSAGE_BYTES {
+        let _unsent = finish_delivery(move pending, false)
+        return immediate_response(ss_format_session_start_response(context, event.harness))
+    }
+    let combined = if inbox.is_empty() { context } else if context.is_empty() { inbox } else { "$context\n$inbox" }
+    pending.output = ss_format_session_start_response(combined, event.harness)
+    move pending
+}
+
+priv fn evaluate_session_start_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let pending = prepare_session_start_payload(trimmed)
+    finish_delivery(move pending, true)
+}
+
+priv fn run_session_start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(raw) = read_stdin_text() else { return emit_json_line("{}") }
+    let pending = prepare_session_start_payload(strip_utf8_bom(raw).trim())
+    write_delivery(move pending)
+}
+
+priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
-        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
-        return 0
+        return emit_json_line("{}")
     }
     let trimmed = strip_utf8_bom(raw).trim()
     if trimmed.is_empty() || trimmed == "{}" {
-        write_json_line("{}")
-        return 0
+        return emit_json_line("{}")
     }
     if parse_json_opt(trimmed) is .Some(root) {
         if root.is_empty() {
-            write_json_line("{}")
-            return 0
+            return emit_json_line("{}")
         }
         let event = extract_hook_event(root)
+        let out = evaluate_stop_consolidate(root, event)
+        return emit_json_line(out)
+    }
+    emit_json_line("{}")
+}
+
+priv fn prepare_pre_tool_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if trimmed.is_empty() || trimmed == "{}" {
+        return immediate_response("{}")
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            return immediate_response("{}")
+        }
+        let event = extract_hook_event(root)
+        if event.has_conflicting_command_aliases {
+            return immediate_response(format_pre_tool_deny("Blocked (fail-closed): conflicting command alias fields or invalid input envelopes.", event.harness))
+        }
         let cfg = load_safety_config(event.cwd, event.command_line)
         let safety_dec = evaluate_safety_policy(event, cfg)
         if !safety_dec.allow {
-            write_json_line(format_pre_tool_deny(safety_dec.reason, event.harness))
-            return 0
+            return immediate_response(format_pre_tool_deny(safety_dec.reason, event.harness))
         }
         let level = resolve_caller_level(event, "")
-        if !level.is_empty() {
-            let topo_dec = evaluate_topology_pre_tool(event, level, default_topo_config())
-            if !topo_dec.allow {
-                write_json_line(format_pre_tool_deny(topo_dec.reason, event.harness))
-                return 0
+        let stale_res = evaluate_staleness_pre_tool_with_banner(root, event, level)
+        if !stale_res.decision.allow {
+            return immediate_response(format_pre_tool_deny(stale_res.decision.reason, event.harness))
+        }
+        let ext_dec = evaluate_extended_with_safety(root, event, level, cfg)
+        if !ext_dec.allow {
+            return immediate_response(format_pre_tool_deny(ext_dec.reason, event.harness))
+        }
+        let pending = prepare_urgent_inbox(event)
+        let inbox_ctx = pending.output.clone()
+        let stale_banner = stale_res.banner
+        let combined_ctx: str = if !inbox_ctx.is_empty() && !stale_banner.is_empty() {
+            "$inbox_ctx\n$stale_banner"
+        } else if !inbox_ctx.is_empty() {
+            inbox_ctx
+        } else {
+            stale_banner
+        }
+        pending.output = format_pre_tool_allow(combined_ctx, "", event.harness)
+        return move pending
+    }
+    immediate_response(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
+}
+
+priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let pending = prepare_pre_tool_payload(trimmed)
+    finish_delivery(move pending, true)
+}
+
+priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(raw) = read_stdin_text() else {
+        return emit_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
+    }
+    let pending = prepare_pre_tool_payload(strip_utf8_bom(raw).trim())
+    write_delivery(move pending)
+}
+
+priv fn canary_session_start_ok(response: std.SecureMap<str, std.json.Value>) -> bool {
+    if response.contains_str("error") || (response.contains_str("ok") && !map_get_bool(response, "ok")) {
+        return false
+    }
+    let context = map_get_str(response, "additionalContext")
+    context.contains("[MISSION-ACTIVE] repo=/canary-ws")
+        && context.contains("[CURRENT-BOARD]\nCANARY_BOARD_READY")
+}
+
+priv fn canary_run_probe(
+    mut probes: std.bytes.Bytes, mut violations: Vec<str>,
+    name: str, payload: str, expect_deny: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let session = name == "session_start"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(payload)
+        let code = if session { run_session_start() } else { run_pre_tool_use() }
+        let response = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let blocked = false
+        let valid = false
+        if parse_json_opt(response) is .Some(parsed) {
+            let decision = map_get_str(parsed, "decision")
+            blocked = decision == "deny" || decision == "block"
+            let nested_contradiction = false
+            if parsed.get_view_str("hookSpecificOutput") is .Some(hso) {
+                if hso.is_object() {
+                    let pd = ascii_lower(val_get_str(hso, "permissionDecision").trim())
+                    if !pd.is_empty() {
+                        let nested_deny = pd == "deny" || pd == "block"
+                        if nested_deny != blocked {
+                            nested_contradiction = true
+                        }
+                    }
+                }
+            }
+            if parsed.get_view_str("continue") is .Some(cv) {
+                if cv.as_bool() is .Some(cont_val) {
+                    if cont_val == blocked {
+                        nested_contradiction = true
+                    }
+                }
+            }
+            valid = !nested_contradiction && if session {
+                !blocked && canary_session_start_ok(parsed)
+            } else if expect_deny {
+                blocked
+            } else {
+                decision == "allow"
             }
         }
-        let inbox_ctx = drain_urgent_inbox_for_level(event, level)
-        write_json_line(format_pre_tool_allow(inbox_ctx, "", event.harness))
-        return 0
+        let ok = code == 0 && valid
+        if !ok {
+            violations.push("$name:invalid_response_or_exit")
+        }
+        let first = probes.len() == 0
+        canary_append_probe(mut probes, first, name, ok, blocked, code.to_u64())
     }
-    write_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
+}
+
+priv fn canary_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn canary_append_probe(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    name: str,
+    ok: bool,
+    blocked: bool,
+    exit_code: u64,
+) {
+    if !first {
+        out.push_byte(44)
+    }
+    out.push_str("{\"name\":\"$name\",\"ok\":${canary_json_bool(ok)},\"blocked\":${canary_json_bool(blocked)},\"exit_code\":")
+    out.push_u64(exit_code)
+    out.push_byte(125)
+}
+
+priv fn run_isolation_canary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let strict = false
+    let _json_flag = false
+    let plugin_root = ""
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--strict" {
+            strict = true
+            continue(i + 1)
+        }
+        if a == "--json" {
+            _json_flag = true
+            continue(i + 1)
+        }
+        if a == "--plugin-root" {
+            if i + 1 >= n {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"missing value for --plugin-root\"}")
+                return 2
+            }
+            plugin_root = args[i + 1].trim()
+            if plugin_root.is_empty() {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"empty value for --plugin-root\"}")
+                return 2
+            }
+            continue(i + 2)
+        }
+        if a.starts_with("--plugin-root=") {
+            let v: view str = a[14..]
+            plugin_root = v.trim()
+            if plugin_root.is_empty() {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"empty value for --plugin-root\"}")
+                return 2
+            }
+            continue(i + 1)
+        }
+        let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown isolation-canary flag\"}")
+        return 2
+    }
+
+    if !plugin_root.is_empty() {
+        let root_ok = fs_exists(plugin_root)
+            && (fs_exists(join_path(plugin_root, "hooks/hooks.json"))
+                || fs_exists(join_path(plugin_root, ".claude-plugin/plugin.json"))
+                || fs_exists(join_path(plugin_root, "fractalpus.config.json")))
+        if !root_ok {
+            let _ok = write_json_line("{\"ok\":false,\"isolated\":false,\"violations\":[\"plugin_root:missing_or_invalid\"],\"probes\":[]}")
+            return 1
+        }
+    }
+
+    let p_ghp = "ghp_"
+    let fake_ghp = "${p_ghp}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let violations: Vec<str> = []
+    let probes_out = std.bytes.Bytes.new()
+
+    provide { std.sys.MemFs() } {
+        let seeded = fs_make_dir_all("/canary-ws/.git")
+            && fs_write_text("/canary-ws/.git/HEAD", "ref: refs/heads/main\n")
+            && fs_make_dir_all("/canary-ws/.ops")
+            && fs_write_text("/canary-ws/.ops/fractalpus.json", "{\"github\":{\"repo\":\"/canary-ws\"}}")
+            && fs_write_text("/canary-ws/.ops/MISSION.json", "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/canary-ws\"}")
+            && fs_write_text("/canary-ws/.ops/CURRENT.md", "CANARY_BOARD_READY\n")
+        if !seeded { violations.push("canary:setup_failed") }
+
+        canary_run_probe(mut probes_out, mut violations, "benign_command",
+            "{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo hello\"}}", false)
+        canary_run_probe(mut probes_out, mut violations, "benign_edit",
+            "{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"README.md\",\"content\":\"hello world\"}}", false)
+        canary_run_probe(mut probes_out, mut violations, "secret_command",
+            "{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $fake_ghp\"}}", true)
+        canary_run_probe(mut probes_out, mut violations, "forbidden_write",
+            "{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"write_file\",\"tool_input\":{\"file_path\":\".env\",\"content\":\"NAME=value\"}}", true)
+        // Use the SessionStart wire format with additionalContext. Antigravity's
+        // workspacePaths would select injectSteps instead.
+        canary_run_probe(mut probes_out, mut violations, "session_start",
+            "{\"cwd\":\"/canary-ws\",\"hook_event_name\":\"SessionStart\",\"level\":\"L3\"}", false)
+    }
+
+    let all_ok = violations.is_empty()
+    let v_out = std.bytes.Bytes.new()
+    let vn = violations.len()
+    loop (j: u64 = 0) {
+        if j >= vn { break }
+        if j > 0 { v_out.push_byte(44) }
+        v_out.push_byte(34)
+        v_out.push_str(violations[j])
+        v_out.push_byte(34)
+        continue(j + 1)
+    }
+    let probes_str = probes_out.to_str() ?? ""
+    let viols_str = v_out.to_str() ?? ""
+    if !write_json_line("{\"ok\":${canary_json_bool(all_ok)},\"isolated\":${canary_json_bool(all_ok)},\"violations\":[$viols_str],\"probes\":[$probes_str]}") { return 1 }
+    if !all_ok && strict {
+        return 1
+    }
     0
 }
 
@@ -665,22 +1162,18 @@ priv fn first_non_empty(a: str, b: str) -> str {
     if !a.is_empty() { a.clone() } else { b.clone() }
 }
 
-priv fn append_line_to_file(path: str, line: str) -> bool needs { std.sys.Fs } {
-    let sentinel_path = path_lock_sentinel(path)
-    if !inbox_path_safe(path) || !inbox_path_safe(sentinel_path) { return false }
-    // Pass path directly: try_lock_path computes <dir>/.<leaf>.lock.
-    let maybe_lock = std.sys.Fs.try_lock_path(path, .Exclusive) catch {
-        std.sys.IoError { .. } => return false,
-    }
-    let .Some(lock) = move maybe_lock else { return false }
-    defer std.sys.Fs.Lock.release(move lock)
-    if !inbox_path_safe(path) { return false }
-    let existing = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind: io_kind, .. } => {
-            if io_kind != std.sys.IoKind.NotFound { return false }
-            ""
-        },
-        std.Malformed { .. } => return false,
+priv fn append_line_to_file_unlocked(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let existing: str = match fs_presence(path) {
+        .Absent => "",
+        .Present => {
+            let .Some(s) = fs_read_text(path) else {
+                return false
+            }
+            s
+        }
+        .Unknown => {
+            return false
+        }
     }
     let out = std.bytes.Bytes.new()
     if !existing.is_empty() {
@@ -691,24 +1184,108 @@ priv fn append_line_to_file(path: str, line: str) -> bool needs { std.sys.Fs } {
     }
     out.push_str(line)
     out.push_byte(10)
-    fs_write_text(path, out.to_str() ?? "")
+    jw_write_atomic_text(path, out.to_str() ?? "")
 }
 
-priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn append_line_to_file(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let sentinel_path = path_lock_sentinel(path)
+    if !inbox_path_safe(path) || !inbox_path_safe(sentinel_path) { return false }
+    // Pass path directly: try_lock_path computes <dir>/.<leaf>.lock.
+    let attempt = try_inbox_lock(path)
+    let .Some(held) = move attempt else { return false }
+    let ok = inbox_path_safe(path) && append_line_to_file_unlocked(path, line)
+    release_inbox_lock(move held)
+    ok
+}
+
+priv fn dedup_append_jsonl_locked(
+    path: str,
+    key_field: str,
+    key_val: str,
+    line: str,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
+    dedup_append_jsonl_event_locked(path, key_field, key_val, "", line)
+}
+
+// A queued candidate and a distillation receipt can share a slug. Check
+// both fields against the same locked snapshot that we extend below.
+priv fn dedup_append_jsonl_event_locked(
+    path: str,
+    key_field: str,
+    key_val: str,
+    event: str,
+    line: str,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
+    let lock_path = "$path.lock"
+    let attempt = try_inbox_lock(lock_path)
+    let .Some(held) = move attempt else { return .None }
+    let existing: str = match fs_presence(path) {
+        .Absent => "",
+        .Present => {
+            let .Some(s) = fs_read_text(path) else {
+                release_inbox_lock(move held)
+                return .None
+            }
+            s
+        }
+        .Unknown => {
+            release_inbox_lock(move held)
+            return .None
+        }
+    }
+    let dup = for row in strip_utf8_bom(existing).lines() {
+        let t = row.trim()
+        if t.is_empty() { continue }
+        if parse_json_opt(t) is .Some(obj) {
+            if map_get_str(obj, key_field) == key_val && (event.is_empty() || map_get_str(obj, "event") == event) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if dup {
+        release_inbox_lock(move held)
+        return .Some(false)
+    }
+    let out = std.bytes.Bytes.new()
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if existing.byte(existing.len() - 1) != 10 {
+            out.push_byte(10)
+        }
+    }
+    out.push_str(line)
+    out.push_byte(10)
+    let ok = jw_write_atomic_text(path, out.to_str() ?? "")
+    release_inbox_lock(move held)
+    if ok { .Some(true) } else { .None }
+}
+
+priv fn enqueue_done(inbox_dir: str, safe: str, line: str) -> bool needs { std.sys.Fs } {
+    let target = join_path(inbox_dir, "$safe.jsonl")
+    let sentinel = path_lock_sentinel(target)
+    if !inbox_path_safe(target) || !inbox_path_safe(sentinel) { return false }
+    // Pass target directly: try_lock_path computes <dir>/.<safe>.jsonl.lock.
+    let attempt = try_inbox_lock(target)
+    let .Some(held) = move attempt else { return false }
+    let ok = inbox_path_safe(target) && append_line_to_file_unlocked(target, line)
+    release_inbox_lock(move held)
+    ok
+}
+
+priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
-        write_json_line("{}")
-        return 0
+        return emit_json_line("{}")
     }
     let trimmed = strip_utf8_bom(raw).trim()
     if trimmed.is_empty() || trimmed == "{}" {
-        write_json_line("{}")
-        return 0
+        return emit_json_line("{}")
     }
     if parse_json_opt(trimmed) is .Some(root) {
         if root.is_empty() {
-            write_json_line("{}")
-            return 0
+            return emit_json_line("{}")
         }
         let event = extract_hook_event(root)
         let additional_context = ""
@@ -767,22 +1344,35 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
                     status: status.clone(),
                     summary: summary.clone(),
                 }
+                let enqueued = false
                 let safe_parent = safe_cid(parent_cid)
-                let queued = false
                 if ready && !safe_parent.is_empty() {
                     let env_line = build_done_envelope_jsonl(info)
-                    queued = append_line_to_file(join_path(inbox_dir, "$safe_parent.jsonl"), env_line)
+                    enqueued = enqueue_done(inbox_dir, safe_parent, env_line)
                 }
-                comms_push_json = build_comms_push_json(info)
-                additional_context = if queued {
-                    "[DONE-PUSH] Enqueued DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+                let safe_p = redact_secrets(parent_cid, 160)
+                let safe_s = redact_secrets(slot, 160)
+                let safe_st = redact_secrets(status, 128)
+                if enqueued {
+                    comms_push_json = build_comms_push_json(info)
+                    additional_context = "[DONE-PUSH] Enqueued DONE.json envelope for parent $safe_p (slot=$safe_s status=$safe_st)"
                 } else {
-                    "[DONE-PUSH] Failed to enqueue DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+                    additional_context = "[DONE-PUSH] Failed to enqueue DONE.json envelope for parent $safe_p (slot=$safe_s status=$safe_st)"
                 }
             }
         }
 
-        let inbox_ctx = drain_urgent_inbox(event)
+        let jit_ctx = run_post_tool_jit_wal(root, event)
+        if !jit_ctx.is_empty() {
+            if additional_context.is_empty() {
+                additional_context = jit_ctx
+            } else {
+                additional_context = "$additional_context\n$jit_ctx"
+            }
+        }
+
+        let pending = prepare_urgent_inbox(event)
+        let inbox_ctx = pending.output.clone()
         if !inbox_ctx.is_empty() {
             if additional_context.is_empty() {
                 additional_context = inbox_ctx
@@ -790,37 +1380,228 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
                 additional_context = "$additional_context\n$inbox_ctx"
             }
         }
-        write_json_line(format_post_tool_response(additional_context, comms_push_json, event.harness))
-        return 0
+        pending.output = format_post_tool_response(additional_context, comms_push_json, event.harness)
+        return write_delivery(move pending)
     }
-    write_json_line("{}")
-    0
+    emit_json_line("{}")
+}
+
+priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    let .Some(root) = parse_json_opt(trimmed) else { return immediate_response("{}") }
+    if root.is_empty() { return immediate_response("{}") }
+    let event = extract_hook_event(root)
+    let level = resolve_caller_level(event, "L0")
+    let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
+    let stale_banner = evaluate_staleness_banner_for_level(root, event, level)
+    let pending = ge_prepare_l2_nudge(event, level)
+    let nudge = pending.output.clone()
+    if !nudge.is_empty() {
+        msg = if msg.is_empty() { nudge } else { "$msg\n$nudge" }
+    }
+    if !stale_banner.is_empty() {
+        msg = if msg.is_empty() { stale_banner } else { "$msg\n$stale_banner" }
+    }
+    pending.output = format_pre_invocation_response(msg, event.harness)
+    move pending
 }
 
 priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
-    let raw_opt = read_stdin_text()
-    let .Some(raw) = raw_opt else {
-        write_json_line("{}")
-        return 0
-    }
-    let trimmed = strip_utf8_bom(raw).trim()
-    if trimmed.is_empty() || trimmed == "{}" {
-        write_json_line("{}")
-        return 0
-    }
-    if parse_json_opt(trimmed) is .Some(root) {
-        if root.is_empty() {
-            write_json_line("{}")
-            return 0
+    let .Some(raw) = read_stdin_text() else { return emit_json_line("{}") }
+    write_delivery(prepare_pre_invocation_payload(strip_utf8_bom(raw).trim()))
+}
+
+test "PreInvocation: broken stdout keeps the pending L2 nudge for one successful retry" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let path = "/art/scratch/.topology_l2_state.json"
+        let payload = "{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}"
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.make_dir_all("/art/scratch")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"nudge\"}}")?
+        let raw = "{\"pending_nudge\":true,\"edited_files\":[\"a.py\"],\"extra\":9}"
+        std.sys.write_text(path, raw)?
+        provide { std.sys.Stdio.BrokenPipe } {
+            let pending = prepare_pre_invocation_payload(payload)
+            assert pending.output.contains("L2->L3 NUDGE")
+            assert write_delivery(move pending) != 0
         }
-        let event = extract_hook_event(root)
-        let level = resolve_caller_level(event, "L0")
-        let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
-        write_json_line(format_pre_invocation_response(msg, event.harness))
-        return 0
+        assert std.sys.Fs.read_text(path)? == raw
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_pre_invocation() == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("L2->L3 NUDGE")
+        }
+        let state = parse_json_object_secure(std.sys.Fs.read_text(path)?)?
+        assert !map_get_bool(state, "pending_nudge") && map_get_u64(state, "extra") == 9
+        assert !finish_delivery(prepare_pre_invocation_payload(payload), true).contains("L2->L3 NUDGE")
     }
-    write_json_line("{}")
-    0
+}
+
+test "inbox: SessionStart from a nested cwd keeps the entire Python cursor across deliveries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src/lib")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
+        let path = "/repo/.ops/bus_inbox/alpha.jsonl"
+        let cursor = "/repo/.ops/bus_inbox/alpha.cursor.json"
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"schema_version\":\"1.0\",\"recipient_key\":\"alpha\",\"last_seq\":502,\"last_acked_seq\":501,\"acked_idempotency_keys\":[")
+        loop (i: u64 = 1) {
+            if i > 501 { break }
+            if i > 1 { buf.push_byte(44) }
+            std.json.push_str(mut buf, "key-$i")
+            continue(i + 1)
+        }
+        buf.push_str("]}")
+        std.sys.write_text(cursor, buf.to_str() ?? "")?
+        let old = "{\"seq\":1,\"idempotency_key\":\"key-1\",\"envelope\":{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"old-alert\"}}\n"
+        let fresh = "{\"seq\":502,\"idempotency_key\":\"key-502\",\"envelope\":{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"fresh-alert\"}}\n"
+        std.sys.write_text(path, "$old$fresh")?
+        let payload = "{\"cwd\":\"/repo/src/lib\",\"session_id\":\"alpha\"}"
+        let result = evaluate_session_start_payload(payload)
+        assert result.contains("fresh-alert")
+        assert !result.contains("old-alert")
+        let saved = std.sys.Fs.read_text(cursor)?
+        assert saved.contains("\"last_acked_seq\":502")
+        let parsed = parse_json_object_secure(saved)?
+        let count = match parsed.get_view_str("acked_idempotency_keys") {
+            .Some(keys) => keys.len(),
+            .None => 0,
+        }
+        assert count == 502
+        assert saved.contains("\"key-1\"")
+        assert saved.contains("\"key-502\"")
+        std.sys.write_text(path, old)?
+        assert !evaluate_session_start_payload(payload).contains("old-alert")
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "inbox: an unavailable cursor leaves delivered rows in the spool for retry" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        let path = "/in/.ops/bus_inbox/alpha.jsonl"
+        let row = "{\"seq\":9,\"idempotency_key\":\"k9\",\"priority\":\"HIGH\",\"summary\":\"retry-alert\"}\n"
+        std.sys.write_text(path, row)?
+        let pending = prepare_urgent_inbox(extract_hook_event(parse_json_object_secure("{\"cwd\":\"/in\",\"session_id\":\"alpha\"}")?))
+        assert pending.output.contains("retry-alert")
+        assert fs_make_dir_all("/in/.ops/bus_inbox/alpha.cursor.json")
+        let _output = finish_delivery(move pending, true)
+        assert std.sys.Fs.read_text(path)? == row
+    }
+}
+
+test "inbox: whole redacted records fit the budget and only successful stdout acknowledges them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let path = "/in/.ops/bus_inbox/alpha.jsonl"
+        let legacy = "/in/.ops/bus_inbox/alpha_notice.json"
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        std.sys.write_text("/in/.ops/fractalpus.json", "{}")?
+        let payload = "{\"cwd\":\"/in\",\"session_id\":\"alpha\",\"tool_name\":\"read\",\"input\":{\"path\":\"README.md\"}}"
+        let large = std.text.repeat("x", 2300)
+        let first = "{\"id\":\"m1\",\"priority\":\"URGENT\",\"message\":\"one $large\"}\r\n"
+        let other = "  {\"priority\":\"NORMAL\"}  \r\nbroken\n"
+        let next = "{\"priority\":\"HIGH\",\"message\":\"two $large\"}"
+        let original = "$first$other$next"
+        let legacy_raw = "{\"priority\":\"HIGH\",\"status\":\"queued\",\"body\":\"legacy $large\"}"
+        std.sys.write_text(path, original)?
+        std.sys.write_text(legacy, legacy_raw)?
+        provide { std.sys.Stdio.BrokenPipe } {
+            let pending = prepare_pre_tool_payload(payload)
+            assert pending.output.contains("one ")
+            assert write_delivery(move pending) != 0
+            let session = prepare_session_start_payload(payload)
+            assert session.output.contains("one ")
+            assert write_delivery(move session) != 0
+        }
+        assert std.sys.Fs.read_text(path)? == original
+        assert std.sys.Fs.read_text(legacy)? == legacy_raw
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_pre_tool_use() == 0
+            let parsed = parse_json_object_secure(std.sys.Stdio.Capture.stdout_text()?)?
+            let ctx = map_get_str(parsed, "additionalContext")
+            assert ctx.len() <= 2400 && ctx.contains("one $large")
+            assert ctx.contains("[message_id=\"m1\"]")
+            assert !ctx.contains("two ") && !ctx.contains("legacy ")
+            assert std.sys.Fs.read_text(path)? == "$other$next"
+            assert std.sys.Fs.read_text(legacy)? == legacy_raw
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_post_tool_use() == 0
+            let response = std.sys.Stdio.Capture.stdout_text()?
+            assert response.contains("two $large")
+            assert !response.contains("legacy ")
+            assert std.sys.Fs.read_text(path)? == other
+            assert std.sys.Fs.read_text(legacy)? == legacy_raw
+        }
+        let board = evaluate_session_start_payload(payload)
+        assert board.contains("legacy $large")
+        let ack = parse_json_object_secure(std.sys.Fs.read_text(legacy)?)?
+        assert map_get_str(ack, "status") == "delivered"
+        assert !evaluate_pre_tool_payload(payload).contains("legacy ")
+    }
+}
+
+test "inbox: oversized source, redaction before budgeting and changed snapshots" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let ev = empty_hook_event()
+        ev.cwd = "/in"
+        ev.conversation_id = "beta"
+        let path = "/in/.ops/bus_inbox/beta.jsonl"
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        let huge = std.text.repeat("x", 2600)
+        let oversize = "{\"priority\":\"HIGH\",\"message\":\"oversize $huge\"}\n"
+        let secret = "{\"priority\":\"HIGH\",\"message\":\"fits token=$huge\"}\n"
+        std.sys.write_text(path, "$oversize$secret")?
+        let pending = prepare_urgent_inbox(ev)
+        assert pending.output.contains("fits token=[REDACTED]")
+        let new_msg = "{\"priority\":\"HIGH\",\"message\":\"new record\"}\n"
+        assert fs_write_text(path, "$oversize$secret$new_msg")
+        let _ctx = finish_delivery(move pending, true)
+        assert std.sys.Fs.read_text(path)? == "$oversize$secret$new_msg"
+        let ctx = finish_delivery(prepare_urgent_inbox(ev), true)
+        assert ctx.contains("fits token=[REDACTED]") && ctx.contains("new record")
+        assert !ctx.contains("oversize")
+        assert std.sys.Fs.read_text(path)? == oversize
+    }
+}
+
+test "dispatcher: mixed and malformed input envelopes deny in both safety routes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let cases = [
+            "{\"tool_name\":\"bash\",\"tool_input\":null,\"input\":{\"command\":\"rm -rf /\"}}",
+            "{\"toolCall\":{\"name\":\"read\",\"args\":null},\"tool_input\":{\"path\":\"README.md\"}}",
+            "{\"tool_name\":\"read\",\"arguments\":[]}",
+            "{\"tool_name\":\"read\",\"args\":{\"path\":\"a\"},\"input\":{\"path\":\"b\"}}",
+            "{\"tool_name\":\"view_file\",\"arguments\":{\"AbsolutePath\":\"C:.env.production\"}}",
+        ]
+        for raw in cases {
+            assert map_get_str(parse_json_object_secure(evaluate_pre_tool_payload(raw))?, "decision") == "deny"
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text(raw)
+                assert run_safety() == 0
+                assert map_get_str(parse_json_object_secure(std.sys.Stdio.Capture.stdout_text()?)?, "decision") == "deny"
+            }
+        }
+    }
+}
+
+test "dispatcher: standing cron passes topology and polling or non-daemon schedules are denied" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let prefix = "{\"cwd\":\"/repo\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":"
+        let cron = "\"CronExpression\":\"0 3 * * *\",\"Prompt\":\"daily memory hygiene\""
+        let allow = "$prefix{$cron,\"IsDaemon\":true}}"
+        let denied = [
+            "$prefix{$cron,\"IsDaemon\":false}}",
+            "$prefix{\"IsDaemon\":true,\"CronExpression\":\"0 3 * * *\",\"Prompt\":\"poll DONE.json\"}}",
+            "$prefix{\"DurationSeconds\":10}}",
+        ]
+        assert map_get_str(parse_json_object_secure(evaluate_pre_tool_payload(allow))?, "decision") == "allow"
+        for raw in denied {
+            assert map_get_str(parse_json_object_secure(evaluate_pre_tool_payload(raw))?, "decision") == "deny"
+        }
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -881,14 +1662,4 @@ pub fn format_isolation_canary_json(res: IsolationCanaryResult) -> str {
     let s_str = if res.secret_block_ok { "true" } else { "false" }
     let i_str = if res.inline_secret_block_ok { "true" } else { "false" }
     "{\"ok\":$ok_str,\"healthy\":$h_str,\"benign_allow_ok\":$b_str,\"secret_block_ok\":$s_str,\"inline_secret_block_ok\":$i_str}"
-}
-
-pub fn run_isolation_canary() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
-    let cfg = load_safety_config("", "")
-    let res = evaluate_isolation_canary(cfg)
-    let _ok = write_json_line(format_isolation_canary_json(res))
-    if res.ok && res.healthy {
-        return 0
-    }
-    2
 }

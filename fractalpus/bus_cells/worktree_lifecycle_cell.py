@@ -60,6 +60,7 @@ def _norm_resolved_path(path: str | pathlib.Path) -> str:
 
 def _run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None) -> tuple[int, str, str]:
     import subprocess
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
     try:
         proc = subprocess.run(
@@ -70,6 +71,7 @@ def _run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None) -> tupl
             encoding="utf-8",
             errors="replace",
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except OSError as exc:

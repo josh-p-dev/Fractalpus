@@ -11,7 +11,8 @@ Pure Python 3.10+ stdlib implementation with:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -302,7 +303,7 @@ def _safe_float(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out) or out < 0.0:
         return None
@@ -314,7 +315,7 @@ def _clamp_unit_float(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out):
         return None
@@ -339,25 +340,146 @@ def _parse_strict_outcome_bool(value: Any) -> bool | None:
     return None
 
 
+def _has_valid_pr_number(row: Mapping[str, Any]) -> bool:
+    raw = row.get("pr_number")
+    return isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
+
+
+def _has_nonempty_sha(row: Mapping[str, Any]) -> bool:
+    for key in ("candidate_sha", "commit_sha"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return True
+    return False
+
+
+def _has_verified_non_pr_receipt(row: Mapping[str, Any]) -> bool:
+    if row.get("verified_non_pr_outcome") is not True:
+        return False
+    verdict = str(row.get("verifier_verdict") or "").strip().upper()
+    return verdict in {"PASS", "FAIL"}
+
+
+def _resolve_verified_pass_at_1(
+    row: Mapping[str, Any],
+    *,
+    fallback_keys: Sequence[str] = (
+        "verified_pass",
+        "pass_at_1",
+        "passed",
+        "first_pass_merge",
+        "merged",
+        "first_pass_ci",
+        "ci_passed",
+        "outcome",
+    ),
+) -> bool | None:
+    """Resolve canonical pass_at_1 without reversing verified reward direction."""
+    if row.get("rolled_back") is True:
+        return False
+    raw_reward = row.get("reward_scalar")
+    if raw_reward is not None and not isinstance(raw_reward, bool):
+        try:
+            reward_val = float(raw_reward)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if math.isfinite(reward_val):
+            return reward_val > 0.0
+        return None
+    if "verified_pass" in row and row["verified_pass"] is not None:
+        parsed = _parse_strict_outcome_bool(row["verified_pass"])
+        if parsed is not None:
+            return parsed
+    verdict = str(row.get("verifier_verdict") or "").strip().upper()
+    if verdict == "PASS" and row.get("verified_non_pr_outcome") is True:
+        return True
+    if verdict == "FAIL":
+        return False
+    for key in fallback_keys:
+        if key in row and row[key] is not None:
+            parsed = _parse_strict_outcome_bool(row[key])
+            if parsed is not None:
+                return parsed
+    if verdict == "PASS":
+        return True
+    return None
+
+
+def _is_verified_outcome_row(row: Mapping[str, Any]) -> bool:
+    """Strict Rev-57 verified-outcome contract: reject unverified / legacy synthetic / retirement-only rows."""
+    if row.get("outcome_verified") is not True:
+        return False
+    if row.get("retirement_only") is True:
+        return False
+    return (
+        _has_valid_pr_number(row)
+        or _has_nonempty_sha(row)
+        or _has_verified_non_pr_receipt(row)
+    )
+
+
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
         return []
     rows: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    rows.append(obj)
-    except OSError:
-        return []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
     return rows
+
+
+def _event_key(row: Mapping[str, Any]) -> str:
+    """Stable across re-reads and JSON field reordering, including legacy rows."""
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def measured_cost(row: Mapping[str, Any], previous: BanditObservation | None = None) -> float | None:
+    """An omitted measurement leaves prior spend intact. An explicit zero replaces it."""
+    for field in ("actual_usd", "cost_usd", "token_cost_usd"):
+        value = _safe_float(row.get(field))
+        if value is not None:
+            return value
+    return previous.cost_usd if previous is not None else None
+
+
+def tier_outcome_rows(
+    root: Path, unwritten: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Overlay failed appends only until a new verified tier row supersedes them."""
+    rows = _read_jsonl(root / "tier_outcomes.jsonl")
+    try:
+        state = json.loads((root / "routing" / "thompson_state.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        state = {}
+    saved = state.get("pending_tier_outcomes", {}) if isinstance(state, dict) else {}
+    if not isinstance(saved, dict):
+        saved = {}
+    if not saved and not unwritten:
+        return rows, {}
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cid = str(row.get("conversation_id") or "").strip()
+        if cid and _is_verified_outcome_row(row):
+            latest[cid] = row
+
+    pending: dict[str, dict[str, Any]] = {}
+    for row in [*saved.values(), *unwritten]:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("conversation_id") or "").strip()
+        if not cid or not _is_verified_outcome_row(row):
+            continue
+        anchor = _event_key(latest[cid]) if cid in latest else None
+        if row.get("supersedes_tier_key", anchor) == anchor:
+            pending[cid] = {**row, "supersedes_tier_key": anchor}
+    rows.extend(pending.values())
+    return rows, pending
 
 
 def _load_budget_actuals(db_path: Path) -> dict[str, float]:
@@ -425,6 +547,21 @@ class ContextualThompsonBandit:
         self._posteriors: dict[BanditContextKey, dict[str, GearPosterior]] = {}
         self._total_observations: int = 0
         self.routing_ledger_samples: int = 0
+        self.quarantined_unverified_rows: int = 0
+        self.ingested_conversation_ids: set[str] = set()
+        self._ingested_conv_obs: dict[str, BanditObservation] = {}
+        self._ingested_conv_source: dict[str, str] = {}
+        self._unkeyed_obs: list[BanditObservation] = []
+        self._seen_events: set[tuple[str, str]] = set()
+        self.read_errors: list[OSError | UnicodeError] = []
+        self.pending_tier_outcomes: dict[str, dict[str, Any]] = {}
+
+    def _read_ledger(self, path: Path) -> list[dict[str, Any]]:
+        try:
+            return _read_jsonl(path)
+        except (OSError, UnicodeError) as exc:
+            self.read_errors.append(exc)
+            return []
 
     def _gear_prior(self, gear: str) -> tuple[float, float]:
         if gear in _DEFAULT_GEAR_PRIORS:
@@ -439,12 +576,8 @@ class ContextualThompsonBandit:
             bucket[gear] = post
         return post
 
-    def observe(self, obs: BanditObservation) -> None:
+    def _apply_observation_to_posteriors(self, obs: BanditObservation) -> None:
         gear = str(obs.gear or "").strip().lower()
-        if gear not in self.default_gears:
-            raise ValueError(
-                f"invalid gear {obs.gear!r}; expected one of: {', '.join(self.default_gears)}"
-            )
         ctx = BanditContextKey(
             level=_norm_token(obs.level, "*"),
             role=_norm_token(obs.role, "*"),
@@ -458,20 +591,124 @@ class ContextualThompsonBandit:
             post.update(pass_at_1=bool(obs.pass_at_1), cost_usd=cost_usd, latency_s=latency_s)
         self._total_observations += 1
 
+    def _rebuild_posteriors(self) -> None:
+        """Rebuild all posteriors from retained observations so retractions/corrections match fresh replay bit-for-bit."""
+        self._posteriors.clear()
+        self._total_observations = 0
+        for obs in self._ingested_conv_obs.values():
+            self._apply_observation_to_posteriors(obs)
+        for obs in self._unkeyed_obs:
+            self._apply_observation_to_posteriors(obs)
+
+    @staticmethod
+    def _obs_equal(a: BanditObservation, b: BanditObservation) -> bool:
+        return (
+            a.gear == b.gear
+            and a.level == b.level
+            and a.role == b.role
+            and a.complexity_bucket == b.complexity_bucket
+            and a.repo_stack == b.repo_stack
+            and bool(a.pass_at_1) == bool(b.pass_at_1)
+            and _safe_float(a.cost_usd) == _safe_float(b.cost_usd)
+            and _safe_float(a.latency_s) == _safe_float(b.latency_s)
+        )
+
+    def _set_conversation_outcome(
+        self, conv_id: str, source: str, obs: BanditObservation | None
+    ) -> None:
+        if self._ingested_conv_source.get(conv_id) == "routing_ledger" and conv_id in self._ingested_conv_obs:
+            self.routing_ledger_samples -= 1
+        # Authority survives both retractions and promotions of identical
+        # observations. Lower-priority ledgers must respect it on replay.
+        self._ingested_conv_source[conv_id] = source
+        if obs is None:
+            self._ingested_conv_obs.pop(conv_id, None)
+            self.ingested_conversation_ids.discard(conv_id)
+            return
+        self._ingested_conv_obs[conv_id] = obs
+        self.ingested_conversation_ids.add(conv_id)
+        if source == "routing_ledger":
+            self.routing_ledger_samples += 1
+
+    def _apply_ledger_observations(
+        self,
+        latest_obs_or_none_by_conv: dict[str, BanditObservation | None],
+        unkeyed_obs: dict[str, BanditObservation],
+        *,
+        ledger_source: str,
+        higher_priority_sources: frozenset[str] = frozenset(),
+    ) -> int:
+        ingested = 0
+        needs_rebuild = False
+        for conv_id, maybe_obs in latest_obs_or_none_by_conv.items():
+            existing_src = self._ingested_conv_source.get(conv_id)
+            if existing_src and existing_src in higher_priority_sources:
+                continue
+            prev_obs = self._ingested_conv_obs.get(conv_id)
+            if maybe_obs is not None and maybe_obs.cost_usd is None and prev_obs is not None:
+                maybe_obs = replace(maybe_obs, cost_usd=prev_obs.cost_usd)
+            self._set_conversation_outcome(conv_id, ledger_source, maybe_obs)
+            if maybe_obs is None:
+                if prev_obs is not None:
+                    needs_rebuild = True
+                continue
+            if prev_obs is not None:
+                if self._obs_equal(prev_obs, maybe_obs):
+                    continue
+                needs_rebuild = True
+            elif not needs_rebuild:
+                self._apply_observation_to_posteriors(maybe_obs)
+            ingested += 1
+        if needs_rebuild:
+            self._rebuild_posteriors()
+        for key, obs in unkeyed_obs.items():
+            identity = (ledger_source, key)
+            if identity in self._seen_events:
+                continue
+            self._seen_events.add(identity)
+            self.observe(obs)
+            if ledger_source == "routing_ledger":
+                self.routing_ledger_samples += 1
+            ingested += 1
+        return ingested
+
+    def observe(self, obs: BanditObservation) -> None:
+        gear = str(obs.gear or "").strip().lower()
+        if gear not in self.default_gears:
+            raise ValueError(
+                f"invalid gear {obs.gear!r}; expected one of: {', '.join(self.default_gears)}"
+            )
+        cid_norm = str(obs.conversation_id).strip() if obs.conversation_id else ""
+        if cid_norm:
+            prev = self._ingested_conv_obs.get(cid_norm)
+            self._set_conversation_outcome(cid_norm, str(obs.source or "manual"), obs)
+            if prev is not None:
+                self._rebuild_posteriors()
+            else:
+                self._apply_observation_to_posteriors(obs)
+        else:
+            self._unkeyed_obs.append(obs)
+            self._apply_observation_to_posteriors(obs)
+
     def ingest_routing_ledger(
         self,
         ledger_path: str | Path,
         *,
         budget_actuals: Mapping[str, float] | None = None,
+        require_verified: bool = True,
     ) -> int:
         """Ingest outcome-bearing receipts from a ``routing_ledger.jsonl`` file.
 
         Supports ``transmission_decision_v1``, ``routing_outcome_v1``, and
         ``RoutingDecisionReceiptV1``-style rows while gracefully skipping
         decision-only rows, unknown gears, and malformed/blank lines.
+        When ``require_verified=True`` (default), outcome-bearing rows must
+        satisfy ``_is_verified_outcome_row`` or are quarantined.
         """
-        ingested = 0
-        for row in _read_jsonl(Path(ledger_path)):
+        latest_gear_by_conv: dict[str, str] = {}
+        latest_obs_or_none_by_conv: dict[str, BanditObservation | None] = {}
+        unkeyed_obs: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(Path(ledger_path)):
             input_features = (
                 row.get("input_features")
                 if isinstance(row.get("input_features"), Mapping)
@@ -483,21 +720,25 @@ class ContextualThompsonBandit:
                 else {}
             )
 
-            pass_at_1: bool | None = None
-            for outcome_key in (
-                "passed",
-                "pass_at_1",
-                "first_pass_ci",
-                "verified_pass",
-                "outcome",
-            ):
-                if outcome_key in row and row[outcome_key] is not None:
-                    parsed = _parse_strict_outcome_bool(row[outcome_key])
-                    if parsed is not None:
-                        pass_at_1 = parsed
-                        break
+            pass_at_1 = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=(
+                    "passed",
+                    "pass_at_1",
+                    "first_pass_ci",
+                    "verified_pass",
+                    "outcome",
+                ),
+            )
             if pass_at_1 is None:
                 continue
+
+            if require_verified:
+                if row.get("retirement_only") is True or not _is_verified_outcome_row(row):
+                    self.quarantined_unverified_rows += 1
+                    continue
+
+            conv_id_raw = str(row.get("conversation_id") or "").strip()
 
             gear = (
                 str(
@@ -509,7 +750,13 @@ class ContextualThompsonBandit:
                 .strip()
                 .lower()
             )
-            if gear not in self.default_gears:
+            if gear in self.default_gears and conv_id_raw:
+                latest_gear_by_conv[conv_id_raw] = gear
+            elif (gear == "unknown" or gear not in self.default_gears) and conv_id_raw:
+                gear = latest_gear_by_conv.get(conv_id_raw, "")
+            if gear == "unknown" or gear not in self.default_gears:
+                if conv_id_raw:
+                    latest_obs_or_none_by_conv[conv_id_raw] = None
                 continue
 
             level = str(
@@ -535,11 +782,7 @@ class ContextualThompsonBandit:
             if budget_actuals and res_id is not None and str(res_id) in budget_actuals:
                 cost_usd = _safe_float(budget_actuals.get(str(res_id)))
             if cost_usd is None:
-                for cost_key in ("actual_usd", "cost_usd", "token_cost_usd"):
-                    if row.get(cost_key) is not None:
-                        cost_usd = _safe_float(row.get(cost_key))
-                        if cost_usd is not None:
-                            break
+                cost_usd = measured_cost(row, latest_obs_or_none_by_conv.get(conv_id_raw))
 
             latency_s: float | None = None
             for lat_key in ("latency_s", "wall_seconds"):
@@ -553,168 +796,259 @@ class ContextualThompsonBandit:
                     latency_s = lat_ms / 1000.0
 
             epistemic_uncertainty = _clamp_unit_float(row.get("epistemic_uncertainty"))
-            conv_id = row.get("conversation_id")
 
-            self.observe(
-                BanditObservation(
-                    gear=gear,
-                    level=level,
-                    role=role,
-                    complexity_bucket=complexity_bucket,
-                    repo_stack=repo_stack,
-                    pass_at_1=pass_at_1,
-                    cost_usd=cost_usd,
-                    latency_s=latency_s,
-                    epistemic_uncertainty=epistemic_uncertainty,
-                    source=str(row.get("schema_version") or "routing_ledger"),
-                    conversation_id=str(conv_id) if conv_id else None,
-                    budget_reservation_id=str(res_id) if res_id is not None else None,
-                )
+            obs = BanditObservation(
+                gear=gear,
+                level=level,
+                role=role,
+                complexity_bucket=complexity_bucket,
+                repo_stack=repo_stack,
+                pass_at_1=pass_at_1,
+                cost_usd=cost_usd,
+                latency_s=latency_s,
+                epistemic_uncertainty=epistemic_uncertainty,
+                source=str(row.get("schema_version") or "routing_ledger"),
+                conversation_id=conv_id_raw or None,
+                budget_reservation_id=str(res_id) if res_id is not None else None,
             )
-            self.routing_ledger_samples += 1
-            ingested += 1
-        return ingested
+            if conv_id_raw:
+                latest_obs_or_none_by_conv[conv_id_raw] = obs
+            else:
+                unkeyed_obs[_event_key(row)] = obs
 
-    def ingest_ops_dir(self, ops_dir: str | Path) -> int:
-        """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data."""
+        return self._apply_ledger_observations(
+            latest_obs_or_none_by_conv,
+            unkeyed_obs,
+            ledger_source="routing_ledger",
+            higher_priority_sources=frozenset(
+                {"tier_outcomes", "specialization_role_outcomes", "role_outcomes"}
+            ),
+        )
+
+    def ingest_ops_dir(
+        self,
+        ops_dir: str | Path,
+        *,
+        require_verified: bool = True,
+        unwritten: Sequence[dict[str, Any]] = (),
+    ) -> int:
+        """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data.
+
+        When ``require_verified=True`` (default), unverified or legacy synthetic rows
+        without ``outcome_verified=True`` and concrete PR/SHA/receipt binding are
+        quarantined in ``self.quarantined_unverified_rows`` and never contaminate posteriors.
+        """
         root = Path(ops_dir)
         if not root.is_dir():
             return 0
 
         budget_actuals = _load_budget_actuals(root / "budget_ledger.db")
         ingested = 0
-        tier_by_conv: dict[str, dict[str, Any]] = {}
+        verified_tier_by_conv: dict[str, dict[str, Any]] = {}
+        unkeyed_tier_obs: dict[str, BanditObservation] = {}
 
         # 1. .ops/tier_outcomes.jsonl
-        for row in _read_jsonl(root / "tier_outcomes.jsonl"):
-            conv_id = row.get("conversation_id")
-            if conv_id:
-                tier_by_conv[str(conv_id)] = row
-            gear = str(row.get("active_gear") or row.get("gear") or "").strip().lower()
-            if gear not in self.default_gears:
+        # Resolve latest verified row per conversation_id BEFORE gear filtering so an
+        # unknown-gear rollback supersedes (or retracts) an earlier success instead of retaining it.
+        latest_gear_by_conv: dict[str, str] = {}
+        latest_obs_or_none_by_conv: dict[str, BanditObservation | None] = {}
+        try:
+            tier_rows, self.pending_tier_outcomes = tier_outcome_rows(root, unwritten)
+        except (OSError, UnicodeError) as exc:
+            self.read_errors.append(exc)
+            return 0
+        for row in tier_rows:
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
                 continue
-            first_pass = row.get("first_pass_ci")
-            if first_pass is None:
-                first_pass = row.get("merged")
-            if first_pass is None:
+            conv_id = str(row.get("conversation_id") or "").strip()
+            if conv_id:
+                verified_tier_by_conv[conv_id] = row
+            gear = str(row.get("active_gear") or row.get("gear") or "").strip().lower()
+            if gear in self.default_gears and conv_id:
+                latest_gear_by_conv[conv_id] = gear
+            elif (gear == "unknown" or gear not in self.default_gears) and conv_id:
+                gear = latest_gear_by_conv.get(conv_id, "")
+            if gear == "unknown" or gear not in self.default_gears:
+                if conv_id:
+                    latest_obs_or_none_by_conv[conv_id] = None
+                continue
+            pass_at_1 = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "merged", "first_pass_ci"),
+            )
+            if pass_at_1 is None:
                 continue
             res_id = row.get("budget_reservation_id")
             cost_usd = (
                 budget_actuals.get(str(res_id))
                 if res_id and str(res_id) in budget_actuals
-                else _safe_float(row.get("actual_usd"))
+                else measured_cost(row, latest_obs_or_none_by_conv.get(conv_id))
             )
             if cost_usd is None:
                 cost_usd = _safe_float(row.get("cost_per_merged_pr_usd"))
             latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_s"))
-            self.observe(
-                BanditObservation(
-                    gear=gear,
-                    level=str(row.get("level") or "worker"),
-                    role=str(row.get("role") or "worker"),
-                    complexity_bucket=normalize_complexity_bucket(
-                        row.get("complexity_bucket") or row.get("risk_tier") or gear
-                    ),
-                    repo_stack=str(row.get("repo_stack") or "unknown"),
-                    pass_at_1=bool(first_pass),
-                    cost_usd=cost_usd,
-                    latency_s=latency_s,
-                    source="tier_outcomes",
-                    conversation_id=str(conv_id) if conv_id else None,
-                    budget_reservation_id=str(res_id) if res_id else None,
-                )
+            raw_bucket = row.get("complexity_bucket")
+            if not raw_bucket:
+                raw_risk = str(row.get("risk_tier") or "").strip().lower()
+                raw_bucket = raw_risk if raw_risk in _COMPLEXITY_MAP else gear
+            obs = BanditObservation(
+                gear=gear,
+                level=str(row.get("level") or "worker"),
+                role=str(row.get("role") or "worker"),
+                complexity_bucket=normalize_complexity_bucket(raw_bucket),
+                repo_stack=str(row.get("repo_stack") or "unknown"),
+                pass_at_1=bool(pass_at_1),
+                cost_usd=cost_usd,
+                latency_s=latency_s,
+                source="tier_outcomes",
+                conversation_id=conv_id or None,
+                budget_reservation_id=str(res_id) if res_id else None,
             )
-            ingested += 1
+            if conv_id:
+                latest_obs_or_none_by_conv[conv_id] = obs
+            else:
+                unkeyed_tier_obs[_event_key(row)] = obs
+
+        ingested += self._apply_ledger_observations(
+            latest_obs_or_none_by_conv,
+            unkeyed_tier_obs,
+            ledger_source="tier_outcomes",
+        )
 
         # 2. .ops/specialization/role_outcomes.jsonl
-        for row in _read_jsonl(root / "specialization" / "role_outcomes.jsonl"):
-            conv_id = str(row.get("conversation_id") or "")
-            linked = tier_by_conv.get(conv_id) if conv_id else None
+        spec_latest_gear: dict[str, str] = {}
+        spec_latest_obs: dict[str, BanditObservation | None] = {}
+        spec_unkeyed: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(root / "specialization" / "role_outcomes.jsonl"):
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
+                continue
+            conv_id = str(row.get("conversation_id") or "").strip()
+            linked = verified_tier_by_conv.get(conv_id) if conv_id else None
             gear = str(
                 row.get("active_gear")
                 or row.get("gear")
                 or (linked.get("active_gear") if linked else "")
                 or ""
             ).strip().lower()
-            if gear not in self.default_gears:
+            if gear in self.default_gears and conv_id:
+                spec_latest_gear[conv_id] = gear
+            elif (gear == "unknown" or gear not in self.default_gears) and conv_id:
+                gear = spec_latest_gear.get(conv_id, "")
+            if gear == "unknown" or gear not in self.default_gears:
+                if conv_id:
+                    spec_latest_obs[conv_id] = None
                 continue
-            pass_val = row.get("first_pass_merge")
-            if pass_val is None:
-                pass_val = row.get("verified_pass")
-            if pass_val is None:
-                pass_val = row.get("ci_passed")
+            pass_val = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "first_pass_merge", "ci_passed"),
+            )
             if pass_val is None:
                 continue
-            cost_usd = _safe_float(row.get("token_cost_usd") or row.get("cost_usd"))
+            cost_usd = measured_cost(row, spec_latest_obs.get(conv_id))
             if cost_usd is None and linked is not None:
-                cost_usd = _safe_float(linked.get("actual_usd"))
+                cost_usd = measured_cost(linked)
             latency_s = _safe_float(row.get("latency_sec") or row.get("latency_s"))
             if latency_s is None and linked is not None:
                 latency_s = _safe_float(linked.get("wall_seconds"))
-            self.observe(
-                BanditObservation(
-                    gear=gear,
-                    level=str(row.get("level") or (linked.get("level") if linked else "worker")),
-                    role=str(row.get("role_id") or row.get("role") or "worker"),
-                    complexity_bucket=normalize_complexity_bucket(
-                        row.get("complexity_bucket") or row.get("task_family") or gear
-                    ),
-                    repo_stack=str(row.get("repo_stack") or "unknown"),
-                    pass_at_1=bool(pass_val),
-                    cost_usd=cost_usd,
-                    latency_s=latency_s,
-                    source="specialization_role_outcomes",
-                    conversation_id=conv_id or None,
-                )
+            obs = BanditObservation(
+                gear=gear,
+                level=str(row.get("level") or (linked.get("level") if linked else "worker")),
+                role=str(row.get("role_id") or row.get("role") or "worker"),
+                complexity_bucket=normalize_complexity_bucket(
+                    row.get("complexity_bucket") or row.get("task_family") or gear
+                ),
+                repo_stack=str(row.get("repo_stack") or "unknown"),
+                pass_at_1=bool(pass_val),
+                cost_usd=cost_usd,
+                latency_s=latency_s,
+                source="specialization_role_outcomes",
+                conversation_id=conv_id or None,
             )
-            ingested += 1
+            if conv_id:
+                spec_latest_obs[conv_id] = obs
+            else:
+                spec_unkeyed[_event_key(row)] = obs
+        ingested += self._apply_ledger_observations(
+            spec_latest_obs,
+            spec_unkeyed,
+            ledger_source="specialization_role_outcomes",
+            higher_priority_sources=frozenset({"tier_outcomes"}),
+        )
 
         # 3. .ops/role_outcomes.jsonl
-        for row in _read_jsonl(root / "role_outcomes.jsonl"):
+        role_latest_gear: dict[str, str] = {}
+        role_latest_obs: dict[str, BanditObservation | None] = {}
+        role_unkeyed: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(root / "role_outcomes.jsonl"):
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
+                continue
+            conv_id = str(row.get("conversation_id") or "").strip()
             gear = str(row.get("gear") or row.get("active_gear") or "").strip().lower()
-            if gear not in self.default_gears:
+            if gear in self.default_gears and conv_id:
+                role_latest_gear[conv_id] = gear
+            elif (gear == "unknown" or gear not in self.default_gears) and conv_id:
+                gear = role_latest_gear.get(conv_id, "")
+            if gear == "unknown" or gear not in self.default_gears:
+                if conv_id:
+                    role_latest_obs[conv_id] = None
                 continue
-            pass_val = row.get("pass_at_1")
-            if pass_val is None:
-                pass_val = row.get("first_pass_ci")
-            if pass_val is None:
-                pass_val = row.get("verified_pass")
-            if pass_val is None:
-                pass_val = row.get("ci_passed")
-            if pass_val is None:
-                continue
-            cost_usd = _safe_float(row.get("cost_usd") or row.get("token_cost_usd") or row.get("actual_usd"))
-            latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_sec") or row.get("latency_s"))
-            self.observe(
-                BanditObservation(
-                    gear=gear,
-                    level=str(row.get("level") or "worker"),
-                    role=str(row.get("role") or row.get("role_id") or "worker"),
-                    complexity_bucket=normalize_complexity_bucket(
-                        row.get("complexity_bucket") or row.get("task_family") or gear
-                    ),
-                    repo_stack=str(row.get("repo_stack") or "unknown"),
-                    pass_at_1=bool(pass_val),
-                    cost_usd=cost_usd,
-                    latency_s=latency_s,
-                    source="role_outcomes",
-                    conversation_id=str(row["conversation_id"]) if row.get("conversation_id") else None,
-                )
+            pass_val = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "pass_at_1", "first_pass_ci", "ci_passed"),
             )
-            ingested += 1
+            if pass_val is None:
+                continue
+            cost_usd = measured_cost(row, role_latest_obs.get(conv_id))
+            latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_sec") or row.get("latency_s"))
+            obs = BanditObservation(
+                gear=gear,
+                level=str(row.get("level") or "worker"),
+                role=str(row.get("role") or row.get("role_id") or "worker"),
+                complexity_bucket=normalize_complexity_bucket(
+                    row.get("complexity_bucket") or row.get("task_family") or gear
+                ),
+                repo_stack=str(row.get("repo_stack") or "unknown"),
+                pass_at_1=bool(pass_val),
+                cost_usd=cost_usd,
+                latency_s=latency_s,
+                source="role_outcomes",
+                conversation_id=conv_id or None,
+            )
+            if conv_id:
+                role_latest_obs[conv_id] = obs
+            else:
+                role_unkeyed[_event_key(row)] = obs
+        ingested += self._apply_ledger_observations(
+            role_latest_obs,
+            role_unkeyed,
+            ledger_source="role_outcomes",
+            higher_priority_sources=frozenset(
+                {"tier_outcomes", "specialization_role_outcomes"}
+            ),
+        )
 
         # 4. .ops/routing_ledger.jsonl
         ingested += self.ingest_routing_ledger(
             root / "routing_ledger.jsonl",
             budget_actuals=budget_actuals,
+            require_verified=require_verified,
         )
 
         return ingested
 
     @classmethod
-    def from_ops_dir(cls, ops_dir: str | Path, **kwargs: Any) -> ContextualThompsonBandit:
+    def from_ops_dir(
+        cls,
+        ops_dir: str | Path,
+        *,
+        require_verified: bool = True,
+        **kwargs: Any,
+    ) -> ContextualThompsonBandit:
         bandit = cls(**kwargs)
-        bandit.ingest_ops_dir(ops_dir)
+        bandit.ingest_ops_dir(ops_dir, require_verified=require_verified)
         return bandit
 
     def _candidate_gears(

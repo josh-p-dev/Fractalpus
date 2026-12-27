@@ -9,7 +9,7 @@
 namespace fractalpus_octopus_brain;
 
 priv const CLI_VERSION_STR: str = "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)"
-priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"]}"
+priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"],\"extensions\":[\"autophagy_loo\"]}"
 
 priv const CLI_DEFAULT_MAX_PRIMITIVES: u64 = 8u64
 priv const CLI_DEFAULT_MAX_ARITY: u64 = 4u64
@@ -23,13 +23,16 @@ priv const CLI_DEFAULT_BUDGET_MICROUSD: u64 = 1_000_000u64
 // Stdio & Input Helpers
 // ---------------------------------------------------------------------------
 
-priv fn cli_write_line(s: str) needs { std.sys.Stdio } {
+priv fn cli_write_line(s: str) -> bool needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     out.push_str(s)
     out.push_byte(10u8)
     match try std.sys.Stdio.write_out(out.view_of()) {
-        .Ok(_) => (),
-        .Err(_) => std.sys.Stdio.eprintln("fractalpus-octopus-brain: stdout write failed"),
+        .Ok(_) => true,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("fractalpus-octopus-brain: stdout write failed")
+            false
+        },
     }
 }
 
@@ -37,26 +40,30 @@ priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-priv fn cli_read_all_stdin() -> str needs { std.sys.Stdio } {
+priv fn cli_read_all_stdin() -> Option<str> needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     loop {
         let chunk = std.bytes.Bytes.new()
-        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
-        let n = match n_opt {
-            .Some(v) => v,
-            .None => break,
+        let n_res = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => return .None,
         }
         if n == 0u64 {
             break
         }
         buf.push_bytes(chunk.view_of())
     }
-    buf.to_str() ?? ""
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
 
 priv fn cli_read_input_text(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     if path.is_empty() || path == "-" {
-        return .Some(cli_read_all_stdin())
+        return cli_read_all_stdin()
     }
     let res: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -79,7 +86,9 @@ priv fn cli_split_lines(raw: str) -> Vec<str> needs {} {
             let line: str = cur.to_str() ?? ""
             lines.push(move line)
             cur = std.bytes.Bytes.new()
-        } else if b != 13u8 {
+        } else if b == 13u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) == 10u8 {
+            // Strip CR only as part of CRLF line terminator.
+        } else {
             cur.push_byte(b)
         }
     }
@@ -569,7 +578,7 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
 // ---------------------------------------------------------------------------
 
 priv fn cli_help_text() -> str needs {} {
-    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K] [--get-cell i,j,k,l]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  --help, -h, help                                    Print this help message\n"
+    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K] [--get-cell i,j,k,l]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  autophagy-loo [path] [--lambda-tokens F] [--min-waves N]\n                                                      Score ledger events with LOO+MDL objective\n  --help, -h, help                                    Print this help message\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -673,8 +682,7 @@ priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, 
             cli_write_err("compress: no primitive extracted")
             return 1u8
         }
-        cli_write_line(primitive_to_json(report.primitives[0u64]))
-        return 0u8
+        return if cli_write_line(primitive_to_json(report.primitives[0u64])) { 0u8 } else { 1u8 }
     }
     let motifs: Vec<TrajectoryMotif> = extract_trajectory_motifs(motif_lines, min_count, CLI_DEFAULT_MAX_MOTIFS)?
 
@@ -715,8 +723,7 @@ priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, 
         out.push("}")
     }
     out.push("]}")
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_tier_str(tier: ToolTier) -> str needs {} {
@@ -866,8 +873,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         out.push(",\"allowed\":")
         out.push(if decision.allowed { "true" } else { "false" })
         out.push("}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     if has_examples {
@@ -883,8 +889,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         let .Some(body) = synth_res else {
             return 1u8
         }
-        cli_write_line(body)
-        return 0u8
+        return if cli_write_line(body) { 0u8 } else { 1u8 }
     }
 
     let eval_target_opt: Option<ExprNode> = if has_ast_wrapper {
@@ -921,8 +926,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let .Some(eval_json) = eval_json_opt else {
         return 1u8
     }
-    cli_write_line(eval_json)
-    0u8
+    if cli_write_line(eval_json) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1020,8 +1024,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
         out.push(",\"generality\":")
         std.text.push_f64_shortest(mut out, d3.generality)
         out.push("}}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     // The public replay seed never supplies key material to the archive maps.
@@ -1059,8 +1062,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
         out.push(",\"generality\":")
         std.text.push_f64_shortest(mut out, mutated.descriptor.generality)
         out.push("}}")
-        cli_write_line(out)
-        return 0u8
+        return if cli_write_line(out) { 0u8 } else { 1u8 }
     }
 
     let .Some(raw) = cli_read_input_text(path) else {
@@ -1073,8 +1075,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
     } else {
         me_cli_run_query(lines.view_of(), bins, strategy, seed, probe_cell)?
     }
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1114,8 +1115,7 @@ priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, s
     }
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = cp_profile_jsonl(lines.view_of(), budget)?
-    cli_write_line(out)
-    0u8
+    if cli_write_line(out) { 0u8 } else { 1u8 }
 }
 
 priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1167,7 +1167,82 @@ priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random,
     }
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = ap_score_ledger_jsonl(lines.view_of(), min_waves, min_days)?
-    cli_write_line(out)
+    if !cli_write_line(out) {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn cli_parse_nonneg_finite_f64(s: str) -> Option<f64> needs {} {
+    let val_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = val_opt else {
+        return .None
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return .None
+    }
+    .Some(if v == 0.0 { 0.0 } else { v })
+}
+
+priv fn cli_cmd_autophagy_loo(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let path: str = ""
+    let lambda_tokens: f64 = ap_loo_default_lambda_tokens()
+    let min_waves: u64 = ap_loo_default_min_waves()
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--lambda-tokens" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy-loo: missing value for --lambda-tokens")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_nonneg_finite_f64(args[i + 1u64]) else {
+                cli_write_err("autophagy-loo: invalid --lambda-tokens (must be finite and >= 0)")
+                return 2u8
+            }
+            lambda_tokens = v
+            i += 2u64
+        } else if a == "--min-waves" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy-loo: missing value for --min-waves")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("autophagy-loo: invalid u64 for --min-waves")
+                return 2u8
+            }
+            min_waves = v
+            i += 2u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("autophagy-loo: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("autophagy-loo: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("autophagy-loo: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let out: str = ap_loo_score_ledger_jsonl(lines.view_of(), lambda_tokens, min_waves)?
+    if !cli_write_line(out) {
+        return 1u8
+    }
+    if out.contains("\"ok\":false") {
+        return 1u8
+    }
     0u8
 }
 
@@ -1186,28 +1261,25 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.St
 
 priv fn cli_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        cli_write_line(cli_help_text())
-        return 0u8
+        return if cli_write_line(cli_help_text()) { 0u8 } else { 1u8 }
     }
     let cmd: str = args[0u64]
     match cmd {
         "--version" | "-V" | "version" => {
-            cli_write_line(CLI_VERSION_STR)
-            0u8
+            if cli_write_line(CLI_VERSION_STR) { 0u8 } else { 1u8 }
         },
         "health" => {
-            cli_write_line(CLI_HEALTH_JSON)
-            0u8
+            if cli_write_line(CLI_HEALTH_JSON) { 0u8 } else { 1u8 }
         },
         "--help" | "-h" | "help" => {
-            cli_write_line(cli_help_text())
-            0u8
+            if cli_write_line(cli_help_text()) { 0u8 } else { 1u8 }
         },
         "compress" => cli_cmd_compress(args)?,
         "synthesize" => cli_cmd_synthesize(args),
         "map-elites" => cli_cmd_map_elites(args)?,
         "profile" => cli_cmd_profile(args)?,
         "autophagy" => cli_cmd_autophagy(args)?,
+        "autophagy-loo" => cli_cmd_autophagy_loo(args)?,
         _ => {
             cli_write_err("fractalpus-octopus-brain: unknown command '$cmd' (run --help for usage)")
             2u8

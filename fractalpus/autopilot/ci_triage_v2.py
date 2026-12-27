@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 FAILURE_FAMILIES: tuple[str, ...] = (
     "isolated_test_failure",
@@ -482,7 +482,7 @@ class CITriageSniperV2:
     def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             cmd,
-            creationflags=_NO_WINDOW_FLAGS,
+            **windows_silent_subprocess_kwargs(),
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,

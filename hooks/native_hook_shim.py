@@ -31,6 +31,7 @@ import uuid
 
 _HOOKS_DIR = Path(__file__).resolve().parent
 _MODULE_CACHE: dict[str, Any] = {}
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _VALID_PHASES: tuple[str, ...] = (
     "pre-tool-use",
@@ -1562,6 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
                     stderr=subprocess.PIPE,
                     timeout=_NATIVE_TIMEOUT_S,
                     check=False,
+                    creationflags=_WIN32_NO_WINDOW,
                 )
             except subprocess.TimeoutExpired:
                 _record_breaker_failure(breaker_path, reason="native_timeout")

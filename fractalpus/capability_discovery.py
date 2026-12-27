@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 
 def _load_optional_script(module_name: str) -> Any | None:
     """Load an optional plugin helper without bare ``from scripts`` imports or ``sys.path`` mutations."""
@@ -255,6 +257,7 @@ def _normalize_git_repo_root(repo_root: Path) -> Path:
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return Path(proc.stdout.strip()).resolve()
@@ -300,6 +303,7 @@ def _resolve_primary_repo_root_safe(repo_root: Path) -> Path | None:
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 raw_common = Path(proc.stdout.strip())

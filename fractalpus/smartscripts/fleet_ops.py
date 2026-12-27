@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -37,12 +38,15 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptStep,
     _sha256_hex,
     generate_script_source,
+    refresh_capability_index,
 )
 from fractalpus.smartscripts.healer import (
     RepairProposal,
     RepairStrategy,
     SelfHealingEngine,
     StepFailureContext,
+    _health_lock,
+    _read_state_file,
     propose_deterministic_repair,
 )
 from fractalpus.smartscripts.runtime import (
@@ -50,6 +54,7 @@ from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
     SmartScriptStore,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "FLEET_OPS_SCHEMA_VERSION",
@@ -62,6 +67,7 @@ __all__ = [
     "materialize_fleet_scripts",
     "get_fleet_callable_registry",
     "build_fleet_repair_callback",
+    "heal_fleet_scripts",
     "run_fleet_script",
 ]
 
@@ -157,6 +163,7 @@ def _run_cmd(
     *,
     cwd: Path,
     timeout_s: float = 60.0,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     try:
         run_kwargs: dict[str, Any] = {
@@ -168,8 +175,11 @@ def _run_cmd(
             "shell": False,
             "timeout": timeout_s,
         }
-        if any("anti_theater_guard.py" in str(a) for a in argv):
+        if env is not None:
+            run_kwargs["env"] = dict(env)
+        elif any("anti_theater_guard.py" in str(a) for a in argv):
             run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
+        run_kwargs.update(windows_silent_subprocess_kwargs(creationflags=int(run_kwargs.pop("creationflags", 0) or 0)))
         proc = subprocess.run(argv, **run_kwargs)
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:
@@ -186,16 +196,32 @@ def _run_cmd(
 
 
 _ALLOWED_CI_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+_ALREADY_MERGED_OR_WORKTREE_MARKERS: tuple[str, ...] = (
+    "already merged",
+    "was already merged",
+    "cannot delete branch",
+    "used by worktree",
+    "checked out at",
+)
 
 
-def _check_pr_ci_and_head(
+def _inspect_pr_ci_and_head(
     root: Path,
     pr_number: int,
     expected_head_sha: str = "",
-) -> tuple[dict[str, Any] | None, str]:
-    """Query PR headRefOid and statusCheckRollup; fail closed on drift or non-green checks."""
+    *,
+    allow_merged: bool = False,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """Query PR state, headRefName, headRefOid, and statusCheckRollup; fail closed on drift."""
     rc, out, err_txt = _run_cmd(
-        ["gh", "pr", "view", str(pr_number), "--json", "headRefOid,statusCheckRollup"],
+        [
+            "gh",
+            "pr",
+            "view",
+            str(pr_number),
+            "--json",
+            "state,headRefName,headRefOid,statusCheckRollup",
+        ],
         cwd=root,
     )
     if rc != 0 or not out.strip():
@@ -208,6 +234,7 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            {},
         )
     try:
         payload = json.loads(out)
@@ -221,6 +248,7 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            {},
         )
     if not isinstance(payload, dict):
         return (
@@ -232,9 +260,21 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            {},
         )
 
+    pr_state = str(payload.get("state") or "").strip().upper()
+    head_ref_name = str(payload.get("headRefName") or "").strip()
     head_ref_oid = str(payload.get("headRefOid") or "").strip()
+    meta: dict[str, Any] = {
+        "state": pr_state,
+        "head_ref_name": head_ref_name,
+        "already_merged": pr_state == "MERGED",
+    }
+
+    if allow_merged and pr_state == "MERGED":
+        return None, head_ref_oid, meta
+
     if not head_ref_oid:
         return (
             {
@@ -245,6 +285,7 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            meta,
         )
 
     expected = expected_head_sha.strip()
@@ -258,6 +299,7 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            meta,
         )
 
     rollup = payload.get("statusCheckRollup")
@@ -271,6 +313,7 @@ def _check_pr_ci_and_head(
                 "dry_run": False,
             },
             "",
+            meta,
         )
 
     for entry in rollup:
@@ -284,6 +327,7 @@ def _check_pr_ci_and_head(
                     "dry_run": False,
                 },
                 "",
+                meta,
             )
         status = str(entry.get("status") or "").strip().upper()
         conclusion = str(entry.get("conclusion") or "").strip().upper()
@@ -301,9 +345,106 @@ def _check_pr_ci_and_head(
                     "dry_run": False,
                 },
                 "",
+                meta,
             )
 
-    return None, head_ref_oid
+    return None, head_ref_oid, meta
+
+
+def _check_pr_ci_and_head(
+    root: Path,
+    pr_number: int,
+    expected_head_sha: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """Query PR headRefOid and statusCheckRollup; fail closed on drift or non-green checks."""
+    err_res, head_ref_oid, _ = _inspect_pr_ci_and_head(
+        root, pr_number, expected_head_sha, allow_merged=False
+    )
+    return err_res, head_ref_oid
+
+
+def _find_linked_worktrees_for_branch(root: Path, branch_name: str) -> list[Path]:
+    """Return non-main linked worktree paths currently holding ``branch_name``."""
+    branch = branch_name.strip()
+    if not branch:
+        return []
+    rc, out, _ = _run_cmd(["git", "worktree", "list", "--porcelain"], cwd=root)
+    if rc != 0 or not out.strip():
+        return []
+    from fractalpus.autopilot.merge_train_v2 import match_worktree_for_branch
+
+    return match_worktree_for_branch(out, branch, repo_root=root)
+
+
+def _remove_linked_worktrees_and_branch(
+    root: Path,
+    branch_name: str,
+    linked_worktrees: Sequence[Path],
+    *,
+    expected_head_sha: str = "",
+) -> tuple[list[str], list[str]]:
+    """Safely remove clean, HEAD-verified linked worktrees holding ``branch_name``,
+    then delete the local branch only when zero warnings occurred.
+
+    Never invokes ``git worktree remove --force``.
+    """
+    cleaned: list[str] = []
+    warnings: list[str] = []
+    expected = expected_head_sha.strip().lower()
+    for wt_path in linked_worktrees:
+        if not expected:
+            warnings.append(
+                f"worktree_unverified_head({wt_path}): missing expected/PR head SHA; preserving worktree"
+            )
+            continue
+
+        rc_head, out_head, err_head = _run_cmd(
+            ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
+            cwd=root,
+        )
+        actual_head = out_head.strip().lower()
+        if rc_head != 0 or not actual_head:
+            warnings.append(
+                f"worktree_head_check_failed({wt_path}): {err_head or out_head or 'unable to read HEAD'}"
+            )
+            continue
+        if not (
+            actual_head == expected
+            or actual_head.startswith(expected)
+            or expected.startswith(actual_head)
+        ):
+            warnings.append(
+                f"worktree_head_mismatch({wt_path}): expected {expected_head_sha.strip()}, got {out_head.strip()}"
+            )
+            continue
+
+        rc_st, out_st, err_st = _run_cmd(
+            ["git", "-C", str(wt_path), "status", "--porcelain"],
+            cwd=root,
+        )
+        if rc_st != 0:
+            warnings.append(
+                f"worktree_status_check_failed({wt_path}): {err_st or out_st or 'status failed'}"
+            )
+            continue
+        if out_st.strip():
+            warnings.append(
+                f"worktree_dirty_preserved({wt_path}): uncommitted or untracked changes present"
+            )
+            continue
+
+        rc_rm, out_rm, err_rm = _run_cmd(["git", "worktree", "remove", str(wt_path)], cwd=root)
+        if rc_rm == 0:
+            cleaned.append(str(wt_path))
+        else:
+            warnings.append(f"worktree_remove({wt_path}): {err_rm or out_rm}")
+
+    branch = branch_name.strip()
+    if branch and not warnings:
+        rc_br, out_br, err_br = _run_cmd(["git", "branch", "-d", branch], cwd=root)
+        if rc_br != 0 and "not found" not in (err_br or out_br).lower():
+            warnings.append(f"branch_delete({branch}): {err_br or out_br}")
+    return cleaned, warnings
 
 
 def _fleet_merge_validate_ci(
@@ -357,7 +498,7 @@ def _fleet_merge_validate_ci(
             "pr_number": pr_number,
             "dry_run": bool(dry_run),
             "planned_actions": [
-                f"gh pr view {pr_number} --json headRefOid,statusCheckRollup"
+                f"gh pr view {pr_number} --json state,headRefName,headRefOid,statusCheckRollup"
             ]
             if dry_run
             else [],
@@ -370,11 +511,13 @@ def _fleet_merge_validate_ci(
             "pr_number": pr_number,
             "dry_run": True,
             "planned_actions": [
-                f"gh pr view {pr_number} --json headRefOid,statusCheckRollup"
+                f"gh pr view {pr_number} --json state,headRefName,headRefOid,statusCheckRollup"
             ],
         }
 
-    err_res, head_ref_oid = _check_pr_ci_and_head(root, pr_number, expected_head_sha)
+    err_res, head_ref_oid, pr_meta = _inspect_pr_ci_and_head(
+        root, pr_number, expected_head_sha, allow_merged=True
+    )
     if err_res is not None:
         return err_res
     return {
@@ -382,6 +525,8 @@ def _fleet_merge_validate_ci(
         "ci_green": True,
         "pr_number": pr_number,
         "head_ref_oid": head_ref_oid,
+        "head_ref_name": pr_meta.get("head_ref_name", ""),
+        "already_merged": bool(pr_meta.get("already_merged", False)),
         "dry_run": False,
     }
 
@@ -402,7 +547,7 @@ def _fleet_merge_squash_and_pull(
     assert root is not None
 
     planned = [
-        f"gh pr merge {pr_number} --squash --delete-branch",
+        f"gh pr merge {pr_number} --squash",
         f"git checkout {base_branch}",
         "git pull --ff-only",
     ]
@@ -438,27 +583,101 @@ def _fleet_merge_squash_and_pull(
                 "dry_run": False,
             }
 
-    err_res, pr_head_oid = _check_pr_ci_and_head(root, pr_number, expected_head_sha)
+    err_res, pr_head_oid, pr_meta = _inspect_pr_ci_and_head(
+        root, pr_number, expected_head_sha, allow_merged=True
+    )
     if err_res is not None:
         return err_res
 
-    resolved_head_sha = head_sha.strip() or pr_head_oid
+    head_ref_name = str(pr_meta.get("head_ref_name") or "").strip()
+    already_merged = bool(pr_meta.get("already_merged", False))
+    expected_wt_sha = expected_head_sha.strip() or head_sha.strip() or pr_head_oid
+    linked_worktrees = _find_linked_worktrees_for_branch(root, head_ref_name) if head_ref_name else []
+    cleaned_worktrees: list[str] = []
+    cleanup_warnings: list[str] = []
 
-    rc, out, err_txt = _run_cmd(
-        [
-            "gh",
-            "pr",
-            "merge",
-            str(pr_number),
-            "--squash",
-            "--delete-branch",
-            "--match-head-commit",
-            resolved_head_sha,
-        ],
-        cwd=root,
-    )
-    if rc != 0:
-        return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+    if already_merged:
+        if linked_worktrees or head_ref_name:
+            cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
+                root,
+                head_ref_name,
+                linked_worktrees,
+                expected_head_sha=expected_wt_sha,
+            )
+    else:
+        resolved_head_sha = head_sha.strip() or pr_head_oid
+        if linked_worktrees:
+            # Remove linked worktrees BEFORE branch deletion and omit `--delete-branch`
+            # on `gh pr merge` so gh never fails post-merge on a locked worktree branch.
+            merge_cmd = [
+                "gh",
+                "pr",
+                "merge",
+                str(pr_number),
+                "--squash",
+                "--match-head-commit",
+                resolved_head_sha,
+            ]
+        else:
+            merge_cmd = [
+                "gh",
+                "pr",
+                "merge",
+                str(pr_number),
+                "--squash",
+                "--delete-branch",
+                "--match-head-commit",
+                resolved_head_sha,
+            ]
+        rc, out, err_txt = _run_cmd(merge_cmd, cwd=root)
+        if rc != 0:
+            combined = f"{err_txt}\n{out}".lower()
+            if any(marker in combined for marker in _ALREADY_MERGED_OR_WORKTREE_MARKERS):
+                # Confirm the PR is genuinely MERGED on GitHub before treating local cleanup as non-fatal.
+                rc_v, out_v, _ = _run_cmd(
+                    ["gh", "pr", "view", str(pr_number), "--json", "state,headRefName,headRefOid"],
+                    cwd=root,
+                )
+                confirmed_merged = False
+                if rc_v == 0 and out_v.strip():
+                    try:
+                        vdata = json.loads(out_v)
+                        if isinstance(vdata, dict):
+                            confirmed_merged = str(vdata.get("state") or "").strip().upper() == "MERGED"
+                            if not head_ref_name:
+                                head_ref_name = str(vdata.get("headRefName") or "").strip()
+                            if not expected_wt_sha:
+                                expected_wt_sha = str(vdata.get("headRefOid") or "").strip()
+                    except json.JSONDecodeError:
+                        confirmed_merged = False
+                if confirmed_merged:
+                    already_merged = True
+                    linked_worktrees = (
+                        _find_linked_worktrees_for_branch(root, head_ref_name)
+                        if head_ref_name
+                        else []
+                    )
+                    cleaned_worktrees, post_warnings = _remove_linked_worktrees_and_branch(
+                        root,
+                        head_ref_name,
+                        linked_worktrees,
+                        expected_head_sha=expected_wt_sha,
+                    )
+                    cleanup_warnings.append(
+                        f"post_merge_cleanup_warning: {(err_txt or out).strip()}"
+                    )
+                    cleanup_warnings.extend(post_warnings)
+                else:
+                    return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+            else:
+                return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+        elif linked_worktrees:
+            cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
+                root,
+                head_ref_name,
+                linked_worktrees,
+                expected_head_sha=resolved_head_sha or expected_wt_sha,
+            )
 
     rc_co, out_co, err_co = _run_cmd(["git", "checkout", base_branch], cwd=root)
     if rc_co != 0:
@@ -472,12 +691,18 @@ def _fleet_merge_squash_and_pull(
     if rc_sha != 0 or not sha_out.strip():
         return {"exit_code": rc_sha or 1, "error": err_sha or "failed to resolve HEAD SHA", "dry_run": False}
     merged_sha = sha_out.strip()
-    return {
+    result_payload: dict[str, Any] = {
         "exit_code": 0,
         "merged_sha": merged_sha,
         "pr_number": pr_number,
+        "already_merged": already_merged,
         "dry_run": False,
     }
+    if cleaned_worktrees:
+        result_payload["cleaned_worktrees"] = cleaned_worktrees
+    if cleanup_warnings:
+        result_payload["partial_cleanup_warning"] = "; ".join(cleanup_warnings)
+    return result_payload
 
 
 def _fleet_merge_cleanup_and_retire(
@@ -529,10 +754,17 @@ def _fleet_merge_cleanup_and_retire(
             }
         commented_issues.append(issue)
     if worktree_path:
-        rc, out, err_txt = _run_cmd(["git", "worktree", "remove", worktree_path], cwd=root)
-        if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+        wt_p = Path(worktree_path)
+        if not wt_p.is_absolute():
+            wt_p = root / wt_p
+        if wt_p.exists():
+            rc, out, err_txt = _run_cmd(["git", "worktree", "remove", worktree_path], cwd=root)
+            if rc != 0:
+                return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
     if lane_id:
+        clean_lane = str(lane_id).strip()
+        if clean_lane.startswith("--conversation-id"):
+            clean_lane = clean_lane[len("--conversation-id") :].strip()
         rc, out, err_txt = _run_cmd(
             [
                 sys.executable,
@@ -541,7 +773,7 @@ def _fleet_merge_cleanup_and_retire(
                 "bus",
                 "retire",
                 "--conversation-id",
-                lane_id,
+                clean_lane,
                 "--archive",
                 "--no-recursive",
                 "--no-reap-orphans",
@@ -661,7 +893,7 @@ def _fleet_seed_create_epic_tree(
     assert root is not None
 
     subs = [str(s) for s in (sub_issue_titles or [])]
-    lbls = [str(l) for l in (labels or [])]
+    lbls = [str(lbl) for lbl in (labels or [])]
     planned = [f"create epic: {epic_title} labels={lbls}"] + [f"create sub-issue: {s}" for s in subs]
 
     if dry_run:
@@ -907,8 +1139,12 @@ def _fleet_retire_lane_and_prune(
         return err
     assert root is not None
 
+    clean_lane_id = str(lane_id or "").strip()
+    if clean_lane_id.startswith("--conversation-id"):
+        clean_lane_id = clean_lane_id[len("--conversation-id") :].strip()
+
     planned = [
-        f"fractalpus bus retire --conversation-id {lane_id} --archive --no-recursive --no-reap-orphans"
+        f"fractalpus bus retire --conversation-id {clean_lane_id} --archive --no-recursive --no-reap-orphans"
     ]
     if worktree_path:
         planned.append(f"confirm worktree cleanup: {worktree_path}")
@@ -916,11 +1152,14 @@ def _fleet_retire_lane_and_prune(
     if dry_run:
         return {
             "exit_code": 0,
-            "retired_lane": lane_id,
+            "retired_lane": clean_lane_id,
             "worktree_cleaned": True,
             "dry_run": True,
             "planned_actions": planned,
         }
+
+    if not clean_lane_id:
+        return {"exit_code": 2, "error": "lane_id is required for --conversation-id", "dry_run": False}
 
     rc, out, err_txt = _run_cmd(
         [
@@ -930,7 +1169,7 @@ def _fleet_retire_lane_and_prune(
             "bus",
             "retire",
             "--conversation-id",
-            lane_id,
+            clean_lane_id,
             "--archive",
             "--no-recursive",
             "--no-reap-orphans",
@@ -956,14 +1195,14 @@ def _fleet_retire_lane_and_prune(
                 return {
                     "exit_code": rc_wt,
                     "error": err_wt or out_wt,
-                    "retired_lane": lane_id,
+                    "retired_lane": clean_lane_id,
                     "worktree_cleaned": False,
                     "dry_run": False,
                 }
         wt_cleaned = not wt_p.exists()
     return {
         "exit_code": 0 if wt_cleaned else 1,
-        "retired_lane": lane_id,
+        "retired_lane": clean_lane_id,
         "worktree_cleaned": wt_cleaned,
         "dry_run": False,
     }
@@ -1057,17 +1296,190 @@ def _resolve_pre_pr_pytest_targets(
     return resolved
 
 
+_PYTEST_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".ops",
+        ".venv",
+        "venv",
+        "env",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "build",
+        "dist",
+        "target",
+        "site-packages",
+    }
+)
+_WINDOWS_VALID_EXEC_EXTS: frozenset[str] = frozenset({".exe", ".cmd", ".bat", ".com"})
+_ISOLATED_PYTEST_RUNNER_CODE = (
+    "import pytest, sys; "
+    "repo_root = sys.argv.pop(1); "
+    "sys.path.insert(0, repo_root); "
+    "raise SystemExit(pytest.main(sys.argv[1:]))"
+)
+_PYTEST_PYTHONPATH_RE = re.compile(r"(?m)^\s*pythonpath\s*=")
+
+
+def _is_within_path(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_in_consumer_venv(candidate: Path, abs_root: Path) -> bool:
+    return any(_is_within_path(candidate, abs_root / v) for v in (".venv", "venv"))
+
+
+def _is_valid_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        raw_pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        env_exts = {
+            ext.strip().lower()
+            for ext in raw_pathext.split(";")
+            if ext.strip().startswith(".")
+        }
+        allowed = (env_exts & _WINDOWS_VALID_EXEC_EXTS) or _WINDOWS_VALID_EXEC_EXTS
+        return path.suffix.lower() in allowed
+    return os.access(path, os.X_OK)
+
+
 def _has_python_tests(root: Path) -> bool:
-    """Return True if a consumer repo has discoverable Python pytest files."""
-    tests_dir = root / "tests"
-    if tests_dir.is_dir():
-        for pattern in ("test_*.py", "*_test.py"):
-            if any(tests_dir.rglob(pattern)):
+    """Return True if a consumer repo has discoverable Python pytest files (including nested layouts)."""
+    for _dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _PYTEST_SCAN_SKIP_DIRS and not d.endswith(".egg-info")
+        ]
+        for fname in filenames:
+            if (fname.startswith("test_") and fname.endswith(".py")) or fname.endswith("_test.py"):
                 return True
-    for pattern in ("test_*.py", "*_test.py"):
-        if any(p.is_file() for p in root.glob(pattern)):
+    return False
+
+
+def _has_installed_pytest(root: Path) -> bool:
+    """Return True iff the active interpreter has an isolated-safe installed ``pytest``."""
+    spec = importlib.util.find_spec("pytest")
+    if spec is None:
+        return False
+    origin = getattr(spec, "origin", None)
+    if not origin:
+        return False
+    resolved_origin = Path(origin).resolve()
+    abs_root = root.resolve()
+    if _is_within_path(resolved_origin, abs_root) and not _is_in_consumer_venv(resolved_origin, abs_root):
+        return False
+    # Under `python -I`, user site-packages and PYTHONPATH entries are excluded.
+    user_site = getattr(site, "USER_SITE", None)
+    if user_site and _is_within_path(resolved_origin, Path(user_site)):
+        return False
+    raw_pypath = os.environ.get("PYTHONPATH", "")
+    if raw_pypath:
+        site_roots: list[Path] = []
+        try:
+            site_roots.extend(Path(p) for p in site.getsitepackages() if p)
+        except Exception:
+            pass
+        if not any(_is_within_path(resolved_origin, sp) for sp in site_roots):
+            pypath_dirs = [Path(p) for p in raw_pypath.split(os.pathsep) if p.strip()]
+            if any(_is_within_path(resolved_origin, pp) for pp in pypath_dirs):
+                return False
+    return True
+
+
+def _consumer_configures_pytest_pythonpath(root: Path) -> bool:
+    """Return True if the consumer repo explicitly configures pytest ``pythonpath``."""
+    for fname in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+        cfg_path = root / fname
+        if not cfg_path.is_file():
+            continue
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _PYTEST_PYTHONPATH_RE.search(text):
             return True
     return False
+
+
+def _resolve_external_pytest_bin(root: Path) -> str | None:
+    """Locate a verified platform-native ``pytest`` executable in the repo venv or on ``PATH``."""
+    abs_root = root.resolve()
+    rel_candidates = (
+        (
+            Path("Scripts") / "pytest.exe",
+            Path("Scripts") / "pytest.cmd",
+            Path("Scripts") / "pytest.bat",
+        )
+        if os.name == "nt"
+        else (Path("bin") / "pytest",)
+    )
+    for venv_name in (".venv", "venv"):
+        for rel in rel_candidates:
+            cand = (abs_root / venv_name / rel).resolve()
+            if _is_valid_executable_file(cand):
+                return str(cand)
+    found = shutil.which("pytest")
+    if not found:
+        return None
+    resolved = Path(found).resolve()
+    if _is_within_path(resolved, abs_root) and not _is_in_consumer_venv(resolved, abs_root):
+        return None
+    if _is_valid_executable_file(resolved):
+        return str(resolved)
+    return None
+
+
+def _build_pytest_command(
+    root: Path,
+    resolved_targets: list[str],
+    *,
+    has_xdist_fn: Callable[[], bool],
+) -> list[str] | None:
+    """Build a spoof-resistant pytest invocation, or ``None`` when no verified runner exists."""
+    abs_root = str(root.resolve())
+    if _has_installed_pytest(root):
+        extra = (
+            ["-n", "auto", "--dist", "worksteal"]
+            if (resolved_targets and has_xdist_fn() and len(resolved_targets) > 1)
+            else []
+        )
+        return [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _ISOLATED_PYTEST_RUNNER_CODE,
+            abs_root,
+            *extra,
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            *resolved_targets,
+        ]
+
+    pytest_bin = _resolve_external_pytest_bin(root)
+    if pytest_bin:
+        cmd = [pytest_bin, "-p", "no:cacheprovider"]
+        if not _consumer_configures_pytest_pythonpath(root):
+            cmd.extend(["-o", "pythonpath=."])
+        cmd.extend(["-q", *resolved_targets])
+        return cmd
+
+    # Fail closed: NEVER fall back to bare `python -m pytest` in consumer cwd,
+    # where a local `pytest.py` could spoof imports and exit 0 without running tests.
+    return None
 
 
 def _detect_consumer_test_checks(
@@ -1080,51 +1492,14 @@ def _detect_consumer_test_checks(
     """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
     test_checks: list[tuple[str, list[str]]] = []
 
-    if not skip_pytest and resolved_targets:
-        if has_xdist_fn() and len(resolved_targets) > 1:
-            pytest_cmd = [
-                sys.executable,
-                "-B",
-                "-m",
-                "pytest",
-                "-n",
-                "auto",
-                "--dist",
-                "worksteal",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                *resolved_targets,
-            ]
-        else:
-            pytest_cmd = [
-                sys.executable,
-                "-B",
-                "-m",
-                "pytest",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                *resolved_targets,
-            ]
-        test_checks.append(("pytest", pytest_cmd))
-    elif not skip_pytest and _has_python_tests(root) and (
-        importlib.util.find_spec("pytest") is not None or shutil.which("pytest") is not None
-    ):
-        test_checks.append(
-            (
-                "pytest",
-                [
-                    sys.executable,
-                    "-B",
-                    "-m",
-                    "pytest",
-                    "-p",
-                    "no:cacheprovider",
-                    "-q",
-                ],
-            )
+    if not skip_pytest and (resolved_targets or _has_python_tests(root)):
+        pytest_cmd = _build_pytest_command(
+            root,
+            resolved_targets,
+            has_xdist_fn=has_xdist_fn,
         )
+        # Empty cmd list signals explicitly unavailable pytest runner (fails closed).
+        test_checks.append(("pytest", pytest_cmd if pytest_cmd is not None else []))
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
@@ -1155,6 +1530,109 @@ def _detect_consumer_test_checks(
     return test_checks
 
 
+_PRE_PR_MIN_TIMEOUT_S: float = 180.0
+_PRE_PR_MAX_TIMEOUT_S: float = 600.0
+
+
+def _compute_pre_pr_timeout_s(
+    check_count: int,
+    *,
+    min_timeout_s: float = _PRE_PR_MIN_TIMEOUT_S,
+) -> float:
+    """Scale pre-PR subprocess timeout dynamically under parallel load (floor 180s)."""
+    cpu_count = max(1, os.cpu_count() or 4)
+    load_factor = max(1.0, float(max(1, check_count)) / max(1.0, cpu_count / 2.0))
+    return min(_PRE_PR_MAX_TIMEOUT_S, max(float(min_timeout_s), round(float(min_timeout_s) * load_factor, 1)))
+
+
+def _list_pre_pr_changed_files(root: Path, base_ref: str) -> list[str]:
+    if not (root / ".git").exists():
+        return []
+    rc, out, _ = _run_cmd(
+        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        cwd=root,
+        timeout_s=30.0,
+    )
+    if rc != 0 or not out.strip():
+        return []
+    return [_norm_rel_test_path(line) for line in out.splitlines() if line.strip()]
+
+
+def _resolve_blood_bin(root: Path) -> str | None:
+    found = shutil.which("blood")
+    if found:
+        return found
+    for rel in (
+        Path("target") / "release" / ("blood.exe" if os.name == "nt" else "blood"),
+        Path("target") / "debug" / ("blood.exe" if os.name == "nt" else "blood"),
+    ):
+        cand = root / rel
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _is_python_or_packaging_path(rel_path: str) -> bool:
+    """Return True when a changed path affects Python code, packaging, or CI workflows."""
+    norm = str(rel_path).replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    base = low.rsplit("/", 1)[-1]
+    if low.endswith(".py") or low.endswith(".pyi"):
+        return True
+    if base == "pyproject.toml" or base.startswith("setup.") or base.startswith("requirements"):
+        return True
+    if low.startswith(".github/workflows/"):
+        return True
+    return False
+
+
+def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str]]]:
+    blood_files = [f for f in changed_files if f.endswith(".blood")]
+    if not blood_files:
+        return []
+
+    targets: list[str] = []
+    seen: set[str] = set()
+    resolved_root = root.resolve()
+    for rel in blood_files:
+        file_path = root / rel
+        cur = file_path.parent
+        target: str | None = None
+        while True:
+            if (cur / "package.blood").is_file():
+                try:
+                    rel_pkg = cur.resolve().relative_to(resolved_root)
+                    target = "." if str(rel_pkg) in ("", ".") else str(rel_pkg).replace("\\", "/")
+                except ValueError:
+                    target = str(cur.relative_to(root)).replace("\\", "/") if cur != root else "."
+                break
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+        if target is None:
+            if file_path.is_file():
+                target = rel
+            elif (root / "workspace.blood").is_file():
+                target = "."
+        if target is not None and target not in seen:
+            seen.add(target)
+            targets.append(target)
+
+    if not targets:
+        return []
+
+    blood_bin = _resolve_blood_bin(root)
+    if not blood_bin:
+        return [("blood_check", [])]
+
+    blood_checks: list[tuple[str, list[str]]] = []
+    for target in targets:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", target).strip("_") or "root"
+        blood_checks.append((f"blood_check_{slug}", [blood_bin, "check", target]))
+        blood_checks.append((f"blood_test_{slug}", [blood_bin, "test", target]))
+    return blood_checks
+
+
 def _fleet_pre_pr_checks(
     *,
     repo_root: str,
@@ -1176,12 +1654,19 @@ def _fleet_pre_pr_checks(
         write_pre_pr_receipt,
     )
 
+    total_t0 = time.monotonic()
     is_git_repo = (root / ".git").exists()
     effective_base = base_ref.strip() if isinstance(base_ref, str) and base_ref.strip() else "origin/main"
     resolved_base = resolve_base_ref(root, effective_base) if is_git_repo else effective_base
+    changed_files = _list_pre_pr_changed_files(root, resolved_base) if is_git_repo else []
+    has_blood_changes = any(f.endswith(".blood") for f in changed_files)
+    has_py_changes = any(_is_python_or_packaging_path(f) for f in changed_files)
+    explicit_pytest_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
+    skip_python_scans = bool(changed_files) and (not has_py_changes) and (not explicit_pytest_targets)
+
     resolved_targets = (
         []
-        if skip_pytest
+        if (skip_pytest or skip_python_scans)
         else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
     )
 
@@ -1205,11 +1690,14 @@ def _fleet_pre_pr_checks(
             )
         )
 
+    if has_blood_changes:
+        checks.extend(_build_blood_checks(root, changed_files))
+
     checks.extend(
         _detect_consumer_test_checks(
             root,
             resolved_targets,
-            skip_pytest=skip_pytest,
+            skip_pytest=skip_pytest or skip_python_scans,
             has_xdist_fn=has_xdist,
         )
     )
@@ -1218,14 +1706,14 @@ def _fleet_pre_pr_checks(
         checks.append(
             ("public_hygiene", [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)])
         )
-    if (root / "scripts" / "borax_stub_audit.py").is_file():
+    if not skip_python_scans and (root / "scripts" / "borax_stub_audit.py").is_file():
         checks.append(
             (
                 "borax_stub_audit",
                 [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict", "--json"],
             )
         )
-    if (root / "scripts" / "anti_theater_guard.py").is_file():
+    if not skip_python_scans and (root / "scripts" / "anti_theater_guard.py").is_file():
         checks.append(
             (
                 "anti_theater_guard",
@@ -1253,18 +1741,56 @@ def _fleet_pre_pr_checks(
         checks.append(("git_diff_check", ["git", "diff", "--check"]))
         checks.append(("git_diff_stat", ["git", "diff", "--stat"]))
 
+    dynamic_timeout_s = _compute_pre_pr_timeout_s(len(checks))
+
     if dry_run:
         return {
             "exit_code": 0,
             "checks_passed": True,
             "all_passed": True,
             "dry_run": True,
-            "planned_actions": [" ".join(cmd) for _name, cmd in checks],
+            "timeout_s": dynamic_timeout_s,
+            "changed_files": changed_files,
+            "skipped_python_scans": skip_python_scans,
+            "planned_actions": [
+                " ".join(cmd) if cmd else f"{name}:<runner-unavailable>"
+                for name, cmd in checks
+            ],
         }
 
     def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
         t0 = time.monotonic()
-        rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
+        if name == "pytest" and not cmd:
+            return (
+                name,
+                [],
+                127,
+                "",
+                "pytest_runner_unavailable: Python tests were detected in repository, "
+                "but no verified pytest executable was found in the active interpreter, "
+                ".venv/venv, or PATH.",
+                0.0,
+            )
+        if name.startswith("blood_") and not cmd:
+            return (
+                name,
+                [],
+                127,
+                "",
+                "blood_runner_unavailable: .blood files changed, but no `blood` binary was found on PATH.",
+                0.0,
+            )
+        if name == "pytest" and cmd and cmd[0] != sys.executable:
+            abs_root = root.resolve()
+            check_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() != "PYTHONPATH"
+            }
+            check_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            rc, out, err_txt = _run_cmd(cmd, cwd=abs_root, timeout_s=dynamic_timeout_s, env=check_env)
+        else:
+            rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=dynamic_timeout_s)
         elapsed = round(time.monotonic() - t0, 3)
         return name, cmd, rc, out, err_txt, elapsed
 
@@ -1292,19 +1818,38 @@ def _fleet_pre_pr_checks(
                     "stderr": err_txt,
                     "stdout": out,
                     "results": results,
+                    "timeout_s": dynamic_timeout_s,
+                    "changed_files": changed_files,
+                    "skipped_python_scans": skip_python_scans,
                     "dry_run": False,
                 }
 
     if first_failure is not None:
         return first_failure
 
+    wall_ms = max(1.0, round((time.monotonic() - total_t0) * 1000.0, 3))
+    sequential_ms = round(
+        sum(float(r.get("duration_seconds", 0.0)) * 1000.0 for r in results),
+        3,
+    )
+    parallel_saved_ms = round(max(0.0, sequential_ms - wall_ms), 3)
+    passed_checks = sum(1 for r in results if r.get("passed"))
+
     response: dict[str, Any] = {
         "exit_code": 0,
         "checks_passed": True,
         "all_passed": True,
         "results": results,
+        "timeout_s": dynamic_timeout_s,
+        "changed_files": changed_files,
+        "skipped_python_scans": skip_python_scans,
         "dry_run": False,
     }
+    if passed_checks > 0:
+        response["measured_benefit"] = {
+            "saved_ms": parallel_saved_ms if parallel_saved_ms >= 1.0 else wall_ms,
+            "tokens_saved_est": int(passed_checks * 180),
+        }
     head_sha = resolve_head_sha(root)
     if head_sha and len(head_sha) == 40 and all(c in "0123456789abcdef" for c in head_sha):
         receipt_path = write_pre_pr_receipt(
@@ -1721,7 +2266,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
             postconditions=(
                 SkillCondition(name="retire_exit_zero", field_path="outputs.exit_code", operator="equals", expected=0),
             ),
-            default_flag_hints={"--arch": "--archive"},
+            default_flag_hints={"--arch": "--archive", "--cid": "--conversation-id"},
         ),
         "pre-pr-verify": FleetScriptSpec(
             skill_id="pre-pr-verify",
@@ -1983,7 +2528,51 @@ def _materialize_fleet_skill(
         payload = _seed_manifest_payload(manifest)
         _atomic_write_json(manifest_path, payload)
         if overwrite or not active_path.exists():
-            _atomic_write_json(active_path, {"skill_id": skill_id, "active_version": 1})
+            with _health_lock(skill_dir):
+                _atomic_write_json(
+                    active_path,
+                    {
+                        "skill_id": skill_id,
+                        "active_version": 1,
+                        "health_state": "healthy",
+                        "degraded": False,
+                        "consecutive_failures": 0,
+                    },
+                )
+                health_path = skill_dir / "health.json"
+                if overwrite and health_path.is_file():
+                    try:
+                        health_data = _read_state_file(health_path)
+                    except (OSError, ValueError):
+                        health_data = {}
+                    health_data.update(
+                        {
+                            "skill_id": skill_id,
+                            "version": 1,
+                            "health_state": "healthy",
+                            "degraded": False,
+                            "consecutive_failures": 0,
+                            "transient_failures": 0,
+                            "structural_failures": 0,
+                            "cooling_until_utc": "",
+                            "half_open_probe": False,
+                            "last_recovery_utc": _utc_now_iso(),
+                        }
+                    )
+                    versions_map = health_data.get("versions")
+                    if isinstance(versions_map, dict):
+                        v1_entry = versions_map.get("1")
+                        if not isinstance(v1_entry, dict):
+                            v1_entry = {}
+                        v1_entry["consecutive_failures"] = 0
+                        v1_entry["degraded"] = False
+                        versions_map["1"] = v1_entry
+                    _atomic_write_json(health_path, health_data)
+                if overwrite:
+                    try:
+                        refresh_capability_index(store_dir)
+                    except Exception:
+                        pass
         return SmartScriptManifest.from_dict(payload), manifest_path, script_path, True
 
 
@@ -2054,6 +2643,23 @@ def build_fleet_repair_callback(
 # ---------------------------------------------------------------------------
 
 
+def heal_fleet_scripts(
+    repo_root: Path | str,
+    *,
+    store_dir: Path | str | None = None,
+    heal: bool = True,
+) -> dict[str, Any]:
+    """Run deterministic SmartScriptCanary recovery across the 6 built-in fleet skills."""
+    from fractalpus.smartscripts.canary import run_smartscript_canary
+
+    return run_smartscript_canary(
+        repo_root,
+        store_dir=store_dir,
+        heal=heal,
+        skill_ids=FLEET_SKILL_IDS,
+    )
+
+
 def run_fleet_script(
     skill_id: str,
     inputs: dict[str, Any] | None = None,
@@ -2077,8 +2683,9 @@ def run_fleet_script(
                     f"repo_root {effective_inputs['repo_root']!r} conflicts with sandbox {str(resolved_sandbox)!r}"
                 )
         effective_inputs["repo_root"] = str(resolved_sandbox)
-    if "dry_run" not in effective_inputs or dry_run:
-        effective_inputs["dry_run"] = bool(dry_run)
+    effective_dry_run = bool(dry_run) or (effective_inputs.get("dry_run") is True)
+    if effective_dry_run or "dry_run" not in effective_inputs:
+        effective_inputs["dry_run"] = effective_dry_run
 
     healer = (
         SelfHealingEngine(
@@ -2098,4 +2705,5 @@ def run_fleet_script(
         effective_inputs,
         version=version,
         auto_heal=auto_heal,
+        dry_run=effective_dry_run,
     )

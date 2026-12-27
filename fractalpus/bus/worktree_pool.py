@@ -16,6 +16,7 @@ import uuid
 from fractalpus.bus import register_bus_command
 from fractalpus.bus_io import file_lock
 from fractalpus.storage_io import atomic_write_json
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.infra.card_hints import (
     CARD_HINTS_PATH_ENV,
     lookup_card_hint,
@@ -117,6 +118,7 @@ def _run_command(
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     return int(proc.returncode), str(proc.stdout or ""), str(proc.stderr or "")
 

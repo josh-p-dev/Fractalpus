@@ -17,7 +17,7 @@ Package {
         Dep { name: "board_ship_disjoint", source: .Path { path: "../board_ship/disjoint" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "board_ship_browser_mcp", source: .Path { path: "../board_ship/browser_mcp" }, caps: [.Net, .Process, .Random, .Stdio] }
         Dep { name: "fractalpus_octopus_brain", source: .Path { path: "../octopus_brain" }, caps: [.Env, .Fs, .Random, .Stdio] }
-        Dep { name: "fractalpus_quality_gates", source: .Path { path: "../quality_gates" }, caps: [.Clock, .Env, .Random, .Stdio] }
+        Dep { name: "fractalpus_quality_gates", source: .Path { path: "../quality_gates" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "wire_mesh", source: .Path { path: "../wire_mesh" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
     ]
 }

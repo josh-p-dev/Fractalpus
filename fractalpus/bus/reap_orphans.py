@@ -1,6 +1,7 @@
 """Cellular registration for the reap-orphans subcommand."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import math
@@ -8,12 +9,14 @@ import os
 import pathlib
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 # Mirror bus_cells._shared.VALID_DONE_STATUSES without loading the CLI/config stack.
@@ -22,8 +25,13 @@ _DONE_STATUSES = frozenset({
     "failed", "cancelled", "done", "handoff_requested",
 })
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
+# Indeterminate RPC state ("UNKNOWN") is NEVER proof of death — fail-safe!
 _NON_RUNNING_CONFIRMED_STATES = frozenset({"IDLE", "ERROR", "ARCHIVED"})
-_ROTATION_GRACE_SECONDS = 900.0
+_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS = 900.0
+_ROTATION_GRACE_SECONDS = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS
+_DEFAULT_STALE_ZOMBIE_MINUTES = 120.0
+_DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES = 60.0
+_PROTECTED_COS_ROLES = frozenset({"chief_of_staff", "cos"})
 _IDLE_COORD_SNIPER_GRACE_SECONDS = 7200.0
 _COORD_SNIPER_LEVELS = frozenset({"L0", "L1", "L2"})
 _COORD_SNIPER_ROLE_MARKERS = ("coord", "lead", "orchestrator", "sniper")
@@ -469,6 +477,7 @@ def _evaluate_antireap_protection(
     parent_card: dict[str, Any] | None = None,
     dirs: list[pathlib.Path] | None = None,
     brain_dir: str | pathlib.Path | None = None,
+    extra_activity_ts: float = 0.0,
 ) -> str | None:
     """Fail-closed anti-reap check shared between candidate scan and pre-archive re-check.
 
@@ -495,36 +504,72 @@ def _evaluate_antireap_protection(
         and not _card_title(card).startswith("[SHIFT-ENDED]")
     ):
         silence_age_sec = _card_silence_age_sec(card, card_path, now_ts, dirs=dirs, brain_dir=brain_dir)
+        if extra_activity_ts > 0.0:
+            extra_silence = max(0.0, now_ts - extra_activity_ts)
+            silence_age_sec = extra_silence if silence_age_sec is None else min(silence_age_sec, extra_silence)
         if silence_age_sec is None or silence_age_sec < _IDLE_COORD_SNIPER_GRACE_SECONDS:
             return "idle_grace"
 
     return None
 
 
-def _query_single_live_state(org_bus: Any, cid: str) -> str:
-    """Query a single conversation's normalized live state, or '' if CS is unavailable."""
+class _LiveState(NamedTuple):
+    run_state: str = "UNKNOWN"
+    pinned: bool = False
+    activity: float = 0.0
+
+
+def _conversation_state(conv: dict[str, Any]) -> _LiveState:
+    annotations = conv.get("annotations") or {}
+    state = conv.get("state") or {}
+    if not isinstance(annotations, dict) or not isinstance(state, dict):
+        return _LiveState()
+    sources = (state, conv, conv.get("metadata") or {})
+    states = [
+        _normalize_run_state(src[key])
+        for src in sources if isinstance(src, dict)
+        for key in ("runState", "run_state") if src.get(key)
+    ]
+    states = [s for s in states if s]
+    run_state = "RUNNING" if "RUNNING" in states else (states[0] if states else "UNKNOWN")
+    if run_state != "RUNNING" and (annotations.get("archived") or conv.get("archived")):
+        run_state = "ARCHIVED"
+    activity = max(
+        (_parse_epoch_value(src.get(field)) or 0.0
+         for src in sources if isinstance(src, dict)
+         for field in ("lastActivityTime", "lastModifiedTime", "updateTime", "updatedAt", "updated_utc", "last_activity_epoch")),
+        default=0.0,
+    )
+    return _LiveState(run_state, bool(annotations.get("pinned") or conv.get("pinned")), activity)
+
+
+def _query_single_live_snapshot(org_bus: Any, cid: str) -> _LiveState:
+    """Query a single conversation's live state snapshot (run_state, pinned, activity)."""
     get_state = getattr(org_bus, "get_conv_state", None)
     call_cs = getattr(org_bus, "call_cs", None)
     if not callable(get_state) and not callable(call_cs):
-        return ""
-    if callable(get_state):
-        try:
-            return _normalize_run_state(get_state(cid)) or "UNKNOWN"
-        except Exception as exc:
-            return f"ERR({type(exc).__name__})"
+        return _LiveState("")
     try:
-        d = call_cs("GetConversation", {"conversationId": cid})
-        c = d.get("conversation", d) if isinstance(d, dict) else {}
-        if isinstance(c, dict) and (c.get("annotations") or {}).get("archived"):
-            return "ARCHIVED"
-        state_obj = c.get("state") if isinstance(c, dict) else {}
-        return _normalize_run_state((state_obj or {}).get("runState")) or "UNKNOWN"
+        if callable(call_cs):
+            timeout = getattr(org_bus, "_status_cs_timeout_s", None)
+            kwargs = {"timeout": timeout()} if callable(timeout) else {}
+            d = call_cs("GetConversation", {"conversationId": cid}, **kwargs)
+            c = d.get("conversation", d) if isinstance(d, dict) else {}
+            if not isinstance(c, dict):
+                return _LiveState("UNKNOWN")
+            return _conversation_state(c)
+        return _conversation_state({"runState": get_state(cid)})
     except Exception as exc:
-        return f"ERR({type(exc).__name__})"
+        return _LiveState(f"ERR({type(exc).__name__})")
 
 
-def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, str]:
-    """Query live ConversationService run states for cids. Returns {} if CS unavailable."""
+def _query_single_live_state(org_bus: Any, cid: str) -> str:
+    """Query a single conversation's normalized live state, or '' if CS is unavailable."""
+    return _query_single_live_snapshot(org_bus, cid).run_state
+
+
+def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, _LiveState]:
+    """Read pins and run state from the same RPC. State-only buses are a legacy fallback."""
     unique_cids = list(dict.fromkeys(c for c in cids if c))
     if not unique_cids:
         return {}
@@ -534,10 +579,10 @@ def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, str]:
     if not callable(get_state) and not callable(call_cs):
         return {}
 
-    def _query_one(cid: str) -> str:
-        return _query_single_live_state(org_bus, cid)
+    def _query_one(cid: str) -> _LiveState:
+        return _query_single_live_snapshot(org_bus, cid)
 
-    states: dict[str, str] = {}
+    states: dict[str, _LiveState] = {}
     parallel_fetch = getattr(org_bus, "parallel_fetch_status", None)
     if callable(parallel_fetch) and len(unique_cids) > 1:
         try:
@@ -546,10 +591,10 @@ def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, str]:
                 cid_item = getattr(r, "item", None)
                 if not cid_item:
                     continue
-                if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), str):
-                    states[str(cid_item)] = _normalize_run_state(r.value) or "UNKNOWN"
+                if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), _LiveState):
+                    states[str(cid_item)] = r.value
                 else:
-                    states[str(cid_item)] = "ERR(FetchFailed)"
+                    states[str(cid_item)] = _LiveState()
             if states:
                 return states
         except Exception:
@@ -739,6 +784,23 @@ def _card_cid(card: dict[str, Any]) -> str:
     return str(card.get("conversation_id") or card.get("cid") or "").strip()
 
 
+def card_worktree(card: Mapping[str, Any]) -> str:
+    """Resolve the PCP workspace first, then older card spellings."""
+    for key in ("workspace_root", "worktree", "worktree_path", "cwd"):
+        if value := str(card.get(key) or "").strip():
+            return value
+    return ""
+
+
+def card_issue(card: Mapping[str, Any]) -> int | None:
+    """PCP writes ticket_issue as a string, sometimes prefixed by #."""
+    for key in ("ticket_issue", "issue", "issue_number", "github_issue"):
+        value = str(card.get(key) or "").strip().removeprefix("#")
+        if value.isdecimal() and int(value) > 0:
+            return int(value)
+    return None
+
+
 def _card_parent_cid(card: dict[str, Any]) -> str:
     return str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
 
@@ -768,6 +830,143 @@ def _is_protected_live_card(card: dict[str, Any]) -> bool:
     if card.get("protected") is True:
         return True
     return not _is_terminal_card(card)
+
+
+def _is_protected_coordinator_or_cos(card: dict[str, Any]) -> bool:
+    """Return True if a card is a chief_of_staff (@cos-*) or pinned L0/L1 coordinator."""
+    role = str(card.get("role") or "").strip().lower()
+    if role in _PROTECTED_COS_ROLES:
+        return True
+    for field in ("slot", "handle", "name", "title"):
+        val = str(card.get(field) or "").strip().lower()
+        if not val:
+            continue
+        if (
+            val.startswith("@cos")
+            or val.startswith("cos-")
+            or "@cos-" in val
+            or "chief_of_staff" in val
+        ):
+            return True
+    level = _card_level(card)
+    if level in _PROTECTED_LEVELS and (
+        card.get("pinned") is True or card.get("protected") is True
+    ):
+        return True
+    return False
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _is_parent_in_rotation_grace(
+    parent_card: dict[str, Any] | None,
+    *,
+    now_ts: float,
+    grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+) -> bool:
+    """Return True if a parent card is in an active shift-rotation grace window.
+
+    Protects children from cascade-reaping whenever the parent has a
+    ``successor_cid`` (or ``successor_conversation_id``) OR was retired less
+    than ``grace_seconds`` (default 900s / 15 min) ago.
+    """
+    if not isinstance(parent_card, dict):
+        return False
+    successor = str(
+        parent_card.get("successor_cid")
+        or parent_card.get("successor_conversation_id")
+        or ""
+    ).strip()
+    if successor:
+        return True
+    for field in ("retired_utc", "retired_at", "archived_utc"):
+        ts = _parse_iso_ts(parent_card.get(field))
+        if ts is not None:
+            if (now_ts - ts) < max(0.0, float(grace_seconds)):
+                return True
+            return False
+    return False
+
+
+def _worktree_has_recent_unpushed_work(
+    card: Mapping[str, Any],
+    *,
+    now_ts: float,
+    recent_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
+) -> bool:
+    """Protect recent work and any bound checkout that cannot be inspected."""
+    raw_wt = card_worktree(card)
+    if not raw_wt:
+        return False
+    wt_path = pathlib.Path(raw_wt)
+    cutoff_sec = max(0.0, float(recent_minutes)) * 60.0
+
+    # Avoid changing the index mtime used as a heartbeat during our own probe.
+    try:
+        if not wt_path.is_dir() or not (wt_path / ".git").exists():
+            return True
+        status_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "--no-optional-locks", "status", "--porcelain"],
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            return True
+        if status_proc.stdout.strip():
+            newest_mtime: float | None = None
+            for line in status_proc.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel = line[3:].strip()
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
+                fpath = wt_path / rel
+                try:
+                    st = fpath.stat()
+                    if newest_mtime is None or st.st_mtime > newest_mtime:
+                        newest_mtime = st.st_mtime
+                except OSError:
+                    return True
+            if newest_mtime is None or (now_ts - newest_mtime) < cutoff_sec:
+                return True
+        # Check only HEAD (not unrelated branches or pushed commits).
+        log_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"],
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if log_proc.returncode != 0:
+            return True
+        if log_proc.stdout.strip():
+            commit_ts = int(log_proc.stdout.strip())
+            if (now_ts - commit_ts) < cutoff_sec:
+                return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+
+    return False
 
 
 def _prune_retired_shift_cards(
@@ -861,6 +1060,13 @@ def _card_effective_ts(card: dict[str, Any], path: pathlib.Path | None) -> float
     return None
 
 
+def _mtime_ns(path: pathlib.Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def _index_card_paths(
     dirs: list[pathlib.Path], *, conflicts: set[str] | None = None,
 ) -> dict[str, pathlib.Path]:
@@ -894,46 +1100,50 @@ def _index_card_paths(
     return mapping
 
 
+def _list_conversations(org_bus: Any) -> dict[str, dict[str, Any]]:
+    """Reuse list annotations for card protection and workspace discovery."""
+    call_cs = getattr(org_bus, "call_cs", None)
+    if not callable(call_cs):
+        return {}
+    try:
+        resp = call_cs("ListConversations", {})
+    except Exception:
+        return {}
+    if not isinstance(resp, dict):
+        return {}
+    raw_convs = resp.get("conversations") or resp.get("items") or []
+    if not isinstance(raw_convs, list):
+        return {}
+    by_cid = {}
+    for conv in raw_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("conversationId") or conv.get("conversation_id") or conv.get("id") or "").strip()
+        if cid:
+            by_cid[cid] = conv
+    return by_cid
+
+
 def _discover_workspace_orphans(
-    org_bus: Any,
+    conversations: dict[str, dict[str, Any]],
     *,
     repo_root: str,
     known_cids: set[str],
     skipped_running: list[str],
     skipped_unknown: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fail-open workspace-scoped ListConversations sweep for unarchived orphans missing shift cards."""
-    call_cs = getattr(org_bus, "call_cs", None)
-    if not callable(call_cs):
-        return []
-    ws_root_str = str(repo_root or "").strip()
-    if not ws_root_str:
-        return []
-    target_ws_norm = _normalize_ws_path(ws_root_str)
+    """Workspace-scoped sweep for unarchived, unpinned orphans missing shift cards."""
+    target_ws_norm = _normalize_ws_path(repo_root)
     if not target_ws_norm:
         return []
-    target_project_name = pathlib.Path(ws_root_str).name
-
-    try:
-        resp = call_cs("ListConversations", {})
-    except Exception:
-        return []
-    if not isinstance(resp, dict):
-        return []
-    raw_convs = resp.get("conversations") or resp.get("items") or []
-    if not isinstance(raw_convs, list):
-        return []
-
+    target_project_name = pathlib.Path(repo_root).name
     orphans: list[dict[str, Any]] = []
-    seen_cids: set[str] = set()
-    for conv in raw_convs:
-        if not isinstance(conv, dict):
-            continue
-        cid = str(conv.get("conversationId") or conv.get("conversation_id") or conv.get("id") or "").strip()
-        if not cid or cid in known_cids or cid in seen_cids:
+    for cid, conv in conversations.items():
+        if cid in known_cids:
             continue
         annotations = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
-        if bool(annotations.get("archived")) or bool(conv.get("archived")):
+        live = _conversation_state(conv)
+        if live.pinned:
             continue
         if not _conv_matches_workspace(conv, target_ws_norm, target_project_name):
             continue
@@ -949,8 +1159,7 @@ def _discover_workspace_orphans(
         if not any(marker in title for marker in _WORKSPACE_ORPHAN_TITLE_MARKERS):
             continue
 
-        raw_run_state = state_obj.get("runState") or conv.get("runState") or "UNKNOWN"
-        run_state = _normalize_run_state(raw_run_state) or "UNKNOWN"
+        run_state = live.run_state
         if run_state == "RUNNING":
             if cid not in skipped_running:
                 skipped_running.append(cid)
@@ -964,13 +1173,7 @@ def _discover_workspace_orphans(
 
         # A missing shift card supplies no evidence of age. An active workspace
         # conversation needs positive evidence of two hours of silence too.
-        last_activity = max(
-            (_parse_epoch_value(source.get(key)) or 0.0
-             for source in (conv, state_obj, annotations)
-             for key in ("lastActivityTime", "updateTime", "lastModifiedTime", "last_activity_epoch")),
-            default=0.0,
-        )
-        seen_cids.add(cid)
+        last_activity = live.activity
         orphans.append(
             {
                 "conversation_id": cid,
@@ -993,7 +1196,9 @@ def sweep_orphans(
     repo_root: str = "",
     dry_run: bool = False,
     max_age_hours: float = 24.0,
-    stale_zombie_minutes: float = 30.0,
+    stale_zombie_minutes: float = _DEFAULT_STALE_ZOMBIE_MINUTES,
+    shift_rotation_grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+    dirty_worktree_grace_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
     prune_retired_cards: bool = False,
     include_workspace_sweep: bool = True,
     org_bus_mod: Any = None,
@@ -1003,10 +1208,19 @@ def sweep_orphans(
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
     cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
     card_paths_by_cid = _index_card_paths(dirs)
+    card_mtimes = {cid: _mtime_ns(path) for cid, path in card_paths_by_cid.items()}
+    # Workers can finish another turn during Git inspection and already be IDLE
+    # again by the time we query CS. Detect appended or newly created transcripts.
+    transcripts = {
+        _card_cid(card): pathlib.Path(card["transcript_path"])
+        for card in cards if not card.get("archived") and card.get("transcript_path")
+    }
+    transcript_mtimes = {cid: _mtime_ns(path) for cid, path in transcripts.items()}
     now_ts = time.time()
     now_iso = _utc_now_iso()
 
     known_cids: set[str] = set()
+    cards_by_cid: dict[str, dict[str, Any]] = {}
     non_archived_cids: list[str] = []
     retired_cids: set[str] = set()
     for card in cards:
@@ -1014,19 +1228,41 @@ def sweep_orphans(
         if not cid:
             continue
         known_cids.add(cid)
+        cards_by_cid[cid] = card
         if _is_terminal_card(card):
             retired_cids.add(cid)
         if not bool(card.get("archived")):
             non_archived_cids.append(cid)
 
-    # Query live ConversationService run states (returns {} when CS unavailable).
-    live_states = _fetch_live_states(org_bus, non_archived_cids)
     rebound_epochs = _load_bus_directory_rebound_epochs(dirs, repo_root=repo_root)
-    cards_by_cid: dict[str, dict[str, Any]] = {}
-    for card in cards:
-        c = _card_cid(card)
-        if c and c not in cards_by_cid:
-            cards_by_cid[c] = card
+    # List summaries can carry pins even when GetConversation omits annotations.
+    conversations = _list_conversations(org_bus) if non_archived_cids or include_workspace_sweep else {}
+    summaries = {cid: _conversation_state(conv) for cid, conv in conversations.items()}
+    parents = {_card_parent_cid(c) for c in cards if not c.get("archived")}
+    snapshots = _fetch_live_states(org_bus, non_archived_cids + list(parents & known_cids))
+    live_states = {cid: state.run_state for cid, state in snapshots.items()}
+    pinned = {cid for cid, state in summaries.items() if state.pinned}
+    pinned.update(cid for cid, state in snapshots.items() if state.pinned)
+    pinned.update(_card_cid(c) for c in cards if c.get("pinned") or c.get("protected"))
+    for cid, summary in summaries.items():
+        if summary.run_state == "RUNNING":
+            live_states[cid] = "RUNNING"
+    # A stale local retirement record cannot override a protected or resumed parent.
+    retired_cids = {
+        cid for cid in retired_cids
+        if cid not in pinned and live_states.get(cid) in _NON_RUNNING_CONFIRMED_STATES
+    }
+    skipped_dirty_worktree: list[str] = []
+
+    def protect_worktree(card: dict[str, Any]) -> bool:
+        if not _worktree_has_recent_unpushed_work(
+            card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes,
+        ):
+            return False
+        cid = _card_cid(card)
+        if cid not in skipped_dirty_worktree:
+            skipped_dirty_worktree.append(cid)
+        return True
 
     # Determine active/latest L0 shift so dead superseded L0/L1 shifts can be cleaned up.
     l0_entries: list[tuple[float, str, dict[str, Any]]] = []
@@ -1058,16 +1294,60 @@ def sweep_orphans(
                 break
 
     superseded_l0_cids: set[str] = set()
+    newly_superseded_cids: set[str] = set()
     if latest_active_l0_cid and len(l0_entries) > 1:
-        for ts, cid, _ in l0_entries:
+        for ts, cid, card in l0_entries:
             if cid == latest_active_l0_cid or cid in running_l0_cids:
+                continue
+            # Apply coordinator protection BEFORE marking superseded or retired.
+            if cid in pinned or _is_protected_coordinator_or_cos(card):
                 continue
             l_state = _normalize_run_state(live_states.get(cid, ""))
             if l_state in _NON_RUNNING_CONFIRMED_STATES and (
                 cid not in running_l0_cids and (bool(running_l0_cids) or ts < latest_active_l0_ts)
             ):
+                if protect_worktree(card):
+                    continue
                 superseded_l0_cids.add(cid)
+                if cid not in retired_cids:
+                    newly_superseded_cids.add(cid)
                 retired_cids.add(cid)
+
+    # Pre-pass: deterministically compute superseded L1 shifts BEFORE evaluating
+    # L2/L3 children so outcomes never depend on card iteration order and newly
+    # superseded parents start their rotation grace at selection time (now_ts).
+    superseded_l1_cids: set[str] = set()
+    grace_sec = max(0.0, float(shift_rotation_grace_seconds))
+    for card in cards:
+        cid = _card_cid(card)
+        if not cid or bool(card.get("archived")):
+            continue
+        if _card_level(card) != "L1":
+            continue
+        live_state = live_states.get(cid, "")
+        if live_state not in _NON_RUNNING_CONFIRMED_STATES or not latest_active_l0_cid:
+            continue
+        if cid in pinned or _is_protected_coordinator_or_cos(card):
+            continue
+        parent_cid = _card_parent_cid(card)
+        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
+        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
+        parent_in_grace = (
+            (parent_newly_superseded and grace_sec > 0.0)
+            or _is_parent_in_rotation_grace(
+                parent_card,
+                now_ts=now_ts,
+                grace_seconds=shift_rotation_grace_seconds,
+            )
+        )
+        if parent_in_grace:
+            continue
+        # A newer sibling shift says nothing about this child's own parent.
+        if parent_cid in retired_cids and not protect_worktree(card):
+            superseded_l1_cids.add(cid)
+            if cid not in retired_cids:
+                newly_superseded_cids.add(cid)
+            retired_cids.add(cid)
 
     candidates: list[dict[str, Any]] = []
     seen_candidates: set[str] = set()
@@ -1099,6 +1379,18 @@ def sweep_orphans(
         if bool(card.get("archived")):
             continue
 
+        level = _card_level(card)
+        parent_cid = _card_parent_cid(card)
+        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
+        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
+        parent_in_rotation_grace = (
+            (parent_newly_superseded and grace_sec > 0.0)
+            or _is_parent_in_rotation_grace(
+                parent_card,
+                now_ts=now_ts,
+                grace_seconds=shift_rotation_grace_seconds,
+            )
+        )
         live_state = _normalize_run_state(live_states.get(cid, ""))
         has_done = _done_sentinel_exists(card)
         # Offline dry runs can preview structural orphans. Applying always needs a live verdict.
@@ -1109,45 +1401,57 @@ def sweep_orphans(
             card_path=card_paths_by_cid.get(cid),
             rebound_epochs=rebound_epochs,
             now_ts=now_ts,
-            parent_card=cards_by_cid.get(_card_parent_cid(card)),
+            parent_card=parent_card,
             dirs=dirs,
         )
         # HARD INVARIANTS (P1 #19 + P2 #1): never reap RUNNING, UNKNOWN, recent rotation grace,
         # or active IDLE coordinator/sniper without DONE.json and silence < 7200s.
         if guard is not None:
+            if (
+                guard == "idle_grace"
+                and parent_in_rotation_grace
+                and parent_cid
+                and parent_cid in retired_cids
+                and not _is_protected_coordinator_or_cos(card)
+            ):
+                guard = "rotation_grace"
             _record_guard_skip(guard, cid)
             continue
 
-        level = _card_level(card)
-        parent_cid = _card_parent_cid(card)
+        # HARD INVARIANT: Require positively confirmed non-running live run_state
+        # before any candidate selection (blocks missing state, UNKNOWN, and ERR).
+        if live_state not in _NON_RUNNING_CONFIRMED_STATES:
+            if cid not in skipped_unknown:
+                skipped_unknown.append(cid)
+            continue
+        if cid in pinned:
+            skipped_protected += 1
+            continue
 
         if level in _PROTECTED_LEVELS:
-            if level == "L0" and cid in superseded_l0_cids:
-                seen_candidates.add(cid)
-                candidates.append(
-                    {
-                        "conversation_id": cid,
-                        "slot": str(card.get("slot") or ""),
-                        "level": level,
-                        "parent_conversation_id": parent_cid,
-                        "run_state": live_state,
-                        "category": "superseded_shift",
-                        "reason": "superseded_l0_shift",
-                    }
-                )
-                continue
-            if level == "L1" and live_state in _NON_RUNNING_CONFIRMED_STATES and latest_active_l0_cid:
-                card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
-                parent_is_superseded = bool(parent_cid and parent_cid in retired_cids)
-                older_than_running_l0 = bool(
-                    running_l0_cids
-                    and parent_cid
-                    and parent_cid not in running_l0_cids
-                    and card_ts < latest_active_l0_ts
-                )
-                if parent_is_superseded or older_than_running_l0:
+            if level == "L0":
+                if cid in superseded_l0_cids and not _is_protected_coordinator_or_cos(card):
                     seen_candidates.add(cid)
-                    retired_cids.add(cid)
+                    candidates.append(
+                        {
+                            "conversation_id": cid,
+                            "slot": str(card.get("slot") or ""),
+                            "level": level,
+                            "parent_conversation_id": parent_cid,
+                            "run_state": live_state,
+                            "category": "superseded_shift",
+                            "reason": "superseded_l0_shift",
+                        }
+                    )
+                    continue
+                skipped_protected += 1
+                continue
+            if level == "L1":
+                if _is_protected_coordinator_or_cos(card):
+                    skipped_protected += 1
+                    continue
+                if cid in superseded_l1_cids:
+                    seen_candidates.add(cid)
                     candidates.append(
                         {
                             "conversation_id": cid,
@@ -1160,16 +1464,33 @@ def sweep_orphans(
                         }
                     )
                     continue
+                if parent_in_rotation_grace and parent_cid and parent_cid in retired_cids:
+                    if cid not in skipped_rotation_grace:
+                        skipped_rotation_grace.append(cid)
+                skipped_protected += 1
+                continue
             skipped_protected += 1
             continue
 
-        parent_retired = bool(parent_cid and parent_cid in retired_cids)
+        has_done = _done_sentinel_exists(card)
         self_terminal = (
             bool(card.get("retired"))
             or has_done
             or _card_title(card).startswith("[SHIFT-ENDED]")
         )
+        parent_retired = bool(parent_cid and parent_cid in retired_cids)
+        if parent_retired and not self_terminal:
+            if _is_protected_coordinator_or_cos(card):
+                skipped_protected += 1
+                continue
+            if parent_in_rotation_grace:
+                if cid not in skipped_rotation_grace:
+                    skipped_rotation_grace.append(cid)
+                continue
+
         if parent_retired or self_terminal:
+            if protect_worktree(card):
+                continue
             seen_candidates.add(cid)
             candidates.append(
                 {
@@ -1184,11 +1505,25 @@ def sweep_orphans(
             continue
 
         # Detect post-reboot zombie snipers / L2 / L3 cards without DONE.json
-        # whose live run_state is confirmed IDLE and older than grace window.
+        # whose live run_state is CONFIRMED IDLE and older than grace window.
+        # NEVER reap chief_of_staff (@cos-*), pinned L0/L1 coordinators, or
+        # lanes with dirty/unpushed worktree edits < 60 min old.
         if live_state == "IDLE":
+            if _is_protected_coordinator_or_cos(card):
+                skipped_protected += 1
+                continue
             silence = _card_silence_age_sec(card, card_paths_by_cid.get(cid), now_ts, dirs=dirs)
+            cs_activity = max(
+                snapshots.get(cid, _LiveState()).activity,
+                summaries.get(cid, _LiveState()).activity,
+            )
+            if cs_activity > 0.0:
+                cs_silence = max(0.0, now_ts - cs_activity)
+                silence = cs_silence if silence is None else min(silence, cs_silence)
             age_minutes = silence / 60.0 if silence is not None else None
             if age_minutes is not None and age_minutes >= max(0.0, float(stale_zombie_minutes)):
+                if protect_worktree(card):
+                    continue
                 seen_candidates.add(cid)
                 candidates.append(
                     {
@@ -1205,7 +1540,7 @@ def sweep_orphans(
 
     if include_workspace_sweep:
         ws_orphans = _discover_workspace_orphans(
-            org_bus,
+            conversations,
             repo_root=repo_root,
             known_cids=known_cids,
             skipped_running=skipped_running,
@@ -1245,6 +1580,7 @@ def sweep_orphans(
             "skipped_rotation_grace": skipped_rotation_grace,
             "skipped_idle_grace": skipped_idle_grace,
             "skipped_recheck": skipped_recheck,
+            "skipped_dirty_worktree": skipped_dirty_worktree,
             "cards_stamped": [],
             "skipped_manifests": skipped_manifests,
             "would_prune_cards": would_prune_cards,
@@ -1259,17 +1595,53 @@ def sweep_orphans(
     cards_stamped: list[str] = []
     apply_pin = getattr(org_bus, "_apply_conversation_pin", None)
 
+    def still_inactive(cid: str) -> bool:
+        nonlocal skipped_protected
+        fresh = _fetch_live_states(org_bus, [cid]).get(cid, _LiveState())
+        before = snapshots.get(cid) or summaries.get(cid, _LiveState())
+        if fresh.run_state == "RUNNING":
+            skipped_running.append(cid)
+            return False
+        if fresh.run_state not in _NON_RUNNING_CONFIRMED_STATES:
+            skipped_unknown.append(cid)
+            return False
+        path = card_paths_by_cid.get(cid)
+        if (
+            fresh.pinned
+            or fresh.activity > before.activity
+            or (path and (card_mtimes[cid] is None or _mtime_ns(path) != card_mtimes[cid]))
+            or (cid in transcripts and _mtime_ns(transcripts[cid]) != transcript_mtimes[cid])
+        ):
+            skipped_protected += 1
+            return False
+        return True
+
     for cand in candidates:
         cid = cand["conversation_id"]
         if not callable(apply_pin):
             errors.append({"conversation_id": cid, "error": "_apply_conversation_pin unavailable"})
             continue
-
         cat = cand.get("category", "orphan")
+        # Git inspection and other retirements can take time. Revalidate both
+        # ends of a cascade, checking the target last, immediately before write.
+        if cand["reason"] in {"parent_retired", "superseded_l1_shift"}:
+            if not still_inactive(cand["parent_conversation_id"]):
+                skipped_recheck.append(cid)
+                continue
         # A state RPC can block while the slot is rebound, a DONE is withdrawn,
         # or a new card is published. Read the filesystem *after* it returns.
-        fresh_state = _query_single_live_state(org_bus, cid)
+        fresh_snap = _query_single_live_snapshot(org_bus, cid)
+        fresh_state = fresh_snap.run_state
+        before_snap = snapshots.get(cid) or summaries.get(cid, _LiveState())
+        if fresh_snap.pinned or fresh_snap.activity > before_snap.activity:
+            skipped_protected += 1
+            skipped_recheck.append(cid)
+            continue
         card_path = card_paths_by_cid.get(cid)
+        if cid in transcripts and _mtime_ns(transcripts[cid]) != transcript_mtimes[cid]:
+            skipped_protected += 1
+            skipped_recheck.append(cid)
+            continue
         conflicts: set[str] = set()
         fresh_paths = _index_card_paths(dirs, conflicts=conflicts)
         if cid in conflicts or fresh_paths.get(cid) != card_path:
@@ -1321,6 +1693,7 @@ def sweep_orphans(
             now_ts=time.time(),
             parent_card=fresh_parent,
             dirs=dirs,
+            extra_activity_ts=fresh_snap.activity,
         )
         if guard is not None:
             skipped_recheck.append(cid)
@@ -1347,7 +1720,6 @@ def sweep_orphans(
             if fresh_state != "IDLE" or silence is None or silence < max(0.0, float(stale_zombie_minutes)) * 60:
                 skipped_recheck.append(cid)
                 continue
-
         try:
             apply_pin(cid, pinned=False, archived=True)
             reaped.append(cand)
@@ -1370,6 +1742,9 @@ def sweep_orphans(
                 for sp in stamped:
                     if sp not in cards_stamped:
                         cards_stamped.append(sp)
+                # Our own retirement stamp isn't a resumed parent's heartbeat.
+                if stamped and cid in card_paths_by_cid:
+                    card_mtimes[cid] = _mtime_ns(card_paths_by_cid[cid])
         except Exception as exc:
             errors.append({"conversation_id": cid, "error": str(exc)})
 
@@ -1396,6 +1771,7 @@ def sweep_orphans(
         "skipped_rotation_grace": skipped_rotation_grace,
         "skipped_idle_grace": skipped_idle_grace,
         "skipped_recheck": skipped_recheck,
+        "skipped_dirty_worktree": skipped_dirty_worktree,
         "cards_stamped": cards_stamped,
         "skipped_manifests": skipped_manifests,
         "would_prune_cards": would_prune_cards,
@@ -1495,7 +1871,12 @@ def _cmd_reap_orphans(args: Any) -> int:
         repo_root=getattr(args, "repo_root", ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         max_age_hours=float(getattr(args, "max_age_hours", 24.0)),
-        stale_zombie_minutes=float(getattr(args, "stale_zombie_minutes", 30.0)),
+        stale_zombie_minutes=float(
+            getattr(args, "stale_zombie_minutes", _DEFAULT_STALE_ZOMBIE_MINUTES)
+        ),
+        shift_rotation_grace_seconds=float(
+            getattr(args, "shift_rotation_grace_seconds", _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
+        ),
         prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
         include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)),
     )
@@ -1526,8 +1907,14 @@ def register_reap_orphans_commands(subparsers: Any, org_bus_mod: Any = None) -> 
     p.add_argument(
         "--stale-zombie-minutes",
         type=float,
-        default=30.0,
-        help="Grace window in minutes before confirmed IDLE non-L0/L1 cards without DONE.json are reaped as zombies",
+        default=_DEFAULT_STALE_ZOMBIE_MINUTES,
+        help="Grace window in minutes before confirmed IDLE non-L0/L1 cards without DONE.json or recent worktree edits are reaped as zombies (default: 120)",
+    )
+    p.add_argument(
+        "--shift-rotation-grace-seconds",
+        type=float,
+        default=_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
+        help="Grace window in seconds after parent shift rotation before cascade-reaping children (default: 900)",
     )
     p.add_argument(
         "--no-workspace-sweep",

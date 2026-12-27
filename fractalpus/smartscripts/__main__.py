@@ -713,9 +713,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     inputs = _parse_inputs(args.input, schema_types=schema_types)
     if sandbox is not None:
         inputs["repo_root"] = str(Path(sandbox).resolve())
-    dry_run = bool(getattr(args, "dry_run", False))
+    dry_run = bool(getattr(args, "dry_run", False)) or (inputs.get("dry_run") is True)
     if dry_run:
-        inputs.setdefault("dry_run", True)
+        inputs["dry_run"] = True
     healer: SelfHealingEngine | None = None
     if args.auto_heal:
         flag_hints = _parse_flag_hints(getattr(args, "flag_hint", []))

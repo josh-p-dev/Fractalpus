@@ -7,6 +7,8 @@ typical overhead.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
@@ -33,6 +35,8 @@ if _IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
 
+    _GENERIC_READ = 0x80000000
+    _GENERIC_WRITE = 0x40000000
     _FILE_APPEND_DATA = 0x0004
     _FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004  # READ | WRITE | DELETE
     _OPEN_EXISTING = 3
@@ -68,14 +72,112 @@ if _IS_WINDOWS:
     _CloseHandle.argtypes = [wintypes.HANDLE]
     _CloseHandle.restype = wintypes.BOOL
 
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
 
-def _win32_open_append_handle(path_str: str) -> int | None:
+    # Blood std/sys/pal/win/fs/io.blood emulates flock on one sentinel byte
+    # at 0x7FFF_FFFF_0000_0000. A lock at byte zero would never contend.
+    _BLOOD_LOCK_OFFSET_HIGH = 0x7FFF_FFFF
+    _LOCKFILE_FAIL_IMMEDIATELY = 0x01
+    _LOCKFILE_EXCLUSIVE_LOCK = 0x02
+    _ERROR_LOCK_VIOLATION = 33
+    _LockFileEx = _kernel32.LockFileEx
+    _LockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, ctypes.POINTER(_Overlapped),
+    ]
+    _LockFileEx.restype = wintypes.BOOL
+    _UnlockFileEx = _kernel32.UnlockFileEx
+    _UnlockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(_Overlapped),
+    ]
+    _UnlockFileEx.restype = wintypes.BOOL
+
+    def _open_ledger_lock(lock_path: str) -> int:
+        # LockFileEx needs only read access to the existing sidecar. Request
+        # write access on creation, without opening it for writes on every event.
+        handle = _win32_open_handle(lock_path, _GENERIC_READ, create_access=_GENERIC_READ | _GENERIC_WRITE)
+        if handle is None:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    _close_ledger_lock = _CloseHandle
+
+    def _try_ledger_lock(handle: int) -> bool:
+        ov = _Overlapped(OffsetHigh=_BLOOD_LOCK_OFFSET_HIGH)
+        flags = _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY
+        if _LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov)):
+            return True
+        error = ctypes.get_last_error()
+        if error != _ERROR_LOCK_VIOLATION:
+            raise ctypes.WinError(error)
+        return False
+
+    def _unlock_ledger(handle: int) -> None:
+        ov = _Overlapped(OffsetHigh=_BLOOD_LOCK_OFFSET_HIGH)
+        if not _UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+else:
+    import fcntl
+
+    _LOCK_FLAGS = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    _close_ledger_lock = os.close
+
+    def _open_ledger_lock(lock_path: str) -> int:
+        try:
+            return os.open(lock_path, _LOCK_FLAGS, 0o644)
+        except FileNotFoundError:
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            return os.open(lock_path, _LOCK_FLAGS, 0o644)
+
+    def _try_ledger_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    def _unlock_ledger(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _ledger_lock(path_str: str) -> Iterator[None]:
+    """Share Blood's stable sidecar across ledger opens, writes and closes."""
+    lock_path = path_str + ".lock"
+    handle = _open_ledger_lock(lock_path)
+    try:
+        deadline = time.monotonic() + 5.0
+        delay = 0.001
+        while not _try_ledger_lock(handle):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(lock_path)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.064)
+        try:
+            yield
+        finally:
+            _unlock_ledger(handle)
+    finally:
+        _close_ledger_lock(handle)
+
+
+def _win32_open_handle(path_str: str, access: int, *, create_access: int | None = None) -> int | None:
     # Avoid creation checks on the hot path. If the file disappeared during
     # rotation, OPEN_ALWAYS also handles a concurrent creator safely.
     for disposition in (_OPEN_EXISTING, _OPEN_ALWAYS):
         handle = _CreateFileW(
             path_str,
-            _FILE_APPEND_DATA,
+            access if disposition == _OPEN_EXISTING or create_access is None else create_access,
             _FILE_SHARE_ALL,
             None,
             disposition,
@@ -92,6 +194,10 @@ def _win32_open_append_handle(path_str: str) -> int | None:
             if parent:
                 os.makedirs(parent, exist_ok=True)
     return None
+
+
+def _win32_open_append_handle(path_str: str) -> int | None:
+    return _win32_open_handle(path_str, _FILE_APPEND_DATA)
 
 
 @dataclass
@@ -251,16 +357,10 @@ def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
             )
         ).encode("utf-8")
         path_str = os.fspath(path)
-        with _WRITE_LOCK:
+        with _WRITE_LOCK, _ledger_lock(path_str):
             if os.name == "nt":
                 return _win32_atomic_append(path_str, payload)
-            try:
-                fd = os.open(path_str, _APPEND_FLAGS, 0o644)
-            except FileNotFoundError:
-                parent = os.path.dirname(path_str)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                fd = os.open(path_str, _APPEND_FLAGS, 0o644)
+            fd = os.open(path_str, _APPEND_FLAGS, 0o644)
             try:
                 return os.write(fd, payload) == len(payload)
             finally:

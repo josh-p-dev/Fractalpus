@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import inspect
@@ -109,12 +110,17 @@ def _get_merkle_append_fn() -> Any | None:
 
 
 def _get_cached_board(anchor: Path) -> Any | None:
-    """Return a cached `StigmergicBoard` for the resolved shared board root."""
+    """Return a cached `StigmergicBoard` for the resolved shared board root (refusing plugin dirs)."""
+    if _is_plugin_install_dir(anchor):
+        return None
     api = _get_stigmergy_api()
     if api is None:
         return None
     board_cls, resolve_fn, _ = api
     board_dir = resolve_fn(repo_path=anchor)
+    board_path = Path(board_dir)
+    if _is_plugin_install_dir(board_path) or _is_plugin_install_dir(board_path.parent):
+        return None
     key = str(board_dir)
     cached = _BOARD_CACHE.get(key)
     if cached is not None and cached.db_path.is_file():
@@ -265,6 +271,96 @@ def _emit_stigmergy_signal(
         return False
 
 
+def _is_plugin_install_dir(path: Path) -> bool:
+    """Return True when ``path`` is a Fractalpus plugin install dir rather than a user repo."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    norm = resolved.as_posix().lower().rstrip("/")
+    if "/.gemini/config/plugins/fractalpus/" in norm + "/" or "/_plugin_root/" in norm + "/":
+        return True
+    is_git_checkout = (resolved / ".git").exists()
+    if not is_git_checkout:
+        if (resolved / "_plugin_root").is_dir() or (resolved / "fractalpus" / "_plugin_root").is_dir():
+            return True
+        env_plugin = os.environ.get("PLUGIN_ROOT", "").strip()
+        if env_plugin:
+            try:
+                plugin_res = Path(env_plugin).resolve()
+                if not (plugin_res / ".git").exists() and (
+                    resolved == plugin_res or plugin_res in resolved.parents
+                ):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _resolve_workspace_root_from_payload(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    fallback_path: Path | None = None,
+) -> Path | None:
+    """Resolve a non-plugin workspace root from payload/env/fallback candidates."""
+    candidates: list[Path] = []
+    if isinstance(payload, Mapping):
+        raw_cwd = payload.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            candidates.append(Path(raw_cwd.strip()))
+        for key in ("workspacePaths", "workspace_paths", "workspace_roots"):
+            raw_list = payload.get(key)
+            if isinstance(raw_list, (list, tuple)):
+                for item in raw_list:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(Path(item.strip()))
+    env_ws = os.environ.get("FRACTALPUS_WORKSPACE_ROOT", "").strip()
+    if env_ws:
+        candidates.append(Path(env_ws))
+    if fallback_path is not None:
+        candidates.append(fallback_path)
+    try:
+        candidates.append(Path.cwd())
+    except OSError:
+        pass
+
+    for cand in candidates:
+        if _is_plugin_install_dir(cand):
+            continue
+        root = _env.find_repo_root(cand)
+        if isinstance(root, Path) and not _is_plugin_install_dir(root):
+            return root
+        if isinstance(root, str) and root.strip():
+            root_path = Path(root)
+            if not _is_plugin_install_dir(root_path):
+                return root_path
+        if not _is_plugin_install_dir(cand):
+            return cand
+    return None
+
+
+def _resolve_safe_ops_dir(
+    anchor: Path | None,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> Path | None:
+    """Resolve a non-plugin ``.ops`` directory, or return None to skip writes."""
+    ws_root = None
+    if anchor is not None and not _is_plugin_install_dir(anchor):
+        ops = _env.resolve_ops_dir(anchor)
+        ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else anchor / ".ops"
+        if not _is_plugin_install_dir(ops_dir) and not _is_plugin_install_dir(ops_dir.parent):
+            return ops_dir
+    ws_root = _resolve_workspace_root_from_payload(payload, fallback_path=anchor)
+    if ws_root is None or _is_plugin_install_dir(ws_root):
+        return None
+    ops = _env.resolve_ops_dir(ws_root)
+    ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else ws_root / ".ops"
+    if _is_plugin_install_dir(ops_dir) or _is_plugin_install_dir(ops_dir.parent):
+        return None
+    return ops_dir
+
+
 def _emit_merkle_receipt(
     *,
     anchor: Path,
@@ -273,14 +369,16 @@ def _emit_merkle_receipt(
     summary: str,
     exit_code: int,
     cid: str,
+    payload: Mapping[str, Any] | None = None,
 ) -> bool:
     """Append a fast, secret-redacted Merkle provenance receipt (fail-open)."""
     try:
         append_fn = _get_merkle_append_fn()
         if append_fn is None:
             return False
-        ops = _env.resolve_ops_dir(anchor)
-        ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else anchor / ".ops"
+        ops_dir = _resolve_safe_ops_dir(anchor, payload=payload)
+        if ops_dir is None:
+            return False
         ledger_path = ops_dir / "merkle_provenance.jsonl"
         safe_summary = _sanitize_text_safe(summary)[:240]
         append_fn(
@@ -694,18 +792,82 @@ def _is_done_audit_enabled(done_path: Path) -> bool:
     return done_audit is True
 
 
-def _resolve_ops_dir(done_path: Path) -> Path:
-    """Locate nearest `.ops` directory walking up from `done_path.parent` to filesystem root."""
+def _resolve_ops_dir(
+    done_path: Path,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> Path | None:
+    """Locate nearest non-plugin `.ops` directory walking up from `done_path.parent`."""
     try:
         start = done_path.parent.resolve()
     except OSError:
         start = done_path.parent
-    ops = _env.resolve_ops_dir(start)
-    if isinstance(ops, Path):
-        return ops
-    if isinstance(ops, str) and ops.strip():
-        return Path(ops)
-    return Path.cwd() / ".ops"
+    return _resolve_safe_ops_dir(start, payload=payload)
+
+
+def _enqueue_done_audit_recheck(
+    ops_dir: Path,
+    *,
+    done_path: Path,
+    done_data: Mapping[str, Any],
+    audit_result: Mapping[str, Any],
+    source: str = "post_tool_use",
+) -> Path | None:
+    """Append a recheck queue entry and emit stderr warning on done_audit receipt mismatch."""
+    claims_match = audit_result.get("claims_match_receipts")
+    unit_claiming_live = audit_result.get("unit_only_claiming_live") is True
+    if claims_match is not False and not unit_claiming_live:
+        return None
+    if _is_plugin_install_dir(ops_dir) or _is_plugin_install_dir(ops_dir.parent):
+        return None
+
+    raw_missing = audit_result.get("missing_deliverables")
+    if isinstance(raw_missing, (list, tuple)):
+        missing = [str(item) for item in raw_missing if str(item).strip()]
+    elif raw_missing:
+        missing = [str(raw_missing)]
+    else:
+        missing = []
+
+    raw_reasons = audit_result.get("reasons")
+    if isinstance(raw_reasons, (list, tuple)):
+        reasons = [str(item) for item in raw_reasons if str(item).strip()]
+    elif isinstance(raw_reasons, str) and raw_reasons.strip():
+        reasons = [raw_reasons.strip()]
+    else:
+        reasons = []
+        if claims_match is False:
+            reasons.append("claims_match_receipts=False")
+        if unit_claiming_live:
+            reasons.append("unit_only_claiming_live=True")
+
+    queue_path = ops_dir / "rsi" / "done_audit_recheck_queue.jsonl"
+    entry = {
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": source,
+        "file": str(done_path),
+        "conversation_id": str(done_data.get("conversation_id") or "").strip(),
+        "slot": str(done_data.get("slot") or "").strip() or done_path.parent.name,
+        "claims_match_receipts": claims_match,
+        "unit_only_claiming_live": unit_claiming_live,
+        "status": str(audit_result.get("status") or "mismatch").strip(),
+        "missing_deliverables": missing,
+        "reasons": reasons,
+        "action_required": "recheck_receipts",
+    }
+    try:
+        _env.append_jsonl_locked(queue_path, entry)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[DONE_AUDIT_RECHECK] failed to enqueue {queue_path}: {exc}", file=sys.stderr)
+        return None
+
+    print(
+        f"[DONE_AUDIT_RECHECK] slot={entry['slot']} cid={entry['conversation_id'] or 'unknown'} "
+        f"claims_match_receipts={claims_match} unit_only_claiming_live={unit_claiming_live} "
+        f"queued={queue_path}",
+        file=sys.stderr,
+    )
+    return queue_path
 
 
 def _compute_done_sha256(done_path: Path, done_data: dict[str, Any]) -> str:
@@ -808,6 +970,8 @@ def _maybe_audit_done_receipt(
         return None
     repo_root = _find_config_repo_root(done_path)
     ops_dir = _resolve_ops_dir(done_path)
+    if ops_dir is None:
+        return None
     dedup_path = ops_dir / "done_audit_dedup.jsonl"
     dedup_key_tuple = _done_audit_dedup_key(done_path, done_data)
     dedup_key_str = "|".join(dedup_key_tuple)
@@ -912,8 +1076,29 @@ def _maybe_audit_done_receipt(
                     out["jev_status"] = jev_status
                 out["dedup_key"] = dedup_key_str
 
+                needs_recheck = (
+                    out.get("claims_match_receipts") is False
+                    or out.get("unit_only_claiming_live") is True
+                )
+                recheck_ok = True
+                if needs_recheck:
+                    queue_path = _enqueue_done_audit_recheck(
+                        ops_dir,
+                        done_path=done_path,
+                        done_data=done_data,
+                        audit_result=out,
+                        source="post_tool_use",
+                    )
+                    if queue_path is not None:
+                        out["done_audit_recheck_queued"] = True
+                        out["done_audit_recheck_queue_path"] = str(queue_path)
+                    else:
+                        out["done_audit_recheck_queued"] = False
+                        recheck_ok = False
+
                 should_persist = (
-                    canonical not in _NON_COMPLETE_STATUSES
+                    recheck_ok
+                    and canonical not in _NON_COMPLETE_STATUSES
                     and (
                         jev_status == "ok"
                         or (not jev_status and raw_status in _FINAL_STATUSES_NO_JEV)
@@ -1013,6 +1198,7 @@ def _emit_reread_spool_telemetry(
     *,
     cwd: str = "",
     conversation_id: str = "",
+    payload: Mapping[str, Any] | None = None,
 ) -> int:
     """Emit `reread_spool_occurred` JSONL events when tool args reference a spool file."""
     refs = _collect_spool_refs(tool_input)
@@ -1020,9 +1206,10 @@ def _emit_reread_spool_telemetry(
         return 0
     emitted = 0
     try:
-        anchor = Path(cwd) if cwd else Path.cwd()
-        ops = _env.resolve_ops_dir(anchor)
-        ops_dir = ops if isinstance(ops, Path) else Path(ops) if ops else Path.cwd() / ".ops"
+        anchor = Path(cwd) if cwd else None
+        ops_dir = _resolve_safe_ops_dir(anchor, payload=payload)
+        if ops_dir is None:
+            return 0
         ledger_path = ops_dir / "routing_ledger.jsonl"
         now_ts = round(time.time(), 6)
         for spool_sha, spool_path in refs:
@@ -1107,6 +1294,7 @@ def handle_post_tool_use(
         tool_input,
         cwd=cwd,
         conversation_id=conversation_id,
+        payload=payload,
     )
 
     exit_code, is_error, diag_text = _extract_outcome_fields(payload)
@@ -1153,6 +1341,7 @@ def handle_post_tool_use(
                     summary=raw_summary,
                     exit_code=0 if term_status in ("completed", "done") else 1,
                     cid=done_cid,
+                    payload=payload,
                 )
                 if term_status in ("completed", "done") and outcome_kind not in ("failed", "blocked"):
                     _emit_stigmergy_signal(
@@ -1223,6 +1412,7 @@ def handle_post_tool_use(
             summary=edit_summary,
             exit_code=exit_code_int,
             cid=conversation_id,
+            payload=payload,
         )
         if is_error or has_conflict:
             _emit_stigmergy_signal(
@@ -1238,53 +1428,58 @@ def handle_post_tool_use(
         return False
 
     if tool_lower in _SHELL_TOOL_NAMES:
-        anchor = Path(cwd) if cwd else Path.cwd()
+        ws_root = _resolve_workspace_root_from_payload(
+            payload,
+            fallback_path=Path(cwd) if cwd else None,
+        )
         cmd = _extract_command_string(tool_input)
         cmd_scope = _derive_command_scope(cmd) if cmd else f"cmd/{tool_lower}"
         cmd_summary = cmd if cmd else f"{tool_name} exit={exit_code_int}"
         cmd_sha = hashlib.sha256(cmd_summary.encode("utf-8", errors="replace")).hexdigest()
-        _emit_merkle_receipt(
-            anchor=anchor,
-            tool_name=tool_name,
-            target_sha256=cmd_sha,
-            summary=cmd_summary,
-            exit_code=exit_code_int,
-            cid=conversation_id,
-        )
-        if is_error or has_conflict:
-            _emit_stigmergy_signal(
-                anchor=anchor,
-                kind="repel",
-                scope=cmd_scope,
-                summary=f"command failed (exit={exit_code_int}): {cmd_summary}",
-                evidence=diag_text,
-                author_cid=conversation_id,
-                ttl_seconds=1800.0,
-                tags=("conflict",) if has_conflict else ("shell_error",),
+        if ws_root is not None and not _is_plugin_install_dir(ws_root):
+            _emit_merkle_receipt(
+                anchor=ws_root,
+                tool_name=tool_name,
+                target_sha256=cmd_sha,
+                summary=cmd_summary,
+                exit_code=exit_code_int,
+                cid=conversation_id,
+                payload=payload,
             )
-        elif exit_code == 0 or (exit_code is None and not is_error and _PR_CREATE_RE.search(cmd)):
-            if _PR_CREATE_RE.search(cmd):
+            if is_error or has_conflict:
                 _emit_stigmergy_signal(
-                    anchor=anchor,
-                    kind="attract",
-                    scope="git/pr",
-                    summary=f"PR created: {cmd_summary}",
-                    evidence=diag_text,
-                    author_cid=conversation_id,
-                    ttl_seconds=3600.0,
-                    tags=("pr_created",),
-                )
-            elif _TEST_CMD_RE.search(cmd):
-                _emit_stigmergy_signal(
-                    anchor=anchor,
-                    kind="attract",
+                    anchor=ws_root,
+                    kind="repel",
                     scope=cmd_scope,
-                    summary=f"tests green (exit=0): {cmd_summary}",
+                    summary=f"command failed (exit={exit_code_int}): {cmd_summary}",
                     evidence=diag_text,
                     author_cid=conversation_id,
                     ttl_seconds=1800.0,
-                    tags=("tests_green",),
+                    tags=("conflict",) if has_conflict else ("shell_error",),
                 )
+            elif exit_code == 0 or (exit_code is None and not is_error and _PR_CREATE_RE.search(cmd)):
+                if _PR_CREATE_RE.search(cmd):
+                    _emit_stigmergy_signal(
+                        anchor=ws_root,
+                        kind="attract",
+                        scope="git/pr",
+                        summary=f"PR created: {cmd_summary}",
+                        evidence=diag_text,
+                        author_cid=conversation_id,
+                        ttl_seconds=3600.0,
+                        tags=("pr_created",),
+                    )
+                elif _TEST_CMD_RE.search(cmd):
+                    _emit_stigmergy_signal(
+                        anchor=ws_root,
+                        kind="attract",
+                        scope=cmd_scope,
+                        summary=f"tests green (exit=0): {cmd_summary}",
+                        evidence=diag_text,
+                        author_cid=conversation_id,
+                        ttl_seconds=1800.0,
+                        tags=("tests_green",),
+                    )
         _dispatch_optional_tool_output_filter(payload)
 
     return False

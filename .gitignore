@@ -22,15 +22,11 @@ desktop.ini
 .vscode/
 .idea/
 
-# Local Fractalpus / repo runtime state
-.ops/shifts/
-.ops/local/
-.ops/bus_inbox/
-.ops/done_audit_dedup.jsonl
-.ops/observer_expected.jsonl
-.ops/observer_witnessed.jsonl
-.ops/specialization/overlays.jsonl
-.ops/specialization/squads.jsonl
+# Local Fractalpus / repo runtime state (default-deny privacy rail)
+.ops/
+.ops/**
+.codex/
+.codex/**
 *.local.json
 *.env
 .env
@@ -48,7 +44,7 @@ tmp/
 target/
 crates/**/target/
 
-# Media, browser profiles, DevTools port, and Jev/budget runtime state
+# Media, browser profiles, and DevTools port
 *.mp4
 *.webm
 *.gif
@@ -59,16 +55,6 @@ crates/**/target/
 *.webp
 browser-profile/
 DevToolsActivePort
-.ops/jev_receipts.jsonl
-.ops/jev_receipts.*.jsonl
-.ops/jev_receipts.jsonl.lock
-.ops/budget_ledger.db
-.ops/budget_ledger.db-wal
-.ops/budget_ledger.db-shm
-.ops/*.db
-.ops/*.db-wal
-.ops/*.db-shm
-.ops/dogfood/
 
 # Approved tracked assets
 !assets/ghost-in-the-shell-swarm-hands.jpg

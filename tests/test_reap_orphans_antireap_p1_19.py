@@ -1126,6 +1126,7 @@ def test_p1_16_l0_returning_to_running_protects_older_idle_l1_child(
         repo_root=str(repo_root),
         dry_run=False,
         stale_zombie_minutes=30.0,
+        shift_rotation_grace_seconds=0.0,
         include_workspace_sweep=False,
         org_bus_mod=bus,
     )

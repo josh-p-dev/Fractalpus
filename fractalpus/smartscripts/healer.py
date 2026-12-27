@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import difflib
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,8 +27,10 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
     mint_patched_version,
+    refresh_capability_index,
     validate_step_safety,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if TYPE_CHECKING:
     from fractalpus.smartscripts.runtime import SmartScriptRuntime
@@ -36,6 +41,7 @@ __all__ = [
     "HealResult",
     "RepairStrategy",
     "propose_deterministic_repair",
+    "propose_cli_flag_drift_repair",
     "build_hosted_jev_drift_resolver",
     "SelfHealingEngine",
     "main",
@@ -65,7 +71,14 @@ _VALID_DRIFT_KINDS: frozenset[str] = frozenset(
     }
 )
 
-_TIMEOUT_HINTS: tuple[str, ...] = ("timeout", "timed out", "timeoutexpired")
+_TIMEOUT_HINTS: tuple[str, ...] = (
+    "timeout",
+    "timed out",
+    "timeoutexpired",
+    "exit_code 124",
+    "exit code 124",
+    "code 124",
+)
 _TRANSIENT_HINTS: tuple[str, ...] = (
     "connection",
     "temporarily unavailable",
@@ -76,10 +89,32 @@ _TRANSIENT_HINTS: tuple[str, ...] = (
     "try again",
     "econnreset",
     "timeout",
+    "http 429",
+    "http 502",
+    "http 503",
+    "winerror 32",
+    "being used by another process",
 )
 _MAX_TIMEOUT_S = 600.0
+_MIN_ADAPTIVE_TIMEOUT_S = 180.0
 _MAX_RETRY_MAX = 3
 _MIN_RETRY_BACKOFF_S = 0.25
+_UUID_OR_LANE_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\{\{(?:lane_id|conversation_id|cid|shift_id|old_shift_id)\}\})$"
+)
+_UNRECOGNIZED_FLAG_RE = re.compile(
+    r"(?:unrecognized arguments?|unknown (?:option|flag)|no such option):\s*(--[A-Za-z0-9][A-Za-z0-9_-]*)",
+    re.IGNORECASE,
+)
+_HELP_FLAG_RE = re.compile(r"(?:^|[\s,\[])(--[a-zA-Z0-9][a-zA-Z0-9_-]*)")
+_SAFE_HELP_CLIS: frozenset[str] = frozenset({"fractalpus", "git", "gh", "python", "python3", "py"})
+_SUBCOMMAND_FLAG_DRIFT_MAP: dict[tuple[str, str], dict[str, str]] = {
+    ("bus", "send"): {"--cid": "--to"},
+    ("bus", "retire"): {"--cid": "--conversation-id", "--arch": "--archive"},
+    ("bus", "rebind"): {"--from": "--from-parent", "--to": "--to-parent"},
+    ("pr", "merge"): {"--squash-merge": "--squash"},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +242,11 @@ def _health_snapshot(
             return veto, health, active
     if version is not None and active and str(active.get("active_version")) != str(version):
         return "stale_version", health, active
-    return ("degraded" if "degraded" in states else "healthy"), health, active
+    if "degraded" in states or health.get("degraded") or active.get("degraded"):
+        return "degraded", health, active
+    if "cooling" in states:
+        return "cooling", health, active
+    return "healthy", health, active
 
 
 def _health_path(skill_dir: Path) -> Path:
@@ -366,6 +405,193 @@ def _apply_flag_hints_to_params(
     return new_params, applied, diff
 
 
+def _extract_help_flags_for_argv(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+) -> set[str]:
+    """Query ``--help`` for safe known CLIs to discover valid long flags."""
+    if not argv:
+        return set()
+    exe = os.path.basename(str(argv[0]).replace("\\", "/")).lower().removesuffix(".exe")
+    if exe not in _SAFE_HELP_CLIS:
+        return set()
+    prefix: list[str] = [str(argv[0])]
+    idx = 1
+    if exe in {"python", "python3", "py"}:
+        if len(argv) >= 3 and argv[1] == "-m" and argv[2] == "fractalpus":
+            prefix = [str(argv[0]), "-m", "fractalpus"]
+            idx = 3
+        else:
+            return set()
+    while idx < len(argv) and len(prefix) < 6:
+        tok = str(argv[idx])
+        if tok.startswith("-") or _UUID_OR_LANE_RE.match(tok) or "{{" in tok:
+            break
+        prefix.append(tok)
+        idx += 1
+    try:
+        proc = subprocess.run(
+            [*prefix, "--help"],
+            cwd=str(cwd) if cwd is not None and cwd.is_dir() else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=5.0,
+            **windows_silent_subprocess_kwargs(),
+        )
+        help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(_HELP_FLAG_RE.findall(help_text))
+
+
+def _repair_cli_argv_drift(
+    argv: Sequence[str],
+    *,
+    haystack: str = "",
+    repo_root: Path | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Deterministically repair known CLI flag/positional-arg drifts in ``argv``."""
+    new_argv = [str(tok) for tok in argv]
+    applied: list[dict[str, str]] = []
+    if not new_argv:
+        return new_argv, applied
+
+    # 1. Bare positional UUID / lane_id after `bus retire` -> `--conversation-id <id>`
+    for idx, tok in enumerate(new_argv):
+        if tok == "retire" and idx > 0 and new_argv[idx - 1] == "bus":
+            tail_tokens = new_argv[idx + 1 :]
+            has_conv_flag = any(
+                t in ("--conversation-id", "--cid")
+                or t.startswith("--conversation-id=")
+                or t.startswith("--cid=")
+                for t in tail_tokens
+            )
+            if not has_conv_flag:
+                for pos in range(idx + 1, len(new_argv)):
+                    cand = new_argv[pos]
+                    if cand.startswith("-"):
+                        continue
+                    if pos > idx + 1 and new_argv[pos - 1].startswith("-"):
+                        continue
+                    if _UUID_OR_LANE_RE.match(cand):
+                        new_argv.insert(pos, "--conversation-id")
+                        applied.append({"from": cand, "to": f"--conversation-id {cand}"})
+                        break
+            break
+
+    # 2. Subcommand-scoped canonical flag drift replacements (e.g. `bus send --cid` -> `--to`)
+    for (parent_cmd, sub_cmd), mapping in _SUBCOMMAND_FLAG_DRIFT_MAP.items():
+        for idx in range(len(new_argv) - 1):
+            if new_argv[idx] == parent_cmd and new_argv[idx + 1] == sub_cmd:
+                if (parent_cmd, sub_cmd) == ("bus", "send"):
+                    tail_tokens = new_argv[idx + 2 :]
+                    # Preserve legacy `bus send --conversation-id ...` and `--msg ...` invocations.
+                    if any(
+                        t in ("--msg", "--conversation-id")
+                        or t.startswith("--msg=")
+                        or t.startswith("--conversation-id=")
+                        for t in tail_tokens
+                    ):
+                        break
+                rewrote_cid_to_to = False
+                for pos in range(idx + 2, len(new_argv)):
+                    tok = new_argv[pos]
+                    for bad_flag, good_flag in mapping.items():
+                        if tok == bad_flag:
+                            new_argv[pos] = good_flag
+                            applied.append({"from": bad_flag, "to": good_flag})
+                            if (parent_cmd, sub_cmd) == ("bus", "send") and bad_flag == "--cid":
+                                rewrote_cid_to_to = True
+                        elif tok.startswith(f"{bad_flag}="):
+                            new_argv[pos] = f"{good_flag}={tok.split('=', 1)[1]}"
+                            applied.append({"from": bad_flag, "to": good_flag})
+                            if (parent_cmd, sub_cmd) == ("bus", "send") and bad_flag == "--cid":
+                                rewrote_cid_to_to = True
+                if rewrote_cid_to_to:
+                    has_kind = any(
+                        t == "--kind" or t.startswith("--kind=") for t in new_argv[idx + 2 :]
+                    )
+                    if not has_kind:
+                        new_argv.extend(["--kind", "STATUS"])
+                        applied.append({"from": "", "to": "--kind STATUS"})
+                break
+
+    # 3. Validate against known CLI subcommands / `--help` when argparse flags an unrecognized option
+    bad_flags = _UNRECOGNIZED_FLAG_RE.findall(haystack or "")
+    if bad_flags and not applied:
+        valid_subcommands: set[str] = set()
+        if repo_root is not None:
+            cli_path = Path(repo_root) / "fractalpus" / "cli.py"
+            if cli_path.is_file():
+                try:
+                    from fractalpus.smartscripts.breakers import extract_cli_subcommands
+
+                    valid_subcommands = set(extract_cli_subcommands(cli_path))
+                except Exception:
+                    valid_subcommands = set()
+        help_flags = _extract_help_flags_for_argv(new_argv, cwd=repo_root)
+        if help_flags:
+            for bad_flag in bad_flags:
+                matches = difflib.get_close_matches(bad_flag, sorted(help_flags), n=1, cutoff=0.6)
+                if not matches:
+                    continue
+                replacement = matches[0]
+                for pos, tok in enumerate(new_argv):
+                    if tok == bad_flag:
+                        new_argv[pos] = replacement
+                        applied.append({"from": bad_flag, "to": replacement})
+                    elif tok.startswith(f"{bad_flag}="):
+                        new_argv[pos] = f"{replacement}={tok.split('=', 1)[1]}"
+                        applied.append({"from": bad_flag, "to": replacement})
+        elif valid_subcommands:
+            for pos, tok in enumerate(new_argv):
+                if pos > 0 and not tok.startswith("-") and tok not in valid_subcommands:
+                    sub_matches = difflib.get_close_matches(tok, sorted(valid_subcommands), n=1, cutoff=0.75)
+                    if sub_matches and tok in (haystack or ""):
+                        new_argv[pos] = sub_matches[0]
+                        applied.append({"from": tok, "to": sub_matches[0]})
+                        break
+
+    return new_argv, applied
+
+
+def propose_cli_flag_drift_repair(
+    failure_ctx: StepFailureContext,
+    *,
+    repo_root: Path | None = None,
+    strategy_name: str = "deterministic_cli_flag_drift",
+) -> RepairProposal | None:
+    """Repair drifted CLI flags or bare positional UUIDs in shell/callable steps."""
+    patched = copy.deepcopy(failure_ctx.failed_step)
+    if not isinstance(patched.params, dict):
+        return None
+    haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}"
+    argv = patched.params.get("argv")
+    if isinstance(argv, list) and all(isinstance(a, str) for a in argv):
+        repaired_argv, applied = _repair_cli_argv_drift(
+            argv,
+            haystack=haystack,
+            repo_root=repo_root or failure_ctx.jit_root,
+        )
+        if applied and repaired_argv != argv:
+            patched.params["argv"] = repaired_argv
+            return RepairProposal(
+                patched_step=patched,
+                reason=f"Repaired CLI flag/positional drift ({len(applied)} rule(s))",
+                patch_diff={
+                    "params.argv": {"old": argv, "new": repaired_argv},
+                    "cli_drift_repairs": applied,
+                },
+                repair_tokens_used=0,
+                strategy_name=strategy_name,
+            )
+    return None
+
+
 def propose_deterministic_repair(
     failure_ctx: StepFailureContext,
     *,
@@ -375,15 +601,28 @@ def propose_deterministic_repair(
     """Shared deterministic 0-token repair helper for both shell and python_callable steps.
 
     Attempts, in order:
-    1. Apply ``flag_hints`` to ``params['argv']`` or string/list-of-string params.
-    2. Bump ``timeout_s`` on timeout-like errors.
-    3. Bump ``retry_max`` (and ``retry_backoff_s``) on transient-like errors.
+    1. Repair known CLI flag/positional-arg drift (bare UUID -> ``--conversation-id``, ``--cid`` -> ``--to``).
+    2. Apply ``flag_hints`` to ``params['argv']`` or string/list-of-string params.
+    3. Bump ``timeout_s`` on timeout-like errors (including ``exit_code == 124``).
+    4. Bump ``retry_max`` (and ``retry_backoff_s``) on transient-like errors.
     """
     patched = copy.deepcopy(failure_ctx.failed_step)
     changes: dict[str, Any] = {}
     reasons: list[str] = []
     haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}"
     haystack_lower = haystack.lower()
+
+    if isinstance(patched.params, dict) and isinstance(patched.params.get("argv"), list):
+        repaired_argv, cli_applied = _repair_cli_argv_drift(
+            patched.params["argv"],
+            haystack=haystack,
+            repo_root=failure_ctx.jit_root,
+        )
+        if cli_applied and repaired_argv != patched.params["argv"]:
+            changes["params.argv"] = {"old": list(patched.params["argv"]), "new": repaired_argv}
+            changes["cli_drift_repairs"] = cli_applied
+            patched.params["argv"] = repaired_argv
+            reasons.append(f"repaired CLI flag/positional drift ({len(cli_applied)} rule(s))")
 
     if flag_hints and isinstance(patched.params, dict):
         new_params, applied, param_diff = _apply_flag_hints_to_params(
@@ -395,16 +634,16 @@ def propose_deterministic_repair(
             changes["hints"] = applied
             reasons.append(f"repaired drifted flag(s) via flag_hints ({len(applied)} rule(s))")
 
-    if any(hint in haystack_lower for hint in _TIMEOUT_HINTS):
+    if failure_ctx.exit_code == 124 or any(hint in haystack_lower for hint in _TIMEOUT_HINTS):
         old_t = float(patched.timeout_s)
         if old_t < _MAX_TIMEOUT_S:
-            new_t = min(max(old_t * 2.0, old_t + 30.0), _MAX_TIMEOUT_S)
+            new_t = min(max(_MIN_ADAPTIVE_TIMEOUT_S, old_t * 2.0, old_t + 30.0), _MAX_TIMEOUT_S)
             if new_t > old_t:
                 patched.timeout_s = new_t
                 changes["timeout_s"] = {"old": old_t, "new": new_t}
                 reasons.append(f"bumped timeout_s from {old_t} to {new_t}")
 
-    if any(hint in haystack_lower for hint in _TRANSIENT_HINTS):
+    if failure_ctx.exit_code in {124, 137} or any(hint in haystack_lower for hint in _TRANSIENT_HINTS):
         old_r = int(patched.retry_max)
         if old_r < _MAX_RETRY_MAX:
             new_r = min(old_r + 1, _MAX_RETRY_MAX)
@@ -528,12 +767,12 @@ class SelfHealingEngine:
         failure_ctx: StepFailureContext,
     ) -> RepairProposal | None:
         haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}".lower()
-        if not any(hint in haystack for hint in _TIMEOUT_HINTS):
+        if failure_ctx.exit_code != 124 and not any(hint in haystack for hint in _TIMEOUT_HINTS):
             return None
         cur = float(failure_ctx.failed_step.timeout_s)
         if cur >= _MAX_TIMEOUT_S:
             return None
-        new_timeout = min(max(cur * 2.0, cur + 30.0), _MAX_TIMEOUT_S)
+        new_timeout = min(max(_MIN_ADAPTIVE_TIMEOUT_S, cur * 2.0, cur + 30.0), _MAX_TIMEOUT_S)
         patched = copy.deepcopy(failure_ctx.failed_step)
         patched.timeout_s = new_timeout
         return RepairProposal(
@@ -549,7 +788,7 @@ class SelfHealingEngine:
         failure_ctx: StepFailureContext,
     ) -> RepairProposal | None:
         haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}".lower()
-        if not any(hint in haystack for hint in _TRANSIENT_HINTS):
+        if failure_ctx.exit_code not in {124, 137} and not any(hint in haystack for hint in _TRANSIENT_HINTS):
             return None
         cur_retry = int(failure_ctx.failed_step.retry_max)
         if cur_retry >= _MAX_RETRY_MAX:
@@ -963,9 +1202,10 @@ class SelfHealingEngine:
         manifest: SmartScriptManifest,
     ) -> tuple[RepairProposal | None, str]:
         for strategy_fn in (
+            propose_cli_flag_drift_repair,
+            self._propose_deterministic_flag_hint,
             self._propose_deterministic_timeout_bump,
             self._propose_deterministic_retry_bump,
-            self._propose_deterministic_flag_hint,
         ):
             proposal = strategy_fn(failure_ctx)
             if proposal is not None:
@@ -1302,10 +1542,11 @@ class SelfHealingEngine:
         if not any("baseline_tokens" in output for output in step_outputs):
             return HealResult(healed=False, error_message="no_live_steps_executed", tokens_used=total_tokens)
 
-        # Activation replaces active.json, so serialize it with retirement.
+        # Activation replaces active.json, so serialize minting + health reset +
+        # capability index refresh together under `_health_lock`.
         with _health_lock(skill_dir):
             state, _, _ = _health_snapshot(skill_dir, manifest.version)
-            if state not in ("healthy", "degraded"):
+            if state not in ("healthy", "degraded", "cooling"):
                 return HealResult(healed=False, error_message=f"health_{state}", tokens_used=total_tokens)
             new_manifest, new_script_path, new_manifest_path = mint_patched_version(
                 manifest,
@@ -1314,7 +1555,51 @@ class SelfHealingEngine:
                 heal_reason=proposal.reason,
                 heal_patch=proposal.patch_diff,
             )
-        self._reset_health(skill_dir, manifest.skill_id, manifest.version)
+            now_iso = _utc_now_iso()
+            health = _load_health(skill_dir, manifest.skill_id)
+            health.update(
+                {
+                    "skill_id": manifest.skill_id,
+                    "version": int(new_manifest.version),
+                    "health_state": "healthy",
+                    "degraded": False,
+                    "consecutive_failures": 0,
+                    "transient_failures": 0,
+                    "structural_failures": 0,
+                    "cooling_until_utc": "",
+                    "half_open_probe": False,
+                    "last_recovery_utc": now_iso,
+                }
+            )
+            for ver_key in (str(manifest.version), str(new_manifest.version)):
+                existing_entry = health["versions"].get(ver_key)
+                if not isinstance(existing_entry, dict):
+                    existing_entry = {}
+                existing_entry["consecutive_failures"] = 0
+                existing_entry["degraded"] = False
+                existing_entry.setdefault("last_failure_utc", "")
+                existing_entry.setdefault("last_error", "")
+                health["versions"][ver_key] = existing_entry
+            _save_health_atomic(skill_dir, health)
+
+            active_path = skill_dir / "active.json"
+            if active_path.is_file():
+                try:
+                    active_data = json.loads(active_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    active_data = {"skill_id": manifest.skill_id}
+                if not isinstance(active_data, dict):
+                    active_data = {"skill_id": manifest.skill_id}
+                active_data["active_version"] = int(new_manifest.version)
+                active_data["health_state"] = "healthy"
+                active_data["degraded"] = False
+                active_data["consecutive_failures"] = 0
+                _write_json_atomic(active_path, active_data)
+
+            try:
+                refresh_capability_index(runtime.store.store_dir)
+            except Exception:
+                pass
 
         return HealResult(
             healed=True,

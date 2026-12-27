@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.checks_topology import (
     _is_retired_record,
     _normalize_level,
@@ -495,6 +496,7 @@ def _fetch_open_prs_gh(repo: str | None = None, *, timeout: float = 20.0) -> lis
             errors="replace",
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0 or not (proc.stdout or "").strip():
             return []
@@ -541,6 +543,7 @@ def _fetch_failed_log_gh(
             errors="replace",
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return proc.stdout or ""

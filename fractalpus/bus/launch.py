@@ -10,10 +10,16 @@ import os
 import pathlib
 import shlex
 import sys
+import threading
 import uuid
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.bus_cells.conversation_create_cell import (
+    apply_l0_goal_prompt,
+    prepend_preserving_leading_slash_command,
+    preserve_leading_slash_command_across,
+)
 
 __all__ = [
     "_append_push_closeout_mandate",
@@ -40,7 +46,25 @@ _WORKTREE_POOL_META_KEYS = (
     "blood_cache_dir",
     "blood_db_path",
     "env_vars",
+    "reused_pool",
+    "saved_ms",
 )
+_ROUTE_LOCK = threading.Lock()
+
+
+def _route_launch_model(
+    ob: Any, level: str, role: str, *, explicit: str, **kwargs: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    """Capture only the policy produced by this launch, including on role overrides."""
+    from fractalpus.bus_cells import role_routing_cell
+
+    with _ROUTE_LOCK:
+        # The router merges into a module-wide policy. Its full reset would
+        # also erase the persistent CoDel detectors needed across launches.
+        role_routing_cell._LAST_DISPATCH_POLICY.clear()
+        model = ob.route_model_for_role(level, role, explicit=explicit, **kwargs)
+        pinned = bool(explicit) and explicit.lower() != "auto"
+        return model, None if pinned else ob.get_last_dispatch_policy()
 
 
 def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> str:
@@ -263,7 +287,64 @@ def _run_preflight_architect_cones(
         "direct_glob_overlaps": list(report.get("direct_glob_overlaps") or []),
         "cross_lane_symbol_edges_count": len(report.get("cross_lane_symbol_edges") or []),
         "summary": str(report.get("summary") or ""),
+        **{
+            key: report[key]
+            for key in ("lanes_reordered", "lanes_shattered", "collisions_mitigated", "dispatch_blocked")
+            if key in report
+        },
     }
+
+
+def _resolve_launch_wave_id(
+    repo_root: pathlib.Path | None,
+    ops_dir: pathlib.Path | None = None,
+    explicit_wave_id: str | None = None,
+) -> str:
+    """Resolve active wave_id from explicit arg, env, active MISSION.json, or release fallback."""
+    if explicit_wave_id and str(explicit_wave_id).strip():
+        return str(explicit_wave_id).strip()
+    env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
+    if env_wave:
+        return env_wave
+    candidates: list[pathlib.Path] = []
+    if ops_dir is not None:
+        candidates.append(pathlib.Path(ops_dir) / "MISSION.json")
+    if repo_root is not None:
+        candidates.append(pathlib.Path(repo_root) / ".ops" / "MISSION.json")
+    for mission_path in candidates:
+        if not mission_path.is_file():
+            continue
+        try:
+            data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(data, dict)
+            and str(data.get("status") or "").strip().lower() == "active"
+            and data.get("superseded_by") is None
+        ):
+            active_wave = data.get("active_wave")
+            if isinstance(active_wave, dict):
+                for key in ("wave", "wave_id", "id"):
+                    val = str(active_wave.get(key) or "").strip()
+                    if val:
+                        return val
+            for key in ("wave_id", "active_wave_id"):
+                val = str(data.get(key) or "").strip()
+                if val:
+                    return val
+            rev = data.get("revision")
+            if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+                return f"rev{rev}"
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+        if ver:
+            return f"release-v{ver.lstrip('v')}"
+    except Exception:
+        pass
+    return "release-untagged"
 
 
 def _record_launch_capability_events(
@@ -273,35 +354,47 @@ def _record_launch_capability_events(
     execution_id: str,
     provenance: dict[str, Any] | None = None,
     ops_dir: str | pathlib.Path | None = None,
+    effective: bool = False,
+    wave_id: str | None = None,
+    measured_benefit: dict[str, Any] | None = None,
 ) -> bool:
-    """Record invoked + effective capability ledger events (fail-open)."""
+    """Record invoked (and conditionally effective) capability ledger events (fail-open)."""
     if not repo_root:
         return False
     root_path = pathlib.Path(repo_root)
     if not root_path.exists():
         return False
-    has_ops = (root_path / ".ops").is_dir() or (ops_dir is not None and pathlib.Path(ops_dir).is_dir())
+    ops_path = pathlib.Path(ops_dir) if ops_dir is not None else (root_path / ".ops")
+    has_ops = (root_path / ".ops").is_dir() or ops_path.is_dir()
     if not has_ops:
         return False
     try:
         from fractalpus.capability_discovery import record_capability_event
 
+        resolved_wave_id = _resolve_launch_wave_id(root_path, ops_path, wave_id)
+        inv_prov = dict(provenance or {})
+        inv_prov.setdefault("wave_id", resolved_wave_id)
+        inv_prov.setdefault("source", "live_execution")
         inv_rec = record_capability_event(
             root_path,
             stage="invoked",
             capability_id=capability_id,
             execution_id=execution_id,
-            provenance=provenance,
+            provenance=inv_prov,
         )
-        parent_id = inv_rec.get("event_id") if isinstance(inv_rec, dict) else None
-        record_capability_event(
-            root_path,
-            stage="effective",
-            capability_id=capability_id,
-            execution_id=execution_id,
-            parent_event_id=parent_id,
-            provenance=provenance,
-        )
+        if effective:
+            parent_id = inv_rec.get("event_id") if isinstance(inv_rec, dict) else None
+            eff_prov = dict(inv_prov)
+            if isinstance(measured_benefit, dict) and measured_benefit:
+                eff_prov["measured_benefit"] = dict(measured_benefit)
+            record_capability_event(
+                root_path,
+                stage="effective",
+                capability_id=capability_id,
+                execution_id=execution_id,
+                parent_event_id=parent_id,
+                provenance=eff_prov,
+            )
         return True
     except Exception:
         return False
@@ -625,12 +718,26 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     cwd=resolved_cwd,
                 )
 
+            raw_entry_goal = entry.get("goal_directive")
+            if raw_entry_goal is None:
+                if entry.get("goal") is not None:
+                    raw_entry_goal = entry.get("goal")
+                elif entry.get("goal_mode") is True:
+                    raw_entry_goal = True
+            if raw_entry_goal is not None and raw_entry_goal is not False and norm_bus_lvl != "l0":
+                raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+
+            entry.pop("l0_goal_applied", None)
+            entry.pop("l0_goal_line_1", None)
+            entry.pop("l0_goal_source", None)
+
             if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
                 brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
             cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
             if cap_header:
-                brief_text = f"{cap_header}\n\n{brief_text}"
+                brief_text = prepend_preserving_leading_slash_command(cap_header, brief_text)
             _rsi_root = resolved_cwd or pathlib.Path.cwd()
+            _pre_rsi_brief = brief_text
             brief_text = ob._enrich_brief_with_rsi(
                 repo_root=_rsi_root,
                 ops_dir=_rsi_root / ".ops",
@@ -642,6 +749,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 brief_text=brief_text,
                 wave_id=str(snap_manifest.get("wave_id") or "") or None,
             )
+            brief_text = preserve_leading_slash_command_across(_pre_rsi_brief, brief_text)
             _lane_parent_cid = str(
                 entry.get("parent_conversation_id")
                 or entry.get("parent_cid")
@@ -680,10 +788,14 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     entry["worktree_pool"] = pool_meta
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
-            resolved_model = ob.route_model_for_role(
+            _explicit_lane_model = str(entry.get("model") or "").strip()
+            entry.pop("dispatch_policy", None)
+            entry.pop("effective_concurrency_cap", None)
+            resolved_model, dispatch_policy = _route_launch_model(
+                ob,
                 pcp_level,
                 pcp_role,
-                explicit=str(entry.get("model") or ""),
+                explicit=_explicit_lane_model,
                 tags=tags,
                 cwd=resolved_cwd,
                 title=str(entry.get("title") or ""),
@@ -692,8 +804,21 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 slot=slot_name,
                 epic=epic_val,
             )
+            if norm_bus_lvl == "l0":
+                brief_text, _lane_goal_meta = apply_l0_goal_prompt(
+                    brief_text,
+                    level=pcp_level,
+                    allow_l0=True,
+                    cwd=resolved_cwd,
+                    explicit_goal=raw_entry_goal if raw_entry_goal is not False else None,
+                    title=str(entry.get("title") or ""),
+                    configured_l0_model=resolved_model,
+                )
+                if _lane_goal_meta:
+                    entry["l0_goal_applied"] = True
+                    entry["l0_goal_line_1"] = _lane_goal_meta["line_1"]
+                    entry["l0_goal_source"] = _lane_goal_meta["source"]
             entry["model"] = resolved_model
-            dispatch_policy = ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
                 at_info = dispatch_policy.get("auto_transmission")
@@ -708,6 +833,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
+                "goal_key": (entry.get("goal_directive"), entry.get("goal"), entry.get("goal_mode")),
                 "entry": entry,
                 "out_dir": out_dir,
                 "brief_path": brief_path_str,
@@ -772,13 +898,28 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
                 pf = verified_preflight.get(slot_name)
                 live_brief_path = str(live_entry.get("brief_path") or live_entry.get("brief_file") or "").strip()
-                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != live_brief_path:
+                live_goal_key = (
+                    live_entry.get("goal_directive"),
+                    live_entry.get("goal"),
+                    live_entry.get("goal_mode"),
+                )
+                if (
+                    pf is None
+                    or pf["gh_key"] != live_gh_key
+                    or pf["brief_path"] != live_brief_path
+                    or pf.get("goal_key") != live_goal_key
+                ):
                     needs_retry = True
                     break
 
                 # Build fresh entry from latest live_entry merged with validated preflight fields.
                 entry = copy.deepcopy(live_entry)
                 entry.pop("worktree_pool", None)
+                entry.pop("dispatch_policy", None)
+                entry.pop("effective_concurrency_cap", None)
+                entry.pop("l0_goal_applied", None)
+                entry.pop("l0_goal_line_1", None)
+                entry.pop("l0_goal_source", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",
@@ -790,6 +931,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     "dispatch_policy",
                     "effective_concurrency_cap",
                     "worktree_pool",
+                    "l0_goal_applied",
+                    "l0_goal_line_1",
+                    "l0_goal_source",
                 ):
                     if k in pf_entry:
                         entry[k] = copy.deepcopy(pf_entry[k])
@@ -925,22 +1069,70 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     architect_cones_summary = _run_preflight_architect_cones(resolved_cwd, prepared_lanes)
-    _launch_exec_id = f"launch:{spec_path.stem}"
+    _launch_attempt_id = uuid.uuid4().hex[:12]
+    _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
+    _launch_wave_id = str(manifest.get("wave_id") or getattr(args, "wave_id", "") or "").strip() or None
     if architect_cones_summary is not None:
+        direct_overlaps = list(architect_cones_summary.get("direct_glob_overlaps") or [])
+        safe_parallel = bool(architect_cones_summary.get("safe_for_parallel_dispatch", True))
+        reordered = int(architect_cones_summary.get("lanes_reordered", 0) or 0)
+        shattered = int(architect_cones_summary.get("lanes_shattered", 0) or 0)
+        mitigated = int(architect_cones_summary.get("collisions_mitigated", 0) or 0)
+        blocked_dispatch = bool(architect_cones_summary.get("dispatch_blocked", False))
+        cones_effective = reordered > 0 or shattered > 0 or mitigated > 0 or blocked_dispatch
+        cones_benefit: dict[str, Any] | None = None
+        if cones_effective:
+            cones_benefit = {
+                "collisions_prevented": max(
+                    mitigated,
+                    reordered + shattered,
+                    1 if blocked_dispatch else 0,
+                ),
+                "lanes_reordered": reordered,
+                "lanes_shattered": shattered,
+            }
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="architect_cones",
             execution_id=f"{_launch_exec_id}:architect_cones",
-            provenance={"lanes_analyzed": architect_cones_summary.get("lanes_analyzed")},
+            provenance={
+                "lanes_analyzed": architect_cones_summary.get("lanes_analyzed"),
+                "direct_glob_overlaps": direct_overlaps,
+                "cross_lane_symbol_edges_count": architect_cones_summary.get("cross_lane_symbol_edges_count", 0),
+                "safe_for_parallel_dispatch": safe_parallel,
+            },
             ops_dir=budget_ops_dir,
+            effective=cones_effective,
+            wave_id=_launch_wave_id,
+            measured_benefit=cones_benefit,
         )
-    if any(isinstance(lane.get("entry", {}).get("worktree_pool"), dict) for lane in prepared_lanes):
+    pool_entries = [
+        lane.get("entry", {}).get("worktree_pool")
+        for lane in prepared_lanes
+        if isinstance(lane.get("entry", {}).get("worktree_pool"), dict)
+    ]
+    if pool_entries:
+        reused_count = sum(1 for p in pool_entries if bool(p.get("reused_pool", False)))
+        total_saved_ms = sum(
+            float(p.get("saved_ms") or 0.0)
+            for p in pool_entries
+            if bool(p.get("reused_pool", False)) and float(p.get("saved_ms") or 0.0) > 0.0
+        )
+        pool_effective = reused_count > 0 and total_saved_ms > 0.0
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="worktree_pool",
             execution_id=f"{_launch_exec_id}:worktree_pool",
-            provenance={"lanes_with_pool": sum(1 for lane in prepared_lanes if isinstance(lane.get("entry", {}).get("worktree_pool"), dict))},
+            provenance={
+                "lanes_with_pool": len(pool_entries),
+                "reused_pool": reused_count > 0,
+                "reused_lanes": reused_count,
+                "saved_ms": round(total_saved_ms, 3),
+            },
             ops_dir=budget_ops_dir,
+            effective=pool_effective,
+            wave_id=_launch_wave_id,
+            measured_benefit={"saved_ms": round(total_saved_ms, 3)} if pool_effective else None,
         )
     prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
         prepared_lanes,
@@ -1256,8 +1448,27 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 tags=lane["tags"],
                 dispatch_policy=entry.get("dispatch_policy"),
             )
-            if isinstance(rdr, dict) and rdr.get("receipt_id"):
-                card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+            if isinstance(rdr, dict):
+                if rdr.get("receipt_id"):
+                    card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+                rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
+                if rdr_gear and rdr_gear != "unknown":
+                    card_extra["active_gear"] = rdr_gear
+            dp_lane = entry.get("dispatch_policy")
+            if isinstance(dp_lane, dict):
+                tb_info = dp_lane.get("thompson_bandit")
+                if isinstance(tb_info, dict):
+                    ctx_key = str(tb_info.get("context_key") or "").strip()
+                    parts = ctx_key.split("|") if ctx_key else []
+                    if len(parts) == 4:
+                        if parts[2]:
+                            card_extra.setdefault("complexity_bucket", parts[2])
+                        if parts[3]:
+                            card_extra.setdefault("repo_stack", parts[3])
+                    if tb_info.get("complexity_bucket"):
+                        card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+                    if tb_info.get("repo_stack"):
+                        card_extra["repo_stack"] = str(tb_info["repo_stack"])
             if entry.get("sniper"):
                 card_extra["sniper"] = True
                 if entry.get("sniper_files"):
@@ -1449,11 +1660,15 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     if args.allow_l0_model and norm_bus_lvl != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
 
+    raw_goal_arg = getattr(args, "goal", None)
+    if raw_goal_arg is not None and raw_goal_arg is not False and norm_bus_lvl != "l0":
+        raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+
     if bool(getattr(args, "auto_role_layer", False)):
         brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
     cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
     if cap_header:
-        brief_text = f"{cap_header}\n\n{brief_text}"
+        brief_text = prepend_preserving_leading_slash_command(cap_header, brief_text)
     scar_block = ob.format_scars_for_launch(
         resolved_cwd or pathlib.Path.cwd(),
         owned_globs=owned_globs,
@@ -1473,7 +1688,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         scope_id=str(getattr(args, "slot", "") or ""),
     )
     if _capsule_inj:
-        brief_text = f"{_capsule_inj}\n\n{brief_text}"
+        brief_text = prepend_preserving_leading_slash_command(_capsule_inj, brief_text)
+    _pre_rsi_brief = brief_text
     brief_text = ob._enrich_brief_with_rsi(
         repo_root=_rsi_root,
         ops_dir=_rsi_root / ".ops",
@@ -1485,6 +1701,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         brief_text=brief_text,
         wave_id=str(getattr(args, "wave_id", "") or "") or None,
     )
+    brief_text = preserve_leading_slash_command_across(_pre_rsi_brief, brief_text)
     _one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
         pool_brief = _format_lane_pool_brief_section(lane_pool_plan) + "\n" + _worker_setup(lane_pool_plan)
@@ -1502,10 +1719,12 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
-    resolved_model = ob.route_model_for_role(
+    _explicit_one_model = str(args.model or "").strip()
+    resolved_model, launch_dispatch_policy = _route_launch_model(
+        ob,
         pcp_level,
         pcp_role,
-        explicit=args.model,
+        explicit=_explicit_one_model,
         tags=tags,
         cwd=resolved_cwd,
         title=str(getattr(args, "title", "") or ""),
@@ -1514,7 +1733,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    launch_dispatch_policy = ob.get_last_dispatch_policy()
+    l0_goal_meta: dict[str, Any] | None = None
+    if norm_bus_lvl == "l0":
+        brief_text, l0_goal_meta = apply_l0_goal_prompt(
+            brief_text,
+            level=pcp_level,
+            allow_l0=True,
+            cwd=resolved_cwd,
+            explicit_goal=raw_goal_arg if raw_goal_arg is not False else None,
+            title=str(getattr(args, "title", "") or ""),
+            configured_l0_model=resolved_model,
+        )
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(
@@ -1591,12 +1820,23 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        reused_pool = bool(lane_pool_plan.get("reused_pool", False))
+        saved_ms = float(lane_pool_plan.get("saved_ms") or 0.0)
+        pool_effective = reused_pool and saved_ms > 0.0
+        _launch_one_wave = str(getattr(args, "wave_id", "") or "").strip() or None
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="worktree_pool",
-            execution_id=f"launch-one:{args.slot}",
-            provenance={"selected_volume": lane_pool_plan.get("selected_volume", "")},
+            execution_id=f"launch-one:{args.slot}:{uuid.uuid4().hex[:12]}",
+            provenance={
+                "selected_volume": lane_pool_plan.get("selected_volume", ""),
+                "reused_pool": reused_pool,
+                "saved_ms": round(saved_ms, 3),
+            },
             ops_dir=budget_ops_dir,
+            effective=pool_effective,
+            wave_id=_launch_one_wave,
+            measured_benefit={"saved_ms": round(saved_ms, 3)} if pool_effective else None,
         )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
@@ -1727,6 +1967,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         rec["parent_issue"] = parent_issue_val
     if is_no_gh:
         rec["no_gh_issue"] = True
+    if l0_goal_meta:
+        rec["goal_mode"] = True
+        rec["l0_goal_line_1"] = l0_goal_meta["line_1"]
     if reg_path is not None:
         ob._commit_reservation_record_locked(
             reg_path,
@@ -1848,12 +2091,33 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         tags=tags,
         dispatch_policy=launch_dispatch_policy,
     )
-    if isinstance(rdr, dict) and rdr.get("receipt_id"):
-        card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+    if isinstance(rdr, dict):
+        if rdr.get("receipt_id"):
+            card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+        rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
+        if rdr_gear and rdr_gear != "unknown":
+            card_extra["active_gear"] = rdr_gear
+    if isinstance(launch_dispatch_policy, dict):
+        tb_info = launch_dispatch_policy.get("thompson_bandit")
+        if isinstance(tb_info, dict):
+            ctx_key = str(tb_info.get("context_key") or "").strip()
+            parts = ctx_key.split("|") if ctx_key else []
+            if len(parts) == 4:
+                if parts[2]:
+                    card_extra.setdefault("complexity_bucket", parts[2])
+                if parts[3]:
+                    card_extra.setdefault("repo_stack", parts[3])
+            if tb_info.get("complexity_bucket"):
+                card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+            if tb_info.get("repo_stack"):
+                card_extra["repo_stack"] = str(tb_info["repo_stack"])
     if is_sniper:
         card_extra["sniper"] = True
         if sniper_files:
             card_extra["sniper_files"] = list(sniper_files)
+    if l0_goal_meta:
+        card_extra["goal_mode"] = True
+        card_extra["l0_goal_line_1"] = l0_goal_meta["line_1"]
     ob._patch_written_shift_cards(written_cards, card_extra)
 
     rec["pcp_level"] = pcp_level
@@ -1988,7 +2252,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
     p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
-    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow configured L0 model (e.g. gemini-4-carbon-high) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--goal", nargs="?", const=True, default=None, help="For L0 only: invoke real `/goal` on line 1 of CreateConversation prompt (optional directive string; also auto-activated from active .ops/MISSION.json)")
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")

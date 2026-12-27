@@ -702,8 +702,9 @@ def test_cmd_launch_runs_architect_cones_and_records_capability_ledger(
     rc = org_bus.main()
     captured = capsys.readouterr()
     assert rc == 0
-    assert len(cones_calls) == 1
-    assert len(cones_calls[0]["lanes"]) == 2
+    preflight_calls = [c for c in cones_calls if c.get("max_depth") == 3]
+    assert len(preflight_calls) == 1
+    assert len(preflight_calls[0]["lanes"]) == 2
 
     # Last JSON line on stdout is summary_payload
     json_lines = [ln for ln in captured.out.splitlines() if ln.strip().startswith("{")]
@@ -715,15 +716,18 @@ def test_cmd_launch_runs_architect_cones_and_records_capability_ledger(
     assert summary["architect_cones"]["cross_lane_symbol_edges_count"] == 1
     assert summary["architect_cones"]["overall_risk_band"] == "low"
 
-    # Both architect_cones and worktree_pool emit invoked + effective events
+    # Under Rev-57 honest accounting, no-op architect_cones (zero mitigations) and
+    # cold worktree_pool (zero reused pool lanes) emit invoked without fabricating effective.
     events = _read_capability_ledger(repo)
     stages_by_cap: dict[str, set[str]] = {}
     for ev in events:
         cap_id = str(ev.get("capability_id") or "")
         stage = str(ev.get("stage") or "")
         stages_by_cap.setdefault(cap_id, set()).add(stage)
-    assert {"invoked", "effective"}.issubset(stages_by_cap.get("architect_cones", set()))
-    assert {"invoked", "effective"}.issubset(stages_by_cap.get("worktree_pool", set()))
+    assert "invoked" in stages_by_cap.get("architect_cones", set())
+    assert "effective" not in stages_by_cap.get("architect_cones", set())
+    assert "invoked" in stages_by_cap.get("worktree_pool", set())
+    assert "effective" not in stages_by_cap.get("worktree_pool", set())
 
 
 # ---------------------------------------------------------------------------

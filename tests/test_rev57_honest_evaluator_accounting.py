@@ -2208,8 +2208,7 @@ def test_role_override_never_inherits_previous_lane_policy(
     patches: list[dict[str, Any]] = []
     stub._patch_written_shift_cards = lambda written, extra: patches.append(extra)
     monkeypatch.setattr(role_routing_cell, "get_org_bus", lambda: stub)
-    monkeypatch.setattr(role_routing_cell, "_LAST_DISPATCH_POLICY", {})
-    monkeypatch.setattr(role_routing_cell, "_evaluate_pareto_bandit_telemetry", lambda **kw: None)
+    role_routing_cell.reset_dispatch_policy_state()
     monkeypatch.setattr(role_routing_cell.config_loader, "load_config", lambda *a, **kw: {
         "models": {"role_overrides": {"skeptic": model}},
     })

@@ -345,8 +345,11 @@ def test_live_transmission_receipt_warm_and_cold_compat(tmp_path: Path, monkeypa
             "id": "jev-call-99",
             "model": "jev-1.16.0",
             "answers": {
-                "gear": {"value": "cruise", "confidence": 0.91},
-                "rationale": {"value": "standard edit"},
+                "gear": {
+                    "value": "cruise",
+                    "confidence": 0.91,
+                    "rationale": "standard edit",
+                },
             },
         }
     )

@@ -108,10 +108,8 @@ _BINARY_EXTENSIONS: frozenset[str] = frozenset({
     ".wav",
 })
 
-# Directories excluded only in the non-git directory-walk fallback.
+# In the fallback, only protected artifacts are included below these directories.
 _FALLBACK_EXCLUDE_DIRS: frozenset[str] = frozenset({
-    ".git",
-    ".ops",
     "__pycache__",
     ".pytest_cache",
     "dist",
@@ -500,27 +498,22 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
         except (OSError, subprocess.SubprocessError):
             pass
 
-    walk_exclude_dirs = _FALLBACK_EXCLUDE_DIRS - {".ops"}
+    excluded_dirs = _FALLBACK_EXCLUDE_DIRS | _EXCLUDED_REPO_DIRS
     discovered: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
+        # Any subtree can contain a protected basename. Prune only Git internals,
+        # then filter ordinary files before opening or even statting them.
+        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
         base = Path(dirpath)
-        rel_base = "" if base == repo_root else base.relative_to(repo_root).as_posix()
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            if d == ".git":
+        rel_base = base.relative_to(repo_root)
+        protected_only = any(
+            part in excluded_dirs or part.endswith(".egg-info") for part in rel_base.parts
+        )
+        for name in filenames:
+            rel = (rel_base / name).as_posix()
+            if protected_only and not _is_hard_privacy_rail_path(rel):
                 continue
-            rel_child = f"{rel_base}/{d}" if rel_base else d
-            in_privacy_rail = _is_hard_privacy_rail_path(f"{rel_child}/_")
-            if not in_privacy_rail and (d in walk_exclude_dirs or d.endswith(".egg-info")):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-        for name in sorted(filenames):
-            file_path = base / name
-            if not file_path.is_file():
-                continue
-            rel = file_path.relative_to(repo_root).as_posix()
-            if not _is_excluded_repo_path(rel) or _is_hard_privacy_rail_path(rel):
+            if (base / name).is_file():
                 discovered.append(rel)
     return sorted(set(discovered))
 
@@ -1792,18 +1785,19 @@ def check_media_privacy_gate(
     norm_files = sorted({p.replace("\\", "/") for p in raw_files})
     findings: list[dict[str, Any]] = []
 
-    # 1. Raw capture filenames and Hard Privacy Rail paths are ALWAYS enforced (self & downstream).
+    # 1. Protected paths are always violations. Keep the existing filename
+    # diagnostic when both rules apply, without double-counting the file.
     for norm_path in norm_files:
-        if _is_capture_fixture_exempt(norm_path):
-            continue
-        if _has_forbidden_capture_name(norm_path):
+        protected = _is_hard_privacy_rail_path(norm_path)
+        capture = _has_forbidden_capture_name(norm_path) and not _is_capture_fixture_exempt(norm_path)
+        if capture:
             findings.append(_privacy_media_finding(
                 "forbidden_capture_filename",
                 norm_path,
                 f"Forbidden raw capture filename '{norm_path}' outside tests/fixtures/** or tests/test_*.py.",
                 match=norm_path,
             ))
-        elif _is_hard_privacy_rail_path(norm_path):
+        elif protected:
             findings.append(_privacy_media_finding(
                 "forbidden_privacy_rail_artifact",
                 norm_path,

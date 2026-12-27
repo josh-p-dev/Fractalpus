@@ -9,6 +9,7 @@ import os
 import pathlib
 import sys
 
+from fractalpus.storage_io import atomic_write_bytes
 from fractalpus.supervisor.common import (
     TERMINAL_SHIFT_STATUSES,
     _atomic_write_json,
@@ -416,6 +417,34 @@ def _discover_card_paths_for_cid(
     return found
 
 
+def _resolve_retirement_paths(
+    manifest_path: str,
+    *,
+    repo_root: str,
+    shifts_dir: str,
+    manifest: dict[str, Any] | None = None,
+) -> tuple[str, pathlib.Path | None]:
+    """Anchor relative shifts and the canonical index to the nearest manifest owner."""
+    meta = _safe_dict(manifest)
+    root = str(repo_root or meta.get("repo_root") or "").strip()
+    shifts = str(shifts_dir or meta.get("shifts_dir") or "").strip()
+    if (not root or not shifts) and str(manifest_path or "").strip():
+        mp = pathlib.Path(manifest_path).resolve()
+        if mp.is_file():
+            disk = _read_json_dict_quiet(mp) or {}
+            root = root or str(disk.get("repo_root") or "").strip()
+            shifts = shifts or str(disk.get("shifts_dir") or "").strip()
+        if not root:
+            # Stop at the first boundary even when it has no card for this CID.
+            for parent in mp.parents:
+                ops = parent / ".ops"
+                if (parent / ".git").exists() or (ops / "fractalpus.json").is_file() or (ops / "shifts").is_dir():
+                    root = str(parent)
+                    break
+    base = pathlib.Path(root) if root else None
+    return root, _resolve_path_against(shifts, base) if shifts else None
+
+
 def _stamp_retired_shift_cards(
     cid: str,
     *,
@@ -437,20 +466,8 @@ def _stamp_retired_shift_cards(
         return []
     ts = now_utc or _utc_now_iso()
     write_json = atomic_write_json_fn or _atomic_write_json
-    raw_sdir = str(shifts_dir or "").strip()
-    raw_repo = str(repo_root or "").strip()
-    if (not raw_repo or not raw_sdir) and str(manifest_path or "").strip():
-        mp_meta = pathlib.Path(str(manifest_path)).resolve()
-        if mp_meta.is_file():
-            loaded_meta = _read_json_dict_quiet(mp_meta)
-            if isinstance(loaded_meta, dict):
-                if not raw_repo:
-                    raw_repo = str(loaded_meta.get("repo_root") or "").strip()
-                if not raw_sdir:
-                    raw_sdir = str(loaded_meta.get("shifts_dir") or "").strip()
-    ws_hint: pathlib.Path | None = pathlib.Path(raw_repo) if raw_repo else None
-    resolved_sdir_path: pathlib.Path | None = (
-        _resolve_path_against(raw_sdir, ws_hint) if raw_sdir else None
+    raw_repo, resolved_sdir_path = _resolve_retirement_paths(
+        manifest_path, repo_root=repo_root, shifts_dir=shifts_dir
     )
     effective_sdir = str(resolved_sdir_path) if resolved_sdir_path is not None else ""
 
@@ -469,16 +486,7 @@ def _stamp_retired_shift_cards(
     if resolved_sdir_path is not None:
         direct_candidates.append(resolved_sdir_path / f"{clean_cid}.json")
     if raw_repo:
-        direct_candidates.append(_resolve_path_against(".ops/shifts", ws_hint) / f"{clean_cid}.json")
-    elif not raw_sdir and str(manifest_path or "").strip():
-        mp = pathlib.Path(str(manifest_path)).resolve()
-        for parent in mp.parents:
-            ops_shifts_cand = parent / ".ops" / "shifts" / f"{clean_cid}.json"
-            if ops_shifts_cand.is_file():
-                direct_candidates.append(ops_shifts_cand)
-                break
-            if (parent / ".git").exists() or (parent / ".ops" / "fractalpus.json").is_file():
-                break
+        direct_candidates.append(pathlib.Path(raw_repo) / ".ops" / "shifts" / f"{clean_cid}.json")
     for cand in direct_candidates:
         try:
             resolved = cand.resolve()
@@ -495,6 +503,15 @@ def _stamp_retired_shift_cards(
             continue
         seen_keys.add(key)
         card_pairs.append((resolved, card))
+
+    # A stale index link can point into a sibling or parent worktree. Only the
+    # configured shifts directory may live outside the manifest's repository.
+    if raw_repo and resolved_sdir_path is not None and manifest_path:
+        owner = pathlib.Path(raw_repo).resolve()
+        card_pairs = [
+            (path, card) for path, card in card_pairs
+            if path.is_relative_to(owner) or path.is_relative_to(resolved_sdir_path)
+        ]
 
     updated_paths: list[str] = []
     for cp, card in card_pairs:
@@ -1005,6 +1022,27 @@ def _refresh_rotated_entry_from_live_cards(
         target.pop("pcp_card_indices", None)
 
 
+def _linked_card_has_parent(
+    card: dict[str, Any], cid: str, parent: str, index_path: pathlib.Path,
+) -> bool:
+    """Discover interrupted rebinds even if the index already has the new parent."""
+    pending = [card]
+    seen = {_norm_dedup_path_key(index_path)}
+    while pending:
+        for path, _ in _collect_deduped_card_paths(pending.pop(), cid, None):
+            key = _norm_dedup_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            linked = _read_json_dict_quiet(path)
+            if linked is None or _card_cid(linked) not in ("", cid):
+                continue
+            if _card_parent_cid(linked) == parent:
+                return True
+            pending.append(linked)
+    return False
+
+
 def rebind_children(
     *,
     manifest_path: str | pathlib.Path = "",
@@ -1026,6 +1064,7 @@ def rebind_children(
     normalize_bus_level_fn: Callable[..., str] | None = None,
     resolve_project_id_fn: Callable[..., str] | None = None,
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
+    staged_card_paths: dict[pathlib.Path, pathlib.Path] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Atomically rebind active child conversations and shift cards to a new parent CID."""
     rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
@@ -1106,13 +1145,20 @@ def rebind_children(
                     card = _read_json_dict_quiet(cp)
                     if card is None:
                         continue
-                    if _card_parent_cid(card) != clean_from_parent:
-                        continue
                     card_cid = _card_cid(card) or cp.stem.strip()
                     if not card_cid or card_cid in seen_cids:
                         continue
+                    parent = _card_parent_cid(card)
+                    if parent != clean_from_parent and not (
+                        parent == clean_new_parent
+                        and _linked_card_has_parent(card, card_cid, clean_from_parent, cp)
+                    ):
+                        continue
                     seen_cids.add(card_cid)
-                    targets.append(_build_manifest_entry_from_card(card, card_cid, cp))
+                    index_path = staged_card_paths.get(cp, cp) if staged_card_paths else cp
+                    target = _build_manifest_entry_from_card(card, card_cid, index_path)
+                    target["parent_conversation_id"] = clean_from_parent
+                    targets.append(target)
         if slot_filter:
             targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
             if not targets:
@@ -1145,6 +1191,7 @@ def rebind_children(
     excluded_set = {str(x).strip() for x in (exclude_cids or []) if str(x).strip()}
     predecessor_index = _build_predecessor_to_successor_index(all_shifts_dirs)
     manifest_drop_ids: set[int] = set()
+    missing_successor_entries: list[dict[str, Any]] = []
 
     # Phase 1: Resolve all target entries and group by resolved CID so live/direct entries
     # take precedence over rotated/stale duplicates and duplicate identities are consolidated.
@@ -1221,6 +1268,10 @@ def rebind_children(
                 or _card_parent_cid(entry)
                 or old_manifest_parent
             )
+            if rotated_from_cid and not expected_old_parent:
+                predecessor = _read_shift_index_card(rotated_from_cid, all_shifts_dirs)
+                if _card_cid(predecessor) == rotated_from_cid:
+                    expected_old_parent = _card_parent_cid(predecessor)
 
             card_candidates: list[tuple[pathlib.Path, bool]] = []
             seen_card_keys: set[str] = set()
@@ -1230,6 +1281,8 @@ def rebind_children(
                     resolved_p = raw_p.resolve()
                 except OSError:
                     resolved_p = raw_p
+                if staged_card_paths:
+                    resolved_p = staged_card_paths.get(resolved_p, resolved_p)
                 key = _norm_dedup_path_key(resolved_p)
                 if key not in seen_card_keys:
                     seen_card_keys.add(key)
@@ -1255,6 +1308,9 @@ def rebind_children(
                     entry_warnings.append(f"Unreadable or non-object shift card for {e_slot or cid}: {cp}")
                     continue
                 card_cid = _card_cid(card)
+                if rotated_from_cid and not card_cid:
+                    # A shared output path alone does not identify its current owner.
+                    continue
                 if card_cid and card_cid != cid:
                     if card_cid in superseded_cids:
                         # Superseded Shift 1 index card after following successor chain to live Shift 2.
@@ -1304,9 +1360,12 @@ def rebind_children(
 
             if not card_skip_reason and rotated_from_cid and not card_records:
                 card_skip_reason = "missing_successor"
+                missing_successor_entries.append(entry)
                 entry_warnings.append(
                     f"Skipping rotated successor {cid!r} for {e_slot or raw_cid}: no verified live shift card found."
                 )
+            if not card_skip_reason and rotated_from_cid and not expected_old_parent:
+                card_skip_reason = "unknown_predecessor_parent"
 
             if card_skip_reason:
                 if first_skip_rec is None:
@@ -1336,6 +1395,7 @@ def rebind_children(
                 "rotated_from_cid": rotated_from_cid,
                 "superseded_cids": superseded_cids,
                 "card_records": card_records,
+                "expected_old_parent": expected_old_parent,
                 "entry_warnings": entry_warnings,
             }
             break
@@ -1392,7 +1452,7 @@ def rebind_children(
                     surv_entry[k] = val
 
         entry_old_parent = _card_parent_cid(entry)
-        entry_effective_old = entry_old_parent or old_manifest_parent or clean_from_parent
+        entry_effective_old = chosen_outcome["expected_old_parent"]
         entry_needs_update = (
             (
                 entry_old_parent != clean_new_parent
@@ -1452,8 +1512,7 @@ def rebind_children(
 
         # Persist shift card updates FIRST; commit manifest mutation and notification only
         # when all card writes for this entry succeed so partial failures stay retryable.
-        updated_cards: list[str] = []
-        entry_card_write_failed = False
+        written: list[tuple[pathlib.Path, bytes, dict[str, Any]]] = []
         for cp, card in cards_to_update:
             updated_card = dict(card)
             card_old_parent = _card_parent_cid(updated_card)
@@ -1465,14 +1524,25 @@ def rebind_children(
             updated_card["rebind_utc"] = now_utc
             updated_card["updated_utc"] = now_utc
             try:
+                original = cp.read_bytes()
+                if json.loads(original.decode("utf-8-sig")) != card:
+                    raise OSError("shift card changed during rebind")
                 write_json(cp, updated_card)
-                updated_cards.append(str(cp))
+                written.append((cp, original, updated_card))
             except Exception as exc:
-                entry_card_write_failed = True
                 had_card_write_error = True
                 warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
+                for path, before, after in reversed(written):
+                    try:
+                        with _card_file_lock(path):
+                            if _read_json_dict_quiet(path) != after:
+                                raise OSError("shift card changed after rebind")
+                            atomic_write_bytes(path, before)
+                    except Exception as rollback_exc:
+                        warnings.append(f"Failed to restore shift card {path}: {rollback_exc}")
+                break
 
-        if entry_card_write_failed:
+        if len(written) != len(cards_to_update):
             continue
 
         if entry_needs_update:
@@ -1509,7 +1579,7 @@ def rebind_children(
         rec = {
             "slot": e_slot,
             "conversation_id": cid,
-            "cards_updated": updated_cards,
+            "cards_updated": [str(path) for path, _, _ in written],
             "notified": False,
         }
         if rotated_from_cid:
@@ -1533,14 +1603,20 @@ def rebind_children(
             )
             if should_update_top:
                 if old_manifest_parent:
+                    for skipped_entry in missing_successor_entries:
+                        if not _card_parent_cid(skipped_entry):
+                            skipped_entry["parent_conversation_id"] = old_manifest_parent
                     manifest["previous_parent_conversation_id"] = old_manifest_parent
                 manifest["parent_conversation_id"] = clean_new_parent
+                if "parent_cid" in manifest:
+                    manifest["parent_cid"] = clean_new_parent
                 manifest["rebind_utc"] = now_utc
                 manifest_dirty = True
             if manifest_dirty:
                 write_json(mp, manifest)
 
-        if out_mp is not None:
+        # A failed target must not replace its retry manifest with an empty export.
+        if out_mp is not None and (not had_card_write_error or (surviving_entries and out_mp != mp)):
             proj_id = str(manifest.get("project_id") or "").strip()
             if not proj_id:
                 for se in surviving_entries:

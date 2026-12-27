@@ -416,6 +416,48 @@ def test_rebind_skips_rotated_shift2_when_shift2_is_retired(tmp_path: Path) -> N
     ), res["skipped"]
 
 
+@pytest.mark.parametrize("via_tree", [False, True])
+def test_retire_manifest_custom_shifts_infers_nearest_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_tree: bool,
+) -> None:
+    outer = tmp_path / "outer"
+    owner = outer / "nested"
+    manifest = owner / "manifests" / "m.json"
+    manifest.parent.mkdir(parents=True)
+    (outer / ".git").mkdir()
+    (owner / ".git").write_text("gitdir: worktree", encoding="utf-8")
+    custom = owner / "custom"
+    manifest.write_text(
+        json.dumps({"shifts_dir": "custom" if via_tree else str(custom)}), encoding="utf-8"
+    )
+    cid = "child"
+    expected = [custom, owner / ".ops" / "shifts"]
+    unrelated = [outer / "custom", outer / ".ops" / "shifts"]
+    for directory in expected + unrelated:
+        directory.mkdir(parents=True)
+        payload = {"conversation_id": cid, "active": True}
+        if directory == custom:
+            payload["pcp_card_indices"] = [str(unrelated[1] / f"{cid}.json")]
+        (directory / f"{cid}.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+    monkeypatch.chdir(outer)
+    if via_tree:
+        result = sup_lifecycle.retire_conversation_tree(
+            cid, manifest_path=str(manifest), recursive=False, call_cs_fn=lambda *_: {}
+        )
+        updated = result["cards_updated"]
+    else:
+        updated = sup_cards._stamp_retired_shift_cards(
+            cid, archived=True, manifest_path=str(manifest)
+        )
+    assert {Path(p) for p in updated} == {d / f"{cid}.json" for d in expected}
+    for directory in expected + unrelated:
+        card = json.loads((directory / f"{cid}.json").read_text(encoding="utf-8"))
+        assert card["active"] is (directory in unrelated)
+        assert card.get("retired", False) is (directory in expected)
+
+
 def test_stamp_retired_shift_cards_guarantees_canonical_and_repo_ops_cards(
     tmp_path: Path,
 ) -> None:
@@ -990,6 +1032,27 @@ def test_relative_shifts_dir_retire_isolated_to_repo_root_not_cwd(
     assert json.loads(cwd_card.read_text(encoding="utf-8"))["active"] is True
 
 
+@pytest.mark.parametrize("downstream", [True, False])
+def test_public_hygiene_fixture_exemption_only_applies_to_generic_captures(
+    tmp_path: Path,
+    downstream: bool,
+) -> None:
+    protected = {
+        "tests/fixtures/.ops/captures/frame.png",
+        "tests/fixtures/frame.cul-capture.png",
+        "tests/fixtures/DevToolsActivePort",
+        "tests/fixtures/browser-profile/Cookies",
+    }
+    findings = check_public_hygiene.check_media_privacy_gate(
+        tmp_path,
+        [*protected, "tests/fixtures/sample_screenshot.txt", "tests/test_screen_capture.py"],
+        downstream=downstream,
+    )
+    assert {(f["rule"], f["path"]) for f in findings} == {
+        ("forbidden_privacy_rail_artifact", path) for path in protected
+    }
+
+
 def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifacts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1003,8 +1066,13 @@ def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifac
         ".ops/DevToolsActivePort",
         ".ops/browser-profile/Cookies",
         ".ops/browser-profile/dist/cache.dat",
+        "dist/DevToolsActivePort",
+        "build/nested/.ops/captures/frame.png",
+        ".venv/lib/package.egg-info/frame.cul-capture.png",
+        "node_modules/widget/browser-profile-1/Cookies",
     )
-    for rel in protected_paths:
+    excluded_paths = ("dist/ordinary.txt", ".git/DevToolsActivePort", "sub/.git/browser-profile/Cookies")
+    for rel in (*protected_paths, *excluded_paths):
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"private-artifact")
@@ -1020,6 +1088,7 @@ def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifac
 
     discovered = set(check_public_hygiene._discover_repo_files(repo))
     assert set(protected_paths).issubset(discovered), discovered
+    assert discovered.isdisjoint(excluded_paths)
     assert ".ops/CURRENT.md" not in discovered
 
     report = check_public_hygiene.scan_repo(repo)
@@ -1106,6 +1175,179 @@ def test_rebind_failed_card_write_defers_manifest_and_notify_and_retries_cleanly
     assert notified_retry == [cid]
     assert json.loads(card_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-new"
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-new"
+
+
+def test_bus_rebind_durable_failure_precedes_manifest_and_notification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.bus import rebind as bus_rebind
+
+    shifts = tmp_path / "shifts"
+    shifts.mkdir()
+    cid = "11111111-1111-4111-8111-111111111111"
+    old = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    new = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    index = shifts / f"{cid}.json"
+    linked = tmp_path / "pcp_card.json"
+    manifest = tmp_path / "manifest.json"
+    exported = tmp_path / "out_manifest.json"
+    entry = {"conversation_id": cid, "output_dir": str(tmp_path)}
+    card = {**entry, "parent_conversation_id": old, "pcp_card_indices": [str(index)]}
+    index.write_text(json.dumps(card), encoding="utf-8")
+    linked.write_text(json.dumps(card, indent=4), encoding="utf-8-sig")
+    manifest.write_text(json.dumps({"parent_conversation_id": old, "conversations": [entry]}), encoding="utf-8")
+    before = {p: p.read_bytes() for p in (index, linked, manifest)}
+    events: list[str] = []
+    ob = bus_rebind.resolve_org_bus()
+    real_write = ob._atomic_write_json
+    fail = True
+
+    def write(path: Path, payload: Any) -> None:
+        events.append(path.name)
+        if path == index and fail:
+            raise OSError("durable index unavailable")
+        real_write(path, payload)
+
+    def notify(target: str, _msg: str) -> dict[str, Any]:
+        events.append(target)
+        return {"sent": True, "transport": "test"}
+
+    class _OrgBusProxy:
+        _atomic_write_json = staticmethod(write)
+        send_conversation_message = staticmethod(notify)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(ob, name)
+
+    monkeypatch.setattr(bus_rebind, "resolve_org_bus", _OrgBusProxy)
+    args = dict(manifest_path=manifest, out_manifest_path=exported, shifts_dir=str(shifts), new_parent_cid=new)
+    result, rc = bus_rebind.rebind_children(**args)
+    assert rc == 1 and result["rebound"] == []
+    assert events == [linked.name, index.name]
+    assert not exported.exists() and not result["out_manifest_written"]
+    assert {p: p.read_bytes() for p in before} == before
+
+    events.clear()
+    fail = False
+    result, rc = bus_rebind.rebind_children(**args)
+    assert rc == 0, result
+    assert events == [linked.name, index.name, manifest.name, exported.name, cid]
+    assert [Path(p) for p in result["rebound"][0]["cards_updated"]] == [linked, index]
+    assert all(json.loads(p.read_bytes())["parent_conversation_id"] == new for p in before)
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_manifestless_rebind_partial_write_is_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_fails: bool,
+) -> None:
+    shifts = tmp_path / "shifts"
+    shifts.mkdir()
+    index = shifts / "child.json"
+    linked = tmp_path / "pcp_card.json"
+    card = {"cid": "child", "parent_cid": "old", "output_dir": str(tmp_path)}
+    index.write_text(json.dumps(card, indent=4), encoding="utf-8-sig")
+    linked.write_text(json.dumps(card), encoding="utf-8")
+    original = index.read_bytes()
+    events: list[str] = []
+
+    def write(path: Path, payload: Any) -> None:
+        events.append(path.name)
+        if path == linked:
+            raise OSError("linked card unavailable")
+        sup_cards._atomic_write_json(path, payload)
+
+    def unavailable(_path: Path, _content: bytes) -> None:
+        raise OSError("rollback unavailable")
+
+    if rollback_fails:
+        monkeypatch.setattr(sup_cards, "atomic_write_bytes", unavailable)
+    args = dict(
+        shifts_dir=str(shifts), from_parent_cid="old", new_parent_cid="new",
+        send_msg_fn=lambda cid, _msg: events.append(cid) or {"sent": True},
+    )
+    result, rc = sup_cards.rebind_children(**args, atomic_write_json_fn=write)
+    assert rc == 1 and result["rebound"] == []
+    assert events == [index.name, linked.name]
+    assert json.loads(linked.read_bytes()) == card
+    if rollback_fails:
+        assert json.loads(index.read_bytes())["parent_cid"] == "new"
+        assert any("rollback unavailable" in warning for warning in result["warnings"])
+    else:
+        assert index.read_bytes() == original
+
+    events.clear()
+    result, rc = sup_cards.rebind_children(**args)
+    assert rc == 0 and result["discovered_count"] == 1
+    assert events == ["child"]
+    assert all(json.loads(p.read_bytes())["parent_cid"] == "new" for p in (index, linked))
+    result, rc = sup_cards.rebind_children(**args)
+    assert rc == 0 and result["discovered_count"] == 0 and events == ["child"]
+
+
+def test_missing_successor_requires_identity_and_preserves_inherited_parent(tmp_path: Path) -> None:
+    shifts = tmp_path / "shifts"
+    shifts.mkdir()
+    manifest = tmp_path / "manifest.json"
+    entry = {"conversation_id": "A", "output_dir": str(tmp_path)}
+    manifest.write_text(json.dumps({"parent_cid": "old", "conversations": [entry]}), encoding="utf-8")
+    retired = {**entry, "parent_cid": "old", "retired": True, "successor_cid": "B"}
+    (shifts / "A.json").write_text(json.dumps(retired), encoding="utf-8")
+    shared = tmp_path / "pcp_card.json"
+    shared.write_bytes(b'{"parent_cid":"old"}')
+    notified: list[str] = []
+    args = dict(
+        manifest_path=manifest, shifts_dir=str(shifts), from_parent_cid="old", new_parent_cid="new",
+        send_msg_fn=lambda cid, _msg: notified.append(cid) or {"sent": True},
+    )
+    result, rc = sup_cards.rebind_children(**args)
+    assert rc == 0 and not result["rebound"] and not notified
+    assert result["skipped"][0]["reason"] == "missing_successor"
+    saved = json.loads(manifest.read_bytes())
+    assert saved["parent_conversation_id"] == saved["parent_cid"] == "new"
+    assert saved["conversations"] == [{**entry, "parent_conversation_id": "old"}]
+    assert shared.read_bytes() == b'{"parent_cid":"old"}'
+
+    successor = shifts / "B.json"
+    successor.write_bytes(b'{"cid":"B","parent_cid":"old"}')
+    result, rc = sup_cards.rebind_children(**args)
+    assert rc == 0 and result["discovered_count"] == 1 and notified == ["B"]
+    assert json.loads(manifest.read_bytes())["conversations"][0]["conversation_id"] == "B"
+    assert json.loads(successor.read_bytes())["parent_cid"] == "new"
+    assert shared.read_bytes() == b'{"parent_cid":"old"}'
+
+
+@pytest.mark.parametrize(("predecessor_parent", "successor_parent", "skip_reason"), [
+    ("old", "third", "already_adopted"),
+    ("", "third", "unknown_predecessor_parent"),
+    ("old", "old", ""),
+])
+def test_rotated_ownership_without_manifest_parent(
+    tmp_path: Path, predecessor_parent: str, successor_parent: str, skip_reason: str,
+) -> None:
+    shifts = tmp_path / "shifts"
+    shifts.mkdir()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(b'{"conversations":[{"conversation_id":"A"}]}')
+    retired = {"cid": "A", "parent_cid": predecessor_parent, "retired": True, "successor_cid": "B"}
+    (shifts / "A.json").write_text(json.dumps(retired), encoding="utf-8")
+    successor = shifts / "B.json"
+    successor.write_text(json.dumps({"cid": "B", "parent_cid": successor_parent}), encoding="utf-8")
+    before = successor.read_bytes()
+    notified: list[str] = []
+    result, rc = sup_cards.rebind_children(
+        manifest_path=manifest, shifts_dir=str(shifts), new_parent_cid="new",
+        send_msg_fn=lambda cid, _msg: notified.append(cid) or {"sent": True},
+    )
+    assert rc == 0, result
+    saved = json.loads(manifest.read_bytes())["conversations"][0]
+    if skip_reason:
+        assert result["skipped"][0]["reason"] == skip_reason
+        assert saved["conversation_id"] == "A" and successor.read_bytes() == before
+        assert not result["rebound"] and not notified
+    else:
+        assert saved["conversation_id"] == "B" and notified == ["B"]
+        assert saved["previous_parent_conversation_id"] == "old"
+        assert json.loads(successor.read_bytes())["parent_cid"] == "new"
 
 
 def test_bus_rebind_wrapper_never_persists_temp_staging_paths_in_manifests(

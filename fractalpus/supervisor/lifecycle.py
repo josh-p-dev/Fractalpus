@@ -52,6 +52,7 @@ from fractalpus.supervisor.cards import (
     _discover_card_paths_for_cid,
     _norm_dedup_path_key,
     _resolve_all_shifts_dirs_for_manifest,
+    _resolve_retirement_paths,
     _resolve_shifts_dir_for_manifest,
     _stamp_retired_shift_cards,
 )
@@ -712,31 +713,11 @@ def retire_conversation_tree(
 ) -> dict[str, Any]:
     """Retire `root_cid` (unpin + archive by default) and optionally its descendant subtree."""
     ts = now_utc or _utc_now_iso()
-    effective_repo_root = str(repo_root or "").strip()
-    if not effective_repo_root and isinstance(manifest, dict):
-        effective_repo_root = str(manifest.get("repo_root") or "").strip()
-    if not effective_repo_root and str(manifest_path or "").strip():
-        mp_meta = pathlib.Path(str(manifest_path)).resolve()
-        if mp_meta.is_file():
-            loaded_meta = _read_json_dict_quiet(mp_meta)
-            if isinstance(loaded_meta, dict):
-                effective_repo_root = str(loaded_meta.get("repo_root") or "").strip()
+    effective_repo_root, resolved_explicit_sdir = _resolve_retirement_paths(
+        manifest_path, repo_root=repo_root, shifts_dir=shifts_dir, manifest=manifest
+    )
     repo_root_hint: pathlib.Path | None = (
         pathlib.Path(effective_repo_root) if effective_repo_root else None
-    )
-    raw_effective_shifts_dir = str(shifts_dir or "").strip()
-    if not raw_effective_shifts_dir and isinstance(manifest, dict):
-        raw_effective_shifts_dir = str(manifest.get("shifts_dir") or "").strip()
-    if not raw_effective_shifts_dir and str(manifest_path or "").strip():
-        mp_meta = pathlib.Path(str(manifest_path)).resolve()
-        if mp_meta.is_file():
-            loaded_meta = _read_json_dict_quiet(mp_meta)
-            if isinstance(loaded_meta, dict):
-                raw_effective_shifts_dir = str(loaded_meta.get("shifts_dir") or "").strip()
-    resolved_explicit_sdir: pathlib.Path | None = (
-        _resolve_path_against(raw_effective_shifts_dir, repo_root_hint)
-        if raw_effective_shifts_dir
-        else None
     )
     effective_shifts_dir = (
         str(resolved_explicit_sdir) if resolved_explicit_sdir is not None else ""
@@ -1738,10 +1719,8 @@ def _run_closeout_worktree_gc_dry_run(repo_root: str | pathlib.Path | None) -> d
     if os.environ.get("FRACTALPUS_DISABLE_AUTO_WT_GC", "").strip() == "1":
         return {"skipped": True, "reason": "FRACTALPUS_DISABLE_AUTO_WT_GC=1", "dry_run": True}
     try:
-        try:
-            from fractalpus.worktree_ops import gc_worktrees
-        except ImportError:
-            gc_worktrees = _load_fractalpus_module("worktree_ops").gc_worktrees
+        from fractalpus.worktree_ops import gc_worktrees
+
         raw = gc_worktrees(repo_root=repo_root, dry_run=True, apply=False)
         if not isinstance(raw, Mapping):
             return {

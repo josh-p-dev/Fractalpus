@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from statistics import median
 from types import SimpleNamespace
 from typing import Any
 
@@ -465,6 +466,66 @@ def test_canonical_prefix_does_not_exempt_chain(
 def test_line_count_with_architecture_intent(smartscript_ws: Path, command: str) -> None:
     decision = evaluate_shell_command(command, ws_root=smartscript_ws)
     assert (decision.action, decision.rule_id) == ("deny", "fractalpus-architect-scan")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "len(list(p.open()))",
+        "sum(1 for _ in p.open())",
+        "sum(1 for row in open(p, encoding='utf-8'))",
+        "len(p.read_text(encoding='utf-8').splitlines())",
+        "len(p.open().readlines())",
+        r"p.read_text().count('\n')",
+    ],
+)
+def test_recursive_python_line_counts(smartscript_ws: Path, expression: str) -> None:
+    command = (
+        'python -c "from pathlib import Path; '
+        f"print([{expression} for p in Path('.').rglob('*.py')])\""
+    )
+    decision = evaluate_shell_command(command, ws_root=smartscript_ws, write_ledger=False)
+    assert (decision.action, decision.rule_id) == ("deny", "fractalpus-architect-scan")
+
+
+def test_recursive_readlines_on_file_handle(smartscript_ws: Path) -> None:
+    command = (
+        'python -c "from pathlib import Path\n'
+        "for p in Path('.').rglob('*.py'):\n"
+        '    with p.open() as f: print(len(f.readlines()))"'
+    )
+    decision = evaluate_shell_command(command, ws_root=smartscript_ws, write_ledger=False)
+    assert (decision.action, decision.rule_id) == ("deny", "fractalpus-architect-scan")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "sum(1 for p in Path('.').rglob('*.md') if 'TODO' in p.read_text())",
+        "sum(1 for p in Path('.').rglob('*.py') if 'TODO' in p.read_text().splitlines())",
+        "sum(len(p.read_text()) for p in Path('.').rglob('*.py'))",
+        "sum(1 for p in Path('.').rglob('*.py') for char in p.open().read())",
+        "[(len(p.name), p.read_text().splitlines()) for p in Path('.').rglob('*.py')]",
+    ],
+)
+def test_recursive_search_is_not_a_line_count(smartscript_ws: Path, expression: str) -> None:
+    command = f'python -c "from pathlib import Path; print({expression})"'
+    decision = evaluate_shell_command(command, ws_root=smartscript_ws, write_ledger=False)
+    assert (decision.action, decision.matched) == ("allow", False)
+
+
+def test_recursive_text_transform_latency() -> None:
+    command = (
+        'python -c "from pathlib import Path; '
+        "print([len(p.read_text().strip().replace(' ','')) for p in Path('.').rglob('*.py')])\""
+    )
+    # Keep filesystem latency out of the matcher budget and tolerate scheduler jitter.
+    samples = []
+    for _ in range(7):
+        decision = evaluate_shell_command(command, mode="enforce", env={}, write_ledger=False)
+        assert (decision.action, decision.reason) == ("allow", "no rule matched")
+        samples.append(decision.latency_ms)
+    assert median(samples) < 2.0, samples
 
 
 # ---------------------------------------------------------------------------

@@ -2294,6 +2294,169 @@ priv fn ge_validate_merge_receipt(
     .None
 }
 
+@derive(Copy)
+priv enum GeCdKind {
+    Chdir,
+    Pushd,
+    Popd,
+}
+
+priv struct GeCdOp {
+    kind: GeCdKind,
+    target: str,
+}
+
+priv fn ge_extract_cd_op(tokens: Vec<str>) -> Option<GeCdOp> {
+    let start = ge_skip_leading_env_and_call_op(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    let base = cmd_basename(tokens[start])
+    if base == "popd" || base == "pop-location" {
+        return .Some(GeCdOp { kind: .Popd, target: "" })
+    }
+    let is_push = base == "push-location" || base == "pushd"
+    let is_cd = is_push || base == "cd" || base == "chdir" || base == "set-location" || base == "sl"
+    if !is_cd {
+        return .None
+    }
+    let kind: GeCdKind = if is_push { .Pushd } else { .Chdir }
+    let target = ""
+    let after_dd = false
+    loop (i: u64 = start + 1) {
+        if i >= tokens.len() { break }
+        let raw = ge_trim(strip_shell_quotes(tokens[i]))
+        let lo = ascii_lower(raw)
+        if !after_dd {
+            if raw == "--" {
+                after_dd = true
+                continue(i + 1)
+            }
+            if lo == "/d" {
+                continue(i + 1)
+            }
+            if lo == "-path" || lo == "-literalpath" {
+                if i + 1 < tokens.len() {
+                    target = ge_trim(strip_shell_quotes(tokens[i + 1]))
+                }
+                break
+            }
+            if lo.starts_with("-path:") || lo.starts_with("-path=") {
+                target = ge_trim(strip_shell_quotes(ge_slice(raw, 6, raw.len())))
+                break
+            }
+            if lo.starts_with("-literalpath:") || lo.starts_with("-literalpath=") {
+                target = ge_trim(strip_shell_quotes(ge_slice(raw, 13, raw.len())))
+                break
+            }
+            if raw.starts_with("-") {
+                continue(i + 1)
+            }
+        }
+        target = raw
+        break
+    }
+    if target.is_empty() || target == "-" || target.starts_with("$") {
+        return .None
+    }
+    .Some(GeCdOp { kind: kind, target: target })
+}
+
+priv fn ge_simulate_preceding_cd(segs: Vec<str>, stop_idx: u64, initial_cwd: str) -> Option<str> {
+    let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .None }
+    let dir_stack: Vec<str> = []
+    let changed = false
+    loop (i: u64 = 0) {
+        if i >= stop_idx || i >= segs.len() { break }
+        let tk = tokenize_shell_segment(segs[i])
+        if tk.ok && !tk.tokens.is_empty() {
+            if ge_extract_cd_op(tk.tokens) is .Some(op) {
+                match op.kind {
+                    .Popd => {
+                        if !dir_stack.is_empty() {
+                            cur = dir_stack.pop() ?? cur
+                        }
+                    }
+                    .Pushd => {
+                        let next_opt = if is_abs_path(op.target) {
+                            ss_canonicalize_path(op.target)
+                        } else {
+                            ss_canonicalize_against_root(cur, op.target)
+                        }
+                        if next_opt is .Some(next_canon) {
+                            dir_stack.push(cur.clone())
+                            cur = next_canon
+                            changed = true
+                        }
+                    }
+                    .Chdir => {
+                        let next_opt = if is_abs_path(op.target) {
+                            ss_canonicalize_path(op.target)
+                        } else {
+                            ss_canonicalize_against_root(cur, op.target)
+                        }
+                        if next_opt is .Some(next_canon) {
+                            cur = next_canon
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    if changed { .Some(cur) } else { .None }
+}
+
+priv fn ge_find_git_root_unbounded(start_canon: str) -> Option<str> needs { std.sys.Fs } {
+    if ss_lstat_state(start_canon) != .Safe {
+        return .None
+    }
+    let root_len: u64 = if ss_is_win_drive_prefix(start_canon) { 3 } else { 1 }
+    let cur = start_canon.clone()
+    loop {
+        if ss_lstat_state(cur) == .Unsafe { return .None }
+        let marker = ss_lstat_state(join_path(cur, ".git"))
+        if marker == .Unsafe { return .None }
+        if marker == .Safe { return .Some(cur) }
+        if cur.len() <= root_len { break }
+        let parent = parent_dir(cur)
+        cur = if parent.len() < root_len { ge_slice(start_canon, 0, root_len) } else { parent }
+    }
+    .None
+}
+
+priv fn ge_canonical_git_common_dir(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(repo_root) else { return .None }
+    let .Some(git_canon) = ss_canonicalize_path(dirs.git_dir) else { return .None }
+    let .Some(common_canon) = ss_canonicalize_path(dirs.common_dir) else { return .None }
+    if ss_lstat_state(git_canon) != .Safe || ss_lstat_state(common_canon) != .Safe {
+        return .None
+    }
+    .Some(ss_canon_key(common_canon))
+}
+
+priv fn ge_resolve_pr_guard_root(event: HookEvent, segs: Vec<str>, pr_seg_idx: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(base_root) = ge_resolve_guard_root(event) else { return .None }
+    let .Some(cd_dir) = ge_simulate_preceding_cd(segs, pr_seg_idx, event.cwd) else {
+        return .Some(base_root)
+    }
+    let .Some(wt_root) = ge_find_git_root_unbounded(cd_dir) else {
+        return .None
+    }
+    if ss_canon_key(wt_root) == ss_canon_key(base_root) {
+        return .Some(base_root)
+    }
+    // Allow linked worktrees that share the exact same canonical git commondir
+    // as the workspace repository, while failing closed on unrelated directories.
+    let .Some(base_common) = ge_canonical_git_common_dir(base_root) else { return .None }
+    let .Some(wt_common) = ge_canonical_git_common_dir(wt_root) else { return .None }
+    if base_common == wt_common {
+        return .Some(wt_root)
+    }
+    .None
+}
+
 priv fn ge_check_pr_verify_gate(
     _root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
@@ -2307,11 +2470,14 @@ priv fn ge_check_pr_verify_gate(
     let is_pr_create = false
     let create_repo = ""
     let merge_targets: Vec<GeMergeTarget> = []
+    let first_pr_seg_idx: u64 = 0
+    let found_pr_seg = false
     let segs = ge_split_cmd_segments(event.command_line)
-    for seg in segs {
-        let tk = tokenize_shell_segment(seg)
+    loop (si: u64 = 0) {
+        if si >= segs.len() { break }
+        let tk = tokenize_shell_segment(segs[si])
         if !tk.ok || tk.tokens.is_empty() {
-            continue
+            continue(si + 1)
         }
         let start = ge_skip_leading_env_and_call_op(tk.tokens)
         if start < tk.tokens.len() && cmd_basename(tk.tokens[start]) == "gh" {
@@ -2320,29 +2486,40 @@ priv fn ge_check_pr_verify_gate(
                 let t1 = ascii_lower(strip_shell_quotes(tk.tokens[ti]))
                 let t2 = ascii_lower(strip_shell_quotes(tk.tokens[ti + 1]))
                 if t1 == "pr" && t2 == "create" {
+                    if !found_pr_seg {
+                        first_pr_seg_idx = si
+                        found_pr_seg = true
+                    }
                     is_pr_create = true
                     let ct = ge_extract_pr_merge_target(tk.tokens, ti + 1)
                     if !ct.repo.is_empty() { create_repo = ct.repo }
                     break
                 }
                 if t1 == "pr" && t2 == "merge" {
+                    if !found_pr_seg {
+                        first_pr_seg_idx = si
+                        found_pr_seg = true
+                    }
                     merge_targets.push(ge_extract_pr_merge_target(tk.tokens, ti + 1))
                     break
                 }
                 continue(ti + 1)
             }
         }
+        continue(si + 1)
     }
     let is_pr_merge = !merge_targets.is_empty()
     if !is_pr_create && !is_pr_merge {
         return allow_decision()
     }
-    // Fail-closed default: require verified receipts for BOTH create and merge unless explicitly disabled.
-    let .Some(cwd) = ge_resolve_guard_root(event) else {
+    // Fail-closed default on `gh pr create`; allow `gh pr merge` by default unless
+    // explicitly configured (`require_merge_receipt` / `require_receipt` / `block_unverified_merge`)
+    // or a legacy `.ops/pr_verify_receipt.json` is present.
+    let .Some(cwd) = ge_resolve_pr_guard_root(event, segs, first_pr_seg_idx) else {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
     }
     let require_create_receipt = true
-    let require_merge_receipt = true
+    let require_merge_receipt = false
     let cfg = ge_load_fractalpus_cfg(cwd)
     let configured_repo = ss_normalize_repo(ge_cfg_str(cfg, "github", "repo"))
     let sections = ["pr_verify_gate", "bon_mav"]

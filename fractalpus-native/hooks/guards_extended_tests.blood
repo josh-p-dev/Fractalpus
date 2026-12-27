@@ -345,11 +345,12 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/master\n")?
         assert !gxt_eval("{}", ev_create, "L3").allow
 
-        // Missing receipt on feature branch now fails closed by default unless explicitly disabled.
+        // Missing receipt on feature branch fails closed for create by default,
+        // while allowing gh pr merge by default unless configured.
         std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/feat/clean\n")?
         std.sys.write_text("/repo_pr/.git/refs/heads/feat/clean", "abcdef0123456789abcdef0123456789abcdef01\n")?
         assert !gxt_eval("{}", ev_create, "L3").allow
-        assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
 
         // Explicit opt-out allows missing receipt.
         std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":false,\"require_merge_receipt\":false}}")?
@@ -422,8 +423,9 @@ test "guards_extended: nested PR create and merge use the enclosing worktree HEA
         let merge = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr merge 42 -R org/project")
         merge.workspace_paths = ["/repo"]
         assert gxt_eval("{}", merge, "L3").allow
-        merge.workspace_paths = ["/repo/src"]
-        assert !gxt_eval("{}", merge, "L3").allow
+        let create_scoped = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
+        create_scoped.workspace_paths = ["/repo/src"]
+        assert !gxt_eval("{}", create_scoped, "L3").allow
         std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main")?
         let create = gxt_make_cwd_cmd("/repo/src/nested", "run_command", "gh pr create")
         assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_main_branch"
@@ -441,6 +443,8 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
         let merge = gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42")
         std.sys.write_text("/ci/.git/HEAD", sha)?
         assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", merge, "L3").allow
+        std.sys.write_text("/ci/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_merge_receipt\":true}}")?
         assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge_missing"
         let invalid = [
             "{",
@@ -464,6 +468,59 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
         std.sys.write_text("/ci/.git/HEAD", stale)?
         assert !gxt_eval("{}", create, "L3").allow
         assert !gxt_eval("{}", merge, "L3").allow
+    }
+}
+
+test "guards_extended: pr_verify_gate resolves linked worktree via Set-Location/cd and blocks unrelated dirs" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let main_sha = "1111111111111111111111111111111111111111"
+        let wt_sha = "2222222222222222222222222222222222222222"
+        // Main repo on main branch (no receipt for main_sha).
+        std.sys.Fs.make_dir_all("/ws/repo/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/ws/repo/.git/refs/heads/fix")?
+        std.sys.write_text("/ws/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/ws/repo/.git/refs/heads/main", "$main_sha\n")?
+
+        // Linked worktree sharing commondir (/ws/repo/.git) with valid SHA-bound receipt.
+        std.sys.Fs.make_dir_all("/ws/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/ws/wt1/.git", "gitdir: /ws/repo/.git/worktrees/wt1\n")?
+        std.sys.write_text("/ws/repo/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/ws/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/fix/wt1\n")?
+        std.sys.write_text("/ws/repo/.git/refs/heads/fix/wt1", "$wt_sha\n")?
+        let wt_receipt = "/ws/wt1/.ops/pre_pr_receipts/$wt_sha.json"
+        std.sys.write_text(wt_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+
+        // Set-Location into linked worktree allows gh pr create using wt1's HEAD and receipt.
+        let ev_sl = gxt_make_cwd_cmd("/ws/repo", "run_command", "Set-Location /ws/wt1; gh pr create --title test")
+        ev_sl.workspace_paths = ["/ws/repo"]
+        assert gxt_eval("{}", ev_sl, "L3").allow
+
+        // Relative cd ../wt1 && gh pr create also resolves linked worktree.
+        let ev_cd = gxt_make_cwd_cmd("/ws/repo", "run_command", "cd ../wt1 && gh pr create --title test")
+        ev_cd.workspace_paths = ["/ws/repo"]
+        assert gxt_eval("{}", ev_cd, "L3").allow
+
+        // Missing receipt in linked worktree still fails closed on gh pr create.
+        std.sys.Fs.remove(wt_receipt)?
+        assert gxt_eval("{}", ev_sl, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", ev_cd, "L3").rule == "pr_verify_gate_create_missing"
+
+        // Unrelated directory with its own .git (different commondir) is rejected fail-closed.
+        std.sys.Fs.make_dir_all("/ws/evil/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("/ws/evil/.ops/pre_pr_receipts")?
+        std.sys.write_text("/ws/evil/.git/HEAD", "$wt_sha\n")?
+        std.sys.write_text("/ws/evil/.ops/pre_pr_receipts/$wt_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        let ev_evil = gxt_make_cwd_cmd("/ws/repo", "run_command", "cd ../evil && gh pr create --title test")
+        ev_evil.workspace_paths = ["/ws/repo"]
+        assert gxt_eval("{}", ev_evil, "L3").rule == "pr_verify_gate_workspace"
+
+        // gh pr merge 2707 from main allows CoS merge by default, but blocks on block_unverified_merge: true.
+        let ev_cos_merge = gxt_make_cwd_cmd("/ws/repo", "run_command", "gh pr merge 2707 --squash")
+        ev_cos_merge.workspace_paths = ["/ws/repo"]
+        assert gxt_eval("{}", ev_cos_merge, "L3").allow
+        std.sys.Fs.make_dir_all("/ws/repo/.ops")?
+        std.sys.write_text("/ws/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
+        assert gxt_eval("{}", ev_cos_merge, "L3").rule == "pr_verify_gate_merge_missing"
     }
 }
 

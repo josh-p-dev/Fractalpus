@@ -1255,16 +1255,16 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
     rows.append(
         (
             "**`v5.0.0`**",
-            '"Pure Blood"',
+            '"Sovereign Yin-Yang Native-First"',
             _v500_state(),
-            "100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.",
+            "Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.",
         )
     )
     if needs_current_row and ver_tuple > (5, 0, 0):
         rows.append(current_row)
     rows.append(
         (
-            "**`v4.x / Future`**",
+            "**`v5.x / Future`**",
             "Downstream-Validated Unlocks & Consent-Gated Federation",
             "Planned",
             "Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.",
@@ -1294,8 +1294,8 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         '    V390["v3.9.0: The Awakened and Exorcised Organism"]',
         f'    V398["v3.9.5-v3.9.8: Anti-Brick Shield, {blood_crate_count} Blood Crates and Living MCP"]',
         '    V400["v4.0.0: FOOM - Full Octopus Online Moment"]',
-        '    V500["v5.0.0: Pure Blood - 100% Zero-Python Static Binary"]',
-        '    VFUT["v4.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]',
+        '    V500["v5.0.0: Sovereign Yin-Yang Native-First"]',
+        '    VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]',
         "",
         "    V340 --> V350",
         "    V350 --> V360",
@@ -1311,7 +1311,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "## Active Strategic Epics & Offline Provenance",
         "",
         f"- **`v4.0.0` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
-        f"- **`v5.0.0` — \"Pure Blood\" ({_v500_state().replace('**', '')}):** 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.",
+        f"- **`v5.0.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.",
         f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
@@ -1532,12 +1532,12 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         ),
         (
             (5, 0, 0),
-            '- **`v5.0.0` — "Pure Blood" (In Flight)**: 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.',
+            '- **`v5.0.0` — "Sovereign Yin-Yang Native-First"**: Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.',
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
     emitted_planned.append(
-        "- **`v4.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation."
+        "- **`v5.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation."
     )
     lines.extend(emitted_planned)
     lines.extend([
@@ -1613,7 +1613,7 @@ def _render_readme_highlights(facts: dict[str, Any]) -> str:
         "",
         "| Pillar | Verified Runtime Capability |",
         "| :--- | :--- |",
-        f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |",
+        f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with `-NativeOnly` installers, `<5ms` native hooks, Sovereign Yin-Yang C-ABI/JSON Portal, and fail-closed Python fallback (`v5.0.0` Sovereign Yin-Yang Native-First). |",
         "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |",
         "| **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |",
         "| **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |",

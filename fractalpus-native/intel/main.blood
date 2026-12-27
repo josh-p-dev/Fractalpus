@@ -30,23 +30,23 @@ priv fn flag_value(args: [str], flag: str) -> Option<str> needs {} {
     .None
 }
 
-priv fn parse_u64_default(raw: Option<str>, fallback: u64) -> u64 needs {} {
+priv fn parse_u64_strict(raw: Option<str>, fallback: u64) -> Option<u64> needs {} {
     if raw is .Some(s) {
         let bytes = std.bytes.of_str(s)
         if bytes.is_empty() {
-            return fallback
+            return .None
         }
         let acc: u64 = 0u64
         for i in 0u64..bytes.len() {
             let b = bytes[i]
             if b < 48u8 || b > 57u8 {
-                return fallback
+                return .None
             }
             acc = acc * 10u64 + (b - 48u8).to_u64()
         }
-        return acc
+        return .Some(acc)
     }
-    fallback
+    .Some(fallback)
 }
 
 priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
@@ -151,10 +151,22 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             }
         }
         "route" => {
-            let files_touched = parse_u64_default(flag_value(args, "--files"), 1u64)
-            let tokens_in = parse_u64_default(flag_value(args, "--tokens-in"), 1000u64)
-            let tokens_out = parse_u64_default(flag_value(args, "--tokens-out"), 250u64)
-            let confidence_bps = parse_u64_default(flag_value(args, "--confidence-bps"), 9000u64)
+            let .Some(files_touched) = parse_u64_strict(flag_value(args, "--files"), 1u64) else {
+                std.sys.Stdio.eprintln("fractalpus_intel: invalid --files value (expected non-negative integer)")
+                return 2u8
+            }
+            let .Some(tokens_in) = parse_u64_strict(flag_value(args, "--tokens-in"), 1000u64) else {
+                std.sys.Stdio.eprintln("fractalpus_intel: invalid --tokens-in value (expected non-negative integer)")
+                return 2u8
+            }
+            let .Some(tokens_out) = parse_u64_strict(flag_value(args, "--tokens-out"), 250u64) else {
+                std.sys.Stdio.eprintln("fractalpus_intel: invalid --tokens-out value (expected non-negative integer)")
+                return 2u8
+            }
+            let .Some(confidence_bps) = parse_u64_strict(flag_value(args, "--confidence-bps"), 9000u64) else {
+                std.sys.Stdio.eprintln("fractalpus_intel: invalid --confidence-bps value (expected non-negative integer)")
+                return 2u8
+            }
             let deterministic = has_flag(args, "--deterministic")
             let shortlist_check = has_flag(args, "--shortlist")
             let semantic_synthesis = has_flag(args, "--semantic")

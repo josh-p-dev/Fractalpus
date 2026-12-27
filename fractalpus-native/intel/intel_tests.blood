@@ -7,12 +7,14 @@ test "redact_egress strips secrets, local paths, and ISO timestamps" {
     let win_root = "C:"
     let u_dir = "Users"
     let h_dir = "home"
-    let raw = "OPENROUTER_API_KEY=$sk_val\nPRIVATE_KEY\t=\t\"line1secret\nline2secret\"\nBearer   eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=$win_root\\$u_dir\\alice\\repo\\a.txt /$u_dir/bob/x /$h_dir/carol/y\nts=2026-12-27T05:58:01Z\n"
+    let raw = "OPENROUTER_API_KEY=$sk_val\nPRIVATE_KEY\t=\t\"line1secret\nline2secret\"\nBearer   eyJhbGciOiJIUzI1NiJ9.fixture\nBearer\nnewlineSecretToken12345\nkeep=task-12345678/docs\nkey=$jev_val\npath=$win_root\\$u_dir\\alice\\repo\\a.txt /$u_dir/bob/x /$h_dir/carol/y\nts=2026-12-27T05:58:01Z\n"
     let r = redact_egress(raw)
     assert(r.ok)
     assert(!std.text.contains(r.redacted_text, sk_val))
     assert(!std.text.contains(r.redacted_text, "line1secret"))
     assert(!std.text.contains(r.redacted_text, "line2secret"))
+    assert(!std.text.contains(r.redacted_text, "newlineSecretToken12345"))
+    assert(std.text.contains(r.redacted_text, "task-12345678/docs"))
     assert(!std.text.contains(r.redacted_text, "eyJhbGciOiJIUzI1NiJ9"))
     assert(!std.text.contains(r.redacted_text, jev_val))
     assert(!std.text.contains(r.redacted_text, "alice"))
@@ -72,8 +74,21 @@ test "route_cascade routes act, escalate, and hold deterministically" {
     assert(act_s2.target_layer == "deepseek_s2")
     assert(act_s2.estimated_micro_usd == 120000u64)
 
-    let esc = route_cascade(RouteRequest {
+    let esc_files = route_cascade(RouteRequest {
         files_touched: 25u64,
+        tokens_in: 5000u64,
+        tokens_out: 1000u64,
+        deterministic: false,
+        shortlist_check: false,
+        semantic_synthesis: true,
+        confidence_bps: 8000u64,
+        nouls: empty_nouls(),
+    })
+    assert(esc_files.outcome == "escalate")
+    assert(esc_files.target_layer == "agentic_l0_l4")
+
+    let esc_arch = route_cascade(RouteRequest {
+        files_touched: 1u64,
         tokens_in: 5000u64,
         tokens_out: 1000u64,
         deterministic: false,
@@ -82,8 +97,12 @@ test "route_cascade routes act, escalate, and hold deterministically" {
         confidence_bps: 8000u64,
         nouls: parse_nouls_csv("novel_architecture"),
     })
-    assert(esc.outcome == "escalate")
-    assert(esc.target_layer == "agentic_l0_l4")
+    assert(esc_arch.outcome == "escalate")
+    assert(esc_arch.target_layer == "agentic_l0_l4")
+
+    // Exact CSV token matching (substring must not match)
+    let no_sub = parse_nouls_csv("not_novel_architecture_at_all")
+    assert(!no_sub.novel_architecture)
 
     let hold = route_cascade(RouteRequest {
         files_touched: 1u64,
@@ -112,6 +131,7 @@ test "cli run_cli_args status, redact, route, health, version" {
         assert(test_intel_entrypoint())
         assert(run_cli_args(["redact", "--text", sample, "--json"]) == 0u8)
         assert(run_cli_args(["route", "--deterministic", "--json"]) == 0u8)
+        assert(run_cli_args(["route", "--files", "notanumber", "--json"]) == 2u8)
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert(std.text.contains(out, "\"crate\":\"intel\""))
         assert(std.text.contains(out, "\"blood_s0\""))

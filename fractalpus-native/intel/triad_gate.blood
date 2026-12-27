@@ -48,19 +48,34 @@ pub fn empty_nouls() -> NoulVector needs {} {
 }
 
 pub fn parse_nouls_csv(csv: str) -> NoulVector needs {} {
-    let v = empty_nouls()
+    let ambiguous_intent = false
+    let missing_context = false
+    let novel_architecture = false
+    let security_sensitive = false
+    let cross_subsystem = false
+    let low_confidence = false
+    let contradictory_evidence = false
     if csv.is_empty() {
-        return v
+        return empty_nouls()
     }
-    let low = csv.lower()
+    for raw_tok in csv.split(",") {
+        let tok = raw_tok.trim().lower()
+        if tok == "ambiguous_intent" { ambiguous_intent = true }
+        else if tok == "missing_context" { missing_context = true }
+        else if tok == "novel_architecture" { novel_architecture = true }
+        else if tok == "security_sensitive" { security_sensitive = true }
+        else if tok == "cross_subsystem" { cross_subsystem = true }
+        else if tok == "low_confidence" { low_confidence = true }
+        else if tok == "contradictory_evidence" { contradictory_evidence = true }
+    }
     NoulVector {
-        ambiguous_intent: std.text.contains(low, "ambiguous_intent"),
-        missing_context: std.text.contains(low, "missing_context"),
-        novel_architecture: std.text.contains(low, "novel_architecture"),
-        security_sensitive: std.text.contains(low, "security_sensitive"),
-        cross_subsystem: std.text.contains(low, "cross_subsystem"),
-        low_confidence: std.text.contains(low, "low_confidence"),
-        contradictory_evidence: std.text.contains(low, "contradictory_evidence"),
+        ambiguous_intent,
+        missing_context,
+        novel_architecture,
+        security_sensitive,
+        cross_subsystem,
+        low_confidence,
+        contradictory_evidence,
     }
 }
 

@@ -853,8 +853,12 @@ function Invoke-AtomicReplaceDir {
     $destResolved = Resolve-HostPath -Path $DestDir
     $parentDir = Split-Path -Parent $destResolved
     $destLeaf = Split-Path -Leaf $destResolved
-    $safeLeaf = [regex]::Replace($destLeaf, '[^A-Za-z0-9._-]', '_')
-    $lockFile = Join-Path $parentDir (".blood-install-" + $safeLeaf + ".lock")
+    # Match LC_ALL=C tr in sh (one replacement per UTF-8 byte).
+    $leafBytes = [Text.Encoding]::ASCII.GetString([Text.Encoding]::UTF8.GetBytes($destLeaf))
+    $safeLeaf = [regex]::Replace($leafBytes, '[^A-Za-z0-9._-]', '_')
+    $lockFile = Join-Path $parentDir ".blood-install-$safeLeaf.lock.ps"
+    $lockDir = Join-Path $parentDir ".blood-install-$safeLeaf.lock"
+    $ownsDir = $false
     $lockStream = $null
 
     $deadline = [System.DateTime]::UtcNow.AddSeconds(30)
@@ -872,34 +876,46 @@ function Invoke-AtomicReplaceDir {
     $backupDir = $null
     $swapped = $false
     try {
-        try {
-            if (Test-Path -LiteralPath $destResolved) {
-                $backupDir = Join-Path $parentDir (".blood-backup-" + $PID + "-" + [System.Guid]::NewGuid().ToString("N"))
-                [System.IO.Directory]::Move($destResolved, $backupDir)
+        # Unix sh installers also use this atomic mkdir. CreateDirectory alone
+        # would succeed even if another installer already owned the directory.
+        if (-not (Test-IsWindowsHost)) {
+            while (-not $ownsDir) {
+                $result = Invoke-NativeCommand -FilePath "/bin/mkdir" -Arguments @($lockDir)
+                if ($result.returncode -eq 0) {
+                    $ownsDir = $true
+                } elseif ([DateTime]::UtcNow -ge $deadline) {
+                    throw "Timed out waiting for install lock on $destResolved ($($result.stderr))"
+                } else {
+                    Start-Sleep -Milliseconds 100
+                }
             }
-            [System.IO.Directory]::Move($stageResolved, $destResolved)
-            $swapped = $true
-        } catch {
-            if ($backupDir -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $destResolved)) {
-                try {
-                    [System.IO.Directory]::Move($backupDir, $destResolved)
-                } catch {}
-            }
-            throw
         }
+        if (Test-Path -LiteralPath $destResolved) {
+            $backupDir = Join-Path $parentDir (".blood-backup-" + $PID + "-" + [System.Guid]::NewGuid().ToString("N"))
+            [System.IO.Directory]::Move($destResolved, $backupDir)
+        }
+        [System.IO.Directory]::Move($stageResolved, $destResolved)
+        $swapped = $true
         if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
             Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     } finally {
-        if (-not $swapped -and $backupDir -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $destResolved)) {
+        try {
+            if (-not $swapped -and $backupDir -and (Test-Path -LiteralPath $backupDir)) {
+                try {
+                    [System.IO.Directory]::Move($backupDir, $destResolved)
+                } catch {
+                    throw "Failed to restore $destResolved from $backupDir. $($_.Exception.Message)"
+                }
+            }
+        } finally {
             try {
-                [System.IO.Directory]::Move($backupDir, $destResolved)
-            } catch {}
+                if ($ownsDir) { [System.IO.Directory]::Delete($lockDir) }
+            } finally {
+                # Keep the inode stable for waiters that open it as we release it.
+                $lockStream.Dispose()
+            }
         }
-        if ($lockStream) {
-            $lockStream.Dispose()
-        }
-        Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
     }
 }
 

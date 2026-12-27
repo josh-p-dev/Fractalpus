@@ -68,79 +68,44 @@ fail_usage() {
     exit 2
 }
 
-kill_proc_tree() {
+proc_tree_pids() {
     _kpt_root="$1"
-    _kpt_sig="$2"
-    _kpt_pids=""
-    if _kpt_ps=$(ps -eo pid=,ppid= 2>/dev/null); then
-        _kpt_pids=$(printf '%s\n' "$_kpt_ps" | awk -v root="$_kpt_root" '
-            {
-                p = $1 + 0; pp = $2 + 0
-                if (p > 0) { ppid[p] = pp; all[p] = 1 }
-            }
-            END {
-                seen[root + 0] = 1
-                changed = 1
-                while (changed) {
-                    changed = 0
-                    for (p in all) {
-                        if (!(p in seen) && (ppid[p] in seen)) {
-                            seen[p] = 1
-                            changed = 1
-                        }
+    # Git Bash ps uses PID/PPID as the first two columns of ps -e.
+    _kpt_ps=$(ps -eo pid=,ppid= 2>/dev/null || ps -e 2>/dev/null) || return 1
+    printf '%s\n' "$_kpt_ps" | awk -v root="$_kpt_root" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { ppid[$1] = $2 }
+        END {
+            seen[root] = 1
+            do {
+                changed = 0
+                for (p in ppid) {
+                    if (!(p in seen) && (ppid[p] in seen)) {
+                        seen[p] = 1
+                        changed = 1
                     }
                 }
-                for (p in seen) {
-                    if (p != root + 0) printf "%d ", p
-                }
-                printf "%d", root + 0
-            }
-        ')
-    elif _kpt_ps=$(ps -e 2>/dev/null); then
-        _kpt_pids=$(printf '%s\n' "$_kpt_ps" | awk -v root="$_kpt_root" '
-            NR > 1 {
-                p = $1 + 0; pp = $2 + 0
-                if (p > 0) { ppid[p] = pp; all[p] = 1 }
-            }
-            END {
-                seen[root + 0] = 1
-                changed = 1
-                while (changed) {
-                    changed = 0
-                    for (p in all) {
-                        if (!(p in seen) && (ppid[p] in seen)) {
-                            seen[p] = 1
-                            changed = 1
-                        }
-                    }
-                }
-                for (p in seen) {
-                    if (p != root + 0) printf "%d ", p
-                }
-                printf "%d", root + 0
-            }
-        ')
-    fi
-    if [ -n "$_kpt_pids" ]; then
-        for _kpt_p in $_kpt_pids; do
-            kill "-$_kpt_sig" "$_kpt_p" 2>/dev/null || true
-        done
-    else
-        kill "-$_kpt_sig" "$_kpt_root" 2>/dev/null || true
-    fi
+            } while (changed)
+            for (p in seen) if (p != root) print p
+            print root
+        }
+    '
 }
 
 run_with_timeout() {
     _rwt_secs="$1"
     shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$_rwt_secs" "$@"
-        return $?
-    fi
-    if command -v gtimeout >/dev/null 2>&1; then
-        gtimeout "$_rwt_secs" "$@"
-        return $?
-    fi
+    for _rwt_tool in timeout gtimeout; do
+        if command -v "$_rwt_tool" >/dev/null 2>&1 &&
+            "$_rwt_tool" -k 1 1 true >/dev/null 2>&1; then
+            # GNU timeout cancels -k when its direct child exits on TERM.
+            # Keep that child alive through the grace period so the whole
+            # group receives KILL (including timeout itself, status 137).
+            _rwt_rc=0
+            "$_rwt_tool" -k 1 "$_rwt_secs" sh -c 'trap "sleep 2" TERM; "$@"' sh "$@" || _rwt_rc=$?
+            if [ "$_rwt_rc" -eq 137 ]; then return 124; fi
+            return "$_rwt_rc"
+        fi
+    done
     _rwt_flag=$(mktemp "${TMPDIR:-/tmp}/blood-rwt-XXXXXX") || return 1
     rm -f "$_rwt_flag"
     _rwt_has_setsid="0"
@@ -152,27 +117,31 @@ run_with_timeout() {
     fi
     _rwt_cmd_pid=$!
     (
+        trap 'if [ ! -f "$_rwt_flag" ]; then kill "${_rwt_sp:-}" 2>/dev/null || true; exit 0; fi' TERM INT HUP
         sleep "$_rwt_secs" &
         _rwt_sp=$!
-        trap 'kill "$_rwt_sp" 2>/dev/null || true; exit 0' TERM INT HUP
         wait "$_rwt_sp" 2>/dev/null || true
         if kill -0 "$_rwt_cmd_pid" 2>/dev/null; then
-            : > "$_rwt_flag" 2>/dev/null || true
-            if [ "$_rwt_has_setsid" = "1" ]; then
-                kill -TERM -"$_rwt_cmd_pid" 2>/dev/null || true
-            fi
-            kill_proc_tree "$_rwt_cmd_pid" TERM
-            sleep 1 2>/dev/null || true
-            if [ "$_rwt_has_setsid" = "1" ]; then
-                kill -KILL -"$_rwt_cmd_pid" 2>/dev/null || true
-            fi
-            kill_proc_tree "$_rwt_cmd_pid" KILL
+            : > "$_rwt_flag"
+            # Snapshot before TERM reparents the descendants.
+            _rwt_pids=$(proc_tree_pids "$_rwt_cmd_pid") || _rwt_pids=$_rwt_cmd_pid
+            for _rwt_sig in TERM KILL; do
+                if [ "$_rwt_has_setsid" = "1" ]; then
+                    kill "-$_rwt_sig" -"$_rwt_cmd_pid" 2>/dev/null || true
+                fi
+                for _rwt_pid in $_rwt_pids; do
+                    kill "-$_rwt_sig" "$_rwt_pid" 2>/dev/null || true
+                done
+                if [ "$_rwt_sig" = TERM ]; then sleep 1 || true; fi
+            done
         fi
     ) </dev/null >/dev/null 2>&1 &
     _rwt_wd_pid=$!
     _rwt_rc=0
     wait "$_rwt_cmd_pid" || _rwt_rc=$?
-    kill "$_rwt_wd_pid" 2>/dev/null || true
+    if [ ! -f "$_rwt_flag" ]; then
+        kill "$_rwt_wd_pid" 2>/dev/null || true
+    fi
     wait "$_rwt_wd_pid" 2>/dev/null || true
     if [ -f "$_rwt_flag" ]; then
         rm -f "$_rwt_flag"
@@ -1266,16 +1235,40 @@ install_cmd() {
     _ic_dest_abs=""
     _ic_in_crit="0"
     _ic_pending_sig=""
+    # The parent records signals. Each mutating utility inherits SIG_IGN
+    # across exec so a group signal cannot obscure its completion status.
+    _ic_guard() (
+        trap '' INT TERM HUP
+        exec "$@"
+    )
+    _ic_restore() {
+        if [ -n "$_ic_backup" ] && [ -e "$_ic_backup" ] && [ ! -e "$_ic_dest_abs" ]; then
+            _ic_guard mv "$_ic_backup" "$_ic_dest_abs" || return 1
+            _ic_backup=""
+        fi
+    }
+    _ic_release() {
+        _ic_guard rmdir "$_ic_lock_dir" || return 1
+        _ic_lock_dir=""
+    }
     _ic_cleanup() {
         _ic_c_rc=$?
-        if [ -n "${_ic_backup:-}" ] && [ -e "$_ic_backup" ] && [ -n "${_ic_dest_abs:-}" ] && [ ! -e "$_ic_dest_abs" ]; then
-            mv "$_ic_backup" "$_ic_dest_abs" 2>/dev/null || true
+        _ic_in_crit="1"
+        # Retry failed rollback/release only while we still own the lock.
+        if [ -n "$_ic_lock_dir" ]; then
+            if ! _ic_restore; then
+                printf 'Failed to restore %s from %s\n' "$_ic_dest_abs" "$_ic_backup" >&2
+                _ic_c_rc=1
+            fi
+            if ! _ic_release; then
+                printf 'Failed to release install lock %s\n' "$_ic_lock_dir" >&2
+                _ic_c_rc=1
+            fi
         fi
         if [ -n "${_ic_part_file:-}" ] && [ -f "$_ic_part_file" ]; then rm -f "$_ic_part_file" || true; fi
         if [ -n "${_ic_stage:-}" ] && [ -d "$_ic_stage" ]; then rm -rf "$_ic_stage" || true; fi
         if [ -n "${_ic_tmp_dl:-}" ] && [ -d "$_ic_tmp_dl" ]; then rm -rf "$_ic_tmp_dl" || true; fi
-        if [ -n "${_ic_lock_dir:-}" ] && [ -d "$_ic_lock_dir" ]; then rmdir "$_ic_lock_dir" 2>/dev/null || true; fi
-        return "$_ic_c_rc"
+        exit "${_ic_pending_sig:-$_ic_c_rc}"
     }
     _ic_on_int() {
         if [ "$_ic_in_crit" = "1" ]; then _ic_pending_sig="130"; return 0; fi
@@ -1355,8 +1348,8 @@ install_cmd() {
     fi
 
     if [ "$_ic_verified" != "1" ]; then
-        if ! ( verify_archive_cmd "$_ic_local_archive" "$_ic_plat" "$_ic_lockfile" "$_ic_checksums" "0" ) >/dev/null 2>&1; then
-            emit_simple "install" "false" "SHA-256 verification failed for $_ic_local_archive" "$_ic_as_json"
+        if ! _ic_verify_msg=$(verify_archive_cmd "$_ic_local_archive" "$_ic_plat" "$_ic_lockfile" "$_ic_checksums" "0"); then
+            emit_simple "install" "false" "${_ic_verify_msg#*verify-archive: }" "$_ic_as_json"
             return 1
         fi
     fi
@@ -1436,12 +1429,12 @@ install_cmd() {
     fi
 
     # Serialize atomic replacement with POSIX mkdir lock and deferred signal recording
-    _ic_safe_leaf=$(printf '%s' "$_ic_dest_leaf" | tr -c 'A-Za-z0-9._-' '_')
+    _ic_safe_leaf=$(printf '%s' "$_ic_dest_leaf" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
     _ic_lock_target="$_ic_dest_parent_abs/.blood-install-${_ic_safe_leaf}.lock"
     _ic_waited=0
     while :; do
         _ic_in_crit="1"
-        if mkdir "$_ic_lock_target" 2>/dev/null; then
+        if _ic_guard mkdir "$_ic_lock_target" 2>/dev/null; then
             _ic_lock_dir="$_ic_lock_target"
             break
         fi
@@ -1457,55 +1450,44 @@ install_cmd() {
         sleep 1
     done
 
-    # If a signal arrived during lock acquisition, unlock cleanly and honor the signal before mutating dest
-    if [ -n "$_ic_pending_sig" ]; then
-        rmdir "$_ic_lock_dir" 2>/dev/null || true
-        _ic_lock_dir=""
-        _ic_in_crit="0"
-        exit "$_ic_pending_sig"
-    fi
-
-    # Keep _ic_in_crit="1" across backup + swap + rollback + lock-release so signals are deferred (never discarded)
-    _ic_backup=""
-    if [ -e "$_ic_dest_abs" ]; then
-        _ic_backup="${_ic_stage}.backup"
-        if ! mv "$_ic_dest_abs" "$_ic_backup"; then
-            _ic_backup=""
-            rmdir "$_ic_lock_dir" 2>/dev/null || true
-            _ic_lock_dir=""
-            _ic_in_crit="0"
-            if [ -n "$_ic_pending_sig" ]; then
-                exit "$_ic_pending_sig"
+    # Skip mutation on a signal during acquisition. Once started, finish
+    # replacement or rollback under the lock before honoring any signal.
+    _ic_error=""
+    if [ -z "$_ic_pending_sig" ]; then
+        if [ -e "$_ic_dest_abs" ]; then
+            _ic_backup="${_ic_stage}.backup"
+            if ! _ic_guard mv "$_ic_dest_abs" "$_ic_backup"; then
+                _ic_error="Failed to back up existing destination $_ic_dest_abs"
             fi
-            emit_simple "install" "false" "Failed to back up existing destination $_ic_dest_abs" "$_ic_as_json"
-            return 1
+        fi
+        if [ -z "$_ic_error" ]; then
+            if _ic_guard mv "$_ic_stage" "$_ic_dest_abs"; then
+                _ic_stage=""
+                if [ -n "$_ic_backup" ]; then
+                    if _ic_guard rm -rf "$_ic_backup"; then
+                        _ic_backup=""
+                    else
+                        _ic_error="Failed to remove backup $_ic_backup"
+                    fi
+                fi
+            else
+                _ic_error="Atomic swap into $_ic_dest_abs failed"
+            fi
         fi
     fi
-    if ! mv "$_ic_stage" "$_ic_dest_abs"; then
-        if [ -n "$_ic_backup" ] && [ -e "$_ic_backup" ] && [ ! -e "$_ic_dest_abs" ]; then
-            mv "$_ic_backup" "$_ic_dest_abs" || true
-        fi
-        _ic_backup=""
-        rmdir "$_ic_lock_dir" 2>/dev/null || true
-        _ic_lock_dir=""
-        _ic_in_crit="0"
-        if [ -n "$_ic_pending_sig" ]; then
-            exit "$_ic_pending_sig"
-        fi
-        emit_simple "install" "false" "Atomic swap into $_ic_dest_abs failed" "$_ic_as_json"
-        return 1
+    if ! _ic_restore; then
+        _ic_error="${_ic_error:+$_ic_error. }Failed to restore $_ic_dest_abs from $_ic_backup"
+    elif ! _ic_release; then
+        _ic_error="${_ic_error:+$_ic_error. }Failed to release install lock $_ic_lock_dir"
     fi
-    _ic_stage=""
-    if [ -n "$_ic_backup" ] && [ -e "$_ic_backup" ]; then
-        rm -rf "$_ic_backup" || true
+    if [ -n "$_ic_error" ]; then
+        emit_simple "install" "false" "$_ic_error" "$_ic_as_json"
     fi
-    _ic_backup=""
-    rmdir "$_ic_lock_dir" 2>/dev/null || true
-    _ic_lock_dir=""
     _ic_in_crit="0"
     if [ -n "$_ic_pending_sig" ]; then
         exit "$_ic_pending_sig"
     fi
+    if [ -n "$_ic_error" ]; then return 1; fi
 
     _ic_extra=$(printf ',\n  "platform": "%s",\n  "dest": "%s",\n  "blood_bin": "%s",\n  "std_store": "%s",\n  "version": "%s",\n  "sha256": "%s"' \
         "$(json_escape "$_ic_plat")" \

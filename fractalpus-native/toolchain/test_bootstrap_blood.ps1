@@ -46,6 +46,28 @@ function Assert-True {
     }
 }
 
+function Assert-HazardFindings {
+    param([string]$Port, $Result, [string]$FixtureParent)
+    $expected = @(
+        "kernel-missing-caps|hazard-fixture/kernel/package.blood|1"
+        "unsafe-in-non-ffi|hazard-fixture/kernel/src/lib.blood|1"
+        "unseeded-map|hazard-fixture/hooks/src/lib.blood|2"
+        "unaudited-crypto|hazard-fixture/hooks/package.blood|4"
+        "unaudited-crypto|hazard-fixture/hooks/src/lib.blood|6"
+        "unaudited-crypto|hazard-fixture/hooks/src/lib.blood|7"
+        "forbidden-blood-doctor|hazard-wf.yml|4"
+        "forbidden-blood-doctor|hazard-scripts/bad_tool.py|4"
+        "forbidden-blood-doctor|hazard-scripts/bad_tool.py|5"
+        "forbidden-blood-doctor|hazard-scripts/bad_tool.sh|3"
+        "forbidden-blood-doctor|hazard-scripts/bad_tool.sh|4"
+    ) | ForEach-Object { $_.Replace('|hazard-', "|$FixtureParent/hazard-") }
+    $actual = @($Result.findings | ForEach-Object {
+        "{0}|{1}|{2}" -f $_.rule, $_.file.Replace('\', '/'), $_.line
+    })
+    $delta = @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive)
+    Assert-True ($Result.finding_count -eq $expected.Count -and $delta.Count -eq 0) "$Port hazard-scan exact rules, files and lines. Differences: $($delta -join ', ')"
+}
+
 function Format-ArgForProcess {
     param([string]$Value)
     if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
@@ -488,8 +510,11 @@ exit `$LASTEXITCODE
     # 3c. End-to-end install with real --version invocation logging + --verify-only (archive-only & dest) + empty std-store
     $psStubLog = Join-Path $TempRoot "ps-stub.log"
     $installDest = Join-Path $TempRoot "ps-installed-blood"
+    $psLock = Join-Path $TempRoot ".blood-install-ps-installed-blood.lock.ps"
+    Write-Utf8NoBom -Path $psLock -Content "stable"
     $instRes = Invoke-BootstrapPs1 -Arguments @("install", "--platform", "windows-x86_64", "--dest", $installDest, "--archive", $goodZip, "--lockfile", $goodMeta.Lock, "--checksums", $goodMeta.Sums, "--json") -ExtraEnv @{ BLOOD_STUB_LOG = $psStubLog }
     Assert-True ($instRes.ExitCode -eq 0 -and ($instRes.StdOut | ConvertFrom-Json).ok -eq $true) "PS1 install succeeds on valid archive with compiled blood.exe"
+    Assert-True (([IO.File]::ReadAllText($psLock) -ceq "stable") -and -not (Test-Path -LiteralPath (Join-Path $TempRoot ".blood-install-ps-installed-blood.lock"))) "PS1 retains the original lock file and leaves the SH lock path free"
     Assert-True ((Test-Path -LiteralPath $psStubLog) -and ((Get-Content -LiteralPath $psStubLog -Raw) -like "*INVOKED:--version*")) "PS1 P2-14: install actually executed blood.exe --version (verified via invocation log)"
 
     $voArchRes = Invoke-BootstrapPs1 -Arguments @("install", "--verify-only", "--platform", "windows-x86_64", "--archive", $goodZip, "--lockfile", $goodMeta.Lock, "--checksums", $goodMeta.Sums, "--json")
@@ -645,12 +670,7 @@ subprocess.run(["blood", "check"])
     $hazPosPs = Invoke-BootstrapPs1 -Arguments @("hazard-scan", "--root", $hazFixture, "--workflow", $hazExtraWf, "--scripts", $hazExtraSc, "--json")
     Assert-True ($hazPosPs.ExitCode -ne 0) "PS1 P1-7: hazard-scan fails closed on seeded 5-rule fixture"
     $hazPosJson = $hazPosPs.StdOut | ConvertFrom-Json
-    $psRules = @($hazPosJson.findings | ForEach-Object { $_.rule })
-    Assert-True ($psRules -contains "kernel-missing-caps") "PS1 P1-7: hazard-scan rejects CAPS: [] and commented-only caps: []"
-    Assert-True ($psRules -contains "unsafe-in-non-ffi") "PS1 hazard-scan detects unsafe-in-non-ffi"
-    Assert-True ((@($psRules | Where-Object { $_ -eq "unseeded-map" })).Count -eq 1) "PS1 hazard-scan detects unseeded-map once and honors allow comment"
-    Assert-True ((@($psRules | Where-Object { $_ -eq "unaudited-crypto" })).Count -eq 3) "PS1 P1-7: hazard-scan detects Dep{name:tls}, std.crypto.Aes, and lowercase std.crypto.sipkey (exempting only SipKey)"
-    Assert-True ((@($psRules | Where-Object { $_ -eq "forbidden-blood-doctor" })).Count -eq 5) "PS1 P1-7: hazard-scan detects forbidden subcommand across --workflow, ./blood, .sh (with 0x0C), and .py (adjacent string literals + os.system)"
+    Assert-HazardFindings "PS1" $hazPosJson $TempRoot.Replace('\', '/')
 
     # 3j. P2-13 + P2-2 + P2-3: upgrade-diff (with tabbed signature + impacts) + exit code 2 usage errors (known & unknown option-shaped missing values)
     $diffFile = Join-Path $TempRoot "sample-api-diff.txt"
@@ -735,7 +755,9 @@ subprocess.run(["blood", "check"])
 
     # 4c. SH tampered SHA-256 + malformed later checksum line + invalid lockfile on --print-env
     $shTamp = Invoke-BootstrapSh -Arguments @("install", "--platform", "windows-x86_64", "--dest", (ConvertTo-PosixPath $shKeepDest), "--archive", (ConvertTo-PosixPath $tamperedZip), "--lockfile", (ConvertTo-PosixPath $goodMeta.Lock), "--checksums", (ConvertTo-PosixPath $goodMeta.Sums), "--json")
-    Assert-True ($shTamp.ExitCode -ne 0 -and ($shTamp.StdOut | ConvertFrom-Json).ok -eq $false) "SH tampered SHA-256 fails closed with valid JSON (P1-4)"
+    $shTampJson = $shTamp.StdOut | ConvertFrom-Json
+    $tamperedSha = (Get-FileHash -LiteralPath $tamperedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    Assert-True ($shTamp.ExitCode -ne 0 -and $shTampJson.ok -eq $false -and $shTampJson.error -ceq "SHA-256 mismatch for tampered.zip: expected $goodSha, got $tamperedSha") "SH tampered ZIP reports the expected and actual SHA-256"
 
     $shMalLater = Invoke-BootstrapSh -Arguments @("verify-archive", "--archive", (ConvertTo-PosixPath $goodZip), "--platform", "windows-x86_64", "--lockfile", (ConvertTo-PosixPath $malMeta.Lock), "--checksums", (ConvertTo-PosixPath $malMeta.Sums), "--json")
     Assert-True ($shMalLater.ExitCode -ne 0 -and ($shMalLater.StdOut | ConvertFrom-Json).ok -eq $false) "SH P1-5: malformed later checksum line fails closed"
@@ -834,6 +856,43 @@ subprocess.run(["blood", "check"])
     $termLockLeftover = @(Get-ChildItem -LiteralPath $termDestParent -Force -Filter ".blood-install-*.lock" -ErrorAction SilentlyContinue)
     Assert-True ($shTerm.ExitCode -eq 143 -and $termLockLeftover.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $termDest "blood"))) "SH P1-4: SIGTERM during critical swap completes atomically, releases lock, and exits 143 (signal deferred, never discarded)"
 
+    # SH P1-4b: rmdir failure on lock release must fail closed instead of silently exiting 0
+    $mockBinRmdir = Join-Path $TempRoot "mock-bin-rmdir"
+    [void][System.IO.Directory]::CreateDirectory($mockBinRmdir)
+    $rmdirDestParent = Join-Path $TempRoot "sh-rmdir-parent"
+    $rmdirDest = Join-Path $rmdirDestParent "blood-dest"
+    Write-Utf8NoBom -Path (Join-Path $mockBinRmdir "rmdir") -Content ("#!/bin/sh`nfor a in `"`$@`"; do case `"`$a`" in *.lock) echo 'simulated rmdir failure' >&2; exit 1 ;; esac; done`nexec /usr/bin/rmdir `"`$@`"`n")
+    $shRmdir = Invoke-ChildProcess -FileName $ShExe -Arguments @((ConvertTo-PosixPath $ShScript), "install", "--platform", "linux-x86_64", "--dest", (ConvertTo-PosixPath $rmdirDest), "--archive", (ConvertTo-PosixPath $goodTar), "--lockfile", (ConvertTo-PosixPath $tarMeta.Lock), "--checksums", (ConvertTo-PosixPath $tarMeta.Sums), "--json") -PathEnv ("$mockBinRmdir;$ZeroPythonShPath")
+    $shRmdirJson = $null
+    try { $shRmdirJson = $shRmdir.StdOut | ConvertFrom-Json } catch {}
+    Assert-True ($shRmdir.ExitCode -ne 0 -and $null -ne $shRmdirJson -and $shRmdirJson.ok -eq $false -and $shRmdirJson.error -like "*Failed to release install lock*") "SH P1-4b: rmdir failure during lock release fails closed with diagnostic instead of exiting 0"
+
+    # SH P2-8: fallback run_with_timeout kills a TERM-ignoring descendant and closes pipe promptly with exit 124
+    $rwtTestScript = Join-Path $TempRoot "test-rwt-fallback.sh"
+    $rwtMarker = Join-Path $TempRoot "rwt-descendant-survived.log"
+    $rwtShBody = (@'
+#!/bin/sh
+set -eu
+_src="__SH_SCRIPT__"
+_marker="__RWT_MARKER__"
+eval "$(sed -n '/^proc_tree_pids()/,/^canonicalize_path()/p' "$_src" | sed '$d')"
+command() {
+    if [ "${1:-}" = "-v" ] && { [ "${2:-}" = "timeout" ] || [ "${2:-}" = "gtimeout" ]; }; then
+        return 1
+    fi
+    if [ "${1:-}" = "-v" ] && [ "${2:-}" = "setsid" ]; then
+        return 1
+    fi
+    env "$@"
+}
+run_with_timeout 1 sh -c 'trap "" TERM; (trap "" TERM; sleep 8; echo SURVIVED > "'"$_marker"'") & wait'
+'@).Replace("__SH_SCRIPT__", (ConvertTo-PosixPath $ShScript)).Replace("__RWT_MARKER__", (ConvertTo-PosixPath $rwtMarker))
+    Write-Utf8NoBom -Path $rwtTestScript -Content $rwtShBody
+    $rwtSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $rwtRes = Invoke-ChildProcess -FileName $ShExe -Arguments @((ConvertTo-PosixPath $rwtTestScript)) -PathEnv $ZeroPythonShPath
+    $rwtSw.Stop()
+    Assert-True ($rwtRes.ExitCode -eq 124 -and $rwtSw.Elapsed.TotalSeconds -lt 6 -and -not (Test-Path -LiteralPath $rwtMarker)) "SH P2-8: fallback run_with_timeout kills TERM-ignoring descendant, closes stdout in <6s ($([math]::Round($rwtSw.Elapsed.TotalSeconds, 2))s), and returns 124"
+
     $mockBinHttps = Join-Path $TempRoot "mock-bin-https"
     [void][System.IO.Directory]::CreateDirectory($mockBinHttps)
     $ghPoisonLog = Join-Path $TempRoot "gh-should-not-run.log"
@@ -854,7 +913,7 @@ subprocess.run(["blood", "check"])
     $shUni = Invoke-BootstrapSh -Arguments @("--print-env", "--lockfile", (ConvertTo-PosixPath $uniLock), "--platform", "linux-x86_64", "--dest", "/tmp/d", "--json")
     $shUniJson = $shUni.StdOut | ConvertFrom-Json
     $expectedCafe = "/tmp/d/bin/caf" + [char]0xE9
-    Assert-True ($shUni.ExitCode -eq 0 -and $shUniJson.blood_bin -eq $expectedCafe -and -not $shUni.StdOut.Contains("caf?")) "SH P2-1: JSON parser decodes \u00e9 to UTF-8 'é' instead of '?'"
+    Assert-True ($shUni.ExitCode -eq 0 -and $shUniJson.blood_bin -eq $expectedCafe -and -not $shUni.StdOut.Contains("caf?")) "SH P2-1: JSON parser decodes \u00e9 to U+00E9 instead of '?'"
 
     # 4e. SH non-HTTPS rejection + isolated-db traversal/aliases/uppercase/junction escape + preflight explicit --db-dir junction
     $shHttp = Invoke-BootstrapSh -Arguments @("install", "--platform", "windows-x86_64", "--dest", (ConvertTo-PosixPath (Join-Path $TempRoot "sh-http-dest")), "--lockfile", (ConvertTo-PosixPath $httpMeta.Lock), "--checksums", (ConvertTo-PosixPath $httpMeta.Sums), "--json")
@@ -879,12 +938,7 @@ subprocess.run(["blood", "check"])
     $shHazPos = Invoke-BootstrapSh -Arguments @("hazard-scan", "--root", (ConvertTo-PosixPath $hazFixture), "--workflow", (ConvertTo-PosixPath $hazExtraWf), "--scripts", (ConvertTo-PosixPath $hazExtraSc), "--json")
     Assert-True ($shHazPos.ExitCode -ne 0) "SH P1-7: hazard-scan fails closed on seeded 5-rule fixture"
     $shHazPosJson = $shHazPos.StdOut | ConvertFrom-Json
-    $shRules = @($shHazPosJson.findings | ForEach-Object { $_.rule })
-    Assert-True ($shRules -contains "kernel-missing-caps") "SH P1-7: hazard-scan rejects CAPS: [] and commented-only caps: []"
-    Assert-True ($shRules -contains "unsafe-in-non-ffi") "SH hazard-scan detects unsafe-in-non-ffi"
-    Assert-True ((@($shRules | Where-Object { $_ -eq "unseeded-map" })).Count -eq 1) "SH hazard-scan detects unseeded-map once and honors allow comment"
-    Assert-True ((@($shRules | Where-Object { $_ -eq "unaudited-crypto" })).Count -eq 3) "SH P1-7: hazard-scan detects Dep{name:tls}, std.crypto.Aes, and std.crypto.sipkey (exempting only SipKey)"
-    Assert-True ((@($shRules | Where-Object { $_ -eq "forbidden-blood-doctor" })).Count -eq 5) "SH P1-7/P2-6: hazard-scan detects forbidden subcommand across --workflow, ./blood, .sh (with 0x0C escaped cleanly), and .py (adjacent string literals)"
+    Assert-HazardFindings "SH" $shHazPosJson (ConvertTo-PosixPath $TempRoot)
 
     # 4g. SH upgrade-diff (with tabbed signature + impacts) + cache-prune diagnostics (with argv) + exit code 2 usage errors
     $upgOutSh = Join-Path $TempRoot "upg-out-sh"

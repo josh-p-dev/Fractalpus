@@ -24,43 +24,22 @@ from typing import Any
 import uuid
 import wave
 
-try:
-    from fractalpus.humanizer.investigative_engine import (
-        detect_secret_or_path_leaks,
-        scrub_egress_text,
-    )
-    from fractalpus.podcast import (
-        compile_cues,
-        discover_kokoro_runtime,
-        plan_episode,
-        run_kokoro_batch,
-        verify_manifest,
-    )
-    from fractalpus.smartscripts.humanizer_portal_pack import (
-        run_investigative_humanizer_portal,
-    )
-    from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
-    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
-except ImportError:
-    _REPO_ROOT = Path(__file__).resolve().parents[1]
-    if str(_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(_REPO_ROOT))
-    from fractalpus.humanizer.investigative_engine import (
-        detect_secret_or_path_leaks,
-        scrub_egress_text,
-    )
-    from fractalpus.podcast import (
-        compile_cues,
-        discover_kokoro_runtime,
-        plan_episode,
-        run_kokoro_batch,
-        verify_manifest,
-    )
-    from fractalpus.smartscripts.humanizer_portal_pack import (
-        run_investigative_humanizer_portal,
-    )
-    from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
-    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.humanizer.investigative_engine import (
+    detect_secret_or_path_leaks,
+    scrub_egress_text,
+)
+from fractalpus.podcast import (
+    compile_cues,
+    discover_kokoro_runtime,
+    plan_episode,
+    run_kokoro_batch,
+    verify_manifest,
+)
+from fractalpus.smartscripts.humanizer_portal_pack import (
+    run_investigative_humanizer_portal,
+)
+from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "compute_sha256",

@@ -22,14 +22,8 @@ priv struct OrganStat {
     enabled: u64,
     invoked: u64,
     effective: u64,
-}
-
-priv struct ParsedLedgerRec {
-    organ: str,
-    available: u64,
-    enabled: u64,
-    invoked: u64,
-    effective: u64,
+    tokens_saved_est: i64,
+    cost_usd_saved: f64,
 }
 
 priv enum ConfigReadOutcome {
@@ -105,7 +99,18 @@ priv fn split_lines_nonempty(text: str) -> Vec<str> {
     out
 }
 
-priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option<ParsedLedgerRec> {
+// census.py checks the top level first, then the optional detail object.
+priv fn census_metric(m: std.SecureMap<str, std.json.Value>, key: str) -> f64 {
+    if m.get_view_str(key) is .Some(v) {
+        if mesh_parse_f64_val(v) is .Some(n) { return n }
+    }
+    if m.get_view_str("detail") is .Some(detail) {
+        if detail.get_view(key) is .Some(v) { return mesh_parse_f64_val(v) ?? 0.0 }
+    }
+    0.0
+}
+
+priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option<OrganStat> {
     let raw_organ = match m.get_view_str("organ") {
         .Some(v) => match v.as_str_view() {
             .Some(sv) => sv.to_owned().trim(),
@@ -149,33 +154,44 @@ priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option
         },
     }
 
+    let available = 0u64
+    let enabled = 0u64
+    let invoked = 0u64
+    let effective = 0u64
     match status_opt {
         .Some(st) => {
+            // Lifecycle and health transitions count as events. Only executed
+            // is an alias for a counter in Python's _record_event_into_bucket.
             if st == "available" {
-                return .Some(ParsedLedgerRec { organ: raw_organ, available: 1u64, enabled: 0u64, invoked: 0u64, effective: 0u64 })
-            }
-            if st == "enabled" {
-                return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 1u64, invoked: 0u64, effective: 0u64 })
-            }
-            if st == "invoked" {
-                return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: 1u64, effective: 0u64 })
-            }
-            if st == "effective" {
-                return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: 0u64, effective: 1u64 })
-            }
-            .None
-        },
-        .None => {
-            let has_inv = m.get_view_str("invoked").is_some()
-            let has_eff = m.get_view_str("effective").is_some()
-            if !has_inv && !has_eff {
+                available = 1u64
+            } else if st == "enabled" {
+                enabled = 1u64
+            } else if st == "invoked" || st == "executed" {
+                invoked = 1u64
+            } else if st == "effective" {
+                effective = 1u64
+            } else if st != "discovered" && st != "selected" && st != "verified"
+                && st != "degraded" && st != "quarantined" && st != "retired" && st != "disabled" {
                 return .None
             }
-            let inv = if secure_get_bool(m, "invoked", false) { 1u64 } else { 0u64 }
-            let eff = if secure_get_bool(m, "effective", false) { 1u64 } else { 0u64 }
-            .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: inv, effective: eff })
+        },
+        .None => {
+            if m.get_view_str("invoked").is_none() && m.get_view_str("effective").is_none() {
+                return .None
+            }
+            if secure_get_bool(m, "invoked", false) { invoked = 1u64 }
+            if secure_get_bool(m, "effective", false) { effective = 1u64 }
         },
     }
+    .Some(OrganStat {
+        name: raw_organ,
+        available,
+        enabled,
+        invoked,
+        effective,
+        tokens_saved_est: census_metric(m, "tokens_saved_est").to_i64(),
+        cost_usd_saved: census_metric(m, "cost_usd_saved"),
+    })
 }
 
 priv fn count_ledger_stats(ledger_path: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Random } {
@@ -881,6 +897,19 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
 // Core Tool 10: bus_inbox
 // =========================================================================
 
+priv fn bus_cursor_json(recipient: str, last_seq: i64, last_acked_seq: i64, keys: Vec<str>) -> std.bytes.Bytes
+    needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":\"1.0\",\"recipient_key\":")
+    push_json_str(mut out, recipient)
+    out.push_str(",\"last_seq\":$last_seq,\"last_acked_seq\":$last_acked_seq,\"acked_idempotency_keys\":")
+    fed_json_push_str_array(mut out, keys)
+    out.push_str(",\"updated_at_utc\":")
+    push_json_str(mut out, iso_utc_ns(std.sys.Clock.wall().ns))
+    out.push_byte(125u8)
+    out
+}
+
 pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
     let topic_filter = secure_get_str(args, "topic", "").trim()
     let recip_filter = secure_get_str(args, "recipient", "").trim()
@@ -898,29 +927,19 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
     let ack = secure_get_bool(args, "ack", false)
     if ack && recip_filter.is_empty() { return bus_failure("ack_requires_recipient") }
     let cid = bus_safe_cid(recip_filter)
-    let lock = try {
-        bus_lock(inbox_dir)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound {
-                return ToolCallOutcome {
-                    ok: true,
-                    effective: true,
-                    payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
-                }
-            }
-            return bus_failure("inbox_unreadable")
-        },
-    }
-    defer std.sys.Fs.Lock.release(move lock)
+    let cursor_path = std.path.join(inbox_dir, "$cid.cursor.json")
     let entries = match list_dir_classified(inbox_dir) {
         .Ok(es) => es,
-        _ => return bus_failure("inbox_unreadable"),
+        .Missing => return ToolCallOutcome {
+            ok: true,
+            effective: true,
+            payload_json: "{\"ok\":true,\"inbox_present\":false,\"total_files\":0,\"count\":0,\"messages\":[]}",
+        },
+        .Unreadable(_) => return bus_failure("inbox_unreadable"),
     }
 
     let total_files: u64 = 0u64
     let matched: u64 = 0u64
-    let seen_ids: Vec<str> = Vec.new()
     let msgs = std.bytes.Bytes.with_capacity(512u64)
     msgs.push_byte(91u8)
 
@@ -928,7 +947,7 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
         let name = entries[i].name.clone()
         let is_json = ends_with_ci(name, ".json")
         let is_jsonl = ends_with_ci(name, ".jsonl")
-        if name == "." || name == ".." || (!is_json && !is_jsonl) {
+        if ends_with_ci(name, ".cursor.json") || name == "_rotation_journal.jsonl" || (!is_json && !is_jsonl) {
             continue
         }
         let child_abs = canonicalize_path_lex(std.path.join(inbox_dir, name))
@@ -939,15 +958,48 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
         if ack && name != "$cid.jsonl" { continue }
         total_files += 1u64
         if matched >= limit { continue }
+        // Take only one recipient's sentinel at a time, through both replacements.
+        let lock = try {
+            bus_lock(inbox_dir, name)?
+        } catch {
+            std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
+        }
+        defer release_bus_lock(move lock)
         let raw = match read_file_classified(child_abs) {
             .Missing => continue,
             .Unreadable(_) => return bus_failure("spool_unreadable"),
             .Ok(text) => text,
         }
-        let records: Vec<str> = if is_jsonl { split_lines_nonempty(raw) } else { [raw] }
+        let last_seq = 0i64
+        let last_acked_seq = 0i64
+        let keys: Vec<str> = []
+        if ack {
+            match read_file_classified(cursor_path) {
+                .Missing => (),
+                .Unreadable(_) => return bus_failure("cursor_unreadable"),
+                .Ok(text) => {
+                    let cursor = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => return bus_failure("cursor_corrupt"),
+                    }
+                    if !cursor.is_object() { return bus_failure("cursor_corrupt") }
+                    if cursor.get_view("acked_idempotency_keys") is .Some(items) {
+                        if check_str_array_val(items, "acked_idempotency_keys") is .Some(_) {
+                            return bus_failure("cursor_corrupt")
+                        }
+                    }
+                    keys = val_get_str_list(cursor, "acked_idempotency_keys")
+                    last_seq = std.num.max(0i64, val_get_i64(cursor, "last_seq", 0i64))
+                    last_acked_seq = std.num.max(0i64, val_get_i64(cursor, "last_acked_seq", 0i64))
+                },
+            }
+        }
+        let records: Vec<str> = if is_jsonl { raw.split("\n") } else { [raw] }
         let keep = std.bytes.Bytes.new()
         let before = matched
         for line in records {
+            if is_jsonl && line.trim().is_empty() { continue }
             let record = try {
                 std.json.Value.parse(line)?
             } catch {
@@ -970,6 +1022,10 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
                 recip_filter.is_empty() || find_substr_ci(recip, recip_filter) is .Some(_)
             }
             let topic_ok = topic_filter.is_empty() || find_substr_ci(topic, topic_filter) is .Some(_)
+            let seq = val_get_i64(record, "seq", 0i64)
+            last_seq = std.num.max(last_seq, seq)
+            // The selection decision belongs to this line. An envelope_id can
+            // legitimately be shared by multiple independent deliveries.
             if !recip_ok || !topic_ok || matched >= limit {
                 if ack {
                     keep.push_str(line)
@@ -977,9 +1033,11 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
                 }
                 continue
             }
-            if !msg_id.is_empty() {
-                if vec_contains_str(seen_ids, msg_id) { continue }
-                seen_ids.push(msg_id.clone())
+            if ack {
+                let idem = val_get_str(record, "idempotency_key", "").trim()
+                if idem.is_empty() { idem = val_get_str(env, "idempotency_key", "").trim() }
+                if !idem.is_empty() && !vec_contains_str(keys, idem) { keys.push(idem) }
+                last_acked_seq = std.num.max(last_acked_seq, seq)
             }
             if matched > 0u64 { msgs.push_byte(44u8) }
             msgs.push_str("{\"file\":")
@@ -1013,7 +1071,10 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
             matched += 1u64
         }
         if ack && matched > before {
+            let cursor = bus_cursor_json(recip_filter, last_seq, last_acked_seq, keys)
             try {
+                // Publish replay protection before removing any returned rows.
+                std.sys.Fs.write_atomic(cursor_path, cursor.view_of())?
                 std.sys.Fs.write_atomic(child_abs, keep.view_of())?
             } catch {
                 std.sys.IoError { .. } => return bus_failure("spool_ack_failed"),
@@ -1213,42 +1274,85 @@ priv fn find_organ_idx(items: Vec<OrganStat>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn sort_organs_desc(mut items: Vec<OrganStat>) {
-    let n = items.len()
-    if n < 2u64 {
-        return
-    }
-    for i in 0u64..n {
-        let best = i
-        for j in (i + 1u64)..n {
-            let better = items[j].effective > items[best].effective
-                || (items[j].effective == items[best].effective && items[j].invoked > items[best].invoked)
-            if better {
-                best = j
-            }
-        }
-        if best != i {
-            let tmp = OrganStat {
-                name: items[i].name.clone(),
-                available: items[i].available,
-                enabled: items[i].enabled,
-                invoked: items[i].invoked,
-                effective: items[i].effective,
-            }
-            items[i] = OrganStat {
-                name: items[best].name.clone(),
-                available: items[best].available,
-                enabled: items[best].enabled,
-                invoked: items[best].invoked,
-                effective: items[best].effective,
-            }
-            items[best] = tmp
-        }
+// Rank on aggregate dollars at census.py's six-decimal precision.
+priv fn census_cost(cost: f64) -> f64 {
+    let scaled = cost * 1_000_000.0
+    if std.f64.abs(scaled) >= 4_503_599_627_370_496.0 { return cost }
+    let lower = std.f64.floor(scaled)
+    let fraction = scaled - lower
+    if fraction > 0.5 || (fraction == 0.5 && lower.to_i64() % 2i64 != 0i64) {
+        (lower + 1.0) / 1_000_000.0
+    } else {
+        lower / 1_000_000.0
     }
 }
 
-pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
-    let ledger_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/capability_ledger.jsonl"))
+priv fn compare_census_roi(a: OrganStat, b: OrganStat) -> std.Ordering {
+    let ac = census_cost(a.cost_usd_saved)
+    let bc = census_cost(b.cost_usd_saved)
+    if ac > bc { return .Less }
+    if ac < bc { return .Greater }
+    if a.tokens_saved_est > b.tokens_saved_est { return .Less }
+    if a.tokens_saved_est < b.tokens_saved_est { return .Greater }
+    if a.effective > b.effective { return .Less }
+    if a.effective < b.effective { return .Greater }
+    if a.invoked > b.invoked { return .Less }
+    if a.invoked < b.invoked { return .Greater }
+    a.name.cmp(b.name)
+}
+
+// Hold the writer's literal .jsonl.lock through the last read so rotation
+// cannot move an event between segments while we take the snapshot.
+priv fn census_snapshot(ops_dir: str, path: str, timeout_ms: i64) -> ReadFileOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let exists = std.sys.Fs.exists(ops_dir) catch {
+        std.sys.IoError { .. } => return .Unreadable("ops_dir_stat_failed"),
+    }
+    if !exists { return .Missing }
+    let guard = lock_ledger_file("$path.lock", timeout_ms) catch {
+        std.sys.IoError { .. } => return .Unreadable("ledger_lock_failed"),
+    }
+    defer release_ledger_file(move guard)
+    let buf = std.bytes.Bytes.new()
+    let part = 1u64
+    loop {
+        match read_file_classified("$path.$part") {
+            .Missing => break,
+            .Unreadable(reason) => return .Unreadable(reason),
+            .Ok(segment) => {
+                buf.push_str(segment)
+                buf.push_byte(10u8)
+            },
+        }
+        part += 1u64
+    }
+    let active = std.sys.Fs.read(path) catch {
+        err => {
+            if err.kind != .NotFound { return .Unreadable("io_read_error") }
+            if part == 1u64 { return .Missing }
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+    // Like wire_mesh, exclude only a torn final record in the active segment.
+    let end = active.len()
+    while end > 0u64 && active[end - 1u64] != 10u8 { end -= 1u64 }
+    if end < active.len() {
+        let complete = ledger_complete_tail(active.view_of()[end..active.len()]) catch {
+            std.sys.IoError { .. } => return .Unreadable("tail_decode_failed"),
+        }
+        if complete { end = active.len() }
+    }
+    buf.push_bytes(active.view_of()[0u64..end])
+    let text = std.bytes.Bytes.into_str(move buf) catch {
+        std.Malformed => return .Unreadable("invalid_utf8"),
+    }
+    .Ok(text)
+}
+
+pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ledger_path = std.path.join(ops_dir, "capability_ledger.jsonl")
     let organs: Vec<OrganStat> = Vec.new()
     let total_events: u64 = 0u64
     let total_available: u64 = 0u64
@@ -1258,7 +1362,7 @@ pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Va
     let malformed_lines: u64 = 0u64
     let ledger_present = false
 
-    match read_file_classified(ledger_path) {
+    match census_snapshot(ops_dir, ledger_path, 5000i64) {
         .Missing => (),
         .Unreadable(reason) => {
             let eb = std.bytes.Bytes.with_capacity(128u64)
@@ -1279,7 +1383,7 @@ pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Va
                             total_enabled = total_enabled + rec.enabled
                             total_invoked = total_invoked + rec.invoked
                             total_effective = total_effective + rec.effective
-                            match find_organ_idx(organs, rec.organ) {
+                            match find_organ_idx(organs, rec.name) {
                                 .Some(idx) => {
                                     organs[idx] = OrganStat {
                                         name: organs[idx].name.clone(),
@@ -1287,17 +1391,11 @@ pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Va
                                         enabled: organs[idx].enabled + rec.enabled,
                                         invoked: organs[idx].invoked + rec.invoked,
                                         effective: organs[idx].effective + rec.effective,
+                                        tokens_saved_est: organs[idx].tokens_saved_est.saturating_add(rec.tokens_saved_est),
+                                        cost_usd_saved: organs[idx].cost_usd_saved + rec.cost_usd_saved,
                                     }
                                 },
-                                .None => {
-                                    organs.push(OrganStat {
-                                        name: rec.organ,
-                                        available: rec.available,
-                                        enabled: rec.enabled,
-                                        invoked: rec.invoked,
-                                        effective: rec.effective,
-                                    })
-                                },
+                                .None => organs.push(rec),
                             }
                         },
                         .None => malformed_lines = malformed_lines + 1u64,
@@ -1318,14 +1416,14 @@ pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Va
         return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"malformed_ledger\"}" }
     }
 
-    sort_organs_desc(mut organs)
+    organs.sort_by(|a: OrganStat, b: OrganStat| compare_census_roi(a, b))
     let top_roi: Vec<str> = Vec.new()
     let autophagy: Vec<str> = Vec.new()
     for i in 0u64..organs.len() {
-        if organs[i].effective > 0u64 && top_roi.len() < 5u64 {
+        if top_roi.len() < 5u64 {
             top_roi.push(organs[i].name.clone())
         }
-        if organs[i].invoked > 0u64 && organs[i].effective == 0u64 {
+        if organs[i].invoked == 0u64 && organs[i].effective == 0u64 {
             autophagy.push(organs[i].name.clone())
         }
     }
@@ -1469,7 +1567,7 @@ priv fn wave_normalize_glob(pattern: str) -> Option<str> {
     if parts.is_empty() {
         return .None
     }
-    .Some(ascii_lower_str(std.text.join(parts, "/")))
+    .Some(std.text.lower(std.text.join(parts, "/")))
 }
 
 priv fn wave_literal_extension(seg: str) -> Option<str> {
@@ -2504,8 +2602,8 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
     let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
 
     let target_path = if action == "autophagy" { autophagy_path.clone() } else { profile_path.clone() }
-    let target_raw = match read_config_classified(target_path) {
-        .Missing => "",
+    let (target_present, target_raw) = match read_config_classified(target_path) {
+        .Missing => (false, ""),
         .Unreadable(reason) => {
             let eb = std.bytes.Bytes.with_capacity(160u64)
             eb.push_str("{\"ok\":false,\"action\":")
@@ -2522,11 +2620,17 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
             eb.push_str(",\"error\":\"invalid_brain_state_json\",\"executed\":false}")
             return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_brain_state_json\"}" }
         },
-        .Valid(_, raw) => raw,
+        .Valid(_, raw) => (true, raw),
     }
 
-    let (profile_present, profile_valid, _pm) = read_config_map(profile_path)
-    let (autophagy_present, autophagy_valid, _am) = read_config_map(autophagy_path)
+    // Use the same snapshot for the reported target and the ledger credit.
+    let other_path = if action == "autophagy" { profile_path } else { autophagy_path }
+    let (other_present, other_valid, _other) = read_config_map(other_path)
+    let (profile_present, profile_valid, autophagy_present, autophagy_valid) = if action == "autophagy" {
+        (other_present, other_valid, target_present, target_present)
+    } else {
+        (target_present, target_present, other_present, other_valid)
+    }
     let (tier_b_present, tier_b_valid, _tm) = read_config_map(tier_b_path)
     let (_ledger_present, ledger_events, ledger_invoked, ledger_effective) = count_ledger_stats(ledger_path)
 
@@ -2556,7 +2660,7 @@ pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Valu
     out.push_str(",\"state_excerpt\":")
     push_json_str(mut out, redacted_state)
     out.push_byte(125u8)
-    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true}" }
+    ToolCallOutcome { ok: true, effective: target_present, payload_json: out.to_str() ?? "{\"ok\":true}" }
 }
 
 // =========================================================================
@@ -2942,6 +3046,12 @@ priv fn mesh_select_model(level: str, gear: str) -> str {
     if gear == "eco" || gear == "cruise" { "gemini-helium-low" } else { "gemini-helium-medium" }
 }
 
+// Keep in sync with wire_mesh/quorum_policy.blood::is_family_delimiter.
+priv fn mesh_is_family_delimiter(b: u8) -> bool {
+    b == 45u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 32u8
+        || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
 priv fn mesh_canonical_family(raw: str) -> str {
     let low = ascii_lower_str(raw.trim())
     if low.starts_with("gemini") { return "gemini" }
@@ -2954,7 +3064,7 @@ priv fn mesh_canonical_family(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(low.len())
     for i in 0u64..low.len() {
         let b = low.byte(i)
-        if b == 45u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 32u8 {
+        if mesh_is_family_delimiter(b) {
             break
         }
         out.push_byte(b)
@@ -3137,7 +3247,7 @@ priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> Too
         },
         .None => 0.66,
     }
-    if !std.f64.is_finite(quorum_ratio) || quorum_ratio <= 0.0 || quorum_ratio > 1.0 {
+    if !std.f64.is_finite(quorum_ratio) || quorum_ratio < 0.0 || quorum_ratio > 1.0 {
         return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_ratio\"}" }
     }
     let require_diverse = secure_get_bool(args, "require_diverse_models", true)
@@ -3181,6 +3291,11 @@ priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> Too
             families.push(fam)
         }
 
+        // Positive weights make the total an upper bound on each choice.
+        total_weight = total_weight + weight
+        if !std.f64.is_finite(total_weight) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
         let found_c = for ci in 0u64..choice_names.len() {
             if choice_names[ci] == choice {
                 choice_weights[ci] = choice_weights[ci] + weight
@@ -3193,7 +3308,6 @@ priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> Too
             choice_names.push(choice)
             choice_weights.push(weight)
         }
-        total_weight = total_weight + weight
     }
 
     let voter_count = seen_voters.len()

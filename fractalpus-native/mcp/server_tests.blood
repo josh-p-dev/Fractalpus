@@ -761,6 +761,36 @@ test "mcp decode_file_uri handles Win32, POSIX, percent-encoding, and rejects un
     }
 }
 
+test "mcp preserves decoded trailing whitespace for bus writes and ledger entries" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let sibling = "/tmp/project"
+            let selected = "/tmp/project "
+            std.sys.Fs.make_dir_all(std.path.join(sibling, ".ops"))?
+            std.sys.Fs.make_dir_all(std.path.join(selected, ".ops"))?
+            let session = McpSession.new(".")
+            let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///tmp/project%20\"}}")
+            assert expect_root_ok(resolve_workspace_root_with_env("", session, "", "")) == selected
+            let sent = expect_some(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_send\",\"arguments\":{\"topic\":\"sync\",\"recipient\":\"cos\",\"message\":\"ready\"}}}"))
+            assert sent.contains("cos.jsonl")
+            assert fs_exists_bool(std.path.join(selected, ".ops/bus_inbox/cos.jsonl"))
+            let delivered = ledger_lines_for(selected)
+            assert delivered.len() == 2u64
+            assert delivered[0u64].contains("\"state\":\"invoked\"")
+            assert delivered[1u64].contains("\"state\":\"effective\"")
+
+            // Rejected overrides also use the unmodified client root for telemetry.
+            let rejected = expect_some(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{\"repo_root\":\"../outside\"}}}"))
+            assert rejected.contains("unsafe_path")
+            let after_rejection = ledger_lines_for(selected)
+            assert after_rejection.len() == 3u64
+            assert after_rejection[2u64].contains("\"state\":\"invoked\"")
+            assert !fs_exists_bool(std.path.join(sibling, ".ops/bus_inbox"))
+            assert !fs_exists_bool(std.path.join(sibling, ".ops/capability_ledger.jsonl"))
+        }
+    }
+}
+
 test "mcp implicit sends fail closed after empty or non-file workspace discovery" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -1046,6 +1076,8 @@ test "mcp SmartScript validation requires parsed metadata and an exact skill ID"
             let dir = std.path.join(root, ".ops/smartscripts")
             let manifest = std.path.join(dir, "v2.manifest.json")
             std.sys.write_text(manifest, "{\"skill_id\":\"ship-build\",\"version\":2}")?
+            std.sys.write_text(std.path.join(dir, ".autonomic_jit_index.json"),
+                "{\"motif\":{\"skill_id\":\"ship-build\",\"occurrences\":3}}")?
             std.sys.write_text(std.path.join(dir, "v2_script.py"), "pass\n")?
             let (matched_err, matched) = call_tool_json(
                 root, 4101, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\",\"skill_id\":\"ship-build\"}",
@@ -1053,6 +1085,7 @@ test "mcp SmartScript validation requires parsed metadata and an exact skill ID"
             assert !matched_err
             assert matched.contains("\"validated\":true")
             assert matched.contains("v2.manifest.json")
+            assert !matched.contains(".autonomic_jit_index.json")
             assert !matched.contains("demo.json")
 
             // A filename substring is not an exact metadata identifier.
@@ -1143,6 +1176,53 @@ test "mcp bus and path traversal guards end-to-end" {
 // =========================================================================
 // 13. Unified Octopus telemetry, compilation, bench, tablets, radar
 // =========================================================================
+
+test "mcp census aggregates production lifecycle events across rotations and ranks idle and ROI correctly" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-census-production"
+            seed_mcp_repo(root)?
+            let path = std.path.join(root, ".ops/capability_ledger.jsonl")
+            // Closed segments can lack a trailing newline.
+            std.sys.write_text("$path.1", "{\"capability_id\":\"record\",\"state\":\"effective\"}\n{\"capability_id\":\"money\",\"state\":\"discovered\",\"cost_usd_saved\":0.5}")?
+            std.sys.write_text("$path.2", "{\"capability_id\":\"tokens\",\"state\":\"verified\",\"detail\":{\"tokens_saved_est\":200}}\n{\"capability_id\":\"money\",\"state\":\"executed\",\"detail\":{\"cost_usd_saved\":0.5}}")?
+            std.sys.write_text(path, "{\"capability_id\":\"idle\",\"state\":\"degraded\"}\n{\"capability_id\":\"tokens\",\"state\":\"invoked\"}\n{\"capability_id\":\"ran\",\"state\":\"executed\"}\n{\"capability_id\":\"record\",\"state\":\"effective\"}\n{\"capability_id\":\"ran\",\"state\":\"disabled\"}\n{\"capability_id\":\"ran\",\"state\":\"retired\"}\n{\"capability_id\":\"ran\",\"state\":\"quarantined\"}\n{\"capability_id\":\"ran\",\"state\":\"selected\"}\n{\"capability_id\":\"torn")?
+            let (failed, text) = call_tool_json(root, 5101, "octopus_census", "{}")
+            assert !failed
+            let obj = match parse_json_obj_opt(text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_i64(obj, "total_events", 0i64) == 12i64
+            assert secure_get_i64(obj, "total_invoked", 0i64) == 3i64
+            assert secure_get_i64(obj, "total_effective", 0i64) == 2i64
+            assert strip_spaces(text).contains("\"top_roi\":[\"money\",\"tokens\",\"record\",\"ran\",\"idle\"]")
+            assert strip_spaces(text).contains("\"autophagy_candidates\":[\"idle\"]")
+        }
+    }
+}
+
+test "mcp census respects the literal Python writer sidecar even with only rotated files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp_census_lock_")?
+        defer tmp.close_quiet()
+        let ops = std.path.join(tmp.path(), ".ops")
+        std.sys.Fs.make_dir_all(ops)?
+        let path = std.path.join(ops, "capability_ledger.jsonl")
+        std.sys.write_text("$path.1", "{\"capability_id\":\"rotated\",\"state\":\"enabled\"}")?
+        let blocked = {
+            let held = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+            defer release_ledger_file(move held)
+            std.sys.Fs.lock(held, .Exclusive)?
+            census_snapshot(ops, path, 50i64)
+        }
+        match blocked {
+            .Unreadable(reason) => assert reason == "ledger_lock_failed",
+            _ => assert false,
+        }
+        match census_snapshot(ops, path, 50i64) {
+            .Ok(raw) => assert raw.contains("rotated"),
+            _ => assert false,
+        }
+    }
+}
 
 test "mcp unified octopus telemetry and compilation tools end-to-end" {
     provide { std.sys.Host } {
@@ -1563,6 +1643,64 @@ test "mcp federation consent state machine and secret/capture redaction" {
 // =========================================================================
 // 16. federation_registry and federation_publish consent isolation
 // =========================================================================
+
+test "mcp registry preserves tokenizer nodes while redacting credential fields" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-registry-tokenizer"
+            seed_mcp_repo(root)?
+            std.sys.write_text(
+                std.path.join(root, ".ops/federation_mesh.json"),
+                "{\"repos\":{\"tokenizer\":{\"repo_id\":\"tokenizer\",\"accessToken\":\"private-value\",\"description\":\"tokenizer=local API_TOKEN=hidden-value\"}}}",
+            )?
+            let (ge, _) = call_tool_json(root, 751, "federation_status", "{\"action\":\"grant\",\"peers\":[\"tokenizer\"],\"allow_read\":true,\"allow_publish\":false}")
+            assert !ge
+            let (err, body) = call_tool_json(root, 752, "federation_registry", "{}")
+            assert !err
+            assert !body.contains("private-value")
+            assert !body.contains("hidden-value")
+            let reg = match parse_json_obj_opt(body) { .Some(m) => m, .None => { assert false; return } }
+            match reg.get_view_str("repos") {
+                .Some(repos) => match repos.get_view("tokenizer") {
+                    .Some(node) => {
+                        assert val_get_str(node, "repo_id", "") == "tokenizer"
+                        assert val_get_str(node, "accessToken", "") == "[REDACTED]"
+                        assert val_get_str(node, "description", "") == "tokenizer=local API_TOKEN=[REDACTED]"
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+            match reg.get_view_str("peers") {
+                .Some(peers) => match peers.at_view(0u64) {
+                    .Some(node) => assert val_get_str(node, "repo_id", "") == "tokenizer",
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "mcp brain only credits an inspection with the requested state present" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let root = "/mcp-brain-empty"
+            std.sys.Fs.make_dir_all(std.path.join(root, ".ops"))?
+            let profile = std.json.decode_secure_map<std.json.Value>("{\"action\":\"profile\"}")?
+            let autophagy = std.json.decode_secure_map<std.json.Value>("{\"action\":\"autophagy\"}")?
+            let empty_profile = tool_octopus_brain(root, profile)
+            let empty_autophagy = tool_octopus_brain(root, autophagy)
+            assert empty_profile.ok && !empty_profile.effective
+            assert empty_autophagy.ok && !empty_autophagy.effective
+            std.sys.write_text(std.path.join(root, ".ops/cognitive_profile.json"), "{\"mode\":\"balanced\"}")?
+            assert tool_octopus_brain(root, profile).effective
+            assert !tool_octopus_brain(root, autophagy).effective
+            std.sys.write_text(std.path.join(root, ".ops/autophagy_state.json"), "{\"enabled\":false}")?
+            assert tool_octopus_brain(root, autophagy).effective
+        }
+    }
+}
 
 test "mcp federation_registry and federation_publish consent isolation" {
     provide { std.sys.Host } {
@@ -2391,6 +2529,25 @@ test "mcp p1-4 verify_capsule enforces proof_carrying_capsule.v1 SHA-256 integri
 // =========================================================================
 // 25. P1-5: wave_compile intersecting globs & duplicate lane ID rejection
 // =========================================================================
+
+test "mcp p5 wave_compile compares accented literals and glob classes without stripping accents" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-p5-wave"
+            seed_mcp_repo(root)?
+            let (err, result) = call_tool_json(
+                root,
+                5008,
+                "wave_compile",
+                "{\"targets\":[\"src/École.py\",\"src/école.py\",\"src/ecole.py\",\"À/[Ü]*.txt\",\"à/über.txt\"]}",
+            )
+            assert !err
+            let obj = match parse_json_obj_opt(result) { .Some(m) => m, .None => { assert false; return } }
+            assert !secure_get_bool(obj, "disjoint", true)
+            assert secure_get_i64(obj, "conflict_count", 0i64) == 2i64
+        }
+    }
+}
 
 test "mcp p1-5 wave_compile detects intersecting globs and rejects duplicate lane IDs" {
     provide { std.sys.Host } {
@@ -3352,18 +3509,63 @@ test "mcp p2-cure real OS competing-writer ledger lock contention and host plugi
         assert invoked + secure_get_i64(rec1, "latency_ms", -1i64) == 2i64
         assert secure_get_i64(rec2, "latency_ms", -1i64) == 3i64
         let ts = secure_get_str(rec0, "ts_utc", "")
-        assert ts.len() == 24u64
+        assert ts.len() == 27u64
         assert ts.byte(4u64) == 45u8 && ts.byte(7u64) == 45u8 && ts.byte(10u64) == 84u8
         assert ts.byte(13u64) == 58u8 && ts.byte(16u64) == 58u8 && ts.byte(19u64) == 46u8
         assert ts.ends_with("Z")
         assert ts == secure_get_str(rec0, "timestamp_utc", "")
         assert ts == secure_get_str(rec1, "ts_utc", "")
-        assert iso_utc_ms(1709164800007i64) == "2024-02-29T00:00:00.007Z"
+        assert iso_utc_ns(1709164800007000000i64) == "2024-02-29T00:00:00.007000Z"
+        assert iso_utc_ns(1709164800123999999i64) == "2024-02-29T00:00:00.123999Z"
 
         // 3. Host TempDir plugin-install directory rejection (real filesystem)
         let host_plugin = std.path.join(root, ".gemini/config/plugins/fractalpus")
         std.sys.Fs.make_dir_all(host_plugin)?
         assert expect_root_err(validate_effective_repo_root(host_plugin)) == "plugin_install_dir_forbidden"
+    }
+}
+
+test "mcp quorum matches wire mesh family delimiters ratio floor and finite totals" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-quorum-policy"
+            seed_mcp_repo(root)?
+
+            let (family_err, family_text) = call_tool_json(
+                root,
+                5101,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"votes\":[{\"voter_id\":\"a\",\"model_family\":\"custom\\tone\",\"choice\":\"ship\"},{\"voter_id\":\"b\",\"model_family\":\"custom\\ttwo\",\"choice\":\"ship\"}]}",
+            )
+            assert !family_err
+            let family = match parse_json_obj_opt(family_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_i64(family, "distinct_families", 0) == 1
+            assert secure_get_str(family, "outcome", "") == "escalate"
+            assert secure_get_str(family, "reason", "") == "insufficient_model_diversity"
+
+            // A 3/5 majority clears zero but would fail the default 0.66 threshold.
+            let (zero_err, zero_text) = call_tool_json(
+                root,
+                5102,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"quorum_ratio\":0.0,\"votes\":[{\"voter_id\":\"a\",\"model_family\":\"gemini\",\"choice\":\"ship\",\"weight\":3},{\"voter_id\":\"b\",\"model_family\":\"gpt\",\"choice\":\"hold\",\"weight\":2}]}",
+            )
+            assert !zero_err
+            let zero = match parse_json_obj_opt(zero_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_str(zero, "outcome", "") == "consensus"
+            assert secure_get_str(zero, "winner", "") == "ship"
+
+            // Each choice stays finite, only the ballot total overflows.
+            let (overflow_err, overflow_text) = call_tool_json(
+                root,
+                5103,
+                "octopus_mesh",
+                "{\"action\":\"quorum_decide\",\"votes\":[{\"voter_id\":\"a\",\"model_family\":\"gemini\",\"choice\":\"ship\",\"weight\":1e308},{\"voter_id\":\"b\",\"model_family\":\"gpt\",\"choice\":\"hold\",\"weight\":1e308}]}",
+            )
+            assert overflow_err
+            let overflow = match parse_json_obj_opt(overflow_text) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_str(overflow, "error", "") == "invalid_vote"
+        }
     }
 }
 
@@ -3460,6 +3662,75 @@ test "mcp p3-cure strict bft quorum malformed roots fail-closed and overlapping 
 // 39. Pass-3 P1-3, P1-4, P2-11: Bus delivery interop, redacted capsule round-trip, directory entries
 // =========================================================================
 
+test "mcp bus locks the Python recipient sentinel and kernel append uses the current EOF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp_bus_lock_")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let path = std.path.join(dir, "cos.jsonl")
+        let sentinel = std.path.join(dir, ".cos.jsonl.lock")
+        let blocked = {
+            let held = std.sys.Fs.open(sentinel, .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move held)
+            if std.os.target() is .Windows {
+                std.sys.Fs.lock(held, .RangeExclusive { start: 0u64, len: 1u64 })?
+            } else {
+                std.sys.Fs.lock(held, .Exclusive)?
+            }
+            let unrelated = bus_lock(dir, "other.jsonl", 50i64)?
+            defer release_bus_lock(move unrelated)
+            match try bus_lock(dir, "cos.jsonl", 50i64) {
+                .Ok(lock) => {
+                    release_bus_lock(move lock)
+                    false
+                },
+                .Err(err) => err.kind == .TimedOut,
+            }
+        }
+        assert blocked
+        let guard = bus_lock(dir, "cos.jsonl", 50i64)?
+        defer release_bus_lock(move guard)
+        // Open first, then interpose a separate writer before this handle writes.
+        let earlier = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move earlier)
+        bus_append_record(path, std.bytes.of_str("{\"writer\":1}\n").view_of())?
+        std.sys.Fs.write_all(earlier, std.bytes.of_str("{\"writer\":2}\n").view_of())?
+        assert std.sys.Fs.read_text(path)? == "{\"writer\":1}\n{\"writer\":2}\n"
+    }
+}
+
+test "mcp bus acknowledges exact rows sharing an envelope id and advances the Python cursor" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-bus-cursor"
+            seed_mcp_repo(root)?
+            let inbox = std.path.join(root, ".ops/bus_inbox")
+            std.sys.Fs.make_dir_all(inbox)?
+            let path = std.path.join(inbox, "cos.jsonl")
+            let cursor = std.path.join(inbox, "cos.cursor.json")
+            std.sys.write_text(cursor, "{\"recipient_key\":\"@cos\",\"last_seq\":3,\"last_acked_seq\":2,\"acked_idempotency_keys\":[\"old\"]}")?
+            let first = "{\"recipient_key\":\"@cos\",\"seq\":4,\"idempotency_key\":\"key-a\",\"envelope\":{\"envelope_id\":\"shared\",\"message\":\"first body\"}}"
+            let second = "{\"recipient_key\":\"@cos\",\"seq\":5,\"envelope\":{\"envelope_id\":\"shared\",\"idempotency_key\":\"key-b\",\"message\":\"second body\"}}"
+            let third = "{\"recipient_key\":\"@cos\",\"seq\":6,\"idempotency_key\":\"key-c\",\"envelope\":{\"envelope_id\":\"shared\",\"message\":\"third body\"}}"
+            std.sys.write_text(path, "$first\n$second\n$third\n")?
+            let (read_err, peek) = call_tool_json(root, 3820, "bus_inbox", "{}")
+            assert !read_err && peek.contains("\"count\":3") && peek.contains("\"total_files\":1")
+            let (err, result) = call_tool_json(root, 3821, "bus_inbox", "{\"recipient\":\"@cos\",\"ack\":true,\"limit\":2}")
+            assert !err && result.contains("\"count\":2")
+            assert result.contains("first body") && result.contains("second body") && !result.contains("third body")
+            assert std.sys.Fs.read_text(path)? == "$third\n"
+            let saved = std.json.Value.parse(std.sys.Fs.read_text(cursor)?)?
+            assert val_get_i64(saved, "last_seq", 0i64) == 6i64
+            assert val_get_i64(saved, "last_acked_seq", 0i64) == 5i64
+            let keys = val_get_str_list(saved, "acked_idempotency_keys")
+            assert keys.len() == 3u64 && keys[0u64] == "old" && keys[1u64] == "key-a" && keys[2u64] == "key-b"
+            std.sys.write_text(cursor, "{broken")?
+            let (failed, _) = call_tool_json(root, 3822, "bus_inbox", "{\"recipient\":\"@cos\",\"ack\":true}")
+            assert failed && std.sys.Fs.read_text(path)? == "$third\n"
+        }
+    }
+}
+
 test "mcp native bus envelopes retain urgent body and drain one authoritative recipient queue" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -3471,6 +3742,8 @@ test "mcp native bus envelopes retain urgent body and drain one authoritative re
                 "{\"topic\":\"handoff\",\"priority\":\"URGENT\",\"sender\":\"lane-3\",\"recipient\":\" @cos \",\"payload\":{\"msg\":\"ready for review\",\"pr\":2556}}")
             assert !failed
             assert result.contains("cos.jsonl")
+            assert fs_exists_bool(std.path.join(inbox, ".cos.jsonl.lock"))
+            assert !fs_exists_bool(std.path.join(inbox, ".inbox.lock"))
             assert !fs_exists_bool(std.path.join(inbox, "_cos.jsonl"))
             let raw = std.sys.Fs.read_text(path)?
             let record = std.json.Value.parse(raw.trim())?

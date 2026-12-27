@@ -132,11 +132,10 @@ priv fn fed_now_epoch_sec() -> i64 needs { std.sys.Clock } {
 }
 
 priv fn fed_ops_dir(repo_root: str) -> str {
-    let base = repo_root.trim()
-    if base.is_empty() {
+    if repo_root.trim().is_empty() {
         return ".ops"
     }
-    let norm = fed_normalize_slashes(base)
+    let norm = fed_normalize_slashes(repo_root)
     let len = norm.len()
     if len > 0u64 && norm.byte(len - 1u64) == 47u64 {
         return "${norm}.ops"
@@ -523,16 +522,6 @@ priv fn fed_match_kv_secret_end(input: str, pos: u64) -> Option<u64> {
     if end <= pos {
         return .None
     }
-    let key_view: view str = input[pos..end]
-    let key_low = fed_ascii_lower(key_view.to_owned())
-    let is_sensitive = key_low.contains("api_key")
-        || key_low.contains("apikey")
-        || key_low.contains("token")
-        || key_low.contains("secret")
-        || key_low.contains("password")
-    if !is_sensitive {
-        return .None
-    }
     let cur = end
     if cur + 1u64 < n && input.byte(cur) == 92u8
         && (input.byte(cur + 1u64) == 34u8 || input.byte(cur + 1u64) == 39u8) {
@@ -553,6 +542,10 @@ priv fn fed_match_kv_secret_end(input: str, pos: u64) -> Option<u64> {
     }
     let sep = input.byte(cur)
     if sep != 61u8 && sep != 58u8 {
+        return .None
+    }
+    let key_view: view str = input[pos..end]
+    if !fed_sensitive_assignment(key_view.to_owned()) {
         return .None
     }
     let after_sep = cur + 1u64
@@ -794,23 +787,50 @@ pub fn redact_sensitive_text(input: str) -> (str, u64) {
     (result, count)
 }
 
-pub fn is_sensitive_key_name(key: str) -> bool {
-    let low = fed_ascii_lower(key.trim())
-    if low.is_empty() {
-        return false
+// Match whole components, including camelCase, so accessToken and api_token
+// stay private without treating a repository named tokenizer as a credential.
+priv fn fed_key_boundary(key: str, pos: u64) -> bool {
+    if pos == 0u64 || pos == key.len() { return true }
+    let left = key.byte(pos - 1u64)
+    let right = key.byte(pos)
+    if !fed_is_alnum(left) || !fed_is_alnum(right) || left <= 57u8 || right <= 57u8 { return true }
+    if right < 65u8 || right > 90u8 { return false }
+    if left >= 97u8 && left <= 122u8 { return true }
+    // An acronym can precede the word, as in APIToken.
+    pos + 1u64 < key.len() && key.byte(pos + 1u64) >= 97u8 && key.byte(pos + 1u64) <= 122u8
+}
+
+priv fn fed_key_word(key: str, word: str) -> bool {
+    for i in 0u64..key.len() {
+        if fed_match_at_ci(key, i, word) && fed_key_boundary(key, i)
+            && fed_key_boundary(key, i + word.len()) {
+            return true
+        }
     }
-    low.contains("api_key")
-        || low.contains("apikey")
-        || low.contains("token")
-        || low.contains("secret")
-        || low.contains("password")
-        || low.contains("passwd")
-        || low.contains("private_key")
-        || low.contains("credential")
-        || low.contains("authorization")
-        || low.contains("auth_header")
-        || low.contains("bearer")
-        || low.contains("cookie")
+    false
+}
+
+priv fn fed_sensitive_assignment(key: str) -> bool {
+    let words = [
+        "api_key", "api-key", "apikey", "token", "tokens", "accesstoken", "refreshtoken",
+        "idtoken", "secret", "secrets", "clientsecret", "password", "passwd",
+    ]
+    for word in words {
+        if fed_key_word(key, word) { return true }
+    }
+    false
+}
+
+pub fn is_sensitive_key_name(key: str) -> bool {
+    if fed_sensitive_assignment(key) { return true }
+    let words = [
+        "private_key", "private-key", "privatekey", "credential", "credentials", "authorization",
+        "auth_header", "auth-header", "authheader", "bearer", "cookie", "cookies",
+    ]
+    for word in words {
+        if fed_key_word(key, word) { return true }
+    }
+    false
 }
 
 pub fn encode_json_val_redacted(mut out: std.bytes.Bytes, v: std.json.Value) {

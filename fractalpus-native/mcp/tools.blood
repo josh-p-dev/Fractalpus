@@ -435,6 +435,7 @@ priv fn is_memory_ext(name: str) -> bool {
 priv fn is_script_metadata(name: str) -> bool {
     // The compiler writes JSON manifests alongside source, indexes and state.
     ends_with_ci(name, ".json") && name != "capability_index.json"
+        && name != ".autonomic_jit_index.json"
         && name != "active.json" && name != "health.json"
 }
 
@@ -581,25 +582,37 @@ priv fn ledger_complete_tail(bytes: [u8]) -> bool needs { std.sys.Random } fails
     }
 }
 
-priv fn write_at_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let written: u64 = 0u64
-    while written < data.len {
-        let n = std.sys.Fs.write_at(fd, at + written, data[written..data.len])?
-        if n == 0u64 {
-            fail std.sys.io(.BrokenPipe, "short_write")
+// Keep the no-follow descriptor open while checking the append handle. The
+// kernel chooses EOF at write time, including for writers outside our lock.
+priv fn append_jsonl(path: str, checked: std.os.Fd, data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let original = std.sys.Fs.stat_fd(checked)?
+    if original.kind != .File { fail std.sys.io(.Invalid, path) }
+    let fd = std.sys.Fs.open(path, .Append)?
+    try {
+        let opened = std.sys.Fs.stat_fd(fd)?
+        if opened.kind != .File || opened.file_id() != original.file_id() {
+            fail std.sys.io(.Invalid, path)
         }
-        written = written + n
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        },
     }
+    std.sys.Fs.close(move fd)?
 }
 
-priv fn ledger_repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+// A complete, unterminated row needs a separator in the next append.
+priv fn ledger_repair_tail(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let size = std.sys.Fs.size(fd)?
     if size == 0u64 {
-        return 0u64
+        return false
     }
     let last = std.sys.Fs.read_exact_at(fd, size - 1u64, 1u64)?
     if last[0u64] == 10u8 {
-        return size
+        return false
     }
     let end = size
     while end > 0u64 {
@@ -615,20 +628,20 @@ priv fn ledger_repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Ran
         }
     }
     let tail = std.sys.Fs.read_exact_at(fd, end, size - end)?
-    if ledger_complete_tail(tail.view_of())? {
-        write_at_all(fd, size, std.bytes.of_str("\n").view_of())?
-        return size + 1u64
-    }
+    if ledger_complete_tail(tail.view_of())? { return true }
+    // Never truncate a tail we observed changing under an unlocked writer.
+    if std.sys.Fs.size(fd)? != size { fail std.sys.io(.WouldBlock, "ledger_tail_changed") }
     std.sys.Fs.truncate(fd, end)?
-    end
+    false
 }
 
-priv fn iso_utc_ms(epoch_ms: i64) -> str {
-    let dt = std.time.utc(std.time.Timestamp { ns: epoch_ms * 1_000_000i64 })
+priv fn iso_utc_ns(ns: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns })
     let base = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
-    let ms = (epoch_ms % 1000i64 + 1000i64) % 1000i64
-    let pad = if ms < 10i64 { "00" } else if ms < 100i64 { "0" } else { "" }
-    "$base.$pad${ms}Z"
+    let us = (ns % 1_000_000_000i64 + 1_000_000_000i64) % 1_000_000_000i64 / 1000i64
+    let padded = "${1_000_000i64 + us}"
+    let digits: view str = padded[1u64..7u64]
+    "$base.${digits}Z"
 }
 
 priv fn encode_ledger_event_line(
@@ -671,6 +684,11 @@ pub fn append_capability_ledger_entry(
 // Lock the literal Python sidecar with the same Fs.lock primitive and deadline.
 priv fn lock_ledger_file(path: str, timeout_ms: i64) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    lock_sidecar_file(path, timeout_ms, .ExclusiveNonBlocking)?
+}
+
+priv fn lock_sidecar_file(path: str, timeout_ms: i64, mode: std.os.FlockMode) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now().saturating_add(std.num.max(timeout_ms, 0i64).to_u64().saturating_mul(1_000_000u64))
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -678,7 +696,7 @@ priv fn lock_ledger_file(path: str, timeout_ms: i64) -> std.os.Fd
         fail std.sys.io(.Invalid, path)
     }
     loop (pause: u64 = 1_000_000u64) {
-        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        match try std.sys.Fs.lock(fd, mode) {
             .Ok => break,
             .Err(err) => if err.kind != .WouldBlock { fail err },
         }
@@ -718,18 +736,9 @@ pub fn append_capability_ledger_entry_with_timeout(
     }
     let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
     let lock_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl.lock"))
-    let ts_epoch_ms = std.sys.Clock.wall().ns / 1_000_000
-
-    let ts_utc = iso_utc_ms(ts_epoch_ms)
-    let rec = std.bytes.Bytes.with_capacity(640u64)
-    let invoked_ms = if effective { 0u64 } else { latency_ms }
-    encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "invoked", invoked_ms)
-    if effective {
-        encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "effective", latency_ms)
-    }
-    if rec.is_empty() {
-        return .Failed("ledger_encode_failed")
-    }
+    let now_ns = std.sys.Clock.wall().ns
+    let ts_epoch_ms = now_ns / 1_000_000
+    let ts_utc = iso_utc_ns(now_ns)
 
     let lock = try {
         lock_ledger_file(lock_path, lock_timeout_ms)?
@@ -744,8 +753,14 @@ pub fn append_capability_ledger_entry_with_timeout(
         std.sys.IoError { .. } => return .Failed("ledger_open_failed"),
     }
     let wrote = try {
-        let offset = ledger_repair_tail(wfd)?
-        write_at_all(wfd, offset, rec.view_of())?
+        let rec = std.bytes.Bytes.with_capacity(640u64)
+        if ledger_repair_tail(wfd)? { rec.push_byte(10u8) }
+        let invoked_ms = if effective { 0u64 } else { latency_ms }
+        encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "invoked", invoked_ms)
+        if effective {
+            encode_ledger_event_line(mut rec, ts_epoch_ms, ts_utc, tool_name, "effective", latency_ms)
+        }
+        append_jsonl(ledger_path, wfd, rec.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1219,10 +1234,36 @@ priv fn bus_failure(reason: str) -> ToolCallOutcome {
     ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"$reason\"}" }
 }
 
-priv fn bus_lock(inbox_dir: str) -> std.sys.Fs.Lock
+priv linear struct BusLock {
+    guard: std.sys.Fs.Lock,
+    byte_lock: Option<std.os.Fd>,
+}
+
+priv fn bus_lock(dir: str, name: str, timeout_ms: i64 = 5000i64) -> BusLock
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    // The sibling sentinel .inbox.lock survives replacement of any recipient spool.
-    std.sys.Fs.lock_path_within(std.path.join(inbox_dir, "inbox"), std.time.millis(5000i64), .Exclusive)?
+    // Python directory._inbox_lock_file uses .<safe_recipient>.jsonl.lock.
+    let guard = std.sys.Fs.lock_path_within(std.path.join(dir, name), std.time.millis(timeout_ms), .Exclusive)?
+    errdefer std.sys.Fs.Lock.release(move guard)
+    // On POSIX the guard uses Python's flock. On Windows Blood reserves a
+    // high sentinel byte, whereas hooks._hook_envelope locks byte zero.
+    let byte_lock: Option<std.os.Fd> = if std.os.target() is .Windows {
+        let path = std.path.join(dir, ".$name.lock")
+        let fd = lock_sidecar_file(path, timeout_ms, .RangeExclusive { start: 0u64, len: 1u64 })?
+        .Some(move fd)
+    } else { .None }
+    BusLock { guard: move guard, byte_lock: move byte_lock }
+}
+
+priv fn release_bus_lock(move lock: BusLock) needs { std.sys.Fs } {
+    let BusLock { guard, byte_lock } = move lock
+    match move byte_lock {
+        .Some(fd) => {
+            std.sys.Fs.lock(fd, .RangeUnlock { start: 0u64, len: 1u64 }) ?? ()
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => (),
+    }
+    std.sys.Fs.Lock.release(move guard)
 }
 
 priv fn bus_kind(topic: str) -> str {
@@ -1262,8 +1303,7 @@ priv fn bus_message(args: std.SecureMap<str, std.json.Value>, topic: str) -> str
 priv fn bus_append_record(path: str, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
-    let end = std.sys.Fs.size(fd)?
-    write_at_all(fd, end, record)?
+    append_jsonl(path, fd, record)?
 }
 
 priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -1311,7 +1351,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
         std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"inbox_mkdir_failed\"}" },
     }
 
-    let timestamp = iso_utc_ms(epoch_ms)
+    let timestamp = iso_utc_ns(now_ns)
     let to = if recipient.is_empty() { topic.trim() } else { recipient.clone() }
     let env = std.bytes.Bytes.new()
     env.push_str("{\"schema_version\":\"1.0\",\"envelope_id\":\"$id\",\"id\":\"$id\",\"idempotency_key\":\"$id\"")
@@ -1344,12 +1384,6 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     }
     env.push_byte(125u8)
 
-    let lock = try {
-        bus_lock(inbox_dir)?
-    } catch {
-        std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
-    }
-    defer std.sys.Fs.Lock.release(move lock)
     let target_path = if recipient.is_empty() {
         // Topic-only MCP messages have no native recipient queue.
         let prefix = sanitize_filename_token(topic, "msg")
@@ -1362,7 +1396,14 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
         path
     } else {
         let cid = bus_safe_cid(recipient)
-        let path = canonicalize_path_lex(std.path.join(inbox_dir, "$cid.jsonl"))
+        let name = "$cid.jsonl"
+        let path = canonicalize_path_lex(std.path.join(inbox_dir, name))
+        let lock = try {
+            bus_lock(inbox_dir, name)?
+        } catch {
+            std.sys.IoError { .. } => return bus_failure("inbox_lock_failed"),
+        }
+        defer release_bus_lock(move lock)
         let record = std.bytes.Bytes.new()
         match read_file_classified(path) {
             .Missing => (),

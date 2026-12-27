@@ -266,9 +266,8 @@ priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) -> LedgerA
         }
     }
     if !is_roots_refresh_pending(session) && !session.roots_discovery_failed && session.client_roots.len() > 0u64 {
-        let cr0 = session.client_roots[0u64].trim()
-        if !cr0.is_empty() {
-            match validate_effective_repo_root(cr0) {
+        if !session.client_roots[0u64].trim().is_empty() {
+            match validate_effective_repo_root(session.client_roots[0u64]) {
                 .Ok(valid_cr) => return append_capability_ledger_entry(valid_cr, tool_name, false, 0u64),
                 .Err(_) => (),
             }

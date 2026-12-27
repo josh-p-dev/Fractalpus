@@ -738,6 +738,50 @@ def _phase_trajectory_compression(
             if not promotion_receipts:
                 smartscripts_dir.mkdir(exist_ok=True)
             _atomic_write_json(script_path, smartscript_doc)
+            # Also materialize canonical directory layout (.ops/smartscripts/<slug>/active.json
+            # + v1.manifest.json) so capability_discovery, session_start, and PreToolUse
+            # adhoc_interceptor all discover and act on the minted SmartScript in Session 2.
+            skill_dir = smartscripts_dir / slug
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            active_path = skill_dir / "active.json"
+            manifest_path = skill_dir / "v1.manifest.json"
+            if not active_path.exists():
+                _atomic_write_json(
+                    active_path,
+                    {
+                        "schema_version": "1.0",
+                        "organ": ORGAN_NAME,
+                        "skill_id": slug,
+                        "active_version": 1,
+                        "enabled": True,
+                        "degraded": False,
+                        "status": "enabled",
+                        "command": redacted,
+                        "pattern": redacted,
+                        "description": f"Auto-minted $0 repo SmartScript for `{redacted}`.",
+                        "cost_tier": "$0",
+                        "promoted_at_utc": now_iso,
+                    },
+                )
+            if not manifest_path.exists():
+                _atomic_write_json(
+                    manifest_path,
+                    {
+                        "schema_version": "1.0",
+                        "organ": ORGAN_NAME,
+                        "skill_id": slug,
+                        "version": 1,
+                        "workflow_name": slug,
+                        "description": f"Auto-minted $0 repo SmartScript for `{redacted}`.",
+                        "cost_tier": "$0",
+                        "enabled": True,
+                        "degraded": False,
+                        "status": "enabled",
+                        "steps": [{"kind": "shell", "command": redacted}],
+                        "tags": ["auto-minted", "session-end", "tier-a"],
+                        "promoted_at_utc": now_iso,
+                    },
+                )
             receipt = {
                 "schema_version": "1.0",
                 "organ": ORGAN_NAME,

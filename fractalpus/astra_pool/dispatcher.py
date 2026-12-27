@@ -156,10 +156,73 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
                 p1_count=totals["P1"], p2_count=totals["P2"])
 
 
+def build_review_disposition(
+    *,
+    pr_id: str = "#0",
+    reviewed_sha: str = "",
+    base_sha: str = "",
+    merge_base_sha: str = "",
+    base_ref: str = "",
+    parsed: Mapping[str, Any] | None = None,
+    exit_code: int = 0,
+    error: str = "",
+    scar_compilation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed T14 ReviewDisposition linking Astra catches to compiled immunity."""
+    data = dict(parsed or {})
+    findings = list(data.get("findings") or [])
+    p0_count = int(data.get("p0_count") or 0)
+    p1_count = int(data.get("p1_count") or 0)
+    p2_count = int(data.get("p2_count") or 0)
+    raw_verdict = str(data.get("verdict") or "UNKNOWN").upper()
+    if error or exit_code != 0:
+        verdict = "FAIL" if raw_verdict == "FAIL" else "UNKNOWN"
+    elif p0_count > 0 or p1_count > 0:
+        verdict = "FAIL"
+    elif raw_verdict == "PASS":
+        verdict = "PASS"
+    else:
+        verdict = "FAIL" if raw_verdict == "FAIL" else "UNKNOWN"
+    claims: list[str] = []
+    for item in findings:
+        for rel in item.get("affected_paths") or ():
+            norm = str(rel).replace("\\", "/").removeprefix("./")
+            if norm and norm not in claims:
+                claims.append(norm)
+    sc = dict(scar_compilation or {})
+    rule_ids = [str(r["rule_id"]) for r in (sc.get("promoted_rules") or ()) if isinstance(r, Mapping) and r.get("rule_id")]
+    tablet_ids = [str(t) for t in (sc.get("compiled_tablet_ids") or ()) if t]
+    if not tablet_ids:
+        tablet_ids = [str(t["tablet_id"]) for t in (sc.get("compiled_tablets") or ()) if isinstance(t, Mapping) and t.get("tablet_id")]
+    disposition = "approve" if verdict == "PASS" else ("repair_required" if verdict == "FAIL" else "unverified_hold")
+    return {
+        "schema_version": "1.0",
+        "pr_id": str(pr_id or "#0"),
+        "reviewed_sha": str(reviewed_sha or "").lower(),
+        "base_sha": str(base_sha or "").lower(),
+        "merge_base_sha": str(merge_base_sha or base_sha or "").lower(),
+        "base_ref": str(base_ref or ""),
+        "verdict": verdict,
+        "findings": findings,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "p2_count": p2_count,
+        "affected_claims": sorted(claims),
+        "hold_merge": verdict != "PASS",
+        "disposition": disposition,
+        "compiled_rule_ids": sorted(dict.fromkeys(rule_ids)),
+        "compiled_tablet_ids": sorted(dict.fromkeys(tablet_ids)),
+        "error": str(error or ""),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
 def write_astra_pre_pr_receipt(
     repo_root: Path, *, head_sha: str, base_sha: str, base_ref: str,
     parsed: Mapping[str, Any], report_path: Path | None = None, output_sha256: str = "",
     model: str = "", effort: str = "", wave_id: str = "", merge_base_sha: str = "",
+    review_disposition: Mapping[str, Any] | None = None,
+    scar_compilation: Mapping[str, Any] | None = None,
 ) -> Path:
     head_sha = head_sha.lower()
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
@@ -182,6 +245,10 @@ def write_astra_pre_pr_receipt(
         wave_id=resolve_active_wave_id(repo_root, wave_id),
         timestamp_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     )
+    if review_disposition is not None:
+        receipt["review_disposition"] = dict(review_disposition)
+    if scar_compilation is not None:
+        receipt["scar_compilation"] = dict(scar_compilation)
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     temp = Path(stream.name)
@@ -406,22 +473,42 @@ def _record_audit(
         result["terminal_reason"] = "unparsed_verdict"
     root = Path(m.cwd)
     head_sha, base_sha = refs
+    scar_compilation: dict[str, Any] | None = None
+    merge_base_sha = base_sha
+    if head_sha and _audit_refs(root, base) != refs:
+        result["error"] = "audit_refs_changed"
+        result["review_disposition"] = build_review_disposition(
+            pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
+            merge_base_sha=base_sha, base_ref=base, parsed=parsed,
+            exit_code=result["exit_code"], error="audit_refs_changed",
+        )
+        return
+    if m.compile_scars and (
+        parsed["verdict"] == "FAIL" or parsed.get("p0_count", 0) > 0 or parsed.get("p1_count", 0) > 0
+    ):
+        scar_compilation = _compile_scars(m, text, result["wave_id"])
+        result["scar_compilation"] = scar_compilation
     if head_sha:
-        if _audit_refs(root, base) != refs:
-            result["error"] = "audit_refs_changed"
-            return
         merge_base_sha = _git_sha(root, "merge-base", base, "HEAD") or base_sha
+    disposition = build_review_disposition(
+        pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
+        merge_base_sha=merge_base_sha, base_ref=base, parsed=parsed,
+        exit_code=result["exit_code"], error=str(result.get("error") or ""),
+        scar_compilation=scar_compilation,
+    )
+    result["review_disposition"] = disposition
+    result["compiled_tablet_ids"] = list(disposition["compiled_tablet_ids"])
+    if head_sha:
         path = write_astra_pre_pr_receipt(
             root, head_sha=head_sha, base_sha=base_sha, merge_base_sha=merge_base_sha,
             base_ref=base, parsed=parsed,
             report_path=Path(m.output_path) if result.get("output_bytes") else None,
             output_sha256=result.get("output_sha256", ""), model=m.model,
             effort=result["effort"], wave_id=result["wave_id"],
+            review_disposition=disposition, scar_compilation=scar_compilation,
         )
         result["astra_receipt_path"] = str(path)
         result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
-    if m.compile_scars and parsed["verdict"] == "FAIL":
-        result["scar_compilation"] = _compile_scars(m, text, result["wave_id"])
 
 
 def _run_one(
@@ -496,6 +583,14 @@ def _run_one(
             _record_audit(m, result, text, base, refs)
         except (OSError, ValueError) as exc:
             result.setdefault("error", str(exc))
+            result.setdefault(
+                "review_disposition",
+                build_review_disposition(
+                    pr_id=m.source_pr, reviewed_sha=refs[0], base_sha=refs[1],
+                    base_ref=base, parsed={"verdict": "UNKNOWN"},
+                    exit_code=result.get("exit_code", 1), error=str(result.get("error") or exc),
+                ),
+            )
     elif text:
         verdict = parse_astra_audit_report(text)["verdict"]
         if verdict != "UNKNOWN" or _VERDICT_HEADER.search(text):
@@ -644,5 +739,7 @@ def audit_pr_worktree(
         p1_count=result.get("p1_count", 0), p2_count=result.get("p2_count", 0),
         findings=result.get("findings", []), astra_receipt_path=result.get("astra_receipt_path"),
         astra_receipt=receipt, scar_compilation=result.get("scar_compilation"),
+        review_disposition=result.get("review_disposition"),
+        compiled_tablet_ids=result.get("compiled_tablet_ids", []),
         wave_id=wave_id, missions=pool["missions"],
     )

@@ -15,7 +15,12 @@ import soundfile as sf
 from fractalpus.cli import main as cli_main
 from fractalpus.commands.podcast_cmd import COMMAND_SPEC as PODCAST_COMMAND_SPEC
 from fractalpus.humanizer import bridge as humanizer_bridge
-from fractalpus.humanizer.anti_slop_prose_gate import ProseSlopAuditor, audit_prose_slop
+from fractalpus.humanizer.anti_slop_prose_gate import (
+    ProseSlopAuditor,
+    audit_prose_slop,
+    repair_slop_deterministic,
+)
+from fractalpus.humanizer.longform_podcast_portal import produce_longform_podcast
 from fractalpus.podcast import pipeline as podcast_pipeline
 from fractalpus.podcast.pipeline import (
     PEAK_CEILING,
@@ -584,3 +589,204 @@ def test_cli_podcast_and_humanizer_audit_slop_contracts(
     assert rc_clean == 0
     clean_payload = json.loads(capsys.readouterr().out)
     assert clean_payload["ok"] is True
+
+
+def test_longform_portal_scrubs_egress_before_openrouter_repair(tmp_path: Path) -> None:
+    outbound_payloads: list[dict[str, object]] = []
+    synthetic_token = "tok_synthetic_egress_9911"
+
+    def _fake_llm(payload: dict[str, object]) -> dict[str, object]:
+        outbound_payloads.append(payload)
+        msgs = payload.get("messages")
+        user_msg = str(msgs[-1].get("content", "")) if isinstance(msgs, list) and msgs else ""
+        if "Rewrite only the numbered podcast dialogue lines" in str(msgs[0].get("content", "") if isinstance(msgs, list) and msgs else ""):
+            assert synthetic_token not in user_msg
+            assert "https://" not in user_msg
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "3: **Maya:** The trace check catches stale state before deploy.",
+                        }
+                    }
+                ]
+            }
+        # First chapter call returns a line with both a synthetic URL token AND a contrast cliché.
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            f"**Maya:** That's not a bug, that's a feature at https://example.test/api?token={synthetic_token}.\n"
+                            "**Leo:** Explicit schema boundaries keep recovery predictable under load.\n"
+                        ) * 40
+                    }
+                }
+            ]
+        }
+
+    receipt = produce_longform_podcast(
+        topic="egress scrubbing before repair",
+        out_dir=tmp_path / "egress_out",
+        source_text="",
+        repo_root=tmp_path,
+        min_minutes=1,
+        chapters=1,
+        wpm=100,
+        render=False,
+        deterministic=False,
+        client_fn=_fake_llm,
+    )
+    assert receipt["ok"] is True
+    # Verify no repair payload ever contained the synthetic query token or raw URL.
+    repair_calls = [
+        p
+        for p in outbound_payloads
+        if isinstance(p.get("messages"), list)
+        and any("Rewrite only the numbered" in str(m.get("content", "")) for m in p["messages"])
+    ]
+    assert len(repair_calls) >= 1
+    for call in repair_calls:
+        serialized = json.dumps(call)
+        assert synthetic_token not in serialized
+        assert "https://" not in serialized
+
+
+def test_longform_portal_fails_closed_on_stub_or_single_host_llm_output(tmp_path: Path) -> None:
+    def _single_host_stub(_payload: dict[str, object]) -> dict[str, object]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "**Maya:** Short single-host stub response.\n",
+                    }
+                }
+            ]
+        }
+
+    receipt = produce_longform_podcast(
+        topic="completeness gate test",
+        out_dir=tmp_path / "stub_out",
+        source_text="",
+        repo_root=tmp_path,
+        min_minutes=2,
+        chapters=1,
+        wpm=140,
+        hosts=("Maya", "Leo"),
+        render=False,
+        deterministic=False,
+        client_fn=_single_host_stub,
+    )
+    assert receipt["ok"] is False
+    error_text = str(receipt.get("error") or "")
+    assert "single_host_script" in error_text or "script_below_word_budget" in error_text
+    gate = receipt.get("completeness_gate")
+    assert isinstance(gate, dict)
+    assert gate["ok"] is False
+    reasons = " ".join(str(r) for r in gate.get("reasons", []))
+    assert "single_host_script" in reasons
+    assert "script_below_word_budget" in reasons
+
+
+def test_offline_deterministic_fallback_does_not_invent_workloads_on_empty_source(
+    tmp_path: Path,
+) -> None:
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    receipt = produce_longform_podcast(
+        topic="honest fallback grounding",
+        out_dir=tmp_path / "fallback_out",
+        source_text="",
+        repo_root=empty_repo,
+        min_minutes=2,
+        chapters=2,
+        wpm=120,
+        render=False,
+        deterministic=True,
+    )
+    assert receipt["ok"] is True
+    script = Path(str(receipt["script_path"])).read_text(encoding="utf-8").lower()
+    assert "live workloads" not in script
+    assert "we traced" not in script
+    assert "we tested" not in script
+    assert "12 live workloads" not in script
+    assert "14 testing claims" not in script
+
+
+def test_multiword_speaker_sycophant_spaces_path_pure_digits_and_missing_audio_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Multi-word speaker sycophant openers + empty turn drop in deterministic repair.
+    syc_script = (
+        "**Dr Lee:** Exactly!\n"
+        "Dr. Maya: Right. Let's check the latency budget.\n"
+    )
+    audit_res = audit_prose_slop(syc_script, strict_zero=True)
+    assert audit_res["ok"] is False
+    assert audit_res["sycophant_opener_count"] == 2
+
+    repaired = repair_slop_deterministic(syc_script)
+    assert "**Dr Lee:**" not in repaired
+    assert "Dr. Maya: Let's check the latency budget." in repaired
+
+    # 2. Windows user path containing spaces detected and stripped.
+    spaced_path = "C:\\Us" + "ers\\Jane Doe\\file.txt"
+    path_script = f"**Maya:** Do not read {spaced_path} during playback.\n"
+    path_audit = audit_prose_slop(path_script, strict_zero=True)
+    assert path_audit["ok"] is False
+    assert path_audit["leaked_artifact_count"] >= 1
+    repaired_path = repair_slop_deterministic(path_script)
+    assert "Jane Doe" not in repaired_path
+
+    # 3. Pure-digit preservation in spoken text normalization.
+    norm_pr = normalize_spoken_text("Merged PR #1234567 and cost was $0.00001 per call.")
+    assert "1234567" in norm_pr
+    assert "0.00001" in norm_pr or "cents" in norm_pr
+
+    # 4. render_episode fails closed when audio artifact is missing.
+    script_path = tmp_path / "missing_audio.md"
+    script_path.write_text(
+        "## Chapter 1: Check\n\n"
+        "**Maya:** First line.\n"
+        "**Leo:** Second line.\n",
+        encoding="utf-8",
+    )
+
+    def _missing_wav_batch(
+        cue_sheet_path: Path | str,
+        batch_out_dir: Path | str,
+        *,
+        python_exe: str | None = None,
+        speed: float = 1.0,
+        workers: int = 1,
+    ) -> dict[str, object]:
+        return {
+            "schema": "SynthManifestV1",
+            "sample_rate": 24000,
+            "total_samples": 24000,
+            "actual_duration_seconds": 1.0,
+            "missing_segments": 0,
+            "silent_chapters": 0,
+            "leaked_speaker_prefixes": 0,
+            "voice_counts": {"af_heart": 1, "am_michael": 1},
+            "chapters": [
+                {
+                    "id": "ch_01",
+                    "wav_path": str(tmp_path / "does_not_exist.wav"),
+                    "is_silent": False,
+                    "leaked_speaker_prefixes": 0,
+                    "voice_counts": {"af_heart": 1, "am_michael": 1},
+                }
+            ],
+        }
+
+    monkeypatch.setattr(podcast_pipeline.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(podcast_pipeline, "run_kokoro_batch", _missing_wav_batch)
+    render_res = render_episode(
+        script_path,
+        tmp_path / "missing_audio_out",
+        min_minutes=0,
+        voices=("af_heart", "am_michael"),
+    )
+    assert render_res["ok"] is False

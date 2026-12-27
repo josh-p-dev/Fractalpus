@@ -107,29 +107,29 @@ _CHAPTER_BLUEPRINTS: tuple[tuple[str, str, str], ...] = (
 )
 
 _DETERMINISTIC_HOST_A_ANGLES: tuple[str, ...] = (
-    "Look at the numbers around {topic}: when {beat}, teams keep discovering that silent defaults hide real regressions until production exposes them.",
-    "One detail keeps nagging me about {topic}. Under {beat}, the first symptom shows up in tail latency and retry churn long before anyone notices an error counter.",
-    "I pushed back on the early draft for {topic} because skipping explicit receipts makes post-incident review guesswork. Engineers need direct measurements tied to actual runs.",
-    "Think about maintenance cost six months out. Whenever {beat} depends on unwritten conventions, new contributors break invariants without intending to.",
-    "We tested a tighter boundary around {topic} and immediately saw fewer edge-case surprises. Explicit preconditions force bad assumptions into the open early.",
-    "That brings us straight to the tough question here: {question} Answering that with real traces usually changes the design faster than another planning meeting.",
-    "People underestimate how often partial success corrupts downstream state. Recording clear pass or fail status at every handoff keeps recovery straightforward.",
-    "Notice how {claim_phrase} keeps anchoring the conversation. Without concrete baselines like that, every optimization debate turns into pure opinion.",
+    "Focusing on {topic}: when {beat}, teams often discover that silent defaults hide regressions until production exposes them.",
+    "One recurring tension around {topic} is how {beat} behaves under load, where tail latency and retry churn show up before error counters climb.",
+    "Skipping explicit receipts around {topic} makes post-incident review guesswork. Engineers need direct measurements tied to actual runs.",
+    "Think about maintenance cost six months out. Whenever {beat} depends on unwritten conventions, new contributors can break invariants unintentionally.",
+    "Tighter boundaries around {topic} reduce edge-case surprises because explicit preconditions surface invalid assumptions early.",
+    "That brings us to the central question here: {question} Answering that with direct traces usually clarifies the design faster than another planning meeting.",
+    "Partial success can quietly corrupt downstream state. Recording clear pass or fail status at every handoff keeps recovery straightforward.",
+    "Notice how {claim_phrase} anchors this discussion. Without concrete baselines like that, optimization debates drift into pure opinion.",
     "Speed matters, yet predictable failure behavior matters more during crunch weeks. Clean rollback beats clever tuning when inputs behave unexpectedly.",
-    "Whenever I audit a system built around {topic}, I check whether an engineer can inspect the raw output artifact directly without trusting summary prose.",
+    "When auditing a system built around {topic}, the key check is whether an engineer can inspect the raw output artifact directly without trusting summary prose.",
 )
 
 _DETERMINISTIC_HOST_B_ANGLES: tuple[str, ...] = (
-    "That holds up in practice, though I worry about adding friction where teams iterate quickly. If {beat} requires five manual checks, people eventually bypass them.",
-    "Fair pushback on {topic}, and the real tension sits between strictness and throughput. You want checks that catch broken invariants while leaving unrelated work alone.",
-    "When we traced {question} against live workloads, the bottleneck turned out to be repeated serialization rather than raw compute. Fixing that cut wasted cycles immediately.",
-    "I stay skeptical whenever someone claims a change is self-healing without showing how rollback behaves under partial outages. Show me the recovery log first.",
-    "One practical way to handle {topic} is isolating pure decision logic from network side effects. That lets engineers reproduce bugs locally in seconds.",
-    "Keep an eye on {claim_phrase} as volume climbs. Early wins look impressive in isolation, yet memory pressure and lock wait time tell the real story later.",
+    "That holds up in principle, though adding friction where teams iterate quickly carries a real cost. If {beat} requires too many manual checks, people eventually bypass them.",
+    "Fair point on {topic}, and the real tension sits between strictness and throughput. Checks should catch broken invariants while leaving unrelated work alone.",
+    "Looking closely at {question}, repeated serialization and coordination overhead often matter as much as raw compute when throughput scales.",
+    "Any claim that a change is self-healing deserves skepticism until rollback behavior under partial outages is demonstrated in a real recovery log.",
+    "One practical way to handle {topic} is isolating pure decision logic from network side effects so engineers can reproduce failures locally in seconds.",
+    "Keep an eye on {claim_phrase} as volume climbs. Early wins can look clear in isolation while memory pressure and lock wait time tell a different story later.",
     "Good engineering prose and good telemetry share the same rule: state what actually ran, state what skipped, and leave zero room for wishful thinking.",
-    "I noticed teams often over-engineer speculative scaling paths while ignoring malformed inputs right at the front door. Validation at entry pays off faster.",
+    "Teams sometimes over-engineer speculative scaling paths while ignoring malformed inputs right at the front door. Validation at entry pays off faster.",
     "Every extra abstraction layer charges a debugging tax at the worst possible hour. Direct, readable flow wins whenever performance stays within budget.",
-    "Before we move past {beat}, worth flagging one open risk: assumptions baked into today's schema deserve an explicit expiry date and owner.",
+    "Before moving past {beat}, worth flagging one open risk: assumptions baked into today's schema deserve an explicit expiry date and owner.",
 )
 
 
@@ -393,6 +393,76 @@ def _generate_chapter_llm(
     return chapter_text.strip()
 
 
+def _scrub_egress_for_repair(text: str) -> str:
+    """Strip URLs, query tokens, secrets, and user paths before any outbound LLM repair call."""
+    cleaned = scrub_egress_text(str(text or ""))
+    cleaned = _URL_RE.sub("", cleaned)
+    cleaned = _WIN_PATH_RE.sub("", cleaned)
+    cleaned = _UNIX_USER_PATH_RE.sub("", cleaned)
+    cleaned = _HEX_SHA_RE.sub("", cleaned)
+    cleaned = _HEX_WORD_RE.sub("", cleaned)
+    cleaned = cleaned.replace("`", "")
+    return cleaned
+
+
+_ANY_SPEAKER_TURN_RE = re.compile(
+    r"^(?:-\s*)?(?:\*\*)?(?:\[)?"
+    r"([A-Z][A-Za-z0-9'.-]*(?:\s+[A-Z][A-Za-z0-9'.-]*){0,3})"
+    r"(?:\])?(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?(.+)$"
+)
+
+
+def _evaluate_script_completeness(
+    script: str,
+    *,
+    hosts: Sequence[str],
+    min_minutes: int,
+    wpm: int,
+) -> dict[str, Any]:
+    """Fail-closed completeness and host participation gate."""
+    word_count = _count_words(script)
+    min_word_floor = int(0.75 * min_minutes * wpm) if int(min_minutes) >= 1 else 0
+    speaker_turns: dict[str, int] = {}
+    for raw_line in (script or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _ANY_SPEAKER_TURN_RE.match(stripped)
+        if m and m.group(2).strip():
+            speaker = m.group(1).strip()
+            speaker_turns[speaker] = speaker_turns.get(speaker, 0) + 1
+
+    total_turns = sum(speaker_turns.values())
+    reasons: list[str] = []
+    if len(hosts) >= 2:
+        if len(speaker_turns) < 2:
+            reasons.append(
+                f"single_host_script: distinct_hosts={len(speaker_turns)} < 2"
+            )
+        elif total_turns > 0:
+            for speaker, count in speaker_turns.items():
+                share = float(count) / float(total_turns)
+                if share < 0.20:
+                    reasons.append(
+                        f"single_host_script: host '{speaker}' share={share:.2f} < 0.20"
+                    )
+                    break
+
+    if min_word_floor > 0 and word_count < min_word_floor:
+        reasons.append(
+            f"script_below_word_budget: word_count={word_count} < floor={min_word_floor}"
+        )
+
+    return {
+        "ok": len(reasons) == 0,
+        "word_count": word_count,
+        "min_word_floor": min_word_floor,
+        "speaker_turns": speaker_turns,
+        "distinct_hosts": len(speaker_turns),
+        "reasons": reasons,
+    }
+
+
 def _attempt_llm_line_repair(
     script: str,
     findings: Sequence[Mapping[str, Any]],
@@ -412,9 +482,11 @@ def _attempt_llm_line_repair(
         return script
 
     target_indices = target_indices[:25]
-    numbered = "\n".join(f"{idx + 1}: {lines[idx]}" for idx in target_indices)
+    numbered = "\n".join(
+        f"{idx + 1}: {_scrub_egress_for_repair(lines[idx])}" for idx in target_indices
+    )
     issues = "\n".join(
-        f"- Line {item.get('line_number')}: {item.get('kind')} ({item.get('detail', '')})"
+        f"- Line {item.get('line_number')}: {item.get('kind')} ({_scrub_egress_for_repair(str(item.get('detail', '')))})"
         for item in findings[:25]
     )
 
@@ -703,6 +775,8 @@ def produce_longform_podcast(
     script = "\n\n".join(chapter_sections).strip() + "\n"
 
     # Stage 4 — Automatic S0 ProseSlopAuditor + Targeted Repair Loop
+    # Always run deterministic egress/artifact scrubbing before any outbound LLM repair.
+    script = _scrub_egress_for_repair(script)
     slop_audit = audit_prose_slop(script, strict_zero=True)
     repair_passes: list[dict[str, Any]] = []
 
@@ -722,7 +796,7 @@ def produce_longform_podcast(
                 host_b,
             )
             if repaired_llm != script:
-                script = repaired_llm
+                script = _scrub_egress_for_repair(repaired_llm)
                 llm_applied = True
 
         script = repair_slop_deterministic(script)
@@ -754,6 +828,13 @@ def produce_longform_podcast(
         or int(slop_audit.get("sycophant_opener_count", 0)) > 0
         or slop_audit.get("ok") is not True
     )
+    completeness_gate = _evaluate_script_completeness(
+        script,
+        hosts=hosts,
+        min_minutes=min_minutes,
+        wpm=wpm,
+    )
+    completeness_failed = completeness_gate.get("ok") is not True
 
     # Stage 5 — Hosted Jev 1.16.0 S1 Listenability Check (fail-open)
     jev_listenability = _run_jev_listenability_check(
@@ -797,6 +878,13 @@ def produce_longform_podcast(
         ok = False
         reasons = ", ".join(str(r) for r in (slop_audit.get("reasons") or [])) or "slop_audit_failed"
         error = f"slop_audit_failed_closed: {reasons}"
+    elif completeness_failed:
+        ok = False
+        reasons = (
+            ", ".join(str(r) for r in (completeness_gate.get("reasons") or []))
+            or "completeness_gate_failed"
+        )
+        error = f"completeness_failed_closed: {reasons}"
     elif render:
         try:
             render_receipt = _invoke_render_episode(
@@ -845,6 +933,7 @@ def produce_longform_podcast(
         "retired_metaphors": sorted(retired_metaphors),
         "claims_anchored_count": len(anchors),
         "slop_audit": slop_audit,
+        "completeness_gate": completeness_gate,
         "repair_passes": repair_passes,
         "jev_listenability": jev_listenability,
         "render_receipt": render_receipt,

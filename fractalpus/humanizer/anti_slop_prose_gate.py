@@ -107,20 +107,28 @@ _SYCOPHANT_FILLER_GROUP = (
     r"Couldn't agree more|You nailed it)"
 )
 
+_SPEAKER_PREFIX_PART = (
+    r"(?:-\s*)?(?:\*\*)?(?:\[)?"
+    r"(?:[A-Z][A-Za-z0-9'.-]*(?:\s+[A-Z][A-Za-z0-9'.-]*){0,3})"
+    r"(?:\])?(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?"
+)
+
+_EMPTY_SPEAKER_TURN_RE = re.compile(rf"^{_SPEAKER_PREFIX_PART}$")
+
 _SYCOPHANT_OPENER_RE = re.compile(
-    rf"^(?:-\s*)?(?:\*\*)?(?:\[)?(?:Maya|Leo|[A-Z][a-z]+)(?:\])?(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?"
+    rf"^{_SPEAKER_PREFIX_PART}"
     rf"{_SYCOPHANT_FILLER_GROUP}(?:[.!,\s\u2014-]|$)",
     re.IGNORECASE,
 )
 
 _SYCOPHANT_STRIP_RE = re.compile(
-    rf"^((?:-\s*)?(?:\*\*)?(?:\[)?(?:Maya|Leo|[A-Z][a-z]+)(?:\])?(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?)"
+    rf"^({_SPEAKER_PREFIX_PART})"
     rf"{_SYCOPHANT_FILLER_GROUP}[.!,\s\u2014-]+",
     re.IGNORECASE,
 )
 
 _SYCOPHANT_ONLY_RE = re.compile(
-    rf"^((?:-\s*)?(?:\*\*)?(?:\[)?(?:Maya|Leo|[A-Z][a-z]+)(?:\])?(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?)"
+    rf"^({_SPEAKER_PREFIX_PART})"
     rf"{_SYCOPHANT_FILLER_GROUP}[.!,\s\u2014-]*$",
     re.IGNORECASE,
 )
@@ -128,7 +136,9 @@ _SYCOPHANT_ONLY_RE = re.compile(
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _FENCE_RE = re.compile(r"```")
 _INLINE_BACKTICK_RE = re.compile(r"`[^`]*`|`")
-_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`]+(?:\\[^\s\"'`]+)*")
+_WIN_USER_PATH_RE = re.compile(
+    r"[A-Za-z]:\\Users\\(?:[^\\\"'`\r\n]+\\)+[^\s\\\"'`\r\n]+|[A-Za-z]:\\Users\\[^\\\s\"'`]+"
+)
 _POSIX_USER_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'`]+(?:/[^\s\"'`]+)*")
 _REPO_PATH_RE = re.compile(
     r"\b(?:fractalpus|tests|scripts|hooks|pcp)/[A-Za-z0-9_./-]+\.(?:py|rs|ts|js|md|json|toml|yml|yaml|blood)\b"
@@ -382,10 +392,12 @@ def _repair_line_sycophant(line: str) -> str:
     if match:
         prefix = match.group(1)
         remainder = _capitalize_first_alpha(stripped[match.end() :].lstrip())
+        if not remainder:
+            return ""
         return f"{leading_ws}{prefix}{remainder}"
     only_match = _SYCOPHANT_ONLY_RE.match(stripped)
     if only_match:
-        return f"{leading_ws}{only_match.group(1).rstrip()}"
+        return ""
     return line
 
 
@@ -420,6 +432,8 @@ def repair_slop_deterministic(
         if retired_metaphors:
             line = _strip_retired_metaphor_terms(line, retired_metaphors)
         line = re.sub(r"[ \t]{2,}", " ", line).rstrip()
+        if raw_line.strip() and (not line.strip() or _EMPTY_SPEAKER_TURN_RE.match(line.strip())):
+            continue
         repaired_lines.append(line)
     result = "\n".join(repaired_lines)
     if text.endswith("\n") and result:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -138,10 +140,16 @@ def main() -> int:
         if wav_path.is_file() and meta_path.is_file():
             try:
                 cached = json.loads(meta_path.read_text(encoding="utf-8"))
-                if cached.get("checksum") == checksum and not cached.get("is_silent", True):
+                cached_missing = int(cached.get("missing_segments", 0))
+                if (
+                    cached.get("checksum") == checksum
+                    and not cached.get("is_silent", True)
+                    and cached_missing == 0
+                ):
                     resumed = True
                     chapter_records.append(cached)
                     total_samples += int(cached.get("samples", 0))
+                    missing_segments += cached_missing
                     leaked_speaker_prefixes += int(cached.get("leaked_speaker_prefixes", 0))
                     for v, cnt in (cached.get("voice_counts") or {}).items():
                         voice_counts[v] = voice_counts.get(v, 0) + int(cnt)
@@ -471,22 +479,26 @@ def run_kokoro_batch(
             return json.loads(manifest_path.read_text(encoding="utf-8"))
         return json.loads((proc.stdout or "{}").strip())
 
+    seen_ids: set[str] = set()
+    normalized_chapters: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chapters):
+        ch_copy = dict(ch) if isinstance(ch, dict) else {}
+        raw_id = str(ch_copy.get("id") or "").strip()
+        if not raw_id or raw_id in seen_ids:
+            ch_id = f"ch_{idx + 1:02d}"
+            while ch_id in seen_ids:
+                ch_id = f"{ch_id}_{idx + 1:02d}"
+            ch_copy["id"] = ch_id
+        else:
+            ch_copy["id"] = raw_id
+        seen_ids.add(ch_copy["id"])
+        normalized_chapters.append(ch_copy)
+    chapters = normalized_chapters
+
     shard_count = min(worker_count, len(chapters))
     shards: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(shard_count)]
     for idx, ch in enumerate(chapters):
         shards[idx % shard_count].append((idx, ch))
-
-    shard_specs: list[tuple[int, Path, Path, list[int]]] = []
-    for s_idx, shard_items in enumerate(shards):
-        shard_dir = out_path / f"_shard_{s_idx:02d}"
-        shard_dir.mkdir(parents=True, exist_ok=True)
-        shard_cue = dict(cue_sheet)
-        shard_cue["chapters"] = [ch for _, ch in shard_items]
-        shard_cue_path = shard_dir / "cue_sheet.json"
-        shard_cue_path.write_text(
-            json.dumps(shard_cue, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        shard_specs.append((s_idx, shard_dir, shard_cue_path, [orig_idx for orig_idx, _ in shard_items]))
 
     def _run_shard(spec: tuple[int, Path, Path, list[int]]) -> tuple[int, dict[str, Any], list[int], Path]:
         s_idx, shard_dir, shard_cue_path, orig_indices = spec
@@ -513,9 +525,6 @@ def run_kokoro_batch(
             shard_manifest = json.loads((proc.stdout or "{}").strip())
         return s_idx, shard_manifest, orig_indices, shard_dir
 
-    with ThreadPoolExecutor(max_workers=shard_count) as pool:
-        shard_results = list(pool.map(_run_shard, shard_specs))
-
     merged_chapters_dir = out_path / "chapters"
     merged_chapters_dir.mkdir(parents=True, exist_ok=True)
 
@@ -529,47 +538,65 @@ def run_kokoro_batch(
     device = "cpu"
     gpu_name = "cpu"
 
-    for pos, (_s_idx, shard_manifest, orig_indices, _shard_dir) in enumerate(shard_results):
-        if pos == 0:
-            sample_rate = int(shard_manifest.get("sample_rate") or KOKORO_SAMPLE_RATE)
-            device = str(shard_manifest.get("device") or "cpu")
-            gpu_name = str(shard_manifest.get("gpu_name") or "cpu")
-
-        total_samples += int(shard_manifest.get("total_samples") or 0)
-        missing_segments += int(shard_manifest.get("missing_segments") or 0)
-        silent_chapters += int(shard_manifest.get("silent_chapters") or 0)
-        leaked_speaker_prefixes += int(shard_manifest.get("leaked_speaker_prefixes") or 0)
-        for v, cnt in (shard_manifest.get("voice_counts") or {}).items():
-            voice_counts[str(v)] = voice_counts.get(str(v), 0) + int(cnt)
-
-        shard_chapters = shard_manifest.get("chapters") or []
-        for local_idx, rec in enumerate(shard_chapters):
-            orig_idx = (
-                orig_indices[local_idx]
-                if local_idx < len(orig_indices)
-                else len(ordered_records) + local_idx
+    with ExitStack() as stack:
+        shard_specs: list[tuple[int, Path, Path, list[int]]] = []
+        for s_idx, shard_items in enumerate(shards):
+            shard_dir = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="kokoro_shard_", dir=out_path)
+                )
             )
-            rec_copy = dict(rec)
-            raw_wav = rec_copy.get("wav_path")
-            if raw_wav:
-                src_wav = Path(str(raw_wav))
-                if src_wav.is_file():
-                    dest_wav = merged_chapters_dir / src_wav.name
-                    if src_wav.resolve() != dest_wav.resolve():
-                        shutil.move(str(src_wav), str(dest_wav))
-                    rec_copy["wav_path"] = str(dest_wav)
-                    src_meta = src_wav.with_suffix(".meta.json")
-                    if src_meta.is_file():
-                        dest_meta = merged_chapters_dir / src_meta.name
-                        if src_meta.resolve() != dest_meta.resolve():
-                            shutil.move(str(src_meta), str(dest_meta))
-            ordered_records.append((orig_idx, rec_copy))
+            shard_cue = dict(cue_sheet)
+            shard_cue["chapters"] = [ch for _, ch in shard_items]
+            shard_cue_path = shard_dir / "cue_sheet.json"
+            shard_cue_path.write_text(
+                json.dumps(shard_cue, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            shard_specs.append(
+                (s_idx, shard_dir, shard_cue_path, [orig_idx for orig_idx, _ in shard_items])
+            )
+
+        with ThreadPoolExecutor(max_workers=shard_count) as pool:
+            shard_results = list(pool.map(_run_shard, shard_specs))
+
+        for pos, (_s_idx, shard_manifest, orig_indices, _shard_dir) in enumerate(shard_results):
+            if pos == 0:
+                sample_rate = int(shard_manifest.get("sample_rate") or KOKORO_SAMPLE_RATE)
+                device = str(shard_manifest.get("device") or "cpu")
+                gpu_name = str(shard_manifest.get("gpu_name") or "cpu")
+
+            total_samples += int(shard_manifest.get("total_samples") or 0)
+            missing_segments += int(shard_manifest.get("missing_segments") or 0)
+            silent_chapters += int(shard_manifest.get("silent_chapters") or 0)
+            leaked_speaker_prefixes += int(shard_manifest.get("leaked_speaker_prefixes") or 0)
+            for v, cnt in (shard_manifest.get("voice_counts") or {}).items():
+                voice_counts[str(v)] = voice_counts.get(str(v), 0) + int(cnt)
+
+            shard_chapters = shard_manifest.get("chapters") or []
+            for local_idx, rec in enumerate(shard_chapters):
+                orig_idx = (
+                    orig_indices[local_idx]
+                    if local_idx < len(orig_indices)
+                    else len(ordered_records) + local_idx
+                )
+                rec_copy = dict(rec)
+                raw_wav = rec_copy.get("wav_path")
+                if raw_wav:
+                    src_wav = Path(str(raw_wav))
+                    if src_wav.is_file():
+                        dest_wav = merged_chapters_dir / src_wav.name
+                        if src_wav.resolve() != dest_wav.resolve():
+                            shutil.move(str(src_wav), str(dest_wav))
+                        rec_copy["wav_path"] = str(dest_wav)
+                        src_meta = src_wav.with_suffix(".meta.json")
+                        if src_meta.is_file():
+                            dest_meta = merged_chapters_dir / src_meta.name
+                            if src_meta.resolve() != dest_meta.resolve():
+                                shutil.move(str(src_meta), str(dest_meta))
+                ordered_records.append((orig_idx, rec_copy))
 
     ordered_records.sort(key=lambda item: item[0])
     chapter_records = [rec for _, rec in ordered_records]
-
-    for _, shard_dir, _, _ in shard_specs:
-        shutil.rmtree(shard_dir, ignore_errors=True)
 
     manifest = {
         "schema": "SynthManifestV1",

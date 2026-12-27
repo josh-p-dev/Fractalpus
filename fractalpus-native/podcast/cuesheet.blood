@@ -61,7 +61,7 @@ priv fn parse_voices_csv(voices_csv: str) -> Vec<str> needs {} {
         }
     }
     if out.len() >= 2u64 {
-        return [out[0u64].clone(), out[1u64].clone()]
+        return out
     }
     if out.len() == 1u64 {
         return [out[0u64].clone(), "am_michael"]
@@ -152,6 +152,13 @@ priv fn strip_markdown_links(s: str) -> str needs {} {
     out.to_str() ?? s
 }
 
+priv fn is_url_token(tok: str) -> bool needs {} {
+    std.text.starts_with(tok, "http://")
+        || std.text.starts_with(tok, "https://")
+        || std.text.starts_with(tok, "(http://")
+        || std.text.starts_with(tok, "(https://")
+}
+
 pub fn sanitize_spoken_text(input: str) -> str needs {} {
     let no_links = strip_markdown_links(input)
     let cleaned = std.bytes.Bytes.with_capacity(no_links.len())
@@ -172,7 +179,7 @@ pub fn sanitize_spoken_text(input: str) -> str needs {} {
         if tok.is_empty() {
             continue
         }
-        if is_git_sha_token(tok) {
+        if is_url_token(tok) || is_git_sha_token(tok) {
             continue
         }
         if !first {
@@ -494,7 +501,10 @@ pub fn compile_cuesheet(
     }
 
     let segments: Vec<CueSegment> = []
-    let seen_chapters: Vec<str> = []
+    let chapters: Vec<CueChapter> = []
+    let cur_ch_title = ""
+    let has_cur_ch = false
+    let cur_ch_segs: Vec<CueSegment> = []
     let seen_speakers: Vec<str> = []
     let total_words: u64 = 0u64
     let seg_idx: u64 = 0u64
@@ -505,15 +515,17 @@ pub fn compile_cuesheet(
         if spoken.is_empty() {
             continue
         }
-        let ch_found = for c in 0u64..seen_chapters.len() {
-            if seen_chapters[c] == turn.chapter {
-                break true
-            }
-        } else {
-            false
-        }
-        if !ch_found {
-            seen_chapters.push(turn.chapter.clone())
+        if !has_cur_ch {
+            cur_ch_title = turn.chapter.clone()
+            has_cur_ch = true
+        } else if cur_ch_title != turn.chapter {
+            chapters.push(CueChapter {
+                id: format_chapter_id(chapters.len() + 1u64),
+                title: cur_ch_title.clone(),
+                segments: cur_ch_segs,
+            })
+            cur_ch_segs = []
+            cur_ch_title = turn.chapter.clone()
         }
 
         let sp_slot: u64 = seen_speakers.len()
@@ -541,7 +553,7 @@ pub fn compile_cuesheet(
             } else {
                 520u64
             }
-            segments.push(CueSegment {
+            let seg = CueSegment {
                 index: seg_idx,
                 chapter: turn.chapter.clone(),
                 speaker: turn.speaker.clone(),
@@ -549,24 +561,18 @@ pub fn compile_cuesheet(
                 text: chunk,
                 word_count: wc,
                 pause_ms_after: pause_ms,
-            })
+            }
+            segments.push(seg.clone())
+            cur_ch_segs.push(seg)
             seg_idx = seg_idx + 1u64
         }
     }
 
-    let chapters: Vec<CueChapter> = []
-    for c_i in 0u64..seen_chapters.len() {
-        let ch_title = seen_chapters[c_i].clone()
-        let ch_segs: Vec<CueSegment> = []
-        for s_i in 0u64..segments.len() {
-            if segments[s_i].chapter == ch_title {
-                ch_segs.push(segments[s_i].clone())
-            }
-        }
+    if has_cur_ch && !cur_ch_segs.is_empty() {
         chapters.push(CueChapter {
-            id: format_chapter_id(c_i + 1u64),
-            title: ch_title,
-            segments: ch_segs,
+            id: format_chapter_id(chapters.len() + 1u64),
+            title: cur_ch_title,
+            segments: cur_ch_segs,
         })
     }
 
@@ -578,7 +584,7 @@ pub fn compile_cuesheet(
         ok: true,
         schema: "CueSheetV1",
         voices,
-        chapter_count: seen_chapters.len(),
+        chapter_count: chapters.len(),
         segment_count: segments.len(),
         total_words,
         estimated_duration_seconds,
@@ -679,6 +685,11 @@ pub fn verify_audio_manifest(input: str, fallback_min_minutes: u64) -> VerifyRec
     } else {
         0u64
     }
+    let silent_chapters = if val.get_view("silent_chapters") is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
 
     if segment_count == 0u64 {
         return VerifyReceipt {
@@ -700,6 +711,17 @@ pub fn verify_audio_manifest(input: str, fallback_min_minutes: u64) -> VerifyRec
             segment_count,
             missing_segments,
             reason: "missing_segments",
+        }
+    }
+    if silent_chapters > 0u64 {
+        return VerifyReceipt {
+            ok: false,
+            schema: "VerifyReceiptV1",
+            actual_duration_seconds,
+            min_required_seconds,
+            segment_count,
+            missing_segments,
+            reason: "silent_chapters",
         }
     }
     if leaked_speaker_prefixes > 0u64 {

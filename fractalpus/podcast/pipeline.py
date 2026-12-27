@@ -28,8 +28,9 @@ _SPEAKER_BOLD_RE = re.compile(
 )
 _SPEAKER_BRACKET_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9 _-]{0,31})\]:\s*(.+)$")
 _SPEAKER_BARE_RE = re.compile(
-    r"^([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z0-9][A-Za-z0-9_-]*)?):\s+(.+)$"
+    r"^([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z0-9][A-Za-z0-9_-]*)?):\s*(.+)$"
 )
+_CHAPTER_LABEL_RE = re.compile(r"^chapter\s+\d+\b", re.IGNORECASE)
 _NON_SPEAKER_LABELS = frozenset(
     {
         "http",
@@ -76,11 +77,15 @@ _NON_SPEAKER_LABELS = frozenset(
     }
 )
 _LEAKED_SPEAKER_RE = re.compile(
-    r"^\s*(?:Maya|Leo|Narrator|Host|Speaker)\s*:", re.IGNORECASE
+    r"^\s*(?:Maya|Leo|Narrator|Host|Speaker|Guest|Interviewer|Co-Host|Cohost)\s*:",
+    re.IGNORECASE,
 )
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _URL_RE = re.compile(r"https?://\S+")
-_SHA_RE = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b")
+_SHA_RE = re.compile(
+    r"(?=\b[0-9a-f]{7,40}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}",
+    re.IGNORECASE,
+)
 _VERSION_RE = re.compile(r"\bv(\d+)\.(\d+)(?:\.(\d+))?\b", re.IGNORECASE)
 _ISSUE_REF_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*)\s+#(\d+)\b")
 _SUBCENT_DOLLAR_RE = re.compile(r"\$(0\.00\d+)\b")
@@ -213,7 +218,11 @@ def _replace_version(match: re.Match[str]) -> str:
 
 def _replace_subcent_dollar(match: re.Match[str]) -> str:
     val = float(match.group(1))
-    cents_str = f"{val * 100:.2f}".rstrip("0").rstrip(".")
+    cents = val * 100.0
+    if cents < 0.01:
+        cents_str = f"{cents:.10f}".rstrip("0").rstrip(".")
+    else:
+        cents_str = f"{cents:.2f}".rstrip("0").rstrip(".")
     return f"{cents_str} cents"
 
 
@@ -250,6 +259,8 @@ def _parse_speaker_line(line: str) -> tuple[str, str] | None:
         if match:
             speaker = match.group(1).strip()
             spoken = match.group(2).strip()
+            if _CHAPTER_LABEL_RE.match(speaker):
+                return None
             return (speaker, spoken)
 
     bare_match = _SPEAKER_BARE_RE.match(stripped)
@@ -259,6 +270,7 @@ def _parse_speaker_line(line: str) -> tuple[str, str] | None:
         if (
             len(speaker) <= 24
             and speaker.lower() not in _NON_SPEAKER_LABELS
+            and not _CHAPTER_LABEL_RE.match(speaker)
             and not spoken.startswith("//")
         ):
             return (speaker, spoken)
@@ -602,25 +614,68 @@ def verify_manifest(
         expected_voices if expected_voices is not None else manifest.get("expected_voices")
     )
     effective_expected: int | None = None
+    policy_reasons: list[str] = []
     if raw_expected is not None:
-        try:
-            effective_expected = int(raw_expected)
-        except (TypeError, ValueError):
-            effective_expected = None
+        if isinstance(raw_expected, bool):
+            policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+        else:
+            try:
+                parsed_expected = int(raw_expected)
+                if isinstance(raw_expected, float) and not raw_expected.is_integer():
+                    policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+                elif parsed_expected < 1:
+                    policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+                else:
+                    effective_expected = parsed_expected
+            except (TypeError, ValueError):
+                policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
 
-    voice_counts = _aggregate_voice_counts(manifest, cue_sheet=cue_sheet)
+    chapters = manifest.get("chapters")
+    chapter_voice_counts: dict[str, int] = {}
+    ch_missing_sum = 0
+    ch_leaked_sum = 0
+    if isinstance(chapters, list):
+        for ch in chapters:
+            if not isinstance(ch, Mapping):
+                continue
+            ch_missing_sum += int(ch.get("missing_segments") or 0)
+            ch_leaked_sum += int(ch.get("leaked_speaker_prefixes") or 0)
+            ch_vc = ch.get("voice_counts")
+            if isinstance(ch_vc, Mapping) and ch_vc:
+                for k, v in ch_vc.items():
+                    chapter_voice_counts[str(k)] = chapter_voice_counts.get(str(k), 0) + int(v)
+            else:
+                for seg in ch.get("segments") or []:
+                    if isinstance(seg, Mapping) and seg.get("voice"):
+                        v = str(seg["voice"])
+                        chapter_voice_counts[v] = chapter_voice_counts.get(v, 0) + 1
+
+    raw_vc = manifest.get("voice_counts")
+    if chapter_voice_counts:
+        if isinstance(raw_vc, Mapping) and raw_vc:
+            agg_nonzero = {str(k): int(v) for k, v in raw_vc.items() if int(v) > 0}
+            ch_nonzero = {k: v for k, v in chapter_voice_counts.items() if v > 0}
+            if agg_nonzero != ch_nonzero:
+                policy_reasons.append("voice_counts_mismatch")
+        voice_counts = chapter_voice_counts
+    else:
+        voice_counts = _aggregate_voice_counts(manifest, cue_sheet=cue_sheet)
+
     active_voices = {v: c for v, c in voice_counts.items() if c > 0}
     distinct_active_voices = len(active_voices)
     total_voice_segments = sum(active_voices.values())
 
-    chapters = manifest.get("chapters") or []
-    ch_leaked_sum = 0
-    if isinstance(chapters, list):
-        ch_leaked_sum = sum(
-            int(ch.get("leaked_speaker_prefixes") or 0)
-            for ch in chapters
-            if isinstance(ch, Mapping)
+    if (
+        ("chapters" in manifest or "voice_counts" in manifest)
+        and total_voice_segments == 0
+        and (
+            (isinstance(chapters, list) and len(chapters) == 0)
+            or (isinstance(raw_vc, Mapping) and len(raw_vc) == 0)
+            or (isinstance(raw_vc, Mapping) and sum(int(v) for v in raw_vc.values()) == 0)
         )
+    ):
+        policy_reasons.append("zero_segments")
+
     cue_leaked_count = (
         int(cue_sheet.get("leaked_speaker_prefixes") or 0)
         if isinstance(cue_sheet, Mapping)
@@ -634,7 +689,7 @@ def verify_manifest(
         _count_leaked_in_container(manifest),
     )
 
-    policy_reasons: list[str] = []
+    missing_segments = max(int(manifest.get("missing_segments") or 0), ch_missing_sum)
     if effective_expected is not None and effective_expected >= 2:
         if distinct_active_voices < effective_expected:
             policy_reasons.append(
@@ -652,10 +707,12 @@ def verify_manifest(
         policy_reasons.append(f"leaked_speaker_prefixes: {leaked_speaker_prefixes}")
 
     if prefer_native:
+        native_payload = dict(manifest)
+        native_payload["missing_segments"] = missing_segments
         native = _try_native_podcast(
             "verify",
             ["--input", "-", "--min-minutes", str(min_minutes)],
-            stdin_text=json.dumps(dict(manifest)),
+            stdin_text=json.dumps(native_payload),
         )
         if native is not None:
             native_reasons = [str(r) for r in (native.get("reasons") or [])]
@@ -664,6 +721,7 @@ def verify_manifest(
                     native_reasons.append(reason)
             native["reasons"] = native_reasons
             native["ok"] = bool(native.get("ok", True)) and len(native_reasons) == 0
+            native["missing_segments"] = missing_segments
             native["voice_counts"] = voice_counts
             native["distinct_active_voices"] = distinct_active_voices
             native["expected_voices"] = effective_expected
@@ -672,7 +730,6 @@ def verify_manifest(
 
     min_seconds = float(min_minutes) * 60.0
     actual_seconds = float(manifest.get("actual_duration_seconds") or 0.0)
-    missing_segments = int(manifest.get("missing_segments") or 0)
     silent_chapters = int(manifest.get("silent_chapters") or 0)
     if isinstance(chapters, list):
         silent_chapters = max(
@@ -879,39 +936,25 @@ def render_episode(
     podcast_wav = out / "podcast.wav"
     podcast_mp3 = out / "podcast.mp3"
     ffmpeg = shutil.which("ffmpeg")
+    if output_format != "mp3" or not ffmpeg:
+        podcast_mp3.unlink(missing_ok=True)
+
+    mastering_ok = False
     if ffmpeg and chapter_wavs:
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11",
-                str(podcast_wav),
-            ],
-            shell=False,
-            capture_output=True,
-            text=True,
-            check=True,
-            **windows_silent_subprocess_kwargs(),
-        )
-        if output_format == "mp3":
+        try:
             subprocess.run(
                 [
                     ffmpeg,
                     "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
                     "-i",
+                    str(concat_list),
+                    "-af",
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
                     str(podcast_wav),
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "192k",
-                    str(podcast_mp3),
                 ],
                 shell=False,
                 capture_output=True,
@@ -919,15 +962,34 @@ def render_episode(
                 check=True,
                 **windows_silent_subprocess_kwargs(),
             )
+            if output_format == "mp3":
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(podcast_wav),
+                        "-codec:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        str(podcast_mp3),
+                    ],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            mastering_ok = True
+        except (OSError, subprocess.SubprocessError):
+            mastering_ok = False
     elif chapter_wavs:
-        _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
+        mastering_ok = _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
 
     final_audio = podcast_mp3 if (output_format == "mp3" and podcast_mp3.is_file()) else podcast_wav
-    measured_duration = (
-        _measure_audio_duration(final_audio)
-        if final_audio.is_file()
-        else float(manifest.get("actual_duration_seconds") or 0.0)
-    )
+    audio_exists = final_audio.is_file() and final_audio.stat().st_size > 0
+    measured_duration = _measure_audio_duration(final_audio) if audio_exists else 0.0
     manifest["actual_duration_seconds"] = round(measured_duration, 3)
 
     verification = verify_manifest(
@@ -936,6 +998,12 @@ def render_episode(
         expected_voices=len(set(voice_list)),
         cue_sheet=cue_sheet,
     )
+    if not mastering_ok or not audio_exists:
+        reasons = list(verification.get("reasons") or [])
+        if "missing_audio_artifact" not in reasons:
+            reasons.append("missing_audio_artifact")
+        verification["reasons"] = reasons
+        verification["ok"] = False
     receipt = {
         "ok": verification["ok"],
         "script_path": str(src),

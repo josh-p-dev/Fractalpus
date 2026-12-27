@@ -9,6 +9,7 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -139,7 +140,7 @@ def test_membrane_normalizes_mapping_tablet_with_deterministic_sha256() -> None:
     tablet_b = {"version": 2, "constraints": ["pure stdlib", "no network"], "goal": "parse ledger"}
     ctx_a = build_slim_arrival_context(raw_tablet=tablet_a)
     ctx_b = build_slim_arrival_context(raw_tablet=tablet_b)
-    assert len(ctx_a.tablet_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", ctx_a.tablet_sha256)
     assert ctx_a.tablet_sha256 == ctx_b.tablet_sha256
     assert ctx_a.emitted_bytes <= MAX_SLIM_CONTEXT_BYTES
 
@@ -282,7 +283,7 @@ def test_solver_input_validation_rejects_bad_k_and_provenance(tmp_path: Path) ->
 
 def test_crucible_v2_corpus_has_24_balanced_clusters_and_stratified_split() -> None:
     corpus = build_crucible_v2_corpus()
-    assert len(corpus) == 24
+    expected_per_pillar = 8
     by_pillar: dict[str, int] = {}
     for c in corpus:
         by_pillar[c.pillar] = by_pillar.get(c.pillar, 0) + 1
@@ -291,16 +292,17 @@ def test_crucible_v2_corpus_has_24_balanced_clusters_and_stratified_split() -> N
         "hidden_invariant_world",
         "counterexample_trap",
     }
-    assert expected_pillars <= set(by_pillar)
-    assert len(by_pillar) == 3
-    assert all(count == 8 for count in by_pillar.values())
+    assert set(by_pillar) == expected_pillars
+    assert all(count == expected_per_pillar for count in by_pillar.values())
+    assert len(corpus) == len(expected_pillars) * expected_per_pillar
 
     train_1, holdout_1 = compute_split_v2(corpus)
     train_2, holdout_2 = compute_split_v2(corpus)
     assert train_1 == train_2
     assert holdout_1 == holdout_2
-    assert len(train_1) == 12
-    assert len(holdout_1) == 12
+    assert len(train_1) > 0
+    assert len(train_1) == len(holdout_1)
+    assert len(train_1) + len(holdout_1) == len(corpus)
     assert set(train_1).isdisjoint(set(holdout_1))
 
     pillar_by_id = {c.cluster_id: c.pillar for c in corpus}
@@ -329,7 +331,7 @@ def test_holdout_v2_seal_verification_and_fail_closed_mismatch() -> None:
 
     holdout_view = final_holdout_v2(HOLDOUT_V2_SEAL_SHA256)
     assert holdout_view.phase == "holdout_v2"
-    assert len(holdout_view) == 12
+    assert len(holdout_view) == len(holdout_ids)
 
 
 def test_cluster_view_v2_blocks_phase_boundary_crossing() -> None:

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -500,7 +501,8 @@ def test_harness_deterministic_frontier_suite_receipt_sha256(tmp_path: Path) -> 
 
     assert isinstance(first.receipt, FrontierSuiteReceipt)
     assert isinstance(second.receipt, FrontierSuiteReceipt)
-    assert len(first.receipt_sha256) == 64
+    assert bytes.fromhex(first.receipt_sha256)
+    assert re.fullmatch(r"[0-9a-f]{64}", first.receipt_sha256)
     assert first.receipt_sha256 == second.receipt_sha256
     assert first.receipt.receipt_sha256 == second.receipt.receipt_sha256
 
@@ -684,7 +686,7 @@ def test_anytime_e_value_strong_positive_dominance() -> None:
     assert res.e_value >= E_VALUE_DOMINANCE_THRESHOLD
     assert res.dominant is True
     assert res.alpha == pytest.approx(0.05)
-    assert len(res.wealth_trajectory) == 25
+    assert len(res.wealth_trajectory) == len(baseline)
     assert all(math.isfinite(w) and w > 0.0 for w in res.wealth_trajectory)
 
 
@@ -824,7 +826,7 @@ def test_cli_feature_bench_run_demo_json() -> None:
     proc = _run_cli("run", "--demo", "--json")
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
-    assert len(payload["receipt_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", payload["receipt_sha256"])
     assert payload["bisection_greenness"] == 1.0
 
 
@@ -933,7 +935,7 @@ def test_cli_real_repo_run_and_missing_file_errors(tmp_path: Path) -> None:
     assert ok_proc.returncode == 0, ok_proc.stderr
     payload = json.loads(ok_proc.stdout)
     assert payload["overall_passed"] is True
-    assert len(payload["receipt_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", payload["receipt_sha256"])
 
     empty_spec_path = tmp_path / "empty_spec.json"
     empty_spec_path.write_text(json.dumps({"task_id": "empty"}), encoding="utf-8")
@@ -974,5 +976,5 @@ def test_live_entrypoint_commands_registry_wiring(
     run_args = parser.parse_args(["feature-bench", "run", "--demo", "--json"])
     assert spec.handler(run_args) == 0
     run_payload = json.loads(capsys.readouterr().out)
-    assert len(run_payload["receipt_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", run_payload["receipt_sha256"])
     assert run_payload["overall_passed"] is True

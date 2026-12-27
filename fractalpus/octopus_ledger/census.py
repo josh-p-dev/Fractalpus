@@ -49,6 +49,56 @@ _HOOK_PY_PATH_RE = re.compile(r"(?:\./)?(hooks/[A-Za-z0-9_./-]+\.py)\b")
 _EXCLUDED_BLOOD_DIRS = frozenset(
     {"neg_compile_test", "negative_compile", "target", ".blood-cache"}
 )
+_BOILERPLATE_FILENAMES = frozenset(
+    {
+        "__init__.py",
+        "__main__.py",
+        "_build_backend.py",
+        "_paths.py",
+        "types.py",
+        "models.py",
+        "schema.py",
+        "constants.py",
+        "_constants.py",
+        "_helpers.py",
+        "_shared.py",
+    }
+)
+_CANONICAL_CAPABILITY_ALIASES: dict[str, str] = {
+    "architect_cones": "fractalpus.architect.ast_conflict_cones",
+    "architect_scan": "fractalpus.architect.wave_compiler",
+    "blood_bench": "fractalpus.commands.blood_bench_cell",
+    "day0_awakening": "fractalpus.octopus_bootstrap.day0",
+    "smartscripts_seed": "fractalpus.smartscripts.stack_packs",
+    "smartscript_adhoc_interceptor": "fractalpus.smartscripts.adhoc_interceptor",
+    "stack_profiler": "fractalpus.stack_profiler.detector",
+    "cognitive_profiler": "fractalpus.cognitive_profiler",
+    "worktree_pool": "fractalpus.bus.worktree_pool",
+    "oss_shield": "fractalpus.oss_shield",
+    "anti_sandbag_auditor": "fractalpus.anti_sandbag_auditor",
+    "elegance_gate": "fractalpus.elegance_gate",
+    "pcp.capability_hints": "fractalpus.infra.card_hints",
+    "pre_pr_verify": "fractalpus.smartscripts.fleet_ops",
+    "ci_unblock": "fractalpus.smartscripts.fleet_ops",
+    "merge_closeout": "fractalpus.smartscripts.fleet_ops",
+    "retire_and_prune": "fractalpus.smartscripts.fleet_ops",
+    "seed_epic_tree": "fractalpus.smartscripts.fleet_ops",
+    "shift_rotate": "fractalpus.smartscripts.fleet_ops",
+    "stack_python_verify": "fractalpus.smartscripts.stack_packs",
+    "stack_rust_cargo_verify": "fractalpus.smartscripts.stack_packs",
+    "stack_node_ts_verify": "fractalpus.smartscripts.stack_packs",
+    "stack_blood_verify_prune": "fractalpus.smartscripts.stack_packs",
+}
+
+
+def _organ_subsystem(organ_id: str, kind: str) -> str:
+    """Return canonical domain subsystem key for an organ or Blood crate."""
+    if kind == "native_crate" or organ_id.startswith("native."):
+        return organ_id
+    parts = organ_id.split(".")
+    if len(parts) >= 2 and parts[0] == "fractalpus":
+        return f"fractalpus.{parts[1]}"
+    return parts[0] or "unknown"
 
 
 def _utc_now_iso() -> str:
@@ -114,7 +164,7 @@ def _discover_python_organs(repo_root: Path) -> list[dict[str, str]]:
 
     organs: list[dict[str, str]] = []
     for py_file in sorted(pkg_root.rglob("*.py")):
-        if "__pycache__" in py_file.parts:
+        if "__pycache__" in py_file.parts or py_file.name in _BOILERPLATE_FILENAMES:
             continue
         rel_path = py_file.relative_to(repo_root).as_posix()
         module_id = _path_to_module_id(rel_path)
@@ -567,10 +617,22 @@ def _match_event_to_organ(
     stem_map: dict[str, str],
     norm_map: dict[str, str],
 ) -> str | None:
-    """Match a ledger event ID to a discovered ``organ_id``."""
+    """Match a ledger event ID (including canonical aliases/prefixes) to a discovered ``organ_id``."""
     candidates = [event_id]
     if event_id.startswith("organ:") and len(event_id) > 6:
         candidates.append(event_id[6:])
+    if event_id.startswith("mcp:"):
+        candidates.append("fractalpus.mcp_server.tools")
+    elif event_id.startswith("peer_reviewer:"):
+        candidates.append("fractalpus.astra_pool.dispatcher")
+    elif event_id.startswith("native_blood.") and len(event_id) > len("native_blood."):
+        candidates.append(f"native.{event_id[len('native_blood.'):]}")
+    elif event_id.startswith("stack-"):
+        candidates.append("fractalpus.smartscripts.stack_packs")
+    norm_id = _normalize_hyphen_underscore(event_id)
+    alias_target = _CANONICAL_CAPABILITY_ALIASES.get(norm_id)
+    if alias_target:
+        candidates.append(alias_target)
     for cand in candidates:
         if cand in exact_map:
             return exact_map[cand]
@@ -584,6 +646,10 @@ def _match_event_to_organ(
         norm = _normalize_hyphen_underscore(cand)
         if norm in norm_map:
             return norm_map[norm]
+        if norm in _CANONICAL_CAPABILITY_ALIASES:
+            mapped = _CANONICAL_CAPABILITY_ALIASES[norm]
+            if mapped in exact_map:
+                return exact_map[mapped]
     return None
 
 
@@ -593,6 +659,7 @@ def _new_stats_bucket() -> dict[str, Any]:
         "enabled": 0,
         "invoked": 0,
         "effective": 0,
+        "verified_effective": 0,
         "latency_ms_sum": 0.0,
         "latency_ms_count": 0,
         "tokens_saved_est": 0,
@@ -615,6 +682,14 @@ def _record_event_into_bucket(
         bucket["invoked"] += 1
     elif state == "effective":
         bucket["effective"] += 1
+        d_map = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+        if (
+            event.get("provenance") == "live_execution"
+            and not d_map.get("unverified_effective")
+            and not d_map.get("downgraded_from")
+            and d_map.get("operational_credit") != 0.0
+        ):
+            bucket["verified_effective"] += 1
 
     detail = event.get("detail")
     detail_dict = detail if isinstance(detail, dict) else {}
@@ -639,13 +714,11 @@ def _record_event_into_bucket(
 
 
 def _classify_organ(invoked: int, effective: int, wired: bool) -> str:
+    if invoked <= 0:
+        return "WIRED_IDLE" if wired else "UNWIRED"
     if effective > 0:
         return "EFFECTIVE_LIVE"
-    if invoked > 0:
-        return "INVOKED_ONLY"
-    if wired:
-        return "WIRED_IDLE"
-    return "UNWIRED"
+    return "INVOKED_ONLY"
 
 
 def _inactivity_classification(status: str, invoked: int, effective: int) -> str:
@@ -713,6 +786,7 @@ def run_organ_census(
     top_n: int = 10,
     status_filter: str | None = None,
     emit_receipt: bool = False,
+    persist_backlog: bool | None = None,
 ) -> dict[str, Any]:
     """Run a dynamic capability census across Python modules and Blood native crates."""
     t0 = time.perf_counter()
@@ -746,7 +820,41 @@ def run_organ_census(
     ledger_tokens_saved = 0
     ledger_cost_saved = 0.0
 
+    def _is_operational_live(ev: dict[str, Any]) -> bool:
+        from fractalpus.effective_work import is_live_event
+
+        return is_live_event(ev)
+
+    raw_provenance_present: dict[str, bool] = {}
+    if resolved_ledger.is_file():
+        try:
+            with resolved_ledger.open("r", encoding="utf-8", errors="replace") as _fh:
+                for _ln in _fh:
+                    _s = _ln.strip()
+                    if not _s:
+                        continue
+                    try:
+                        _obj = json.loads(_s)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(_obj, dict):
+                        _eid = str(_obj.get("event_id") or "")
+                        _key = _eid or f"{_obj.get('organ_id') or _obj.get('capability_id')}|{_obj.get('state') or _obj.get('event_type')}|{_obj.get('ts_utc') or _obj.get('timestamp_utc')}"
+                        raw_provenance_present[_key] = "provenance" in _obj and _obj["provenance"] is not None
+        except OSError:
+            pass
+
     for event in events:
+        _ev_key = str(event.get("event_id") or "") or f"{event.get('organ_id') or event.get('capability_id')}|{event.get('state') or event.get('event_type')}|{event.get('ts_utc') or event.get('timestamp_utc')}"
+        _has_explicit_prov = raw_provenance_present.get(_ev_key, True)
+        _has_non_live_flag = any(
+            container.get(flag)
+            for container in (event, event.get("detail"))
+            if isinstance(container, dict)
+            for flag in ("dry_run", "fixture", "synthetic_test")
+        )
+        if _has_non_live_flag or (_has_explicit_prov and not _is_operational_live(event)):
+            continue
         raw_id = event.get("organ_id") or event.get("capability_id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             continue
@@ -813,6 +921,7 @@ def run_organ_census(
                 "status": status,
                 "inactivity_classification": inactivity_class,
                 "compost_eligible": False,
+                "operational_credit": 1.0 if (invoked > 0 and int(stats.get("verified_effective", 0)) > 0) else 0.0,
                 "wired": wired,
                 "reachable_from": reachable_from,
                 "available": int(stats["available"]),
@@ -852,14 +961,20 @@ def run_organ_census(
             "organ_id": row["organ_id"],
             "kind": row["kind"],
             "rel_path": row["rel_path"],
-            "status": row["status"],
+            "status": "open",
+            "discovery_status": row["status"],
             "classification": row["inactivity_classification"],
+            "gap_type": "INTEGRATION_GAP" if row["status"] == "UNWIRED" else "UNREALIZED_POTENTIAL",
+            "operational_credit": 0.0,
             "compost_eligible": False,
+            "owner": "org",
+            "owner_scope": "org",
+            "diagnostic_checks": ["check_trigger", "check_discovery", "check_consumer"],
             "autophagy_min_waves": autophagy_min_waves,
             "recommended_action": _recommended_action(row["status"]),
         }
         for row in organ_rows
-        if row["invoked"] == 0 and row["effective"] == 0
+        if row["invoked"] == 0
     ]
     unrealized_potential = [
         item for item in integration_gaps if item["classification"] == "UNREALIZED_POTENTIAL"
@@ -895,13 +1010,58 @@ def run_organ_census(
         "cost_usd_saved": round(ledger_cost_saved, 6),
     }
 
+    subsystem_counts: dict[str, dict[str, Any]] = {}
+    unwired_by_subsystem: dict[str, list[str]] = defaultdict(list)
+    for row in organ_rows:
+        subsys = _organ_subsystem(row["organ_id"], row["kind"])
+        sb = subsystem_counts.setdefault(
+            subsys,
+            {
+                "total": 0,
+                "effective_live": 0,
+                "invoked_only": 0,
+                "wired_idle": 0,
+                "unwired": 0,
+                "operational_credit": 0.0,
+            },
+        )
+        sb["total"] += 1
+        sb[row["status"].lower()] += 1
+        if row["operational_credit"] > sb["operational_credit"]:
+            sb["operational_credit"] = row["operational_credit"]
+        if row["status"] == "UNWIRED":
+            unwired_by_subsystem[subsys].append(row["organ_id"])
+
+    unwired_subsystem_gaps = [
+        {
+            "item_id": f"subsystem:{subsys}",
+            "organ_id": subsys,
+            "kind": "subsystem",
+            "status": "open",
+            "discovery_status": "UNWIRED",
+            "classification": "UNREALIZED_POTENTIAL",
+            "gap_type": "INTEGRATION_GAP",
+            "operational_credit": 0.0,
+            "compost_eligible": False,
+            "owner": "org",
+            "owner_scope": "org",
+            "diagnostic_checks": ["check_trigger", "check_discovery", "check_consumer"],
+            "recommended_action": "investigate_integration_gap",
+            "reason": f"{len(mods)} UNWIRED module(s) in domain subsystem {subsys}",
+            "depends_on": sorted(mods),
+        }
+        for subsys, mods in sorted(unwired_by_subsystem.items())
+    ]
+
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": _utc_now_iso(),
         "counts": counts,
+        "subsystem_counts": subsystem_counts,
         "digest_banner": "",
         "top_roi_organs": top_roi_organs,
         "integration_gaps": integration_gaps,
+        "unwired_subsystem_gaps": unwired_subsystem_gaps,
         "unrealized_potential": unrealized_potential,
         "autophagy_candidates": autophagy_candidates,
         "organs": filtered_organs,
@@ -909,6 +1069,32 @@ def run_organ_census(
         "ledger_summary": ledger_summary,
     }
     report["digest_banner"] = format_census_digest(report, max_len=200)
+    target_ops_dir = Path(ops_dir) if ops_dir is not None else resolved_ledger.parent
+    should_persist_backlog = (
+        persist_backlog is True
+        or (
+            persist_backlog is None
+            and resolved_ledger.name == LEDGER_FILENAME
+            and target_ops_dir.is_dir()
+        )
+    )
+    if should_persist_backlog:
+        try:
+            from fractalpus.effective_work import upsert_integration_backlog
+
+            backlog_res = upsert_integration_backlog(
+                target_ops_dir,
+                [*integration_gaps, *unwired_subsystem_gaps],
+                source="census",
+                resolve_active_ids=[
+                    row["organ_id"]
+                    for row in organ_rows
+                    if row["invoked"] > 0 and row["status"] == "EFFECTIVE_LIVE"
+                ],
+            )
+            report["integration_backlog_path"] = backlog_res["path"]
+        except Exception:
+            pass
     if emit_receipt and resolved_ledger.name == LEDGER_FILENAME and resolved_ledger.parent.is_dir():
         try:
             record_organ_activation(

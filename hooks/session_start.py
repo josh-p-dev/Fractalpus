@@ -1325,6 +1325,495 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
     return ""
 
 
+_CLOSED_BACKLOG_STATES: frozenset[str] = frozenset({
+    "closed",
+    "done",
+    "resolved",
+    "merged",
+    "completed",
+    "cancelled",
+    "canceled",
+    "retired",
+})
+_PRIORITY_RANK: dict[str, int] = {"p0": 0, "critical": 0, "p1": 1, "high": 1, "p2": 2, "medium": 2, "p3": 3, "low": 3}
+_PARITY_CACHE_CANDIDATES: tuple[tuple[str, ...], ...] = (
+    ("parity_cache.json",),
+    ("host_parity.json",),
+    ("cache", "parity.json"),
+    ("vitals_cache.json",),
+)
+_SCAR_RULE_CANDIDATES: tuple[tuple[str, ...], ...] = (
+    ("rsi", "compiled_scar_rules.json"),
+    ("compiled_scar_rules.json",),
+)
+
+
+def _clamp_line(text: str, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    if limit <= 0:
+        return ""
+    if len(clean) <= limit:
+        return clean
+    if limit <= 3:
+        return clean[:limit]
+    return clean[: limit - 3].rstrip() + "..."
+
+
+def _read_json_stdlib(path: Path) -> Any:
+    try:
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_latest_shift_capsule_hint(ws_root: Path, *, max_chars: int = 340) -> str:
+    """Read newest valid `ShiftCapsuleV1` using pure stdlib (<2ms, fail-open)."""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir() or max_chars <= 0:
+        return ""
+    candidates: list[tuple[int, Path]] = []
+    direct = ops_dir / "shift_capsule.json"
+    try:
+        if direct.is_file():
+            candidates.append((direct.stat().st_mtime_ns, direct))
+    except OSError:
+        pass
+    capsules_dir = ops_dir / "capsules"
+    try:
+        if capsules_dir.is_dir():
+            with os.scandir(capsules_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        if entry.is_file():
+                            candidates.append((entry.stat().st_mtime_ns, Path(entry.path)))
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    capsule: dict[str, Any] | None = None
+    for _mtime, path in candidates[:12]:
+        data = _read_json_stdlib(path)
+        if isinstance(data, dict) and data.get("schema_version") == "shift_capsule/v1":
+            capsule = data
+            break
+    if capsule is None:
+        return ""
+    cid = str(capsule.get("capsule_id") or "")[:12]
+    scope = str(capsule.get("scope_id") or "")
+    wave = str(capsule.get("wave_id") or "")
+    head = str(capsule.get("git_head_sha") or "")[:12]
+    status = str(capsule.get("freshness_status") or "unknown")
+    is_expired = status == "expired"
+    expiry_raw = capsule.get("expiry_utc")
+    if isinstance(expiry_raw, str) and expiry_raw.strip():
+        try:
+            exp_text = expiry_raw.strip()
+            if exp_text.endswith("Z"):
+                exp_text = exp_text[:-1] + "+00:00"
+            exp_dt = datetime.fromisoformat(exp_text)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp_dt.astimezone(timezone.utc):
+                status = "expired"
+                is_expired = True
+        except ValueError:
+            pass
+    stale_files = capsule.get("stale_files")
+    stale_count = len(stale_files) if isinstance(stale_files, list) else 0
+    lines = [
+        f"[SHIFT CAPSULE] id={cid} scope={scope} wave={wave} head={head} status={status} stale={stale_count}"
+    ]
+    if is_expired:
+        lines.append("- expired: invariants/receipts omitted until capsule refresh")
+    else:
+        invariants = capsule.get("invariants")
+        if isinstance(invariants, list):
+            for inv in invariants:
+                if len(lines) >= 3:
+                    break
+                if isinstance(inv, dict) and not inv.get("stale") and str(inv.get("text") or "").strip():
+                    lines.append(f"- inv: {_clamp_line(inv['text'], 96)}")
+        if len(lines) < 3:
+            receipts = capsule.get("verified_receipts")
+            if isinstance(receipts, list):
+                for rec in receipts:
+                    if len(lines) >= 3:
+                        break
+                    if isinstance(rec, dict) and not rec.get("stale") and str(rec.get("cmd") or "").strip():
+                        ec = rec.get("exit_code", "?")
+                        lines.append(f"- rcpt[exit={ec}]: {_clamp_line(rec['cmd'], 76)}")
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = _clamp_line(lines[0], max_chars) if max_chars < 60 else out[: max_chars - 3].rstrip() + "..."
+    return out
+
+
+def read_integration_backlog_hint(
+    ws_root: Path,
+    *,
+    max_items: int = 5,
+    max_chars: int = 440,
+) -> str:
+    """Read top-5 open items from `.ops/integration_backlog.json` (pure stdlib, fail-open)."""
+    if max_items <= 0 or max_chars <= 0:
+        return ""
+    path = Path(ws_root) / ".ops" / "integration_backlog.json"
+    data = _read_json_stdlib(path)
+    if data is None:
+        return ""
+    if isinstance(data, list):
+        raw_items = data
+    elif isinstance(data, dict):
+        raw_items = None
+        for key in ("items", "obligations", "backlog", "open_items"):
+            val = data.get(key)
+            if isinstance(val, list):
+                raw_items = val
+                break
+        if raw_items is None:
+            return ""
+    else:
+        return ""
+
+    open_items: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        if item.get("resolved") is True:
+            continue
+        st = str(item.get("status") or item.get("state") or "open").strip().lower()
+        if st in _CLOSED_BACKLOG_STATES:
+            continue
+        prio_raw = str(item.get("priority") or "").strip().lower()
+        rank = _PRIORITY_RANK.get(prio_raw, 3)
+        open_items.append((rank, idx, item))
+
+    if not open_items:
+        return ""
+    open_items.sort(key=lambda t: (t[0], t[1]))
+    chosen = [t[2] for t in open_items[:max_items]]
+    lines = [f"[INTEGRATION BACKLOG] open={len(open_items)} (top {len(chosen)}):"]
+    for item in chosen:
+        item_id = str(
+            item.get("id")
+            or item.get("obligation_id")
+            or (f"#{item['issue']}" if item.get("issue") is not None else "item")
+        ).strip()
+        label = str(
+            item.get("title")
+            or item.get("summary")
+            or item.get("obligation")
+            or item.get("description")
+            or ""
+        ).strip()
+        consumer = str(item.get("consumer") or item.get("target_consumer") or "").strip()
+        suffix = f" -> {consumer}" if consumer else ""
+        lines.append(f"- {item_id}: {_clamp_line(label, 58)}{_clamp_line(suffix, 24)}")
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        kept: list[str] = [lines[0]]
+        used = len(lines[0])
+        for line in lines[1:]:
+            if used + 1 + len(line) > max_chars:
+                break
+            kept.append(line)
+            used += 1 + len(line)
+        out = "\n".join(kept)[:max_chars]
+    return out
+
+
+def _read_tail_jsonl_lines(path: Path, max_bytes: int = 16384) -> list[dict[str, Any]]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def read_active_compiled_scars_hint(
+    ws_root: Path,
+    *,
+    max_scars: int = 3,
+    max_chars: int = 380,
+) -> str:
+    """Read active compiled scars (fallback: graveyard index/tail) via pure stdlib."""
+    if max_scars <= 0 or max_chars <= 0:
+        return ""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir():
+        return ""
+
+    current_wave: int | None = None
+    mission_data = _read_json_stdlib(ops_dir / "MISSION.json")
+    if isinstance(mission_data, dict):
+        aw = mission_data.get("active_wave")
+        raw_wave = aw.get("wave") if isinstance(aw, dict) else mission_data.get("revision")
+        if isinstance(raw_wave, int) and not isinstance(raw_wave, bool):
+            current_wave = raw_wave
+        elif isinstance(raw_wave, str):
+            wm = re.search(r"(?:rev|wave)[_-]?(\d+)", raw_wave, re.IGNORECASE)
+            if wm:
+                current_wave = int(wm.group(1))
+            elif raw_wave.strip().isdigit():
+                current_wave = int(raw_wave.strip())
+
+    entries: list[str] = []
+    for parts in _SCAR_RULE_CANDIDATES:
+        data = _read_json_stdlib(ops_dir.joinpath(*parts))
+        raw_rules: list[Any] | None = None
+        if isinstance(data, list):
+            raw_rules = data
+        elif isinstance(data, dict):
+            for key in ("rules", "scars", "active_rules"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    raw_rules = val
+                    break
+        if not raw_rules:
+            continue
+        for rule in raw_rules:
+            if len(entries) >= max_scars:
+                break
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("enabled") is False or rule.get("active") is False or rule.get("expired") is True:
+                continue
+            st = str(rule.get("status") or "active").strip().lower()
+            if st in ("expired", "disabled", "retired", "superseded"):
+                continue
+            created_w = rule.get("created_wave_index")
+            ttl_w = rule.get("expires_after_waves")
+            if (
+                current_wave is not None
+                and isinstance(created_w, int)
+                and not isinstance(created_w, bool)
+                and created_w > 0
+                and isinstance(ttl_w, int)
+                and not isinstance(ttl_w, bool)
+                and ttl_w > 0
+                and current_wave > created_w + ttl_w
+            ):
+                continue
+            rid = str(rule.get("rule_id") or rule.get("id") or "scar").strip()
+            sev = str(rule.get("severity") or "P1").strip().upper()
+            text = str(rule.get("title") or rule.get("reason") or rule.get("pattern_or_ast_predicate") or "").strip()
+            if text:
+                entries.append(f"- [{sev} {rid[:28]}] {_clamp_line(text, 72)}")
+        if entries:
+            break
+
+    if not entries:
+        idx_data = _read_json_stdlib(ops_dir / "graveyard_scars_index.json")
+        raw_idx = (
+            idx_data
+            if isinstance(idx_data, list)
+            else (idx_data.get("scars") or idx_data.get("entries") if isinstance(idx_data, dict) else None)
+        )
+        if isinstance(raw_idx, list):
+            for scar in raw_idx:
+                if len(entries) >= max_scars:
+                    break
+                if not isinstance(scar, dict) or scar.get("expired") is True:
+                    continue
+                sid = str(scar.get("id") or scar.get("scar_id") or "graveyard").strip()
+                text = str(scar.get("title") or scar.get("lesson") or scar.get("summary") or scar.get("symptom") or "").strip()
+                if text:
+                    entries.append(f"- [{sid[:28]}] {_clamp_line(text, 76)}")
+
+    if not entries:
+        grave_path = ops_dir / "graveyard.jsonl"
+        if grave_path.is_file():
+            for row in _read_tail_jsonl_lines(grave_path):
+                if len(entries) >= max_scars:
+                    break
+                st = str(row.get("status") or "active").strip().lower()
+                if st in ("resolved", "retired", "superseded", "expired"):
+                    continue
+                sid = str(row.get("id") or row.get("scar_id") or row.get("category") or "grave").strip()
+                text = str(row.get("lesson") or row.get("title") or row.get("summary") or row.get("reason") or "").strip()
+                if text:
+                    entries.append(f"- [{sid[:28]}] {_clamp_line(text, 76)}")
+
+    if not entries:
+        return ""
+    lines = ["[ACTIVE SCARS]", *entries]
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        kept = [lines[0]]
+        used = len(lines[0])
+        for line in lines[1:]:
+            if used + 1 + len(line) > max_chars:
+                break
+            kept.append(line)
+            used += 1 + len(line)
+        out = "\n".join(kept)[:max_chars]
+    return out
+
+
+def read_cached_parity_alert(
+    ws_root: Path,
+    *,
+    plugin_root: Path | None = None,
+    max_chars: int = 320,
+) -> str:
+    """Return a <=2-line cached downstream split-brain / stale-MCP / newer-release alert."""
+    ops_dir = Path(ws_root) / ".ops"
+    if not ops_dir.is_dir() or max_chars <= 0:
+        return ""
+
+    reasons: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tag: str) -> None:
+        if tag and tag not in seen:
+            seen.add(tag)
+            reasons.append(tag)
+
+    newer_release = False
+    for parts in _PARITY_CACHE_CANDIDATES:
+        raw = _read_json_stdlib(ops_dir.joinpath(*parts))
+        if not isinstance(raw, dict):
+            continue
+        state: dict[str, Any] = raw
+        if isinstance(raw.get("host_split_brain"), dict):
+            state = raw["host_split_brain"]
+        else:
+            checks = raw.get("checks")
+            pvd = checks.get("plugin_version_drift") if isinstance(checks, dict) else None
+            if isinstance(pvd, dict) and isinstance(pvd.get("host_split_brain"), dict):
+                state = pvd["host_split_brain"]
+        if state.get("python_drift_detected") is True:
+            _add("multi-Python drift")
+        if state.get("mcp_drift_detected") is True or state.get("mcp_stale") is True or state.get("stale_mcp") is True:
+            mv = state.get("mcp_version")
+            pv = state.get("plugin_version")
+            _add(f"stale MCP ({mv} vs {pv})" if mv and pv else "stale MCP")
+        tool_cnt = state.get("mcp_tool_count")
+        exp_cnt = state.get("expected_mcp_tool_count")
+        if isinstance(tool_cnt, int) and isinstance(exp_cnt, int) and exp_cnt > 0 and tool_cnt < exp_cnt:
+            _add(f"MCP {tool_cnt}/{exp_cnt} tools")
+        if state.get("native_verified") is False or state.get("native_ok") is False or state.get("native_split_brain") is True:
+            _add("unverified native binary")
+        deg = state.get("degraded_smartscripts")
+        if isinstance(deg, list) and deg:
+            _add(f"{len(deg)} degraded SmartScripts")
+        elif isinstance(deg, int) and not isinstance(deg, bool) and deg > 0:
+            _add(f"{deg} degraded SmartScripts")
+        if state.get("wrong_repo_root") is True:
+            _add("wrong MCP repo_root")
+        lat_s = state.get("latest_version")
+        inst_s = state.get("installed_version") or state.get("plugin_version")
+        lat_p = _parse_semver(lat_s)
+        inst_p = _parse_semver(inst_s)
+        if lat_p is not None and inst_p is not None and _compare_semver(lat_p, inst_p) > 0:
+            newer_release = True
+            _add(f"newer release {_format_semver(inst_p)}->{_format_semver(lat_p)}")
+        if state.get("split_brain_detected") is True and not reasons:
+            _add("host split-brain")
+
+    if not reasons:
+        # Check lock file only if no parity cache reported drift (update banner handles plain version lag)
+        return ""
+    # If lock file also has a newer release while split-brain exists, surface it on line 1
+    if not newer_release:
+        lock_data = _read_json_stdlib(ops_dir / "fractalpus.lock.json")
+        if isinstance(lock_data, dict):
+            lat_p = _parse_semver(lock_data.get("latest_version"))
+            inst_raw = lock_data.get("installed_version") or lock_data.get("version")
+            if not inst_raw and plugin_root is not None:
+                pdata = _read_json_stdlib(Path(plugin_root) / "plugin.json")
+                inst_raw = pdata.get("version") if isinstance(pdata, dict) else None
+            inst_p = _parse_semver(inst_raw)
+            if lat_p is not None and inst_p is not None and _compare_semver(lat_p, inst_p) > 0:
+                newer_release = True
+                _add(f"newer release {_format_semver(inst_p)}->{_format_semver(lat_p)}")
+
+    cure = (
+        "Cure: `fractalpus upgrade --from-github` then `fractalpus doctor --fix`"
+        if newer_release
+        else "Cure: `fractalpus doctor --fix` (or `fractalpus upgrade --local-main`)"
+    )
+    line1_budget = max(32, max_chars - len(cure) - 1)
+    line1 = _clamp_line("[PARITY ALERT] " + "; ".join(reasons), line1_budget)
+    alert = f"{line1}\n{cure}"
+    if len(alert) > max_chars:
+        return alert[:max_chars].rstrip()
+    return alert
+
+
+def build_rev64_hydration_block(
+    ws_root: Path,
+    *,
+    plugin_root: Path | None = None,
+    max_chars: int = 1280,
+    include_parity_alert: bool = False,
+) -> str:
+    """Assemble pure-stdlib `<10ms` Rev-64 SessionStart hydration (capsule + backlog + scars)."""
+    blocks: list[str] = []
+    if include_parity_alert:
+        try:
+            pa = read_cached_parity_alert(ws_root, plugin_root=plugin_root)
+            if pa:
+                blocks.append(pa)
+        except Exception:  # noqa: BLE001
+            pass
+    for fn in (
+        read_latest_shift_capsule_hint,
+        read_integration_backlog_hint,
+        read_active_compiled_scars_hint,
+    ):
+        try:
+            part = fn(ws_root)
+            if part:
+                blocks.append(part)
+        except Exception:  # noqa: BLE001
+            pass
+    if not blocks:
+        return ""
+    out = "\n".join(blocks)
+    if len(out) <= max_chars:
+        return out
+    kept: list[str] = []
+    used = 0
+    for block in blocks:
+        add = len(block) + (1 if kept else 0)
+        if used + add <= max_chars:
+            kept.append(block)
+            used += add
+        else:
+            rem = max_chars - used - (1 if kept else 0)
+            if rem > 40:
+                kept.append(block[: rem - 3].rstrip() + "...")
+            break
+    return "\n".join(kept)
+
+
 _AUTO_SYNC_LOCK_STALE_SEC = 30.0
 _INSTALLED_FILES_MANIFEST = ".fractalpus-installed-files.json"
 _INSTALLED_FILES_SCHEMA = "fractalpus.installed_files.v1"
@@ -2619,6 +3108,13 @@ def _build_session_injection_with_pending(
     if update_banner:
         header_bits.append(update_banner)
     try:
+        parity_alert = read_cached_parity_alert(ws_root, plugin_root=Path(plugin_root))
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("parity_alert", exc, context="session_start", ops_dir=ops_dir)
+        parity_alert = ""
+    if parity_alert:
+        header_bits.append(parity_alert)
+    try:
         auto_sync_banner = auto_sync_plugin_if_needed(
             plugin_dir=Path(env_plugin_root) if env_plugin_root else None
         )
@@ -2691,6 +3187,17 @@ def _build_session_injection_with_pending(
     auth = mission.get("authorized_by", "unknown")
     updated = mission.get("updated_utc", "unknown")
     header_bits.append(f"Authority: status=active rev={rev} authorized_by={auth} updated_utc={updated}")
+    try:
+        rev64_hydration = build_rev64_hydration_block(
+            ws_root,
+            plugin_root=Path(plugin_root),
+            include_parity_alert=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("rev64_hydration", exc, context="session_start", ops_dir=ops_dir)
+        rev64_hydration = ""
+    if rev64_hydration:
+        header_bits.append(rev64_hydration)
 
     l0_m = config_loader.resolve_model("l0", cfg=cfg)
     l1_m = config_loader.resolve_model("l1", cfg=cfg)

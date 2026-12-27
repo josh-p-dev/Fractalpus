@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 import pathlib
 from typing import Any
@@ -429,18 +431,154 @@ def _resolve_auto_specialist_overlay(
         return None, ""
 
 
+def _extract_overlay_id(overlay: Any, card: Mapping[str, Any] | None = None) -> str:
+    """Extract canonical overlay/cartridge/squad identifier from resolved overlay or card."""
+    if isinstance(overlay, Mapping):
+        direct = str(overlay.get("overlay_id") or "").strip()
+        if direct:
+            return direct
+        parts: list[str] = []
+        cart = overlay.get("cartridge_overlay")
+        if isinstance(cart, Mapping) and str(cart.get("cartridge_id") or "").strip():
+            parts.append(f"cartridge:{str(cart['cartridge_id']).strip()}")
+        sq = overlay.get("squad_overlay")
+        if isinstance(sq, Mapping) and str(sq.get("squad_id") or "").strip():
+            parts.append(f"squad:{str(sq['squad_id']).strip()}")
+        if parts:
+            return "+".join(parts)
+    if isinstance(card, Mapping):
+        return str(card.get("auto_overlay_id") or "").strip()
+    return ""
+
+
+def _bounded_propensity(raw: Any) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 1e-6
+    return max(1e-6, min(1.0, round(val, 6)))
+
+
+def build_selection_receipt(
+    *,
+    card: Mapping[str, Any] | None = None,
+    dispatch_policy: Mapping[str, Any] | None = None,
+    overlay: Any = None,
+    overlay_id: str = "",
+    prompt_sha256: str = "",
+    overlay_receipt_sha256: str = "",
+) -> dict[str, Any]:
+    """Build a structured ``SelectionReceipt`` dict for persistence in ``pcp_card.json``."""
+    card_map: Mapping[str, Any] = card if isinstance(card, Mapping) else {}
+    card_level = str(card_map.get("level") or "").strip().lower()
+    card_role = _norm_role(str(card_map.get("composable_role") or card_map.get("role") or ""))
+    card_model = str(card_map.get("model") or card_map.get("effective_model_arg") or "").strip()
+
+    dp_src: Mapping[str, Any] | None = None
+    if isinstance(dispatch_policy, Mapping):
+        dp_src = dispatch_policy
+    elif isinstance(card_map.get("dispatch_policy"), Mapping):
+        dp_src = card_map["dispatch_policy"]
+    else:
+        get_dp = _ob_attr("get_last_dispatch_policy")
+        if not callable(get_dp):
+            try:
+                from .role_routing_cell import get_last_dispatch_policy as get_dp
+            except Exception:
+                get_dp = None
+        if callable(get_dp):
+            cand_dp = get_dp()
+            if isinstance(cand_dp, Mapping):
+                cand_sr = cand_dp.get("selection_receipt")
+                if isinstance(cand_sr, Mapping):
+                    sr_lvl = str(cand_sr.get("level") or "").strip().lower()
+                    sr_role = _norm_role(str(cand_sr.get("role") or ""))
+                    sr_model = str(cand_sr.get("model") or "").strip()
+                    # Guard against cross-lane bleed when last policy belongs to another task/model.
+                    if (
+                        card_level
+                        and sr_lvl == card_level
+                        and card_role
+                        and sr_role == card_role
+                        and card_model
+                        and sr_model == card_model
+                    ):
+                        dp_src = cand_dp
+
+    base_sr = dp_src.get("selection_receipt") if isinstance(dp_src, Mapping) else None
+    receipt: dict[str, Any] = dict(base_sr) if isinstance(base_sr, Mapping) else {}
+
+    eff_overlay_id = str(overlay_id or "").strip() or _extract_overlay_id(overlay, card_map)
+    eff_engine = str(receipt.get("engine") or (dp_src.get("routing_engine") if isinstance(dp_src, Mapping) else "") or "python").strip().lower()
+    if eff_engine not in ("native", "python"):
+        eff_engine = "python"
+
+    eff_feature_hash = str(receipt.get("feature_hash") or "").strip()
+    if not eff_feature_hash:
+        seed = json.dumps(
+            {"level": card_level, "role": card_role, "model": card_model},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        eff_feature_hash = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+    out: dict[str, Any] = {
+        "schema_version": "1.0",
+        "level": str(receipt.get("level") or card_level),
+        "role": str(receipt.get("role") or card_role),
+        "model": str(receipt.get("model") or card_model),
+        "gear": str(receipt.get("gear") or ""),
+        "propensity": _bounded_propensity(receipt.get("propensity", 1.0)),
+        "overlay_id": eff_overlay_id or str(receipt.get("overlay_id") or ""),
+        "feature_hash": eff_feature_hash,
+        "feature_vector_schema": str(receipt.get("feature_vector_schema") or "1.0"),
+        "engine": eff_engine,
+        "topology": str(receipt.get("topology") or ""),
+        "fallback_reason": receipt.get("fallback_reason") if isinstance(base_sr, Mapping) else "no_dispatch_policy",
+        "binary_sha256": str(receipt.get("binary_sha256") or ""),
+        "prompt_sha256": str(prompt_sha256 or receipt.get("prompt_sha256") or ""),
+        "overlay_receipt_sha256": str(overlay_receipt_sha256 or receipt.get("overlay_receipt_sha256") or ""),
+        "created_utc": str(receipt.get("created_utc") or datetime.now(timezone.utc).isoformat()),
+    }
+    return out
+
+
+def stamp_selection_receipt_into_card(
+    card_path: str | pathlib.Path,
+    receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically stamp ``selection_receipt`` into a ``pcp_card.json`` file."""
+    cp = pathlib.Path(card_path)
+    data = json.loads(cp.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {cp}, got {type(data).__name__}")
+    stamped = dict(receipt)
+    stamped["propensity"] = _bounded_propensity(stamped.get("propensity", 1.0))
+    stamped["engine"] = "native" if str(stamped.get("engine") or "").lower() == "native" else "python"
+    data["selection_receipt"] = stamped
+    write_fn = _ob_attr("_atomic_write_json")
+    if callable(write_fn):
+        write_fn(cp, data)
+    else:
+        cp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return stamped
+
+
 def _render_launch_pcp_hashes(
     *,
     card: dict[str, Any],
     workspace_root: pathlib.Path | None = None,
     overlay: Any = None,
-) -> dict[str, str]:
-    """Fail-open compute delivered prompt_sha256 & optional overlay_receipt_sha256 via pcp_engine.render_pcp."""
+) -> dict[str, Any]:
+    """Fail-open compute delivered prompt_sha256, overlay_receipt_sha256 & selection_receipt."""
     pcp_mod = _ob_attr("pcp_engine", _FALLBACK_PCP_ENGINE)
     render_fn = getattr(pcp_mod, "render_pcp", None)
     if not callable(render_fn):
         return {}
     rendered: Any = None
+    overlay_delivered = False
     try:
         rendered = render_fn(
             card=card,
@@ -448,6 +586,7 @@ def _render_launch_pcp_hashes(
             workspace_root=workspace_root,
             overlay=overlay,
         )
+        overlay_delivered = overlay is not None
     except Exception:
         if overlay is not None:
             try:
@@ -463,13 +602,20 @@ def _render_launch_pcp_hashes(
             return {}
     if not isinstance(rendered, dict):
         return {}
-    out: dict[str, str] = {}
+    out: dict[str, Any] = {}
     psha = str(rendered.get("prompt_sha256") or "").strip()
     if psha:
         out["prompt_sha256"] = psha
-    osha = str(rendered.get("overlay_receipt_sha256") or "").strip()
+    osha = str(rendered.get("overlay_receipt_sha256") or "").strip() if overlay_delivered else ""
     if osha:
         out["overlay_receipt_sha256"] = osha
+    delivered_overlay = overlay if overlay_delivered and osha else None
+    out["selection_receipt"] = build_selection_receipt(
+        card=card,
+        overlay=delivered_overlay,
+        prompt_sha256=psha,
+        overlay_receipt_sha256=osha,
+    )
     return out
 
 

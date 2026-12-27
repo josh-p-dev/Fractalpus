@@ -7,9 +7,12 @@ Supports BOTH standard MCP stdio framing modes (auto-detected per message):
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -23,6 +26,9 @@ from .tools import (
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_LIVE_MANIFEST_NAME = "mcp_server_live.json"
+UPGRADE_EPOCH_NAME = "upgrade_epoch.json"
+_MAX_EPOCH_FILE_BYTES = 65536
 
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -78,6 +84,149 @@ class MCPServer:
         self.server_name = server_name
         self.protocol_version = protocol_version
         self.initialized = False
+        self._last_epoch_mtime_ns: int = -1
+        self._last_epoch_size: int = -1
+        self._last_epoch_sha256: str = ""
+        self._epoch_watched_path: Path | None = None
+        self._upgrade_epoch: str | int | None = None
+        self._observed_upgrade_epoch: str | int | None = None
+        self._observed_epoch_sha256: str = ""
+        self._reload_required: bool = False
+        self._last_manifest_sig: tuple[Any, ...] | None = None
+        self._pending_notifications: list[dict[str, Any]] = []
+        self.check_upgrade_epoch(emit_notification=False)
+        self.write_live_manifest(force=True)
+
+    def _resolve_ops_dir(self) -> Path | None:
+        if self.repo_root is None or _is_plugin_install_dir(self.repo_root):
+            return None
+        ops_dir = self.repo_root / ".ops"
+        return ops_dir if ops_dir.is_dir() else None
+
+    def write_live_manifest(self, *, force: bool = False) -> Path | None:
+        """Atomically persist ``.ops/mcp_server_live.json`` for PARITY(G) verification."""
+        ops_dir = self._resolve_ops_dir()
+        if ops_dir is None:
+            return None
+        tools = list_tools()
+        version = _get_package_version()
+        pid = os.getpid()
+        repo_str = str(self.repo_root) if self.repo_root is not None else None
+        sig = (
+            version,
+            pid,
+            len(tools),
+            repo_str,
+            self._upgrade_epoch,
+            self._last_epoch_sha256,
+            self._observed_upgrade_epoch,
+            self._reload_required,
+        )
+        manifest_path = ops_dir / MCP_LIVE_MANIFEST_NAME
+        if not force and sig == self._last_manifest_sig and manifest_path.is_file():
+            return manifest_path
+        payload = {
+            "schema_version": "1.0",
+            "server_name": self.server_name,
+            "version": version,
+            "pid": pid,
+            "tool_count": len(tools),
+            "tools": [t["name"] for t in tools],
+            "repo_root": repo_str,
+            "upgrade_epoch": self._upgrade_epoch,
+            "upgrade_epoch_sha256": self._last_epoch_sha256 or None,
+            "observed_upgrade_epoch": self._observed_upgrade_epoch,
+            "observed_upgrade_epoch_sha256": self._observed_epoch_sha256 or None,
+            "reload_required": self._reload_required,
+            "updated_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        tmp_path = ops_dir / f".{MCP_LIVE_MANIFEST_NAME}.{pid}.tmp"
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_path, manifest_path)
+            self._last_manifest_sig = sig
+            return manifest_path
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def check_upgrade_epoch(self, *, emit_notification: bool = True) -> bool:
+        """Fast (<0.2ms steady-state) mtime/SHA watch on ``.ops/upgrade_epoch.json``."""
+        ops_dir = self._resolve_ops_dir()
+        if ops_dir is None:
+            return False
+        epoch_path = ops_dir / UPGRADE_EPOCH_NAME
+        try:
+            st = os.stat(epoch_path)
+        except OSError:
+            self._epoch_watched_path = epoch_path
+            return False
+        if (
+            epoch_path == self._epoch_watched_path
+            and st.st_mtime_ns == self._last_epoch_mtime_ns
+            and st.st_size == self._last_epoch_size
+        ):
+            return False
+        if st.st_size > _MAX_EPOCH_FILE_BYTES:
+            return False
+        try:
+            raw = epoch_path.read_bytes()
+        except OSError:
+            return False
+        digest = hashlib.sha256(raw).hexdigest()
+        parsed_epoch: str | int | None = digest[:12]
+        try:
+            doc = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(doc, dict):
+                cand = doc.get("upgrade_epoch")
+                if cand is None:
+                    cand = doc.get("epoch")
+                if cand is None:
+                    cand = doc.get("version")
+                if isinstance(cand, (str, int)) and not isinstance(cand, bool):
+                    parsed_epoch = cand
+        except (ValueError, UnicodeDecodeError):
+            pass
+        changed = digest != (self._observed_epoch_sha256 or self._last_epoch_sha256)
+        self._epoch_watched_path = epoch_path
+        self._last_epoch_mtime_ns = st.st_mtime_ns
+        self._last_epoch_size = st.st_size
+        if not changed:
+            return False
+        self._observed_epoch_sha256 = digest
+        self._observed_upgrade_epoch = parsed_epoch
+        if emit_notification:
+            # Keep loaded upgrade_epoch distinct from observed until server recycles/reloads.
+            self._reload_required = True
+            self.write_live_manifest(force=True)
+            self._pending_notifications.append(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": {
+                        "upgrade_epoch": parsed_epoch,
+                        "loaded_upgrade_epoch": self._upgrade_epoch,
+                        "reload_required": True,
+                        "sha256": digest,
+                    },
+                }
+            )
+            return True
+        self._last_epoch_sha256 = digest
+        self._upgrade_epoch = parsed_epoch
+        self._reload_required = False
+        return False
+
+    def drain_notifications(self) -> list[dict[str, Any]]:
+        """Return and clear pending outbound JSON-RPC notifications."""
+        if not self._pending_notifications:
+            return []
+        out = list(self._pending_notifications)
+        self._pending_notifications.clear()
+        return out
 
     def _current_workspace(self) -> Path | None:
         # A plugin-launched server can start before a client supplies a workspace.
@@ -106,7 +255,21 @@ class MCPServer:
         self._roots_failed = False
         self._roots_dirty = False
         self._pending_roots_req_id = None
+        prev_root = self.repo_root
         self.repo_root = self._current_workspace()
+        if self.repo_root != prev_root:
+            self._last_epoch_mtime_ns = -1
+            self._last_epoch_size = -1
+            self._last_epoch_sha256 = ""
+            self._upgrade_epoch = None
+            self._observed_upgrade_epoch = None
+            self._observed_epoch_sha256 = ""
+            self._reload_required = False
+            self._epoch_watched_path = None
+            self._last_manifest_sig = None
+            self._pending_notifications.clear()
+            self.check_upgrade_epoch(emit_notification=False)
+            self.write_live_manifest(force=True)
         return list(self._client_roots)
 
     def _extract_initialize_roots(self, params: Any) -> list[str]:
@@ -194,6 +357,7 @@ class MCPServer:
         if is_notification:
             return None
 
+        self.check_upgrade_epoch(emit_notification=True)
         if method == "initialize":
             init_roots = self._extract_initialize_roots(params)
             if init_roots:
@@ -202,7 +366,7 @@ class MCPServer:
                 req_id,
                 {
                     "protocolVersion": self.protocol_version,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {"tools": {"listChanged": True}},
                     "serverInfo": {
                         "name": self.server_name,
                         "version": _get_package_version(),
@@ -224,7 +388,9 @@ class MCPServer:
             return _result_response(req_id, {})
 
         if method == "tools/list":
-            return _result_response(req_id, {"tools": list_tools()})
+            tools_out = list_tools()
+            self.write_live_manifest(force=False)
+            return _result_response(req_id, {"tools": tools_out})
 
         if method == "tools/call":
             if not isinstance(params, dict):
@@ -249,6 +415,7 @@ class MCPServer:
                     repo_root=self._explicit_repo_root,
                     client_roots=self._client_roots,
                 )
+                self.write_live_manifest(force=False)
                 return _result_response(
                     req_id,
                     {
@@ -344,6 +511,8 @@ class MCPServer:
             response = self.handle_message(payload)
             if response is not None:
                 self._write_message(bin_out, response, framing)
+            for notif in self.drain_notifications():
+                self._write_message(bin_out, notif, framing)
             if self._roots_dirty and self._client_supports_roots and self._pending_roots_req_id is None:
                 self._write_message(bin_out, self.build_roots_list_request(), framing)
 

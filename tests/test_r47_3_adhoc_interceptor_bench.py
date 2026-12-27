@@ -176,7 +176,7 @@ def _build_corpus() -> tuple[list[tuple[str, str]], list[str]]:
         "fractalpus status --json",
         "fractalpus architect scan",
         "fractalpus memory query \"timeout\"",
-        "fractalpus evolve smartscripts run merge-closeout --inputs '{\"repo_root\":\".\"}'",
+        "fractalpus smartscripts run merge-closeout --input repo_root=.",
         # Single operations and quoted descriptions of compound workflows.
         "gh pr merge 14 --squash",
         "git worktree remove ../feature",

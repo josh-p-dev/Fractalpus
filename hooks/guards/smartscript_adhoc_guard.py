@@ -91,11 +91,30 @@ def _get_hook_envelope() -> Any:
 
 
 def _get_interceptor() -> Any:
-    """Lazily load and cache `fractalpus.smartscripts.adhoc_interceptor`."""
+    """Lazily load and cache `fractalpus.smartscripts.adhoc_interceptor` (plugin-root first)."""
     global _INTERCEPTOR_MOD
     if _INTERCEPTOR_MOD is not None:
         return _INTERCEPTOR_MOD
     mod_name = "fractalpus.smartscripts.adhoc_interceptor"
+    path = _REPO_ROOT / "fractalpus" / "smartscripts" / "adhoc_interceptor.py"
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+                _INTERCEPTOR_MOD = mod
+                return mod
+            except Exception:
+                sys.modules.pop(mod_name, None)
+    try:
+        from fractalpus.smartscripts import adhoc_interceptor as mod
+
+        _INTERCEPTOR_MOD = mod
+        return mod
+    except Exception:
+        pass
     try:
         mod = importlib.import_module(mod_name)
         _INTERCEPTOR_MOD = mod
@@ -108,21 +127,7 @@ def _get_interceptor() -> Any:
         _INTERCEPTOR_MOD = existing
         return existing
 
-    path = _REPO_ROOT / "fractalpus" / "smartscripts" / "adhoc_interceptor.py"
-    if not path.is_file():
-        raise ImportError(f"Cannot locate {mod_name} at {path}")
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {mod_name} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(mod_name, None)
-        raise
-    _INTERCEPTOR_MOD = mod
-    return mod
+    raise ImportError(f"Cannot locate {mod_name} at {path}")
 
 
 def _normalize_tool_base(tool_name: Any) -> str:
@@ -161,7 +166,7 @@ def _resolve_ws_root(payload: dict[str, Any], tool_args: dict[str, Any] | None =
                 return Path(first.strip())
 
     if isinstance(tool_args, dict):
-        for key in ("cwd", "workingDirectory", "working_directory"):
+        for key in ("cwd", "Cwd", "workingDirectory", "working_directory"):
             val = tool_args.get(key)
             if isinstance(val, str) and val.strip():
                 return Path(val.strip())
@@ -316,10 +321,23 @@ def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
         if not cmd_text.strip():
             return None
 
+        payload = getattr(ctx, "payload", None)
+        args = getattr(ctx, "args", None)
         ws_root = getattr(ctx, "ws_root", None)
-        if ws_root is None:
+        resolved = _resolve_ws_root(payload, args) if isinstance(payload, dict) else None
+        if isinstance(args, dict) and any(
+            isinstance(args.get(k), str) and args.get(k).strip()
+            for k in ("cwd", "Cwd", "workingDirectory", "working_directory")
+        ):
+            ws_path = resolved if resolved is not None else _resolve_ws_root({}, args)
+        elif resolved is not None and isinstance(payload, dict) and any(
+            payload.get(k) for k in (*_WS_ROOT_KEYS, "workspacePaths", "workspace_paths", "workspace_roots")
+        ):
+            ws_path = resolved
+        elif ws_root is not None:
+            ws_path = ws_root if isinstance(ws_root, Path) else Path(str(ws_root))
+        else:
             return None
-        ws_path = ws_root if isinstance(ws_root, Path) else Path(str(ws_root))
         if not (ws_path / ".ops").is_dir():
             return None
 

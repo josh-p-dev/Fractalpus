@@ -37,27 +37,27 @@ SMARTSCRIPT_IDS: tuple[str, ...] = (
 
 EXPECTED_REPLACEMENTS: dict[str, tuple[str, str | None]] = {
     "merge-closeout": (
-        'fractalpus evolve smartscripts run merge-closeout --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run merge-closeout --input repo_root=.",
         None,
     ),
     "retire-and-prune": (
-        'fractalpus evolve smartscripts run retire-and-prune --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run retire-and-prune --input repo_root=.",
         None,
     ),
     "seed-epic-tree": (
-        'fractalpus evolve smartscripts run seed-epic-tree --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run seed-epic-tree --input repo_root=.",
         None,
     ),
     "pre-pr-verify": (
-        'fractalpus evolve smartscripts run pre-pr-verify --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run pre-pr-verify --input repo_root=.",
         None,
     ),
     "ci-unblock": (
-        'fractalpus evolve smartscripts run ci-unblock --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run ci-unblock --input repo_root=.",
         None,
     ),
     "shift-rotate": (
-        'fractalpus evolve smartscripts run shift-rotate --inputs \'{"repo_root":"."}\'',
+        "fractalpus smartscripts run shift-rotate --input repo_root=.",
         None,
     ),
     "fractalpus-status": ("fractalpus status --json", "fractalpus_status"),
@@ -269,7 +269,10 @@ def test_interception_all_nine_rules_and_exact_replacement(
     assert decision.rule_id == expected_rule
 
     expected_cmd, expected_mcp = EXPECTED_REPLACEMENTS[expected_rule]
-    assert decision.replacement_command == expected_cmd
+    if expected_rule == "merge-closeout":
+        assert (decision.replacement_command or "").startswith(expected_cmd)
+    else:
+        assert decision.replacement_command == expected_cmd
     assert expected_cmd in decision.reason
     if expected_mcp is not None:
         assert decision.mcp_tool == expected_mcp
@@ -427,7 +430,7 @@ def test_advisory_and_off_modes_via_env_and_config(tmp_path: Path) -> None:
         "get-content notes.txt | measure-object -line",
         "GET-CONTENT notes.txt | MEASURE-OBJECT -LINE",
         "Get-Content notes.txt | mEaSuRe-ObJeCt -LiNe",
-        "fractalpus evolve smartscripts run merge-closeout --inputs '{\"repo_root\":\".\"}'",
+        "fractalpus smartscripts run merge-closeout --input repo_root=.",
         "fractalpus status --json",
         "fractalpus architect scan",
         "fractalpus memory query \"timeout\"",

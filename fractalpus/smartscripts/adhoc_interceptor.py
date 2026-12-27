@@ -42,6 +42,7 @@ __all__ = [
 ]
 
 VALID_MODES: frozenset[str] = frozenset({"enforce", "advisory", "off"})
+_HEALTHY_STATES: frozenset[str] = frozenset({"healthy", "ok"})
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -52,8 +53,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), "REDACTED"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
     (re.compile(r"(?i)\b(AWS_SECRET(?:_ACCESS_KEY)?\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b([A-Z0-9_]*(?:_TOKEN|_KEY|_SECRET)\s*=\s*)[^\s'\"]+"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b(password\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
+    (re.compile(r"(?i)\b((?:[A-Z0-9_]*_)?(?:TOKEN|KEY|SECRET|PASS(?:WORD)?|API_?KEY)\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
 )
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:token|key|secret|password|passwd|auth|authorization|api_key|apikey|access_key|aws_secret)$"
@@ -133,6 +133,33 @@ def _atomic_append_jsonl(path: Path, payload: dict[str, Any]) -> bool:
         return False
 
 
+def _emit_self_heal_ticket(
+    ops_dir: Path,
+    rule: InterceptionRule,
+    command: str,
+    reason: str,
+    replacement_command: str | None = None,
+) -> bool:
+    """Append a redacted self-heal ticket when `--raw-adhoc-reason` bypasses a redirect."""
+    ticket: dict[str, Any] = {
+        "schema_version": "1.0",
+        "ticket_id": uuid.uuid4().hex,
+        "created_utc": _utc_now_iso(),
+        "status": "open",
+        "source": "adhoc_interceptor",
+        "rule_id": rule.rule_id,
+        "target_id": rule.target_id,
+        "target_kind": rule.kind,
+        "replacement_command": replacement_command or rule.replacement_command,
+        "reason": _redact_text(reason.strip())[:500],
+        "command_sha256": _sha256_text(command),
+    }
+    return _atomic_append_jsonl(
+        ops_dir / "smartscripts" / "self_heal_tickets.jsonl",
+        _redact_obj(ticket),
+    )
+
+
 def _emit_ledger_event(ops_dir: Path, detail: dict[str, Any]) -> None:
     """Only the guard ran. Its suggested target has no execution receipt."""
     record: dict[str, Any] = {
@@ -144,7 +171,7 @@ def _emit_ledger_event(ops_dir: Path, detail: dict[str, Any]) -> None:
         "capability_id": "smartscript_adhoc_interceptor",
         "kind": "guard",
         "state": "invoked",
-        "provenance": "pre_tool_use",
+        "provenance": "dry_run",
         "detail": _redact_obj(detail),
     }
     _atomic_append_jsonl(ops_dir / "capability_ledger.jsonl", record)
@@ -281,7 +308,9 @@ class SmartScriptHealthCache:
                 reason=f"skill '{skill_id}' not found in capability_index.json",
             )
 
-        idx_health_state = str(idx_entry.get("health_state") or "unknown").strip().lower()
+        idx_health_state = str(
+            idx_entry.get("health_state") or idx_entry.get("health") or "unknown"
+        ).strip().lower()
         idx_version_raw = idx_entry.get("active_version")
         idx_version = _parse_version_num(idx_version_raw)
 
@@ -343,7 +372,11 @@ class SmartScriptHealthCache:
         enabled = manifest_data.get("enabled") is True
         degraded = manifest_data.get("degraded") is True
         rollback_disabled = manifest_data.get("rollback_disabled") is True
-        manifest_health_raw = manifest_data.get("health_state")
+        manifest_health_raw = (
+            manifest_data.get("health_state")
+            if manifest_data.get("health_state") is not None
+            else manifest_data.get("health")
+        )
         manifest_health = (
             str(manifest_health_raw).strip().lower()
             if isinstance(manifest_health_raw, str) and manifest_health_raw.strip()
@@ -385,7 +418,7 @@ class SmartScriptHealthCache:
                 is_healthy=False,
                 reason="manifest rollback_disabled is True",
             )
-        if idx_health_state != "healthy":
+        if idx_health_state not in _HEALTHY_STATES:
             return SmartScriptHealth(
                 skill_id=skill_id,
                 active_version=active_version,
@@ -396,7 +429,7 @@ class SmartScriptHealthCache:
                 is_healthy=False,
                 reason=f"capability_index health_state is '{idx_health_state}'",
             )
-        if manifest_health is not None and manifest_health != "healthy":
+        if manifest_health is not None and manifest_health not in _HEALTHY_STATES:
             return SmartScriptHealth(
                 skill_id=skill_id,
                 active_version=active_version,
@@ -414,7 +447,7 @@ class SmartScriptHealthCache:
             enabled=True,
             degraded=False,
             rollback_disabled=False,
-            health_state="healthy",
+            health_state=effective_health_state,
             is_healthy=True,
             reason="healthy",
         )
@@ -453,11 +486,17 @@ def strip_quoted_message_args(command: str) -> str:
     return _QUOTED_MSG_FLAG_RE.sub(r'\g<flag>\g<sep>""', command)
 
 
-# Bypass markers in command text.
+# Bypass markers & self-healing escape hatch in command text.
 _BYPASS_CMD_RE = re.compile(
     r"(?:--allow-adhoc\b|#\s*allow-adhoc\b|#\s*fractalpus:allow-adhoc\b)",
     re.IGNORECASE,
 )
+_RAW_ADHOC_REASON_RE = re.compile(
+    r"""(?:^|[\s;|&])(?:#\s*)?--raw-adhoc-reason(?:\s*=\s*|\s+)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s;|&]+))""",
+    re.IGNORECASE,
+)
+_MERGE_PR_NUM_RE = re.compile(r"(?i)\bgh\s+pr\s+merge\s+(\d+)\b")
+_WORKTREE_REMOVE_PATH_RE = re.compile(r"""(?i)\bgit\s+worktree\s+remove\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""")
 
 # Already-canonical Fractalpus invocations.
 _CANONICAL_FRACTALPUS_RE = re.compile(
@@ -467,7 +506,7 @@ _CANONICAL_FRACTALPUS_RE = re.compile(
     (?:(?:python3?|py)\s+-m\s+)?
     fractalpus\s+
     (?:
-        evolve\s+smartscripts\s+run\b
+        (?:evolve\s+)?smartscripts\s+run\b
         | status\b
         | architect\b
         | board\b
@@ -732,12 +771,12 @@ class InterceptionRule:
 
 
 INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
-    # SmartScript-backed rules
+    # SmartScript-backed rules (repeated --input K=V matches `fractalpus smartscripts run`)
     InterceptionRule(
         rule_id="merge-closeout",
         target_id="merge-closeout",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run merge-closeout --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run merge-closeout --input repo_root=.",
         matcher=_match_merge_closeout,
         estimated_usd_saved=0.04,
         estimated_tokens_saved=1800,
@@ -747,7 +786,7 @@ INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
         rule_id="retire-and-prune",
         target_id="retire-and-prune",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run retire-and-prune --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run retire-and-prune --input repo_root=.",
         matcher=_match_retire_and_prune,
         estimated_usd_saved=0.03,
         estimated_tokens_saved=1400,
@@ -757,7 +796,7 @@ INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
         rule_id="seed-epic-tree",
         target_id="seed-epic-tree",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run seed-epic-tree --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run seed-epic-tree --input repo_root=.",
         matcher=_match_seed_epic_tree,
         estimated_usd_saved=0.05,
         estimated_tokens_saved=2200,
@@ -767,7 +806,7 @@ INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
         rule_id="pre-pr-verify",
         target_id="pre-pr-verify",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run pre-pr-verify --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run pre-pr-verify --input repo_root=.",
         matcher=_match_pre_pr_verify,
         estimated_usd_saved=0.04,
         estimated_tokens_saved=1600,
@@ -777,7 +816,7 @@ INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
         rule_id="ci-unblock",
         target_id="ci-unblock",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run ci-unblock --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run ci-unblock --input repo_root=.",
         matcher=_match_ci_unblock,
         estimated_usd_saved=0.03,
         estimated_tokens_saved=1500,
@@ -787,7 +826,7 @@ INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
         rule_id="shift-rotate",
         target_id="shift-rotate",
         kind="smartscript",
-        replacement_command="""fractalpus evolve smartscripts run shift-rotate --inputs '{"repo_root":"."}'""",
+        replacement_command="fractalpus smartscripts run shift-rotate --input repo_root=.",
         matcher=_match_shift_rotate,
         estimated_usd_saved=0.04,
         estimated_tokens_saved=1800,
@@ -898,6 +937,23 @@ def _resolve_mode(
     return "enforce"
 
 
+def _extract_raw_adhoc_reason(
+    stripped_command: str,
+    payload: Mapping[str, Any] | None,
+) -> str | None:
+    """Return non-empty reason from `--raw-adhoc-reason` flag or payload field."""
+    for match in _RAW_ADHOC_REASON_RE.finditer(stripped_command):
+        raw_val = next((g for g in match.groups() if g is not None), "")
+        cleaned = raw_val.strip()
+        if cleaned:
+            return cleaned
+    if isinstance(payload, Mapping):
+        pv = payload.get("raw_adhoc_reason")
+        if isinstance(pv, str) and pv.strip():
+            return pv.strip()
+    return None
+
+
 def _check_explicit_bypass(
     command: str,
     env: Mapping[str, str],
@@ -930,11 +986,31 @@ def _is_fast_allowed(command: str) -> bool:
     return False
 
 
-def _format_redirect_reason(rule: InterceptionRule) -> str:
+def _build_replacement_command(rule: InterceptionRule, command: str) -> str:
+    """Render rule replacement command, forwarding extracted inputs for merge-closeout."""
+    cmd = rule.replacement_command
+    if rule.rule_id == "merge-closeout":
+        extras: list[str] = []
+        pr_m = _MERGE_PR_NUM_RE.search(command)
+        if pr_m:
+            extras.append(f"--input pr_number={pr_m.group(1)}")
+        wt_m = _WORKTREE_REMOVE_PATH_RE.search(command)
+        if wt_m:
+            wt_val = next((g for g in wt_m.groups() if g), "").strip()
+            if wt_val and not wt_val.startswith("-"):
+                extras.append(f"--input worktree_path={wt_val}")
+        if extras:
+            return f"{cmd} {' '.join(extras)}"
+    return cmd
+
+
+def _format_redirect_reason(rule: InterceptionRule, replacement_command: str | None = None) -> str:
+    target_cmd = replacement_command or rule.replacement_command
     mcp_part = f" (MCP: {rule.mcp_tool})" if rule.mcp_tool else ""
     return (
-        f"Ad-hoc '{rule.rule_id}' intercepted; run `{rule.replacement_command}`{mcp_part}. "
-        f"Bypass: add `# allow-adhoc` or set `FRACTALPUS_ALLOW_ADHOC=1`."
+        f"Ad-hoc '{rule.rule_id}' blocked; run `{target_cmd}`{mcp_part}. "
+        f'Escape hatch (shell-safe comment, logs self-heal ticket): append `# --raw-adhoc-reason "<reason>"` '
+        f"(or `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`)."
     )
 
 
@@ -1026,8 +1102,20 @@ def evaluate_shell_command(
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        # Rule matched: check explicit bypasses first
-        bypass_reason = _check_explicit_bypass(command, active_env, payload)
+        # Compute concrete replacement command preserving extracted inputs (e.g. PR#, worktree)
+        replacement_cmd = _build_replacement_command(matched_rule, stripped)
+
+        # Rule matched: check self-healing escape hatch & explicit bypasses first
+        raw_adhoc_reason = _extract_raw_adhoc_reason(stripped, payload)
+        self_heal_ticket_logged = False
+        if raw_adhoc_reason is not None:
+            bypass_reason = "raw_adhoc_reason"
+            if write_ledger and ops_path is not None:
+                self_heal_ticket_logged = _emit_self_heal_ticket(
+                    ops_path, matched_rule, command, raw_adhoc_reason, replacement_cmd
+                )
+        else:
+            bypass_reason = _check_explicit_bypass(command, active_env, payload)
 
         # Check target availability / health (fail-open!)
         if bypass_reason is None:
@@ -1047,31 +1135,32 @@ def evaluate_shell_command(
             reason = f"fail-open bypass ({bypass_reason})"
         else:
             action = "deny" if eff_mode == "enforce" else "advisory"
-            reason = _format_redirect_reason(matched_rule)
+            reason = _format_redirect_reason(matched_rule, replacement_cmd)
 
         if write_ledger and ops_path is not None:
-            _emit_ledger_event(
-                ops_path,
-                detail={
-                    "action": "bypassed_fail_open" if bypass_reason else "intercepted_redirect",
-                    "decision": action,
-                    "bypass_reason": bypass_reason,
-                    "rule_id": matched_rule.rule_id,
-                    "mode": eff_mode,
-                    "target_id": matched_rule.target_id,
-                    "target_kind": matched_rule.kind,
-                    "replacement_command": matched_rule.replacement_command,
-                    "mcp_tool": matched_rule.mcp_tool,
-                    "command_sha256": _sha256_text(command),
-                },
-            )
+            ledger_detail: dict[str, Any] = {
+                "action": "bypassed_fail_open" if bypass_reason else "intercepted_redirect",
+                "decision": action,
+                "bypass_reason": bypass_reason,
+                "rule_id": matched_rule.rule_id,
+                "mode": eff_mode,
+                "target_id": matched_rule.target_id,
+                "target_kind": matched_rule.kind,
+                "replacement_command": replacement_cmd,
+                "mcp_tool": matched_rule.mcp_tool,
+                "command_sha256": _sha256_text(command),
+            }
+            if raw_adhoc_reason is not None:
+                ledger_detail["raw_adhoc_reason"] = _redact_text(raw_adhoc_reason)[:500]
+                ledger_detail["self_heal_ticket_logged"] = self_heal_ticket_logged
+            _emit_ledger_event(ops_path, detail=ledger_detail)
 
         return InterceptionDecision(
             action=action,
             matched=True,
             rule_id=matched_rule.rule_id,
             target_id=matched_rule.target_id,
-            replacement_command=matched_rule.replacement_command,
+            replacement_command=replacement_cmd,
             mcp_tool=matched_rule.mcp_tool,
             reason=reason,
             mode=eff_mode,

@@ -314,6 +314,111 @@ def _resolve_target_module(name: str, known_modules: set[str]) -> str | None:
     return None
 
 
+def _extract_excluded_module_names(tree: ast.Module) -> set[str]:
+    """Extract literal module names assigned to ``_EXCLUDED_MODULES``."""
+    excluded: set[str] = set()
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None or not any(
+            isinstance(t, ast.Name) and t.id == "_EXCLUDED_MODULES" for t in targets
+        ):
+            continue
+        seq: ast.expr | None = value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in {"frozenset", "set", "tuple", "list"}
+            and value.args
+        ):
+            seq = value.args[0]
+        if isinstance(seq, (ast.Set, ast.List, ast.Tuple)):
+            for elt in seq.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    excluded.add(elt.value.strip())
+    return excluded
+
+
+def _extract_dynamic_hook_edges(
+    tree: ast.Module,
+    *,
+    rel_path: str,
+    package: str,
+    known_modules: set[str],
+    rel_paths: dict[str, str],
+) -> set[str]:
+    """Extract dynamic sibling/guard-cell loading edges inside ``hooks/``."""
+    norm_rel = _norm_path(rel_path)
+    if not norm_rel.startswith("hooks/"):
+        return set()
+
+    edges: set[str] = set()
+    has_iter_modules = False
+    has_py_glob = False
+
+    for node in _iter_runtime_nodes(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        fname = (
+            func.id
+            if isinstance(func, ast.Name)
+            else (func.attr if isinstance(func, ast.Attribute) else None)
+        )
+        if fname == "_load_sibling_module" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                target_name = first.value.strip()
+                cand = f"{package}.{target_name}" if package else target_name
+                if cand in known_modules:
+                    edges.add(cand)
+        elif fname == "_load_guard_cell" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                target_name = first.value.strip()
+                cand = f"hooks.guards.{target_name}"
+                if cand in known_modules:
+                    edges.add(cand)
+        elif norm_rel.endswith("/__init__.py"):
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "iter_modules"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "pkgutil"
+            ):
+                has_iter_modules = True
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr == "glob"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "*.py"
+            ):
+                has_py_glob = True
+
+    if norm_rel.endswith("/__init__.py") and (has_iter_modules or has_py_glob):
+        mod_id = _path_to_module_id(norm_rel)
+        prefix = mod_id + "."
+        excluded = _extract_excluded_module_names(tree)
+        for sib_id in known_modules:
+            if not sib_id.startswith(prefix) or "." in sib_id[len(prefix) :]:
+                continue
+            sib_rel = rel_paths.get(sib_id, "")
+            sib_name = Path(sib_rel).name if sib_rel else sib_id.rsplit(".", 1)[-1]
+            sib_stem = Path(sib_rel).stem if sib_rel else sib_name
+            if sib_name.startswith("_") or sib_stem in excluded or _is_test_rel_path(sib_rel):
+                continue
+            edges.add(sib_id)
+
+    return edges
+
+
 def _extract_runtime_import_bindings(
     tree: ast.Module,
     *,
@@ -1008,6 +1113,15 @@ def _build_python_graph(
         edges, bindings = _extract_runtime_import_bindings(
             tree, package=pkg, known_modules=all_nodes
         )
+        edges.update(
+            _extract_dynamic_hook_edges(
+                tree,
+                rel_path=rel,
+                package=pkg,
+                known_modules=all_nodes,
+                rel_paths=rel_paths,
+            )
+        )
         edges.discard(mod_id)
         if edges:
             graph[mod_id].update(edges)
@@ -1051,7 +1165,11 @@ def _build_python_graph(
                     and (cand_id == rel_scope_prefix or cand_id.startswith(rel_scope_prefix + "."))
                     and "from ." in cand_src
                 )
-                if not (is_abs_cand or is_rel_cand):
+                is_hook_dyn_cand = cand_id.startswith("hooks.") and (
+                    (parent_pkg == "hooks" and "_load_sibling_module" in cand_src)
+                    or (parent_pkg == "hooks.guards" and "_load_guard_cell" in cand_src)
+                )
+                if not (is_abs_cand or is_rel_cand or is_hook_dyn_cand):
                     continue
                 _parse_and_link(cand_id)
                 if tgt in graph.get(cand_id, ()) and cand_id not in expanded:

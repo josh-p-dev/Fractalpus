@@ -393,22 +393,198 @@ def _probe_python_fractalpus_version(python_exe: str) -> str | None:
     return None
 
 
+EXPECTED_MCP_TOOL_COUNT = 23
+
+
+def _read_mcp_live_manifest(
+    repo_root: Path,
+    *,
+    mcp_manifest: Mapping[str, Any] | None = None,
+    mcp_manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Load live MCP manifest (preferring ``.ops/mcp_server_live.json``)."""
+    if isinstance(mcp_manifest, Mapping):
+        return dict(mcp_manifest)
+    candidates = (
+        [Path(mcp_manifest_path).expanduser()]
+        if mcp_manifest_path is not None
+        else [
+            repo_root / ".ops" / "mcp_server_live.json",
+            repo_root / ".ops" / "mcp_server_status.json",
+            repo_root / ".ops" / "mcp_health.json",
+        ]
+    )
+    for rel in candidates:
+        data = _read_json_object(rel)
+        if isinstance(data, Mapping) and data:
+            return dict(data)
+    return {}
+
+
 def _resolve_mcp_server_version(repo_root: Path, explicit_mcp_version: str | None = None) -> str | None:
     if explicit_mcp_version is not None:
         return str(explicit_mcp_version).strip() or None
     env_ver = os.environ.get("FRACTALPUS_MCP_VERSION", "").strip()
     if env_ver:
         return env_ver
-    for rel in (
-        repo_root / ".ops" / "mcp_server_status.json",
-        repo_root / ".ops" / "mcp_health.json",
-    ):
-        data = _read_json_object(rel)
-        if isinstance(data, Mapping):
-            raw = data.get("version") or data.get("server_version") or data.get("fractalpus_version")
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
+    data = _read_mcp_live_manifest(repo_root)
+    raw = data.get("version") or data.get("server_version") or data.get("fractalpus_version")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return None
+
+
+_ALLOWED_NATIVE_BINARY_NAMES = frozenset({"fractalpus-native", "fractalpus-native.exe"})
+
+
+def _probe_native_blood_binary(binary_path: Path | str | None = None) -> dict[str, Any]:
+    """Check whether unified ``fractalpus-native`` binary is present and matches expected identity."""
+    if binary_path is not None:
+        cand = Path(binary_path).expanduser()
+        ok = cand.is_file() and cand.name.lower() in _ALLOWED_NATIVE_BINARY_NAMES
+        return {"available": ok, "binary": cand.name if ok else "fractalpus-native", "source": "explicit" if ok else "invalid_identity"}
+    found = shutil.which("fractalpus-native")
+    if found:
+        return {"available": True, "binary": Path(found).name, "source": "path"}
+    home = Path.home()
+    for cand in (home / ".local" / "bin" / "fractalpus-native.exe", home / ".local" / "bin" / "fractalpus-native"):
+        if cand.is_file():
+            return {"available": True, "binary": cand.name, "source": "local_bin"}
+    return {"available": False, "binary": "fractalpus-native", "source": "missing"}
+
+
+def _evaluate_mcp_live_parity(
+    repo_root: Path,
+    *,
+    plugin_ver: str | None,
+    mcp_version: str | None = None,
+    mcp_manifest: Mapping[str, Any] | None = None,
+    mcp_manifest_path: Path | None = None,
+    expected_mcp_tool_count: int = EXPECTED_MCP_TOOL_COUNT,
+    require_positive_evidence: bool = False,
+) -> tuple[dict[str, Any], list[str], list[dict[str, str]]]:
+    manifest = _read_mcp_live_manifest(repo_root, mcp_manifest=mcp_manifest, mcp_manifest_path=mcp_manifest_path)
+    explicit_ver = str(mcp_version).strip() if mcp_version is not None and str(mcp_version).strip() else None
+    env_ver = os.environ.get("FRACTALPUS_MCP_VERSION", "").strip() or None
+    manifest_ver = None
+    if manifest:
+        raw_v = manifest.get("version") or manifest.get("server_version") or manifest.get("fractalpus_version")
+        if isinstance(raw_v, str) and raw_v.strip():
+            manifest_ver = raw_v.strip()
+    resolved_ver = explicit_ver or env_ver or manifest_ver
+    reasons: list[str] = []
+    alarms: list[dict[str, str]] = []
+    if require_positive_evidence and not manifest:
+        reasons.append("mcp_manifest_missing")
+        alarms.append({"code": "MCP_MANIFEST_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Live MCP manifest (.ops/mcp_server_live.json) is missing.", "remediation": "Start/recycle the MCP server so it writes .ops/mcp_server_live.json."})
+    p_sem, m_sem = _parse_semver(plugin_ver), _parse_semver(resolved_ver)
+    if require_positive_evidence and m_sem is None:
+        reasons.append("mcp_version_missing")
+        alarms.append({"code": "MCP_VERSION_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Live MCP manifest lacks a valid semver version.", "remediation": "Recycle MCP server to emit a complete manifest."})
+    elif m_sem is not None and p_sem is not None and _compare_semver(m_sem, p_sem) != 0:
+        reasons.append("mcp_version_drift")
+        rem = "Recycle the stale MCP server process so its version matches plugin.json."
+        alarms.append({"code": "MCP_SERVER_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"MCP server version ({resolved_ver}) mismatches plugin.json ({plugin_ver}). Remediation: {rem}", "remediation": rem})
+    raw_tc = manifest.get("tool_count") if manifest else None
+    tool_count = raw_tc if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) else None
+    if require_positive_evidence and tool_count is None:
+        reasons.append("mcp_tool_count_missing")
+        alarms.append({"code": "MCP_TOOL_COUNT_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Live MCP manifest lacks integer tool_count.", "remediation": "Recycle MCP server to emit tool_count."})
+    elif tool_count is not None and tool_count < int(expected_mcp_tool_count):
+        reasons.append("mcp_tool_count_drift")
+        alarms.append({"code": "MCP_TOOL_COUNT_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Live MCP server exposes {tool_count} tool(s), expected >={expected_mcp_tool_count}.", "remediation": "Recycle stale MCP server process to load the full unified tool surface."})
+    raw_root = manifest.get("repo_root") if manifest else None
+    root_match: bool | None = None
+    if isinstance(raw_root, str) and raw_root.strip():
+        try:
+            root_match = Path(raw_root).expanduser().resolve() == repo_root.expanduser().resolve()
+        except OSError:
+            root_match = False
+        if not root_match:
+            reasons.append("mcp_repo_root_drift")
+            alarms.append({"code": "MCP_REPO_ROOT_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": "Live MCP server repo_root does not match active workspace root.", "remediation": "Re-target or restart MCP server against the active workspace root."})
+    elif require_positive_evidence:
+        root_match = False
+        reasons.append("mcp_repo_root_missing")
+        alarms.append({"code": "MCP_REPO_ROOT_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Live MCP manifest lacks repo_root.", "remediation": "Recycle MCP server against the active workspace root."})
+    epoch_doc = _read_json_object(repo_root / ".ops" / "upgrade_epoch.json")
+    expected_epoch = (epoch_doc.get("upgrade_epoch") if isinstance(epoch_doc, Mapping) and epoch_doc.get("upgrade_epoch") is not None else (epoch_doc.get("epoch") if isinstance(epoch_doc, Mapping) else None))
+    live_epoch = manifest.get("upgrade_epoch") if manifest else None
+    if expected_epoch is not None and live_epoch != expected_epoch:
+        reasons.append("mcp_upgrade_epoch_drift")
+        alarms.append({"code": "MCP_UPGRADE_EPOCH_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Live MCP upgrade_epoch ({live_epoch!r}) lags expected epoch ({expected_epoch!r}).", "remediation": "Recycle MCP server so it loads the latest upgrade epoch."})
+    return ({"manifest_present": bool(manifest), "version": resolved_ver, "tool_count": tool_count, "expected_tool_count": int(expected_mcp_tool_count), "repo_root_matches": root_match, "upgrade_epoch": live_epoch, "expected_upgrade_epoch": expected_epoch, "parity_ok": not reasons}, reasons, alarms)
+
+
+def check_parity_gate(
+    repo_root: Path,
+    *,
+    plugin_json_path: Path | None = None,
+    plugins_dir: Path | str | None = None,
+    python_interpreters: Sequence[Path | str] | None = None,
+    mcp_version: str | None = None,
+    mcp_manifest: Mapping[str, Any] | None = None,
+    mcp_manifest_path: Path | None = None,
+    expected_mcp_tool_count: int = EXPECTED_MCP_TOOL_COUNT,
+    native_binary_path: Path | str | None = None,
+    main_version: str | None = None,
+    probe_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Enforce PARITY(G) across main, wheels, plugin, live 23-tool MCP, and Blood binary."""
+    root = Path(repo_root).expanduser()
+    sb = check_host_split_brain(
+        root,
+        plugin_json_path=plugin_json_path,
+        plugins_dir=plugins_dir,
+        python_interpreters=python_interpreters,
+        mcp_version=mcp_version,
+        mcp_manifest=mcp_manifest,
+        mcp_manifest_path=mcp_manifest_path,
+        expected_mcp_tool_count=expected_mcp_tool_count,
+        probe_fn=probe_fn,
+        require_positive_evidence=True,
+    )
+    resolved_main = str(main_version).strip() if main_version else _resolve_repo_version(root)
+    plugin_ver = sb.get("plugin_version")
+    alarms = list(sb.get("alarms") or [])
+    drift_reasons = list(sb.get("drift_reasons") or [])
+    main_sem, plugin_sem = _parse_semver(resolved_main), _parse_semver(plugin_ver)
+    if main_sem is None:
+        drift_reasons.append("main_version_missing")
+        alarms.append({"code": "MAIN_VERSION_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Repository pyproject.toml lacks a valid fractalpus semver version.", "remediation": "Restore valid [project].version in pyproject.toml."})
+    if plugin_sem is None:
+        drift_reasons.append("plugin_version_missing")
+        alarms.append({"code": "PLUGIN_VERSION_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Installed plugin.json is missing or lacks a valid semver version.", "remediation": "Run fractalpus upgrade --local-main."})
+    elif main_sem is not None and _compare_semver(plugin_sem, main_sem) != 0:
+        drift_reasons.append("plugin_lags_main" if _compare_semver(plugin_sem, main_sem) < 0 else "plugin_version_mismatch")
+        alarms.append({"code": "PLUGIN_MAIN_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed plugin ({plugin_ver}) mismatches main ({resolved_main}).", "remediation": "Run fractalpus upgrade --local-main."})
+    wheel_versions = [v for v in (sb.get("interpreter_versions") or {}).values() if _parse_semver(v) is not None]
+    if not wheel_versions:
+        drift_reasons.append("wheels_missing")
+        alarms.append({"code": "HOST_WHEELS_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "No local Python interpreter reported a valid installed fractalpus wheel version.", "remediation": "Install fractalpus across local Python interpreters via fractalpus upgrade --local-main."})
+    elif plugin_sem is not None and any(_compare_semver(_parse_semver(v), plugin_sem) != 0 for v in wheel_versions if _parse_semver(v) is not None):
+        if "python_version_drift" not in drift_reasons:
+            drift_reasons.append("wheel_version_mismatch")
+            alarms.append({"code": "HOST_PYTHON_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed wheel versions {sorted(set(wheel_versions))} mismatch plugin ({plugin_ver}).", "remediation": "Run fractalpus upgrade --local-main."})
+    native_info = _probe_native_blood_binary(native_binary_path)
+    if not native_info["available"]:
+        drift_reasons.append("native_blood_missing")
+        alarms.append({"code": "NATIVE_BLOOD_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "Unified fractalpus-native Blood binary not found on PATH.", "remediation": "Run fractalpus upgrade --local-main --targets native."})
+    parity_ok = not drift_reasons
+    return {
+        "status": "ok" if parity_ok else _ADVISORY_SEVERITY,
+        "parity_ok": parity_ok,
+        "up_to_date": parity_ok,
+        "drift_reasons": drift_reasons,
+        "dimensions": {
+            "main": {"version": resolved_main},
+            "wheels": {"interpreter_versions": sb.get("interpreter_versions", {}), "lagging_interpreters": sb.get("lagging_interpreters", []), "parity_ok": not any(r in drift_reasons for r in ("python_version_drift", "wheels_missing", "wheel_version_mismatch"))},
+            "plugin": {"version": plugin_ver, "parity_ok": not any(r in drift_reasons for r in ("plugin_version_missing", "plugin_lags_main", "plugin_version_mismatch"))},
+            "mcp_live": sb.get("mcp_live", {}),
+            "native_blood": native_info,
+        },
+        "alarms": alarms,
+    }
 
 
 def check_host_split_brain(
@@ -418,7 +594,11 @@ def check_host_split_brain(
     plugins_dir: Path | str | None = None,
     python_interpreters: Sequence[Path | str] | None = None,
     mcp_version: str | None = None,
+    mcp_manifest: Mapping[str, Any] | None = None,
+    mcp_manifest_path: Path | None = None,
+    expected_mcp_tool_count: int = EXPECTED_MCP_TOOL_COUNT,
     probe_fn: Any | None = None,
+    require_positive_evidence: bool = False,
 ) -> dict[str, Any]:
     """Detect multi-Python version drift (miniconda3 vs Python311/310) & stale MCP vs plugin.json."""
     root = Path(repo_root).expanduser()
@@ -452,8 +632,10 @@ def check_host_split_brain(
                 lagging_interpreters.append(f"{py}={ver}")
 
     alarms: list[dict[str, str]] = []
+    drift_reasons: list[str] = []
     python_drift = len(installed_versions) > 1 or bool(lagging_interpreters)
     if python_drift:
+        drift_reasons.append("python_version_drift")
         remediation = "Synchronize all local Python interpreters with `fractalpus upgrade --local-main`."
         alarms.append(
             {
@@ -468,35 +650,32 @@ def check_host_split_brain(
             }
         )
 
-    resolved_mcp_ver = _resolve_mcp_server_version(root, mcp_version)
-    mcp_semver = _parse_semver(resolved_mcp_ver)
-    mcp_drift = bool(
-        mcp_semver is not None
-        and plugin_semver is not None
-        and _compare_semver(mcp_semver, plugin_semver) != 0
+    mcp_live_info, mcp_reasons, mcp_alarms = _evaluate_mcp_live_parity(
+        root,
+        plugin_ver=plugin_ver,
+        mcp_version=mcp_version,
+        mcp_manifest=mcp_manifest,
+        mcp_manifest_path=mcp_manifest_path,
+        expected_mcp_tool_count=expected_mcp_tool_count,
+        require_positive_evidence=require_positive_evidence,
     )
-    if mcp_drift:
-        remediation = "Recycle the stale MCP server process so its version matches plugin.json."
-        alarms.append(
-            {
-                "code": "MCP_SERVER_VERSION_DRIFT",
-                "severity": _ADVISORY_SEVERITY,
-                "detail": (
-                    f"MCP server version ({resolved_mcp_ver}) mismatches plugin.json "
-                    f"version ({plugin_ver}). Remediation: {remediation}"
-                ),
-                "remediation": remediation,
-            }
-        )
+    drift_reasons.extend(mcp_reasons)
+    alarms.extend(mcp_alarms)
+    mcp_drift = bool(mcp_reasons)
+    resolved_mcp_ver = mcp_live_info.get("version")
 
     return {
         "status": "advisory" if alarms else "ok",
         "split_brain_detected": bool(alarms),
+        "parity_ok": not alarms,
+        "up_to_date": not alarms,
+        "drift_reasons": drift_reasons,
         "python_drift_detected": python_drift,
         "mcp_drift_detected": mcp_drift,
         "plugin_version": plugin_ver,
         "repo_version": repo_ver,
         "mcp_version": resolved_mcp_ver,
+        "mcp_live": mcp_live_info,
         "interpreter_versions": interpreter_versions,
         "lagging_interpreters": lagging_interpreters,
         "alarms": alarms,

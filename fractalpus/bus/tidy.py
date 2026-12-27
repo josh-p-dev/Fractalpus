@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -36,6 +37,60 @@ _BUS_TAG_MARKERS = frozenset({
 })
 _LEVEL_TAG_RE = re.compile(r"^(?:level:)?(l[0-3])$", re.IGNORECASE)
 _LEVEL_TITLE_RE = re.compile(r"\[(?:SHIFT-ENDED\]\s*\[)?(L[0-3])\b", re.IGNORECASE)
+
+
+def _emit_bus_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _matches_project(
@@ -343,6 +398,31 @@ def tidy_bus_sidebar(
             except Exception as exc:
                 errors.append({"conversation_id": cid, "error": str(exc)})
 
+    changed = bool(not dry_run and not errors and (unpinned or archived or cards_stamped))
+    _emit_bus_decision_effect(
+        organ_id="fractalpus.bus.tidy",
+        action="tidy_bus_sidebar",
+        consumer_id="antigravity_sidebar",
+        activation_mechanism="direct_call",
+        before=f"convs={len(convs_by_cid)},cards={len(cards_by_cid)},dry_run={bool(dry_run)}",
+        after=(
+            f"unpinned={len(unpinned)},archived={len(archived)},"
+            f"cards_stamped={len(cards_stamped)},errors={len(errors)}"
+        ),
+        receipt_id=f"tidy_sidebar:{project_id}:{now_iso}",
+        effective=changed,
+        ops_dir=effective_repo_path / ".ops",
+        detail={
+            "dry_run": bool(dry_run),
+            "unpinned_count": len(unpinned),
+            "archived_count": len(archived),
+            "would_unpin_count": len(would_unpin),
+            "would_archive_count": len(would_archive),
+            "cards_stamped_count": len(cards_stamped),
+            "error_count": len(errors),
+        },
+    )
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -369,8 +449,9 @@ def _cmd_tidy(args: Any) -> int:
     if not flag_unpin and not flag_archive:
         flag_unpin = True
         flag_archive = True
+    raw_repo_root = str(getattr(args, "repo_root", "") or "")
     result = tidy_bus_sidebar(
-        repo_root=str(getattr(args, "repo_root", "") or ""),
+        repo_root=raw_repo_root,
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         unpin_non_l0=flag_unpin,
@@ -378,6 +459,35 @@ def _cmd_tidy(args: Any) -> int:
         archive_done=flag_archive,
     )
     print(json.dumps(result, indent=2))
+    repo_root_resolved = result.get("repo_root") or raw_repo_root
+    ops_dir = (pathlib.Path(repo_root_resolved) / ".ops") if repo_root_resolved else None
+    changed = bool(
+        not result.get("dry_run")
+        and not result.get("errors")
+        and (result.get("unpinned") or result.get("archived") or result.get("cards_stamped"))
+    )
+    _emit_bus_decision_effect(
+        organ_id="fractalpus.bus.tidy",
+        action="cmd_tidy",
+        consumer_id="cli:fractalpus_bus_tidy",
+        activation_mechanism="cli_subcommand",
+        before=f"dry_run={bool(result.get('dry_run'))},unpin_non_l0={flag_unpin},archive_done={flag_archive}",
+        after=(
+            f"ok={bool(result.get('ok'))},unpinned={len(result.get('unpinned') or [])},"
+            f"archived={len(result.get('archived') or [])},errors={len(result.get('errors') or [])}"
+        ),
+        receipt_id=f"cmd_tidy:{len(result.get('unpinned') or [])}:{len(result.get('archived') or [])}",
+        effective=changed,
+        ops_dir=ops_dir,
+        detail={
+            "rc": 0,
+            "ok": bool(result.get("ok")),
+            "dry_run": bool(result.get("dry_run")),
+            "unpinned_count": len(result.get("unpinned") or []),
+            "archived_count": len(result.get("archived") or []),
+            "error_count": len(result.get("errors") or []),
+        },
+    )
     return 0
 
 

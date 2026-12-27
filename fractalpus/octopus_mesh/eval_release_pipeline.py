@@ -28,12 +28,239 @@ from fractalpus.outcome_labels import (
 )
 
 __all__ = (
+    "arm_eval_release_pipeline_session_start",
     "run_arena_eval",
     "run_transfer_gate",
     "run_polyglot_onboard",
     "run_release_intelligence",
     "run_live_probes_pipeline",
 )
+
+_EVAL_RELEASE_ORGAN_ID = "fractalpus.octopus_mesh.eval_release_pipeline"
+_EVAL_RELEASE_CONSUMER_ID = "session_start.eval_release_consumer"
+_EVAL_RELEASE_ACTIVATION = "session_start:eval_release_pipeline.session_start.arm"
+_CANONICAL_PROVENANCES = ("live_execution", "dry_run", "synthetic_test")
+_RESERVED_GATE_KEYS = frozenset(
+    {
+        "capability_id",
+        "organ_id",
+        "producer_id",
+        "decision_contract",
+        "decision_effect",
+        "claimed_state",
+        "decision_state",
+        "operational_state",
+        "decision_effect_state",
+        "self_certified",
+        "certified_by_producer",
+        "producer_self_certified",
+        "producer_only",
+        "certified_by",
+        "identified_consumer",
+        "consumer_id",
+        "consumer",
+        "consumed_by",
+        "behavioral_delta",
+        "behavioral_delta_receipt",
+        "downstream_receipt",
+        "error_type",
+        "crashed",
+        "crash_count",
+        "crashes",
+    }
+)
+
+
+def _canonicalize_provenance(provenance: Any) -> str:
+    """Normalize provenance into canonical string: live_execution | dry_run | synthetic_test."""
+    if provenance is None:
+        return "live_execution"
+    if isinstance(provenance, str):
+        cand = provenance.strip()
+        if cand in _CANONICAL_PROVENANCES:
+            return cand
+        return "synthetic_test"
+    if isinstance(provenance, Mapping):
+        if provenance.get("synthetic_test") or provenance.get("fixture"):
+            return "synthetic_test"
+        if provenance.get("dry_run"):
+            return "dry_run"
+        src = provenance.get("source")
+        if isinstance(src, str) and src.strip() in _CANONICAL_PROVENANCES:
+            return src.strip()
+        return "live_execution"
+    return "synthetic_test"
+
+
+def _emit_mesh_decision_effect(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "session_start",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: Any = "live_execution",
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open 2-event DecisionContractV1/DecisionEffectV1 telemetry helper."""
+    if consumer_id == organ_id:
+        return None
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+
+        canonical_prov = _canonicalize_provenance(provenance)
+        eff_ops_dir = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        eff_ok = bool(effective and not crashed)
+        clean_detail = (
+            {
+                str(k): _to_json_safe(v)
+                for k, v in detail.items()
+                if str(k) not in _RESERVED_GATE_KEYS
+            }
+            if isinstance(detail, Mapping)
+            else {}
+        )
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=eff_ok,
+                crashed=crashed,
+                provenance=canonical_prov,
+                latency_ms=latency_ms,
+                tokens_saved_est=tokens_saved_est,
+                cost_usd_saved=cost_usd_saved,
+                ops_dir=eff_ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=clean_detail,
+            )
+        rec_fn = getattr(_ledger_emitter, "record_organ_activation", None)
+        if callable(rec_fn):
+            decision_contract = {
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": consumer_id,
+                "activation_mechanism": activation_mechanism,
+                "default_on": True,
+            }
+            decision_effect = {
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if eff_ok else "INVOKED",
+                "provenance": canonical_prov,
+                "crash_count": 1 if crashed else 0,
+                "behavioral_delta": {
+                    "changed": eff_ok,
+                    "before": str(before),
+                    "after": str(after),
+                    "receipt_id": str(receipt_id),
+                },
+            }
+            return rec_fn(
+                organ_id,
+                phase=phase,
+                invoked=True,
+                effective=eff_ok,
+                latency_ms=latency_ms,
+                tokens_saved_est=tokens_saved_est,
+                cost_usd_saved=cost_usd_saved,
+                detail=clean_detail,
+                ops_dir=eff_ops_dir,
+                execution_id=execution_id,
+                provenance=canonical_prov,
+                decision_contract=decision_contract,
+                decision_effect=decision_effect,
+            )
+    except Exception:
+        return None
+    return None
+
+
+def _spec_provenance(spec: Mapping[str, Any] | None) -> str:
+    if not isinstance(spec, Mapping):
+        return "live_execution"
+    if spec.get("dry_run"):
+        return "dry_run"
+    if spec.get("fixture") or spec.get("synthetic_test"):
+        return "synthetic_test"
+    if spec.get("provenance") is not None:
+        return _canonicalize_provenance(spec.get("provenance"))
+    return "live_execution"
+
+
+def arm_eval_release_pipeline_session_start(
+    repo_root: str | Path | None = None,
+    *,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Default-ON session-start arming check for the unified eval/release pipelines."""
+    execution_id = _new_execution_id("eval_release_arm")
+    pipelines = {
+        "run_arena_eval": callable(run_arena_eval),
+        "run_transfer_gate": callable(run_transfer_gate),
+        "run_polyglot_onboard": callable(run_polyglot_onboard),
+        "run_release_intelligence": callable(run_release_intelligence),
+        "run_live_probes_pipeline": callable(run_live_probes_pipeline),
+    }
+    ready = all(pipelines.values())
+    ready_count = sum(1 for ok in pipelines.values() if ok)
+    resolved_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    receipt = _emit_mesh_decision_effect(
+        _EVAL_RELEASE_ORGAN_ID,
+        consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+        activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+        before="unarmed:eval_release_pipeline",
+        after=f"armed:eval_release_pipeline:{ready_count}/{len(pipelines)}",
+        receipt_id=execution_id,
+        phase="session_start",
+        effective=ready,
+        crashed=False,
+        provenance="live_execution",
+        ops_dir=ops_dir,
+        repo_root=resolved_root,
+        execution_id=execution_id,
+        detail={
+            "pipeline_count": len(pipelines),
+            "ready_count": ready_count,
+            "pipelines": pipelines,
+        },
+    )
+    return _to_json_safe(
+        {
+            "ok": ready,
+            "armed": ready,
+            "organ_id": _EVAL_RELEASE_ORGAN_ID,
+            "consumer_id": _EVAL_RELEASE_CONSUMER_ID,
+            "activation_mechanism": _EVAL_RELEASE_ACTIVATION,
+            "phase": "session_start",
+            "pipelines": pipelines,
+            "ready_count": ready_count,
+            "receipt_id": execution_id,
+            "execution_id": execution_id,
+            "ledger_receipt": receipt,
+        }
+    )
 
 
 def _new_execution_id(prefix: str) -> str:
@@ -488,9 +715,31 @@ def run_arena_eval(
             tmp_ctx.cleanup()
 
     agg_label = reduce_outcome_labels(organ_labels)
+    ok = agg_label is not OutcomeLabel.UNSOUND
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_arena_eval",
+            after=f"completed:run_arena_eval:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_arena_eval",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
-            "ok": agg_label is not OutcomeLabel.UNSOUND,
+            "ok": ok,
             "execution_id": execution_id,
             "arena_result": arena_result,
             "arena_v2_result": arena_v2_result,
@@ -548,6 +797,27 @@ def run_transfer_gate(
             "passed_checks": transfer_gate_result.get("passed_checks", 0),
         },
     )
+    if bool((options or {}).get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_transfer_gate",
+            after=f"completed:run_transfer_gate:{lbl.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and gate_ok and lbl is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(options),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_transfer_gate",
+                "outcome_label": lbl.value,
+                "organs_invoked": organs_invoked,
+                "ok": gate_ok,
+            },
+        )
     return _to_json_safe(
         {
             "ok": gate_ok,
@@ -638,9 +908,31 @@ def run_polyglot_onboard(
             "applied_config_path": onboard_result.get("applied_config_path"),
         },
     )
+    ok = lbl is OutcomeLabel.SOUND
+    if bool(opts.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_polyglot_onboard",
+            after=f"completed:run_polyglot_onboard:{onboard_result.get('mode', 'error')}:{lbl.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and lbl is OutcomeLabel.SOUND and bool(onboard_result.get("applied_config_path")),
+            crashed=False,
+            provenance=_spec_provenance(opts),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_polyglot_onboard",
+                "outcome_label": lbl.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
-            "ok": lbl is OutcomeLabel.SOUND,
+            "ok": ok,
             "execution_id": execution_id,
             "target_repo": str(target_path),
             "onboard_result": onboard_result,
@@ -883,9 +1175,32 @@ def run_release_intelligence(
     )
 
     agg_label = reduce_outcome_labels(organ_labels)
+    ok = agg_label is not OutcomeLabel.UNSOUND
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_release_intelligence",
+            after=f"completed:run_release_intelligence:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            ops_dir=ops_dir if ops_dir.is_dir() else None,
+            repo_root=resolved_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_release_intelligence",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
-            "ok": agg_label is not OutcomeLabel.UNSOUND,
+            "ok": ok,
             "execution_id": execution_id,
             "release_train_result": release_train_result,
             "train_autopilot_result": train_autopilot_result,
@@ -1051,9 +1366,31 @@ def run_live_probes_pipeline(
     )
 
     agg_label = reduce_outcome_labels(organ_labels)
+    ok = agg_label is not OutcomeLabel.UNSOUND
+    if bool(spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_live_probes_pipeline",
+            after=f"completed:run_live_probes_pipeline:{agg_label.value}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and agg_label is OutcomeLabel.SOUND and verified_count > 0,
+            crashed=False,
+            provenance=_spec_provenance(spec),
+            repo_root=resolved_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_live_probes_pipeline",
+                "outcome_label": agg_label.value,
+                "organs_invoked": organs_invoked,
+                "ok": ok,
+            },
+        )
     return _to_json_safe(
         {
-            "ok": agg_label is not OutcomeLabel.UNSOUND,
+            "ok": ok,
             "execution_id": execution_id,
             "live_probes_result": live_probes_result,
             "self_host_dogfood_result": self_host_dogfood_result,

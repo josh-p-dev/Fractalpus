@@ -15,6 +15,20 @@ _SUBMODULES: tuple[str, ...] = (
     "retire",
     "adapter",
     "cli",
+    "anomaly_and_synthesis",
+    "autopr",
+    "capability_proof",
+    "causal_memory",
+    "daemon",
+    "ephemeral_promoter",
+    "experiment",
+    "loop",
+    "pareto_evolver",
+    "policy_mutator",
+    "reflective_mutator",
+    "scar_compiler",
+    "telemetry_miner",
+    "wave_scorecard",
 )
 
 _SYMBOL_MAP: dict[str, tuple[str, str]] = {

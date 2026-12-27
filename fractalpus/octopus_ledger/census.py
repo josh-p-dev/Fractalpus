@@ -23,7 +23,7 @@ import re
 import time
 from typing import Any
 
-from .emitter import LEDGER_FILENAME, read_ledger_events, record_organ_activation, resolve_ledger_path
+from .emitter import LEDGER_FILENAME, emit_decision_effect, read_ledger_events, resolve_ledger_path
 
 try:
     import tomllib  # Python 3.11+
@@ -1097,19 +1097,22 @@ def run_organ_census(
             pass
     if emit_receipt and resolved_ledger.name == LEDGER_FILENAME and resolved_ledger.parent.is_dir():
         try:
-            record_organ_activation(
+            emit_decision_effect(
                 "fractalpus.octopus_ledger.census",
+                consumer_id="session_start.organ_census_consumer",
+                activation_mechanism="session_start:organ_census_completed",
                 phase="census",
-                invoked=True,
+                before="uncensused",
+                after=f"censused:{counts['total']}",
+                receipt_id=f"census:{counts['total']}:{counts['effective_live']}",
                 effective=True,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                ops_dir=resolved_ledger.parent,
                 detail={
                     "total_organs": counts["total"],
                     "native_crates": counts["native_crates"],
                     "integration_gaps": len(integration_gaps),
                 },
-                ops_dir=resolved_ledger.parent,
-                kind="organ",
             )
         except Exception:
             pass

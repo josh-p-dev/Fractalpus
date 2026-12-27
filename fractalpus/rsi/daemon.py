@@ -10,12 +10,14 @@ checks, enforces immutable safety rails, and emits PR-ready shadow proposals.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timedelta, timezone
 import difflib
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, Any, Sequence
@@ -33,6 +35,86 @@ __all__ = [
     "_build_parser",
     "main",
 ]
+
+_RSI_ORGAN_ID = "fractalpus.rsi.daemon"
+_RSI_SURFACE = "stop"
+_RSI_EVENT = "rsi.daemon.shadow_cycle_completed"
+_RSI_CONSUMER_ID = "fractalpus.rsi_propose_cells.guard_compiler_consumer"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    if dry_run:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if (ops_dir is not None and ops_dir != "") else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_provenance = "dry_run" if dry_run else provenance
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _RSI_ORGAN_ID,
+        "identified_consumer": _RSI_CONSUMER_ID,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": _RSI_SURFACE,
+        "event": _RSI_EVENT,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _RSI_ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": eff,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _RSI_ORGAN_ID,
+            phase=f"rsi:{_RSI_SURFACE}:{_RSI_EVENT}",
+            invoked=True,
+            effective=eff,
+            provenance=eff_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "surface": _RSI_SURFACE,
+                "event": _RSI_EVENT,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _utc_now_iso() -> str:
@@ -315,6 +397,45 @@ class ShadowRSIDaemon:
         archive_path: Path | str | None = None,
         holdout_pack_path: Path | str | None = None,
         holdout_fraction: float = 0.35,
+        dry_run: bool = False,
+    ) -> ShadowCycleReport:
+        if dry_run:
+            from ._io import suppress_rsi_telemetry
+
+            cm: contextlib.AbstractContextManager[None] = suppress_rsi_telemetry()
+        else:
+            cm = contextlib.nullcontext()
+        with cm:
+            return self._run_cycle_impl(
+                bundle,
+                generations=generations,
+                seed=seed,
+                alpha=alpha,
+                output_dir=output_dir,
+                current_wave=current_wave,
+                ttl_waves=ttl_waves,
+                ttl_days=ttl_days,
+                archive_path=archive_path,
+                holdout_pack_path=holdout_pack_path,
+                holdout_fraction=holdout_fraction,
+                dry_run=dry_run,
+            )
+
+    def _run_cycle_impl(
+        self,
+        bundle: TraceBundle,
+        *,
+        generations: int = 5,
+        seed: int = 42,
+        alpha: float = 0.05,
+        output_dir: Path | None = None,
+        current_wave: int | None = None,
+        ttl_waves: int = 3,
+        ttl_days: int = 14,
+        archive_path: Path | str | None = None,
+        holdout_pack_path: Path | str | None = None,
+        holdout_fraction: float = 0.35,
+        dry_run: bool = False,
     ) -> ShadowCycleReport:
         from fractalpus.rsi.policy_mutator import (
             PolicyMutator,
@@ -647,7 +768,7 @@ class ShadowRSIDaemon:
                 )
             )
 
-        if resolved_archive_path is not None:
+        if not dry_run and resolved_archive_path is not None:
             try:
                 _save_archive_atomic(archive, resolved_archive_path)
             except Exception:
@@ -670,7 +791,7 @@ class ShadowRSIDaemon:
             created_utc=created_utc,
         )
 
-        if output_dir is not None:
+        if not dry_run and output_dir is not None:
             out = Path(output_dir)
             proposals_dir = out / "proposals"
             proposals_dir.mkdir(parents=True, exist_ok=True)
@@ -739,6 +860,45 @@ class ShadowRSIDaemon:
                 (proposals_dir / f"{prop.proposal_id}.json").write_text(
                     json.dumps(prop_payload, indent=2) + "\n", encoding="utf-8"
                 )
+
+        derived_ops_dir: Path | None = (
+            self.repo_root / ".ops" if self.repo_root is not None else None
+        )
+        cycle_effective = (
+            (not dry_run)
+            and (report.record_count > 0)
+            and (report.promoted_count > 0 or report.rejected_count > 0)
+        )
+        if not dry_run:
+            _emit_rsi_decision_effect(
+                activation_mechanism="shadow_rsi_daemon.run_cycle",
+                before=(
+                    f"cycle={cycle_id}:bundle={report.bundle_id}"
+                    f":records={report.record_count}:pending"
+                ),
+                after=(
+                    f"cycle={cycle_id}:promoted={promoted_count}"
+                    f":rejected={rejected_count}:inconclusive={inconclusive_count}"
+                    f":proposals={len(proposals)}"
+                ),
+                receipt_id=cycle_id,
+                effective=cycle_effective,
+                crashed=False,
+                provenance="live_execution",
+                dry_run=False,
+                ops_dir=derived_ops_dir,
+                detail={
+                    "cycle_id": cycle_id,
+                    "bundle_id": report.bundle_id,
+                    "record_count": report.record_count,
+                    "proposal_count": len(proposals),
+                    "promoted_count": promoted_count,
+                    "rejected_count": rejected_count,
+                    "inconclusive_count": inconclusive_count,
+                    "generations": num_generations,
+                    "dry_run": False,
+                },
+            )
 
         return report
 

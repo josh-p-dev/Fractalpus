@@ -25,6 +25,8 @@ import base64
 import codecs
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import re
 import textwrap
 from typing import Any
@@ -1211,6 +1213,78 @@ def _line_in_ranges(lineno: int, ranges: Sequence[tuple[int, int]]) -> bool:
     return any(start <= lineno <= end for start, end in ranges)
 
 
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.capability_proof"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "action": action,
+                "surface": surface,
+                "event": event,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def issue_capability_certificate(
     source: str,
     *,
@@ -1229,7 +1303,7 @@ def issue_capability_certificate(
             category="malformed_evolve_block",
             message=str(exc),
         )
-        return _build_certificate(
+        cert = _build_certificate(
             target=target,
             block_mode="malformed",
             block_count=0,
@@ -1245,6 +1319,24 @@ def issue_capability_certificate(
             },
             violations=(violation,),
         )
+        _emit_rsi_decision_effect(
+            action="issue_capability_certificate",
+            consumer_id="fractalpus.proof_verifier_and_immutable_rails_consumer",
+            activation_mechanism="fractalpus/rsi/capability_proof.py:issue_capability_certificate",
+            surface="pre_tool_use",
+            event="capability_certificate_issued",
+            before=f"source:{target}:uncertified",
+            after=f"cert:{target}:{'verified' if cert.verified else 'rejected'}:blocks={cert.block_count}",
+            receipt_id=f"pc2-issue:{cert.certificate_sha256[:16]}",
+            effective=True,
+            detail={
+                "verified": cert.verified,
+                "target": target,
+                "block_mode": cert.block_mode,
+                "violation_count": len(cert.violations),
+            },
+        )
+        return cert
 
     immutable_files, immutable_symbols = _load_immutable_constants()
     analyzer = _CapabilityAnalyzer(
@@ -1296,7 +1388,7 @@ def issue_capability_certificate(
         "file_writes": sorted(set(analyzer.observed_file_writes)),
         "syscalls": sorted(set(analyzer.observed_syscalls)),
     }
-    return _build_certificate(
+    cert = _build_certificate(
         target=target,
         block_mode=block_mode,
         block_count=block_count,
@@ -1306,6 +1398,24 @@ def issue_capability_certificate(
         observed_effects=observed,
         violations=tuple(analyzer.violations),
     )
+    _emit_rsi_decision_effect(
+        action="issue_capability_certificate",
+        consumer_id="fractalpus.proof_verifier_and_immutable_rails_consumer",
+        activation_mechanism="fractalpus/rsi/capability_proof.py:issue_capability_certificate",
+        surface="pre_tool_use",
+        event="capability_certificate_issued",
+        before=f"source:{target}:uncertified",
+        after=f"cert:{target}:{'verified' if cert.verified else 'rejected'}:blocks={cert.block_count}",
+        receipt_id=f"pc2-issue:{cert.certificate_sha256[:16]}",
+        effective=True,
+        detail={
+            "verified": cert.verified,
+            "target": target,
+            "block_mode": cert.block_mode,
+            "violation_count": len(cert.violations),
+        },
+    )
+    return cert
 
 
 def _build_certificate(
@@ -1399,4 +1509,22 @@ def verify_capability_certificate(
                 f"[PC2-CERT-04] immutable_rails_sha256 mismatch: cert={cert_rails_sha!r}, actual={fresh.immutable_rails_sha256!r}"
             )
 
-    return len(reasons) == 0, fresh, reasons
+    ok = len(reasons) == 0
+    _emit_rsi_decision_effect(
+        action="verify_capability_certificate",
+        consumer_id="fractalpus.proof_verifier_and_immutable_rails_consumer",
+        activation_mechanism="fractalpus/rsi/capability_proof.py:verify_capability_certificate",
+        surface="pre_tool_use",
+        event="capability_certificate_verified",
+        before=f"cert:{target}:unverified",
+        after=f"cert:{target}:{'verified' if ok else 'rejected'}:violations={len(reasons)}",
+        receipt_id=f"pc2-verify:{fresh.certificate_sha256[:16]}",
+        effective=True,
+        detail={
+            "ok": ok,
+            "target": target,
+            "violation_count": len(reasons),
+            "certificate_sha256": fresh.certificate_sha256,
+        },
+    )
+    return ok, fresh, reasons

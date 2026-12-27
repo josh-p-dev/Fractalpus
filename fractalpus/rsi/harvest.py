@@ -8,6 +8,7 @@ rotation. Opens `budget_ledger.db` strictly read-only.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,78 @@ SNAPSHOTS_REL = Path("rsi") / "wave_snapshots.jsonl"
 SNAPSHOT_MAX_LINE_BYTES = 65536
 HASH_WINDOW_BYTES = 256
 _GRAVEYARD_INDEX_TAIL_BYTES = 262144
+
+
+def _emit_rsi_decision_effect(
+    *,
+    organ_id: str,
+    surface: str,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 _TRACKED_JSONL: tuple[tuple[str, Path], ...] = (
     ("routing_events", Path("routing_ledger.jsonl")),
@@ -409,5 +482,24 @@ def harvest_wave(
             idempotency_key=snapshot["snapshot_id"],
         )
         _refresh_consult_indexes(ops_path, ts_utc)
+        _emit_rsi_decision_effect(
+            organ_id="fractalpus.rsi.harvest",
+            surface="stop",
+            event="rsi.harvest.wave_snapshot_harvested",
+            consumer_id="fractalpus.rsi.wave_scorecard_consumer",
+            activation_mechanism="fractalpus/rsi/harvest.py:harvest_wave",
+            before=f"cursor_files={len(prev_files)}",
+            after=f"snapshot={snapshot['snapshot_id']}:new_lines={deltas['total_new_lines']}",
+            receipt_id=f"harvest:{snapshot['snapshot_id']}",
+            effective=bool(deltas["total_new_lines"] > 0),
+            dry_run=False,
+            ops_dir=ops_path,
+            detail={
+                "snapshot_id": snapshot["snapshot_id"],
+                "wave_id": wave_id,
+                "total_new_lines": deltas["total_new_lines"],
+                "dry_run": False,
+            },
+        )
 
     return snapshot

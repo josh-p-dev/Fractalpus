@@ -356,6 +356,109 @@ def _emit_organ(
     )
 
 
+def _emit_mesh_decision_effect(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "bus_pre_dispatch",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry."""
+    if consumer_id == organ_id:
+        return None
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+    except Exception:
+        return None
+    try:
+        raw_prov = provenance.strip() if isinstance(provenance, str) else ""
+        canonical_prov = (
+            raw_prov
+            if raw_prov in ("live_execution", "dry_run", "synthetic_test")
+            else "synthetic_test"
+        )
+        eff_flag = bool(effective and not crashed)
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=eff_flag,
+                crashed=bool(crashed),
+                provenance=canonical_prov,
+                latency_ms=latency_ms,
+                tokens_saved_est=tokens_saved_est,
+                cost_usd_saved=cost_usd_saved,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=detail,
+            )
+        record_fn = getattr(_ledger_emitter, "record_organ_activation", None)
+        if not callable(record_fn):
+            return None
+        eff_ops = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        decision_contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        decision_effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if eff_flag else "INVOKED",
+            "provenance": canonical_prov,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": eff_flag,
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return record_fn(
+            organ_id,
+            phase=phase,
+            invoked=True,
+            effective=eff_flag,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canonical_prov,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 def has_routing_input(task: Mapping[str, Any]) -> bool:
     """Distinguish a task or file workload from IDs and routing controls alone."""
     for field in ("task", "title", "description", "pr_body", "action", "prompt"):
@@ -382,6 +485,7 @@ def route_task_neural(
     if not isinstance(task_spec, Mapping):
         raise TypeError(f"task_spec must be a dict/mapping, got {type(task_spec).__name__}")
 
+    t_route_start = time.perf_counter()
     task = dict(task_spec)
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     eligible = has_routing_input(task) and work_allowed(root, task)
@@ -665,6 +769,27 @@ def route_task_neural(
     )
 
     ok = final_label != OutcomeLabel.UNSOUND.value and mod_effective and tl_effective
+    _emit_mesh_decision_effect(
+        "fractalpus.octopus_mesh.neural_routing",
+        consumer_id="bus_pre_dispatch.neural_routing_consumer",
+        activation_mechanism="bus_pre_dispatch:octopus_mesh.neural_routing.route_task_neural",
+        before=f"task:{task.get('task_id') or run_execution_id}:unrouted",
+        after=f"topology:{topo_decision.topology}:gear:{gearing_payload['gear']}:label:{final_label}",
+        receipt_id=run_execution_id,
+        phase="bus_pre_dispatch",
+        effective=bool(eligible and ok and final_label == OutcomeLabel.SOUND.value),
+        provenance="dry_run" if task.get("dry_run") else "live_execution",
+        latency_ms=round(max(0.0, (time.perf_counter() - t_route_start) * 1000.0), 4),
+        repo_root=root,
+        execution_id=f"{run_execution_id}:neural_routing_decision",
+        detail={
+            "route_execution_id": run_execution_id,
+            "eligible": bool(eligible),
+            "outcome_label": final_label,
+            "topology": topo_decision.topology,
+            "gear": gearing_payload["gear"],
+        },
+    )
     return {
         "ok": ok,
         "execution_id": run_execution_id,
@@ -894,6 +1019,27 @@ def decide_quorum(
     )
 
     ok = normalized_label != OutcomeLabel.UNSOUND.value
+    _emit_mesh_decision_effect(
+        "fractalpus.octopus_mesh.neural_routing",
+        consumer_id="bus_pre_dispatch.neural_routing_consumer",
+        activation_mechanism="bus_pre_dispatch:octopus_mesh.neural_routing.route_task_neural",
+        before=f"proposal:{proposal_id}:pending",
+        after=f"outcome:{quorum_result_dict['outcome']}:approved:{approved}:label:{normalized_label}",
+        receipt_id=run_execution_id,
+        phase="bus_pre_dispatch",
+        effective=bool(qp_effective),
+        provenance="dry_run" if proposal_map.get("dry_run") else "live_execution",
+        latency_ms=round(max(0.0, qp_latency_ms + ol_latency_ms), 4),
+        repo_root=root,
+        execution_id=f"{run_execution_id}:quorum_decision",
+        detail={
+            "proposal_id": proposal_id,
+            "approved": bool(approved),
+            "outcome": quorum_result_dict["outcome"],
+            "outcome_label": normalized_label,
+            "rejected_count": len(rejected_votes),
+        },
+    )
     return {
         "ok": ok,
         "execution_id": run_execution_id,

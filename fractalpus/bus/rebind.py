@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import pathlib
 import re
 import sys
@@ -16,6 +17,60 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.rebind"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _is_manifest_filename(name: str) -> bool:
@@ -107,6 +162,11 @@ def rebind_children(
     slot: str = "",
 ) -> tuple[dict[str, Any], int]:
     ob = resolve_org_bus()
+    ops_hint = (
+        pathlib.Path(repo_root) / ".ops"
+        if str(repo_root or "").strip()
+        else (pathlib.Path(shifts_dir).parent if str(shifts_dir or "").strip() else None)
+    )
     receipts: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     skipped_manifests: list[str] = []
@@ -121,6 +181,16 @@ def rebind_children(
     if raw_manifest:
         mp_check = pathlib.Path(raw_manifest).resolve()
         if not mp_check.is_file():
+            _emit_bus_decision_effect(
+                action="rebind_children",
+                consumer_id="org_bus.rebind_consumer",
+                activation_mechanism="fractalpus.bus.rebind:rebind_children",
+                before="rebind_requested",
+                after="error:manifest_or_stage",
+                receipt_id=f"rebind:{new_parent_cid or from_parent_cid or 'unknown'}",
+                effective=False,
+                ops_dir=ops_hint,
+            )
             return {
                 "action": "rebind",
                 "error": f"Manifest not found: {mp_check}",
@@ -130,6 +200,16 @@ def rebind_children(
         try:
             mp_data = json.loads(mp_check.read_text(encoding="utf-8-sig"))
         except Exception as exc:
+            _emit_bus_decision_effect(
+                action="rebind_children",
+                consumer_id="org_bus.rebind_consumer",
+                activation_mechanism="fractalpus.bus.rebind:rebind_children",
+                before="rebind_requested",
+                after="error:manifest_or_stage",
+                receipt_id=f"rebind:{new_parent_cid or from_parent_cid or 'unknown'}",
+                effective=False,
+                ops_dir=ops_hint,
+            )
             return {
                 "action": "rebind",
                 "error": f"Failed to read manifest {mp_check}: {exc}",
@@ -137,6 +217,16 @@ def rebind_children(
                 "skipped_invalid_cards": skipped_invalid_cards,
             }, 2
         if not isinstance(mp_data, dict) or not isinstance(mp_data.get("conversations"), list):
+            _emit_bus_decision_effect(
+                action="rebind_children",
+                consumer_id="org_bus.rebind_consumer",
+                activation_mechanism="fractalpus.bus.rebind:rebind_children",
+                before="rebind_requested",
+                after="error:manifest_or_stage",
+                receipt_id=f"rebind:{new_parent_cid or from_parent_cid or 'unknown'}",
+                effective=False,
+                ops_dir=ops_hint,
+            )
             return {
                 "action": "rebind",
                 "error": f"Manifest must be a JSON object with a 'conversations' list: {mp_check}",
@@ -248,6 +338,16 @@ def rebind_children(
                 try:
                     staged.write_bytes(card_path.read_bytes())
                 except OSError as exc:
+                    _emit_bus_decision_effect(
+                        action="rebind_children",
+                        consumer_id="org_bus.rebind_consumer",
+                        activation_mechanism="fractalpus.bus.rebind:rebind_children",
+                        before="rebind_requested",
+                        after="error:manifest_or_stage",
+                        receipt_id=f"rebind:{new_parent_cid or from_parent_cid or 'unknown'}",
+                        effective=False,
+                        ops_dir=ops_hint,
+                    )
                     return {
                         "action": "rebind",
                         "error": f"Failed to stage shift card {card_path}: {exc}",
@@ -294,6 +394,25 @@ def rebind_children(
         if warnings:
             existing_warnings = list(enriched.get("warnings") or [])
             enriched["warnings"] = existing_warnings + warnings
+    rebound_list = (
+        enriched.get("rebound")
+        if isinstance(enriched, dict) and isinstance(enriched.get("rebound"), list)
+        else []
+    )
+    changed = (rc == 0) and not bool(dry_run) and (
+        bool(rebound_list) or bool(str(out_manifest_path or "").strip())
+    )
+    _emit_bus_decision_effect(
+        action="rebind_children",
+        consumer_id="org_bus.rebind_consumer",
+        activation_mechanism="fractalpus.bus.rebind:rebind_children",
+        before=f"from:{from_parent_cid or 'any'}",
+        after=f"rebound:{len(rebound_list)}:rc:{rc}",
+        receipt_id=f"rebind:{new_parent_cid or from_parent_cid or 'unknown'}:{rc}",
+        effective=changed,
+        ops_dir=ops_hint,
+        detail={"dry_run": bool(dry_run), "rc": rc, "rebound_count": len(rebound_list)},
+    )
     return enriched, rc
 
 
@@ -301,6 +420,13 @@ def cmd_rebind(args: argparse.Namespace) -> int:
     to_parent = (
         str(getattr(args, "to_parent", "") or "").strip()
         or str(getattr(args, "parent_cid", "") or "").strip()
+    )
+    repo_root = str(getattr(args, "repo_root", "") or "")
+    shifts_dir = str(getattr(args, "shifts_dir", "") or "")
+    ops_hint = (
+        pathlib.Path(repo_root) / ".ops"
+        if repo_root.strip()
+        else (pathlib.Path(shifts_dir).parent if shifts_dir.strip() else None)
     )
     result, rc = rebind_children(
         manifest_path=str(getattr(args, "manifest", "") or ""),
@@ -312,9 +438,28 @@ def cmd_rebind(args: argparse.Namespace) -> int:
         only_live=bool(getattr(args, "only_live", False)),
         include_done_active=bool(getattr(args, "include_done_active", False)),
         exclude_cids=list(getattr(args, "exclude", None) or []),
-        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-        repo_root=str(getattr(args, "repo_root", "") or ""),
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
         slot=str(getattr(args, "slot", "") or ""),
+    )
+    rebound_list = (
+        result.get("rebound")
+        if isinstance(result, dict) and isinstance(result.get("rebound"), list)
+        else []
+    )
+    changed = (rc == 0) and not bool(args.dry_run) and (
+        bool(rebound_list) or bool(str(getattr(args, "out_manifest", "") or "").strip())
+    )
+    _emit_bus_decision_effect(
+        action="cmd_rebind",
+        consumer_id="org_bus.rebind_cli_consumer",
+        activation_mechanism="fractalpus.bus.rebind:cmd_rebind",
+        before="rebind_cli_requested",
+        after=f"rebound:{len(rebound_list)}:rc:{rc}",
+        receipt_id=f"cmd_rebind:{to_parent or 'unknown'}:{rc}",
+        effective=changed,
+        ops_dir=ops_hint,
+        detail={"dry_run": bool(args.dry_run), "rc": rc, "rebound_count": len(rebound_list)},
     )
     stream = sys.stderr if rc == 2 else sys.stdout
     print(json.dumps(result, indent=2), file=stream, flush=True)
@@ -480,13 +625,55 @@ def _cmd_rebind(args):
 def _cmd_rotate(args):
     from fractalpus.bus.retire import cmd_rotate
 
-    return cmd_rotate(args)
+    rc = cmd_rotate(args)
+    repo_root = str(getattr(args, "repo_root", "") or "").strip()
+    shifts_dir = str(getattr(args, "shifts_dir", "") or "").strip()
+    ops_hint = (
+        pathlib.Path(repo_root) / ".ops"
+        if repo_root
+        else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
+    )
+    _emit_bus_decision_effect(
+        action="cmd_rotate",
+        consumer_id="org_bus.rotate_cli_consumer",
+        activation_mechanism="fractalpus.bus.rebind:_cmd_rotate",
+        before=f"from:{getattr(args, 'from_cid', '') or 'unknown'}",
+        after=f"rotate_rc:{rc}",
+        receipt_id=f"rotate:{getattr(args, 'from_cid', '') or 'unknown'}:{rc}",
+        effective=(rc == 0) and not bool(getattr(args, "dry_run", False)),
+        ops_dir=ops_hint,
+        detail={"dry_run": bool(getattr(args, "dry_run", False)), "rc": rc},
+    )
+    return rc
 
 
 def _cmd_rotate_shift(args):
     from fractalpus.bus.retire import cmd_rotate_shift
 
-    return cmd_rotate_shift(args)
+    rc = cmd_rotate_shift(args)
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip()
+    repo_root = str(getattr(args, "repo_root", "") or "").strip()
+    shifts_dir = str(getattr(args, "shifts_dir", "") or "").strip()
+    if ops_dir_arg:
+        ops_hint: pathlib.Path | None = pathlib.Path(ops_dir_arg)
+    elif repo_root:
+        ops_hint = pathlib.Path(repo_root) / ".ops"
+    elif shifts_dir:
+        ops_hint = pathlib.Path(shifts_dir).parent
+    else:
+        ops_hint = None
+    _emit_bus_decision_effect(
+        action="cmd_rotate_shift",
+        consumer_id="org_bus.rotate_shift_cli_consumer",
+        activation_mechanism="fractalpus.bus.rebind:_cmd_rotate_shift",
+        before=f"shift:{getattr(args, 'shift_id', '') or 'unknown'}",
+        after=f"rotate_shift_rc:{rc}",
+        receipt_id=f"rotate_shift:{getattr(args, 'shift_id', '') or 'unknown'}:{rc}",
+        effective=(rc == 0) and not bool(getattr(args, "dry_run", False)),
+        ops_dir=ops_hint,
+        detail={"dry_run": bool(getattr(args, "dry_run", False)), "rc": rc},
+    )
+    return rc
 
 
 def register_rebind_commands(subparsers, org_bus_mod=None):

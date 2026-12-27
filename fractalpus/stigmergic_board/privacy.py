@@ -142,6 +142,13 @@ def _emit_stigmergy_decision_effect(
 ) -> dict[str, Any] | None:
     """Fail-open sync-once + coalesced async telemetry emitter for stigmergic_board."""
     global _FLUSH_THREAD
+    try:
+        from fractalpus.rsi._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
     env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR")
     eff_ops = None if env_ops_dir else ops_dir
     if eff_ops is not None:
@@ -149,9 +156,7 @@ def _emit_stigmergy_decision_effect(
     elif env_ops_dir:
         resolved_ops_str = os.path.normpath(os.path.abspath(env_ops_dir))
     else:
-        resolved_ops_str = os.path.normpath(os.path.abspath(os.path.join(os.getcwd(), ".ops")))
-        if not os.path.exists(os.path.join(resolved_ops_str, "capability_ledger.jsonl")):
-            return None
+        return None
 
     is_effective = bool(effective)
     is_crashed = bool(crashed)
@@ -405,18 +410,6 @@ def sanitize_public_text(
             after=f"redacted:{len(redacted_reasons)}",
             receipt_id=f"sanitize_redacted:{len(redacted_reasons)}",
             effective=True,
-            crashed=False,
-        )
-    else:
-        _emit_stigmergy_decision_effect(
-            organ_id=_PRIVACY_ORGAN_ID,
-            action="sanitize_public_text",
-            consumer_id="fractalpus.pheromones",
-            activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
-            before="raw_text",
-            after="raw_text",
-            receipt_id="sanitize_noop",
-            effective=False,
             crashed=False,
         )
     return out

@@ -51,6 +51,60 @@ def _log_degraded_hook(
     print(f"[retire-hook] degraded organ={organ}: {detail}", file=sys.stderr, flush=True)
 
 
+def _emit_bus_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _atomic_write_json_local(path: pathlib.Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
@@ -2193,7 +2247,7 @@ def execute_batch_retire(
         rpc_results = parallel_retire_fn(
             requested,
             _guarded_retire_one,
-            max_workers=8,
+            max_workers=max(1, min(len(requested), max(1, (os.cpu_count() or 1) * 2))),
             timeout_s=30.0,
             retries=0,
             retry_backoff_s=0.0,
@@ -2509,7 +2563,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 rpc_results = ob.parallel_retire_tree(
                     sel_cids,
                     _retire_one_cid,
-                    max_workers=8,
+                    max_workers=max(1, min(len(sel_cids), max(1, (os.cpu_count() or 1) * 2))),
                     timeout_s=30.0,
                     retries=1,
                     retry_backoff_s=0.5,
@@ -2669,7 +2723,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 rpc_results = ob.parallel_retire_tree(
                     m_cids,
                     _retire_manifest_cid,
-                    max_workers=8,
+                    max_workers=max(1, min(len(m_cids), max(1, (os.cpu_count() or 1) * 2))),
                     timeout_s=30.0,
                     retries=1,
                     retry_backoff_s=0.5,
@@ -2960,11 +3014,81 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
 
 
 def _cmd_retire(args):
-    return cmd_retire(args)
+    ops_dir_raw = str(getattr(args, "ops_dir", "") or "").strip()
+    repo_root_raw = str(getattr(args, "repo_root", "") or "").strip()
+    resolved_repo = pathlib.Path(repo_root_raw) if repo_root_raw else pathlib.Path.cwd()
+    ops_dir = pathlib.Path(ops_dir_raw) if ops_dir_raw else (resolved_repo / ".ops")
+    dry_run = bool(getattr(args, "dry_run", False))
+    target_hint = (
+        str(getattr(args, "conversation_id", "") or "").strip()
+        or str(getattr(args, "slot", "") or "").strip()
+        or str(getattr(args, "manifest", "") or "").strip()
+        or ("all_completed" if getattr(args, "all_completed", False) else "batch")
+    )
+    rc: int = 1
+    err_text: str | None = None
+    try:
+        rc = cmd_retire(args)
+        return rc
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        ok = err_text is None and int(rc or 0) == 0 and not dry_run
+        after_val = (
+            f"error={err_text}"
+            if err_text is not None
+            else (f"dry_run:rc={rc}" if dry_run else f"rc={rc}")
+        )
+        detail_payload: dict[str, Any] = {"rc": rc, "target": target_hint, "dry_run": dry_run}
+        if err_text is not None:
+            detail_payload["error"] = err_text
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.retire",
+            action="retire",
+            consumer_id="fractalpus.bus.retire.cmd_retire",
+            activation_mechanism="cli_bus_retire",
+            before=f"target={target_hint}",
+            after=after_val,
+            receipt_id=f"retire:{target_hint}:{after_val}",
+            effective=ok,
+            ops_dir=ops_dir,
+            detail=detail_payload,
+        )
 
 
 def _cmd_prune_cards(args):
-    return resolve_org_bus().cmd_prune_cards(args)
+    ops_dir_raw = str(getattr(args, "ops_dir", "") or "").strip()
+    repo_root_raw = str(getattr(args, "repo_root", "") or "").strip()
+    resolved_repo = pathlib.Path(repo_root_raw) if repo_root_raw else pathlib.Path.cwd()
+    ops_dir = pathlib.Path(ops_dir_raw) if ops_dir_raw else (resolved_repo / ".ops")
+    dry_run = bool(getattr(args, "dry_run", False))
+    rc: int = 1
+    err_text: str | None = None
+    try:
+        rc = resolve_org_bus().cmd_prune_cards(args)
+        return rc
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        ok = err_text is None and int(rc or 0) == 0 and not dry_run
+        after_val = f"error={err_text}" if err_text is not None else f"rc={rc}"
+        detail_payload: dict[str, Any] = {"rc": rc, "dry_run": dry_run}
+        if err_text is not None:
+            detail_payload["error"] = err_text
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.retire",
+            action="prune_cards",
+            consumer_id="fractalpus.bus.retire.cmd_prune_cards",
+            activation_mechanism="cli_bus_prune_cards",
+            before=f"prune_cards:dry_run={dry_run}",
+            after=after_val,
+            receipt_id=f"prune_cards:{after_val}:dry_run={dry_run}",
+            effective=ok,
+            ops_dir=ops_dir,
+            detail=detail_payload,
+        )
 
 
 @register_bus_command(

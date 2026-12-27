@@ -8,9 +8,64 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import os
 import pathlib
 import sys
 from typing import Any
+
+
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.registry"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _normalize_names(value: str | Iterable[str] | None) -> tuple[str, ...]:
@@ -254,6 +309,15 @@ def discover_bus_commands(
         if is_default:
             _REGISTRY.clear()
             _DISCOVERED_DEFAULT = True
+        _emit_bus_decision_effect(
+            action="discover_bus_commands",
+            consumer_id="fractalpus.bus.subcommand_discovery_consumer",
+            activation_mechanism="fractalpus.bus:discover_bus_commands",
+            before="dir_missing",
+            after="discovered:0",
+            receipt_id=f"discover:{target_dir.name}",
+            effective=False,
+        )
         return []
 
     importlib.invalidate_caches()
@@ -295,6 +359,16 @@ def discover_bus_commands(
                 _REGISTRY[cmd_name] = spec
         _DISCOVERED_DEFAULT = True
 
+    _emit_bus_decision_effect(
+        action="discover_bus_commands",
+        consumer_id="fractalpus.bus.subcommand_discovery_consumer",
+        activation_mechanism="fractalpus.bus:discover_bus_commands",
+        before=f"scanning:{target_dir.name}",
+        after=f"discovered:{len(discovered)}",
+        receipt_id=f"discover:{target_dir.name}:{len(discovered)}",
+        effective=bool(discovered),
+        detail={"is_default": is_default, "spec_count": len(discovered)},
+    )
     return discovered
 
 
@@ -326,6 +400,7 @@ def register_all_bus_commands(
     """Discover and idempotently register all bus subcommands."""
     specs = discover_bus_commands(package_dir=package_dir)
     existing = set(getattr(subparsers, "choices", {}) or {})
+    initial_existing = len(existing)
     registered: list[str] = []
 
     for spec in specs:
@@ -336,6 +411,16 @@ def register_all_bus_commands(
             existing.add(cmd_name)
             registered.append(cmd_name)
 
+    _emit_bus_decision_effect(
+        action="register_all_bus_commands",
+        consumer_id="fractalpus.bus.subparser_registry_consumer",
+        activation_mechanism="fractalpus.bus:register_all_bus_commands",
+        before=f"existing:{initial_existing}",
+        after=f"registered:{len(registered)}",
+        receipt_id=f"register:{len(registered)}",
+        effective=bool(registered),
+        detail={"commands": list(registered), "spec_count": len(specs)},
+    )
     return registered
 
 

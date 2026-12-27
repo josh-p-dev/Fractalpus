@@ -27,6 +27,81 @@ _WIN32_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 )
 
+_ORGAN_ID = "fractalpus.rsi.scar_compiler"
+_CONSUMER_ID = "hooks.pre_commit_and_session_start_consumer"
+_SURFACE = "post_tool_use"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    event: str,
+    surface: str = _SURFACE,
+    consumer_id: str = _CONSUMER_ID,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    dry_run: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff_prov = "dry_run" if dry_run else "live_execution"
+    eff = False if dry_run else bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": eff_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(eff),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=bool(eff),
+            provenance=eff_prov,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 _EXTENSIONS = {
     "python": ("py", "pyw", "pyi"),
     "rust": ("rs",),
@@ -1019,6 +1094,16 @@ def compile_scars_from_findings(
                 state="effective" if promoted or entries or compiled_tablets else "terminal_run",
                 detail=counts,
             )
+        _emit_rsi_decision_effect(
+            event="rsi.scar_compiler.scars_compiled",
+            activation_mechanism="fractalpus/rsi/scar_compiler.py:compile_scars_from_findings",
+            before=f"findings={len(findings)}",
+            after=f"promoted={len(promoted)}:tablets={len(compiled_tablets)}:graveyard={len(entries)}",
+            receipt_id=f"scar_compile:{wave}:{source_pr}:{len(promoted)}:{len(compiled_tablets)}:{len(entries)}",
+            effective=bool(promoted or entries or compiled_tablets),
+            ops_dir=root / ".ops",
+            detail=counts,
+        )
     return {
         **counts,
         "promoted_rules": promoted,
@@ -1102,6 +1187,7 @@ def evaluate_compiled_scar_rules(
     rules_path: Path | None = None,
     current_wave_index: int | None = None,
     diff_texts: Mapping[str, str] | None = None,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Check current changed-file contents, preserving multiline AST context and line numbers.
 
@@ -1175,6 +1261,22 @@ def evaluate_compiled_scar_rules(
                         "source_pr": rule.source_pr,
                     }
                 )
+    if emit_ledger:
+        _emit_rsi_decision_effect(
+            event="rsi.scar_compiler.rules_evaluated",
+            activation_mechanism="fractalpus/rsi/scar_compiler.py:evaluate_compiled_scar_rules",
+            before=f"rules={len(rules)}:diff_files={len(diff_files)}",
+            after=f"checked={checked}:violations={len(violations)}:passed={not violations}",
+            receipt_id=f"scar_eval:{checked}:{len(violations)}:{len(rules)}",
+            effective=bool(checked > 0 or violations),
+            ops_dir=root / ".ops",
+            detail={
+                "rules_evaluated": len(rules),
+                "files_checked": checked,
+                "violations_caught": len(violations),
+                "passed": not violations,
+            },
+        )
     return {
         "passed": not violations,
         "violations": violations,

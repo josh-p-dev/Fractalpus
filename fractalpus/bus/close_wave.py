@@ -10,6 +10,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
@@ -61,6 +62,78 @@ def _resolve_repo_and_ops(
     return resolved_repo, resolve_lifecycle_ops_dir(resolved_repo, raw_ops)
 
 
+def _emit_bus_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _safe_resolve_ops_for_telemetry(
+    args: argparse.Namespace,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+) -> pathlib.Path | str | None:
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
+    try:
+        _, resolved_ops = _resolve_repo_and_ops(
+            args, repo_root=repo_root, ops_dir=ops_dir
+        )
+        return resolved_ops
+    except Exception:
+        raw_ops = ops_dir if ops_dir is not None else getattr(args, "ops_dir", None)
+        return raw_ops or None
+
+
 def run_post_wave_consolidation(
     args: argparse.Namespace,
     *,
@@ -72,17 +145,75 @@ def run_post_wave_consolidation(
     _force: bool = False,
 ) -> dict[str, Any]:
     """Run bounded post-wave sleep consolidation with idempotency and fail-safe guards."""
+    t0 = time.perf_counter()
+    raw_wave = wave_id if wave_id is not None else getattr(args, "wave", "")
+    resolved_wave = str(raw_wave or "").strip()
+
     if not _force and getattr(args, "_consolidation_ran", False):
-        return {"skipped": True, "reason": "already_ran", "idempotent_skip": True}
+        result = {"skipped": True, "reason": "already_ran", "idempotent_skip": True}
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.close_wave",
+            action="run_post_wave_consolidation",
+            consumer_id="fractalpus.consolidation.sleep_engine",
+            activation_mechanism="post_wave_consolidation",
+            before=f"wave:{resolved_wave or 'unknown'}:unconsolidated",
+            after="skipped:already_ran",
+            receipt_id=resolved_wave or "wave-unknown",
+            effective=False,
+            ops_dir=_safe_resolve_ops_for_telemetry(
+                args, repo_root=repo_root, ops_dir=ops_dir
+            ),
+            detail={
+                "wave_id": resolved_wave,
+                "reason": "already_ran",
+                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+            },
+        )
+        return result
     setattr(args, "_consolidation_ran", True)
 
     if bool(getattr(args, "no_sleep", False)):
-        return {"skipped": True, "reason": "disabled_by_flag", "ok": True}
+        result = {"skipped": True, "reason": "disabled_by_flag", "ok": True}
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.close_wave",
+            action="run_post_wave_consolidation",
+            consumer_id="fractalpus.consolidation.sleep_engine",
+            activation_mechanism="post_wave_consolidation",
+            before=f"wave:{resolved_wave or 'unknown'}:unconsolidated",
+            after="skipped:disabled_by_flag",
+            receipt_id=resolved_wave or "wave-unknown",
+            effective=False,
+            ops_dir=_safe_resolve_ops_for_telemetry(
+                args, repo_root=repo_root, ops_dir=ops_dir
+            ),
+            detail={
+                "wave_id": resolved_wave,
+                "reason": "disabled_by_flag",
+                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+            },
+        )
+        return result
     if os.environ.get("FRACTALPUS_DISABLE_POST_WAVE_SLEEP", "").strip() == "1":
-        return {"skipped": True, "reason": "FRACTALPUS_DISABLE_POST_WAVE_SLEEP=1", "ok": True}
-
-    raw_wave = wave_id if wave_id is not None else getattr(args, "wave", "")
-    resolved_wave = str(raw_wave or "").strip()
+        result = {"skipped": True, "reason": "FRACTALPUS_DISABLE_POST_WAVE_SLEEP=1", "ok": True}
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.close_wave",
+            action="run_post_wave_consolidation",
+            consumer_id="fractalpus.consolidation.sleep_engine",
+            activation_mechanism="post_wave_consolidation",
+            before=f"wave:{resolved_wave or 'unknown'}:unconsolidated",
+            after="skipped:FRACTALPUS_DISABLE_POST_WAVE_SLEEP=1",
+            receipt_id=resolved_wave or "wave-unknown",
+            effective=False,
+            ops_dir=_safe_resolve_ops_for_telemetry(
+                args, repo_root=repo_root, ops_dir=ops_dir
+            ),
+            detail={
+                "wave_id": resolved_wave,
+                "reason": "FRACTALPUS_DISABLE_POST_WAVE_SLEEP=1",
+                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+            },
+        )
+        return result
 
     raw_budget = (
         budget_seconds
@@ -101,27 +232,85 @@ def run_post_wave_consolidation(
         else bool(getattr(args, "dry_run", False))
     )
 
+    resolved_ops: pathlib.Path | str | None = None
     try:
         from fractalpus.consolidation import sleep_engine
 
         resolved_repo, resolved_ops = _resolve_repo_and_ops(
             args, repo_root=repo_root, ops_dir=ops_dir
         )
-        return sleep_engine.run_post_wave_consolidation(
+        result = sleep_engine.run_post_wave_consolidation(
             resolved_repo,
             ops_dir=resolved_ops,
             wave_id=resolved_wave,
             budget_seconds=resolved_budget,
             dry_run=resolved_dry_run,
         )
+        is_eff = (
+            isinstance(result, dict)
+            and not resolved_dry_run
+            and not bool(result.get("dry_run", False))
+            and not bool(result.get("skipped", False))
+            and result.get("ok", True) is not False
+            and result.get("status") == "ok"
+            and result.get("all_stages_ok") is True
+        )
+        after_state = (
+            f"wave:{resolved_wave or 'unknown'}:consolidated"
+            if is_eff
+            else f"wave:{resolved_wave or 'unknown'}:{str(result.get('status') or result.get('reason') or 'noop') if isinstance(result, dict) else 'noop'}"
+        )
+        emit_detail: dict[str, Any] = {
+            "wave_id": resolved_wave,
+            "dry_run": resolved_dry_run,
+            "budget_seconds": resolved_budget,
+            "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+        }
+        if is_eff:
+            emit_detail["measured_benefit"] = {"consolidation_completed": 1}
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.close_wave",
+            action="run_post_wave_consolidation",
+            consumer_id="fractalpus.consolidation.sleep_engine",
+            activation_mechanism="post_wave_consolidation",
+            before=f"wave:{resolved_wave or 'unknown'}:unconsolidated",
+            after=after_state,
+            receipt_id=resolved_wave or "wave-unknown",
+            effective=is_eff,
+            ops_dir=resolved_ops,
+            detail=emit_detail,
+        )
+        return result
     except Exception as exc:
-        return {
+        err_result = {
             "ok": False,
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
             "wave_id": resolved_wave,
             "dry_run": resolved_dry_run,
         }
+        _emit_bus_decision_effect(
+            organ_id="fractalpus.bus.close_wave",
+            action="run_post_wave_consolidation",
+            consumer_id="fractalpus.consolidation.sleep_engine",
+            activation_mechanism="post_wave_consolidation",
+            before=f"wave:{resolved_wave or 'unknown'}:unconsolidated",
+            after=f"error:{type(exc).__name__}",
+            receipt_id=resolved_wave or "wave-unknown",
+            effective=False,
+            ops_dir=resolved_ops
+            if resolved_ops is not None
+            else _safe_resolve_ops_for_telemetry(
+                args, repo_root=repo_root, ops_dir=ops_dir
+            ),
+            detail={
+                "wave_id": resolved_wave,
+                "dry_run": resolved_dry_run,
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+            },
+        )
+        return err_result
 
 
 def _record_wave_scorecard(
@@ -190,6 +379,7 @@ def _record_wave_scorecard(
 
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave and run bounded post-wave sleep consolidation on rc == 0."""
+    t0 = time.perf_counter()
     setattr(args, "_consolidation_ran", True)
 
     buf = io.StringIO()
@@ -262,6 +452,35 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(raw_stdout)
         sys.stdout.flush()
+
+    raw_wave = str(getattr(args, "wave", "") or "").strip()
+    is_eff = rc == 0
+    cw_detail: dict[str, Any] = {
+        "wave_id": raw_wave,
+        "rc": rc,
+        "dry_run": bool(getattr(args, "dry_run", False)),
+        "sleep_skipped": bool(
+            isinstance(sleep_receipt, dict) and sleep_receipt.get("skipped")
+        ),
+        "scorecard_ok": bool(
+            isinstance(scorecard_receipt, dict) and scorecard_receipt.get("ok")
+        ),
+        "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+    }
+    if is_eff:
+        cw_detail["measured_benefit"] = {"wave_closed": 1}
+    _emit_bus_decision_effect(
+        organ_id="fractalpus.bus.close_wave",
+        action="close_wave",
+        consumer_id="fractalpus.cli.bus.close_wave",
+        activation_mechanism="cli_command",
+        before=f"wave:{raw_wave or 'unknown'}:open",
+        after=f"wave:{raw_wave or 'unknown'}:{'closed' if is_eff else f'rc={rc}'}",
+        receipt_id=raw_wave or "wave-unknown",
+        effective=is_eff,
+        ops_dir=_safe_resolve_ops_for_telemetry(args),
+        detail=cw_detail,
+    )
 
     return rc
 

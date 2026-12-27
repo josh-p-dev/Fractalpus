@@ -13,6 +13,60 @@ from typing import Any
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.status"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _load_shift_cards_map(
     shifts_dir: pathlib.Path | None,
     *,
@@ -132,10 +186,11 @@ def _build_status_tree(
     if rpc_requests:
         req_items = list(rpc_requests.values())
         if ob.parallel_fetch_status is not None and len(req_items) > 1:
+            dynamic_workers = max(1, min(len(req_items), max(1, (os.cpu_count() or 1) * 2)))
             rpc_results = ob.parallel_fetch_status(
                 req_items,
                 _fetch_node_rpc,
-                max_workers=16,
+                max_workers=dynamic_workers,
                 timeout_s=10.0,
             )
             for res in rpc_results:
@@ -423,10 +478,16 @@ def cmd_status(args: argparse.Namespace) -> int:
         manifest = _load_and_merge_manifests(manifest_paths)
     else:
         manifest = {"conversations": []}
+    repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
     shifts_dir = ob._resolve_shifts_dir_for_manifest(
         manifest,
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-        repo_root=str(getattr(args, "repo_root", "") or ""),
+        repo_root=repo_root_arg,
+    )
+    ops_hint: pathlib.Path | None = (
+        (pathlib.Path(repo_root_arg) / ".ops")
+        if repo_root_arg
+        else (shifts_dir.parent if shifts_dir is not None and str(shifts_dir).strip() else None)
     )
     cards_by_cid = _load_shift_cards_map(shifts_dir)
     if not manifest_paths:
@@ -458,6 +519,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(json.dumps(tree_payload, indent=2), flush=True)
         else:
             print(ob._render_status_tree_ascii(tree), flush=True)
+        total_nodes = tree.get("total_nodes", 0)
+        _emit_bus_decision_effect(
+            action="cmd_status",
+            effective=True,
+            consumer_id="org_bus.status_cli_consumer",
+            activation_mechanism="fractalpus.bus.status:cmd_status",
+            before="status_requested",
+            after=f"rendered:tree:{total_nodes}",
+            receipt_id=f"status:tree:{total_nodes}",
+            ops_dir=ops_hint,
+            detail={"mode": "tree", "total_nodes": total_nodes},
+        )
         return 0
     manifest_parent = str(
         manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
@@ -586,22 +659,75 @@ def cmd_status(args: argparse.Namespace) -> int:
             },
         }
         print(json.dumps(summary, separators=(",", ":")), flush=True)
+        _emit_bus_decision_effect(
+            action="cmd_status",
+            effective=True,
+            consumer_id="org_bus.status_cli_consumer",
+            activation_mechanism="fractalpus.bus.status:cmd_status",
+            before="status_requested",
+            after=f"rendered:summary:{summary['total']}",
+            receipt_id=f"status:summary:{summary['total']}",
+            ops_dir=ops_hint,
+            detail={"mode": "summary", "total": summary["total"]},
+        )
         return 0
     if str(getattr(args, "format", "json") or "json") == "table":
         print(ob._render_status_table(rows), flush=True)
+        _emit_bus_decision_effect(
+            action="cmd_status",
+            effective=True,
+            consumer_id="org_bus.status_cli_consumer",
+            activation_mechanism="fractalpus.bus.status:cmd_status",
+            before="status_requested",
+            after=f"rendered:table:{len(rows)}",
+            receipt_id=f"status:table:{len(rows)}",
+            ops_dir=ops_hint,
+            detail={"mode": "table", "rows": len(rows)},
+        )
         return 0
     print(json.dumps(rows, indent=2), flush=True)
+    _emit_bus_decision_effect(
+        action="cmd_status",
+        effective=True,
+        consumer_id="org_bus.status_cli_consumer",
+        activation_mechanism="fractalpus.bus.status:cmd_status",
+        before="status_requested",
+        after=f"rendered:json:{len(rows)}",
+        receipt_id=f"status:json:{len(rows)}",
+        ops_dir=ops_hint,
+        detail={"mode": "json", "rows": len(rows)},
+    )
     return 0
 
 
 def cmd_prune_cards(args: argparse.Namespace) -> int:
     ob = resolve_org_bus()
-    return ob.org_bus_supervisor.cmd_prune_cards(
+    rc = ob.org_bus_supervisor.cmd_prune_cards(
         args,
         resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
         is_retired_card_fn=ob._is_retired_card,
         atomic_write_json_fn=ob._atomic_write_json,
     )
+    repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
+    shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "").strip()
+    ops_hint: pathlib.Path | None = (
+        (pathlib.Path(repo_root_arg) / ".ops")
+        if repo_root_arg
+        else (pathlib.Path(shifts_dir_arg).parent if shifts_dir_arg else None)
+    )
+    dry_run = bool(getattr(args, "dry_run", False))
+    _emit_bus_decision_effect(
+        action="cmd_prune_cards",
+        effective=(rc == 0) and not dry_run,
+        consumer_id="org_bus.prune_cards_cli_consumer",
+        activation_mechanism="fractalpus.bus.status:cmd_prune_cards",
+        before="prune_requested",
+        after=f"prune_rc:{rc}",
+        receipt_id=f"prune_cards:{rc}",
+        ops_dir=ops_hint,
+        detail={"dry_run": dry_run, "rc": rc},
+    )
+    return rc
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
@@ -613,6 +739,17 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         "circuit_breakers": ob.get_cs_circuit_summary(),
     }
     print(json.dumps(payload, indent=2), flush=True)
+    _emit_bus_decision_effect(
+        action="cmd_metrics",
+        effective=True,
+        consumer_id="org_bus.metrics_cli_consumer",
+        activation_mechanism="fractalpus.bus.status:cmd_metrics",
+        before="metrics_requested",
+        after=f"metrics_emitted:{scope_key}",
+        receipt_id=f"metrics:{scope_key}",
+        ops_dir=ops_dir_arg,
+        detail={"scope_key": scope_key},
+    )
     return 0
 
 
@@ -630,7 +767,20 @@ def cmd_blind_excerpt(args: argparse.Namespace) -> int:
         max_chars=int(getattr(args, "max_chars", 2000)),
     )
     print(json.dumps(entry, indent=2), flush=True)
-    return 0 if entry.get("available", True) is not False else 1
+    ok = entry.get("available", True) is not False
+    ops_hint = pathlib.Path(args.queue_path).parent if getattr(args, "queue_path", None) else None
+    _emit_bus_decision_effect(
+        action="cmd_blind_excerpt",
+        effective=ok,
+        consumer_id="org_bus.blind_excerpt_cli_consumer",
+        activation_mechanism="fractalpus.bus.status:cmd_blind_excerpt",
+        before="excerpt_requested",
+        after="excerpt_exported" if ok else "excerpt_unavailable",
+        receipt_id=f"blind_excerpt:{entry.get('review_id') or 'auto'}",
+        ops_dir=ops_hint,
+        detail={"available": ok},
+    )
+    return 0 if ok else 1
 
 
 def register_status_commands(subparsers, org_bus_mod=None):

@@ -22,6 +22,7 @@ import hashlib
 import math
 import os
 import pathlib
+import sys
 import time
 from typing import Any
 
@@ -72,6 +73,25 @@ _ACTIVE_PROVENANCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "fractalpus_economics_provenance",
     default=None,
 )
+_SUPPRESS_TELEMETRY_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "fractalpus_economics_suppress_telemetry_depth",
+    default=0,
+)
+
+
+def is_economics_telemetry_suppressed() -> bool:
+    """Return True when economics telemetry emission is suppressed in this context."""
+    return _SUPPRESS_TELEMETRY_DEPTH.get() > 0
+
+
+@contextlib.contextmanager
+def suppress_economics_telemetry():
+    """Temporarily suppress economics capability-ledger emissions in this context."""
+    token = _SUPPRESS_TELEMETRY_DEPTH.set(_SUPPRESS_TELEMETRY_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _SUPPRESS_TELEMETRY_DEPTH.reset(token)
 
 
 def resolve_economics_provenance(provenance: str | None = None) -> str:
@@ -102,6 +122,28 @@ def economics_provenance_scope(provenance: str):
         _ACTIVE_PROVENANCE.reset(token)
 
 
+def _is_readonly_telemetry_context() -> bool:
+    """Return True when invoked inside a strictly read-only radar call (explicit ops_dir)."""
+    getframe = getattr(sys, "_getframe", None)
+    if getframe is None:
+        return False
+    try:
+        frame = getframe(1)
+    except ValueError:
+        return False
+    depth = 0
+    while frame is not None and depth < 16:
+        if (
+            frame.f_code.co_name == "compute_pareto_radar"
+            and frame.f_globals.get("__name__") == "fractalpus.vitals.pareto_radar"
+            and frame.f_locals.get("ops_dir") is not None
+        ):
+            return True
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
 def _emit_pareto_decision_effect(
     *,
     action: str,
@@ -116,6 +158,8 @@ def _emit_pareto_decision_effect(
     ops_dir: pathlib.Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    if is_economics_telemetry_suppressed() or _is_readonly_telemetry_context():
+        return None
     resolved_provenance = resolve_economics_provenance(provenance)
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation

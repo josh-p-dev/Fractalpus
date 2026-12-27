@@ -551,20 +551,33 @@ priv fn ge_short_flag_takes_next(tok: str, value_flags: str) -> bool {
     loop (k: u64 = 1) {
         if k >= tok.len() { break false }
         let ch = tok.byte(k)
+        if !is_ascii_alpha(ch) { break false }
         if ge_byte_in_str(ch, value_flags) {
             // If this value-taking flag is the last byte, its value is the next token;
-            // otherwise the remaining bytes are its attached value (e.g. `-uLC_NUMERIC`).
+            // otherwise the remaining bytes are its attached value (e.g. `-uLC_NUMERIC`, `-Adev@example.net`).
             break k + 1 == tok.len()
         }
         continue(k + 1)
     }
 }
 
+priv fn ge_strip_leading_group_openers(tok: str) -> str {
+    let start: u64 = loop (k: u64 = 0) {
+        if k >= tok.len() { break k }
+        let b = tok.byte(k)
+        if b == 40 || b == 123 {
+            continue(k + 1)
+        }
+        break k
+    }
+    if start > 0 { ge_slice(tok, start, tok.len()) } else { tok }
+}
+
 priv fn ge_skip_leading_env_and_call_op_from(tokens: Vec<str>, start_idx: u64) -> u64 {
     let n = tokens.len()
     let i: u64 = start_idx
     while i < n {
-        let t = ge_trim(tokens[i])
+        let t = ge_strip_leading_group_openers(ge_trim(tokens[i]))
         if t == "&" || t == "." {
             i += 1
             continue
@@ -689,6 +702,18 @@ priv fn ge_strip_trailing_group_closers(tok: str) -> str {
     if end < tok.len() { ge_slice(tok, 0, end) } else { tok }
 }
 
+priv fn ge_is_exec_condition_cmd(tokens: Vec<str>, from_idx: u64, to_idx: u64) -> bool {
+    let cmd_idx = ge_skip_leading_env_and_call_op_from(tokens, from_idx)
+    if cmd_idx >= to_idx || cmd_idx >= tokens.len() {
+        return false
+    }
+    let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(tokens[cmd_idx]))))
+    let base = cmd_basename(clean)
+    base == "gh" || base == "git" || base == "cd" || base == "chdir"
+        || base == "pushd" || base == "popd" || base == "set-location"
+        || base == "sl" || base == "push-location" || base == "pop-location"
+}
+
 priv fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
     let n = tokens.len()
     let i: u64 = 0
@@ -696,13 +721,16 @@ priv fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
         let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[i])))
         if t_lo == "if" || t_lo == "elif" || t_lo == "elseif" || t_lo == "while" || t_lo == "until" {
             i += 1
-            // Also skip a PowerShell parenthesized condition `if ($a -eq 1) { ... }` if present.
+            // Skip a PowerShell parenthesized condition `if ($true) { ... }` ONLY when
+            // followed by `{` AND the parenthesized expression is NOT itself an executable
+            // `gh`/`git`/`cd` command (e.g. `if (gh pr create --fill); then ...` MUST be parsed).
             if i < n {
                 let nxt = ge_trim(strip_shell_quotes(tokens[i]))
                 if nxt.starts_with("(") {
                     let depth: u64 = 0
-                    while i < n {
-                        let pt = ge_trim(strip_shell_quotes(tokens[i]))
+                    let end_p = i
+                    while end_p < n {
+                        let pt = ge_trim(strip_shell_quotes(tokens[end_p]))
                         loop (k: u64 = 0) {
                             if k >= pt.len() { break }
                             let b = pt.byte(k)
@@ -710,15 +738,20 @@ priv fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
                             else if b == 41 && depth > 0 { depth -= 1 }
                             continue(k + 1)
                         }
-                        i += 1
+                        end_p += 1
                         if depth == 0 { break }
+                    }
+                    let followed_by_block = end_p < n && ge_trim(strip_shell_quotes(tokens[end_p])).starts_with("{")
+                    if followed_by_block && !ge_is_exec_condition_cmd(tokens, i, end_p) {
+                        i = end_p
                     }
                 }
             }
             continue
         }
         if t_lo == "then" || t_lo == "else" || t_lo == "do"
-            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
+            || t_lo == "!" || t_lo == "(" || t_lo == "{"
+            || (!t_lo.starts_with("(") && t_lo.ends_with(")"))
         {
             i += 1
             continue
@@ -2583,7 +2616,7 @@ priv fn ge_extract_pr_merge_target(
                 after_dd = true
                 continue(i + 1)
             }
-            if ge_parse_repo_flag_value(tok, tokens, i, "bFt") is .Some((raw_val, next_i)) {
+            if ge_parse_repo_flag_value(tok, tokens, i, "AbFt") is .Some((raw_val, next_i)) {
                 if raw_val.is_empty() || raw_val.starts_with("-") || !cmd_repo.is_empty() {
                     if invalid_reason is .None {
                         invalid_reason = .Some("empty or ambiguous explicit --repo")
@@ -2612,10 +2645,10 @@ priv fn ge_extract_pr_merge_target(
                 }
                 continue(next_i)
             }
-            if tok == "-t" || tok == "--subject"
+            if tok == "-A" || tok == "-t" || tok == "--subject"
                 || tok == "-b" || tok == "--body" || tok == "-F" || tok == "--body-file"
                 || tok == "--author-email"
-                || ge_short_flag_takes_next(tok, "bFt")
+                || ge_short_flag_takes_next(tok, "AbFt")
             {
                 continue(i + 2)
             }
@@ -2922,6 +2955,9 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
     let double_quote_start: u64 = 0
     let paren_depth: u64 = 0
     let brace_depth: u64 = 0
+    let arith_depth: u64 = 0
+    let arith_inner: u64 = 0
+    let arith_bracket_depth: u64 = 0
     let cur_prev_op: GeSegOp = .Start
     let seg_had_group = false
     let pending_heredocs: Vec<GePendingHeredoc> = []
@@ -2971,6 +3007,55 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             i += 1
             continue
         }
+        // Track Bash arithmetic contexts `$((...))`, `((...))`, and `$[...]` so `<<`
+        // bit-shift operators inside arithmetic expressions are NEVER misparsed as heredocs.
+        if ch == 36 && i + 2 < n && command.byte(i + 1) == 40 && command.byte(i + 2) == 40 {
+            arith_depth += 1
+            seg_had_group = true
+            cur.push_str("$$((")
+            i += 3
+            continue
+        }
+        if ch == 36 && i + 1 < n && command.byte(i + 1) == 91 {
+            arith_bracket_depth += 1
+            seg_had_group = true
+            cur.push_str("$$[")
+            i += 2
+            continue
+        }
+        if ch == 40 && i + 1 < n && command.byte(i + 1) == 40 && arith_depth == 0 {
+            arith_depth += 1
+            seg_had_group = true
+            cur.push_str("((")
+            i += 2
+            continue
+        }
+        if ch == 41 && arith_depth > 0 {
+            if arith_inner > 0 {
+                arith_inner -= 1
+                cur.push_byte(41)
+                i += 1
+                continue
+            }
+            if i + 1 < n && command.byte(i + 1) == 41 {
+                arith_depth -= 1
+                cur.push_str("))")
+                i += 2
+                continue
+            }
+        }
+        if ch == 40 && arith_depth > 0 {
+            arith_inner += 1
+            cur.push_byte(40)
+            i += 1
+            continue
+        }
+        if ch == 93 && arith_bracket_depth > 0 {
+            arith_bracket_depth -= 1
+            cur.push_byte(93)
+            i += 1
+            continue
+        }
         // PowerShell multiline here-strings (`@'\n...\n'@` and `@"\n...\n"@`):
         // consume the body as literal string data so embedded `cd` lines cannot affect cwd.
         if ch == 64 {
@@ -2980,12 +3065,19 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 continue
             }
         }
-        // Bash heredocs (`<<DELIM` / `<<-DELIM`, excluding `<<<` here-strings):
+        // Bash heredocs (`<<DELIM` / `<<-DELIM`, excluding `<<<` here-strings and arithmetic `<<`):
         // queue the delimiter and consume the heredoc body after the line ends.
         if ch == 60 && i + 1 < n && command.byte(i + 1) == 60 {
             if i + 2 < n && command.byte(i + 2) == 60 {
                 cur.push_str("<<<")
                 i += 3
+                continue
+            }
+            let cur_trim = ge_trim(cur.to_str() ?? "")
+            let is_let_cmd = cur_trim == "let" || cur_trim.starts_with("let ") || cur_trim.starts_with("let\t")
+            if arith_depth > 0 || arith_bracket_depth > 0 || is_let_cmd {
+                cur.push_str("<<")
+                i += 2
                 continue
             }
             let strip_tabs = i + 2 < n && command.byte(i + 2) == 45
@@ -3232,44 +3324,65 @@ priv enum GeCdAction {
     Unresolved,
 }
 
+priv fn ge_is_dir_or_eval_cmd(base: str) -> bool {
+    base == "cd"
+        || base == "chdir"
+        || base == "pushd"
+        || base == "popd"
+        || base == "set-location"
+        || base == "sl"
+        || base == "push-location"
+        || base == "pop-location"
+        || base == "eval"
+        || base == "source"
+        || base == "."
+        || base == "invoke-expression"
+        || base == "iex"
+}
+
+priv fn ge_is_cd_wrapper_token(raw: str) -> bool {
+    let clean = ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(raw)))
+    if clean == "&" || ge_is_env_assignment_tok(clean) {
+        return true
+    }
+    let b = cmd_basename(clean)
+    b == "builtin" || b == "command" || b == "exec" || b == "env" || b == "nohup"
+        || b == "time" || b == "nice" || b == "stdbuf" || b == "sudo" || b == "timeout"
+        || b == "if" || b == "elif" || b == "elseif" || b == "while" || b == "until"
+        || b == "then" || b == "else" || b == "do" || b == "!"
+}
+
 priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
-    let start = ge_skip_leading_env_and_call_op(tokens)
-    if start >= tokens.len() {
+    if tokens.is_empty() {
         return .NotCd
     }
-    let was_prefixed = false
-    loop {
-        if start >= tokens.len() { return .NotCd }
-        let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[start])))
-        if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
-            || t_lo == "then" || t_lo == "else" || t_lo == "do"
-            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
-        {
-            was_prefixed = true
-            start += 1
-            continue
-        }
-        break
-    }
-    if start >= tokens.len() {
-        return .NotCd
-    }
-    let raw_cmd = ge_trim(strip_shell_quotes(tokens[start]))
-    let cmd_clean = raw_cmd.clone()
-    loop {
-        if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
-            was_prefixed = true
-            cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
-            continue
-        }
-        break
-    }
-    let base = cmd_basename(cmd_clean)
-    if base == "eval" || base == "source" || base == "invoke-expression" || base == "iex" {
+    let first_raw = ge_trim(strip_shell_quotes(tokens[0]))
+    let first_unwrapped = ge_strip_leading_group_openers(first_raw)
+    let had_group_prefix = first_unwrapped.len() < first_raw.len()
+    let first_base = cmd_basename(first_unwrapped)
+    if first_base == "eval" || first_base == "source" || first_base == "."
+        || first_base == "invoke-expression" || first_base == "iex"
+    {
         return .Unresolved
     }
+    // Never simulate wrapped/prefixed directory commands (`builtin cd`, `command -v cd`,
+    // `env cd`, `if ... cd`, `(cd ...)`): fail closed whenever a wrapped segment invokes
+    // or references a directory/eval command so simulation never diverges from shell reality.
+    if had_group_prefix || ge_is_cd_wrapper_token(tokens[0]) {
+        loop (ti: u64 = 0) {
+            if ti >= tokens.len() { break }
+            let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(tokens[ti]))))
+            if ge_is_dir_or_eval_cmd(cmd_basename(clean)) {
+                return .Unresolved
+            }
+            continue(ti + 1)
+        }
+        return .NotCd
+    }
+    let start: u64 = 0
+    let base = first_base
     if base == "popd" || base == "pop-location" {
-        if was_prefixed || start + 1 < tokens.len() {
+        if start + 1 < tokens.len() {
             return .Unresolved
         }
         return .Popd
@@ -3279,9 +3392,6 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
     let is_cd = is_push || base == "cd" || base == "chdir" || base == "set-location" || base == "sl"
     if !is_cd {
         return .NotCd
-    }
-    if was_prefixed {
-        return .Unresolved
     }
     let target = ""
     let has_target = false
@@ -3529,10 +3639,33 @@ priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
             return !ge_is_readonly_git_branch(tokens, sub_idx)
         }
         if sub == "fetch" {
+            let after_dd = false
             return loop (fi: u64 = sub_idx + 1) {
                 if fi >= tokens.len() { break false }
                 let ft = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[fi])))
-                if ft == "-u" || ascii_lower(ft) == "--update-head-ok" {
+                if !after_dd && ft == "--" {
+                    after_dd = true
+                    continue(fi + 1)
+                }
+                if !after_dd && ft.starts_with("-") {
+                    let flo = ascii_lower(ft)
+                    if flo == "--update-head-ok" {
+                        break true
+                    }
+                    if !ft.starts_with("--") && ft.len() >= 2 {
+                        let has_u = loop (k: u64 = 1) {
+                            if k >= ft.len() { break false }
+                            let ch = ft.byte(k)
+                            if ch == 117 { break true }
+                            if !is_ascii_alpha(ch) || ge_byte_in_str(ch, "ojSC") { break false }
+                            continue(k + 1)
+                        }
+                        if has_u { break true }
+                    }
+                    continue(fi + 1)
+                }
+                // Any explicit refspec (`src:dst`) in `git fetch` can update local branch refs.
+                if ge_contains_byte(ft, 58) {
                     break true
                 }
                 continue(fi + 1)
@@ -3653,7 +3786,7 @@ priv fn ge_extract_prefix_env_state_range(tokens: Vec<str>, from_idx: u64, cmd_s
     let state = ge_empty_env_state()
     let i: u64 = from_idx
     while i < cmd_start && i < tokens.len() {
-        let tok = ge_trim(tokens[i])
+        let tok = ge_strip_leading_group_openers(ge_trim(tokens[i]))
         if ge_split_env_kv(tok) is .Some((k, v)) {
             state = ge_apply_env_kv(move state, k, v, false)
             i += 1
@@ -3846,20 +3979,25 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
                 continue(i + 1)
             }
         }
-        let start = if cf_start == 0 {
-            ge_skip_leading_env_and_call_op(tokens)
-        } else {
-            cf_start
+        // Standalone bare shell assignments (e.g. `GH_REPO=org/other` or `$env:GH_REPO="org/other"`):
+        // ONLY when EVERY token in `cf_start..` is a direct `KEY=VAL` assignment — NEVER
+        // treat standalone `env GH_REPO=org/project;` (child process!) as mutating parent shell state.
+        let all_bare_kv = loop (ti: u64 = cf_start) {
+            if ti >= tokens.len() { break true }
+            if ge_split_env_kv(tokens[ti]) is .None { break false }
+            continue(ti + 1)
         }
-        // Check leading bare assignments (e.g. `GH_REPO=org/other` or `$env:GH_REPO="org/other"`).
-        if start == tokens.len() {
-            for t in tokens {
-                if ge_split_env_kv(t) is .Some((k, v)) {
+        if all_bare_kv {
+            loop (ti: u64 = cf_start) {
+                if ti >= tokens.len() { break }
+                if ge_split_env_kv(tokens[ti]) is .Some((k, v)) {
                     state = ge_apply_env_kv(move state, k, v, conditional)
                 }
+                continue(ti + 1)
             }
             continue(i + 1)
         }
+        let start = cf_start
         let cmd_clean = ge_trim(strip_shell_quotes(tokens[start]))
         loop {
             if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
@@ -3874,6 +4012,11 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
             continue(i + 1)
         }
         let base = cmd_basename(cmd_clean)
+        if base == "builtin" && start + 1 < tokens.len() {
+            conditional = true
+            start += 1
+            base = cmd_basename(ge_trim(strip_shell_quotes(tokens[start])))
+        }
         if base == "export" || base == "declare" || base == "typeset" || base == "set" {
             loop (ti: u64 = start + 1) {
                 if ti >= tokens.len() { break }
@@ -3967,6 +4110,85 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
     state
 }
 
+priv fn ge_extract_cmd_subst_bodies(seg: str) -> Vec<str> {
+    let bodies: Vec<str> = []
+    let n = seg.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < n {
+        let ch = seg.byte(i)
+        if in_sq {
+            if ch == 39 { in_sq = false }
+            i += 1
+            continue
+        }
+        if ch == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if !in_dq && ch == 39 {
+            in_sq = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_dq = !in_dq
+            i += 1
+            continue
+        }
+        if ch == 36 && i + 1 < n && seg.byte(i + 1) == 40 {
+            // Skip arithmetic expansion `$((...))`.
+            if i + 2 < n && seg.byte(i + 2) == 40 {
+                i += 3
+                continue
+            }
+            let body_start = i + 2
+            let depth: u64 = 1
+            let b_sq = false
+            let b_dq = false
+            let j = body_start
+            while j < n && depth > 0 {
+                let bch = seg.byte(j)
+                if b_sq {
+                    if bch == 39 { b_sq = false }
+                    j += 1
+                    continue
+                }
+                if bch == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if !b_dq && bch == 39 {
+                    b_sq = true
+                    j += 1
+                    continue
+                }
+                if bch == 34 {
+                    b_dq = !b_dq
+                    j += 1
+                    continue
+                }
+                if !b_sq && !b_dq {
+                    if bch == 40 { depth += 1 }
+                    else if bch == 41 { depth -= 1 }
+                }
+                j += 1
+            }
+            if depth == 0 && j > body_start {
+                let inner = ge_trim(ge_slice(seg, body_start, j - 1))
+                if !inner.is_empty() {
+                    bodies.push(move inner)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    bodies
+}
+
 priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str) -> GeCwdSim needs { std.sys.Fs } {
     let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
     let old_pwd: Option<str> = .None
@@ -3999,6 +4221,16 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
         if !tk.tokens.is_empty() {
             if ge_is_head_mutating_segment(tk.tokens) {
                 return .Ambiguous
+            }
+            let subst_bodies = ge_extract_cmd_subst_bodies(seg.text)
+            for sb in subst_bodies {
+                let inner_segs = ge_split_cmd_segments_with_ops(sb)
+                for iseg in inner_segs {
+                    let itk = ge_tokenize_pr_segment(iseg.text)
+                    if itk.ok && !itk.tokens.is_empty() && ge_is_head_mutating_segment(itk.tokens) {
+                        return .Ambiguous
+                    }
+                }
             }
             let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tk.tokens[0])))
             if first_lo == "if" || first_lo == "for" || first_lo == "while"
@@ -4136,7 +4368,7 @@ priv fn ge_resolve_pr_guard_root(
 priv fn ge_has_wrapper_dir_override_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> bool {
     let i: u64 = from_idx
     while i < cmd_start && i < tokens.len() {
-        let base = cmd_basename(tokens[i])
+        let base = cmd_basename(ge_strip_leading_group_openers(ge_trim(tokens[i])))
         if base == "env" {
             i += 1
             while i < cmd_start && i < tokens.len() {
@@ -4532,6 +4764,27 @@ priv fn ge_check_pr_verify_gate(
         }
         if ge_extract_pr_invocation(si, tk.tokens) is .Some(inv) {
             invocations.push(move inv)
+        }
+        let subst_bodies = ge_extract_cmd_subst_bodies(segs[si].text)
+        for sb in subst_bodies {
+            let inner_segs = ge_split_cmd_segments_with_ops(sb)
+            for iseg in inner_segs {
+                let itk = ge_tokenize_pr_segment(iseg.text)
+                if !itk.ok {
+                    let raw_ilo = ascii_lower(iseg.text)
+                    if ge_contains_word_ci(raw_ilo, "gh") && ge_contains_word_ci(raw_ilo, "pr")
+                        && (ge_contains_word_ci(raw_ilo, "create") || ge_contains_word_ci(raw_ilo, "merge"))
+                    {
+                        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Unparseable `gh pr` command substitution rejected (fail-closed).")
+                    }
+                    continue
+                }
+                if !itk.tokens.is_empty() {
+                    if ge_extract_pr_invocation(si, itk.tokens) is .Some(sinv) {
+                        invocations.push(move sinv)
+                    }
+                }
+            }
         }
         continue(si + 1)
     }

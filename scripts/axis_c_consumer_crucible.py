@@ -1824,19 +1824,22 @@ def run_part_a_split_brain_rescue(source_dir: Path) -> dict[str, Any]:
 
         recovery_path = source_dir / "fractalpus" / "plugin_recovery.py"
         if recovery_path.is_file():
-            spec = importlib.util.spec_from_file_location(
-                "fractalpus_plugin_recovery_crucible", recovery_path
-            )
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Cannot load plugin_recovery from {recovery_path}")
-            recovery_mod = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = recovery_mod
-            try:
-                spec.loader.exec_module(recovery_mod)
-            except Exception:
-                sys.modules.pop(spec.name, None)
-                raise
-            evict_shadow_plugin_dirs = recovery_mod.evict_shadow_plugin_dirs
+            mod_name = "fractalpus_plugin_recovery_crucible"
+            existing = sys.modules.get(mod_name)
+            if existing is not None:
+                evict_shadow_plugin_dirs = existing.evict_shadow_plugin_dirs
+            else:
+                spec = importlib.util.spec_from_file_location(mod_name, recovery_path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Cannot load plugin_recovery from {recovery_path}")
+                recovery_mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = recovery_mod
+                try:
+                    spec.loader.exec_module(recovery_mod)
+                except Exception:
+                    sys.modules.pop(spec.name, None)
+                    raise
+                evict_shadow_plugin_dirs = recovery_mod.evict_shadow_plugin_dirs
         else:
             from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
 

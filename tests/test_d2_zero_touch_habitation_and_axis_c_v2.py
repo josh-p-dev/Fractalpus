@@ -94,7 +94,15 @@ def test_session_start_cellular_facade_loc_and_isolated_canary() -> None:
         data = json.loads(proc.stdout)
         assert data["ok"] is True
         assert data["violations"] == []
-        assert len(data["probes"]) == 5
+        probe_names = {p.get("name") for p in data["probes"]}
+        assert {
+            "benign_command",
+            "benign_edit",
+            "secret_command",
+            "forbidden_write",
+            "session_start",
+        }.issubset(probe_names)
+        assert all(p.get("ok") for p in data["probes"])
 
 
 def test_two_session_zero_touch_habitation_and_decision_delta(tmp_path: Path) -> None:

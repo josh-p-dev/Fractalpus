@@ -10,11 +10,6 @@ import pytest
 
 from fractalpus.bus_cells import conversation_create_cell, role_routing_cell
 from fractalpus.capability_discovery import record_capability_event
-from fractalpus.memory.shift_capsule import (
-    build_shift_capsule,
-    save_shift_capsule,
-    verify_shift_capsule,
-)
 from scripts import org_bus, org_bus_supervisor
 
 
@@ -115,7 +110,7 @@ def _seed_real_capability_hints(repo: Path) -> None:
 
 def _seed_real_shift_capsule(repo: Path, scope_id: str) -> None:
     """Persist a real verified ShiftCapsuleV1 so production launch loads & prepends it."""
-    cap = build_shift_capsule(
+    cap = org_bus.build_shift_capsule(
         scope_id=scope_id,
         wave_id="rev62-stage1",
         git_head_sha="HEAD",
@@ -125,10 +120,10 @@ def _seed_real_shift_capsule(repo: Path, scope_id: str) -> None:
         invariants=[{"text": "Keep Rev 62 active across L0 shifts", "depends_on": []}],
         blackboard_pointers=[],
     )
-    verified = verify_shift_capsule(cap, base_dir=repo)
+    verified = org_bus.verify_shift_capsule(cap, base_dir=repo)
     cap_dir = repo / ".ops" / "capsules"
     cap_dir.mkdir(parents=True, exist_ok=True)
-    save_shift_capsule(cap_dir / f"{scope_id}.json", verified)
+    org_bus.save_shift_capsule(cap_dir / f"{scope_id}.json", verified)
 
 
 def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_and_swarm(

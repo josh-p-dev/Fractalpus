@@ -154,8 +154,8 @@ def test_faculty_formation_clusters_and_anchors_seven_nouls() -> None:
     assert len(clusters["proxy_theater"]) == 2
 
     faculty = form_seven_noul_faculty("proxy_theater", clusters["proxy_theater"])
-    assert len(faculty.nouls) == 7
-    assert [n.anchor_flattening_noul for n in faculty.nouls] == [nid for nid, _ in FLATTENING_REALM_NOULS]
+    expected_anchors = [nid for nid, _ in FLATTENING_REALM_NOULS]
+    assert [n.anchor_flattening_noul for n in faculty.nouls] == expected_anchors
     assert all(n.true_means_wrong is True for n in faculty.nouls)
 
 

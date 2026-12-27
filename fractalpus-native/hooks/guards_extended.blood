@@ -2231,9 +2231,102 @@ priv fn ge_load_fractalpus_cfg_with_base(base_root: str, cwd: str) -> GeConfig n
     cfg
 }
 
+priv fn ge_normalize_gh_repo(raw: str) -> str {
+    let norm = ss_normalize_repo(raw)
+    if norm.starts_with("github.com/") && norm.len() > 11 {
+        return ge_slice(norm, 11, norm.len())
+    }
+    norm
+}
+
+priv struct GePrGatePolicy {
+    enabled: bool,
+    require_create_receipt: bool,
+    require_merge_receipt: bool,
+    configured_repo: str,
+}
+
+priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
+    let enabled = true
+    let require_create_receipt = true
+    let require_merge_receipt = false
+    let configured_repo = ge_normalize_gh_repo(ge_cfg_str(cfg, "github", "repo"))
+    let sections = ["pr_verify_gate", "bon_mav"]
+    for section in sections {
+        if !ge_cfg_bool(cfg, section, "enabled", true) {
+            enabled = false
+            break
+        }
+        require_create_receipt = ge_cfg_bool(cfg, section, "require_create_receipt", require_create_receipt)
+        require_merge_receipt = ge_cfg_bool(cfg, section, "require_merge_receipt", require_merge_receipt)
+        require_create_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_create_receipt)
+        require_merge_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_merge_receipt)
+        if ge_cfg_bool(cfg, section, "block_unverified_merge", false) {
+            require_merge_receipt = true
+        }
+    }
+    GePrGatePolicy {
+        enabled: enabled,
+        require_create_receipt: require_create_receipt,
+        require_merge_receipt: require_merge_receipt,
+        configured_repo: configured_repo,
+    }
+}
+
+priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, bool) needs { std.sys.Fs, std.sys.Random } {
+    let merged = ge_eval_pr_gate_policy_cfg(ge_load_fractalpus_cfg_with_base(base_root, cwd))
+    let primary_root = ge_resolve_primary_repo_root(cwd) ?? ""
+    let cwd_key = ss_canon_key(cwd)
+    let base_key = ss_canon_key(base_root)
+    let prim_key = if primary_root.is_empty() { "" } else { ss_canon_key(primary_root) }
+    let ancestors: Vec<str> = []
+    if !prim_key.is_empty() && prim_key != cwd_key {
+        ancestors.push(primary_root)
+    }
+    if base_key != cwd_key && base_key != prim_key {
+        ancestors.push(base_root.clone())
+    }
+    let repo_conflict = false
+    for anc in ancestors {
+        let anc_pol = ge_eval_pr_gate_policy_cfg(ge_load_fractalpus_cfg(anc))
+        // Monotonic floor: a linked worktree may strengthen policy, never weaken or disable
+        // mandatory primary/base verification policies or spoof github.repo.
+        if anc_pol.enabled {
+            merged.enabled = true
+            merged.require_create_receipt = merged.require_create_receipt || anc_pol.require_create_receipt
+            merged.require_merge_receipt = merged.require_merge_receipt || anc_pol.require_merge_receipt
+        }
+        if !anc_pol.configured_repo.is_empty() {
+            if merged.configured_repo.is_empty() {
+                merged.configured_repo = anc_pol.configured_repo
+            } else if merged.configured_repo != anc_pol.configured_repo {
+                repo_conflict = true
+            }
+        }
+    }
+    (merged, repo_conflict)
+}
+
+priv struct GeEnvState {
+    gh_repo: str,
+    gh_repo_unset: bool,
+    gh_repo_invalid: bool,
+    gh_host_invalid: bool,
+}
+
+priv fn ge_empty_env_state() -> GeEnvState {
+    GeEnvState {
+        gh_repo: "",
+        gh_repo_unset: false,
+        gh_repo_invalid: false,
+        gh_host_invalid: false,
+    }
+}
+
 priv struct GeCreateTarget {
     repo: str,
     head: str,
+    env_state: GeEnvState,
     invalid_reason: Option<str>,
 }
 
@@ -2241,6 +2334,7 @@ priv struct GeMergeTarget {
     pr_number: Option<str>,
     repo: str,
     match_head_commit: str,
+    env_state: GeEnvState,
     invalid_reason: Option<str>,
 }
 
@@ -2345,6 +2439,7 @@ priv fn ge_extract_pr_create_target(
     tokens: Vec<str>,
     create_idx: u64,
     move prefix_repo: str,
+    move prefix_env: GeEnvState,
     move prefix_invalid: Option<str>,
 ) -> GeCreateTarget {
     let cmd_repo = prefix_repo
@@ -2363,7 +2458,7 @@ priv fn ge_extract_pr_create_target(
                     invalid_reason = .Some("empty or ambiguous explicit --repo")
                 }
             } else {
-                cmd_repo = ss_normalize_repo(raw_val)
+                cmd_repo = ge_normalize_gh_repo(raw_val)
             }
             continue(next_i)
         }
@@ -2391,13 +2486,14 @@ priv fn ge_extract_pr_create_target(
         }
         continue(i + 1)
     }
-    GeCreateTarget { repo: cmd_repo, head: cmd_head, invalid_reason: invalid_reason }
+    GeCreateTarget { repo: cmd_repo, head: cmd_head, env_state: prefix_env, invalid_reason: invalid_reason }
 }
 
 priv fn ge_extract_pr_merge_target(
     tokens: Vec<str>,
     merge_idx: u64,
     move prefix_repo: str,
+    move prefix_env: GeEnvState,
     move prefix_invalid: Option<str>,
 ) -> GeMergeTarget {
     let after_dd = false
@@ -2419,7 +2515,7 @@ priv fn ge_extract_pr_merge_target(
                         invalid_reason = .Some("empty or ambiguous explicit --repo")
                     }
                 } else {
-                    cmd_repo = ss_normalize_repo(raw_val)
+                    cmd_repo = ge_normalize_gh_repo(raw_val)
                 }
                 continue(next_i)
             }
@@ -2460,9 +2556,9 @@ priv fn ge_extract_pr_merge_target(
             if pull_start > 6 {
                 let lo_tok = ascii_lower(tok)
                 let url_repo = if lo_tok.starts_with("https://github.com/") && pull_start > 19 + 6 {
-                    ss_normalize_repo(ge_slice(lo_tok, 19, pull_start - 6))
+                    ge_normalize_gh_repo(ge_slice(lo_tok, 19, pull_start - 6))
                 } else if lo_tok.starts_with("http://github.com/") && pull_start > 18 + 6 {
-                    ss_normalize_repo(ge_slice(lo_tok, 18, pull_start - 6))
+                    ge_normalize_gh_repo(ge_slice(lo_tok, 18, pull_start - 6))
                 } else {
                     ""
                 }
@@ -2489,6 +2585,7 @@ priv fn ge_extract_pr_merge_target(
         pr_number: pr_num,
         repo: cmd_repo,
         match_head_commit: match_head_commit,
+        env_state: prefix_env,
         invalid_reason: invalid_reason,
     }
 }
@@ -2598,6 +2695,148 @@ priv struct GeCmdSeg {
     in_group: bool,
 }
 
+priv struct GePendingHeredoc {
+    delim: str,
+    strip_tabs: bool,
+}
+
+priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool) {
+    let n = command.len()
+    let i: u64 = start
+    while i < n && (command.byte(i) == 32 || command.byte(i) == 9) {
+        i += 1
+    }
+    let word_start = i
+    let out = std.bytes.Bytes.new()
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let ch = command.byte(i)
+        if in_sq {
+            if ch == 39 {
+                in_sq = false
+            } else {
+                out.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if ch == 92 && i + 1 < n {
+                out.push_byte(command.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_dq = false
+            } else {
+                out.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 59 || ch == 38 || ch == 124 || ch == 60 || ch == 62 || ch == 40 || ch == 41 {
+            break
+        }
+        if ch == 39 {
+            in_sq = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_dq = true
+            i += 1
+            continue
+        }
+        if ch == 92 && i + 1 < n {
+            out.push_byte(command.byte(i + 1))
+            i += 2
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    (out.to_str() ?? "", i, i > word_start)
+}
+
+priv fn ge_consume_heredoc_bodies(command: str, start: u64, heredocs: Vec<GePendingHeredoc>) -> u64 {
+    let n = command.len()
+    let pos: u64 = start
+    for hd in heredocs {
+        while pos < n {
+            let line_start = pos
+            let line_end: u64 = loop (j: u64 = pos) {
+                if j >= n || command.byte(j) == 10 || command.byte(j) == 13 { break j }
+                continue(j + 1)
+            }
+            let next_pos: u64 = if line_end < n {
+                if command.byte(line_end) == 13 && line_end + 1 < n && command.byte(line_end + 1) == 10 {
+                    line_end + 2
+                } else {
+                    line_end + 1
+                }
+            } else {
+                n
+            }
+            let cmp_start = if hd.strip_tabs {
+                loop (k: u64 = line_start) {
+                    if k >= line_end || command.byte(k) != 9 { break k }
+                    continue(k + 1)
+                }
+            } else {
+                line_start
+            }
+            let line_txt = ge_slice(command, cmp_start, line_end)
+            pos = next_pos
+            if line_txt == hd.delim {
+                break
+            }
+        }
+    }
+    pos
+}
+
+priv fn ge_try_consume_ps_herestring(command: str, start: u64) -> Option<u64> {
+    let n = command.len()
+    if start + 2 >= n || command.byte(start) != 64 {
+        return .None
+    }
+    let quote = command.byte(start + 1)
+    if quote != 39 && quote != 34 {
+        return .None
+    }
+    let j: u64 = start + 2
+    while j < n && (command.byte(j) == 32 || command.byte(j) == 9) {
+        j += 1
+    }
+    if j >= n || (command.byte(j) != 10 && command.byte(j) != 13) {
+        return .None
+    }
+    let pos: u64 = if command.byte(j) == 13 && j + 1 < n && command.byte(j + 1) == 10 {
+        j + 2
+    } else {
+        j + 1
+    }
+    while pos < n {
+        if pos + 1 < n && command.byte(pos) == quote && command.byte(pos + 1) == 64 {
+            return .Some(pos + 2)
+        }
+        let line_end: u64 = loop (k: u64 = pos) {
+            if k >= n || command.byte(k) == 10 || command.byte(k) == 13 { break k }
+            continue(k + 1)
+        }
+        if line_end >= n {
+            return .Some(n)
+        }
+        pos = if command.byte(line_end) == 13 && line_end + 1 < n && command.byte(line_end + 1) == 10 {
+            line_end + 2
+        } else {
+            line_end + 1
+        }
+    }
+    .Some(n)
+}
+
 priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
     let segs: Vec<GeCmdSeg> = []
     let n = command.len()
@@ -2610,6 +2849,7 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
     let brace_depth: u64 = 0
     let cur_prev_op: GeSegOp = .Start
     let seg_had_group = false
+    let pending_heredocs: Vec<GePendingHeredoc> = []
     let i: u64 = 0
     while i < n {
         let ch = command.byte(i)
@@ -2654,6 +2894,33 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 has_double_start = false
             }
             i += 1
+            continue
+        }
+        // PowerShell multiline here-strings (`@'\n...\n'@` and `@"\n...\n"@`):
+        // consume the body as literal string data so embedded `cd` lines cannot affect cwd.
+        if ch == 64 {
+            if ge_try_consume_ps_herestring(command, i) is .Some(after_hs) {
+                cur.push_str("\"\"")
+                i = after_hs
+                continue
+            }
+        }
+        // Bash heredocs (`<<DELIM` / `<<-DELIM`, excluding `<<<` here-strings):
+        // queue the delimiter and consume the heredoc body after the line ends.
+        if ch == 60 && i + 1 < n && command.byte(i + 1) == 60 {
+            if i + 2 < n && command.byte(i + 2) == 60 {
+                cur.push_str("<<<")
+                i += 3
+                continue
+            }
+            let strip_tabs = i + 2 < n && command.byte(i + 2) == 45
+            let delim_start: u64 = if strip_tabs { i + 3 } else { i + 2 }
+            let (delim, delim_end, has_delim) = ge_parse_heredoc_delim(command, delim_start)
+            cur.push_str(ge_slice(command, i, delim_end))
+            if has_delim {
+                pending_heredocs.push(GePendingHeredoc { delim: delim, strip_tabs: strip_tabs })
+            }
+            i = delim_end
             continue
         }
         if ch == 39 {
@@ -2804,6 +3071,10 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             } else {
                 i += 1
             }
+            if !pending_heredocs.is_empty() {
+                i = ge_consume_heredoc_bodies(command, i, pending_heredocs)
+                pending_heredocs = []
+            }
             continue
         }
         if ch == 38 {
@@ -2928,6 +3199,7 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
         }
         return .Popd
     }
+    let is_ps_cmdlet = base == "set-location" || base == "sl" || base == "push-location"
     let is_push = base == "push-location" || base == "pushd"
     let is_cd = is_push || base == "cd" || base == "chdir" || base == "set-location" || base == "sl"
     if !is_cd {
@@ -2954,7 +3226,7 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
                 has_target = true
                 continue(i + 1)
             }
-            if lo == "/d" || lo == "-l" || lo == "-p" || lo == "-e" || lo == "-@" {
+            if !is_ps_cmdlet && (lo == "/d" || lo == "-l" || lo == "-p" || lo == "-e" || lo == "-@") {
                 continue(i + 1)
             }
             if lo == "-path" || lo == "-literalpath" {
@@ -2963,13 +3235,15 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
                 has_target = true
                 continue(i + 2)
             }
-            if lo.starts_with("-path:") || lo.starts_with("-path=") {
+            // PowerShell accepts `:` (`-Path:../wt1`, `-LiteralPath:../wt1`) and rejects `=`
+            // with NamedParameterNotFound while staying in the original directory.
+            if lo.starts_with("-path:") {
                 if has_target { return .Unresolved }
                 target = ge_trim(strip_shell_quotes(ge_slice(raw, 6, raw.len())))
                 has_target = true
                 continue(i + 1)
             }
-            if lo.starts_with("-literalpath:") || lo.starts_with("-literalpath=") {
+            if lo.starts_with("-literalpath:") {
                 if has_target { return .Unresolved }
                 target = ge_trim(strip_shell_quotes(ge_slice(raw, 13, raw.len())))
                 has_target = true
@@ -3111,6 +3385,484 @@ priv fn ge_resolve_cd_target_stepwise(cur_canon: str, raw_target: str) -> Option
     .Some(step)
 }
 
+priv fn ge_is_safe_readonly_git_subcmd(sub: str) -> bool {
+    sub == "status"
+        || sub == "diff"
+        || sub == "log"
+        || sub == "show"
+        || sub == "rev-parse"
+        || sub == "rev-list"
+        || sub == "push"
+        || sub == "ls-remote"
+        || sub == "describe"
+        || sub == "shortlog"
+        || sub == "blame"
+        || sub == "grep"
+        || sub == "ls-files"
+        || sub == "ls-tree"
+        || sub == "cat-file"
+        || sub == "for-each-ref"
+        || sub == "show-ref"
+        || sub == "merge-base"
+        || sub == "check-ignore"
+        || sub == "version"
+        || sub == "help"
+        || sub == "diff-index"
+        || sub == "diff-tree"
+        || sub == "diff-files"
+        || sub == "name-rev"
+        || sub == "count-objects"
+}
+
+// Fail closed when a preceding command in the same shell invocation can mutate git HEAD
+// (e.g. `git switch`, `git checkout`, `git commit`, `git reset`, `git rebase`, `git cherry-pick`,
+// `git update-ref`, `git symbolic-ref`, unknown git aliases, or `gh pr checkout`).
+priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
+    let start = ge_skip_leading_env_and_call_op(tokens)
+    loop {
+        if start >= tokens.len() { return false }
+        let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[start])))
+        if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
+            || t_lo == "then" || t_lo == "else" || t_lo == "do"
+            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
+        {
+            start += 1
+            continue
+        }
+        break
+    }
+    if start >= tokens.len() {
+        return false
+    }
+    let cmd_clean = ge_trim(strip_shell_quotes(tokens[start]))
+    loop {
+        if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
+            cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
+            continue
+        }
+        break
+    }
+    let base = cmd_basename(cmd_clean)
+    if base == "git" {
+        let sub_idx = ge_git_subcommand_index(tokens, start)
+        loop (gi: u64 = start + 1) {
+            if gi >= sub_idx || gi >= tokens.len() { break }
+            let g_lo = ascii_lower(strip_shell_quotes(tokens[gi]))
+            if g_lo.contains("alias.") {
+                return true
+            }
+            continue(gi + 1)
+        }
+        if sub_idx >= tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(ge_trim(strip_shell_quotes(tokens[sub_idx])))
+        if sub == "branch" {
+            return !ge_is_readonly_git_branch(tokens, sub_idx)
+        }
+        if sub == "fetch" {
+            return loop (fi: u64 = sub_idx + 1) {
+                if fi >= tokens.len() { break false }
+                let ft = ge_trim(strip_shell_quotes(tokens[fi]))
+                if ft == "-u" || ascii_lower(ft) == "--update-head-ok" {
+                    break true
+                }
+                continue(fi + 1)
+            }
+        }
+        return !ge_is_safe_readonly_git_subcmd(sub)
+    }
+    if base == "gh" {
+        let gi: u64 = start + 1
+        loop {
+            if gi >= tokens.len() { return false }
+            let tok = ge_trim(strip_shell_quotes(tokens[gi]))
+            if tok == "--" { return false }
+            if tok.starts_with("-") {
+                gi += 1
+                continue
+            }
+            if ascii_lower(tok) != "pr" { return false }
+            gi += 1
+            break
+        }
+        loop {
+            if gi >= tokens.len() { return false }
+            let tok = ge_trim(strip_shell_quotes(tokens[gi]))
+            if tok == "--" { return false }
+            if tok.starts_with("-") {
+                gi += 1
+                continue
+            }
+            return ascii_lower(tok) == "checkout"
+        }
+    }
+    false
+}
+
+priv fn ge_split_env_kv(raw_tok: str) -> Option<(str, str)> {
+    let t = ge_trim(raw_tok)
+    if t.len() >= 2 && ((t.byte(0) == 39 && t.byte(t.len() - 1) == 39) || (t.byte(0) == 34 && t.byte(t.len() - 1) == 34)) {
+        t = ge_slice(t, 1, t.len() - 1)
+    }
+    let eq_pos: u64 = loop (k: u64 = 0) {
+        if k >= t.len() { break 0 }
+        if t.byte(k) == 61 { break k }
+        continue(k + 1)
+    }
+    if eq_pos == 0 {
+        return .None
+    }
+    let lhs = ascii_lower(ge_trim(ge_slice(t, 0, eq_pos)))
+    if lhs.starts_with("$$env:") {
+        lhs = ge_slice(lhs, 5, lhs.len())
+    } else if lhs.starts_with("env:\\") || lhs.starts_with("env:/") {
+        lhs = ge_slice(lhs, 5, lhs.len())
+    } else if lhs.starts_with("env:") {
+        lhs = ge_slice(lhs, 4, lhs.len())
+    }
+    if lhs.is_empty() {
+        return .None
+    }
+    let valid_lhs = loop (j: u64 = 0) {
+        if j >= lhs.len() { break true }
+        if !is_word_byte(lhs.byte(j)) { break false }
+        continue(j + 1)
+    }
+    if !valid_lhs {
+        return .None
+    }
+    let rhs = ge_trim(strip_shell_quotes(ge_slice(t, eq_pos + 1, t.len())))
+    .Some((lhs, rhs))
+}
+
+priv fn ge_apply_env_kv(move state: GeEnvState, key: str, val: str, conditional: bool) -> GeEnvState {
+    if key == "gh_repo" {
+        if conditional || val.is_empty() || ge_contains_byte(val, 36) || ge_contains_byte(val, 96) || ge_contains_byte(val, 37) {
+            state.gh_repo = ""
+            state.gh_repo_unset = false
+            state.gh_repo_invalid = true
+        } else {
+            let norm = ge_normalize_gh_repo(val)
+            if norm.is_empty() {
+                state.gh_repo = ""
+                state.gh_repo_unset = false
+                state.gh_repo_invalid = true
+            } else {
+                state.gh_repo = norm
+                state.gh_repo_unset = false
+                state.gh_repo_invalid = false
+            }
+        }
+    } else if key == "gh_host" {
+        let host = ascii_lower(ge_trim(val))
+        if conditional || ge_contains_byte(val, 36) || ge_contains_byte(val, 96) || ge_contains_byte(val, 37) {
+            state.gh_host_invalid = true
+        } else if !host.is_empty() && host != "github.com" {
+            state.gh_host_invalid = true
+        } else if host == "github.com" {
+            state.gh_host_invalid = false
+        }
+    }
+    state
+}
+
+priv fn ge_extract_prefix_env_state(tokens: Vec<str>, cmd_start: u64) -> GeEnvState {
+    let state = ge_empty_env_state()
+    let i: u64 = 0
+    while i < cmd_start && i < tokens.len() {
+        let tok = ge_trim(tokens[i])
+        if ge_split_env_kv(tok) is .Some((k, v)) {
+            state = ge_apply_env_kv(move state, k, v, false)
+            i += 1
+            continue
+        }
+        let base = cmd_basename(tok)
+        if base == "env" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let raw_et = ge_trim(tokens[i])
+                let et = ge_trim(strip_shell_quotes(raw_et))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
+                }
+                if elo == "-i" || elo == "--ignore-environment" {
+                    state.gh_repo = ""
+                    state.gh_repo_unset = true
+                    state.gh_repo_invalid = false
+                    state.gh_host_invalid = false
+                    i += 1
+                    continue
+                }
+                if elo == "--unset" {
+                    if i + 1 < cmd_start && i + 1 < tokens.len() {
+                        let uvar = ascii_lower(ge_trim(strip_shell_quotes(tokens[i + 1])))
+                        if uvar == "gh_repo" {
+                            state.gh_repo = ""
+                            state.gh_repo_unset = true
+                            state.gh_repo_invalid = false
+                        } else if uvar == "gh_host" {
+                            state.gh_host_invalid = false
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                if elo.starts_with("--unset=") {
+                    let uvar = ascii_lower(ge_trim(ge_slice(et, 8, et.len())))
+                    if uvar == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if uvar == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    i += 1
+                    continue
+                }
+                if et.starts_with("-") && !et.starts_with("--") && et.len() >= 2 {
+                    let takes_next = false
+                    let unset_var = ""
+                    loop (k: u64 = 1) {
+                        if k >= et.len() { break }
+                        let ch = et.byte(k)
+                        if ch == 105 {
+                            state.gh_repo = ""
+                            state.gh_repo_unset = true
+                            state.gh_repo_invalid = false
+                            state.gh_host_invalid = false
+                        } else if ch == 117 {
+                            if k + 1 < et.len() {
+                                unset_var = ascii_lower(ge_slice(et, k + 1, et.len()))
+                            } else {
+                                takes_next = true
+                                if i + 1 < cmd_start && i + 1 < tokens.len() {
+                                    unset_var = ascii_lower(ge_trim(strip_shell_quotes(tokens[i + 1])))
+                                }
+                            }
+                            break
+                        } else if ch == 67 || ch == 83 {
+                            if k + 1 == et.len() { takes_next = true }
+                            break
+                        }
+                        continue(k + 1)
+                    }
+                    if unset_var == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if unset_var == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    if takes_next { i += 2 } else { i += 1 }
+                    continue
+                }
+                if elo == "--chdir" || elo == "--split-string" {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                if ge_split_env_kv(raw_et) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, false)
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    state
+}
+
+priv fn ge_env_var_name_from_ps_target(raw: str) -> str {
+    let lo = ascii_lower(ge_trim(strip_shell_quotes(raw)))
+    if lo.starts_with("$$env:") {
+        return ge_slice(lo, 5, lo.len())
+    }
+    if lo.starts_with("env:\\") || lo.starts_with("env:/") {
+        return ge_slice(lo, 5, lo.len())
+    }
+    if lo.starts_with("env:") {
+        return ge_slice(lo, 4, lo.len())
+    }
+    ""
+}
+
+priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
+    let state = ge_empty_env_state()
+    loop (i: u64 = 0) {
+        if i >= stop_idx || i >= segs.len() { break }
+        let seg = segs[i]
+        let conditional = seg.in_group || seg.prev_op == .Or || seg.prev_op == .Pipe || seg.prev_op == .Bg
+            || seg.next_op == .Pipe || seg.next_op == .Bg
+        let tk = ge_tokenize_pr_segment(seg.text)
+        if !tk.ok || tk.tokens.is_empty() {
+            let raw_lo = ascii_lower(seg.text)
+            if raw_lo.contains("gh_repo") {
+                state.gh_repo_invalid = true
+            }
+            if raw_lo.contains("gh_host") {
+                state.gh_host_invalid = true
+            }
+            continue(i + 1)
+        }
+        let tokens = tk.tokens
+        // Skip leading control-flow prefixes first so PowerShell `$env:GH_REPO = "val"`
+        // is not mis-skipped by `ge_skip_leading_env_and_call_op` (which treats `$env:...` as an env tok).
+        let cf_start: u64 = 0
+        loop {
+            if cf_start >= tokens.len() { break }
+            let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[cf_start])))
+            if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
+                || t_lo == "then" || t_lo == "else" || t_lo == "do"
+                || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
+            {
+                conditional = true
+                cf_start += 1
+                continue
+            }
+            break
+        }
+        if cf_start >= tokens.len() {
+            continue(i + 1)
+        }
+        // PowerShell spaced assignment: `$env:GH_REPO = "org/other"`
+        if cf_start + 2 < tokens.len() {
+            let ps_key = ge_env_var_name_from_ps_target(tokens[cf_start])
+            if !ps_key.is_empty() && ge_trim(tokens[cf_start + 1]) == "=" {
+                let ps_val = ge_trim(strip_shell_quotes(tokens[cf_start + 2]))
+                state = ge_apply_env_kv(move state, ps_key, ps_val, conditional)
+                continue(i + 1)
+            }
+        }
+        let start = if cf_start == 0 {
+            ge_skip_leading_env_and_call_op(tokens)
+        } else {
+            cf_start
+        }
+        // Check leading bare assignments (e.g. `GH_REPO=org/other` or `$env:GH_REPO="org/other"`).
+        if start == tokens.len() {
+            for t in tokens {
+                if ge_split_env_kv(t) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, conditional)
+                }
+            }
+            continue(i + 1)
+        }
+        let cmd_clean = ge_trim(strip_shell_quotes(tokens[start]))
+        loop {
+            if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
+                conditional = true
+                cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
+                continue
+            }
+            break
+        }
+        if ge_split_env_kv(cmd_clean) is .Some((k, v)) && start + 1 == tokens.len() {
+            state = ge_apply_env_kv(move state, k, v, conditional)
+            continue(i + 1)
+        }
+        let base = cmd_basename(cmd_clean)
+        if base == "export" || base == "declare" || base == "typeset" || base == "set" {
+            loop (ti: u64 = start + 1) {
+                if ti >= tokens.len() { break }
+                let tok = ge_trim(tokens[ti])
+                if ge_split_env_kv(tok) is .Some((k, v)) {
+                    state = ge_apply_env_kv(move state, k, v, conditional)
+                }
+                continue(ti + 1)
+            }
+        } else if base == "unset" {
+            if !conditional {
+                loop (ti: u64 = start + 1) {
+                    if ti >= tokens.len() { break }
+                    let uvar = ascii_lower(ge_trim(strip_shell_quotes(tokens[ti])))
+                    if uvar == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if uvar == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    continue(ti + 1)
+                }
+            }
+        } else if base == "set-item" || base == "si" || base == "new-item" || base == "ni" {
+            let ps_key = ""
+            let ps_val = ""
+            let has_val = false
+            loop (ti: u64 = start + 1) {
+                if ti >= tokens.len() { break }
+                let raw = ge_trim(strip_shell_quotes(tokens[ti]))
+                let lo = ascii_lower(raw)
+                if lo == "-path" || lo == "-literalpath" {
+                    if ti + 1 < tokens.len() {
+                        ps_key = ge_env_var_name_from_ps_target(tokens[ti + 1])
+                    }
+                    continue(ti + 2)
+                }
+                if lo.starts_with("-path:") {
+                    ps_key = ge_env_var_name_from_ps_target(ge_slice(raw, 6, raw.len()))
+                    continue(ti + 1)
+                }
+                if lo.starts_with("-literalpath:") {
+                    ps_key = ge_env_var_name_from_ps_target(ge_slice(raw, 13, raw.len()))
+                    continue(ti + 1)
+                }
+                if lo == "-value" {
+                    if ti + 1 < tokens.len() {
+                        ps_val = ge_trim(strip_shell_quotes(tokens[ti + 1]))
+                        has_val = true
+                    }
+                    continue(ti + 2)
+                }
+                if lo.starts_with("-value:") {
+                    ps_val = ge_trim(strip_shell_quotes(ge_slice(raw, 7, raw.len())))
+                    has_val = true
+                    continue(ti + 1)
+                }
+                if raw.starts_with("-") {
+                    continue(ti + 1)
+                }
+                if ps_key.is_empty() {
+                    ps_key = ge_env_var_name_from_ps_target(raw)
+                } else if !has_val {
+                    ps_val = raw
+                    has_val = true
+                }
+                continue(ti + 1)
+            }
+            if !ps_key.is_empty() {
+                state = ge_apply_env_kv(move state, ps_key, ps_val, conditional)
+            }
+        } else if base == "remove-item" || base == "ri" || base == "del" {
+            if !conditional {
+                loop (ti: u64 = start + 1) {
+                    if ti >= tokens.len() { break }
+                    let pk = ge_env_var_name_from_ps_target(tokens[ti])
+                    if pk == "gh_repo" {
+                        state.gh_repo = ""
+                        state.gh_repo_unset = true
+                        state.gh_repo_invalid = false
+                    } else if pk == "gh_host" {
+                        state.gh_host_invalid = false
+                    }
+                    continue(ti + 1)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    state
+}
+
 priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str) -> GeCwdSim needs { std.sys.Fs } {
     let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
     let old_pwd: Option<str> = .None
@@ -3141,6 +3893,9 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
             return .Ambiguous
         }
         if !tk.tokens.is_empty() {
+            if ge_is_head_mutating_segment(tk.tokens) {
+                return .Ambiguous
+            }
             let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tk.tokens[0])))
             if first_lo == "if" || first_lo == "for" || first_lo == "while"
                 || first_lo == "until" || first_lo == "case" || first_lo == "select"
@@ -3391,9 +4146,12 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
     if cmd_basename(first_tok) != "gh" {
         return .None
     }
+    let prefix_env = ge_extract_prefix_env_state(tokens, start)
     let prefix_repo = ""
     let prefix_invalid: Option<str> = if ge_has_wrapper_dir_override(tokens, start) {
         .Some("invocation-local directory override before gh")
+    } else if prefix_env.gh_host_invalid {
+        .Some("unsupported GH_HOST environment override")
     } else {
         .None
     }
@@ -3409,7 +4167,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
                     prefix_invalid = .Some("empty or ambiguous explicit --repo")
                 }
             } else {
-                prefix_repo = ss_normalize_repo(raw_val)
+                prefix_repo = ge_normalize_gh_repo(raw_val)
             }
             ti = next_i
             continue
@@ -3435,7 +4193,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
                     prefix_invalid = .Some("empty or ambiguous explicit --repo")
                 }
             } else {
-                prefix_repo = ss_normalize_repo(raw_val)
+                prefix_repo = ge_normalize_gh_repo(raw_val)
             }
             ti = next_i
             continue
@@ -3446,10 +4204,10 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
         }
         let sub = ascii_lower(tok)
         if sub == "create" {
-            return .Some(.Create(seg_idx, ge_extract_pr_create_target(tokens, ti, move prefix_repo, move prefix_invalid)))
+            return .Some(.Create(seg_idx, ge_extract_pr_create_target(tokens, ti, move prefix_repo, move prefix_env, move prefix_invalid)))
         }
         if sub == "merge" {
-            return .Some(.Merge(seg_idx, ge_extract_pr_merge_target(tokens, ti, move prefix_repo, move prefix_invalid)))
+            return .Some(.Merge(seg_idx, ge_extract_pr_merge_target(tokens, ti, move prefix_repo, move prefix_env, move prefix_invalid)))
         }
         return .None
     }
@@ -3469,28 +4227,42 @@ priv fn ge_eval_pr_invocation(
     let .Some(cwd) = ge_resolve_pr_guard_root(base_root, event_cwd, segs, seg_idx) else {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
     }
-    let require_create_receipt = true
-    let require_merge_receipt = false
-    let cfg = ge_load_fractalpus_cfg_with_base(base_root, cwd)
-    let configured_repo = ss_normalize_repo(ge_cfg_str(cfg, "github", "repo"))
-    let sections = ["pr_verify_gate", "bon_mav"]
-    for section in sections {
-        if !ge_cfg_bool(cfg, section, "enabled", true) { return allow_decision() }
-        require_create_receipt = ge_cfg_bool(cfg, section, "require_create_receipt", require_create_receipt)
-        require_merge_receipt = ge_cfg_bool(cfg, section, "require_merge_receipt", require_merge_receipt)
-        require_create_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_create_receipt)
-        require_merge_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_merge_receipt)
-        if ge_cfg_bool(cfg, section, "block_unverified_merge", false) { require_merge_receipt = true }
+    let (policy, repo_conflict) = ge_resolve_pr_gate_policy(base_root, cwd)
+    if repo_conflict {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Linked worktree github.repo conflicts with primary repository policy.")
     }
+    if !policy.enabled {
+        return allow_decision()
+    }
+    let require_create_receipt = policy.require_create_receipt
+    let require_merge_receipt = policy.require_merge_receipt
+    let configured_repo = policy.configured_repo
     // Require a resolved Git repository root before applying optional merge defaults
     // so scoped workspace fallbacks cannot silently skip an enclosing repo's policy.
     if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve Git repository root within workspace.")
     }
+    let inherited_env = ge_simulate_env_at(segs, seg_idx)
+    if inherited_env.gh_host_invalid {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unsupported GH_HOST environment override.")
+    }
     match inv {
         .Create(_, target) => {
             if target.invalid_reason is .Some(why) {
                 return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid `gh pr create` target option: $why.")
+            }
+            let effective_repo = if !target.repo.is_empty() {
+                target.repo
+            } else if !target.env_state.gh_repo.is_empty() {
+                target.env_state.gh_repo
+            } else if target.env_state.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else if target.env_state.gh_repo_unset {
+                ""
+            } else if inherited_env.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else {
+                inherited_env.gh_repo
             }
             if !target.head.is_empty() {
                 let raw_head = target.head
@@ -3541,14 +4313,27 @@ priv fn ge_eval_pr_invocation(
                     "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
                 )
             }
-            ge_check_ci_receipt_for_sha(cwd, target_sha, configured_repo, target.repo, require_create_receipt, false)
+            ge_check_ci_receipt_for_sha(cwd, target_sha, configured_repo, effective_repo, require_create_receipt, false)
         }
         .Merge(_, target) => {
             if target.invalid_reason is .Some(why) {
                 return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Invalid `gh pr merge` target option: $why.")
             }
+            let effective_repo = if !target.repo.is_empty() {
+                target.repo
+            } else if !target.env_state.gh_repo.is_empty() {
+                target.env_state.gh_repo
+            } else if target.env_state.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else if target.env_state.gh_repo_unset {
+                ""
+            } else if inherited_env.gh_repo_invalid {
+                return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unresolved GH_REPO environment override.")
+            } else {
+                inherited_env.gh_repo
+            }
             // Validate explicit repository identity against workspace config independently of receipt availability.
-            if !target.repo.is_empty() && !configured_repo.is_empty() && target.repo != configured_repo {
+            if !effective_repo.is_empty() && !configured_repo.is_empty() && effective_repo != configured_repo {
                 return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
             }
             let head_sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
@@ -3568,13 +4353,32 @@ priv fn ge_eval_pr_invocation(
                 }
             }
             if !has_legacy_receipt {
-                return ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, target.repo, require_merge_receipt, true)
+                let ci_dec = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, effective_repo, require_merge_receipt, true)
+                if !ci_dec.allow {
+                    return ci_dec
+                }
+                // Mandatory CI-receipt-only merge MUST pin the exact 40-char verified commit SHA
+                // via `--match-head-commit <HEAD>` so GitHub refuses merging an unrelated PR head.
+                if require_merge_receipt && (target.match_head_commit.len() != 40 || target.match_head_commit != head_sha) {
+                    return deny_decision(
+                        "pr_verify_gate_merge",
+                        "[PR-VERIFY-GATE] Mandatory merge verification requires exact 40-char --match-head-commit matching verified HEAD '$head_sha'.",
+                    )
+                }
+                return allow_decision()
             }
-            // An explicit legacy receipt must still bind this target, even if CI passed.
+            // An explicit legacy receipt must still bind this target (including GH_REPO), even if CI passed.
             let .Some(rec) = ge_read_json_file_map(receipt_path) else {
                 return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
             }
-            if ge_validate_merge_receipt(rec, cwd, target) is .Some(why) {
+            let eff_target = GeMergeTarget {
+                pr_number: target.pr_number,
+                repo: effective_repo,
+                match_head_commit: target.match_head_commit,
+                env_state: target.env_state,
+                invalid_reason: target.invalid_reason,
+            }
+            if ge_validate_merge_receipt(rec, cwd, eff_target) is .Some(why) {
                 return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
             }
             // A valid legacy receipt can stand alone, but cannot override failed CI.

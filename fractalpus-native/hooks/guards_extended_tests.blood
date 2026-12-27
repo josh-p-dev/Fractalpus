@@ -469,12 +469,17 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
         }
         std.sys.write_text(path, "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
         assert gxt_eval("{}", create, "L3").allow
-        assert gxt_eval("{}", merge, "L3").allow
-        assert gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42"), "L3").allow
-        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 && gh pr merge 43 -R evil/other"), "L3").allow
+        // Under mandatory merge verification without a PR-bound legacy receipt,
+        // unpinned or short-SHA merges MUST be denied; exact 40-char --match-head-commit passes.
+        assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 --match-head-commit abcdef0"), "L3").rule == "pr_verify_gate_merge"
+        let merge_pinned = gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 --match-head-commit $sha")
+        assert gxt_eval("{}", merge_pinned, "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42 --match-head-commit $sha"), "L3").allow
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 --match-head-commit $sha && gh pr merge 43 --match-head-commit $sha -R evil/other"), "L3").allow
         std.sys.write_text("/ci/.git/HEAD", stale)?
         assert !gxt_eval("{}", create, "L3").allow
-        assert !gxt_eval("{}", merge, "L3").allow
+        assert !gxt_eval("{}", merge_pinned, "L3").allow
     }
 }
 
@@ -568,7 +573,8 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         assert gxt_eval("{}", ev_bad_repo, "L3").rule == "pr_verify_gate_receipt"
 
         // Base-only block_unverified_merge:true inherits into linked worktree wt2 BOTH via `cd`
-        // AND when invoked directly inside `/p1/wt2` (even with committed false default).
+        // AND when invoked directly inside `/p1/wt2`, even if wt2's committed OR local
+        // `.ops/fractalpus.json` tries to weaken or disable the mandatory primary policy.
         std.sys.write_text("/p1/wt2/fractalpus.config.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":false}}")?
         std.sys.write_text("/p1/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
         let ev_mix = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create --fill && cd ../wt2 && gh pr merge 42 --squash")
@@ -578,7 +584,31 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         ev_direct_wt2.workspace_paths = ["/p1/wt2"]
         assert gxt_eval("{}", ev_direct_wt2, "L3").rule == "pr_verify_gate_merge_missing"
 
-        // Mandatory merge verification MUST reject `--match-head-commit` conflicting with wt1's verified SHA.
+        // Conflicting local `.ops/fractalpus.json` in wt2 CANNOT weaken block_unverified_merge,
+        // disable pr_verify_gate, or spoof github.repo.
+        let wt2_weaken_cfgs = [
+            "{\"pr_verify_gate\":{\"block_unverified_merge\":false}}",
+            "{\"pr_verify_gate\":{\"block_unverified_merge\":false,\"require_merge_receipt\":false,\"require_receipt\":false}}",
+            "{\"pr_verify_gate\":{\"enabled\":false}}",
+            "{\"bon_mav\":{\"enabled\":false}}",
+        ]
+        for wcfg in wt2_weaken_cfgs {
+            std.sys.write_text("/p1/wt2/.ops/fractalpus.json", wcfg)?
+            assert gxt_eval("{}", ev_mix, "L3").rule == "pr_verify_gate_merge_missing"
+            assert gxt_eval("{}", ev_direct_wt2, "L3").rule == "pr_verify_gate_merge_missing"
+        }
+        std.sys.write_text("/p1/wt2/.ops/fractalpus.json", "{\"github\":{\"repo\":\"org/evil\"}}")?
+        assert gxt_eval("{}", ev_direct_wt2, "L3").rule == "pr_verify_gate_receipt"
+        std.sys.write_text("/p1/wt2/.ops/fractalpus.json", "{}")?
+
+        // Mandatory merge verification MUST reject unpinned merges, short SHAs, and conflicting SHAs,
+        // and accept only an exact 40-char --match-head-commit bound to the verified HEAD.
+        let ev_mhc_unpinned = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr merge 42 --squash")
+        ev_mhc_unpinned.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mhc_unpinned, "L3").rule == "pr_verify_gate_merge"
+        let ev_mhc_short = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr merge 42 --match-head-commit 2222222 --squash")
+        ev_mhc_short.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mhc_short, "L3").rule == "pr_verify_gate_merge"
         let ev_mhc_bad = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr merge 42 --match-head-commit $wt2_sha --squash")
         ev_mhc_bad.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_mhc_bad, "L3").rule == "pr_verify_gate_merge"
@@ -586,11 +616,18 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         ev_mhc_ok.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_mhc_ok, "L3").allow
 
-        // Once wt2 also has a passing receipt, both chained creates, create+merge, and direct wt2 merge pass.
+        // Once wt2 also has a passing receipt, chained creates pass, unpinned merges STILL fail,
+        // and exact --match-head-commit pinned merges pass both via `cd` and directly inside wt2.
         std.sys.write_text("/p1/wt2/.ops/pre_pr_receipts/$wt2_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt2_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
         assert gxt_eval("{}", ev_two, "L3").allow
-        assert gxt_eval("{}", ev_mix, "L3").allow
-        assert gxt_eval("{}", ev_direct_wt2, "L3").allow
+        assert gxt_eval("{}", ev_mix, "L3").rule == "pr_verify_gate_merge"
+        assert gxt_eval("{}", ev_direct_wt2, "L3").rule == "pr_verify_gate_merge"
+        let ev_mix_pinned = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create --fill && cd ../wt2 && gh pr merge 42 --match-head-commit $wt2_sha --squash")
+        ev_mix_pinned.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mix_pinned, "L3").allow
+        let ev_direct_wt2_pinned = gxt_make_cwd_cmd("/p1/wt2", "run_command", "gh pr merge 42 --match-head-commit $wt2_sha --squash")
+        ev_direct_wt2_pinned.workspace_paths = ["/p1/wt2"]
+        assert gxt_eval("{}", ev_direct_wt2_pinned, "L3").allow
     }
 }
 
@@ -653,16 +690,56 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
         }
 
-        // Commented-out `cd ../wt1` MUST NOT select wt1's receipt (both line and block comments).
+        // Commented-out `cd ../wt1` and heredoc/here-string data bodies MUST NOT select wt1's receipt.
         let comment_cd_cmds = [
             "# optional setup; cd ../wt1\ngh pr create --fill",
             "echo ok # ; cd ../wt1\ngh pr create --fill",
             "<# ; cd ../wt1 #>\ngh pr create --fill",
+            "cat <<'EOF'\ncd ../wt1\nEOF\ngh pr create --fill",
+            "cat <<-EOF\n\tcd ../wt1\n\tEOF\ngh pr create --fill",
+            "cat <<\"EOF\"\ncd ../wt1\nEOF\ngh pr create --fill",
+            "cat <<\\EOF\ncd ../wt1\nEOF\ngh pr create --fill",
+            "cat <<''\ncd ../wt1\n\ngh pr create --fill",
+            "$$body = @'\ncd ../wt1\n'@\ngh pr create --fill",
+            "$$body = @\"\ncd ../wt1\n\"@\ngh pr create --fill",
         ]
         for cmd in comment_cd_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+        }
+
+        // Invalid PowerShell `-Path=` and `-LiteralPath=` parameter spellings fail in PowerShell
+        // and stay in the original directory, so they MUST fail closed.
+        let invalid_ps_cd_cmds = [
+            "Set-Location -Path=../wt1; gh pr create --fill",
+            "Set-Location -LiteralPath=../wt1; gh pr create --fill",
+            "Push-Location -Path=../wt1; gh pr create --fill",
+            "cd -Path=../wt1; gh pr create --fill",
+            "Set-Location /d ../wt1; gh pr create --fill",
+        ]
+        for cmd in invalid_ps_cd_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
+        }
+
+        // Preceding HEAD-mutating git commands (or `gh pr checkout`) invalidate the pre-execution
+        // verification target and MUST fail closed.
+        let head_mutating_cmds = [
+            "cd ../wt1 && git switch feature-B && gh pr create --fill",
+            "cd ../wt1 && git checkout feature-B && gh pr create --fill",
+            "cd ../wt1 && git commit --amend --no-edit && gh pr create --fill",
+            "cd ../wt1 && git reset --hard HEAD~1 && gh pr create --fill",
+            "cd ../wt1 && git -c alias.status=checkout status && gh pr create --fill",
+            "cd ../wt1 && git co feature-B && gh pr create --fill",
+            "cd ../wt1 && gh pr checkout 99 && gh pr create --fill",
+            "git switch feature-B && gh pr create --fill",
+        ]
+        for cmd in head_mutating_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
         }
 
         // Attached `env -uLC_NUMERIC` value MUST NOT consume `gh` as a value-taking `-C` flag.
@@ -694,12 +771,18 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_p0_violation"
         }
 
-        // Unconditional and properly &&-guarded chains remain allowed (including PowerShell trailing backslash).
+        // Unconditional and properly &&-guarded chains remain allowed (including PowerShell trailing backslash,
+        // valid PowerShell `-Path:` colon syntax, read-only/push git commands, and benign heredocs).
         let valid_cmds = [
             "cd ../wt1 && gh pr create --fill",
             "git status && cd ../wt1 && gh pr create --fill",
+            "cd ../wt1 && git push origin feat/wt1 && gh pr create --fill",
+            "cd ../wt1 && git branch --show-current && gh pr create --fill",
+            "cd ../wt1 && cat <<'EOF'\nnotes\nEOF\ngh pr create --fill",
             "cd ../wt1 && echo body | gh pr create --body-file -",
             "Set-Location /p2/wt1; gh pr create --fill",
+            "Set-Location -Path:../wt1; gh pr create --fill",
+            "Set-Location -LiteralPath ../wt1; gh pr create --fill",
             "Set-Location ..\\wt1\\; gh pr create --fill",
             "Set-Location ..\\wt1\\\ngh pr create --fill",
             "Set-Location \"..\\wt1\\\"; gh pr create --fill",
@@ -797,19 +880,35 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
             "gh pr merge 42 -sR org/other",
             "gh pr -R org/other merge 42 --squash",
             "gh pr merge https://github.com/org/other/pull/42 --squash",
+            "env GH_REPO=org/other gh pr merge 42 --squash",
+            "GH_REPO=org/other gh pr merge 42 --squash",
+            "GH_REPO=\"org/other\" gh pr merge 42 --squash",
+            "export GH_REPO=org/other; gh pr merge 42 --squash",
+            "if true; then export GH_REPO=org/other; fi; gh pr merge 42 --squash",
+            "$$env:GH_REPO = \"org/other\"; gh pr merge 42 --squash",
+            "Set-Item Env:GH_REPO org/other; gh pr merge 42 --squash",
+            "Set-Item -Path:Env:GH_REPO -Value:org/other; gh pr merge 42 --squash",
+            "env GH_REPO=github.com/org/other gh pr merge 42 --squash",
+            "env GH_REPO=$$TARGET gh pr merge 42 --squash",
+            "env GH_HOST=ghe.evil.local gh pr merge 42 --squash",
         ]
-        // State 1: BOTH receipts omitted (optional merge default) -> wrong -R MUST still be denied!
+        // State 1: BOTH receipts omitted (optional merge default) -> wrong -R / GH_REPO MUST still be denied!
         for cmd in wrong_repo_cmds {
             assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
         }
-        // Matching -R with omitted receipts is allowed under default optional merge receipts.
+        // Matching -R / GH_REPO or explicit override/unset is allowed under default optional merge receipts.
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "env GH_REPO=org/project gh pr merge 42 --squash"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "export GH_REPO=org/other; env -u GH_REPO gh pr merge 42 --squash"), "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "export GH_REPO=org/other; gh pr merge 42 -R org/project --squash"), "L3").allow
 
-        // State 2: Passing CI receipt present -> wrong -R MUST still be denied, matching -R allowed.
+        // State 2: Passing CI receipt present -> wrong -R / GH_REPO MUST still be denied (both merge and create), matching allowed.
         std.sys.write_text("/p4/repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
         for cmd in wrong_repo_cmds {
             assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
         }
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "env GH_REPO=org/other gh pr create --fill"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "env GH_REPO=org/project gh pr create --fill"), "L3").allow
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").allow
 
         // State 3: Legacy receipt claiming org/other still cannot bypass configured github.repo=org/project.

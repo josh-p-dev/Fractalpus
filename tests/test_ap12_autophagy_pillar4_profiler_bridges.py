@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,19 @@ from fractalpus.stack_profiler import (
 
 
 def events(ops: Path, producer: str) -> list[dict]:
-    return [row for row in read_ledger_events(ops) if row["capability_id"] == producer]
+    ledger = ops / "capability_ledger.jsonl"
+    if not ledger.exists():
+        return []
+    rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    receipts = [row for row in rows if row["capability_id"] == producer]
+    for row in receipts:
+        assert row["stage"] == row["state"] == row["event_type"]
+        if row["stage"] == "effective":
+            assert row["provenance"] == "live_execution"
+            detail = row["detail"]
+            assert detail["outcome_label"] == "SOUND"
+            assert detail["evidence"] == detail["decision_effect"]["behavioral_delta"]
+    return receipts
 
 
 def verified_delta(rows: list[dict]) -> dict:

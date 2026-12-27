@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any
+import uuid
 
 from fractalpus.consolidation.autophagy import (
     extract_wave_id,
@@ -61,7 +62,7 @@ def record_consumer_decision(
     provenance: str = "live_execution",
 ) -> None:
     """Record the consumed change, letting the ledger gate and atomically pair receipts."""
-    from fractalpus.octopus_ledger.emitter import record_organ_activation
+    from fractalpus.octopus_ledger import emitter
     from fractalpus.octopus_reflexes.fast_reflex import _resolve_wave_id
 
     try:
@@ -88,18 +89,39 @@ def record_consumer_decision(
             "crashed": False,
         }
     wave = extract_wave_id({"execution_id": execution_id})
-    record_organ_activation(
-        producer,
+    # The activation helper appends state-only rows. Adapt the gated record
+    # before the atomic write so mesh readers always see a complete stage.
+    record = emitter._build_record(
+        organ_id=producer,
         phase=phase,
-        invoked=True,
-        effective=changed,
-        execution_id=execution_id.strip() or None,
-        ops_dir=ops_dir,
+        event_type="effective" if changed else "invoked",
+        execution_id=execution_id.strip() or uuid.uuid4().hex,
+        kind="organ",
+        ts_utc=emitter._utc_now_iso(),
+        latency_ms=0.0,
+        tokens_saved_est=0,
+        cost_usd_saved=0.0,
         provenance=provenance,
         detail={"surface": phase, "event": event, "wave_id": _resolve_wave_id(ops_dir.parent, wave)},
         decision_contract=contract,
         decision_effect=effect,
     )
+    record["stage"] = record["state"]
+    records = [record]
+    if record["stage"] == "effective":
+        detail = record["detail"]
+        invoked = dict(
+            record,
+            event_id=uuid.uuid4().hex,
+            event_type="invoked",
+            state="invoked",
+            stage="invoked",
+            detail=dict(detail, decision_effect_state="INVOKED", operational_credit=0.0),
+        )
+        records.insert(0, invoked)
+        detail["outcome_label"] = "SOUND"
+        detail["evidence"] = detail["decision_effect"]["behavioral_delta"]
+    emitter._atomic_append_records(emitter.resolve_ledger_path(ops_dir=ops_dir), records)
 
 
 def _extract_numeric(record: dict[str, Any], key: str) -> float | None:

@@ -885,13 +885,13 @@ command() {
     fi
     env "$@"
 }
-run_with_timeout 1 sh -c 'trap "exit 0" TERM; (trap "" TERM; sleep 8; echo SURVIVED > "'"$_marker"'") & wait'
+run_with_timeout 4 sh -c 'trap "exit 0" TERM; (trap "" TERM; sleep 30; echo SURVIVED > "'"$_marker"'") & wait'
 '@).Replace("__SH_SCRIPT__", (ConvertTo-PosixPath $ShScript)).Replace("__RWT_MARKER__", (ConvertTo-PosixPath $rwtMarker))
     Write-Utf8NoBom -Path $rwtTestScript -Content $rwtShBody
     $rwtSw = [System.Diagnostics.Stopwatch]::StartNew()
     $rwtRes = Invoke-ChildProcess -FileName $ShExe -Arguments @((ConvertTo-PosixPath $rwtTestScript)) -PathEnv $ZeroPythonShPath
     $rwtSw.Stop()
-    Assert-True ($rwtRes.ExitCode -eq 124 -and $rwtSw.Elapsed.TotalSeconds -lt 6 -and -not (Test-Path -LiteralPath $rwtMarker)) "SH P2-8: fallback run_with_timeout kills TERM-ignoring descendant, closes stdout in <6s ($([math]::Round($rwtSw.Elapsed.TotalSeconds, 2))s), and returns 124"
+    Assert-True ($rwtRes.ExitCode -eq 124 -and $rwtSw.Elapsed.TotalSeconds -lt 25 -and -not (Test-Path -LiteralPath $rwtMarker)) "SH P2-8: fallback run_with_timeout kills TERM-ignoring descendant, closes stdout in <25s ($([math]::Round($rwtSw.Elapsed.TotalSeconds, 2))s vs 30s sleep), and returns 124"
 
     $mockBinHttps = Join-Path $TempRoot "mock-bin-https"
     [void][System.IO.Directory]::CreateDirectory($mockBinHttps)

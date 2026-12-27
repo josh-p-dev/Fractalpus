@@ -41,11 +41,24 @@ jobs:
       shard_count: ${{ steps.classify.outputs.shard_count }}
       selected_test_count: ${{ steps.classify.outputs.selected_test_count }}
     steps:
-      - name: Checkout repository (full history for PR diff)
+      - name: Checkout repository (shallow + targeted base fetch for PR diff)
         if: github.event_name == 'pull_request'
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 50
+
+      - name: Fetch PR base ref for diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=50 origin "$BASE_REF" || true
+          fi
+          if [ -n "$BASE_SHA" ] && ! git merge-base "$BASE_SHA" HEAD >/dev/null 2>&1; then
+            git fetch --no-tags --unshallow || true
+          fi
 
       - name: Set up Python 3.12
         if: github.event_name == 'pull_request'
@@ -167,7 +180,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 50
+
+      - name: Fetch PR base ref for static diff gates
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=50 origin "$BASE_REF" || true
+            if ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+              git fetch --no-tags --unshallow || true
+            fi
+          fi
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -191,7 +216,9 @@ jobs:
             "$LOG_DIR/static-parity-and-selftests.log" \
             "$LOG_DIR/static-invariants.log" \
             "$LOG_DIR/static-wheel-smoke.log" \
-            "$LOG_DIR/static-tdd-slop-guard.log"
+            "$LOG_DIR/static-tdd-slop-guard.log" \
+            "$LOG_DIR/static-ci-local.log" \
+            "$LOG_DIR/ci-local-receipt.json"
 
           python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
           PID_HYGIENE=$!
@@ -220,6 +247,15 @@ jobs:
           fi
           PID_TDD_SLOP=$!
 
+          (
+            if git rev-parse --verify --quiet origin/main >/dev/null; then
+              fractalpus ci-local --changed --elegance --baseline origin/main --github-summary --json --output-json "$LOG_DIR/ci-local-receipt.json"
+            else
+              fractalpus ci-local --changed --elegance --github-summary --json --output-json "$LOG_DIR/ci-local-receipt.json"
+            fi
+          ) >"$LOG_DIR/static-ci-local.log" 2>&1 &
+          PID_CI_LOCAL=$!
+
           if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
           if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
@@ -227,6 +263,7 @@ jobs:
           if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
           if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
           if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
+          if wait "$PID_CI_LOCAL"; then RC_CI_LOCAL=0; else RC_CI_LOCAL=$?; fi
 
           FAILED=0
           for entry in \
@@ -249,6 +286,14 @@ jobs:
               FAILED=1
             fi
           done
+
+          echo "=== static lane (advisory): ci-local (exit $RC_CI_LOCAL) ==="
+          if [ -f "$LOG_DIR/static-ci-local.log" ]; then
+            cat "$LOG_DIR/static-ci-local.log"
+          fi
+          if [ "$RC_CI_LOCAL" -ne 0 ]; then
+            echo "::warning::Advisory ci-local incremental & elegance preflight exited with code $RC_CI_LOCAL"
+          fi
 
           exit "$FAILED"
 
@@ -273,11 +318,6 @@ jobs:
           if [ "$IS_AUTONOMOUS_RSI" = "1" ]; then
             python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "origin/${BASE_REF}...HEAD" --json
           fi
-
-      - name: Run ci-local incremental & elegance preflight (advisory)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; else fractalpus ci-local --changed --elegance --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; fi
 
       - name: Upload ci-local receipt artifact (advisory)
         if: always()

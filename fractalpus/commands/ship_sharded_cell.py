@@ -238,8 +238,14 @@ def _cmd_route(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_verify(args: argparse.Namespace) -> int:
-    pool = _make_pool(args)
+def run_verify(
+    args: argparse.Namespace,
+    *,
+    pool: Any | None = None,
+    ci_jobs_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
+    auto_file_ci_issue: bool = True,
+) -> int:
+    active_pool = pool if pool is not None else _make_pool(args)
     execute = bool(getattr(args, "execute", False))
     dry_run = False if execute else bool(getattr(args, "dry_run", True))
     smartscripts = _parse_smartscripts(getattr(args, "smartscripts", None))
@@ -247,10 +253,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     route_id = getattr(args, "route_id", None)
     if route_id is not None:
         # Never fall back to a new claim on a stale or missing dispatch.
-        lease = pool.lease_registry.inspect_lease(int(args.pr))
+        lease = active_pool.lease_registry.inspect_lease(int(args.pr))
         token = lease.lease_token if lease and route_id and lease.metadata.get("route_id") == route_id else ""
 
-    receipt = pool.run_shard_precheck_and_ops(
+    receipt = active_pool.run_shard_precheck_and_ops(
         int(args.pr),
         str(args.shard),
         lease_token=token,
@@ -263,12 +269,34 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     )
     payload = _to_plain(receipt)
     ok = bool(getattr(receipt, "ok", False))
+    if not dry_run:
+        try:
+            from fractalpus.ci_bottleneck_sensor import scan_pr_ci_bottlenecks
+
+            ops_dir = _resolve_path(getattr(args, "ops_dir", None)) or (
+                (_resolve_path(getattr(args, "repo", None)) or Path.cwd()) / ".ops"
+            )
+            ci_scan = scan_pr_ci_bottlenecks(
+                repo="josh-p-dev/Fractalpus",
+                pr_number=int(args.pr),
+                ops_dir=ops_dir,
+                auto_file_issue=auto_file_ci_issue,
+                jobs_payload=ci_jobs_payload,
+            )
+            if isinstance(payload, dict):
+                payload["ci_bottleneck_scan"] = ci_scan
+        except Exception:
+            pass
     summary = [
         f"Verify PR #{args.pr} on {args.shard} (dry_run={dry_run}): "
         f"{'OK' if ok else 'FAILED'} (reason={getattr(receipt, 'reason', '')})"
     ]
     _emit(payload, as_json=_wants_json(args), summary_lines=summary)
     return 0 if ok else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    return run_verify(args)
 
 
 def _add_common_json_flag(parser: argparse.ArgumentParser) -> None:

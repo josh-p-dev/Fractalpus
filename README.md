@@ -105,7 +105,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Top-Level CLI Commands** | `88` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `19` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `70` | `scripts/*.py` |
+| **Live Scripts** | `71` | `scripts/*.py` |
 | **Core Python Modules** | `655` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `16` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |

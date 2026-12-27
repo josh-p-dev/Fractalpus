@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.1] - 2026-12-27
+
+Immutable append-only SemVer patch release **Fractalpus v5.1.1 — "Downstream Velocity, Honest Holdout & Autonomous Fleet"**.
+
+> **Release Note:** Tag `v5.1.0` never published a GitHub Release due to concurrent `cli=113->115` living-docs drift. **`v5.1.1` is the first published `v5.1.x` release**, consolidating all `v5.1.0` features plus Wave N+5 `#3025`, `#3030`, `#3031`, `#3032` (`cli=117`: `autopilot-verify`, `daemon-watchdog`, `smartscript-compile`, `wire-mesh`).
+
+### Added & Synced (Since v5.1.0)
+- **Wave N+5 Native Supervisor, Trace-to-SmartScript & Wire-Mesh Portal (`PR #3025` `4a23493c`, `PR #3030` `af2d039e`, `PR #3031` `5a78c006`, `PR #3032` `262b2161`):** Ships `fractalpus smartscript-compile` trace-to-hybrid-smartscript compiler (`#2119`), `fractalpus autopilot-verify` sovereign autopilot RPC/CLI health bridge & workspace parity verifier (`#2544`), `fractalpus wire-mesh` native Blood `#1396` market router & modality budget portal (`#2538`), and `fractalpus daemon-watchdog` native breakaway daemon launcher, 60s hook watchdog & disk-pressure reaper (`#2542`).
+- **Living Docs & Release Parity Sync (`cli=117`):** Regenerated all living documentation headers, badges, wheel URLs, and command tables for `v5.1.1` (`117` top-level CLI commands).
+
 ## [5.1.0] - 2026-12-27
 
 Minor release **Fractalpus v5.1.0 — "Downstream Velocity, Honest Holdout & Autonomous Fleet"**.

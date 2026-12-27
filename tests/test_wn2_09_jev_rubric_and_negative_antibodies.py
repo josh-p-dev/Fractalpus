@@ -753,7 +753,8 @@ def test_mine_compile_dedup_and_escalate_auto_revert(tmp_path: Path) -> None:
     )
     assert skipped >= 2
     assert all(isinstance(e, NegativeLedgerEntry) for e in entries)
-    assert len(entries) == 3
+    assert {e.receipt_id for e in entries} == {"rcpt-g1", "rcpt-n1", "rcpt-t1"}
+    assert all(e.entry_id != "t_clean" for e in entries)
     assert all("devuser" not in e.summary and "devuser" not in " ".join(e.error_patterns) for e in entries)
 
     antibodies = compile_antibodies(entries)
@@ -1083,3 +1084,112 @@ def test_astra_p0_p1_p2_antibody_regressions(tmp_path: Path) -> None:
     loaded_bad, skipped_bad = load_antibodies(bad_ab_path)
     assert loaded_bad == []
     assert skipped_bad == 1
+
+
+def test_rubric_antibodies_cli_drop_in_cell(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+    import fractalpus.commands as commands_registry
+
+    discovered = commands_registry.discover_commands()
+    assert "rubric-antibodies" in discovered
+    spec = discovered["rubric-antibodies"]
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    # 1. rubric-optimize subcommand
+    rubric_path = tmp_path / "rubric.json"
+    rubric_path.write_text(
+        json.dumps(
+            {
+                "rubric_id": "cli_test_rubric",
+                "version": "1.0",
+                "wire_type": "noul",
+                "instructions": "Please check whether it looks good and is not invalid.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    obs_path = tmp_path / "obs.jsonl"
+    obs_path.write_text(
+        json.dumps(
+            {
+                "obs_id": "o1",
+                "rubric_id": "cli_test_rubric",
+                "rubric_version": "1.0",
+                "wire_type": "noul",
+                "prediction": 0.8,
+                "outcome": 1,
+                "input_tokens": 120,
+                "latency_ms": 45.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    opt_args = parser.parse_args(
+        ["rubric-antibodies", "rubric-optimize", "--rubric", str(rubric_path), "--observations", str(obs_path), "--json"]
+    )
+    assert opt_args.func(opt_args) == 0
+    opt_out = json.loads(capsys.readouterr().out)
+    assert "promoted" in opt_out
+    assert opt_out["skipped_observations"] == 0
+
+    # 2. antibodies-compile & antibodies-check subcommands
+    neg_ledger = tmp_path / "neg.jsonl"
+    neg_ledger.write_text(
+        json.dumps(
+            {
+                "entry_id": "n-cli",
+                "receipt_id": "rcpt-cli",
+                "subsystem": "git",
+                "files": ["scripts/release.py"],
+                "commands": ["git push --force"],
+                "summary": "Force push blocked",
+                "status": "failed",
+                "auto_revert": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ab_out_path = tmp_path / "antibodies.jsonl"
+    comp_args = parser.parse_args(
+        [
+            "rubric-antibodies",
+            "antibodies-compile",
+            "--negative-ledger",
+            str(neg_ledger),
+            "--output",
+            str(ab_out_path),
+            "--json",
+        ]
+    )
+    assert comp_args.func(comp_args) == 0
+    comp_out = json.loads(capsys.readouterr().out)
+    assert comp_out["compiled_antibodies"] == 1
+
+    ctx_path = tmp_path / "ctx.json"
+    ctx_path.write_text(
+        json.dumps({"files": ["scripts/release.py"], "commands": ["git push --force"]}),
+        encoding="utf-8",
+    )
+    chk_args = parser.parse_args(
+        [
+            "rubric-antibodies",
+            "antibodies-check",
+            "--antibodies",
+            str(ab_out_path),
+            "--context",
+            str(ctx_path),
+            "--stage",
+            "pre_pr",
+            "--json",
+        ]
+    )
+    assert chk_args.func(chk_args) == 1
+    chk_out = json.loads(capsys.readouterr().out)
+    assert chk_out["action"] == "BLOCK"
+    assert chk_out["prevented_dead_end"] is True
+

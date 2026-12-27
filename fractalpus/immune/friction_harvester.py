@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +131,63 @@ class HarvestResult:
             "skipped_unverified": list(self.skipped_unverified),
             "skipped_immutable_rail": list(self.skipped_immutable_rail),
         }
+
+
+def _emit_friction_harvester_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.immune.friction_harvester"
+    consumer_id = "fractalpus.immune.challenger_synthesizer_consumer"
+    surface = "immune_harvest"
+    event = "immune.friction_harvester.harvest_completed"
+    activation_mechanism = f"{surface}:{event}"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=activation_mechanism,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _normalize_scope(raw: Any) -> tuple[str, ...]:
@@ -717,6 +775,31 @@ def harvest_verified_friction(
             _record_candidate(candidate, **common_kwargs)
 
     active_sorted = tuple(sorted(active_by_id.values(), key=lambda f: f.friction_id))
+    processed_count = (
+        len(active_sorted)
+        + len(skipped_superseded)
+        + len(skipped_negative)
+        + len(skipped_unverified)
+        + len(skipped_immutable)
+    )
+    effective = processed_count > 0
+    _emit_friction_harvester_decision_effect(
+        action="harvest_verified_friction",
+        before="raw_ops_signals",
+        after=f"active:{len(active_sorted)},skipped:{processed_count - len(active_sorted)}",
+        receipt_id=sha256_canonical_json(
+            {"active": [f.friction_id for f in active_sorted], "processed": processed_count}
+        )[:16],
+        effective=effective,
+        ops_dir=resolved_ops if (effective or resolved_ops.is_dir()) else None,
+        detail={
+            "active_count": len(active_sorted),
+            "skipped_superseded_count": len(skipped_superseded),
+            "skipped_negative_ledger_count": len(skipped_negative),
+            "skipped_unverified_count": len(skipped_unverified),
+            "skipped_immutable_rail_count": len(skipped_immutable),
+        },
+    )
     return HarvestResult(
         active_frictions=active_sorted,
         skipped_superseded=tuple(skipped_superseded),

@@ -1064,6 +1064,125 @@ def _run_shift_staleness_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]
     return None
 
 
+def _response_has_advisory(resp: Any) -> bool:
+    """Return True if resp carries non-empty advisory text."""
+    if not isinstance(resp, dict):
+        return False
+    for key in ("additionalContext", "systemMessage"):
+        val = resp.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    hso = resp.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        hac = hso.get("additionalContext")
+        if isinstance(hac, str) and hac.strip():
+            return True
+    return False
+
+
+def _merge_advisory_into_response(
+    resp: dict[str, Any],
+    adv_resp: dict[str, Any],
+    event: Any | None = None,
+) -> dict[str, Any]:
+    """Merge deduped advisory context/systemMessage from adv_resp into resp."""
+    if not isinstance(adv_resp, dict):
+        return resp
+
+    existing_ac = resp.get("additionalContext")
+    base_ac = existing_ac.rstrip() if isinstance(existing_ac, str) and existing_ac.strip() else ""
+    seen_ac_lines: set[str] = {ln.strip() for ln in base_ac.splitlines() if ln.strip()}
+    new_ac_lines: list[str] = []
+
+    raw_ac_sources: list[Any] = [adv_resp.get("additionalContext")]
+    adv_hso = adv_resp.get("hookSpecificOutput")
+    if isinstance(adv_hso, dict):
+        raw_ac_sources.append(adv_hso.get("additionalContext"))
+    for src in raw_ac_sources:
+        if isinstance(src, str) and src.strip():
+            for ln in src.splitlines():
+                stripped = ln.strip()
+                if stripped and stripped not in seen_ac_lines:
+                    seen_ac_lines.add(stripped)
+                    new_ac_lines.append(stripped)
+
+    if new_ac_lines:
+        addition = "\n".join(new_ac_lines)
+        merged_ac = (base_ac + "\n" + addition) if base_ac else addition
+        resp["additionalContext"] = merged_ac
+
+        env = _get_envelope()
+        harness = getattr(event, "harness", None) if event is not None else None
+        is_codex_or_claude = harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
+        existing_hso = resp.get("hookSpecificOutput")
+        if is_codex_or_claude or isinstance(existing_hso, dict):
+            hso = dict(existing_hso) if isinstance(existing_hso, dict) else {}
+            if "hookEventName" not in hso:
+                hso["hookEventName"] = env.EventType.PRE_TOOL_USE.value
+            existing_hac = hso.get("additionalContext")
+            if isinstance(existing_hac, str) and existing_hac.strip():
+                base_hac = existing_hac.rstrip()
+                seen_hac_lines: set[str] = {ln.strip() for ln in base_hac.splitlines() if ln.strip()}
+                hac_add = [ln for ln in new_ac_lines if ln not in seen_hac_lines]
+                if hac_add:
+                    hso["additionalContext"] = base_hac + "\n" + "\n".join(hac_add)
+            else:
+                hso["additionalContext"] = merged_ac
+            resp["hookSpecificOutput"] = hso
+
+    adv_sm = adv_resp.get("systemMessage")
+    if isinstance(adv_sm, str) and adv_sm.strip():
+        existing_sm = resp.get("systemMessage")
+        base_sm = existing_sm.rstrip() if isinstance(existing_sm, str) and existing_sm.strip() else ""
+        seen_sm_lines: set[str] = {ln.strip() for ln in base_sm.splitlines() if ln.strip()}
+        new_sm_lines: list[str] = []
+        for ln in adv_sm.splitlines():
+            stripped = ln.strip()
+            if stripped and stripped not in seen_sm_lines:
+                seen_sm_lines.add(stripped)
+                new_sm_lines.append(stripped)
+        if new_sm_lines:
+            sm_add = "\n".join(new_sm_lines)
+            resp["systemMessage"] = (base_sm + "\n" + sm_add) if base_sm else sm_add
+
+    return resp
+
+
+def _run_post_native_autonomic_guards(
+    payload: dict[str, Any],
+    event: Any,
+    *,
+    include_smartscript: bool = True,
+) -> dict[str, Any] | None:
+    """Run post-native autonomic anti-bypass guards (fail-safe on import/runtime errors)."""
+    merged_adv: dict[str, Any] | None = None
+    try:
+        auto_mod = _load_guard_cell("autonomic_organ_bypass_guard")
+        auto_res = auto_mod.evaluate_pre_tool_use(payload, event=event)
+        if _is_deny_response(auto_res):
+            return auto_res
+        if _response_has_advisory(auto_res):
+            merged_adv = _merge_advisory_into_response({}, auto_res, event=event)
+    except Exception as exc:
+        _log_stderr("autonomic_organ_bypass_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    if include_smartscript:
+        try:
+            ss_mod = _load_guard_cell("smartscript_adhoc_guard")
+            ss_res = ss_mod.evaluate_pre_tool_use(payload)
+            if _is_deny_response(ss_res):
+                return ss_res
+            if _response_has_advisory(ss_res):
+                if merged_adv is None:
+                    merged_adv = _merge_advisory_into_response({}, ss_res, event=event)
+                else:
+                    _merge_advisory_into_response(merged_adv, ss_res, event=event)
+        except Exception as exc:
+            _log_stderr("smartscript_adhoc_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    return merged_adv
+
+
 def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
@@ -1089,6 +1208,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     stale_deny = _run_shift_staleness_pre_tool_use(payload)
                     if stale_deny is not None:
                         return stale_deny
+                auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
+                if _is_deny_response(auto_res):
+                    return auto_res
+                if auto_res is not None:
+                    _merge_advisory_into_response(native_resp, auto_res, event=event)
                 if not _response_has_inbox_marker(native_resp):
                     urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
                     if urgent_inbox_ctx:
@@ -1130,6 +1254,17 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 harness=event.harness,
                 event_type=env.EventType.PRE_TOOL_USE,
             )
+
+    # 2.5 post-native autonomic anti-bypass guards (single-shot; smartscript skipped if topology guard ran)
+    auto_res = _run_post_native_autonomic_guards(
+        payload,
+        event,
+        include_smartscript=(tool_lower not in _TOPOLOGY_TOOLS),
+    )
+    if _is_deny_response(auto_res):
+        return auto_res
+    if auto_res is not None:
+        _collect_advisories(auto_res, additional_contexts, system_messages, extras)
 
     # 3. symbol_guard_hook (mode "pre")
     if tool_lower in _SYMBOL_GUARD_TOOLS:

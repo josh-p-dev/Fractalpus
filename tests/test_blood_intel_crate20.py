@@ -53,7 +53,7 @@ def test_triad_uses_native_redact_default_on_and_falls_back() -> None:
         assert "[REDACTED" in res2.final_output
 
 
-def test_counterfactual_perturbation_outcomes_act_escalate_hold(monkeypatch) -> None:
+def test_counterfactual_perturbation_outcomes_act_escalate_hold(monkeypatch, tmp_path: Path) -> None:
     """Counterfactual perturbation across act / escalate / hold via native_route_cascade."""
 
     def _fake_run(cmd, **_kwargs):
@@ -73,11 +73,11 @@ def test_counterfactual_perturbation_outcomes_act_escalate_hold(monkeypatch) -> 
             payload = {"ok": True, "outcome": "act", "target_layer": "blood_s0"}
         return _P(json.dumps(payload))
 
+    fake_bin = tmp_path / "fractalpus-native"
+    fake_bin.write_text("stub", encoding="utf-8")
     monkeypatch.delenv("FRACTALPUS_INTEL_DISABLE_NATIVE", raising=False)
-    with (
-        patch("fractalpus.intel.native_bridge._find_native_bin", return_value="fractalpus-native"),
-        patch("fractalpus.intel.native_bridge.subprocess.run", side_effect=_fake_run),
-    ):
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(fake_bin))
+    with patch("fractalpus.intel.native_bridge.subprocess.run", side_effect=_fake_run):
         r_act = native_route_cascade(deterministic=True, nouls="")
         r_esc = native_route_cascade(deterministic=False, nouls="novel_architecture")
         r_hold = native_route_cascade(deterministic=False, nouls="low_confidence", confidence_bps=5000)

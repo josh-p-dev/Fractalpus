@@ -42,6 +42,7 @@ from fractalpus.stack_profiler.adapters import (
     get_registered_adapters,
     register_stack_adapter,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "CANONICAL_STACK_ORDER",
@@ -273,6 +274,7 @@ def _run_cmd(
             errors="replace",
             shell=False,
             timeout=timeout_s,
+            **windows_silent_subprocess_kwargs(),
         )
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:

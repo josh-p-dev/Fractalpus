@@ -1003,7 +1003,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
     live_states = {
         "l0-new": "RUNNING",
         "l0-old": "IDLE",
-        "l1-old": "UNKNOWN",
+        "l1-old": "IDLE",
         "l2-running": "RUNNING",
         "l2-zombie": "IDLE",
         "l2-done": "IDLE",
@@ -1052,6 +1052,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
         repo_root=str(tmp_path),
         dry_run=False,
         stale_zombie_minutes=30.0,
+        shift_rotation_grace_seconds=0.0,
         include_workspace_sweep=True,
         org_bus_mod=fake_ob,
     )

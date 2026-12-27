@@ -235,6 +235,7 @@ def _fetch_recent_commit_lines(ws_root: Path) -> list[str] | None:
     """Run at most one bounded local `git log` call (zero network / zero `gh`)."""
     import subprocess
 
+    win32_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             ["git", "-C", str(ws_root), "log", "-n", str(_PULSE_LOG_LIMIT), "--format=%H%x1f%s%x1f%P"],
@@ -244,6 +245,7 @@ def _fetch_recent_commit_lines(ws_root: Path) -> list[str] | None:
             errors="replace",
             timeout=_PULSE_GIT_TIMEOUT_S,
             check=False,
+            creationflags=win32_no_window,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

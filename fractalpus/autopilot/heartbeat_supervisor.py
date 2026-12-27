@@ -27,7 +27,7 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     psutil = None
 
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
     {
@@ -155,6 +155,9 @@ def _is_parent_in_rotation_grace(
     return False
 
 
+_CONFIRMED_NON_RUNNING_STATES: frozenset[str] = frozenset({"IDLE", "ERROR", "ARCHIVED"})
+
+
 def _worktree_has_recent_edits(worktree_path: str | Path | None, *, now: float, grace_sec: float = 3600.0) -> bool:
     """Return True if a bound worktree has dirty edits or unpushed commits newer than grace_sec."""
     if not worktree_path:
@@ -165,10 +168,10 @@ def _worktree_has_recent_edits(worktree_path: str | Path | None, *, now: float, 
     try:
         st_proc = subprocess.run(
             ["git", "-C", str(wt), "status", "--porcelain"],
-            creationflags=_NO_WINDOW_FLAGS,
+            **windows_silent_subprocess_kwargs(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=15,
             check=False,
         )
         if st_proc.returncode == 0 and st_proc.stdout.strip():
@@ -188,21 +191,25 @@ def _worktree_has_recent_edits(worktree_path: str | Path | None, *, now: float, 
                     continue
             if newest is None or (now - newest) < grace_sec:
                 return True
+    except subprocess.TimeoutExpired:
+        return True
     except Exception:
         pass
     try:
         log_proc = subprocess.run(
-            ["git", "-C", str(wt), "log", "--branches", "--not", "--remotes", "--format=%ct", "-n", "1"],
-            creationflags=_NO_WINDOW_FLAGS,
+            ["git", "-C", str(wt), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"],
+            **windows_silent_subprocess_kwargs(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=15,
             check=False,
         )
         if log_proc.returncode == 0 and log_proc.stdout.strip():
             commit_ts = float(log_proc.stdout.strip().splitlines()[0])
             if (now - commit_ts) < grace_sec:
                 return True
+    except subprocess.TimeoutExpired:
+        return True
     except Exception:
         pass
     return False
@@ -392,9 +399,16 @@ def detect_transcript_cancellation(
     *,
     tail_bytes: int = 32768,
 ) -> dict[str, Any]:
-    """Read the tail of a lane's ``transcript.jsonl`` and detect cancellation or silent IDLE."""
+    """Read the tail of a lane's ``transcript.jsonl`` and detect current cancellation or silent IDLE.
+
+    Inspects non-empty lines from the tail backwards so historical cancellation
+    markers superseded by later conversation turns do NOT falsely report the
+    lane as currently canceled. Distinguishes terminal ``PLANNER_RESPONSE: CANCELED``
+    (``terminal_planner_canceled=True``) from ``Step was canceled``.
+    """
     result: dict[str, Any] = {
         "canceled": False,
+        "terminal_planner_canceled": False,
         "idle_silent": False,
         "reason": "none",
         "marker": None,
@@ -416,35 +430,50 @@ def detect_transcript_cancellation(
     except Exception:
         return result
 
-    for marker, reason in CANCELLATION_MARKERS:
-        if marker in text:
-            result["canceled"] = True
-            result["reason"] = reason
-            result["marker"] = marker
-            return result
+    non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not non_empty_lines:
+        return result
 
-    if "RUN_STATE_IDLE" in text:
+    def _is_idle_line(line: str) -> bool:
+        if "RUN_STATE_IDLE" in line:
+            return True
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except Exception:
+                return False
+            if isinstance(obj, dict):
+                for key in ("run_state", "status"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip().upper() in IDLE_STATE_VALUES:
+                        return True
+        return False
+
+    saw_trailing_idle = False
+    for line in reversed(non_empty_lines):
+        if "PLANNER_RESPONSE: CANCELED" in line:
+            result["canceled"] = True
+            result["terminal_planner_canceled"] = True
+            result["reason"] = "planner_response_canceled"
+            result["marker"] = "PLANNER_RESPONSE: CANCELED"
+            return result
+        if "Step was canceled" in line:
+            result["canceled"] = True
+            result["terminal_planner_canceled"] = False
+            result["reason"] = "step_was_canceled"
+            result["marker"] = "Step was canceled"
+            return result
+        if _is_idle_line(line):
+            saw_trailing_idle = True
+            continue
+        # Any normal turn/tool/output line supersedes earlier cancellation markers.
+        break
+
+    if saw_trailing_idle:
         result["idle_silent"] = True
         result["reason"] = "silent_idle"
         result["marker"] = "IDLE"
         return result
-
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped or not stripped.startswith("{"):
-            continue
-        try:
-            obj = json.loads(stripped)
-        except Exception:
-            continue
-        if isinstance(obj, dict):
-            for key in ("run_state", "status"):
-                val = obj.get(key)
-                if isinstance(val, str) and val.strip().upper() in IDLE_STATE_VALUES:
-                    result["idle_silent"] = True
-                    result["reason"] = "silent_idle"
-                    result["marker"] = "IDLE"
-                    return result
     return result
 
 
@@ -568,7 +597,7 @@ def _count_active_worktrees(repo_root: Path) -> int:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
-            creationflags=_NO_WINDOW_FLAGS,
+            **windows_silent_subprocess_kwargs(),
             capture_output=True,
             text=True,
             timeout=5,
@@ -789,17 +818,135 @@ class HeartbeatSupervisorDaemon:
             self.events_path = Path(self.events_path)
         if self.governor is None:
             self.governor = DynamicResourceGovernor(repo_root=self.repo_root, clock=self.clock)
+        custom_runner = self.subprocess_runner is not None
         if self.subprocess_runner is None:
             self.subprocess_runner = self._default_run_cmd
         if self.active_process_checker is None:
             self.active_process_checker = _has_active_worktree_subprocess
         if self.live_state_checker is None:
-            self.live_state_checker = _query_live_conv_state
+            self.live_state_checker = (
+                (lambda _cid: "") if custom_runner else _query_live_conv_state
+            )
+
+    def _collect_rescue_sniper_files(
+        self,
+        card: dict[str, Any],
+        worktree: str | Path | None,
+    ) -> list[str]:
+        """Collect 1..20 valid repo-relative POSIX paths for `launch-sniper --sniper-file`."""
+        candidates: list[str] = []
+        for key in ("sniper_files", "owned_globs"):
+            raw = card.get(key)
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str):
+                        candidates.append(item)
+        if not candidates and worktree:
+            wt = Path(str(worktree))
+            if wt.is_dir() and (wt / ".git").exists():
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(wt), "status", "--porcelain", "-z"],
+                        **windows_silent_subprocess_kwargs(),
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        entries = proc.stdout.split("\0")
+                        idx = 0
+                        while idx < len(entries):
+                            entry = entries[idx]
+                            idx += 1
+                            if len(entry) < 4:
+                                continue
+                            status_code = entry[:2]
+                            rel = entry[3:]
+                            if "R" in status_code or "C" in status_code:
+                                # In porcelain -z, rename/copy has an extra NUL-separated path
+                                if idx < len(entries):
+                                    idx += 1
+                            if rel:
+                                candidates.append(rel)
+                except Exception:
+                    pass
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_path in candidates:
+            norm = raw_path.strip().replace("\\", "/")
+            if not norm or norm.startswith("/") or ".." in Path(norm).parts:
+                continue
+            if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+                continue
+            # Strip trailing slash for directory entries
+            norm = norm.rstrip("/")
+            if not norm or norm.lower() in seen:
+                continue
+            seen.add(norm.lower())
+            cleaned.append(norm)
+            if len(cleaned) >= 20:
+                break
+        return cleaned or ["README.md"]
+
+    def _build_rescue_sniper_cmd(
+        self,
+        *,
+        cid: str,
+        card: dict[str, Any],
+        worktree: str | Path,
+        issue: Any,
+        age: float,
+    ) -> tuple[list[str], Path]:
+        """Build a parser-valid `fractalpus bus launch-sniper` command and persist its brief."""
+        safe_cid = _safe_inbox_cid(cid)
+        brief_path = self.repo_root / ".ops" / "autopilot" / "rescue_briefs" / f"rescue_{safe_cid}.md"
+        rescue_prompt = (
+            f"[HEARTBEAT-RESCUE] Take over stalled lane {cid} "
+            f"(silent {int(age)}s) in existing worktree {worktree}"
+            + (f" for issue #{issue}" if issue else "")
+            + ". Inspect git status/diff, finish remaining work, and close out.\n"
+        )
+        if not self.dry_run:
+            brief_path.parent.mkdir(parents=True, exist_ok=True)
+            brief_path.write_text(rescue_prompt, encoding="utf-8")
+
+        sniper_files = self._collect_rescue_sniper_files(card, worktree)
+        rescue_cmd = [
+            "fractalpus",
+            "bus",
+            "launch-sniper",
+            "--slot",
+            f"rescue-{safe_cid[:32]}",
+            "--title",
+            f"[HEARTBEAT-RESCUE] {cid}",
+            "--brief-file",
+            str(brief_path),
+            "--repo-root",
+            str(worktree),
+        ]
+        for sf in sniper_files:
+            rescue_cmd.extend(["--sniper-file", sf])
+        epic = str(card.get("epic") or card.get("epic_issue") or "").strip()
+        if issue:
+            if epic:
+                rescue_cmd.extend(["--epic", epic, "--issue", str(issue)])
+            else:
+                rescue_cmd.extend(["--standalone-issue", str(issue)])
+        else:
+            rescue_cmd.append("--no-gh-issue")
+        parent_cid_for_rescue = str(
+            card.get("parent_cid") or card.get("parent_conversation_id") or ""
+        ).strip()
+        if parent_cid_for_rescue:
+            rescue_cmd.extend(["--parent-cid", parent_cid_for_rescue])
+        return rescue_cmd, brief_path
 
     def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             cmd,
-            creationflags=_NO_WINDOW_FLAGS,
+            **windows_silent_subprocess_kwargs(),
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,
@@ -1711,7 +1858,17 @@ class HeartbeatSupervisorDaemon:
                     f"[HEARTBEAT-NUDGE] No transcript activity for {int(effective_silence)}s. "
                     "Please report progress or close out."
                 )
-                cmd = ["fractalpus", "bus", "send", "--to", cid, "--message", nudge_msg]
+                cmd = [
+                    "fractalpus",
+                    "bus",
+                    "send",
+                    "--to",
+                    cid,
+                    "--kind",
+                    "HEARTBEAT_ALERT",
+                    "--message",
+                    nudge_msg,
+                ]
                 rc = 0
                 if not self.dry_run:
                     try:
@@ -1719,8 +1876,17 @@ class HeartbeatSupervisorDaemon:
                         rc = proc.returncode
                     except subprocess.TimeoutExpired:
                         rc = 124
-                    lane_state["nudged_at"] = now
-                    lane_state["nudge_count"] = int(lane_state.get("nudge_count", 0)) + 1
+                    if rc == 0:
+                        lane_state["nudged_at"] = now
+                        lane_state["nudge_count"] = int(lane_state.get("nudge_count", 0)) + 1
+                        lane_state.pop("last_nudge_error_at", None)
+                        lane_state.pop("last_nudge_returncode", None)
+                    else:
+                        lane_state["nudge_failure_count"] = (
+                            int(lane_state.get("nudge_failure_count", 0)) + 1
+                        )
+                        lane_state["last_nudge_error_at"] = now
+                        lane_state["last_nudge_returncode"] = rc
                     self._record_merkle(
                         {
                             "action": "nudge",
@@ -1729,7 +1895,7 @@ class HeartbeatSupervisorDaemon:
                             "effective_silence_sec": round(effective_silence, 1),
                             "latest_child_done_ts": latest_child_done_ts_val,
                             "returncode": rc,
-                            "nudge_count": lane_state["nudge_count"],
+                            "nudge_count": int(lane_state.get("nudge_count", 0)),
                             "reason": signal["reason"],
                             "marker": signal["marker"],
                             "canceled": signal["canceled"],
@@ -1800,23 +1966,6 @@ class HeartbeatSupervisorDaemon:
                     actions.append(event)
                     continue
 
-                rescue_prompt = (
-                    f"[HEARTBEAT-RESCUE] Take over stalled lane {cid} "
-                    f"(silent {int(age)}s) in existing worktree {worktree or 'N/A'}"
-                    + (f" for issue #{issue}" if issue else "")
-                    + ". Inspect git status/diff, finish remaining work, and close out."
-                )
-                rescue_cmd = [
-                    "fractalpus",
-                    "bus",
-                    "launch-sniper",
-                    "--prompt",
-                    rescue_prompt,
-                ]
-                if worktree:
-                    rescue_cmd.extend(["--worktree", str(worktree)])
-                if issue:
-                    rescue_cmd.extend(["--issue", str(issue)])
                 retire_cmd = [
                     "fractalpus",
                     "bus",
@@ -1831,26 +1980,58 @@ class HeartbeatSupervisorDaemon:
                 rescue_skipped = False
                 retire_skipped = False
                 false_reap = False
-                confirmed_canceled_dead = bool(signal["canceled"]) and live_state != "RUNNING"
+                rescue_already_dispatched = bool(lane_state.get("rescue_dispatched_at"))
+                confirmed_canceled_dead = (
+                    bool(signal.get("terminal_planner_canceled"))
+                    and live_state in _CONFIRMED_NON_RUNNING_STATES
+                )
                 if not self.dry_run:
-                    if worktree:
+                    if rescue_already_dispatched:
+                        rescue_rc = 0
+                        rescue_skipped = True
+                    elif worktree:
+                        rescue_cmd, _brief_path = self._build_rescue_sniper_cmd(
+                            cid=cid,
+                            card=card,
+                            worktree=worktree,
+                            issue=issue,
+                            age=age,
+                        )
                         try:
                             rescue_rc = self.subprocess_runner(rescue_cmd).returncode
                         except subprocess.TimeoutExpired:
                             rescue_rc = 124
+                        if rescue_rc == 0:
+                            lane_state["rescue_dispatched_at"] = now
+                            lane_state.pop("last_rescue_error_at", None)
+                            lane_state.pop("last_rescue_returncode", None)
+                        else:
+                            lane_state["rescue_failure_count"] = (
+                                int(lane_state.get("rescue_failure_count", 0)) + 1
+                            )
+                            lane_state["last_rescue_error_at"] = now
+                            lane_state["last_rescue_returncode"] = rescue_rc
                     else:
                         # If worktree is null, do NOT invoke launch-sniper; escalate to parent.
                         rescue_rc = -1
                         rescue_skipped = True
 
-                    # KILLER-BUG GUARD: NEVER retire the lane if rescue_rc != 0
-                    # unless confirmed PLANNER_RESPONSE: CANCELED + live_state != RUNNING!
-                    if rescue_rc == 0 or confirmed_canceled_dead:
+                    # KILLER-BUG GUARD: NEVER retire the lane unless rescue succeeded
+                    # (this tick or a prior tick) OR terminal PLANNER_RESPONSE: CANCELED
+                    # is paired with positively confirmed non-running live_state!
+                    rescue_succeeded = rescue_already_dispatched or (
+                        not rescue_skipped and rescue_rc == 0
+                    )
+                    if rescue_succeeded or confirmed_canceled_dead:
                         try:
                             retire_rc = self.subprocess_runner(retire_cmd).returncode
                         except subprocess.TimeoutExpired:
                             retire_rc = 124
                         if retire_rc == 0:
+                            lane_state["retired_at"] = now
+                            lane_state["rescued_at"] = now
+                            lane_state.pop("last_retire_error_at", None)
+                            lane_state.pop("last_retire_returncode", None)
                             reap_audit_path = self.repo_root / ".ops" / "autopilot" / "reap_audit.jsonl"
                             _append_jsonl(
                                 reap_audit_path,
@@ -1867,6 +2048,12 @@ class HeartbeatSupervisorDaemon:
                                     "reason": signal["reason"],
                                 },
                             )
+                        else:
+                            lane_state["retire_failure_count"] = (
+                                int(lane_state.get("retire_failure_count", 0)) + 1
+                            )
+                            lane_state["last_retire_error_at"] = now
+                            lane_state["last_retire_returncode"] = retire_rc
                     else:
                         retire_rc = -1
                         retire_skipped = True
@@ -1881,7 +2068,6 @@ class HeartbeatSupervisorDaemon:
                             or _latest_done_sentinel_ts(current) > 0
                             or (done_ts > 0 and self.clock() - done_ts < self.nudge_sec)
                         )
-                    lane_state["rescued_at"] = now
                     self._record_merkle(
                         {
                             "action": "rescue_and_retire",
@@ -1995,6 +2181,8 @@ class HeartbeatSupervisorDaemon:
                                     "send",
                                     "--to",
                                     parent_cid,
+                                    "--kind",
+                                    "HEARTBEAT_ALERT",
                                     "--message",
                                     json.dumps(push_payload, sort_keys=True),
                                 ]

@@ -24,11 +24,15 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Sequence
+
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 TARGET_EXTENSIONS: frozenset[str] = frozenset({".blood", ".c", ".h"})
 
@@ -39,7 +43,7 @@ QUARANTINED_FFI_SEGMENTS: frozenset[str] = frozenset(
 
 # 1. Unsafe outside quarantined FFI
 _UNSAFE_USAGE_RE = re.compile(
-    r"\b(?:std\.Unsafe|unsafe\s*\{|@unsafe\b|extern\s+\"C\")"
+    r'(?:(?<!\w)@unsafe\b|\b(?:std\.Unsafe|unsafe\s*\{|extern\s+"C"))'
 )
 
 # 2. Silent unknown-verb fallthrough in CLI / hooks dispatchers
@@ -55,12 +59,13 @@ _DISPATCH_FILE_HINTS: tuple[str, ...] = (
 )
 _SILENT_FALLTHROUGH_RE = re.compile(
     r"(?:_\s*=>\s*(?:\{\s*)?(?:return\s+)?(?:0|Ok\s*\(\s*(?:0|\(\s*\))\s*\)|\(\s*\))(?:\s*;?\s*\})?"
-    r"|default\s*:\s*return\s+0\s*;)"
+    r"|default\s*:\s*(?:\{\s*)?return\s+0\s*;)",
+    re.DOTALL,
 )
 
 # 3. Machine-local paths or hardcoded secrets
 _WIN_DRIVE_LOCAL_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:[A-Za-z]:\\(?:Users|Fractalpus|Projects|Work|home)\\[^\s"'`]+|[A-Za-z]:/(?:Users|Fractalpus|Projects|Work|home)/[^\s"'`]+)"""
+    r"""(?<![A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|/)(?:Users|Fractalpus|Projects|Work|home)(?:\\{1,2}|/)[^\s"'`]+"""
 )
 _POSIX_HOME_LOCAL_RE = re.compile(
     r"""(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9_.-]+/[^\s"'`]+"""
@@ -74,7 +79,7 @@ _SECRET_LITERAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # 4. TDD_THEATER patterns
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?/|.*_test\.blood$|test_.*\.blood$|.*_test\.c$)")
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?/|.*_tests?\.blood$|test_.*\.blood$|.*_tests?\.c$)")
 _TAUTOLOGY_RE = re.compile(
     r"\b(?:assert\s*\(\s*true\s*\)"
     r"|assert\s*\(\s*1\s*==\s*1\s*\)"
@@ -87,8 +92,11 @@ _TEST_FN_DECL_RE = re.compile(
     r"^\s*(?:@test\b|(?:#\[test\])|(?:pub\s+)?fn\s+(test_[A-Za-z0-9_]*)\s*\()"
 )
 _ASSERT_CALL_RE = re.compile(
-    r"\b(?:assert|assert_eq|assert_ne|expect|check|verify|fail|panic)\b"
+    r"\b(?:assert(?:_[A-Za-z0-9_]+)?|expect(?:_[A-Za-z0-9_]+)?|fail|panic)\s*!?\s*\("
 )
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
 # 5. Windows backslash / relative traversal gap in path helpers
 _PATH_HELPER_FN_RE = re.compile(
@@ -140,24 +148,49 @@ def _is_comment_line(line: str) -> bool:
     return s.startswith("//") or s.startswith("/*") or s.startswith("*")
 
 
+def _strip_comments_preserve_lines(text: str) -> str:
+    """Replace `/* ... */` and `// ...` comments with spaces while preserving newlines."""
+    no_block = _BLOCK_COMMENT_RE.sub(
+        lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)),
+        text,
+    )
+    return _LINE_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), no_block)
+
+
+def _strip_comments_and_strings(text: str) -> str:
+    """Strip comments and string literals so comments/strings cannot fake assertion calls."""
+    no_comments = _strip_comments_preserve_lines(text)
+    return _STRING_LITERAL_RE.sub('""', no_comments)
+
+
 def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
     """Scan a single `.blood`/`.c`/`.h` file for the 5 deterministic defect classes."""
     findings: list[GateFinding] = []
+    seen_keys: set[tuple[str, str, int]] = set()
     lines = content.splitlines()
+    code_no_comments = _strip_comments_preserve_lines(content)
+    code_lines = code_no_comments.splitlines()
     ext = Path(rel_path).suffix.lower()
     is_ffi = _is_quarantined_ffi(rel_path)
     is_dispatch = _is_dispatch_file(rel_path)
     is_test = _is_test_file(rel_path)
 
-    # Check 1, 2, 3, 4a (line-level scans)
+    def _add(finding: GateFinding) -> None:
+        key = (finding.rule_id, finding.file, finding.line)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            findings.append(finding)
+
+    # Check 1, 3, 4a (line-level scans)
     for idx, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped or _is_comment_line(raw_line):
             continue
+        code_line = code_lines[idx - 1] if idx - 1 < len(code_lines) else raw_line
 
-        # 1. std.Unsafe / unsafe outside quarantined FFI crates
-        if ext == ".blood" and not is_ffi and _UNSAFE_USAGE_RE.search(raw_line):
-            findings.append(
+        # 1. std.Unsafe / @unsafe / unsafe outside quarantined FFI crates
+        if ext == ".blood" and not is_ffi and _UNSAFE_USAGE_RE.search(code_line):
+            _add(
                 GateFinding(
                     rule_id="unsafe_outside_ffi",
                     severity="error",
@@ -171,25 +204,9 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
             )
 
-        # 2. Silent unknown-verb fallthrough in CLI / hooks dispatchers
-        if is_dispatch and not is_test and _SILENT_FALLTHROUGH_RE.search(raw_line):
-            findings.append(
-                GateFinding(
-                    rule_id="silent_unknown_verb_fallthrough",
-                    severity="error",
-                    file=rel_path,
-                    line=idx,
-                    message="Silent unknown-verb/wildcard fallthrough returning success (0 / Ok)",
-                    remediation=(
-                        "Fail closed on unknown verbs/subcommands by returning a non-zero "
-                        "exit code or explicit Err(...) diagnostic."
-                    ),
-                )
-            )
-
         # 3. Machine-local paths or hardcoded secrets
         if _WIN_DRIVE_LOCAL_RE.search(raw_line) or _POSIX_HOME_LOCAL_RE.search(raw_line):
-            findings.append(
+            _add(
                 GateFinding(
                     rule_id="machine_local_path_or_secret",
                     severity="error",
@@ -204,7 +221,7 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
             )
         for secret_kind, secret_re in _SECRET_LITERAL_PATTERNS:
             if secret_re.search(raw_line):
-                findings.append(
+                _add(
                     GateFinding(
                         rule_id="machine_local_path_or_secret",
                         severity="error",
@@ -216,8 +233,8 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
 
         # 4a. Tautological assertions in test files
-        if is_test and _TAUTOLOGY_RE.search(raw_line):
-            findings.append(
+        if is_test and _TAUTOLOGY_RE.search(code_line):
+            _add(
                 GateFinding(
                     rule_id="tdd_theater",
                     severity="error",
@@ -231,7 +248,25 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
             )
 
-    # 4b. Empty test functions (no assertions inside test body)
+    # 2. Silent unknown-verb fallthrough in CLI / hooks dispatchers (single & multiline)
+    if is_dispatch and not is_test:
+        for match in _SILENT_FALLTHROUGH_RE.finditer(code_no_comments):
+            line_num = code_no_comments.count("\n", 0, match.start()) + 1
+            _add(
+                GateFinding(
+                    rule_id="silent_unknown_verb_fallthrough",
+                    severity="error",
+                    file=rel_path,
+                    line=line_num,
+                    message="Silent unknown-verb/wildcard fallthrough returning success (0 / Ok)",
+                    remediation=(
+                        "Fail closed on unknown verbs/subcommands by returning a non-zero "
+                        "exit code or explicit Err(...) diagnostic."
+                    ),
+                )
+            )
+
+    # 4b. Empty test functions (no real assertion calls inside test body)
     if is_test:
         i = 0
         while i < len(lines):
@@ -251,15 +286,16 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 while j < len(lines):
                     cur = lines[j]
                     body_lines.append(cur)
-                    brace_depth += cur.count("{") - cur.count("}")
-                    if "{" in cur:
+                    cur_code = _strip_comments_and_strings(cur)
+                    brace_depth += cur_code.count("{") - cur_code.count("}")
+                    if "{" in cur_code:
                         saw_open = True
                     if saw_open and brace_depth <= 0:
                         break
                     j += 1
-                body_text = "\n".join(body_lines)
-                if saw_open and not _ASSERT_CALL_RE.search(body_text):
-                    findings.append(
+                body_code = _strip_comments_and_strings("\n".join(body_lines))
+                if saw_open and not _ASSERT_CALL_RE.search(body_code):
+                    _add(
                         GateFinding(
                             rule_id="tdd_theater",
                             severity="error",
@@ -294,7 +330,7 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                         break
                 fn_text = "\n".join(fn_lines)
                 if _POSIX_TRAVERSAL_CHECK_RE.search(fn_text) and not _WIN_SEP_HANDLING_RE.search(fn_text):
-                    findings.append(
+                    _add(
                         GateFinding(
                             rule_id="windows_path_traversal_gap",
                             severity="error",
@@ -311,14 +347,52 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
     return findings
 
 
-def _discover_changed_files(repo_root: Path, base_ref: str) -> list[str]:
-    """Return sorted changed `.blood`/`.c`/`.h` paths relative to `repo_root`."""
+def _discover_changed_files(repo_root: Path, base_ref: str) -> tuple[list[str], list[GateFinding]]:
+    """Return `(changed_files, discovery_errors)` using fail-closed NUL-delimited Git commands."""
+    errors: list[GateFinding] = []
+    # Verify base_ref resolves to a commit before diffing (fail closed on bad base refs).
+    try:
+        verify_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except Exception as exc:
+        errors.append(
+            GateFinding(
+                rule_id="git_discovery_error",
+                severity="error",
+                file=str(repo_root),
+                line=1,
+                message=f"Failed to verify git base ref '{base_ref}': {exc}",
+                remediation="Run inside a valid git repository with a resolvable --base ref.",
+            )
+        )
+        return [], errors
+
+    if verify_proc.returncode != 0:
+        detail = (verify_proc.stderr or verify_proc.stdout or f"exit {verify_proc.returncode}").strip()
+        errors.append(
+            GateFinding(
+                rule_id="git_discovery_error",
+                severity="error",
+                file=str(repo_root),
+                line=1,
+                message=f"Git base ref '{base_ref}' could not be resolved: {detail}",
+                remediation="Fetch or pass a valid git ref via `--base <ref>`.",
+            )
+        )
+        return [], errors
+
     changed: set[str] = set()
     git_cmds = (
-        ["git", "-C", str(repo_root), "diff", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "-C", str(repo_root), "diff", "--cached", "--name-only"],
-        ["git", "-C", str(repo_root), "diff", "--name-only"],
-        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
+        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=d", "-z", f"{base_ref}...HEAD"],
+        ["git", "-C", str(repo_root), "diff", "--cached", "--name-only", "--diff-filter=d", "-z"],
+        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=d", "-z"],
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard", "-z"],
     )
     for cmd in git_cmds:
         try:
@@ -328,16 +402,42 @@ def _discover_changed_files(repo_root: Path, base_ref: str) -> list[str]:
                 text=True,
                 timeout=5,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
-            if proc.returncode == 0 and proc.stdout:
-                for line in proc.stdout.splitlines():
-                    rel = line.strip().replace("\\", "/")
-                    if rel and Path(rel).suffix.lower() in TARGET_EXTENSIONS:
-                        if (repo_root / rel).is_file():
-                            changed.add(rel)
-        except Exception:
-            continue
-    return sorted(changed)
+        except Exception as exc:
+            errors.append(
+                GateFinding(
+                    rule_id="git_discovery_error",
+                    severity="error",
+                    file=str(repo_root),
+                    line=1,
+                    message=f"Git discovery command failed ({' '.join(cmd[:5])}): {exc}",
+                    remediation="Ensure git is available and the repository is healthy.",
+                )
+            )
+            return [], errors
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            errors.append(
+                GateFinding(
+                    rule_id="git_discovery_error",
+                    severity="error",
+                    file=str(repo_root),
+                    line=1,
+                    message=f"Git discovery command returned {proc.returncode}: {detail}",
+                    remediation="Fix git repository state or base ref before opening a PR.",
+                )
+            )
+            return [], errors
+
+        if proc.stdout:
+            for raw_entry in proc.stdout.split("\0"):
+                rel = raw_entry.strip().replace("\\", "/")
+                if rel and Path(rel).suffix.lower() in TARGET_EXTENSIONS:
+                    changed.add(rel)
+
+    return sorted(changed), errors
 
 
 def _run_optional_blood_lint(
@@ -345,8 +445,9 @@ def _run_optional_blood_lint(
     blood_files: Sequence[str],
     *,
     require_blood_lint: bool = False,
+    blood_db: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[GateFinding]]:
-    """Run `blood lint` / `blood check` when `blood` CLI is available on PATH."""
+    """Run `blood lint --db <iso>` when `blood` CLI is available on PATH."""
     if not blood_files:
         return {"status": "skipped", "reason": "no_blood_files"}, []
 
@@ -389,47 +490,61 @@ def _run_optional_blood_lint(
             targets.append(str(p))
 
     ran_cmds: list[list[str]] = []
-    for target in targets:
-        cmd = [blood_bin, "lint", target]
-        ran_cmds.append(cmd)
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except Exception as exc:
-            findings.append(
-                GateFinding(
-                    rule_id="blood_lint_warning",
-                    severity="error",
-                    file=target,
-                    line=1,
-                    message=f"`blood lint` failed to execute: {exc}",
-                    remediation="Run `blood lint` locally and resolve diagnostics before opening a PR.",
+    temp_db_ctx: tempfile.TemporaryDirectory[str] | None = None
+    if blood_db is not None and str(blood_db).strip():
+        db_path = Path(str(blood_db)).expanduser().resolve()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        temp_db_ctx = tempfile.TemporaryDirectory(prefix="blood_pre_pr_db_")
+        db_path = Path(temp_db_ctx.name) / "isolated.db"
+
+    try:
+        for target in targets:
+            cmd = [blood_bin, "lint", "--db", str(db_path), target]
+            ran_cmds.append(cmd)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=_WIN32_NO_WINDOW,
                 )
-            )
-            continue
-        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-        if proc.returncode != 0 or re.search(r"\b(?:warning|error)\b", combined, re.IGNORECASE):
-            first_line = combined.splitlines()[0][:200] if combined else f"exit code {proc.returncode}"
-            findings.append(
-                GateFinding(
-                    rule_id="blood_lint_warning",
-                    severity="error",
-                    file=target,
-                    line=1,
-                    message=f"`blood lint` reported diagnostic: {first_line}",
-                    remediation="Run `blood lint` and fix all warnings/errors before `gh pr create`.",
+            except Exception as exc:
+                findings.append(
+                    GateFinding(
+                        rule_id="blood_lint_warning",
+                        severity="error",
+                        file=target,
+                        line=1,
+                        message=f"`blood lint` failed to execute: {exc}",
+                        remediation="Run `blood lint --db <iso>` locally and resolve diagnostics before opening a PR.",
+                    )
                 )
-            )
+                continue
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+            if proc.returncode != 0 or re.search(r"\b(?:warning|error)\b", combined, re.IGNORECASE):
+                first_line = combined.splitlines()[0][:200] if combined else f"exit code {proc.returncode}"
+                findings.append(
+                    GateFinding(
+                        rule_id="blood_lint_warning",
+                        severity="error",
+                        file=target,
+                        line=1,
+                        message=f"`blood lint` reported diagnostic: {first_line}",
+                        remediation="Run `blood lint --db <iso>` and fix all warnings/errors before `gh pr create`.",
+                    )
+                )
+    finally:
+        if temp_db_ctx is not None:
+            temp_db_ctx.cleanup()
 
     return {
         "status": "failed" if findings else "passed",
         "binary": blood_bin,
+        "blood_db": str(db_path),
         "commands": ran_cmds,
     }, findings
 
@@ -441,9 +556,11 @@ def run_blood_pre_pr_gate(
     files: Sequence[str] | None = None,
     run_blood_lint: bool = True,
     require_blood_lint: bool = False,
+    blood_db: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run the Shift-Left Blood Adversarial Pre-PR Gate and return a structured report."""
     root = Path(repo_root).resolve()
+    all_findings: list[GateFinding] = []
     if files is not None:
         target_files = sorted(
             {
@@ -453,18 +570,38 @@ def run_blood_pre_pr_gate(
             }
         )
     else:
-        target_files = _discover_changed_files(root, base_ref)
+        target_files, discovery_errors = _discover_changed_files(root, base_ref)
+        all_findings.extend(discovery_errors)
 
-    all_findings: list[GateFinding] = []
     for rel in target_files:
         fpath = Path(rel)
         if not fpath.is_absolute():
             fpath = root / rel
         if not fpath.is_file():
+            all_findings.append(
+                GateFinding(
+                    rule_id="unreadable_input",
+                    severity="error",
+                    file=rel,
+                    line=1,
+                    message=f"Target file does not exist or is not a regular file: {fpath}",
+                    remediation="Ensure all target files exist and are readable before opening a PR.",
+                )
+            )
             continue
         try:
             text = fpath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            all_findings.append(
+                GateFinding(
+                    rule_id="unreadable_input",
+                    severity="error",
+                    file=rel,
+                    line=1,
+                    message=f"Failed to read target file: {exc}",
+                    remediation="Fix file permissions/encoding so the gate can inspect the file.",
+                )
+            )
             continue
         all_findings.extend(_scan_file_content(rel, text))
 
@@ -474,6 +611,7 @@ def run_blood_pre_pr_gate(
             root,
             blood_files,
             require_blood_lint=require_blood_lint,
+            blood_db=blood_db,
         )
         all_findings.extend(lint_findings)
     else:
@@ -514,6 +652,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit file paths to scan instead of git diff discovery",
     )
     parser.add_argument(
+        "--blood-db",
+        default=None,
+        help="Isolated Blood database path for `blood lint --db <path>` (defaults to temp isolated DB)",
+    )
+    parser.add_argument(
         "--no-blood-lint",
         action="store_true",
         help="Skip optional `blood lint` subprocess check",
@@ -536,6 +679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         files=args.files,
         run_blood_lint=not args.no_blood_lint,
         require_blood_lint=args.require_blood_lint,
+        blood_db=args.blood_db,
     )
 
     if args.json:

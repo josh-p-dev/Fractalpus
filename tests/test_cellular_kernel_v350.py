@@ -409,7 +409,11 @@ def test_reap_orphans_dry_run_protects_l0_l1_and_active_parents(tmp_path: Path) 
     for card in cards:
         (shifts_dir / f"{card['conversation_id']}.json").write_text(json.dumps(card), encoding="utf-8")
 
-    result = reap_orphans.sweep_orphans(shifts_dir=str(shifts_dir), dry_run=True, org_bus_mod=types.ModuleType("org_bus"))
+    result = reap_orphans.sweep_orphans(
+        shifts_dir=str(shifts_dir),
+        dry_run=True,
+        org_bus_mod=types.SimpleNamespace(get_conv_state=lambda _cid: "IDLE"),
+    )
     assert result["ok"] is True
     assert result["dry_run"] is True
     assert result["reaped"] == []

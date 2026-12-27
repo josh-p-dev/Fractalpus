@@ -11,7 +11,28 @@ import sys
 import tempfile
 from typing import Any
 
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:
+    def windows_silent_subprocess_kwargs(
+        creationflags: int = 0,
+        *,
+        platform: str | None = None,
+    ) -> dict[str, Any]:
+        target_platform = platform if platform is not None else sys.platform
+        if target_platform == "win32":
+            detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            new_console = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+            no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            flags = (int(creationflags) & ~(detached | new_console)) | no_window
+            kwargs: dict[str, Any] = {"creationflags": flags}
+            if hasattr(subprocess, "STARTUPINFO"):
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+                si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+                kwargs["startupinfo"] = si
+            return kwargs
+        return {"creationflags": int(creationflags)} if creationflags else {}
 
 
 def _handles_import_error(handler: ast.ExceptHandler) -> bool:
@@ -62,7 +83,7 @@ def _probe(name: str, expected: str, argv: list[str], payload: dict[str, Any],
     try:
         proc = subprocess.run(
             argv, cwd=workspace, env=env, input=json.dumps(payload).encode(),
-            creationflags=_NO_WINDOW_FLAGS,
+            **windows_silent_subprocess_kwargs(),
             capture_output=True, timeout=5, check=False,
         )
         result["exit_code"] = proc.returncode

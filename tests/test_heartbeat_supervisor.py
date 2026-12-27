@@ -302,7 +302,15 @@ def test_genuinely_stalled_leaf_is_nudged_then_rescued_retired_and_escalated(tmp
     r1 = daemon.run_once()
     assert len(r1["actions"]) == 1
     assert r1["actions"][0]["action"] == "nudge"
-    assert invoked[0][:5] == ["fractalpus", "bus", "send", "--cid", "leaf-stalled-1"]
+    assert invoked[0][:7] == [
+        "fractalpus",
+        "bus",
+        "send",
+        "--to",
+        "leaf-stalled-1",
+        "--kind",
+        "HEARTBEAT_ALERT",
+    ]
     assert pushes == []
 
     # Pass 2: advance 120s (total 260s >= 240s) -> rescue + retire + parent push escalation

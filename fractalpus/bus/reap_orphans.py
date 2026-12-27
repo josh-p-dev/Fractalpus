@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
@@ -500,9 +501,10 @@ def _worktree_has_recent_unpushed_work(
     try:
         status_proc = subprocess.run(
             ["git", "-C", str(wt_path), "status", "--porcelain"],
+            **windows_silent_subprocess_kwargs(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=15,
             check=False,
         )
         if status_proc.returncode == 0 and status_proc.stdout.strip():
@@ -523,29 +525,29 @@ def _worktree_has_recent_unpushed_work(
                     continue
             if newest_mtime is None or (now_ts - newest_mtime) < cutoff_sec:
                 return True
+    except subprocess.TimeoutExpired:
+        return True
     except Exception:
         pass
 
-    # 2. Check recent unpushed commits on HEAD.
-    for log_args in (
-        ["git", "-C", str(wt_path), "log", "--branches", "--not", "--remotes", "--format=%ct", "-n", "1"],
-        ["git", "-C", str(wt_path), "log", "origin/main..HEAD", "--format=%ct", "-n", "1"],
-    ):
-        try:
-            log_proc = subprocess.run(
-                log_args,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if log_proc.returncode == 0 and log_proc.stdout.strip():
-                commit_ts = float(log_proc.stdout.strip().splitlines()[0])
-                if (now_ts - commit_ts) < cutoff_sec:
-                    return True
-                break
-        except Exception:
-            continue
+    # 2. Check recent unpushed commits strictly on HEAD (not unrelated branches or pushed commits).
+    try:
+        log_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"],
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            commit_ts = float(log_proc.stdout.strip().splitlines()[0])
+            if (now_ts - commit_ts) < cutoff_sec:
+                return True
+    except subprocess.TimeoutExpired:
+        return True
+    except Exception:
+        pass
 
     return False
 
@@ -813,16 +815,65 @@ def sweep_orphans(
                 break
 
     superseded_l0_cids: set[str] = set()
+    newly_superseded_cids: set[str] = set()
     if latest_active_l0_cid and len(l0_entries) > 1:
-        for ts, cid, _ in l0_entries:
+        for ts, cid, card in l0_entries:
             if cid == latest_active_l0_cid or cid in running_l0_cids:
+                continue
+            # Apply coordinator protection BEFORE marking superseded or retired.
+            if _is_protected_coordinator_or_cos(card):
                 continue
             l_state = live_states.get(cid, "")
             if l_state in _NON_RUNNING_CONFIRMED_STATES and (
                 cid not in running_l0_cids and (bool(running_l0_cids) or ts < latest_active_l0_ts)
             ):
                 superseded_l0_cids.add(cid)
+                if cid not in retired_cids:
+                    newly_superseded_cids.add(cid)
                 retired_cids.add(cid)
+
+    # Pre-pass: deterministically compute superseded L1 shifts BEFORE evaluating
+    # L2/L3 children so outcomes never depend on card iteration order and newly
+    # superseded parents start their rotation grace at selection time (now_ts).
+    superseded_l1_cids: set[str] = set()
+    grace_sec = max(0.0, float(shift_rotation_grace_seconds))
+    for card in cards:
+        cid = _card_cid(card)
+        if not cid or bool(card.get("archived")):
+            continue
+        if _card_level(card) != "L1":
+            continue
+        live_state = live_states.get(cid, "")
+        if live_state not in _NON_RUNNING_CONFIRMED_STATES or not latest_active_l0_cid:
+            continue
+        if _is_protected_coordinator_or_cos(card):
+            continue
+        parent_cid = _card_parent_cid(card)
+        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
+        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
+        parent_in_grace = (
+            (parent_newly_superseded and grace_sec > 0.0)
+            or _is_parent_in_rotation_grace(
+                parent_card,
+                now_ts=now_ts,
+                grace_seconds=shift_rotation_grace_seconds,
+            )
+        )
+        if parent_in_grace:
+            continue
+        card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
+        parent_is_superseded = bool(parent_cid and parent_cid in retired_cids)
+        older_than_running_l0 = bool(
+            running_l0_cids
+            and parent_cid
+            and parent_cid not in running_l0_cids
+            and card_ts < latest_active_l0_ts
+        )
+        if parent_is_superseded or older_than_running_l0:
+            superseded_l1_cids.add(cid)
+            if cid not in retired_cids:
+                newly_superseded_cids.add(cid)
+            retired_cids.add(cid)
 
     candidates: list[dict[str, Any]] = []
     seen_candidates: set[str] = set()
@@ -846,8 +897,9 @@ def sweep_orphans(
                 skipped_running.append(cid)
             continue
 
-        # HARD INVARIANT: NEVER auto-reap indeterminate RPC run_state ("UNKNOWN" / ERR).
-        if live_state == "UNKNOWN" or live_state.startswith("ERR("):
+        # HARD INVARIANT: Require positively confirmed non-running live run_state
+        # before any candidate selection (blocks missing state, UNKNOWN, and ERR).
+        if live_state not in _NON_RUNNING_CONFIRMED_STATES:
             if cid not in skipped_unknown:
                 skipped_unknown.append(cid)
             continue
@@ -855,47 +907,40 @@ def sweep_orphans(
         level = _card_level(card)
         parent_cid = _card_parent_cid(card)
         parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
-        parent_in_rotation_grace = _is_parent_in_rotation_grace(
-            parent_card,
-            now_ts=now_ts,
-            grace_seconds=shift_rotation_grace_seconds,
+        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
+        parent_in_rotation_grace = (
+            (parent_newly_superseded and grace_sec > 0.0)
+            or _is_parent_in_rotation_grace(
+                parent_card,
+                now_ts=now_ts,
+                grace_seconds=shift_rotation_grace_seconds,
+            )
         )
 
         if level in _PROTECTED_LEVELS:
-            if level == "L0" and cid in superseded_l0_cids:
-                seen_candidates.add(cid)
-                candidates.append(
-                    {
-                        "conversation_id": cid,
-                        "slot": str(card.get("slot") or ""),
-                        "level": level,
-                        "parent_conversation_id": parent_cid,
-                        "run_state": live_state,
-                        "category": "superseded_shift",
-                        "reason": "superseded_l0_shift",
-                    }
-                )
+            if level == "L0":
+                if cid in superseded_l0_cids and not _is_protected_coordinator_or_cos(card):
+                    seen_candidates.add(cid)
+                    candidates.append(
+                        {
+                            "conversation_id": cid,
+                            "slot": str(card.get("slot") or ""),
+                            "level": level,
+                            "parent_conversation_id": parent_cid,
+                            "run_state": live_state,
+                            "category": "superseded_shift",
+                            "reason": "superseded_l0_shift",
+                        }
+                    )
+                    continue
+                skipped_protected += 1
                 continue
-            if level == "L1" and live_state in _NON_RUNNING_CONFIRMED_STATES and latest_active_l0_cid:
+            if level == "L1":
                 if _is_protected_coordinator_or_cos(card):
                     skipped_protected += 1
                     continue
-                if parent_in_rotation_grace:
-                    if cid not in skipped_rotation_grace:
-                        skipped_rotation_grace.append(cid)
-                    skipped_protected += 1
-                    continue
-                card_ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
-                parent_is_superseded = bool(parent_cid and parent_cid in retired_cids)
-                older_than_running_l0 = bool(
-                    running_l0_cids
-                    and parent_cid
-                    and parent_cid not in running_l0_cids
-                    and card_ts < latest_active_l0_ts
-                )
-                if parent_is_superseded or older_than_running_l0:
+                if cid in superseded_l1_cids:
                     seen_candidates.add(cid)
-                    retired_cids.add(cid)
                     candidates.append(
                         {
                             "conversation_id": cid,
@@ -908,6 +953,11 @@ def sweep_orphans(
                         }
                     )
                     continue
+                if parent_in_rotation_grace and parent_cid and parent_cid in retired_cids:
+                    if cid not in skipped_rotation_grace:
+                        skipped_rotation_grace.append(cid)
+                skipped_protected += 1
+                continue
             skipped_protected += 1
             continue
 

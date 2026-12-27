@@ -211,6 +211,10 @@ def test_orphan_reaper_integration_preserves_l0_l1(tmp_path: Path, monkeypatch: 
 
     class _FakeOrgBus:
         @staticmethod
+        def get_conv_state(_cid: str) -> str:
+            return "IDLE"
+
+        @staticmethod
         def _apply_conversation_pin(cid: str, *, pinned: bool, archived: bool) -> None:
             pinned_calls.append((cid, pinned, archived))
 

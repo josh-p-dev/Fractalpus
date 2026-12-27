@@ -1,20 +1,27 @@
 """Behavioral + temp-worktree regression tests for RSI tightening fixes:
 1. Autopilot `reap_orphans` & `heartbeat_supervisor` premature-reaping safety:
-   - Shift-rotation grace window (>= 900s / 15 min) via `successor_cid` or recent `retired_utc`
-   - `UNKNOWN` / `ERR(...)` run_state fail-safe (never auto-reap)
-   - `zombie_stale_idle` >= 120 min default, `@cos-*` / pinned coordinator protection,
-     and dirty/unpushed worktree (< 60 min) preservation
-   - `heartbeat_supervisor` timeout resilience on `fractalpus bus retire`
-2. `hooks/guards/pr_verify_gate.py` cross-worktree HEAD resolution:
-   - `cd` / `Set-Location` / `git -C` / `--head <branch>` / hook `cwd`
-   - End-to-end verification against real linked git worktrees
+   - Real CLI parser validation of generated `bus send`, `launch-sniper`, and `retire` commands
+   - Two-tick failure recovery (failed nudge, failed rescue, timed-out retire)
+   - Terminal planner cancellation + confirmed non-running live state gate
+   - Pinned L0/L1 protection before supersession, fail-closed missing live state,
+     same-sweep rotation grace (iteration-order independent), and accurate
+     `HEAD --not --remotes` unpushed-work detection
+2. `hooks/guards/pr_verify_gate.py` cross-worktree & explicit `--head` verification:
+   - Tracks ONLY preceding shell directory changes (`cd`/`Set-Location`/`Push-Location`/`popd`),
+     NOT `git -C` or trailing `cd`
+   - Explicit `--head` takes precedence over `cd`, resolves unlinked local branches,
+     and fails closed on unverifiable refs
+   - Automatic Shift-Left Blood adversarial enforcement before `gh pr create`
 3. `scripts/blood_pre_pr_gate.py` Shift-Left Blood Adversarial Pre-PR Gate:
-   - Catches all 5 deterministic defect classes with exact `file:line` hints
-   - Passes clean Blood crates and quarantined `sys_ffi` crates
+   - Individual finding assertions for all defect classes (`@unsafe`, escaped Windows paths,
+     multiline C `default: return 0;`, `*_tests.blood`, comment-only assertions)
+   - Fail-closed invalid `--base` and unreadable inputs with NUL-delimited Git discovery
+   - Isolated `--db` passed to every `blood lint` invocation
 """
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -29,8 +36,12 @@ from fractalpus.autopilot.heartbeat_supervisor import (
     ACTIVE_SUBPROCESS_NAMES,
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
+    detect_transcript_cancellation,
 )
 from fractalpus.bus import reap_orphans
+from fractalpus.bus.launch import register_launch_commands
+from fractalpus.bus.send import register_subcommands as register_send_subcommands
+from fractalpus.comms.envelope import CommsEnvelopeV1
 
 
 def _iso_offset(*, seconds: int = 0, minutes: int = 0, hours: int = 0) -> str:
@@ -55,6 +66,22 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
     assert proc.returncode == 0, f"git {args} failed in {cwd}: {proc.stderr}"
     return proc
+
+
+def _set_git_index_mtime(repo_or_wt: Path, epoch: float) -> None:
+    """Explicitly set `.git/index` mtime for both regular repos and linked worktrees."""
+    git_entry = repo_or_wt / ".git"
+    if git_entry.is_dir():
+        idx = git_entry / "index"
+    else:
+        raw = git_entry.read_text(encoding="utf-8").strip()
+        assert raw.lower().startswith("gitdir:")
+        gd = Path(raw.split(":", 1)[1].strip())
+        if not gd.is_absolute():
+            gd = (repo_or_wt / gd).resolve()
+        idx = gd / "index"
+    if idx.is_file():
+        os.utime(idx, (epoch, epoch))
 
 
 def _init_temp_git_repo_with_worktree(
@@ -100,8 +127,21 @@ def _load_pr_verify_gate() -> tuple[Any, Any]:
     return guards_mod, pr_gate_mod
 
 
+def _build_real_bus_parser() -> argparse.ArgumentParser:
+    """Construct the real `fractalpus bus` subcommand parser for send & launch-sniper."""
+    parser = argparse.ArgumentParser(prog="fractalpus bus", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+    register_send_subcommands(sub)
+    register_launch_commands(sub)
+    p_retire = sub.add_parser("retire", allow_abbrev=False)
+    p_retire.add_argument("--cid", required=True)
+    p_retire.add_argument("--no-recursive", action="store_true")
+    p_retire.add_argument("--archive", action="store_true")
+    return parser
+
+
 # ---------------------------------------------------------------------------
-# 1. Autopilot reap_orphans + heartbeat_supervisor safety invariants
+# 1. Autopilot reap_orphans safety invariants (P1 #5, #6, #7 + P2 #12)
 # ---------------------------------------------------------------------------
 
 
@@ -111,7 +151,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
     shifts_dir = tmp_path / ".ops" / "shifts"
     shifts_dir.mkdir(parents=True)
 
-    # Case A: Parent retired 4 seconds ago (within 900s grace) with successor_cid
     _write_json(
         shifts_dir / "l0-s32.json",
         {
@@ -124,7 +163,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
             "launch_utc": _iso_offset(hours=-2),
         },
     )
-    # Case B: Parent retired 30 seconds ago WITHOUT successor_cid yet (still < 900s)
     _write_json(
         shifts_dir / "l0-recent-no-succ.json",
         {
@@ -136,7 +174,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
             "launch_utc": _iso_offset(hours=-2),
         },
     )
-    # Case C: Parent retired 2 hours ago WITHOUT successor_cid (> 900s grace expired)
     _write_json(
         shifts_dir / "l0-ancient.json",
         {
@@ -148,7 +185,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
             "launch_utc": _iso_offset(hours=-4),
         },
     )
-    # Active L0 successor
     _write_json(
         shifts_dir / "l0-s33.json",
         {
@@ -159,7 +195,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
             "launch_utc": _iso_offset(seconds=-3),
         },
     )
-    # Active children under rotating parents -> MUST BE PROTECTED
     _write_json(
         shifts_dir / "child-under-s32.json",
         {
@@ -187,7 +222,6 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
             "launch_utc": _iso_offset(minutes=-5),
         },
     )
-    # Truly orphaned child under ancient retired parent -> SHOULD BE REAPED
     _write_json(
         shifts_dir / "child-under-ancient.json",
         {
@@ -230,50 +264,226 @@ def test_reap_orphans_shift_rotation_grace_window_protects_children(
     assert "child-under-s32" in res["skipped_rotation_grace"]
     assert "l1-under-s32" in res["skipped_rotation_grace"]
     assert "child-under-recent" in res["skipped_rotation_grace"]
-    # Expired-grace orphan IS reaped
     assert "child-under-ancient" in reaped_cids
+
+
+def test_reap_orphans_protects_pinned_l0_missing_live_state_and_same_sweep_grace(
+    tmp_path: Path,
+) -> None:
+    # 1. Pinned older IDLE L0 and its child MUST NOT be reaped when a newer L0 is RUNNING (P1 #5)
+    shifts_pinned = tmp_path / "pinned_shifts"
+    shifts_pinned.mkdir(parents=True)
+    _write_json(
+        shifts_pinned / "01_l0_older_pinned.json",
+        {
+            "conversation_id": "l0-older-pinned",
+            "level": "L0",
+            "pinned": True,
+            "status": "active",
+            "launch_utc": _iso_offset(hours=-3),
+        },
+    )
+    _write_json(
+        shifts_pinned / "02_l0_newer_running.json",
+        {
+            "conversation_id": "l0-newer-running",
+            "level": "L0",
+            "pinned": True,
+            "status": "active",
+            "launch_utc": _iso_offset(minutes=-5),
+        },
+    )
+    _write_json(
+        shifts_pinned / "03_child_of_pinned_l0.json",
+        {
+            "conversation_id": "child-of-pinned-l0",
+            "parent_conversation_id": "l0-older-pinned",
+            "level": "L2",
+            "launch_utc": _iso_offset(minutes=-10),
+        },
+    )
+    live_pinned = {
+        "l0-older-pinned": "IDLE",
+        "l0-newer-running": "RUNNING",
+        "child-of-pinned-l0": "IDLE",
+    }
+    res_pinned = reap_orphans.sweep_orphans(
+        shifts_dir=str(shifts_pinned),
+        repo_root=str(tmp_path),
+        dry_run=True,
+        include_workspace_sweep=False,
+        org_bus_mod=types.SimpleNamespace(get_conv_state=lambda cid: live_pinned.get(cid, "UNKNOWN")),
+    )
+    would_reap_pinned = {c["conversation_id"] for c in res_pinned["would_reap"]}
+    assert "l0-older-pinned" not in would_reap_pinned
+    assert "child-of-pinned-l0" not in would_reap_pinned
+
+    # 2. Missing live state provider MUST NOT allow archival of children of retired parents (P1 #6)
+    shifts_no_cs = tmp_path / "no_cs_shifts"
+    shifts_no_cs.mkdir(parents=True)
+    _write_json(
+        shifts_no_cs / "l1_retired.json",
+        {
+            "conversation_id": "l1-retired",
+            "level": "L1",
+            "retired": True,
+            "status": "retired",
+            "retired_utc": _iso_offset(hours=-4),
+        },
+    )
+    _write_json(
+        shifts_no_cs / "l2_child.json",
+        {
+            "conversation_id": "l2-child-no-cs",
+            "parent_conversation_id": "l1-retired",
+            "level": "L2",
+            "launch_utc": _iso_offset(hours=-3),
+        },
+    )
+    res_no_cs = reap_orphans.sweep_orphans(
+        shifts_dir=str(shifts_no_cs),
+        repo_root=str(tmp_path),
+        dry_run=True,
+        include_workspace_sweep=False,
+        org_bus_mod=types.SimpleNamespace(),  # No get_conv_state or call_cs
+    )
+    assert res_no_cs["would_reap"] == []
+    assert "l2-child-no-cs" in res_no_cs["skipped_unknown"]
+
+    # 3. Same-sweep supersession starts grace at selection time, independent of card order (P1 #7)
+    for child_first in (True, False):
+        shifts_grace = tmp_path / f"same_sweep_{child_first}"
+        shifts_grace.mkdir(parents=True)
+        # Put L2 before L1 when child_first=True to verify iteration-order independence.
+        l1_name = "03_l1_under_ancient.json" if child_first else "01_l1_under_ancient.json"
+        l2_name = "01_l2_under_l1.json" if child_first else "03_l2_under_l1.json"
+        _write_json(
+            shifts_grace / "00_l0_running.json",
+            {
+                "conversation_id": "l0-running",
+                "level": "L0",
+                "pinned": True,
+                "launch_utc": _iso_offset(minutes=-2),
+            },
+        )
+        _write_json(
+            shifts_grace / "02_l0_unpinned_old.json",
+            {
+                "conversation_id": "l0-unpinned-old",
+                "level": "L0",
+                "launch_utc": _iso_offset(hours=-3),
+            },
+        )
+        _write_json(
+            shifts_grace / "02b_l0_ancient_retired.json",
+            {
+                "conversation_id": "l0-ancient-retired",
+                "level": "L0",
+                "retired": True,
+                "status": "retired",
+                "retired_utc": _iso_offset(hours=-3),
+            },
+        )
+        _write_json(
+            shifts_grace / "04_l1_under_newly_superseded_l0.json",
+            {
+                "conversation_id": "l1-under-new-sup",
+                "parent_conversation_id": "l0-unpinned-old",
+                "level": "L1",
+                "launch_utc": _iso_offset(hours=-2),
+            },
+        )
+        _write_json(
+            shifts_grace / l1_name,
+            {
+                "conversation_id": "l1-under-ancient",
+                "parent_conversation_id": "l0-ancient-retired",
+                "level": "L1",
+                "launch_utc": _iso_offset(hours=-2),
+            },
+        )
+        _write_json(
+            shifts_grace / l2_name,
+            {
+                "conversation_id": "l2-under-l1",
+                "parent_conversation_id": "l1-under-ancient",
+                "level": "L2",
+                "launch_utc": _iso_offset(minutes=-20),
+            },
+        )
+        live_same = {
+            "l0-running": "RUNNING",
+            "l0-unpinned-old": "IDLE",
+            "l0-ancient-retired": "IDLE",
+            "l1-under-new-sup": "IDLE",
+            "l1-under-ancient": "IDLE",
+            "l2-under-l1": "IDLE",
+        }
+        res_same = reap_orphans.sweep_orphans(
+            shifts_dir=str(shifts_grace),
+            repo_root=str(tmp_path),
+            dry_run=True,
+            shift_rotation_grace_seconds=900.0,
+            include_workspace_sweep=False,
+            org_bus_mod=types.SimpleNamespace(get_conv_state=lambda cid: live_same.get(cid, "UNKNOWN")),
+        )
+        would_same = {c["conversation_id"] for c in res_same["would_reap"]}
+        assert "l0-unpinned-old" in would_same
+        assert "l1-under-ancient" in would_same
+        # Children of newly superseded parents MUST enter rotation grace on this sweep!
+        assert "l1-under-new-sup" not in would_same
+        assert "l1-under-new-sup" in res_same["skipped_rotation_grace"]
+        assert "l2-under-l1" not in would_same
+        assert "l2-under-l1" in res_same["skipped_rotation_grace"]
 
 
 def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
     tmp_path: Path,
 ) -> None:
-    _, dirty_wt = _init_temp_git_repo_with_worktree(tmp_path, "feat/dirty-sniper")
-    # Create a fresh uncommitted edit in the worktree (< 60 min old)
+    primary1, dirty_wt = _init_temp_git_repo_with_worktree(tmp_path / "r1", "feat/dirty-sniper")
     (dirty_wt / "wip_change.txt").write_text("in-progress work\n", encoding="utf-8")
 
-    _, unpushed_wt = _init_temp_git_repo_with_worktree(
-        tmp_path / "repo2", "feat/unpushed-sniper"
+    primary2, unpushed_wt = _init_temp_git_repo_with_worktree(
+        tmp_path / "r2", "feat/unpushed-sniper"
     )
     (unpushed_wt / "committed.txt").write_text("unpushed commit\n", encoding="utf-8")
     _git(unpushed_wt, "add", "committed.txt")
     _git(unpushed_wt, "commit", "-m", "local unpushed work")
 
+    # P2 #12: A pushed feature branch + an unrelated unpushed commit on ANOTHER branch
+    # MUST NOT falsely protect a clean worktree!
+    primary3, pushed_wt = _init_temp_git_repo_with_worktree(tmp_path / "r3", "feat/pushed-sniper")
+    (pushed_wt / "pushed.txt").write_text("already pushed\n", encoding="utf-8")
+    _git(pushed_wt, "add", "pushed.txt")
+    _git(pushed_wt, "commit", "-m", "pushed feature commit")
+    _git(pushed_wt, "push", "-u", "origin", "feat/pushed-sniper")
+    # Add an unrelated unpushed commit on primary3's `main` branch
+    (primary3 / "unrelated.txt").write_text("unrelated branch work\n", encoding="utf-8")
+    _git(primary3, "add", "unrelated.txt")
+    _git(primary3, "commit", "-m", "unrelated unpushed commit on main")
+
     shifts_dir = tmp_path / ".ops" / "shifts"
     shifts_dir.mkdir(parents=True)
 
     cards = [
-        # Active L0
         {
             "conversation_id": "l0-live",
             "level": "L0",
             "pinned": True,
             "launch_utc": _iso_offset(hours=-1),
         },
-        # UNKNOWN run_state sniper (even 5 hours old!) -> MUST NEVER BE REAPED
         {
             "conversation_id": "sniper-unknown",
             "level": "L2",
             "parent_conversation_id": "l0-live",
             "launch_utc": _iso_offset(hours=-5),
         },
-        # IDLE sniper at 35 minutes -> MUST NOT BE REAPED (threshold >= 120 min!)
         {
             "conversation_id": "sniper-idle-35m",
             "level": "L2",
             "parent_conversation_id": "l0-live",
             "launch_utc": _iso_offset(minutes=-35),
         },
-        # chief_of_staff (@cos-2) IDLE for 4 hours -> MUST NEVER BE REAPED
         {
             "conversation_id": "cos-2-lane",
             "level": "L2",
@@ -282,7 +492,6 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
             "parent_conversation_id": "l0-live",
             "launch_utc": _iso_offset(hours=-4),
         },
-        # IDLE sniper > 120 min WITH dirty worktree -> MUST BE PRESERVED
         {
             "conversation_id": "sniper-dirty-wt",
             "level": "L2",
@@ -290,7 +499,6 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
             "worktree": str(dirty_wt),
             "launch_utc": _iso_offset(minutes=-150),
         },
-        # IDLE sniper > 120 min WITH unpushed commit < 60 min old -> MUST BE PRESERVED
         {
             "conversation_id": "sniper-unpushed-wt",
             "level": "L2",
@@ -298,7 +506,13 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
             "worktree": str(unpushed_wt),
             "launch_utc": _iso_offset(minutes=-150),
         },
-        # Truly stale IDLE sniper > 120 min with no worktree -> SHOULD BE REAPED
+        {
+            "conversation_id": "sniper-pushed-wt",
+            "level": "L2",
+            "parent_conversation_id": "l0-live",
+            "worktree": str(pushed_wt),
+            "launch_utc": _iso_offset(minutes=-150),
+        },
         {
             "conversation_id": "sniper-truly-dead",
             "level": "L2",
@@ -316,6 +530,7 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
         "cos-2-lane": "IDLE",
         "sniper-dirty-wt": "IDLE",
         "sniper-unpushed-wt": "IDLE",
+        "sniper-pushed-wt": "IDLE",
         "sniper-truly-dead": "IDLE",
     }
 
@@ -350,146 +565,199 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
         org_bus_mod=fake_ob,
     )
     reaped_cids = {r["conversation_id"] for r in res["reaped"]}
-    assert reaped_cids == {"sniper-truly-dead"}
+    assert reaped_cids == {"sniper-truly-dead", "sniper-pushed-wt"}
     assert "sniper-unknown" in res["skipped_unknown"]
     assert "ws-unknown-orphan" not in reaped_cids
     assert "sniper-idle-35m" not in reaped_cids
     assert "cos-2-lane" not in reaped_cids
     assert "sniper-dirty-wt" in res["skipped_dirty_worktree"]
     assert "sniper-unpushed-wt" in res["skipped_dirty_worktree"]
+    assert "sniper-pushed-wt" not in res["skipped_dirty_worktree"]
 
 
-def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeout(
+# ---------------------------------------------------------------------------
+# 2. HeartbeatSupervisorDaemon real-parser, cancellation & two-tick recovery
+# ---------------------------------------------------------------------------
+
+
+def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
     tmp_path: Path,
 ) -> None:
-    _, dirty_wt = _init_temp_git_repo_with_worktree(tmp_path, "feat/hb-dirty")
+    now = [1_800_000_000.0]
+
+    _, dirty_wt = _init_temp_git_repo_with_worktree(tmp_path / "r_dirty", "feat/hb-dirty")
     (dirty_wt / "active_edit.py").write_text("x = 1\n", encoding="utf-8")
+    os.utime(dirty_wt / "active_edit.py", (now[0] - 10, now[0] - 10))
+    _set_git_index_mtime(dirty_wt, now[0] - 500)
+
+    primary_clean, clean_wt = _init_temp_git_repo_with_worktree(
+        tmp_path / "r_clean", "feat/hb-clean"
+    )
+    # Also add an unpushed commit on primary_clean's `main` to verify P2 #12 doesn't
+    # falsely protect clean_wt.
+    (primary_clean / "other_branch.txt").write_text("other\n", encoding="utf-8")
+    _git(primary_clean, "add", "other_branch.txt")
+    _git(primary_clean, "commit", "-m", "unrelated unpushed commit")
+    _set_git_index_mtime(clean_wt, now[0] - 500)
 
     shifts_dir = tmp_path / ".ops" / "shifts"
     shifts_dir.mkdir(parents=True)
-    now = 1_800_000_000.0
-    # Ensure dirty file mtime is fresh relative to fake clock `now`
-    os.utime(dirty_wt / "active_edit.py", (now - 10, now - 10))
 
-    # 1. Lane with UNKNOWN run_state (already nudged, past rescue_sec) -> skip_unknown_run_state
-    _write_json(
-        shifts_dir / "lane-unknown.json",
+    # Historical Step was canceled followed by a subsequent turn -> NOT canceled!
+    hist_transcript = tmp_path / "hist_canceled.jsonl"
+    hist_transcript.write_text(
+        json.dumps({"event": "err", "text": "Step was canceled"})
+        + "\n"
+        + json.dumps({"event": "turn", "text": "recovered and kept working"})
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(hist_transcript, (now[0] - 300, now[0] - 300))
+    sig_hist = detect_transcript_cancellation(hist_transcript)
+    assert sig_hist["canceled"] is False
+    assert sig_hist["terminal_planner_canceled"] is False
+
+    # Terminal PLANNER_RESPONSE: CANCELED transcript
+    term_transcript = tmp_path / "term_canceled.jsonl"
+    term_transcript.write_text(
+        json.dumps({"event": "turn", "text": "working"})
+        + "\n"
+        + json.dumps({"event": "err", "text": "PLANNER_RESPONSE: CANCELED"})
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(term_transcript, (now[0] - 300, now[0] - 300))
+    sig_term = detect_transcript_cancellation(term_transcript)
+    assert sig_term["canceled"] is True
+    assert sig_term["terminal_planner_canceled"] is True
+
+    cards = [
         {
             "conversation_id": "lane-unknown",
             "level": "L2",
             "run_state": "UNKNOWN",
-            "last_activity_epoch": now - 300,
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 2. Lane with dirty worktree (already nudged, past rescue_sec) -> skip_dirty_worktree
-    _write_json(
-        shifts_dir / "lane-dirty.json",
         {
             "conversation_id": "lane-dirty",
             "level": "L2",
             "worktree": str(dirty_wt),
-            "last_activity_epoch": now - 300,
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 3. Stalled clean lane (with a clean worktree) whose retire command times out -> must NOT crash
-    _, clean_wt = _init_temp_git_repo_with_worktree(tmp_path / "repo_clean", "feat/hb-clean")
-    _write_json(
-        shifts_dir / "lane-timeout.json",
-        {
-            "conversation_id": "lane-timeout",
-            "level": "L2",
-            "worktree": str(clean_wt),
-            "last_activity_epoch": now - 300,
-        },
-    )
-
-    # 4. Lane with live ConversationService runState == RUNNING -> MUST skip_live_running BEFORE nudge!
-    _write_json(
-        shifts_dir / "lane-live-running.json",
         {
             "conversation_id": "lane-live-running",
             "level": "L2",
-            "last_activity_epoch": now - 300,
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 5. Lane where rescue_cmd FAILS (rc=2) -> MUST NOT run retire_cmd!
-    _write_json(
-        shifts_dir / "lane-rescue-fails.json",
         {
-            "conversation_id": "lane-rescue-fails",
+            "conversation_id": "lane-nudge-fail-recover",
             "level": "L2",
             "worktree": str(clean_wt),
-            "last_activity_epoch": now - 300,
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 6. Lane with null worktree -> MUST skip launch-sniper & skip retire, escalate to parent!
-    _write_json(
-        shifts_dir / "lane-null-wt.json",
         {
-            "conversation_id": "lane-null-wt",
+            "conversation_id": "lane-rescue-fail-recover",
+            "level": "L2",
+            "worktree": str(clean_wt),
+            "sniper_files": ["README.md"],
+            "issue": 2585,
+            "parent_cid": "parent-l0",
+            "last_activity_epoch": now[0] - 300,
+        },
+        {
+            "conversation_id": "lane-retire-timeout-recover",
+            "level": "L2",
+            "worktree": str(clean_wt),
+            "sniper_files": ["README.md"],
+            "last_activity_epoch": now[0] - 300,
+        },
+        {
+            "conversation_id": "lane-hist-cancel-no-wt",
             "level": "L2",
             "parent_cid": "parent-l0",
-            "last_activity_epoch": now - 300,
+            "transcript_path": str(hist_transcript),
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 7. Un-nudged IDLE lane -> nudge must use `--to` (NOT broken `--cid`)!
-    _write_json(
-        shifts_dir / "lane-needs-nudge.json",
         {
-            "conversation_id": "lane-needs-nudge",
+            "conversation_id": "lane-term-cancel-unavail-cs",
             "level": "L2",
-            "last_activity_epoch": now - 150,
+            "parent_cid": "parent-l0",
+            "transcript_path": str(term_transcript),
+            "last_activity_epoch": now[0] - 300,
         },
-    )
-    # 8. Confirmed dead clean lane -> retires and writes reap_audit.jsonl!
-    _write_json(
-        shifts_dir / "lane-audit-reap.json",
         {
-            "conversation_id": "lane-audit-reap",
+            "conversation_id": "lane-term-cancel-confirmed-idle",
             "level": "L2",
-            "worktree": str(clean_wt),
-            "last_activity_epoch": now - 300,
+            "parent_cid": "parent-l0",
+            "transcript_path": str(term_transcript),
+            "last_activity_epoch": now[0] - 300,
         },
-    )
+    ]
+    for c in cards:
+        _write_json(shifts_dir / f"{c['conversation_id']}.json", c)
 
     state_path = tmp_path / ".ops" / "autopilot" / "heartbeat_state.json"
     _write_json(
         state_path,
         {
             "lanes": {
-                "lane-unknown": {"nudged_at": now - 200},
-                "lane-dirty": {"nudged_at": now - 200},
-                "lane-timeout": {"nudged_at": now - 200},
-                "lane-rescue-fails": {"nudged_at": now - 200},
-                "lane-null-wt": {"nudged_at": now - 200},
-                "lane-audit-reap": {"nudged_at": now - 200},
+                "lane-unknown": {"nudged_at": now[0] - 200},
+                "lane-dirty": {"nudged_at": now[0] - 200},
+                "lane-rescue-fail-recover": {"nudged_at": now[0] - 200},
+                "lane-retire-timeout-recover": {"nudged_at": now[0] - 200},
+                "lane-hist-cancel-no-wt": {"nudged_at": now[0] - 200},
+                "lane-term-cancel-unavail-cs": {"nudged_at": now[0] - 200},
+                "lane-term-cancel-confirmed-idle": {"nudged_at": now[0] - 200},
             }
         },
     )
 
+    bus_parser = _build_real_bus_parser()
     all_cmds: list[list[str]] = []
-    retire_invocations: list[list[str]] = []
+    nudge_attempts = {"lane-nudge-fail-recover": 0}
+    rescue_attempts = {"lane-rescue-fail-recover": 0, "lane-retire-timeout-recover": 0}
+    retire_attempts = {"lane-retire-timeout-recover": 0}
     parent_pushes: list[tuple[str, dict[str, Any]]] = []
 
     def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         all_cmds.append(list(cmd))
-        if "launch-sniper" in cmd and any("lane-rescue-fails" in arg for arg in cmd):
-            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="launch failed")
-        if "retire" in cmd:
-            retire_invocations.append(list(cmd))
-            if "lane-timeout" in cmd:
-                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+        # Validate EVERY emitted CLI command against the REAL `fractalpus bus` parser!
+        assert cmd[:2] == ["fractalpus", "bus"]
+        parsed = bus_parser.parse_args(cmd[2:])
+        if parsed.subcmd == "send":
+            # Also validate Comms v2 envelope construction (catches missing --kind!)
+            env = CommsEnvelopeV1(to=parsed.to, kind=parsed.kind, message=parsed.message)
+            assert env.kind.value == "HEARTBEAT_ALERT"
+            if parsed.to == "lane-nudge-fail-recover":
+                nudge_attempts["lane-nudge-fail-recover"] += 1
+                if nudge_attempts["lane-nudge-fail-recover"] == 1:
+                    return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="transient error")
+        elif parsed.subcmd == "launch-sniper":
+            assert Path(parsed.brief_file).is_file()
+            assert parsed.sniper_file
+            if "lane-rescue-fail-recover" in parsed.title:
+                rescue_attempts["lane-rescue-fail-recover"] += 1
+                if rescue_attempts["lane-rescue-fail-recover"] == 1:
+                    return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="launch failed")
+            if "lane-retire-timeout-recover" in parsed.title:
+                rescue_attempts["lane-retire-timeout-recover"] += 1
+        elif parsed.subcmd == "retire":
+            if parsed.cid == "lane-retire-timeout-recover":
+                retire_attempts["lane-retire-timeout-recover"] += 1
+                if retire_attempts["lane-retire-timeout-recover"] == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     live_map = {
         "lane-unknown": "UNKNOWN",
         "lane-dirty": "IDLE",
-        "lane-timeout": "IDLE",
         "lane-live-running": "RUNNING",
-        "lane-rescue-fails": "IDLE",
-        "lane-null-wt": "IDLE",
-        "lane-needs-nudge": "IDLE",
-        "lane-audit-reap": "IDLE",
+        "lane-nudge-fail-recover": "IDLE",
+        "lane-rescue-fail-recover": "IDLE",
+        "lane-retire-timeout-recover": "IDLE",
+        "lane-hist-cancel-no-wt": "IDLE",
+        "lane-term-cancel-unavail-cs": "",  # Unavailable live state!
+        "lane-term-cancel-confirmed-idle": "IDLE",
     }
 
     gov = DynamicResourceGovernor(
@@ -497,7 +765,7 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
         ram_probe=lambda: 32.0,
         cpu_probe=lambda: 10.0,
         worktree_probe=lambda: 1,
-        clock=lambda: now,
+        clock=lambda: now[0],
     )
     daemon = HeartbeatSupervisorDaemon(
         repo_root=tmp_path,
@@ -512,52 +780,104 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
         active_process_checker=lambda _wt: False,
         live_state_checker=lambda cid: live_map.get(cid, "IDLE"),
         parent_push_dispatcher=lambda pcid, payload: parent_pushes.append((pcid, payload)),
-        clock=lambda: now,
+        clock=lambda: now[0],
     )
 
     assert {"blood", "codex", "rustc", "cl", "link", "powershell", "pwsh", "cmd"}.issubset(
         ACTIVE_SUBPROCESS_NAMES
     )
 
-    summary = daemon.run_once()
-    assert summary["ok"] is True
-    by_cid = {ev["cid"]: ev for ev in summary["actions"] if "cid" in ev}
-    assert by_cid["lane-unknown"]["action"] == "skip_unknown_run_state"
-    assert by_cid["lane-dirty"]["action"] == "skip_dirty_worktree"
-    assert by_cid["lane-live-running"]["action"] == "skip_live_running"
-    assert by_cid["lane-rescue-fails"]["action"] == "rescue_and_retire"
-    assert by_cid["lane-rescue-fails"]["rescue_returncode"] == 2
-    assert by_cid["lane-rescue-fails"]["retire_skipped"] is True
-    assert not any("lane-rescue-fails" in cmd for cmd in retire_invocations)
-    # Null worktree skips launch-sniper and retire, escalates to parent
-    assert by_cid["lane-null-wt"]["rescue_skipped"] is True
-    assert by_cid["lane-null-wt"]["retire_skipped"] is True
-    assert not any("lane-null-wt" in cmd for cmd in retire_invocations)
-    assert any(p[0] == "parent-l0" and p[1]["child_cid"] == "lane-null-wt" for p in parent_pushes)
-    # Nudge uses `--to` (NOT `--cid`)
-    nudge_cmds = [c for c in all_cmds if "send" in c and "lane-needs-nudge" in c]
-    assert len(nudge_cmds) == 1
-    assert "--to" in nudge_cmds[0] and "--cid" not in nudge_cmds[0]
-    # Timeout on retire is caught cleanly
-    assert by_cid["lane-timeout"]["action"] == "rescue_and_retire"
-    assert by_cid["lane-timeout"]["retire_returncode"] == 124
-    # Successful reap writes reap_audit.jsonl
+    # --- TICK 1 ---
+    s1 = daemon.run_once()
+    assert s1["ok"] is True
+    by1 = {ev["cid"]: ev for ev in s1["actions"] if "cid" in ev}
+    assert by1["lane-unknown"]["action"] == "skip_unknown_run_state"
+    assert by1["lane-dirty"]["action"] == "skip_dirty_worktree"
+    assert by1["lane-live-running"]["action"] == "skip_live_running"
+
+    # Failed nudge MUST NOT advance lane to nudged_at (P1 #4)
+    assert by1["lane-nudge-fail-recover"]["action"] == "nudge"
+    assert by1["lane-nudge-fail-recover"]["returncode"] == 2
+
+    # Failed rescue MUST NOT retire or stamp rescued_at (P1 #4)
+    assert by1["lane-rescue-fail-recover"]["rescue_returncode"] == 2
+    assert by1["lane-rescue-fail-recover"]["retire_skipped"] is True
+
+    # Timed-out retire MUST record rescue_dispatched_at but NOT rescued_at (P1 #4)
+    assert by1["lane-retire-timeout-recover"]["rescue_returncode"] == 0
+    assert by1["lane-retire-timeout-recover"]["retire_returncode"] == 124
+
+    # Historical Step was canceled + null worktree MUST NOT retire (P1 #3)
+    assert by1["lane-hist-cancel-no-wt"]["rescue_skipped"] is True
+    assert by1["lane-hist-cancel-no-wt"]["retire_skipped"] is True
+
+    # Terminal planner cancellation with unavailable live_state ("") MUST NOT retire (P1 #3)
+    assert by1["lane-term-cancel-unavail-cs"]["rescue_skipped"] is True
+    assert by1["lane-term-cancel-unavail-cs"]["retire_skipped"] is True
+
+    # Terminal planner cancellation + confirmed IDLE live_state MAY retire & audit (P1 #3)
+    assert by1["lane-term-cancel-confirmed-idle"]["rescue_skipped"] is True
+    assert by1["lane-term-cancel-confirmed-idle"]["retire_skipped"] is False
+    assert by1["lane-term-cancel-confirmed-idle"]["retire_returncode"] == 0
+
+    state_after_1 = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "nudged_at" not in state_after_1["lanes"]["lane-nudge-fail-recover"]
+    assert "rescued_at" not in state_after_1["lanes"]["lane-rescue-fail-recover"]
+    assert "rescue_dispatched_at" in state_after_1["lanes"]["lane-retire-timeout-recover"]
+    assert "rescued_at" not in state_after_1["lanes"]["lane-retire-timeout-recover"]
+    assert "rescued_at" in state_after_1["lanes"]["lane-term-cancel-confirmed-idle"]
+
+    # --- TICK 2 (verify two-tick failure recovery without duplicate launches) ---
+    now[0] += 30.0
+    s2 = daemon.run_once()
+    by2 = {ev["cid"]: ev for ev in s2["actions"] if "cid" in ev}
+
+    # Nudge retries and succeeds on tick 2 (still nudge, NOT rescue!)
+    assert by2["lane-nudge-fail-recover"]["action"] == "nudge"
+    assert by2["lane-nudge-fail-recover"]["returncode"] == 0
+    assert nudge_attempts["lane-nudge-fail-recover"] == 2
+
+    # Rescue retries on tick 2, succeeds, and retires cleanly
+    assert by2["lane-rescue-fail-recover"]["rescue_returncode"] == 0
+    assert by2["lane-rescue-fail-recover"]["retire_returncode"] == 0
+    assert rescue_attempts["lane-rescue-fail-recover"] == 2
+
+    # Timed-out retire retries ONLY retire on tick 2 (NO duplicate launch-sniper!)
+    assert by2["lane-retire-timeout-recover"]["rescue_skipped"] is True
+    assert by2["lane-retire-timeout-recover"]["retire_returncode"] == 0
+    assert rescue_attempts["lane-retire-timeout-recover"] == 1
+    assert retire_attempts["lane-retire-timeout-recover"] == 2
+
+    # Confirmed audit log contains all three successfully retired lanes
     audit_path = tmp_path / ".ops" / "autopilot" / "reap_audit.jsonl"
     assert audit_path.is_file()
-    audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(rec["cid"] == "lane-audit-reap" and rec["retire_returncode"] == 0 for rec in audit_lines)
+    audit_cids = {
+        json.loads(ln)["cid"]
+        for ln in audit_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    }
+    assert {
+        "lane-term-cancel-confirmed-idle",
+        "lane-rescue-fail-recover",
+        "lane-retire-timeout-recover",
+    }.issubset(audit_cids)
 
 
 # ---------------------------------------------------------------------------
-# 2. hooks/guards/pr_verify_gate.py cross-worktree HEAD resolution
+# 3. hooks/guards/pr_verify_gate.py cross-worktree & explicit --head (P1 #8, #9)
 # ---------------------------------------------------------------------------
 
 
-def test_pr_verify_gate_resolves_cross_worktree_head_cleanly(tmp_path: Path) -> None:
+def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
+    tmp_path: Path,
+) -> None:
     guards_mod, pr_gate_mod = _load_pr_verify_gate()
     primary, wt = _init_temp_git_repo_with_worktree(tmp_path, "feat/wt-pr-gate")
+    other_primary, other_wt = _init_temp_git_repo_with_worktree(
+        tmp_path / "other_repo", "feat/other"
+    )
 
-    # 1. `Set-Location` / `cd` / `git -C` / `--head` / hook `cwd` resolution
+    # 1. Preceding shell directory changes ARE tracked
     assert (
         pr_gate_mod._resolve_pr_target_repo_root(
             f'Set-Location "{wt}"; gh pr create --title "t" --body "b"',
@@ -568,20 +888,6 @@ def test_pr_verify_gate_resolves_cross_worktree_head_cleanly(tmp_path: Path) -> 
     assert (
         pr_gate_mod._resolve_pr_target_repo_root(
             f'cd "{wt}" && gh pr create --title "t" --body "b"',
-            primary,
-        ).resolve()
-        == wt.resolve()
-    )
-    assert (
-        pr_gate_mod._resolve_pr_target_repo_root(
-            f'git -C "{wt}" status; gh pr create --title "t" --body "b"',
-            primary,
-        ).resolve()
-        == wt.resolve()
-    )
-    assert (
-        pr_gate_mod._resolve_pr_target_repo_root(
-            'gh pr create --head feat/wt-pr-gate --title "t" --body "b"',
             primary,
         ).resolve()
         == wt.resolve()
@@ -597,9 +903,44 @@ def test_pr_verify_gate_resolves_cross_worktree_head_cleanly(tmp_path: Path) -> 
         == wt.resolve()
     )
 
-    # 2. End-to-end check_pr_verify_gate: primary repo has a blocking immutable-rail
-    #    mutation, while linked worktree has a clean README diff. `gh pr create` targeting
-    #    the linked worktree MUST BE ALLOWED (proves it reads worktree HEAD, not primary HEAD!).
+    # 2. P1 #8: `git -C <other>` and trailing `cd <other>` MUST NOT change effective checkout!
+    assert (
+        pr_gate_mod._resolve_pr_target_repo_root(
+            f'git -C "{other_wt}" status; gh pr create --title "t" --body "b"',
+            primary,
+            hook_cwd=wt,
+        ).resolve()
+        == wt.resolve()
+    )
+    assert (
+        pr_gate_mod._resolve_pr_target_repo_root(
+            f'gh pr create --title "t" --body "b"; cd "{other_wt}"',
+            primary,
+            hook_cwd=wt,
+        ).resolve()
+        == wt.resolve()
+    )
+    assert (
+        pr_gate_mod._resolve_pr_target_repo_root(
+            f'(cd "{other_primary}" && git status); gh pr create --title "t" --body "b"',
+            primary,
+            hook_cwd=wt,
+        ).resolve()
+        == wt.resolve()
+    )
+
+    # 3. P1 #9: Explicit `--head` MUST override preceding `cd`!
+    assert (
+        pr_gate_mod._resolve_pr_target_repo_root(
+            f'cd "{primary}" && gh pr create --head feat/wt-pr-gate --title "t" --body "b"',
+            primary,
+        ).resolve()
+        == wt.resolve()
+    )
+
+    # 4. End-to-end check_pr_verify_gate:
+    #    - primary has a blocking immutable-rail mutation on `main`
+    #    - linked worktree `wt` has a clean change -> ALLOWED when targeting `wt`
     bad_rail_primary = primary / "fractalpus" / "rsi" / "immutable_rails.py"
     bad_rail_primary.parent.mkdir(parents=True, exist_ok=True)
     bad_rail_primary.write_text("# forbidden mutation on primary\n", encoding="utf-8")
@@ -610,69 +951,87 @@ def test_pr_verify_gate_resolves_cross_worktree_head_cleanly(tmp_path: Path) -> 
     _git(wt, "add", "notes.md")
     _git(wt, "commit", "-m", "clean change in worktree")
 
-    ctx_wt = guards_mod.GuardContext(
-        payload={"cwd": str(wt)},
-        ws_root=primary,
-        topo={},
-        tool_name="run_command",
-        args={"CommandLine": f'Set-Location "{wt}"; gh pr create --title "clean" --body "ok"'},
-        harness="antigravity",
-        level="L2",
-        velocity_tier="GREEN",
-        forbid_edit_levels=set(),
-        law_val="",
-        l2_mode="strict",
-        sniper_max_files=20,
-        is_cmd=True,
-        cmd_text=f'Set-Location "{wt}"; gh pr create --title "clean" --body "ok"',
-    )
-    assert pr_gate_mod.check_pr_verify_gate(ctx_wt) is None
+    def _make_ctx(cmd_line: str, cwd_val: Path | None = None) -> Any:
+        return guards_mod.GuardContext(
+            payload={"cwd": str(cwd_val)} if cwd_val else {},
+            ws_root=primary,
+            topo={},
+            tool_name="run_command",
+            args={"CommandLine": cmd_line},
+            harness="antigravity",
+            level="L2",
+            velocity_tier="GREEN",
+            forbid_edit_levels=set(),
+            law_val="",
+            l2_mode="strict",
+            sniper_max_files=20,
+            is_cmd=True,
+            cmd_text=cmd_line,
+        )
 
-    # 3. Conversely, when the worktree itself has a blocking immutable-rail mutation,
-    #    targeting the worktree via `--head feat/wt-pr-gate` MUST BLOCK!
-    bad_rail_wt = wt / "fractalpus" / "rsi" / "immutable_rails.py"
-    bad_rail_wt.parent.mkdir(parents=True, exist_ok=True)
-    bad_rail_wt.write_text("# forbidden mutation in worktree\n", encoding="utf-8")
-    _git(wt, "add", "fractalpus/rsi/immutable_rails.py")
-    _git(wt, "commit", "-m", "inject immutable rail mutation in worktree")
-
-    ctx_wt_block = guards_mod.GuardContext(
-        payload={},
-        ws_root=primary,
-        topo={},
-        tool_name="run_command",
-        args={"CommandLine": 'gh pr create --head feat/wt-pr-gate --title "bad" --body "bad"'},
-        harness="antigravity",
-        level="L2",
-        velocity_tier="GREEN",
-        forbid_edit_levels=set(),
-        law_val="",
-        l2_mode="strict",
-        sniper_max_files=20,
-        is_cmd=True,
-        cmd_text='gh pr create --head feat/wt-pr-gate --title "bad" --body "bad"',
+    assert (
+        pr_gate_mod.check_pr_verify_gate(
+            _make_ctx(f'Set-Location "{wt}"; gh pr create --title "clean" --body "ok"', wt)
+        )
+        is None
     )
-    deny = pr_gate_mod.check_pr_verify_gate(ctx_wt_block)
-    assert deny is not None
-    assert "PR-VERIFY-GATE" in json.dumps(deny)
+
+    # 5. P1 #9: Unlinked local branch with a bad commit MUST be verified via `--head`
+    #    even while `wt` has a clean checked-out HEAD!
+    _git(primary, "branch", "feat/unlinked-bad", "HEAD")  # points to primary's bad commit
+    deny_unlinked = pr_gate_mod.check_pr_verify_gate(
+        _make_ctx(
+            f'cd "{wt}" && gh pr create --head feat/unlinked-bad --title "bad" --body "bad"',
+            wt,
+        )
+    )
+    assert deny_unlinked is not None
+    assert "PR-VERIFY-GATE" in json.dumps(deny_unlinked)
+
+    # 6. P1 #9: Unresolvable `--head` MUST FAIL CLOSED (never fall back to clean checkout HEAD!)
+    deny_missing_head = pr_gate_mod.check_pr_verify_gate(
+        _make_ctx(
+            f'cd "{wt}" && gh pr create --head feat/does-not-exist-999 --title "x" --body "x"',
+            wt,
+        )
+    )
+    assert deny_missing_head is not None
+    assert "feat/does-not-exist-999" in json.dumps(deny_missing_head)
+
+    # 7. Automatic Blood adversarial gate enforcement via `pr_verify_gate`!
+    repo_root = Path(__file__).resolve().parent.parent
+    gate_src = (repo_root / "scripts" / "blood_pre_pr_gate.py").read_text(encoding="utf-8")
+    (wt / "scripts").mkdir(parents=True, exist_ok=True)
+    (wt / "scripts" / "blood_pre_pr_gate.py").write_text(gate_src, encoding="utf-8")
+    bad_blood = wt / "crates" / "core_logic" / "src" / "bad.blood"
+    bad_blood.parent.mkdir(parents=True, exist_ok=True)
+    bad_blood.write_text("@unsafe\nfn danger() -> i32 { 0 }\n", encoding="utf-8")
+    _git(wt, "add", "crates/core_logic/src/bad.blood")
+    _git(wt, "commit", "-m", "add unsafe blood outside ffi")
+
+    deny_blood = pr_gate_mod.check_pr_verify_gate(
+        _make_ctx('gh pr create --head feat/wt-pr-gate --title "blood" --body "b"', primary)
+    )
+    assert deny_blood is not None
+    assert "unsafe_outside_ffi" in json.dumps(deny_blood)
 
 
 # ---------------------------------------------------------------------------
-# 3. scripts/blood_pre_pr_gate.py Shift-Left Blood Adversarial Pre-PR Gate
+# 4. scripts/blood_pre_pr_gate.py (P1 #10, #11 + P2 #13, #14, #15)
 # ---------------------------------------------------------------------------
 
 
-def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crate(
+def test_blood_pre_pr_gate_individual_findings_fail_closed_and_db_isolation(
     tmp_path: Path,
 ) -> None:
     gate_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_pre_pr_gate.py"
     gate = _load_module("blood_pre_pr_gate_under_test", gate_path)
 
-    # Inject all 5 defect classes into a temp Blood workspace
+    # 1. Inject EVERY defect class + P2 #13/#14 edge cases and assert INDIVIDUAL findings!
     bad_unsafe = tmp_path / "crates" / "core_logic" / "src" / "lib.blood"
     bad_unsafe.parent.mkdir(parents=True)
     bad_unsafe.write_text(
-        "use std.Unsafe;\nfn run() -> i32 { 0 }\n",
+        "use std.Unsafe;\n@unsafe\nfn run() -> i32 { 0 }\n",
         encoding="utf-8",
     )
 
@@ -683,12 +1042,24 @@ def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crat
         encoding="utf-8",
     )
 
-    # Construct machine-local path & fake token dynamically so this test file stays hygiene-clean
-    local_path_sample = "C:" + "\\" + "Users" + "\\" + "fixture_dev" + "\\" + "repo"
+    bad_c_dispatch = tmp_path / "crates" / "cli" / "src" / "c_router.c"
+    bad_c_dispatch.write_text(
+        "int route(int cmd) {\n"
+        "    switch (cmd) {\n"
+        "        case 1: return 1;\n"
+        "        default:\n"
+        "            return 0;\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Dynamic construction keeps this test file public-hygiene clean.
+    escaped_win_path = "C:" + "\\\\" + "Users" + "\\\\" + "fixture_dev" + "\\\\" + "repo"
     fake_secret = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3"
     bad_paths = tmp_path / "crates" / "core_logic" / "src" / "paths.blood"
     bad_paths.write_text(
-        f'const ROOT: str = "{local_path_sample}";\n'
+        f'const ROOT: str = "{escaped_win_path}";\n'
         f'const TOK: str = "{fake_secret}";\n'
         'fn sanitize_path(p: str) -> bool {\n'
         '    if p.contains("../") {\n'
@@ -699,19 +1070,24 @@ def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crat
         encoding="utf-8",
     )
 
-    bad_test = tmp_path / "crates" / "core_logic" / "tests" / "test_theater.blood"
-    bad_test.parent.mkdir(parents=True)
+    # P2 #13: `*_tests.blood` naming + comment-only assertions + variable named `verify`
+    bad_test = tmp_path / "crates" / "core_logic" / "src" / "feature_tests.blood"
     bad_test.write_text(
         "@test\nfn test_tautology() {\n    assert(true);\n}\n\n"
-        "@test\nfn test_empty() {\n    let x = 1 + 1;\n}\n",
+        "@test\nfn test_comment_fake_assert() {\n"
+        "    // assert(x == 1)\n"
+        "    let verify = 1;\n"
+        "    let check = 2;\n"
+        "}\n",
         encoding="utf-8",
     )
 
     bad_files = [
         "crates/core_logic/src/lib.blood",
         "crates/cli/src/cli_dispatch.blood",
+        "crates/cli/src/c_router.c",
         "crates/core_logic/src/paths.blood",
-        "crates/core_logic/tests/test_theater.blood",
+        "crates/core_logic/src/feature_tests.blood",
     ]
     report = gate.run_blood_pre_pr_gate(
         tmp_path,
@@ -720,49 +1096,70 @@ def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crat
     )
     assert report["ok"] is False
     assert report["decision"] == "block"
-    rule_ids = {f["rule_id"] for f in report["findings"]}
-    assert rule_ids == {
-        "unsafe_outside_ffi",
-        "silent_unknown_verb_fallthrough",
-        "machine_local_path_or_secret",
-        "tdd_theater",
-        "windows_path_traversal_gap",
-    }
-    # Every finding has exact file and positive line number
-    for finding in report["findings"]:
-        assert finding["file"]
-        assert int(finding["line"]) >= 1
-        assert finding["remediation"]
 
-    # Clean Blood crate + quarantined sys_ffi crate MUST PASS with exit code 0
+    by_file_rule_line = {(f["file"], f["rule_id"], f["line"]) for f in report["findings"]}
+    # Both `std.Unsafe` (line 1) AND `@unsafe` (line 2) individually caught!
+    assert ("crates/core_logic/src/lib.blood", "unsafe_outside_ffi", 1) in by_file_rule_line
+    assert ("crates/core_logic/src/lib.blood", "unsafe_outside_ffi", 2) in by_file_rule_line
+    # Both Blood `_ => 0` AND multiline C `default:\n return 0;` individually caught!
+    assert ("crates/cli/src/cli_dispatch.blood", "silent_unknown_verb_fallthrough", 4) in by_file_rule_line
+    assert ("crates/cli/src/c_router.c", "silent_unknown_verb_fallthrough", 4) in by_file_rule_line
+    # Both escaped Windows path (line 1), secret (line 2), and traversal gap (line 3) individually caught!
+    assert ("crates/core_logic/src/paths.blood", "machine_local_path_or_secret", 1) in by_file_rule_line
+    assert ("crates/core_logic/src/paths.blood", "machine_local_path_or_secret", 2) in by_file_rule_line
+    assert ("crates/core_logic/src/paths.blood", "windows_path_traversal_gap", 3) in by_file_rule_line
+    # Both tautology (line 3) AND comment-only test (line 6) in `*_tests.blood` individually caught!
+    assert ("crates/core_logic/src/feature_tests.blood", "tdd_theater", 3) in by_file_rule_line
+    assert ("crates/core_logic/src/feature_tests.blood", "tdd_theater", 6) in by_file_rule_line
+
+    # 2. P1 #10: Nonexistent `--base` MUST FAIL CLOSED (exit 1, block, git_discovery_error)
+    primary_git, _ = _init_temp_git_repo_with_worktree(tmp_path / "git_gate", "feat/blood-gate")
+    rc_bad_base = gate.main(
+        [
+            "--repo-root",
+            str(primary_git),
+            "--base",
+            "refs/heads/nonexistent-base-ref-xyz",
+            "--no-blood-lint",
+        ]
+    )
+    assert rc_bad_base == 1
+    bad_base_rep = gate.run_blood_pre_pr_gate(
+        primary_git,
+        base_ref="refs/heads/nonexistent-base-ref-xyz",
+        run_blood_lint=False,
+    )
+    assert bad_base_rep["ok"] is False
+    assert bad_base_rep["decision"] == "block"
+    assert any(f["rule_id"] == "git_discovery_error" for f in bad_base_rep["findings"])
+
+    # 3. P1 #10: Missing explicit input file MUST FAIL CLOSED (unreadable_input)
+    missing_rep = gate.run_blood_pre_pr_gate(
+        primary_git,
+        files=["crates/missing/nonexistent.blood"],
+        run_blood_lint=False,
+    )
+    assert missing_rep["ok"] is False
+    assert any(f["rule_id"] == "unreadable_input" for f in missing_rep["findings"])
+
+    # 4. P1 #11: `blood lint` invocations MUST pass `--db <isolated_db>`
     clean_root = tmp_path / "clean_repo"
     ffi_file = clean_root / "crates" / "sys_ffi" / "src" / "win32.blood"
     ffi_file.parent.mkdir(parents=True)
-    ffi_file.write_text(
-        "use std.Unsafe;\nfn raw_handle() -> i32 { 42 }\n",
-        encoding="utf-8",
-    )
+    ffi_file.write_text("use std.Unsafe;\nfn raw_handle() -> i32 { 42 }\n", encoding="utf-8")
     clean_cli = clean_root / "crates" / "cli" / "src" / "cli_dispatch.blood"
     clean_cli.parent.mkdir(parents=True)
     clean_cli.write_text(
-        'fn dispatch(cmd: str) -> i32 {\n'
-        '    match cmd {\n'
-        '        "help" => 0,\n'
-        '        _ => 2,\n'
-        "    }\n"
-        "}\n",
+        'fn dispatch(cmd: str) -> i32 {\n    match cmd {\n        "help" => 0,\n        _ => 2,\n    }\n}\n',
         encoding="utf-8",
     )
     clean_path = clean_root / "crates" / "core" / "src" / "path_guard.blood"
     clean_path.parent.mkdir(parents=True)
     clean_path.write_text(
-        'fn sanitize_path(p: str) -> bool {\n'
-        '    let norm = p.replace("\\\\", "/");\n'
-        '    !norm.contains("../")\n'
-        "}\n",
+        'fn sanitize_path(p: str) -> bool {\n    let norm = p.replace("\\\\", "/");\n    !norm.contains("../")\n}\n',
         encoding="utf-8",
     )
-    clean_test = clean_root / "crates" / "core" / "tests" / "test_path_guard.blood"
+    clean_test = clean_root / "crates" / "core" / "tests" / "path_guard_tests.blood"
     clean_test.parent.mkdir(parents=True)
     clean_test.write_text(
         "@test\nfn test_rejects_traversal() {\n"
@@ -773,6 +1170,52 @@ def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crat
         encoding="utf-8",
     )
 
+    captured_lint_cmds: list[list[str]] = []
+    orig_which = gate.shutil.which
+    orig_run = gate.subprocess.run
+    try:
+        gate.shutil.which = lambda name: "/fake/blood" if name == "blood" else orig_which(name)
+
+        def _fake_lint_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_lint_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        gate.subprocess.run = _fake_lint_run
+        explicit_db = tmp_path / "worker_iso" / "lint.db"
+        lint_rep = gate.run_blood_pre_pr_gate(
+            clean_root,
+            files=[
+                "crates/sys_ffi/src/win32.blood",
+                "crates/cli/src/cli_dispatch.blood",
+                "crates/core/src/path_guard.blood",
+                "crates/core/tests/path_guard_tests.blood",
+            ],
+            run_blood_lint=True,
+            blood_db=explicit_db,
+        )
+        assert lint_rep["ok"] is True
+        assert lint_rep["blood_lint"]["status"] == "passed"
+        assert len(captured_lint_cmds) == 4
+        for lcmd in captured_lint_cmds:
+            assert "--db" in lcmd
+            db_idx = lcmd.index("--db")
+            assert Path(lcmd[db_idx + 1]).resolve() == explicit_db.resolve()
+
+        # Also verify auto-allocated isolated temp DB when --blood-db is omitted
+        captured_lint_cmds.clear()
+        auto_rep = gate.run_blood_pre_pr_gate(
+            clean_root,
+            files=["crates/core/src/path_guard.blood"],
+            run_blood_lint=True,
+        )
+        assert auto_rep["ok"] is True
+        assert len(captured_lint_cmds) == 1
+        assert "--db" in captured_lint_cmds[0]
+        assert "blood_pre_pr_db_" in captured_lint_cmds[0][captured_lint_cmds[0].index("--db") + 1]
+    finally:
+        gate.shutil.which = orig_which
+        gate.subprocess.run = orig_run
+
     rc = gate.main(
         [
             "--repo-root",
@@ -781,7 +1224,7 @@ def test_blood_pre_pr_gate_catches_all_five_defect_classes_and_passes_clean_crat
             "crates/sys_ffi/src/win32.blood",
             "crates/cli/src/cli_dispatch.blood",
             "crates/core/src/path_guard.blood",
-            "crates/core/tests/test_path_guard.blood",
+            "crates/core/tests/path_guard_tests.blood",
             "--no-blood-lint",
             "--json",
         ]

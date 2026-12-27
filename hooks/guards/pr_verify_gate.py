@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,13 +26,19 @@ from . import GuardContext, register_guard
 from ._responses import _deny_response
 
 _GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
-_CMD_DIR_CHANGE_RE = re.compile(
-    r"""(?:^|[;&|(\n])\s*(?:(?:cd(?:\s+/d)?|Set-Location|Push-Location|pushd|sl)(?:\s+-(?:Literal)?Path)?\s+|git\s+-C\s+)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
+_SHELL_CD_CMD_RE = re.compile(
+    r"""^\s*(?:(?:cd|chdir)(?:\s+/d)?|(?:Set-Location|Push-Location|pushd|sl)(?:\s+-(?:Literal)?Path)?)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))\s*$""",
     re.IGNORECASE,
 )
+_SHELL_POPD_CMD_RE = re.compile(r"^\s*(?:popd|Pop-Location)\s*$", re.IGNORECASE)
 _GH_PR_HEAD_RE = re.compile(
-    r"""(?:--head|-H)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
+    r"""(?:^|\s)(?:--head|-H)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
 )
+_GH_PR_BASE_RE = re.compile(
+    r"""(?:^|\s)(?:--base|-B)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
+)
+_BLOOD_GATE_EXTENSIONS: frozenset[str] = frozenset({".blood", ".c", ".h"})
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {".svg", ".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
@@ -102,25 +109,93 @@ def _is_gate_enabled(
     return True
 
 
-def _collect_git_diff_and_files(repo_root: Path) -> tuple[list[str], str]:
+def _resolve_git_ref(repo_root: Path, ref_name: str) -> str | None:
+    """Resolve a branch or ref name to a valid commit ref inside `repo_root`."""
+    clean = ref_name.strip()
+    if ":" in clean:
+        clean = clean.rsplit(":", 1)[-1].strip()
+    if not clean or clean.startswith("-"):
+        return None
+    for candidate in (f"refs/heads/{clean}", f"refs/remotes/origin/{clean}", clean):
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+        except Exception:
+            return None
+        if proc.returncode == 0 and proc.stdout.strip():
+            return candidate
+    return None
+
+
+def _is_ref_checked_out_head(repo_root: Path, ref_name: str) -> bool:
+    """Return True if `ref_name` resolves to the exact same commit as `HEAD`."""
+    try:
+        p_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        p_ref = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{ref_name}^{{commit}}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except Exception:
+        return False
+    return (
+        p_head.returncode == 0
+        and p_ref.returncode == 0
+        and bool(p_head.stdout.strip())
+        and p_head.stdout.strip() == p_ref.stdout.strip()
+    )
+
+
+def _collect_git_diff_and_files(
+    repo_root: Path,
+    *,
+    head_ref: str | None = None,
+    base_ref: str = "origin/main",
+) -> tuple[list[str], str]:
     """Collect changed files and unified diff text from git (fail-open on non-git repos)."""
     if not (repo_root / ".git").exists():
         return [], ""
 
+    target_ref = head_ref.strip() if head_ref else "HEAD"
+    include_worktree = head_ref is None or _is_ref_checked_out_head(repo_root, target_ref)
+
     changed: set[str] = set()
-    for git_args in (
-        ("git", "diff", "--name-only"),
-        ("git", "diff", "--cached", "--name-only"),
-        ("git", "diff", "--name-only", "origin/main...HEAD"),
-    ):
+    name_cmds: list[tuple[str, ...]] = [("git", "diff", "--name-only", f"{base_ref}...{target_ref}")]
+    if include_worktree:
+        name_cmds = [
+            ("git", "diff", "--name-only"),
+            ("git", "diff", "--cached", "--name-only"),
+            *name_cmds,
+        ]
+    for git_args in name_cmds:
         try:
             proc = subprocess.run(
                 list(git_args),
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=15,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception:
             return [], ""
@@ -131,19 +206,19 @@ def _collect_git_diff_and_files(repo_root: Path) -> tuple[list[str], str]:
                     changed.add(rel)
 
     diff_chunks: list[str] = []
-    for git_args in (
-        ("git", "diff", "origin/main...HEAD"),
-        ("git", "diff", "--cached"),
-        ("git", "diff"),
-    ):
+    diff_cmds: list[tuple[str, ...]] = [("git", "diff", f"{base_ref}...{target_ref}")]
+    if include_worktree:
+        diff_cmds.extend([("git", "diff", "--cached"), ("git", "diff")])
+    for git_args in diff_cmds:
         try:
             proc = subprocess.run(
                 list(git_args),
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
-                timeout=4,
+                timeout=15,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception:
             break
@@ -578,14 +653,102 @@ def _run_visual_and_web_asset_checks(
     return visual_summary, web_contract_summary, block_reasons, warnings
 
 
+def _run_blood_pre_pr_check(
+    files_list: Sequence[str],
+    repo_root: Path,
+    *,
+    head_ref: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run Check 6: Shift-Left Blood adversarial static scan on changed .blood/.c/.h files."""
+    blood_targets = [
+        f for f in files_list if Path(f).suffix.lower() in _BLOOD_GATE_EXTENSIONS
+    ]
+    if not blood_targets:
+        return {"triggered": False}, []
+
+    gate_script = repo_root / "scripts" / "blood_pre_pr_gate.py"
+    if not gate_script.is_file():
+        return {"triggered": False, "reason": "gate_script_missing"}, []
+
+    try:
+        import importlib.util
+
+        mod_name = "_pr_verify_blood_gate"
+        gate_mod = sys.modules.get(mod_name)
+        if gate_mod is None or getattr(gate_mod, "__file__", None) != str(gate_script):
+            spec = importlib.util.spec_from_file_location(mod_name, str(gate_script))
+            if spec is None or spec.loader is None:
+                return {"triggered": False, "reason": "spec_load_failed"}, []
+            gate_mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = gate_mod
+            spec.loader.exec_module(gate_mod)
+    except Exception as exc:
+        return {"triggered": True, "error": f"fail_open:{type(exc).__name__}"}, []
+
+    use_git_blob = bool(head_ref) and not _is_ref_checked_out_head(repo_root, str(head_ref))
+    findings: list[dict[str, Any]] = []
+    scan_fn = getattr(gate_mod, "_scan_file_content", None)
+    if not callable(scan_fn):
+        return {"triggered": False, "reason": "scan_fn_missing"}, []
+
+    for rel in blood_targets:
+        text: str | None = None
+        if use_git_blob:
+            try:
+                proc = subprocess.run(
+                    ["git", "show", f"{head_ref}:{rel}"],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=_WIN32_NO_WINDOW,
+                )
+                if proc.returncode == 0:
+                    text = proc.stdout
+            except Exception:
+                text = None
+        else:
+            fpath = repo_root / rel
+            if fpath.is_file():
+                try:
+                    text = fpath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = None
+        if text is None:
+            continue
+        for finding in scan_fn(rel, text):
+            findings.append(
+                {
+                    "rule_id": getattr(finding, "rule_id", ""),
+                    "file": getattr(finding, "file", rel),
+                    "line": getattr(finding, "line", 1),
+                    "message": getattr(finding, "message", ""),
+                }
+            )
+
+    block_reasons = [
+        f"blood_pre_pr_gate[{f['rule_id']}] {f['file']}:{f['line']}: {f['message']}"
+        for f in findings
+    ]
+    return {
+        "triggered": True,
+        "scanned_files": blood_targets,
+        "finding_count": len(findings),
+        "findings": findings,
+    }, block_reasons
+
+
 def evaluate_pr_verification_gate(
     repo_root: Path,
     *,
     changed_files: Sequence[str] | None = None,
     diff_text: str | None = None,
     config: Mapping[str, Any] | None = None,
+    head_ref: str | None = None,
+    base_ref: str = "origin/main",
 ) -> dict[str, Any]:
-    """Evaluate all 5 PR verification checks and return a structured decision dict."""
+    """Evaluate all PR verification checks and return a structured decision dict."""
     root = Path(repo_root)
     if not _is_gate_enabled(root, config):
         return {
@@ -598,7 +761,9 @@ def evaluate_pr_verification_gate(
         }
 
     if changed_files is None and diff_text is None:
-        files_list, effective_diff = _collect_git_diff_and_files(root)
+        files_list, effective_diff = _collect_git_diff_and_files(
+            root, head_ref=head_ref, base_ref=base_ref
+        )
     else:
         effective_diff = str(diff_text or "")
         explicit = [str(p).strip().replace("\\", "/") for p in (changed_files or ()) if str(p).strip()]
@@ -665,6 +830,11 @@ def evaluate_pr_verification_gate(
     block_reasons.extend(visual_blocks)
     warnings.extend(visual_warnings)
 
+    # 6. Shift-Left Blood Adversarial Pre-PR Gate
+    blood_summary, blood_blocks = _run_blood_pre_pr_check(files_list, root, head_ref=head_ref)
+    checks["blood_pre_pr_gate"] = blood_summary
+    block_reasons.extend(blood_blocks)
+
     blocked = bool(block_reasons)
     return {
         "decision": "block" if blocked else "allow",
@@ -726,8 +896,9 @@ def _resolve_worktree_for_branch(branch: str, base_repo: Path) -> Path | None:
             cwd=str(base_repo),
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=15,
             check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
     except Exception:
         return None
@@ -750,19 +921,139 @@ def _resolve_worktree_for_branch(branch: str, base_repo: Path) -> Path | None:
     return None
 
 
-def _resolve_pr_target_repo_root(
+def _split_top_level_shell_commands(cmd_text: str) -> list[str]:
+    """Split a shell command string on top-level separators (`;`, `&&`, `||`, `|`, `\\n`).
+
+    Respects single/double quotes and parenthesized subshells so commands inside
+    quotes or subshells do not leak directory changes to the outer shell.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    i = 0
+    n = len(cmd_text)
+    while i < n:
+        ch = cmd_text[i]
+        if ch == "\\" and in_double and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd_text[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0:
+                if ch in ";\n":
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += 1
+                    continue
+                if ch in "&|" and i + 1 < n and cmd_text[i + 1] == ch:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += 2
+                    continue
+                if ch == "|":
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _extract_pr_command_context(cmd_text: str) -> tuple[list[str], str]:
+    """Return `(preceding_shell_segments, gh_pr_create_segment)`."""
+    segments = _split_top_level_shell_commands(cmd_text)
+    for idx, seg in enumerate(segments):
+        if _GH_PR_CREATE_RE.search(seg):
+            return segments[:idx], seg
+    return [], ""
+
+
+def _simulate_preceding_shell_cwd(
+    preceding_segments: Sequence[str],
+    initial_dir: Path | None,
+) -> Path | None:
+    """Apply ONLY preceding shell directory changes (`cd`/`Set-Location`/`Push-Location`/`popd`).
+
+    Does NOT treat `git -C <path>` or commands after `gh pr create` as shell cwd changes.
+    """
+    current_dir = initial_dir
+    dir_stack: list[Path] = []
+    for seg in preceding_segments:
+        if _SHELL_POPD_CMD_RE.match(seg):
+            if dir_stack:
+                current_dir = dir_stack.pop()
+            continue
+        m = _SHELL_CD_CMD_RE.match(seg)
+        if not m:
+            continue
+        raw_target = next((g for g in m.groups() if g), "").strip()
+        if not raw_target or raw_target.startswith("$") or raw_target == "-":
+            continue
+        cand = Path(raw_target)
+        if not cand.is_absolute() and current_dir is not None:
+            cand = current_dir / cand
+        is_push = bool(re.match(r"^\s*(?:Push-Location|pushd)\b", seg, re.IGNORECASE))
+        if is_push and current_dir is not None:
+            dir_stack.append(current_dir)
+        try:
+            resolved = cand.expanduser().resolve()
+        except OSError:
+            resolved = cand
+        if resolved.is_dir():
+            current_dir = resolved
+    return current_dir
+
+
+def _resolve_pr_target(
     cmd_text: str,
     fallback_ws_root: Path | None,
     *,
     hook_cwd: str | Path | None = None,
-) -> Path | None:
-    """Resolve the actual repo/worktree directory for `gh pr create`.
+) -> tuple[Path | None, str | None, str | None, str | None]:
+    """Resolve `(target_repo_root, explicit_head_ref, base_ref, error_reason)` for `gh pr create`.
 
-    Resolution precedence:
-    1. Explicit `cd` / `Set-Location` / `Push-Location` / `git -C` target in `cmd_text`.
-    2. Matching worktree from `git worktree list --porcelain` for `--head <branch>`.
-    3. Hook `cwd` (if inside a git repo/worktree).
-    4. Fallback `ws_root`.
+    Precedence:
+    1. Compute the effective shell working directory from `hook_cwd` (or `fallback_ws_root`)
+       plus ONLY shell directory-change commands strictly preceding `gh pr create`.
+    2. If `gh pr create` specifies `--head <branch>` / `-H <branch>`:
+       - Explicit `--head` ALWAYS takes precedence over the shell cwd's checked-out `HEAD`.
+       - First check if `<branch>` is checked out in a linked worktree via `git worktree list`.
+       - Otherwise resolve `<branch>` inside the effective repository via `git rev-parse --verify`.
+       - If `<branch>` cannot be resolved, return an error so the guard FAILS CLOSED.
+    3. Otherwise verify the effective repository's checked-out `HEAD`.
     """
     base_dir: Path | None = None
     if hook_cwd:
@@ -772,38 +1063,76 @@ def _resolve_pr_target_repo_root(
     if base_dir is None and fallback_ws_root is not None:
         base_dir = Path(fallback_ws_root)
 
-    # 1. Explicit directory-change or `git -C` in the shell command (use the last match).
-    if cmd_text:
-        matches = list(_CMD_DIR_CHANGE_RE.finditer(cmd_text))
-        for m in reversed(matches):
-            raw_target = next((g for g in m.groups() if g), "").strip()
-            if not raw_target or raw_target.startswith("$"):
-                continue
-            cand = Path(raw_target)
-            if not cand.is_absolute() and base_dir is not None:
-                cand = base_dir / cand
-            git_root = _find_git_root(cand)
-            if git_root is not None:
-                return git_root
+    preceding_segments, pr_segment = _extract_pr_command_context(cmd_text or "")
+    effective_cwd = _simulate_preceding_shell_cwd(preceding_segments, base_dir)
+    effective_repo = (
+        _find_git_root(effective_cwd) if effective_cwd is not None else None
+    )
+    if effective_repo is None and hook_cwd:
+        effective_repo = _find_git_root(Path(str(hook_cwd)))
+    if effective_repo is None and fallback_ws_root is not None:
+        effective_repo = _find_git_root(Path(fallback_ws_root))
 
-        # 2. Match `--head <branch>` / `-H <branch>` against `git worktree list`.
-        head_match = _GH_PR_HEAD_RE.search(cmd_text)
-        if head_match and base_dir is not None:
+    base_ref = "origin/main"
+    if pr_segment:
+        base_match = _GH_PR_BASE_RE.search(pr_segment)
+        if base_match and effective_repo is not None:
+            raw_base = next((g for g in base_match.groups() if g), "").strip()
+            resolved_base = _resolve_git_ref(effective_repo, f"origin/{raw_base}") or _resolve_git_ref(
+                effective_repo, raw_base
+            )
+            if resolved_base:
+                base_ref = resolved_base
+
+        head_match = _GH_PR_HEAD_RE.search(pr_segment)
+        if head_match:
             branch_val = next((g for g in head_match.groups() if g), "").strip()
-            wt_root = _resolve_worktree_for_branch(branch_val, base_dir)
+            if not branch_val:
+                return None, None, base_ref, "explicit --head flag has empty branch value"
+            if effective_repo is None:
+                return (
+                    None,
+                    None,
+                    base_ref,
+                    f"explicit --head '{branch_val}' cannot be verified outside a git repository",
+                )
+            wt_root = _resolve_worktree_for_branch(branch_val, effective_repo)
             if wt_root is not None:
-                return wt_root
+                resolved_wt_ref = _resolve_git_ref(wt_root, branch_val)
+                if resolved_wt_ref is not None:
+                    return wt_root, resolved_wt_ref, base_ref, None
+            resolved_ref = _resolve_git_ref(effective_repo, branch_val)
+            if resolved_ref is not None:
+                return effective_repo, resolved_ref, base_ref, None
+            return (
+                effective_repo,
+                None,
+                base_ref,
+                f"explicit --head '{branch_val}' could not be resolved in {effective_repo}",
+            )
 
-    # 3. Hook `cwd` if it belongs to a git repo/worktree.
-    if hook_cwd:
-        git_root = _find_git_root(Path(str(hook_cwd)))
-        if git_root is not None:
-            return git_root
-
-    # 4. Fallback `ws_root`.
+    if effective_repo is not None:
+        return effective_repo, None, base_ref, None
     if fallback_ws_root is not None:
-        return _find_git_root(Path(fallback_ws_root)) or Path(fallback_ws_root)
-    return None
+        return Path(fallback_ws_root), None, base_ref, None
+    return None, None, base_ref, None
+
+
+def _resolve_pr_target_repo_root(
+    cmd_text: str,
+    fallback_ws_root: Path | None,
+    *,
+    hook_cwd: str | Path | None = None,
+) -> Path | None:
+    """Resolve the effective repo/worktree root for `gh pr create`."""
+    target_repo, _head_ref, _base_ref, err = _resolve_pr_target(
+        cmd_text,
+        fallback_ws_root,
+        hook_cwd=hook_cwd,
+    )
+    if err is not None:
+        return None
+    return target_repo
 
 
 @register_guard(priority=56, phases=("PreToolUse",))
@@ -812,14 +1141,25 @@ def check_pr_verify_gate(ctx: GuardContext) -> dict[str, Any] | None:
     if not ctx.is_cmd or not ctx.cmd_text or not _GH_PR_CREATE_RE.search(ctx.cmd_text):
         return None
     hook_cwd = _extract_hook_cwd(ctx)
-    target_root = _resolve_pr_target_repo_root(
+    ws_path = Path(ctx.ws_root) if ctx.ws_root is not None else None
+    target_root, head_ref, base_ref, resolve_error = _resolve_pr_target(
         ctx.cmd_text,
-        Path(ctx.ws_root) if ctx.ws_root is not None else None,
+        ws_path,
         hook_cwd=hook_cwd,
     )
+    if resolve_error is not None:
+        msg = (
+            "[PR-VERIFY-GATE — HARD BLOCK] Cannot verify PR target before `gh pr create`: "
+            f"{resolve_error}. Fetch/checkout the target branch and re-run."
+        )
+        return _deny_response(msg, ctx.harness)
     if target_root is None:
         return None
-    result = evaluate_pr_verification_gate(target_root)
+    result = evaluate_pr_verification_gate(
+        target_root,
+        head_ref=head_ref,
+        base_ref=base_ref or "origin/main",
+    )
     if result.get("blocked"):
         reasons = "; ".join(str(r) for r in result.get("block_reasons") or ())
         msg = (
@@ -831,6 +1171,7 @@ def check_pr_verify_gate(ctx: GuardContext) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "_resolve_pr_target",
     "_resolve_pr_target_repo_root",
     "check_pr_verify_gate",
     "evaluate_pr_verification_gate",

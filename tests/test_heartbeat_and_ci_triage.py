@@ -152,8 +152,15 @@ class TestHeartbeatSupervisorDaemon:
         r1 = daemon.run_once()
         assert len(r1["actions"]) == 1
         assert r1["actions"][0]["action"] == "nudge"
-        assert invoked[0][:4] == ["fractalpus", "bus", "send", "--cid"]
-        assert invoked[0][4] == cid
+        assert invoked[0][:7] == [
+            "fractalpus",
+            "bus",
+            "send",
+            "--to",
+            cid,
+            "--kind",
+            "HEARTBEAT_ALERT",
+        ]
 
         # Pass 2: advance 120s (total 250s silence) -> rescue sniper + retire --archive
         clock_now[0] += 120.0

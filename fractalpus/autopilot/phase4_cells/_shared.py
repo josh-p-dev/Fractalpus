@@ -11,6 +11,7 @@ import subprocess
 from typing import Any, Callable, Mapping
 
 from fractalpus.autopilot.phase4_cells import get_facade_module
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -267,6 +268,7 @@ def _run_cmd(
             check=False,
             timeout=timeout_s,
             env=dict(env) if env is not None else None,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:

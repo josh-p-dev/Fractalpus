@@ -164,7 +164,7 @@ pub fn sanitize_spoken_text(input: str) -> str needs {} {
         if tok.is_empty() {
             continue
         }
-        if is_git_sha_token(tok.clone()) {
+        if is_git_sha_token(tok) {
             continue
         }
         if !first {
@@ -394,7 +394,7 @@ pub fn compile_cuesheet(
     let safe_max_chars = if max_chunk_chars == 0u64 { 420u64 } else { max_chunk_chars }
     let voices = parse_voices_csv(voices_csv)
 
-    let raw_turns = if parse_dialogue_json_turns(input.clone()) is .Some(jt) {
+    let raw_turns = if parse_dialogue_json_turns(input) is .Some(jt) {
         jt
     } else {
         parse_markdown_turns(input)
@@ -412,12 +412,12 @@ pub fn compile_cuesheet(
         if spoken.is_empty() {
             continue
         }
-        let ch_found = false
-        for c in 0u64..seen_chapters.len() {
+        let ch_found = for c in 0u64..seen_chapters.len() {
             if seen_chapters[c] == turn.chapter {
-                ch_found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ch_found {
             seen_chapters.push(turn.chapter.clone())
@@ -439,7 +439,7 @@ pub fn compile_cuesheet(
         let n_chunks = chunks.len()
         for c_idx in 0u64..n_chunks {
             let chunk = chunks[c_idx].clone()
-            let wc = count_words(chunk.clone())
+            let wc = count_words(chunk)
             total_words = total_words + wc
             let pause_ms: u64 = if c_idx + 1u64 < n_chunks {
                 260u64

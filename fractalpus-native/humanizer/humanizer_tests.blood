@@ -57,12 +57,14 @@ test "dialogue builder converts markdown into two-host DialogueScriptV1" {
     assert(script.turns.len() >= 6u64)
 }
 
+priv fn test_humanizer_entrypoint() needs { std.sys.Stdio, std.sys.Fs } {
+    assert(run_cli_args(["--version", "--json"]) == 0u8)
+    assert(run_cli_args(["health"]) == 0u8)
+}
+
 test "cli run_cli_args handles version, health, score, translate, metaphor, dialogue, and stdin" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
-        let c_ver = run_cli_args(["--version", "--json"])
-        assert(c_ver == 0u8)
-        let c_health = run_cli_args(["health"])
-        assert(c_health == 0u8)
+        test_humanizer_entrypoint()
         let c_score = run_cli_args(["score", "--text", "Hermetic telemetry daemon.", "--json"])
         assert(c_score == 0u8)
         let c_tr = run_cli_args(["translate", "--text", "Hermetic telemetry daemon.", "--style", "executive_plain"])

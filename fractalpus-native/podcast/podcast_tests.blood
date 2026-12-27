@@ -71,10 +71,14 @@ test "verify_audio_manifest is fail-closed on short duration, missing segments, 
     assert(bad_m.reason == "invalid_json")
 }
 
+priv fn test_podcast_entrypoint() needs { std.sys.Stdio, std.sys.Fs } {
+    assert(run_cli_args(["--version", "--json"]) == 0u8)
+    assert(run_cli_args(["health"]) == 0u8)
+}
+
 test "cli run_cli_args handles version, health, plan, compile-cues, and fail-closed verify" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
-        assert(run_cli_args(["--version", "--json"]) == 0u8)
-        assert(run_cli_args(["health"]) == 0u8)
+        test_podcast_entrypoint()
         assert(run_cli_args(["plan", "--json"]) == 0u8)
 
         std.sys.Stdio.Capture.feed_text("{\"actual_duration_seconds\":100,\"min_required_seconds\":2700,\"segment_count\":10,\"missing_segments\":0}")

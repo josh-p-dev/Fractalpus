@@ -158,9 +158,9 @@ pub fn score_text(text: str) -> ScoreReport needs {} {
         if !tok.is_empty() {
             word_count = word_count + 1u64
             let lower = to_lower_ascii(tok)
-            if find_lexicon_entry(lexicon.clone(), lower.clone()) is .Some(entry) {
+            if find_lexicon_entry(lexicon, lower) is .Some(entry) {
                 jargon_count = jargon_count + 1u64
-                if !vec_contains_str(flagged.clone(), entry.term.clone()) {
+                if !vec_contains_str(flagged, entry.term) {
                     flagged.push(entry.term.clone())
                     replacements.push(entry.plain.clone())
                 }
@@ -203,7 +203,7 @@ priv fn capitalize_first(s: str) -> str needs {} {
 }
 
 pub fn translate_text(text: str, metaphor: str, style: str) -> TranslateReport needs {} {
-    let before = score_text(text.clone())
+    let before = score_text(text)
     let lexicon = jargon_lexicon()
     let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
     let add_hook = style == "warm_banter"
@@ -222,11 +222,11 @@ pub fn translate_text(text: str, metaphor: str, style: str) -> TranslateReport n
             }
             let tok_view: view str = text[start..i]
             let tok = tok_view.to_owned()
-            let lower = to_lower_ascii(tok.clone())
-            if find_lexicon_entry(lexicon.clone(), lower) is .Some(entry) {
+            let lower = to_lower_ascii(tok)
+            if find_lexicon_entry(lexicon, lower) is .Some(entry) {
                 let first_upper = !tok.is_empty() && tok.byte(0u64) >= 65u8 && tok.byte(0u64) <= 90u8
                 let plain = if first_upper {
-                    capitalize_first(entry.plain.clone())
+                    capitalize_first(entry.plain)
                 } else {
                     entry.plain.clone()
                 }
@@ -244,7 +244,7 @@ pub fn translate_text(text: str, metaphor: str, style: str) -> TranslateReport n
     }
 
     let translated = out.to_str() ?? text.clone()
-    let after = score_text(translated.clone())
+    let after = score_text(translated)
 
     TranslateReport {
         ok: true,

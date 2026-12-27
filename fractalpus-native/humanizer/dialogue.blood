@@ -66,7 +66,7 @@ pub fn build_dialogue(text: str, hosts_csv: str, metaphor: str) -> DialogueScrip
     let host_a = hosts[0u64].clone()
     let host_b = hosts[1u64].clone()
     let norm_meta = normalize_metaphor_name(metaphor)
-    let frame = build_metaphor_frame(norm_meta.clone())
+    let frame = build_metaphor_frame(norm_meta)
 
     let chapters: Vec<DialogueChapter> = []
     let turns: Vec<DialogueTurn> = []
@@ -108,7 +108,7 @@ pub fn build_dialogue(text: str, hosts_csv: str, metaphor: str) -> DialogueScrip
             let heading = strip_heading_prefix(raw)
             current_title = if heading.is_empty() { "Next Section" } else { heading }
             current_turn_count = 0u64
-            let translated_heading = translate_text(current_title.clone(), norm_meta.clone(), "executive_plain").translated_text
+            let translated_heading = translate_text(current_title, norm_meta, "executive_plain").translated_text
             turns.push(DialogueTurn {
                 speaker: host_a.clone(),
                 text: "Alright, let's shift gears into $translated_heading.",
@@ -128,7 +128,7 @@ pub fn build_dialogue(text: str, hosts_csv: str, metaphor: str) -> DialogueScrip
             if cleaned.is_empty() {
                 continue
             }
-            let tr = translate_text(cleaned, norm_meta.clone(), "warm_banter")
+            let tr = translate_text(cleaned, norm_meta, "warm_banter")
             let sp = if speaker_idx % 2u64 == 0u64 { host_a.clone() } else { host_b.clone() }
             let beat = if speaker_idx % 2u64 == 0u64 { "explain" } else { "callback" }
             let line_text = if speaker_idx % 2u64 == 0u64 {

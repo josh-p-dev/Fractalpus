@@ -7,10 +7,12 @@ test "redact_egress strips secrets, local paths, and ISO timestamps" {
     let win_root = "C:"
     let u_dir = "Users"
     let h_dir = "home"
-    let raw = "OPENROUTER_API_KEY=$sk_val\nBearer eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=$win_root\\$u_dir\\alice\\repo\\a.txt /$u_dir/bob/x /$h_dir/carol/y\nts=2026-12-27T05:58:01Z\n"
+    let raw = "OPENROUTER_API_KEY=$sk_val\nPRIVATE_KEY\t=\t\"line1secret\nline2secret\"\nBearer   eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=$win_root\\$u_dir\\alice\\repo\\a.txt /$u_dir/bob/x /$h_dir/carol/y\nts=2026-12-27T05:58:01Z\n"
     let r = redact_egress(raw)
     assert(r.ok)
     assert(!std.text.contains(r.redacted_text, sk_val))
+    assert(!std.text.contains(r.redacted_text, "line1secret"))
+    assert(!std.text.contains(r.redacted_text, "line2secret"))
     assert(!std.text.contains(r.redacted_text, "eyJhbGciOiJIUzI1NiJ9"))
     assert(!std.text.contains(r.redacted_text, jev_val))
     assert(!std.text.contains(r.redacted_text, "alice"))

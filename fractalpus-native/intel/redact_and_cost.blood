@@ -140,7 +140,7 @@ pub fn redact_egress(input: str) -> RedactReport needs {} {
             let valid_key = true
             while eq_pos < n && bytes[eq_pos] != 61u8 && bytes[eq_pos] != 10u8 && bytes[eq_pos] != 13u8 {
                 let b = bytes[eq_pos]
-                if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95u8 && b != 32u8 {
+                if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95u8 && b != 32u8 && b != 9u8 {
                     valid_key = false
                 }
                 eq_pos = eq_pos + 1u64
@@ -159,8 +159,26 @@ pub fn redact_egress(input: str) -> RedactReport needs {} {
                     out.push_str("=[REDACTED_ENV]")
                     secrets = secrets + 1u64
                     i = eq_pos + 1u64
-                    while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 {
+                    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
                         i = i + 1u64
+                    }
+                    if i < n && (bytes[i] == 34u8 || bytes[i] == 39u8) {
+                        let q = bytes[i]
+                        i = i + 1u64
+                        while i < n && bytes[i] != q {
+                            if bytes[i] == 92u8 && i + 1u64 < n {
+                                i = i + 2u64
+                            } else {
+                                i = i + 1u64
+                            }
+                        }
+                        if i < n && bytes[i] == q {
+                            i = i + 1u64
+                        }
+                    } else {
+                        while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 {
+                            i = i + 1u64
+                        }
                     }
                     line_start = false
                     continue
@@ -168,13 +186,17 @@ pub fn redact_egress(input: str) -> RedactReport needs {} {
             }
         }
 
-        // 2. Bearer token
-        if starts_with_ci(bytes, i, "bearer ") {
-            let j = i + 7u64
+        // 2. Bearer token (allow multiple spaces/tabs after Bearer)
+        if starts_with_ci(bytes, i, "bearer") && i + 6u64 < n && (bytes[i + 6u64] == 32u8 || bytes[i + 6u64] == 9u8) {
+            let ws = i + 6u64
+            while ws < n && (bytes[ws] == 32u8 || bytes[ws] == 9u8) {
+                ws = ws + 1u64
+            }
+            let j = ws
             while j < n && is_token_char(bytes[j]) {
                 j = j + 1u64
             }
-            if j >= i + 15u64 {
+            if j >= ws + 8u64 {
                 out.push_str("Bearer [REDACTED]")
                 secrets = secrets + 1u64
                 i = j

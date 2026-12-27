@@ -110,6 +110,31 @@ jev_adapter = _load_script_module("jev_adapter")
 config_loader = _load_script_module("config_loader")
 org_vitals = _load_script_module("org_vitals")
 
+
+def _load_hook_accelerators() -> Any | None:
+    """Lazy-load ``fractalpus.intel.hook_accelerators`` (pure-stdlib, fail-open)."""
+    mod_name = "fractalpus.intel.hook_accelerators"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    acc_path = _REPO_ROOT / "fractalpus" / "intel" / "hook_accelerators.py"
+    if acc_path.is_file():
+        import importlib.util as _importlib_util
+
+        try:
+            spec = _importlib_util.spec_from_file_location(mod_name, acc_path)
+            if spec is not None and spec.loader is not None:
+                mod = _importlib_util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            sys.modules.pop(mod_name, None)
+    try:
+        return __import__(mod_name, fromlist=["summarize_spooled_output"])
+    except Exception:
+        return None
+
 DEFAULT_THRESHOLD_BYTES = 16384
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
@@ -1110,12 +1135,36 @@ def filter_tool_output(
             except Exception:
                 pass
 
-    # Stage 2: Fast LLM summarizer runs ONLY on spans flagged compress_to_receipt.
+    # Stage 2: Fast LLM summarizer runs ONLY on spans flagged compress_to_receipt,
+    # or embedded Rev-65 semantic log spooler on >8KB outputs (strictly fail-open).
     llm_used = False
     summary: str | None = None
+    semantic_engine: str | None = None
+    semantic_digest: str | None = None
     if action == "compress_to_receipt" and llm_summarizer is not None:
         summary = llm_summarizer(raw_text, receipts)
         llm_used = True
+    elif original_bytes > 8192 and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in (
+        "1", "true", "yes", "on"
+    ):
+        try:
+            acc = _load_hook_accelerators()
+            fn = getattr(acc, "summarize_spooled_output", None) if acc is not None else None
+            if callable(fn):
+                sem_res = fn(
+                    raw_text,
+                    spool_path=str(spool_path),
+                    threshold_bytes=8192,
+                    cache_dir=resolved_spool_dir,
+                )
+                if isinstance(sem_res, Mapping):
+                    semantic_engine = str(sem_res.get("engine") or "")
+                    semantic_digest = str(sem_res.get("digest") or "")
+                    if semantic_engine == "embedded_s2_deepseek_v4_1_1214" and semantic_digest:
+                        summary = semantic_digest
+                        llm_used = True
+        except Exception:
+            pass
 
     card = _build_receipt_card(
         action=action,
@@ -1172,6 +1221,8 @@ def filter_tool_output(
         "source": keep["source"],
         "citations": keep["citations"],
         "llm_used": llm_used,
+        "semantic_engine": semantic_engine,
+        "semantic_digest": semantic_digest,
         "coverage": keep.get("coverage"),
         "failure_reasons": keep.get("failure_reasons") or [],
     }

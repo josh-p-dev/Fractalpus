@@ -14,3 +14,4 @@
   8. Keep `crates/fractalpus-cul/` intact (Waves 1–3).
   9. Preserve pure-Python fallback via `scripts/dual_mode_dispatch.py`.
   10. Log `BLOOD_CALLS`; trip the 4× circuit breaker on >4× retries, >72h red Windows CI, or memory corruption.
+- **Snoop's Dedicated Joint-Roller Mantra:** Whenever a workflow repeats `>= 2x`, forge a small, composable, pipeable Blood CLI primitive and autonomically roll + enforce a `$0` SmartScript so both Fractalpus and downstream repos inherit zero-friction reuse.

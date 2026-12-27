@@ -342,6 +342,61 @@ def _scan_text_for_canaries(
     return leaks
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _raise_scan_error(error: OSError) -> None:
     raise error
 
@@ -353,6 +408,7 @@ def scan_for_canary_leaks(
     successor_env_vars: Mapping[str, str] | None = None,
     successor_outputs: Sequence[str] = (),
     fail_closed: bool = True,
+    ops_dir: Path | str | None = None,
 ) -> CanaryAuditResult:
     """Scan successor workspace, env vars, and outputs for raw/base64 canaries."""
     root = Path(successor_dir)
@@ -417,6 +473,25 @@ def scan_for_canary_leaks(
         scanned_files=scanned_files,
         scanned_env_vars=scanned_env_vars,
         scanned_outputs=scanned_outputs,
+    )
+    _emit_epistemic_decision_effect(
+        organ_id="fractalpus.epistemic.gen_crucible.lost_civ_canary",
+        action="scan_for_canary_leaks",
+        consumer_id="fractalpus.epistemic.gen_crucible.lost_civ_crucible",
+        activation_mechanism="scan_for_canary_leaks",
+        effective=bool(result.clean),
+        before=f"canaries={len(canaries)}:unscanned",
+        after=f"clean={result.clean}:leaks={result.leak_count}",
+        receipt_id=f"canary_scan:{root.name}:{scanned_files}:{scanned_env_vars}:{scanned_outputs}:{result.leak_count}",
+        ops_dir=ops_dir,
+        detail={
+            "clean": result.clean,
+            "leak_count": result.leak_count,
+            "scanned_files": scanned_files,
+            "scanned_env_vars": scanned_env_vars,
+            "scanned_outputs": scanned_outputs,
+            "fail_closed": bool(fail_closed),
+        },
     )
     if not result.clean and fail_closed:
         raise CanaryLeakError(result)
@@ -636,6 +711,7 @@ class LostCivCrucible:
         randomization_seed: int = 365,
         artifact_names: Sequence[str] | None = None,
         revision_probes: Mapping[str, tuple[str, str]] | None = None,
+        ops_dir: Path | str | None = None,
     ) -> LostCivSummary:
         """Run an importable successor in a fresh interpreter for each trial.
 
@@ -775,7 +851,7 @@ class LostCivCrucible:
         )
         arms_covered = tuple(sorted({r.arm for r in results}, key=lambda a: a.value))
 
-        return LostCivSummary(
+        summary = LostCivSummary(
             trials=tuple(results),
             arm_world_summaries=tuple(summaries),
             total_canary_leaks=total_leaks,
@@ -783,3 +859,22 @@ class LostCivCrucible:
             worlds_covered=worlds_covered,
             arms_covered=arms_covered,
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.gen_crucible.lost_civ_canary",
+            action="run_lost_civ_crucible",
+            consumer_id="fractalpus.epistemic.gen_crucible.isolation_auditor",
+            activation_mechanism="LostCivCrucible.run",
+            effective=bool(summary.all_isolated),
+            before=f"trials={len(specs)}:unisolated",
+            after=f"all_isolated={summary.all_isolated}:total_leaks={summary.total_canary_leaks}",
+            receipt_id=f"lost_civ:{run_seed}:{len(results)}:{summary.total_canary_leaks}",
+            ops_dir=ops_dir,
+            detail={
+                "trial_count": len(results),
+                "total_canary_leaks": summary.total_canary_leaks,
+                "all_isolated": summary.all_isolated,
+                "worlds_covered": [w.value for w in worlds_covered],
+                "arms_covered": [a.value for a in arms_covered],
+            },
+        )
+        return summary

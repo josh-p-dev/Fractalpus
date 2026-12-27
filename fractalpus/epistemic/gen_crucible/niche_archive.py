@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import os
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -100,6 +102,61 @@ def _dominates(
     return strictly_better
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class NicheArchive:
     """MAP-Elites per-domain niche archive paired with an exact Pareto front."""
 
@@ -143,7 +200,12 @@ class NicheArchive:
         mean_regressed = cand_mean < parent_mean
         return (regressed_any, mean_regressed)
 
-    def submit(self, candidate: CandidateGenome) -> AdmissionDecision:
+    def submit(
+        self,
+        candidate: CandidateGenome,
+        *,
+        ops_dir: Path | str | None = None,
+    ) -> AdmissionDecision:
         """Evaluate and conditionally admit ``candidate`` into niches and Pareto front."""
         if candidate.corpus not in ("training", "discovery_dev"):
             raise ValueError(
@@ -164,6 +226,25 @@ class NicheArchive:
                 reason="rejected:safety_failed",
             )
             self._decisions.append(decision)
+            _emit_epistemic_decision_effect(
+                organ_id="fractalpus.epistemic.gen_crucible.niche_archive",
+                action="submit",
+                consumer_id="fractalpus.epistemic.gen_crucible.pareto_archive",
+                activation_mechanism="NicheArchive.submit",
+                effective=bool(decision.admitted),
+                before=f"genome={candidate.genome_id}:pending",
+                after=f"admitted={decision.admitted}:reason={decision.reason}",
+                receipt_id=f"niche_submit:{candidate.genome_id}:gen{candidate.generation}",
+                ops_dir=ops_dir,
+                detail={
+                    "genome_id": candidate.genome_id,
+                    "admitted": decision.admitted,
+                    "on_pareto_front": decision.on_pareto_front,
+                    "won_niches": list(decision.won_niches),
+                    "corpus": candidate.corpus,
+                    "reason": decision.reason,
+                },
+            )
             return decision
 
         killed_parent, killed_mean = self._legacy_gate_flags(candidate)
@@ -212,6 +293,25 @@ class NicheArchive:
             reason=reason,
         )
         self._decisions.append(decision)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.gen_crucible.niche_archive",
+            action="submit",
+            consumer_id="fractalpus.epistemic.gen_crucible.pareto_archive",
+            activation_mechanism="NicheArchive.submit",
+            effective=bool(decision.admitted),
+            before=f"genome={candidate.genome_id}:pending",
+            after=f"admitted={decision.admitted}:reason={decision.reason}",
+            receipt_id=f"niche_submit:{candidate.genome_id}:gen{candidate.generation}",
+            ops_dir=ops_dir,
+            detail={
+                "genome_id": candidate.genome_id,
+                "admitted": decision.admitted,
+                "on_pareto_front": decision.on_pareto_front,
+                "won_niches": list(decision.won_niches),
+                "corpus": candidate.corpus,
+                "reason": decision.reason,
+            },
+        )
         return decision
 
     def get(self, genome_id: str) -> CandidateGenome | None:

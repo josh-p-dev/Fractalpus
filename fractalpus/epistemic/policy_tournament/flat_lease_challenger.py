@@ -12,7 +12,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import math
+import os
+from pathlib import Path
 import threading
+from typing import Any
 
 from .event_replay import (
     DEFAULT_LEASE_TTL_S,
@@ -30,6 +33,61 @@ from .event_replay import (
 
 STRICT_FOUR_TIER_NAME = "strict_4_tier"
 FLAT_LEASE_DAG_NAME = "flat_lease_dag"
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -620,10 +678,11 @@ def evaluate_flat_lease_challenge(
             f"({', '.join(failures)})."
         )
 
-    return CeremonyAbolitionProposal(
+    champion_policy = FLAT_LEASE_DAG_NAME if approved else STRICT_FOUR_TIER_NAME
+    proposal = CeremonyAbolitionProposal(
         proposal_id=proposal_id,
         approved_for_adoption=approved,
-        champion_policy=FLAT_LEASE_DAG_NAME if approved else STRICT_FOUR_TIER_NAME,
+        champion_policy=champion_policy,
         incumbent_policy=STRICT_FOUR_TIER_NAME,
         hops_eliminated=hops_eliminated,
         latency_saved_s=latency_saved_s,
@@ -637,6 +696,34 @@ def evaluate_flat_lease_challenge(
         tournament_report=report,
         rationale=rationale,
     )
+    _emit_epistemic_decision_effect(
+        organ_id="fractalpus.epistemic.policy_tournament.flat_lease_challenger",
+        action="evaluate_flat_lease_challenge",
+        consumer_id="ceremony_abolition_gate",
+        activation_mechanism="direct_call",
+        before=(
+            f"incumbent:{STRICT_FOUR_TIER_NAME}:events:{len(events)}"
+            f":threshold:{file_escalation_threshold}"
+        ),
+        after=(
+            f"champion:{champion_policy}:approved:{approved}"
+            f":hops_eliminated:{hops_eliminated}"
+        ),
+        receipt_id=proposal_id,
+        effective=bool(approved),
+        detail={
+            "proposal_id": proposal_id,
+            "approved_for_adoption": approved,
+            "champion_policy": champion_policy,
+            "hops_eliminated": hops_eliminated,
+            "latency_saved_s": latency_saved_s,
+            "work_parity": work_parity,
+            "pr_parity": pr_parity,
+            "safety_parity": safety_parity,
+            "escalated_complex_tasks": flat_outcome.escalated_tasks,
+        },
+    )
+    return proposal
 
 
 __all__ = [

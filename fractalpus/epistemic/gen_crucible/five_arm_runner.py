@@ -11,6 +11,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+import os
+from pathlib import Path
 import random
 from typing import Any, Collection, Mapping, Sequence
 
@@ -273,6 +275,61 @@ def _finite(value: object) -> bool:
         return False
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def compute_sequential_e_value(
     paired_diffs: Sequence[float],
     margin: float = 0.0,
@@ -525,6 +582,7 @@ class FiveArmCrucibleRunner:
         calibration_specimens: Sequence[CalibrationSpecimen] | None = None,
         discovery_task_ids: Collection[str] = (),
         calibration_task_ids: Collection[str] = (),
+        ops_dir: Path | str | None = None,
     ) -> FiveArmReport:
         """Require complete, authenticated evidence before computing any contrast."""
         judge_report = self.judge_qualifier.qualify(
@@ -666,7 +724,7 @@ class FiveArmCrucibleRunner:
             else:
                 verdict = "EXECUTABLE_ORG_PROCESS_CONFIRMED"
 
-        return FiveArmReport(
+        report = FiveArmReport(
             confirmatory_valid=not invalid,
             verdict=verdict,
             judge_report=judge_report,
@@ -690,3 +748,23 @@ class FiveArmCrucibleRunner:
             contrast_e_values=e_values,
             contrast_intervals=intervals,
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.gen_crucible.five_arm_runner",
+            action="evaluate",
+            consumer_id="fractalpus.epistemic.gen_crucible.promotion_gate",
+            activation_mechanism="FiveArmCrucibleRunner.evaluate",
+            effective=bool(report.confirmatory_valid and not report.safety_regression_detected),
+            before=f"trials={len(trials)}:pending",
+            after=f"verdict={report.verdict}:valid={report.confirmatory_valid}:safety_reg={report.safety_regression_detected}",
+            receipt_id=f"five_arm:{gen0.gen_id}:{gen1.gen_id}:{len(trials)}:{report.verdict}",
+            ops_dir=ops_dir,
+            detail={
+                "verdict": report.verdict,
+                "confirmatory_valid": report.confirmatory_valid,
+                "safety_regression_detected": report.safety_regression_detected,
+                "n_tasks": len(tasks),
+                "n_trials": len(trials),
+                "failure_reason_count": len(report.failure_reasons),
+            },
+        )
+        return report

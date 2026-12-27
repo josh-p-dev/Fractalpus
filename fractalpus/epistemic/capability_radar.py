@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -36,6 +37,61 @@ from fractalpus.epistemic.reopen_triggers import (
 
 def _single_line(text: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(text)).strip()
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -566,6 +622,18 @@ class CapabilityRadar:
         self._last_mtime_ns = st.st_mtime_ns
         self._last_size = st.st_size
         self._last_offset = st.st_size
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.capability_radar",
+            action="publish",
+            consumer_id="capability_radar.match_lane",
+            activation_mechanism="direct_call",
+            effective=True,
+            before="unpublished",
+            after=f"published:{card.capability_id}",
+            receipt_id=card.capability_id,
+            ops_dir=self.radar_path.parent,
+            detail={"broadcast_capability_id": card.capability_id, "domains": list(card.affected_domains)},
+        )
         return card
 
     def list_cards(self) -> list[CapabilityBroadcastCard]:
@@ -686,6 +754,22 @@ class CapabilityRadar:
             )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.capability_radar",
+            action="match_lane",
+            consumer_id=f"lane:{lane.lane_id}",
+            activation_mechanism="direct_call",
+            effective=bool(pings),
+            before=f"lane:{lane.lane_id}",
+            after=f"pings={len(pings)}",
+            receipt_id=f"match:{lane.lane_id}:{len(pings)}",
+            ops_dir=self.radar_path.parent,
+            detail={
+                "lane_id": lane.lane_id,
+                "ping_count": len(pings),
+                "elapsed_ms": round(elapsed_ms, 4),
+            },
+        )
         return pings, elapsed_ms
 
     def build_capability_context_packet(
@@ -696,10 +780,13 @@ class CapabilityRadar:
         reopen_registry: ReopenTriggerRegistry | None = None,
         health_map: dict[str, str] | None = None,
         now_utc: str | datetime | None = None,
-        max_chars: int = 800,
+        max_chars: int | None = 800,
     ) -> dict[str, Any]:
-        """Build a compact <=800-char ``CapabilityContextPacket.v1`` of healthy lane pings."""
-        cap_chars = min(max(1, int(max_chars)), 800)
+        """Build a ``CapabilityContextPacket.v1`` of healthy lane pings.
+
+        Honors caller-requested ``max_chars`` (default 800; ``None`` = unbounded).
+        """
+        cap_chars: int | None = max(1, int(max_chars)) if max_chars is not None else None
         unhealthy = {
             "degraded",
             "disabled",
@@ -722,6 +809,24 @@ class CapabilityRadar:
                 continue
             kept.append(ping)
         if not kept:
+            _emit_epistemic_decision_effect(
+                organ_id="fractalpus.epistemic.capability_radar",
+                action="build_capability_context_packet",
+                consumer_id=f"lane:{lane.lane_id}",
+                activation_mechanism="direct_call",
+                effective=False,
+                before=f"pings={len(pings)}:excluded={excluded_unhealthy}",
+                after="items=0:chars=0",
+                receipt_id=f"ctx:{lane.lane_id}:0",
+                ops_dir=self.radar_path.parent,
+                detail={
+                    "lane_id": lane.lane_id,
+                    "items": 0,
+                    "chars": 0,
+                    "excluded_unhealthy": excluded_unhealthy,
+                    "max_chars": cap_chars,
+                },
+            )
             return {
                 "schema": "CapabilityContextPacket.v1",
                 "decision_boundary": decision_boundary,
@@ -737,7 +842,7 @@ class CapabilityRadar:
         items: list[dict[str, Any]] = []
         for ping in kept:
             line = f"- {ping.one_line_ping}"
-            if len("\n".join((*lines, line))) > cap_chars:
+            if cap_chars is not None and len("\n".join((*lines, line))) > cap_chars:
                 break
             lines.append(line)
             items.append(
@@ -748,7 +853,25 @@ class CapabilityRadar:
                     "reasons": list(ping.matched_reasons),
                 }
             )
-        text = "\n".join(lines)[:cap_chars]
+        text = "\n".join(lines)[:cap_chars] if cap_chars is not None else "\n".join(lines)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.capability_radar",
+            action="build_capability_context_packet",
+            consumer_id=f"lane:{lane.lane_id}",
+            activation_mechanism="direct_call",
+            effective=bool(items),
+            before=f"pings={len(pings)}:excluded={excluded_unhealthy}",
+            after=f"items={len(items)}:chars={len(text)}",
+            receipt_id=f"ctx:{lane.lane_id}:{len(items)}",
+            ops_dir=self.radar_path.parent,
+            detail={
+                "lane_id": lane.lane_id,
+                "items": len(items),
+                "chars": len(text),
+                "excluded_unhealthy": excluded_unhealthy,
+                "max_chars": cap_chars,
+            },
+        )
         return {
             "schema": "CapabilityContextPacket.v1",
             "decision_boundary": decision_boundary,
@@ -761,7 +884,29 @@ class CapabilityRadar:
         }
 
     def record_consequence(self, **kwargs: Any) -> ConsequenceChainRecord:
-        return self.consequence_ledger.record_chain(**kwargs)
+        chain = self.consequence_ledger.record_chain(**kwargs)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.capability_radar",
+            action="record_consequence",
+            consumer_id=f"lane:{chain.lane_id}",
+            activation_mechanism="direct_call",
+            effective=bool(chain.effective),
+            provenance="dry_run" if chain.dry_run else "live_execution",
+            before=f"cap:{chain.capability_id}:dry_run={chain.dry_run}",
+            after=f"effective={chain.effective}:miss={chain.miss_reason}",
+            receipt_id=chain.chain_id,
+            ops_dir=self.consequence_ledger.ledger_path.parent,
+            detail={
+                "chain_id": chain.chain_id,
+                "target_capability_id": chain.capability_id,
+                "lane_id": chain.lane_id,
+                "effective": chain.effective,
+                "dry_run": chain.dry_run,
+                "miss_reason": chain.miss_reason,
+                "within_3min_sla": chain.within_3min_sla,
+            },
+        )
+        return chain
 
 
 def _any_glob_overlap(patterns: Iterable[str], files: Iterable[str]) -> bool:

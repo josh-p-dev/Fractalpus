@@ -12,7 +12,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
 from threading import Lock
+from typing import Any
 
 from .judge_qualifier import parse_utc_timestamp
 
@@ -36,6 +39,61 @@ def _require_finite(name: str, value: float) -> float:
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite")
     return fval
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +223,8 @@ class Step8AblationEvaluator:
         self,
         prereg: MechanismPreregistration,
         obs: Step8Observations,
+        *,
+        ops_dir: Path | str | None = None,
     ) -> Step8Verdict:
         """Apply temporal, autonomy, ablation, restoration, and sham checks."""
         reasons: list[str] = []
@@ -225,7 +285,7 @@ class Step8AblationEvaluator:
         if net_drop < prereg.expected_removal_drop_min:
             reasons.append("sham_adjusted_removal_drop_below_min")
 
-        return Step8Verdict(
+        verdict = Step8Verdict(
             causal_chain_confirmed=(len(reasons) == 0),
             temporal_order_valid=temporal_order_valid,
             autonomous_b_confirmed=autonomous_b_confirmed,
@@ -236,3 +296,25 @@ class Step8AblationEvaluator:
             preregistration_digest=prereg.preregistration_digest,
             failure_reasons=tuple(reasons),
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.gen_crucible.step8_ablation",
+            action="evaluate",
+            consumer_id="fractalpus.epistemic.gen_crucible.causal_chain_gate",
+            activation_mechanism="Step8AblationEvaluator.evaluate",
+            effective=bool(verdict.causal_chain_confirmed),
+            before=f"a={prereg.invention_a_id}:b={obs.invention_b_id}:unverified",
+            after=f"confirmed={verdict.causal_chain_confirmed}:reasons={len(verdict.failure_reasons)}",
+            receipt_id=f"step8:{prereg.preregistration_digest[:16]}:{obs.invention_b_id}",
+            ops_dir=ops_dir,
+            detail={
+                "causal_chain_confirmed": verdict.causal_chain_confirmed,
+                "temporal_order_valid": verdict.temporal_order_valid,
+                "autonomous_b_confirmed": verdict.autonomous_b_confirmed,
+                "sham_control_passed": verdict.sham_control_passed,
+                "failure_reason_count": len(verdict.failure_reasons),
+                "removal_drop": verdict.removal_drop,
+                "restoration_recovery_ratio": verdict.restoration_recovery_ratio,
+                "sham_drop": verdict.sham_drop,
+            },
+        )
+        return verdict

@@ -1,0 +1,616 @@
+namespace fractalpus_quality_gates
+
+pub struct MutationSite {
+    pub op: str,
+    pub mutated_op: str,
+    pub line_no: u64,
+    pub func_name: str,
+    pub line_text: str,
+    pub mutated_source: str,
+}
+
+
+// ============================================================================
+// 5. Engine 4: Semantic AST/Token Mutation Witness Probe
+//    (pack: "mutation_witness")
+// ============================================================================
+
+priv fn extract_func_name_from_line(trimmed: str) -> Option<str> {
+    let prefixes = ["pub fn ", "priv fn ", "fn ", "def ", "function "]
+    for pfx in prefixes {
+        if trimmed.starts_with(pfx) {
+            let start = pfx.len()
+            let end = start
+            let n = trimmed.len()
+            while end < n && fl_is_word(trimmed.byte(end)) {
+                end += 1
+            }
+            if end > start {
+                return .Some(fl_slice_owned(trimmed, start, end))
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_site_op(sites: [MutationSite], op: str, line_no: u64) -> bool {
+    for s in sites {
+        if s.op == op && s.line_no == line_no { return true }
+    }
+    false
+}
+
+priv fn fl_find_isolated_lt(line: str) -> Option<u64> {
+    let n = line.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if line.byte(i) == 60 {
+            let prev_is_lt = i > 0 && line.byte(i - 1) == 60
+            let prev_is_dash_eq = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
+            let next_is_bad = i + 1 < n && (line.byte(i + 1) == 60 || line.byte(i + 1) == 61)
+            if !prev_is_lt && !prev_is_dash_eq && !next_is_bad {
+                return .Some(i)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_find_isolated_gt(line: str) -> Option<u64> {
+    let n = line.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if line.byte(i) == 62 {
+            let prev_is_arrow = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
+            let prev_is_gt = i > 0 && line.byte(i - 1) == 62
+            let next_is_bad = i + 1 < n && (line.byte(i + 1) == 62 || line.byte(i + 1) == 61)
+            if !prev_is_arrow && !prev_is_gt && !next_is_bad {
+                return .Some(i)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_replace_at(line: str, pos: u64, old_len: u64, new_tok: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + new_tok.len())
+    out.push_str(fl_slice_owned(line, 0, pos))
+    out.push_str(new_tok)
+    out.push_str(fl_slice_owned(line, pos + old_len, line.len()))
+    out.to_str() ?? line.clone()
+}
+
+priv fn fl_rebuild_source_with_line(lines: [str], target_idx: u64, new_line: str) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.with_capacity(n * 40)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        if i == target_idx {
+            out.push_str(new_line)
+        } else {
+            out.push_str(lines[i])
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fl_leading_spaces(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n || !fl_is_space(s.byte(i)) { return i }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_invert_if_line(raw_line: str) -> Option<str> {
+    let t = raw_line.trim()
+    if !t.starts_with("if ") { return .None }
+    let indent_len = fl_leading_spaces(raw_line)
+    let indent = fl_slice_owned(raw_line, 0, indent_len)
+    if t.ends_with("{") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if !($cond) {")
+    }
+    if t.ends_with(":") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if not ($cond):")
+    }
+    .None
+}
+
+pub fn generate_mutants(source_code: str) -> Vec<MutationSite> {
+    let sites: Vec<MutationSite> = []
+    if source_code.trim().is_empty() { return sites }
+
+    let lines = source_code.lines()
+    let n_lines = lines.len()
+    let current_fn = ""
+
+    loop (idx: u64 = 0) {
+        if idx >= n_lines || idx >= 2000u64 || sites.len() >= 5u64 { break }
+        let raw_line = lines[idx]
+        let line_no = idx + 1
+        let t = raw_line.trim()
+        if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
+        if extract_func_name_from_line(t) is .Some(fname) {
+            current_fn = fname
+            continue(idx + 1)
+        }
+
+        // Rule 1: == <-> !=
+        if sites.len() < 5u64 && !has_site_op(sites, "==", line_no) {
+            if fl_find_substr(raw_line, "==") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "!=")
+                sites.push(MutationSite {
+                    op: "==",
+                    mutated_op: "!=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+        if sites.len() < 5u64 && !has_site_op(sites, "!=", line_no) {
+            if fl_find_substr(raw_line, "!=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "==")
+                sites.push(MutationSite {
+                    op: "!=",
+                    mutated_op: "==",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 2: <= -> > or < -> >=
+        if sites.len() < 5u64 && !has_site_op(sites, "<=", line_no) {
+            if fl_find_substr(raw_line, "<=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, ">")
+                sites.push(MutationSite {
+                    op: "<=",
+                    mutated_op: ">",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_lt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, ">=")
+                sites.push(MutationSite {
+                    op: "<",
+                    mutated_op: ">=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 3: >= -> < or > -> <=
+        if sites.len() < 5u64 && !has_site_op(sites, ">=", line_no) {
+            if fl_find_substr(raw_line, ">=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "<")
+                sites.push(MutationSite {
+                    op: ">=",
+                    mutated_op: "<",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_gt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, "<=")
+                sites.push(MutationSite {
+                    op: ">",
+                    mutated_op: "<=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 4: && <-> || (and Python `and` <-> `or`)
+        if sites.len() < 5u64 && !has_site_op(sites, "&&", line_no) {
+            if fl_find_substr(raw_line, "&&") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "||")
+                sites.push(MutationSite {
+                    op: "&&",
+                    mutated_op: "||",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "||") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "&&")
+                sites.push(MutationSite {
+                    op: "||",
+                    mutated_op: "&&",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "and") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "or")
+                sites.push(MutationSite {
+                    op: "and",
+                    mutated_op: "or",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "or") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "and")
+                sites.push(MutationSite {
+                    op: "or",
+                    mutated_op: "and",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 5: true <-> false / True <-> False (return-value / boolean flip)
+        if sites.len() < 5u64 && !has_site_op(sites, "bool_flip", line_no) {
+            if fl_find_word_pos(raw_line, "true") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "false")
+                sites.push(MutationSite {
+                    op: "true",
+                    mutated_op: "false",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "false") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "true")
+                sites.push(MutationSite {
+                    op: "false",
+                    mutated_op: "true",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "True") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "False")
+                sites.push(MutationSite {
+                    op: "True",
+                    mutated_op: "False",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "False") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "True")
+                sites.push(MutationSite {
+                    op: "False",
+                    mutated_op: "True",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 6: + 1 -> + 0 or - 1 -> - 0
+        if sites.len() < 5u64 && !has_site_op(sites, "+ 1", line_no) {
+            if fl_find_substr(raw_line, "+ 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "+ 0")
+                sites.push(MutationSite {
+                    op: "+ 1",
+                    mutated_op: "+ 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "- 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "- 0")
+                sites.push(MutationSite {
+                    op: "- 1",
+                    mutated_op: "- 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        continue(idx + 1)
+    }
+
+    // Rule 7: Guard inversion (`if cond` -> `if !(cond)`) if fewer than 3 mutants found
+    if sites.len() < 3u64 {
+        let cur_fn2 = ""
+        loop (idx: u64 = 0) {
+            if idx >= n_lines || idx >= 2000u64 || sites.len() >= 3u64 { break }
+            let raw_line = lines[idx]
+            let line_no = idx + 1
+            let t = raw_line.trim()
+            if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
+            if extract_func_name_from_line(t) is .Some(fname) {
+                cur_fn2 = fname
+                continue(idx + 1)
+            }
+            if !has_site_op(sites, "if_cond", line_no) {
+                if fl_invert_if_line(raw_line) is .Some(mut_line) {
+                    sites.push(MutationSite {
+                        op: "if_cond",
+                        mutated_op: "if !(...)",
+                        line_no: line_no,
+                        func_name: cur_fn2.clone(),
+                        line_text: t.clone(),
+                        mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                    })
+                }
+            }
+            continue(idx + 1)
+        }
+    }
+
+    sites
+}
+
+
+priv fn fl_parse_param_names(sig_line: str) -> Vec<str> {
+    let params: Vec<str> = []
+    let .Some(open_idx) = fl_find_substr(sig_line, "(") else { return params }
+    let .Some(inner) = fl_extract_paren_inner(sig_line, open_idx) else { return params }
+    for part in inner.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        // Strip optional `mut ` and `: type`
+        let clean = if p.starts_with("mut ") {
+            fl_slice_owned(p, 4, p.len()).trim()
+        } else {
+            p
+        }
+        let name_end = if fl_find_substr(clean, ":") is .Some(ci) { ci } else { clean.len() }
+        let pname = fl_slice_owned(clean, 0, name_end).trim()
+        if !pname.is_empty() && pname != "self" {
+            params.push(pname)
+        }
+    }
+    params
+}
+
+pub fn fl_parse_functions(source_code: str) -> Vec<FlParsedFunc> {
+    let funcs: Vec<FlParsedFunc> = []
+    let lines = source_code.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n && i < 2000u64 {
+        let t = lines[i].trim()
+        if extract_func_name_from_line(t) is .Some(fname) {
+            let params = fl_parse_param_names(t)
+            let body: Vec<str> = []
+            let is_braced = t.ends_with("{")
+            let brace_depth: u64 = if is_braced { 1u64 } else { 0u64 }
+            let fn_indent = fl_leading_spaces(lines[i])
+            i += 1
+            while i < n && body.len() < 128u64 {
+                let bl = lines[i]
+                let bt = bl.trim()
+                if is_braced {
+                    // Track braces on line
+                    let ln = bt.len()
+                    loop (k: u64 = 0) {
+                        if k >= ln { break }
+                        if bt.byte(k) == 123 { brace_depth += 1 }
+                        else if bt.byte(k) == 125 && brace_depth > 0 { brace_depth -= 1 }
+                        continue(k + 1)
+                    }
+                    if brace_depth == 0 {
+                        i += 1
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                } else {
+                    if bt.is_empty() || is_comment_line(bt) {
+                        i += 1
+                        continue
+                    }
+                    let cur_indent = fl_leading_spaces(bl)
+                    if cur_indent <= fn_indent {
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                }
+            }
+            funcs.push(FlParsedFunc { name: fname, params: params, body_lines: body })
+            continue
+        }
+        i += 1
+    }
+    funcs
+}
+
+pub fn fl_find_func_by_name(funcs: [FlParsedFunc], name: str) -> Option<u64> {
+    let n = funcs.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if funcs[i].name == name { return .Some(i) }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_exec_func(func: FlParsedFunc, args: [FlEvalVal]) -> Option<FlEvalVal> {
+    if func.params.len() != args.len() { return .None }
+    let env: Vec<FlBinding> = []
+    loop (p: u64 = 0) {
+        if p >= func.params.len() { break }
+        env.push(FlBinding { name: func.params[p].clone(), val: fl_val_clone(args[p]) })
+        continue(p + 1)
+    }
+
+    let lines = func.body_lines
+    let n = lines.len()
+    let i: u64 = 0
+    let last_val: Option<FlEvalVal> = .None
+
+    while i < n {
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() || is_comment_line(t) || t == "}" {
+            i += 1
+            continue
+        }
+
+        // `if <cond> {` or `if <cond>:`
+        if t.starts_with("if ") && (t.ends_with("{") || t.ends_with(":")) {
+            let is_braced = t.ends_with("{")
+            let if_indent = fl_leading_spaces(raw)
+            let cond_str = fl_slice_owned(t, 3, t.len() - 1).trim()
+            let .Some(cond_val) = fl_eval_expr(cond_str, env.view_of()) else { return .None }
+            let cond_true = match cond_val {
+                .Bool { v: b } => b
+                .Int { v: k } => k != 0
+            }
+            i += 1
+            if !cond_true {
+                // Skip if block
+                if is_braced {
+                    let depth: u64 = 1
+                    while i < n && depth > 0 {
+                        let bt = lines[i].trim()
+                        loop (k: u64 = 0) {
+                            if k >= bt.len() { break }
+                            if bt.byte(k) == 123 { depth += 1 }
+                            else if bt.byte(k) == 125 && depth > 0 { depth -= 1 }
+                            continue(k + 1)
+                        }
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        let bt = lines[i].trim()
+                        if bt.is_empty() || is_comment_line(bt) {
+                            i += 1
+                            continue
+                        }
+                        let cur_indent = fl_leading_spaces(lines[i])
+                        if cur_indent <= if_indent { break }
+                        i += 1
+                    }
+                }
+            }
+            continue
+        }
+
+        // `return <expr>`
+        if t.starts_with("return ") {
+            let expr = fl_slice_owned(t, 7, t.len()).trim()
+            let clean = if expr.ends_with(";") { fl_slice_owned(expr, 0, expr.len() - 1).trim() } else { expr }
+            return fl_eval_expr(clean, env.view_of())
+        }
+
+        // `let x = <expr>` or `x = <expr>` (ensure `=` is not `==`, `!=`, `<=`, `>=`)
+        let stmt = if t.starts_with("let ") {
+            fl_slice_owned(t, 4, t.len()).trim()
+        } else {
+            t.clone()
+        }
+        let assign_eq: Option<u64> = .None
+        loop (k: u64 = 0) {
+            if k >= stmt.len() { break }
+            if stmt.byte(k) == 61 {
+                let prev_op = k > 0 && (stmt.byte(k - 1) == 61 || stmt.byte(k - 1) == 33 || stmt.byte(k - 1) == 60 || stmt.byte(k - 1) == 62)
+                let next_eq = k + 1 < stmt.len() && stmt.byte(k + 1) == 61
+                if !prev_op && !next_eq {
+                    assign_eq = .Some(k)
+                    break
+                }
+            }
+            continue(k + 1)
+        }
+        if assign_eq is .Some(eq_pos) {
+            let lhs_raw = fl_slice_owned(stmt, 0, eq_pos).trim()
+            let name_end = if fl_find_substr(lhs_raw, ":") is .Some(ci) { ci } else { lhs_raw.len() }
+            let var_name = fl_slice_owned(lhs_raw, 0, name_end).trim()
+            let rhs_raw = fl_slice_owned(stmt, eq_pos + 1, stmt.len()).trim()
+            let rhs = if rhs_raw.ends_with(";") { fl_slice_owned(rhs_raw, 0, rhs_raw.len() - 1).trim() } else { rhs_raw }
+            let .Some(val) = fl_eval_expr(rhs, env.view_of()) else { return .None }
+            fl_set_binding(mut env, var_name, val)
+            i += 1
+            continue
+        }
+
+        // Trailing expression (e.g. `false` or `a + b`)
+        let clean_expr = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        last_val = fl_eval_expr(clean_expr, env.view_of())
+        i += 1
+    }
+
+    last_val
+}
+
+pub fn fl_extract_paren_with_end(s: str, open_idx: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if open_idx >= n || s.byte(open_idx) != 40 {
+        return .None
+    }
+    let depth: u64 = 0
+    loop (i: u64 = open_idx) {
+        if i >= n { return .None }
+        let b = s.byte(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return .Some((fl_slice_owned(s, open_idx + 1, i), i))
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn fl_parse_call_expr(call_str: str) -> Option<(str, Vec<FlEvalVal>)> {
+    let t = call_str.trim()
+    let .Some(open_idx) = fl_find_substr(t, "(") else { return .None }
+    let fname = fl_slice_owned(t, 0, open_idx).trim()
+    if fname.is_empty() { return .None }
+    // Validate fname is a single clean identifier (no spaces or operators)
+    loop (fi: u64 = 0) {
+        if fi >= fname.len() { break }
+        if !fl_is_word(fname.byte(fi)) { return .None }
+        continue(fi + 1)
+    }
+    let .Some(paren_pair) = fl_extract_paren_with_end(t, open_idx) else { return .None }
+    // Require FULL expression consumption: ZERO trailing tokens (rejects `gate(2) or 1`!)
+    if paren_pair.1 + 1 != t.len() {
+        return .None
+    }
+    let inner = paren_pair.0
+    let empty_env: Vec<FlBinding> = []
+    let args: Vec<FlEvalVal> = []
+    if !inner.trim().is_empty() {
+        for part in inner.split(",") {
+            let .Some(av) = fl_eval_expr(part.trim(), empty_env.view_of()) else { return .None }
+            args.push(av)
+        }
+    }
+    .Some((fname, args))
+}

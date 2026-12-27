@@ -1,0 +1,770 @@
+/// `rebind`, `retire`, and `send` CLI verb handlers and routing helpers.
+namespace bus_comms.lifecycle
+
+
+priv fn resolve_existing_binding_cid(role_key: str, ops_dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let dir_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.load_directory(ops_dir)
+    let .Some(bus_comms.envelope.JsonVal.Obj(dm)) = dir_opt else {
+        return ""
+    }
+    let entries_opt: Option<std.SecureMap<str, bus_comms.envelope.JsonVal>> = try bus_comms.envelope.json_get_obj(dm, "entries")
+    let .Some(entries) = entries_opt else {
+        return ""
+    }
+    let key = role_key.trim()
+    if entries.get_view_str(key) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+        return bus_comms.envelope.json_get_str(ev, "conversation_id").trim()
+    }
+    ""
+}
+
+pub fn verb_rebind(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let role_key: str = ""
+    let new_cid: str = ""
+    let old_cid: str = ""
+    let ops_dir: str = ""
+    let shifts_dir: str = ""
+    let notify: bool = false
+
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--role-key" && i + 1u64 < n {
+            role_key = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--new-cid" && i + 1u64 < n {
+            new_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--old-cid" && i + 1u64 < n {
+            old_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--notify" {
+            notify = true
+            i += 1u64
+        } else {
+            write_json_err(BusError.InvalidInput { detail: "unknown or incomplete flag in rebind: $a" })
+            return 2u8
+        }
+    }
+
+    if role_key.trim().is_empty() || new_cid.trim().is_empty() {
+        write_json_err(BusError.InvalidInput { detail: "rebind requires --role-key and --new-cid" })
+        return 2u8
+    }
+    let eff_ops = bus_comms.directory.resolve_comms_ops_dir(ops_dir, ".")
+    let extra_dirs: Vec<str> = []
+    if !shifts_dir.trim().is_empty() {
+        extra_dirs.push(shifts_dir.clone())
+    }
+
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+        try {
+            // P1 #15: Resolve previous binding BEFORE mutating directory.
+            let resolved_old_cid = old_cid.trim()
+            if resolved_old_cid.is_empty() {
+                resolved_old_cid = resolve_existing_binding_cid(role_key, eff_ops)
+            }
+            if resolved_old_cid.is_empty() {
+                fail BusError.InvalidInput { detail: "rebind: --old-cid omitted and no existing binding found for $role_key" }
+            }
+
+            let rargs = bus_comms.directory.RebindArgs {
+                role_key: role_key.clone(),
+                new_cid: new_cid.clone(),
+                old_cid: resolved_old_cid.clone(),
+            }
+            let _ = try {
+                bus_comms.directory.rebind_logical_role(rargs, eff_ops)?
+            } catch {
+                _ => fail BusError.IoFailed { detail: "rebind_logical_role failed" },
+            }
+            let cards = (try bus_comms.directory.discover_shift_cards(eff_ops, extra_dirs)).ok() ?? []
+            let updated_cards: u64 = 0u64
+            let child_cids: Vec<str> = []
+            let errors: Vec<str> = []
+            for cv in cards {
+                if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                    let p1 = bus_comms.envelope.json_get_str(cm, "parent_cid").trim()
+                    let p2 = bus_comms.envelope.json_get_str(cm, "parent_conversation_id").trim()
+                    let src = bus_comms.envelope.json_get_str(cm, "_source_path")
+                    let matches_old = p1 == resolved_old_cid || p2 == resolved_old_cid
+                    if matches_old && !src.is_empty() {
+                        let copy = cm.clone()
+                        copy.insert("parent_cid", bus_comms.envelope.JsonVal.Str(new_cid.clone()))
+                        copy.insert("parent_conversation_id", bus_comms.envelope.JsonVal.Str(new_cid.clone()))
+                        let _ = copy.remove("_source_path")
+                        match try atomic_write_json(src, bus_comms.envelope.JsonVal.Obj(move copy)) {
+                            .Ok(_) => {
+                                updated_cards += 1u64
+                                let child_cid = bus_comms.envelope.json_get_str(cm, "conversation_id")
+                                if !child_cid.is_empty() {
+                                    child_cids.push(move child_cid)
+                                }
+                            },
+                            .Err(err) => {
+                                errors.push("card update failed ($src): ${format_bus_error(err)}")
+                            },
+                        }
+                    }
+                }
+            }
+
+            // P1 #8: Update child directory entries' `parent_cid` so `@parent` routing resolves `new_cid`.
+            let child_cid_set = new_secure_bool_map()?
+            for ccid in child_cids {
+                child_cid_set.insert(ccid.clone(), true)
+            }
+            let updated_dir_children: u64 = 0u64
+            if (try bus_comms.directory.load_directory(eff_ops)) is .Ok(bus_comms.envelope.JsonVal.Obj(dm)) {
+                if (try bus_comms.envelope.json_get_obj(dm, "entries")) is .Ok(entries) {
+                    let rebind_keys: Vec<str> = []
+                    let rebind_cids: Vec<str> = []
+                    let rebind_metas: Vec<bus_comms.directory.EntryMeta> = []
+                    for dk in entries.keys_view() {
+                        if entries.get_view_str(dk) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                            let ecid = bus_comms.envelope.json_get_str(ev, "conversation_id").trim()
+                            let ep = bus_comms.envelope.json_get_str(ev, "parent_cid").trim()
+                            let is_child = ep == resolved_old_cid || (!ecid.is_empty() && child_cid_set.contains_str(ecid))
+                            if is_child && !ecid.is_empty() {
+                                rebind_keys.push(dk.clone())
+                                rebind_cids.push(ecid.clone())
+                                rebind_metas.push(bus_comms.directory.EntryMeta {
+                                    slot: bus_comms.envelope.json_get_str(ev, "slot"),
+                                    role: bus_comms.envelope.json_get_str(ev, "role"),
+                                    level: bus_comms.envelope.json_get_str(ev, "level"),
+                                    parent_cid: new_cid.clone(),
+                                    owned_globs: bus_comms.envelope.json_get_str_list(ev, "owned_globs"),
+                                    topics: bus_comms.envelope.json_get_str_list(ev, "topics"),
+                                })
+                            }
+                        }
+                    }
+                    for ridx in 0u64..rebind_keys.len() {
+                        let rk = rebind_keys[ridx].clone()
+                        let rcid = rebind_cids[ridx].clone()
+                        let rmeta = rebind_metas[ridx].clone()
+                        let reg_err: Option<str> = try {
+                            let _ = bus_comms.directory.register_entry(rk, rcid, rmeta, eff_ops)?
+                            .None
+                        } catch {
+                            std.sys.IoError { path, .. } => .Some("io error: $path"),
+                            std.Malformed { at } => .Some("malformed at byte $at"),
+                        }
+                        if reg_err is .Some(err_msg) {
+                            errors.push("directory child parent_cid update failed for $rk ($rcid): $err_msg")
+                        } else {
+                            updated_dir_children += 1u64
+                            if !child_cid_set.contains_str(rcid) {
+                                child_cid_set.insert(rcid.clone(), true)
+                                child_cids.push(rcid)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let notified: u64 = 0u64
+            let spooled: u64 = 0u64
+            if notify && !child_cids.is_empty() {
+                let cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig> = try get_rpc_cfg(eff_ops)
+                for ccid in child_cids {
+                    let msg = "Parent role $role_key rebound from $resolved_old_cid to $new_cid."
+                    let delivered = false
+                    if cfg_opt is .Some(cfg) {
+                        let rpc_res: Result<bus_comms.envelope.JsonVal, bus_comms.connect_rpc.ConnectRpcError> = try bus_comms.connect_rpc.send_cascade_message(cfg, ccid, msg)
+                        if rpc_res.is_ok() {
+                            delivered = true
+                            notified += 1u64
+                        }
+                    }
+                    if !delivered {
+                        let empty_p = new_secure_obj()?
+                        let emeta = bus_comms.envelope.default_envelope_meta()
+                        let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = try bus_comms.envelope.make_envelope(ccid, "HANDOFF", .Some("URGENT"), msg, empty_p, emeta)
+                        if env_opt is .Some(env) {
+                            let spool_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox(ccid, env, eff_ops, "rebind_notify_fallback")
+                            if spool_opt.is_some() {
+                                spooled += 1u64
+                            } else {
+                                errors.push("rebind spool failed for $ccid")
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ok = errors.is_empty()
+            let out = new_secure_obj()?
+            out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+            out.insert("role_key", bus_comms.envelope.JsonVal.Str(move role_key))
+            out.insert("old_cid", bus_comms.envelope.JsonVal.Str(move resolved_old_cid))
+            out.insert("new_cid", bus_comms.envelope.JsonVal.Str(move new_cid))
+            out.insert("updated_cards", bus_comms.envelope.JsonVal.Int(updated_cards.to_i64()))
+            out.insert("updated_directory_children", bus_comms.envelope.JsonVal.Int(updated_dir_children.to_i64()))
+            out.insert("notified", bus_comms.envelope.JsonVal.Int(notified.to_i64()))
+            out.insert("spooled", bus_comms.envelope.JsonVal.Int(spooled.to_i64()))
+            out.insert("errors", str_vec_to_json_arr(errors))
+            bus_comms.envelope.JsonVal.Obj(move out)
+        }
+    }
+    match res {
+        .Ok(v) => {
+            let ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}
+
+priv fn is_card_completed_for_retire(
+    cm: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    child_cid: str,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let st = bus_comms.envelope.json_get_str(cm, "status")
+    if is_terminal_status(st) {
+        return true
+    }
+    let done_path = bus_comms.envelope.json_get_str(cm, "done_sentinel").trim()
+    if done_path.is_empty() {
+        let od = bus_comms.envelope.json_get_str(cm, "output_dir").trim()
+        if !od.is_empty() {
+            done_path = std.path.join(od, "DONE.json")
+        }
+    }
+    if !done_path.is_empty() {
+        if load_json_obj_file(done_path) is .Some(dm) {
+            let d_st = bus_comms.envelope.json_get_str(dm, "status")
+            let d_cid = bus_comms.envelope.json_get_str(dm, "conversation_id").trim()
+            if !d_cid.is_empty() && d_cid == child_cid.trim() && is_valid_done_status(d_st) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_child_confirmed_non_running(
+    cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig>,
+    child_cid: str,
+) -> bool needs { bus_comms.connect_rpc.ConnectRpcTransport, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if cfg_opt is .Some(cfg) {
+        if (try bus_comms.connect_rpc.get_conversation_raw(cfg, child_cid)) is .Ok(raw) {
+            if extract_tidy_conv_fields(raw) is .Some(f) {
+                return !f.run_state.is_empty() && f.run_state != "RUNNING" && f.run_state != "UNKNOWN"
+            }
+        }
+    }
+    false
+}
+
+priv fn is_non_routable_card(cm: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> bool {
+    let st = to_ascii_lower(bus_comms.envelope.json_get_str(cm, "status").trim())
+    if st == "retired"
+        || st == "archived"
+        || st == "closed"
+        || st == "quarantined_live"
+        || st == "retire_pending"
+        || st == "unresolved_create"
+        || st == "failed_post_create" {
+        return true
+    }
+    if json_get_bool_or(cm, "retired", false)
+        || json_get_bool_or(cm, "archived", false)
+        || json_get_bool_or(cm, "quarantined", false) {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(cm, "retired_utc").trim().is_empty() {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(cm, "retired_at_utc").trim().is_empty() {
+        return true
+    }
+    false
+}
+
+pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let target_cid: str = ""
+    let archive: bool = true
+    let recursive: bool = true
+    let reap_orphans: bool = false
+    let dry_run: bool = false
+    let force: bool = false
+    let ops_dir: str = ""
+    let shifts_dir: str = ""
+    let repo_root: str = "."
+    let registry_json: str = ""
+
+    let parse_res: Result<(), BusError> = try {
+        let i: u64 = 1u64
+        let n = args.len()
+        while i < n {
+            let a = args[i]
+            if a == "--conversation-id" || a == "--cid" {
+                target_cid = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--archive" {
+                archive = true
+                i += 1u64
+            } else if a == "--no-archive" {
+                archive = false
+                i += 1u64
+            } else if a == "--no-recursive" {
+                recursive = false
+                i += 1u64
+            } else if a == "--reap-orphans" {
+                reap_orphans = true
+                i += 1u64
+            } else if a == "--no-reap-orphans" {
+                reap_orphans = false
+                i += 1u64
+            } else if a == "--dry-run" {
+                dry_run = true
+                i += 1u64
+            } else if a == "--force" {
+                force = true
+                i += 1u64
+            } else if a == "--ops-dir" {
+                ops_dir = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--shifts-dir" {
+                shifts_dir = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--repo-root" {
+                repo_root = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--registry-json" {
+                registry_json = next_flag_value(args, i, a)?
+                i += 2u64
+            } else {
+                fail BusError.InvalidInput { detail: "unknown or incomplete flag in retire: $a" }
+            }
+        }
+    }
+    if parse_res is .Err(e) {
+        write_json_err(e)
+        return 2u8
+    }
+
+    // P0 #1: Require explicit selector (--conversation-id/--cid or --reap-orphans).
+    if target_cid.trim().is_empty() && !reap_orphans {
+        write_json_err(BusError.InvalidInput { detail: "retire requires an explicit selector (--conversation-id/--cid or --reap-orphans)" })
+        return 2u8
+    }
+
+    let eff_ops = bus_comms.directory.resolve_comms_ops_dir(ops_dir, repo_root)
+    let extra_dirs: Vec<str> = []
+    if !shifts_dir.trim().is_empty() {
+        extra_dirs.push(shifts_dir.clone())
+    }
+
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+        try {
+            let cards = (try bus_comms.directory.discover_shift_cards(eff_ops, extra_dirs)).ok() ?? []
+            let cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig> = try get_rpc_cfg(eff_ops)
+            let visited = new_secure_bool_map()?
+            let root_cids = new_secure_bool_map()?
+            let queue: Vec<str> = []
+            if !target_cid.trim().is_empty() {
+                let tcid = target_cid.trim()
+                root_cids.insert(tcid.clone(), true)
+                queue.push(move tcid)
+            } else if reap_orphans {
+                for cv in cards {
+                    if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                        let st = bus_comms.envelope.json_get_str(cm, "status")
+                        if is_terminal_status(st) {
+                            let c = bus_comms.envelope.json_get_str(cm, "conversation_id")
+                            if !c.is_empty() {
+                                root_cids.insert(c.clone(), true)
+                                queue.push(move c)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 1: Compute exact retirement plan BEFORE any mutations.
+            let plan_cids: Vec<str> = []
+            let plan_worktrees: Vec<str> = []
+            let skipped_active_children: Vec<str> = []
+            let q_idx: u64 = 0u64
+            while q_idx < queue.len() {
+                let cid = queue[q_idx].clone()
+                q_idx += 1u64
+                if cid.is_empty() || visited.contains_str(cid) {
+                    continue
+                }
+                visited.insert(cid.clone(), true)
+                plan_cids.push(cid.clone())
+
+                if recursive {
+                    for cv in cards {
+                        if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                            let p1 = bus_comms.envelope.json_get_str(cm, "parent_cid")
+                            let p2 = bus_comms.envelope.json_get_str(cm, "parent_conversation_id")
+                            if p1 == cid || p2 == cid {
+                                let child = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+                                if !child.is_empty() && !visited.contains_str(child) {
+                                    // P1 #1: Protect live RUNNING children without valid DONE.json unless `--force`.
+                                    if !force && !root_cids.contains_str(child) {
+                                        let has_done = is_card_completed_for_retire(cm, child)
+                                        if !has_done && !is_child_confirmed_non_running(cfg_opt, child) {
+                                            visited.insert(child.clone(), true)
+                                            skipped_active_children.push(move child)
+                                            continue
+                                        }
+                                    }
+                                    queue.push(move child)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for cv in cards {
+                    if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                        if bus_comms.envelope.json_get_str(cm, "conversation_id") == cid {
+                            let wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
+                            if !wt.is_empty() {
+                                let can_rm = (try verify_worktree_removal_identity(repo_root, wt, cid, cards)).ok() ?? false
+                                if can_rm {
+                                    plan_worktrees.push(move wt)
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            // P0 #1: Return dry-run plan BEFORE ANY mutations!
+            if dry_run {
+                let out = new_secure_obj()?
+                out.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+                out.insert("dry_run", bus_comms.envelope.JsonVal.Bool(true))
+                out.insert("would_retire_count", bus_comms.envelope.JsonVal.Int(plan_cids.len().to_i64()))
+                out.insert("would_retire", str_vec_to_json_arr(plan_cids))
+                out.insert("would_prune_worktrees", str_vec_to_json_arr(plan_worktrees))
+                out.insert("skipped_active_children", str_vec_to_json_arr(skipped_active_children))
+                out.insert("retired_count", bus_comms.envelope.JsonVal.Int(0))
+                out.insert("retired", str_vec_to_json_arr([]))
+                out.insert("pruned_worktrees", bus_comms.envelope.JsonVal.Int(0))
+                bus_comms.envelope.JsonVal.Obj(move out)
+            } else {
+                // Phase 2: Execute retirement mutations.
+                let retired_cids: Vec<str> = []
+                let pruned_worktrees: u64 = 0u64
+                let errors: Vec<str> = []
+
+                for cid in plan_cids {
+                    let title: str = ""
+                    let wt_path: str = ""
+                    let card_src: str = ""
+                    let card_registry_json: str = ""
+                    let matched_card: Option<std.SecureMap<str, bus_comms.envelope.JsonVal>> = .None
+                    for cv in cards {
+                        if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                            if bus_comms.envelope.json_get_str(cm, "conversation_id") == cid {
+                                title = bus_comms.envelope.json_get_str(cm, "title")
+                                wt_path = bus_comms.envelope.json_get_str(cm, "worktree_path")
+                                card_src = bus_comms.envelope.json_get_str(cm, "_source_path")
+                                card_registry_json = bus_comms.envelope.json_get_str(cm, "registry_json").trim()
+                                matched_card = .Some(cm.clone())
+                                break
+                            }
+                        }
+                    }
+
+                    // P1 #2: When archival is requested, perform remote archival FIRST and FAIL CLOSED
+                    // if RPC config is missing or remote archival fails — NEVER release ownership or
+                    // remove worktree/directory until archival succeeds.
+                    if archive {
+                        let .Some(cfg) = cfg_opt else {
+                            errors.push("archive requested for $cid but ConnectRPC config is missing (fail-closed: ownership retained)")
+                            continue
+                        }
+                        let ann = bus_comms.connect_rpc.ConversationAnnotations {
+                            pinned: false,
+                            archived: true,
+                            title: title.clone(),
+                        }
+                        let ann_res: Result<bus_comms.envelope.JsonVal, bus_comms.connect_rpc.ConnectRpcError> = try bus_comms.connect_rpc.update_annotations(cfg, cid, ann)
+                        if ann_res is .Err(err) {
+                            errors.push("update_annotations failed for $cid (ownership retained; retryable retire_pending): ${format_rpc_error(err)}")
+                            if matched_card is .Some(mc) && !card_src.is_empty() {
+                                let pending = mc.clone()
+                                pending.insert("status", bus_comms.envelope.JsonVal.Str("retire_pending"))
+                                pending.insert("archived", bus_comms.envelope.JsonVal.Bool(false))
+                                pending.insert("retired", bus_comms.envelope.JsonVal.Bool(false))
+                                let _ = pending.remove("_source_path")
+                                if (try atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move pending))) is .Err(_) {}
+                            }
+                            continue
+                        }
+                    }
+
+                    // Remote archival succeeded (or `--no-archive`): commit terminal retired state.
+                    let now_iso = bus_comms.envelope.utc_now_iso()
+                    if matched_card is .Some(mc) && !card_src.is_empty() {
+                        let copy = mc.clone()
+                        copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
+                        copy.insert("retired", bus_comms.envelope.JsonVal.Bool(true))
+                        copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archive))
+                        copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                        copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                        copy.insert("retired_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                        let _ = copy.remove("_source_path")
+                        atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move copy))?
+                    }
+
+                    // P1 #5: Release registry ownership for retired CID (from `--registry-json` and card's `registry_json`).
+                    let reg_targets: Vec<str> = []
+                    if !registry_json.trim().is_empty() {
+                        reg_targets.push(registry_json.trim())
+                    }
+                    if !card_registry_json.is_empty() && card_registry_json != registry_json.trim() {
+                        reg_targets.push(card_registry_json.clone())
+                    }
+                    for rpath in reg_targets {
+                        if (try mark_registry_entry_retired(rpath, cid, archive)) is .Err(err) {
+                            errors.push("registry retire failed for $cid ($rpath): ${format_bus_error(err)}")
+                        }
+                    }
+
+                    let unreg_res: Result<bus_comms.envelope.JsonVal, std.sys.IoError> = try bus_comms.directory.unregister_entry(cid, eff_ops)
+                    if unreg_res is .Err(err) {
+                        errors.push("unregister_entry failed for $cid: ${err.path}")
+                    }
+                    if !wt_path.trim().is_empty() {
+                        match try remove_worktree_verified(repo_root, wt_path, cid, cards) {
+                            .Ok(true) => {
+                                pruned_worktrees += 1u64
+                            },
+                            .Ok(false) => (),
+                            .Err(err) => {
+                                errors.push("worktree remove failed for $cid ($wt_path): ${format_bus_error(err)}")
+                            },
+                        }
+                    }
+                    retired_cids.push(cid.clone())
+                }
+
+                let ok = errors.is_empty()
+                let out = new_secure_obj()?
+                out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+                out.insert("dry_run", bus_comms.envelope.JsonVal.Bool(false))
+                out.insert("retired_count", bus_comms.envelope.JsonVal.Int(retired_cids.len().to_i64()))
+                out.insert("retired", str_vec_to_json_arr(retired_cids))
+                out.insert("skipped_active_children", str_vec_to_json_arr(skipped_active_children))
+                out.insert("pruned_worktrees", bus_comms.envelope.JsonVal.Int(pruned_worktrees.to_i64()))
+                out.insert("errors", str_vec_to_json_arr(errors))
+                bus_comms.envelope.JsonVal.Obj(move out)
+            }
+        }
+    }
+    match res {
+        .Ok(v) => {
+            let ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}
+
+pub fn verb_send(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let to_addr: str = ""
+    let message: str = ""
+    let from_cid: str = ""
+    let kind_str: str = "PROGRESS"
+    let ops_dir: str = ""
+    let shifts_dirs: Vec<str> = []
+
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--to" && i + 1u64 < n {
+            to_addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--message" && i + 1u64 < n {
+            message = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--from" && i + 1u64 < n {
+            from_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--kind" && i + 1u64 < n {
+            kind_str = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            write_json_err(BusError.InvalidInput { detail: "unknown or incomplete flag in send: $a" })
+            return 2u8
+        }
+    }
+
+    if to_addr.trim().is_empty() || message.trim().is_empty() {
+        write_json_err(BusError.InvalidInput { detail: "send requires --to and --message" })
+        return 2u8
+    }
+    let eff_ops = bus_comms.directory.resolve_comms_ops_dir(ops_dir, ".")
+
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+        try {
+            let raw_recipients = (try bus_comms.directory.resolve_address(to_addr, from_cid, eff_ops, shifts_dirs)).ok() ?? []
+            // P1 #4/#5 defense-in-depth: exclude retired/quarantined shift-card CIDs from resolved recipients
+            // so slot reuse and quarantined workers do not receive ordinary delivery.
+            let excluded_cids = new_secure_bool_map()?
+            let send_cards = (try bus_comms.directory.discover_shift_cards(eff_ops, shifts_dirs)).ok() ?? []
+            for cv in send_cards {
+                if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                    if is_non_routable_card(cm) {
+                        let rc = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+                        if !rc.is_empty() {
+                            excluded_cids.insert(move rc, true)
+                        }
+                    }
+                }
+            }
+            let recipients: Vec<bus_comms.directory.ResolvedRecipient> = []
+            for r in raw_recipients {
+                if excluded_cids.contains_str(r.conversation_id.trim()) {
+                    continue
+                }
+                recipients.push(r.clone())
+            }
+            let payload = new_secure_obj()?
+            let emeta = bus_comms.envelope.default_envelope_meta()
+            emeta.sender_cid = from_cid.clone()
+            let env = try {
+                bus_comms.envelope.make_envelope(to_addr, kind_str, .None, message, payload, emeta)?
+            } catch {
+                _ => fail BusError.InvalidInput { detail: "invalid envelope kind or message" },
+            }
+            let rendered = bus_comms.envelope.render_push_text(env)
+            let cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig> = try get_rpc_cfg(eff_ops)
+            let pushed_count: u64 = 0u64
+            let spooled_count: u64 = 0u64
+            let failed_count: u64 = 0u64
+            let delivered_cids: Vec<str> = []
+            let spooled_cids: Vec<str> = []
+            let failed_cids: Vec<str> = []
+            let errors: Vec<str> = []
+
+            if recipients.is_empty() {
+                let spool_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox(to_addr, env, eff_ops, "unresolved_recipient")
+                if spool_opt.is_some() {
+                    spooled_count += 1u64
+                    spooled_cids.push(to_addr.clone())
+                } else {
+                    failed_count += 1u64
+                    failed_cids.push(to_addr.clone())
+                    errors.push("send spool failed for unresolved recipient $to_addr")
+                }
+            } else {
+                for r in recipients {
+                    let delivered = false
+                    let should_spool = true
+                    let spool_reason = "rpc_unavailable"
+                    let last_err_str = ""
+                    if cfg_opt is .Some(cfg) {
+                        let rpc_res: Result<bus_comms.envelope.JsonVal, bus_comms.connect_rpc.ConnectRpcError> = try bus_comms.connect_rpc.send_cascade_message(cfg, r.conversation_id, rendered)
+                        match rpc_res {
+                            .Ok(_) => {
+                                delivered = true
+                                should_spool = false
+                                pushed_count += 1u64
+                                delivered_cids.push(r.conversation_id.clone())
+                            },
+                            .Err(err) => {
+                                should_spool = is_rpc_spoolable_error(err)
+                                spool_reason = spool_reason_for_rpc_error(err)
+                                last_err_str = format_rpc_error(err)
+                            },
+                        }
+                    }
+                    if !delivered {
+                        if should_spool {
+                            let spool_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.directory.spool_to_inbox(r.conversation_id, env, eff_ops, spool_reason)
+                            if spool_opt.is_some() {
+                                spooled_count += 1u64
+                                spooled_cids.push(r.conversation_id.clone())
+                            } else {
+                                failed_count += 1u64
+                                failed_cids.push(r.conversation_id.clone())
+                                errors.push("spool failed for ${r.conversation_id} ($last_err_str)")
+                            }
+                        } else {
+                            failed_count += 1u64
+                            failed_cids.push(r.conversation_id.clone())
+                            errors.push("delivery failed for ${r.conversation_id}: $last_err_str")
+                        }
+                    }
+                }
+            }
+
+            let sent = pushed_count > 0u64 || spooled_count > 0u64
+            let ok = failed_count == 0u64 && sent
+            let transport = if pushed_count > 0u64 && spooled_count == 0u64 && failed_count == 0u64 {
+                "live_rpc"
+            } else if pushed_count > 0u64 && spooled_count > 0u64 {
+                "mixed"
+            } else if spooled_count > 0u64 && failed_count == 0u64 {
+                "inbox_spool"
+            } else {
+                "failed"
+            }
+            let out = new_secure_obj()?
+            out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+            out.insert("sent", bus_comms.envelope.JsonVal.Bool(sent))
+            out.insert("transport", bus_comms.envelope.JsonVal.Str(move transport))
+            out.insert("pushed_count", bus_comms.envelope.JsonVal.Int(pushed_count.to_i64()))
+            out.insert("spooled_count", bus_comms.envelope.JsonVal.Int(spooled_count.to_i64()))
+            out.insert("failed_count", bus_comms.envelope.JsonVal.Int(failed_count.to_i64()))
+            out.insert("delivered", str_vec_to_json_arr(delivered_cids))
+            out.insert("spooled", str_vec_to_json_arr(spooled_cids))
+            out.insert("failed", str_vec_to_json_arr(failed_cids))
+            out.insert("errors", str_vec_to_json_arr(errors))
+            bus_comms.envelope.JsonVal.Obj(move out)
+        }
+    }
+    match res {
+        .Ok(v) => {
+            let ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}

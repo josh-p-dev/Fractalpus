@@ -1563,6 +1563,14 @@ def _resolve_blood_bin(root: Path) -> str | None:
     found = shutil.which("blood")
     if found:
         return found
+    try:
+        from fractalpus.native_blood_runner import resolve_blood_binary
+
+        resolved = resolve_blood_binary(root)
+        if resolved is not None and resolved.is_file():
+            return str(resolved)
+    except Exception:
+        pass
     for rel in (
         Path("target") / "release" / ("blood.exe" if os.name == "nt" else "blood"),
         Path("target") / "debug" / ("blood.exe" if os.name == "nt" else "blood"),
@@ -1587,7 +1595,7 @@ def _is_python_or_packaging_path(rel_path: str) -> bool:
     return False
 
 
-def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str]]]:
+def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str], Path | None]]:
     blood_files = [f for f in changed_files if f.endswith(".blood")]
     if not blood_files:
         return []
@@ -1624,13 +1632,24 @@ def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[
 
     blood_bin = _resolve_blood_bin(root)
     if not blood_bin:
-        return [("blood_check", [])]
+        return [("blood_check", [], None)]
 
-    blood_checks: list[tuple[str, list[str]]] = []
+    blood_checks: list[tuple[str, list[str], Path | None]] = []
     for target in targets:
         slug = re.sub(r"[^A-Za-z0-9]+", "_", target).strip("_") or "root"
-        blood_checks.append((f"blood_check_{slug}", [blood_bin, "check", target]))
-        blood_checks.append((f"blood_test_{slug}", [blood_bin, "test", target]))
+        check_db_dir = (resolved_root / ".ops" / "blood_pre_pr_db" / f"{slug}_check").resolve()
+        test_db_dir = (resolved_root / ".ops" / "blood_pre_pr_db" / f"{slug}_test").resolve()
+        target_path = resolved_root if target == "." else (root / target).resolve()
+        if target_path.is_dir():
+            pkg_dir = target_path
+            check_cmd = [blood_bin, "check", "--db", str(check_db_dir)]
+            test_cmd = [blood_bin, "test", "--db", str(test_db_dir)]
+        else:
+            pkg_dir = target_path.parent
+            check_cmd = [blood_bin, "check", "--db", str(check_db_dir), target_path.name]
+            test_cmd = [blood_bin, "test", "--db", str(test_db_dir), target_path.name]
+        blood_checks.append((f"blood_check_{slug}", check_cmd, pkg_dir))
+        blood_checks.append((f"blood_test_{slug}", test_cmd, pkg_dir))
     return blood_checks
 
 
@@ -1671,7 +1690,7 @@ def _fleet_pre_pr_checks(
         else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
     )
 
-    checks: list[tuple[str, list[str]]] = []
+    checks: list[tuple[str, list[str]] | tuple[str, list[str], Path | None]] = []
     if (root / "scripts" / "oss_shield_check.py").is_file():
         checks.append(
             (
@@ -1745,6 +1764,22 @@ def _fleet_pre_pr_checks(
     dynamic_timeout_s = _compute_pre_pr_timeout_s(len(checks))
 
     if dry_run:
+        resolved_root = root.resolve()
+        planned_actions: list[str] = []
+        for entry in checks:
+            name = entry[0]
+            cmd = entry[1]
+            check_cwd = entry[2] if len(entry) == 3 else None
+            if not cmd:
+                planned_actions.append(f"{name}:<runner-unavailable>")
+            elif name.startswith("blood_") and check_cwd is not None and check_cwd != resolved_root and len(cmd) >= 2:
+                try:
+                    rel_cwd = str(check_cwd.resolve().relative_to(resolved_root)).replace("\\", "/")
+                except ValueError:
+                    rel_cwd = str(check_cwd)
+                planned_actions.append(f"{cmd[0]} {cmd[1]} {rel_cwd} {' '.join(cmd[2:])}".strip())
+            else:
+                planned_actions.append(" ".join(cmd))
         return {
             "exit_code": 0,
             "checks_passed": True,
@@ -1753,13 +1788,14 @@ def _fleet_pre_pr_checks(
             "timeout_s": dynamic_timeout_s,
             "changed_files": changed_files,
             "skipped_python_scans": skip_python_scans,
-            "planned_actions": [
-                " ".join(cmd) if cmd else f"{name}:<runner-unavailable>"
-                for name, cmd in checks
-            ],
+            "planned_actions": planned_actions,
         }
 
-    def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
+    def _execute_check(
+        name: str,
+        cmd: list[str],
+        check_cwd: Path | None = None,
+    ) -> tuple[str, list[str], int, str, str, float]:
         t0 = time.monotonic()
         if name == "pytest" and not cmd:
             return (
@@ -1781,6 +1817,10 @@ def _fleet_pre_pr_checks(
                 "blood_runner_unavailable: .blood files changed, but no `blood` binary was found on PATH.",
                 0.0,
             )
+        if name.startswith("blood_") and "--db" in cmd:
+            db_idx = cmd.index("--db")
+            if db_idx + 1 < len(cmd):
+                Path(cmd[db_idx + 1]).mkdir(parents=True, exist_ok=True)
         if name == "pytest" and cmd and cmd[0] != sys.executable:
             abs_root = root.resolve()
             check_env = {
@@ -1791,14 +1831,22 @@ def _fleet_pre_pr_checks(
             check_env["PYTHONDONTWRITEBYTECODE"] = "1"
             rc, out, err_txt = _run_cmd(cmd, cwd=abs_root, timeout_s=dynamic_timeout_s, env=check_env)
         else:
-            rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=dynamic_timeout_s)
+            rc, out, err_txt = _run_cmd(cmd, cwd=check_cwd or root, timeout_s=dynamic_timeout_s)
         elapsed = round(time.monotonic() - t0, 3)
         return name, cmd, rc, out, err_txt, elapsed
 
     results: list[dict[str, Any]] = []
     first_failure: dict[str, Any] | None = None
     with ThreadPoolExecutor(max_workers=max(1, len(checks))) as pool:
-        futures = [pool.submit(_execute_check, name, cmd) for name, cmd in checks]
+        futures = [
+            pool.submit(
+                _execute_check,
+                entry[0],
+                entry[1],
+                entry[2] if len(entry) == 3 else None,
+            )
+            for entry in checks
+        ]
         for future in futures:
             name, cmd, rc, out, err_txt, elapsed = future.result()
             results.append(
@@ -2606,8 +2654,12 @@ def _materialize_fleet_skill(
                     manifest.enabled = locked_existing.enabled
                 manifest.rollback_disabled = locked_existing.rollback_disabled
                 manifest.rollback_reason = locked_existing.rollback_reason
-                manifest.degraded = locked_existing.degraded
-                manifest.consecutive_failures = locked_existing.consecutive_failures
+                if overwrite:
+                    manifest.degraded = False
+                    manifest.consecutive_failures = 0
+                else:
+                    manifest.degraded = locked_existing.degraded
+                    manifest.consecutive_failures = locked_existing.consecutive_failures
                 _atomic_write_text(script_path, script_source)
                 payload = _seed_manifest_payload(manifest)
                 _atomic_write_json(manifest_path, payload)

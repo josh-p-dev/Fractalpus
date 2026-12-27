@@ -1,0 +1,534 @@
+namespace fractalpus_quality_gates
+
+pub fn fl_starts_with_keyword(low: str, kw: str) -> bool {
+    let kn = kw.len()
+    if low.len() < kn || !low.starts_with(kw) {
+        return false
+    }
+    low.len() == kn || !fl_is_word(low.byte(kn))
+}
+
+pub fn fl_strip_line_comment_lang(raw: str, is_python: bool) -> str {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34 || b == 39 || (!is_python && b == 96) {
+            i = fl_skip_string(raw, i)
+            continue
+        }
+        if (is_python && b == 35) || (!is_python && b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 47) {
+            return fl_slice_owned(raw, 0, i).trim()
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+pub fn fl_test_code_is_python(test_code: str) -> bool {
+    // Hash-prefixed metadata and shebangs are only fallback hints. Prefer
+    // concrete syntax before interpreting comment and string delimiters.
+    let hint_python = true
+    let depth: u64 = 0
+    let continued = false
+    for raw_line in test_code.lines() {
+        let low = fl_lower(raw_line.trim())
+        if low.is_empty() { continue }
+        if low.starts_with("#include") || low.starts_with("#define") { return false }
+        if low.starts_with("#") {
+            if low.starts_with("#!") { hint_python = low.contains("python") }
+            else if low.starts_with("#[") { hint_python = false }
+            continue
+        }
+        if low.starts_with("//") { return continued || depth > 0 }
+        if low.starts_with("fn ") || low.starts_with("pub fn ") || low.starts_with("test \"")
+            || low.starts_with("function ") || low.starts_with("async function ")
+            || low.starts_with("const ") || low.starts_with("let ") || low.starts_with("var ")
+            || low.ends_with(") {") || low.ends_with("=> {") || low == "{"
+            || low.starts_with("assert_eq!(") || low.starts_with("/*")
+        {
+            return false
+        }
+        if low.starts_with("def ") || low.starts_with("async def ") || low.starts_with("@pytest")
+            || low.starts_with("@unittest") || low.starts_with("self.assert")
+            || low.starts_with("from ") || low.starts_with("import ") || low.starts_with("assert ")
+            || (fl_python_suite_header(low) && low.contains(":"))
+        {
+            return true
+        }
+        let i: u64 = 0
+        continued = false
+        while i < low.len() {
+            let b = low.byte(i)
+            if b == 35 { break }
+            if b == 34 || b == 39 {
+                if i + 2 < low.len() && low.byte(i + 1) == b && low.byte(i + 2) == b { return true }
+                i = fl_skip_string(low, i)
+                continue
+            }
+            if b == 96 { return false }
+            if b == 40 || b == 91 || b == 123 { depth += 1 }
+            else if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+            continued = b == 92
+            i += 1
+        }
+    }
+    hint_python
+}
+
+priv fn fl_is_unconditional_terminator(low: str) -> bool {
+    fl_starts_with_keyword(low, "return")
+        || fl_starts_with_keyword(low, "raise")
+        || fl_starts_with_keyword(low, "break")
+        || fl_starts_with_keyword(low, "continue")
+        || fl_starts_with_keyword(low, "throw")
+        || low.starts_with("pytest.skip(")
+        || low.starts_with("self.skiptest(")
+        || low.starts_with("sys.exit(")
+        || low.starts_with("panic!(")
+}
+
+priv fn fl_is_skip_decorator(low: str) -> bool {
+    low.starts_with("@pytest.mark.skip")
+        || low.starts_with("@unittest.skip")
+        || low == "#[ignore]"
+}
+
+// Visit one indentation level. A conditional can block the following
+// statement only when no reachable arm falls through and no arm is left
+// to choose. Each nested suite has its own chain and returns its exit bit.
+priv fn fl_visit_python_suite(
+    stmts: [FlPythonStatement],
+    mut pos: u64,
+    depth: u64,
+    mut live: Vec<str>,
+) -> bool {
+    let indent = stmts[pos].indent
+    let dead = false
+    let skip_definition = false
+    let chain = false
+    let remaining = true
+    let falls_through = false
+    while pos < stmts.len() && stmts[pos].indent >= indent {
+        let stmt = stmts[pos]
+        pos += 1
+        if dead || stmt.indent != indent { continue }
+        let low = fl_lower(stmt.text)
+        if fl_is_skip_decorator(low) {
+            skip_definition = true
+            continue
+        }
+        if low.starts_with("@") { continue }
+        let header = stmt.colon < stmt.text.len()
+        let is_if = header && fl_starts_with_keyword(low, "if")
+        let is_elif = header && chain && fl_starts_with_keyword(low, "elif")
+        let is_else = header && chain && fl_starts_with_keyword(low, "else")
+        if !is_elif && !is_else {
+            chain = is_if
+            remaining = true
+            falls_through = false
+        }
+        if !header {
+            skip_definition = false
+            dead = fl_is_unconditional_terminator(low)
+            if !dead { live.push(stmt.text.clone()) }
+            continue
+        }
+        let reachable = !skip_definition
+        skip_definition = false
+        if chain || fl_starts_with_keyword(low, "while") {
+            let offset: u64 = if is_if { 2 } else if chain { 4 } else { 5 }
+            let cond = fl_strip_spaces(fl_slice_owned(low, offset, stmt.colon))
+            let impossible = cond == "false" || cond == "0" || cond == "(false)" || cond == "(0)"
+            reachable = reachable && remaining && !impossible
+            if is_else || fl_is_literal_truthy(cond) { remaining = false }
+        }
+        let exits = false
+        if pos < stmts.len() && stmts[pos].indent > indent {
+            // Python limits indentation nesting to 100. Unsupported input
+            // cannot contribute assertions past this boundary.
+            if depth >= 100 {
+                pos = stmts.len()
+                return true
+            }
+            if reachable {
+                exits = fl_visit_python_suite(stmts, mut pos, depth + 1, mut live)
+            } else {
+                while pos < stmts.len() && stmts[pos].indent > indent { pos += 1 }
+            }
+        }
+        if chain {
+            falls_through = falls_through || (reachable && !exits)
+            dead = !remaining && !falls_through
+            if is_else { chain = false }
+        }
+    }
+    dead
+}
+
+priv fn fl_live_python_statements(code: str) -> Vec<str> {
+    let stmts = fl_python_statements(code)
+    let live: Vec<str> = []
+    let pos: u64 = 0
+    while pos < stmts.len() {
+        let _ = fl_visit_python_suite(stmts.view_of(), mut pos, 0, mut live)
+    }
+    live
+}
+
+// Non-Python lines carry block comments and template literals across
+// newlines. Consume their contents before examining assertion anchors.
+priv fn fl_live_brace_statements(test_code: str) -> Vec<str> {
+    let live: Vec<str> = []
+    let skip_depth: u64 = 0
+    let pending_skip = false
+    let literal: u8 = 0
+    let in_comment = false
+    let depth: u64 = 0
+    for raw in test_code.lines() {
+        let before = depth
+        let continued = in_comment || literal != 0
+        if !continued && raw.trim().starts_with("#!") { continue }
+        let i: u64 = 0
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if in_comment {
+                if b == 42 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+                    in_comment = false
+                    i += 1
+                }
+            } else if literal != 0 {
+                if b == 92 { i += 1 }
+                else if b == literal {
+                    if b == 96 {
+                        literal = 0
+                    } else if i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                        literal = 0
+                        i += 2
+                    }
+                }
+            } else if b == 96 {
+                literal = b
+            } else if (b == 34 || b == 39) && i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                literal = b
+                i += 2
+            } else if b == 34 || b == 39 {
+                i = fl_skip_string(raw, i)
+                continue
+            } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+                break
+            } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 42 {
+                in_comment = true
+                i += 1
+            } else if b == 123 {
+                depth += 1
+            } else if b == 125 && depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        }
+        if skip_depth > 0 {
+            if depth < skip_depth { skip_depth = 0 }
+            continue
+        }
+        if continued { continue }
+        let t = fl_strip_line_comment_lang(raw.trim(), false)
+        if t == "#[ignore]" {
+            pending_skip = true
+            continue
+        }
+        if t.is_empty() || is_comment_line(t) || t.starts_with("/*") { continue }
+        let clean = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        let low = fl_lower(clean)
+        if pending_skip || low == "if false {" || low == "if 0 {" || low == "while false {" || low == "while 0 {" {
+            pending_skip = false
+            if depth > before { skip_depth = before + 1 }
+            continue
+        }
+        if fl_is_unconditional_terminator(low) {
+            if before == 0 { break }
+            skip_depth = before
+            continue
+        }
+        live.push(clean)
+    }
+    live
+}
+
+@derive(Copy)
+priv struct FlTopCmpSplit {
+    pub rejected: bool,
+    pub found_eq_ne: bool,
+    pub op_pos: u64,
+    pub expect_eq: bool,
+}
+
+// Inspect `assert <body>` at paren depth 0 so compound boolean assertions like
+// `assert gate(2) == True or (True)` and `assert gate(12) != True or (True)` or
+// chained comparisons are NEVER split into synthetic differential kills!
+priv fn fl_analyze_assert_body(body: str) -> FlTopCmpSplit {
+    let n = body.len()
+    let depth: u64 = 0u64
+    let cmp_count: u64 = 0u64
+    let found_eq_ne = false
+    let op_pos: u64 = 0u64
+    let expect_eq = true
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = body.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+        }
+        if b == 40 {
+            depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 41 {
+            if depth == 0u64 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if depth == 0u64 {
+            if b == 44 || b == 59 || b == 63 || b == 58 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            if i + 1 < n {
+                let b2 = body.byte(i + 1)
+                if (b == 124 && b2 == 124) || (b == 38 && b2 == 38) {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+                if (b == 61 && b2 == 61) || (b == 33 && b2 == 61) {
+                    cmp_count += 1u64
+                    if cmp_count > 1u64 {
+                        return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                    }
+                    found_eq_ne = true
+                    op_pos = i
+                    expect_eq = b == 61
+                    i += 2u64
+                    continue
+                }
+                if (b == 60 && b2 == 61) || (b == 62 && b2 == 61) {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+            }
+            if b == 60 || b == 62 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            if fl_is_alpha(b) || b == 95 {
+                let start = i
+                while i < n && fl_is_word(body.byte(i)) {
+                    i += 1u64
+                }
+                let word = fl_lower(fl_slice_owned(body, start, i))
+                if word == "or" || word == "and" || word == "if" || word == "else" || word == "lambda" || word == "is" || word == "in" {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    if depth != 0u64 {
+        return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+    }
+    FlTopCmpSplit {
+        rejected: false,
+        found_eq_ne: found_eq_ne,
+        op_pos: op_pos,
+        expect_eq: expect_eq,
+    }
+}
+
+priv fn fl_extract_anchored_paren_inner(clean: str, open_idx: u64) -> Option<str> {
+    let .Some(pair) = fl_extract_paren_with_end(clean, open_idx) else { return .None }
+    // Require FULL statement consumption (rejects `self.assertTrue(gate(2)) or 1`!)
+    if pair.1 + 1 != clean.len() {
+        return .None
+    }
+    .Some(pair.0)
+}
+
+priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
+    let out: Vec<FlParsedAssert> = []
+    let empty_env: Vec<FlBinding> = []
+    let candidates = if fl_test_code_is_python(test_code) {
+        fl_live_python_statements(test_code)
+    } else {
+        fl_live_brace_statements(test_code)
+    }
+    for clean in candidates {
+        let low = fl_lower(clean)
+
+        // STRICTLY ANCHORED assertion statements only (rejects `1 or self.assertTrue(...)`!)
+        if low.starts_with("assert_eq!(") {
+            if fl_extract_anchored_paren_inner(clean, 10u64) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.assertequal(") || low.starts_with("assertequal(") {
+            let open_idx: u64 = if low.starts_with("self.assertequal(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.asserttrue(") || low.starts_with("asserttrue(") {
+            let open_idx: u64 = if low.starts_with("self.asserttrue(") { 15u64 } else { 10u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.assertfalse(") || low.starts_with("assertfalse(") {
+            let open_idx: u64 = if low.starts_with("self.assertfalse(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            }
+            continue
+        }
+
+        // `assert <expr>` — reject compound boolean/chained comparisons fail-closed!
+        if low.starts_with("assert ") {
+            let body = fl_slice_owned(clean, 7, clean.len()).trim()
+            let split = fl_analyze_assert_body(body)
+            if split.rejected {
+                continue
+            }
+            if split.found_eq_ne {
+                let lhs = fl_slice_owned(body, 0, split.op_pos).trim()
+                let rhs = fl_slice_owned(body, split.op_pos + 2, body.len()).trim()
+                if fl_parse_call_expr(lhs) is .Some(call_p) {
+                    if fl_eval_expr(rhs, empty_env.view_of()) is .Some(exp) {
+                        out.push(FlParsedAssert {
+                            func_name: call_p.0,
+                            args: call_p.1,
+                            expected: exp,
+                            expect_eq: split.expect_eq,
+                        })
+                    }
+                }
+            } else if body.starts_with("not ") {
+                let inner = fl_slice_owned(body, 4, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if body.starts_with("!") {
+                let inner = fl_slice_owned(body, 1, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if fl_parse_call_expr(body) is .Some(call_p) {
+                out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
+            }
+        }
+    }
+    out
+}
+
+// Returns: 1 = passed, 0 = failed (clean execution, wrong value), -1 = unsupported execution
+priv fn fl_assert_outcome(func: FlParsedFunc, a: FlParsedAssert) -> i64 {
+    let .Some(actual) = fl_exec_func(func, a.args.view_of()) else { return -1 }
+    let eq = fl_val_eq(actual, a.expected)
+    let ok = if a.expect_eq { eq } else { !eq }
+    if ok { 1 } else { 0 }
+}
+
+pub fn run_mutation_witness_engine(
+    source_code: str,
+    test_code: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> (u64, u64, u64, bool) {
+    if source_code.trim().is_empty() && test_code.trim().is_empty() {
+        return (0u64, 0u64, 0u64, false)
+    }
+
+    let sites = generate_mutants(source_code)
+    let base_funcs = fl_parse_functions(source_code)
+    let asserts = fl_extract_assertions(test_code)
+
+    let generated = sites.len()
+    let killed: u64 = 0
+    let survived: u64 = 0
+
+    for site in sites {
+        let mut_killed = false
+        let survival_reason = "no executable assertions target mutated function"
+
+        if !site.func_name.is_empty() {
+            if fl_find_func_by_name(base_funcs.view_of(), site.func_name) is .Some(b_idx) {
+                let base_fn = base_funcs[b_idx]
+                let mut_funcs = fl_parse_functions(site.mutated_source)
+                let m_idx_opt = fl_find_func_by_name(mut_funcs.view_of(), site.func_name)
+
+                let matching_asserts: u64 = 0
+                let base_all_pass = true
+                let any_mut_fail = false
+
+                for a in asserts {
+                    if a.func_name != site.func_name { continue }
+                    matching_asserts += 1
+                    let base_out = fl_assert_outcome(base_fn, a)
+                    if base_out != 1 {
+                        base_all_pass = false
+                    } else if m_idx_opt is .Some(m_idx) {
+                        // Distinguish clean differential failure (0) from unsupported execution (-1)!
+                        let mut_out = fl_assert_outcome(mut_funcs[m_idx], a)
+                        if mut_out == 0 {
+                            any_mut_fail = true
+                        }
+                    }
+                }
+
+                if matching_asserts == 0u64 {
+                    survival_reason = "no executable assertions call mutated function '${site.func_name}'"
+                } else if !base_all_pass {
+                    survival_reason = "baseline assertions failed or unsupported before applying mutant"
+                } else if any_mut_fail {
+                    mut_killed = true
+                } else {
+                    survival_reason = "mutant passed all baseline-passing assertions (survived)"
+                }
+            }
+        }
+
+        if mut_killed {
+            killed += 1
+        } else {
+            survived += 1
+            fl_push_finding(
+                mut findings,
+                "mutation_witness",
+                "MUTATION_SURVIVED_TDD_THEATER",
+                "P1",
+                "line:${site.line_no} (${site.op} -> ${site.mutated_op})",
+                survival_reason,
+            )
+        }
+    }
+
+    let tdd_theater_detected = generated > 0u64 && killed == 0u64
+    (generated, killed, survived, tdd_theater_detected)
+}

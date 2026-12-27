@@ -1,0 +1,778 @@
+namespace oracle_rsi
+// SavingsObservation, SignedSavings, Neumaier summation, and JSON savings/effectiveness collectors.
+
+// =========================================================================
+// 4. SignedSavings (Never Drop or Clamp Negatives; Reject Non-Finite)
+// =========================================================================
+
+@derive(Copy)
+pub struct SavingsObservation {
+    pub saved_ms: f64,
+    pub tokens_saved: i64,
+    pub usd_saved: f64,
+}
+
+pub struct SignedSavings {
+    pub net_saved_ms: f64,
+    pub net_tokens_saved: i64,
+    pub net_usd_saved: f64,
+    priv saved_ms_sum: f64,
+    priv saved_ms_comp: f64,
+    priv usd_saved_sum: f64,
+    priv usd_saved_comp: f64,
+    pub observations: u64,
+    pub negative_observations: u64,
+    pub non_finite_rejected: u64,
+    pub net_positive: bool,
+    pub reject_reason: str,
+}
+
+pub fn SignedSavings.new() -> SignedSavings {
+    SignedSavings {
+        net_saved_ms: 0.0,
+        net_tokens_saved: 0i64,
+        net_usd_saved: 0.0,
+        saved_ms_sum: 0.0,
+        saved_ms_comp: 0.0,
+        usd_saved_sum: 0.0,
+        usd_saved_comp: 0.0,
+        observations: 0u64,
+        negative_observations: 0u64,
+        non_finite_rejected: 0u64,
+        net_positive: false,
+        reject_reason: "no_observations",
+    }
+}
+
+@derive(Copy)
+priv struct NeumaierStep {
+    sum: f64,
+    comp: f64,
+    total: f64,
+}
+
+priv fn neumaier_add(sum: f64, comp: f64, x: f64) -> Option<NeumaierStep> {
+    let t = sum + x
+    if !std.f64.is_finite(t) {
+        return .None
+    }
+    let abs_sum = if sum < 0.0 { -sum } else { sum }
+    let abs_x = if x < 0.0 { -x } else { x }
+    let delta_c = if abs_sum >= abs_x {
+        (sum - t) + x
+    } else {
+        (x - t) + sum
+    }
+    let next_comp = comp + delta_c
+    let total = t + next_comp
+    if !std.f64.is_finite(delta_c) || !std.f64.is_finite(next_comp) || !std.f64.is_finite(total) {
+        return .None
+    }
+    .Some(NeumaierStep {
+        sum: if t == 0.0 { 0.0 } else { t },
+        comp: if next_comp == 0.0 { 0.0 } else { next_comp },
+        total: if total == 0.0 { 0.0 } else { total },
+    })
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+pub fn recompute_savings_status(mut s: SignedSavings) {
+    if s.non_finite_rejected > 0u64 {
+        s.net_positive = false
+        if s.reject_reason.is_empty()
+            || s.reject_reason == "no_observations"
+            || s.reject_reason == "zero_net_savings"
+            || s.reject_reason == "negative_net_savings_ms"
+            || s.reject_reason == "negative_net_savings_tokens"
+            || s.reject_reason == "negative_net_savings_usd" {
+            s.reject_reason = "non_finite_value"
+        }
+    } else if s.observations == 0u64 {
+        s.net_positive = false
+        s.reject_reason = "no_observations"
+    } else if s.net_saved_ms < 0.0 {
+        s.net_positive = false
+        s.reject_reason = "negative_net_savings_ms"
+    } else if s.net_tokens_saved < 0i64 {
+        s.net_positive = false
+        s.reject_reason = "negative_net_savings_tokens"
+    } else if s.net_usd_saved < 0.0 {
+        s.net_positive = false
+        s.reject_reason = "negative_net_savings_usd"
+    } else if s.net_saved_ms > 0.0 || s.net_tokens_saved > 0i64 || s.net_usd_saved > 0.0 {
+        s.net_positive = true
+        s.reject_reason = ""
+    } else {
+        s.net_positive = false
+        s.reject_reason = "zero_net_savings"
+    }
+}
+
+pub fn SignedSavings.record(mut s: SignedSavings, obs: SavingsObservation) {
+    if !std.f64.is_finite(obs.saved_ms) || !std.f64.is_finite(obs.usd_saved) {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        recompute_savings_status(mut s)
+        return
+    }
+    let .Some(ms_step) = neumaier_add(s.saved_ms_sum, s.saved_ms_comp, obs.saved_ms) else {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        recompute_savings_status(mut s)
+        return
+    }
+    let .Some(usd_step) = neumaier_add(s.usd_saved_sum, s.usd_saved_comp, obs.usd_saved) else {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        recompute_savings_status(mut s)
+        return
+    }
+    let .Some(next_tokens) = checked_add_i64(s.net_tokens_saved, obs.tokens_saved) else {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        s.net_positive = false
+        s.reject_reason = "i64_token_overflow"
+        return
+    }
+    s.saved_ms_sum = ms_step.sum
+    s.saved_ms_comp = ms_step.comp
+    s.net_saved_ms = ms_step.total
+    s.usd_saved_sum = usd_step.sum
+    s.usd_saved_comp = usd_step.comp
+    s.net_usd_saved = usd_step.total
+    s.net_tokens_saved = next_tokens
+    s.observations = s.observations + 1u64
+    if obs.saved_ms < 0.0 || obs.tokens_saved < 0i64 || obs.usd_saved < 0.0 {
+        s.negative_observations = s.negative_observations + 1u64
+    }
+    recompute_savings_status(mut s)
+}
+
+priv fn is_ms_savings_key(k: str) -> bool {
+    k == "saved_ms" || k == "ms_saved"
+}
+
+priv fn is_tokens_savings_key(k: str) -> bool {
+    k == "tokens_saved" || k == "saved_tokens" || k == "tokens_saved_est"
+}
+
+priv fn is_usd_savings_key(k: str) -> bool {
+    k == "usd_saved" || k == "cost_saved_usd" || k == "saved_usd" || k == "cost_usd_saved"
+}
+
+priv fn is_savings_key_name(k: str) -> bool {
+    is_ms_savings_key(k) || is_tokens_savings_key(k) || is_usd_savings_key(k)
+}
+
+priv fn is_non_singleton_container_key(k: str) -> bool {
+    k == "savings" || k == "observations" || k == "ledger_events" || k == "verifier_events"
+}
+
+priv fn is_allowed_savings_subtree_key(k: str) -> bool {
+    k == "detail" || k == "provenance" || k == "measured_benefit"
+}
+
+pub fn has_any_savings_field_value(v: std.json.Value, depth: u64, skip_containers: bool) -> bool {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break false
+                }
+                let k = keys.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                if is_savings_key_name(k) {
+                    return true
+                }
+                if is_allowed_savings_subtree_key(k) {
+                    if has_any_savings_field_value(values.get(i), depth + 1u64, skip_containers) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => false,
+    }
+}
+
+pub struct CollectedSavings {
+    has_ms: bool,
+    saved_ms: f64,
+    has_tokens: bool,
+    tokens_saved: i64,
+    has_usd: bool,
+    usd_saved: f64,
+    error_reason: str,
+}
+
+pub fn collect_savings_from_value(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                if is_ms_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_ms && acc.saved_ms != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_ms = true
+                    acc.saved_ms = parsed
+                } else if is_tokens_savings_key(k) {
+                    let .Some(parsed) = strict_parse_i64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_tokens && acc.tokens_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_tokens = true
+                    acc.tokens_saved = parsed
+                } else if is_usd_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_usd && acc.usd_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_usd = true
+                    acc.usd_saved = parsed
+                } else if is_allowed_savings_subtree_key(k) {
+                    if k == "measured_benefit" {
+                        match val {
+                            .Null => {}
+                            .Object { .. } => {
+                                collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                            }
+                            _ => {
+                                acc.error_reason = "malformed_measured_benefit"
+                                return
+                            }
+                        }
+                    } else {
+                        collect_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn value_has_dogfood_flag(v: std.json.Value, depth: u64, skip_containers: bool) -> bool {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break false
+                }
+                let k = keys.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                if k == "dogfood" {
+                    if values.get(i) is .Bool { value } {
+                        if value {
+                            return true
+                        }
+                    }
+                } else if is_allowed_savings_subtree_key(k) {
+                    if value_has_dogfood_flag(values.get(i), depth + 1u64, skip_containers) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn collect_outer_savings_from_value(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                if is_ms_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_ms && acc.saved_ms != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_ms = true
+                    acc.saved_ms = parsed
+                } else if is_tokens_savings_key(k) {
+                    let .Some(parsed) = strict_parse_i64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_tokens && acc.tokens_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_tokens = true
+                    acc.tokens_saved = parsed
+                } else if is_usd_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_usd && acc.usd_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_usd = true
+                    acc.usd_saved = parsed
+                } else if k == "detail" || k == "provenance" {
+                    collect_outer_savings_from_value(val, depth + 1u64, skip_containers, mut acc)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_dogfood_mb_savings_obj(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if is_ms_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_ms && acc.saved_ms != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_ms = true
+                    acc.saved_ms = parsed
+                } else if is_tokens_savings_key(k) {
+                    let .Some(parsed) = strict_parse_i64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if k == "tokens_saved_est" {
+                        // Estimated alias cannot qualify dogfood measured_benefit; preserve negative losses only.
+                        if parsed < 0i64 {
+                            if acc.has_tokens && acc.tokens_saved != parsed {
+                                acc.error_reason = "conflicting_savings_alias"
+                                return
+                            }
+                            acc.has_tokens = true
+                            acc.tokens_saved = parsed
+                        }
+                    } else {
+                        if acc.has_tokens && acc.tokens_saved != parsed {
+                            acc.error_reason = "conflicting_savings_alias"
+                            return
+                        }
+                        acc.has_tokens = true
+                        acc.tokens_saved = parsed
+                    }
+                } else if is_usd_savings_key(k) {
+                    let .Some(parsed) = strict_parse_f64(val) else {
+                        acc.error_reason = "non_finite_value"
+                        return
+                    }
+                    if acc.has_usd && acc.usd_saved != parsed {
+                        acc.error_reason = "conflicting_savings_alias"
+                        return
+                    }
+                    acc.has_usd = true
+                    acc.usd_saved = parsed
+                } else if is_allowed_savings_subtree_key(k) {
+                    if k == "measured_benefit" {
+                        match val {
+                            .Null => {}
+                            .Object { .. } => {
+                                collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                            }
+                            _ => {
+                                acc.error_reason = "malformed_measured_benefit"
+                                return
+                            }
+                        }
+                    } else {
+                        collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_measured_benefit_savings(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: CollectedSavings,
+) {
+    if !acc.error_reason.is_empty() || depth > MAX_JSON_RECURSION_DEPTH {
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                let val = values.get(i)
+                if k == "measured_benefit" {
+                    match val {
+                        .Null => {}
+                        .Object { .. } => {
+                            collect_dogfood_mb_savings_obj(val, depth + 1u64, skip_containers, mut acc)
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_measured_benefit"
+                            return
+                        }
+                    }
+                } else if k == "detail" || k == "provenance" {
+                    collect_measured_benefit_savings(val, depth + 1u64, skip_containers, mut acc)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub struct SavingsEffAcc {
+    explicit_false: bool,
+    claims_effective: bool,
+    has_num_eff: bool,
+    num_eff: u64,
+    lifecycle_state: str,
+    failed: bool,
+    files_checked: u64,
+    findings: u64,
+    findings_count: u64,
+    verified_actions: u64,
+    remediations: u64,
+    prevented: u64,
+    violations: u64,
+    blocked: bool,
+    error_reason: str,
+}
+
+pub fn collect_savings_effectiveness_check(
+    v: std.json.Value,
+    depth: u64,
+    skip_containers: bool,
+    mut acc: SavingsEffAcc,
+) {
+    if !acc.error_reason.is_empty() {
+        return
+    }
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        acc.error_reason = "json_depth_exceeded"
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            let is_detail = depth > 0u64
+            let local_state = ""
+            let local_status = ""
+            loop (i: u64 = 0u64) {
+                if i >= n || !acc.error_reason.is_empty() {
+                    break
+                }
+                let k = keys.get(i)
+                if skip_containers && depth == 0u64 && is_non_singleton_container_key(k) {
+                    continue(i + 1u64)
+                }
+                let val = values.get(i)
+                if k == "state" {
+                    match val {
+                        .Null => {}
+                        .Str { value } => { local_state = value.clone() }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
+                        }
+                    }
+                } else if k == "status" {
+                    match val {
+                        .Null => {}
+                        .Str { value } => { local_status = value.clone() }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
+                        }
+                    }
+                } else if k == "effective" {
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if value {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            } else {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            }
+                        }
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_claim"
+                                return
+                            }
+                            if acc.has_num_eff && acc.num_eff != u {
+                                acc.error_reason = "conflicting_effective_claim"
+                                return
+                            }
+                            acc.has_num_eff = true
+                            acc.num_eff = u
+                            if u == 0u64 {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            } else {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
+                        }
+                    }
+                } else if k == "effective_count" {
+                    match val {
+                        .Null => {}
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_claim"
+                                return
+                            }
+                            if acc.has_num_eff && acc.num_eff != u {
+                                acc.error_reason = "conflicting_effective_claim"
+                                return
+                            }
+                            acc.has_num_eff = true
+                            acc.num_eff = u
+                            if u == 0u64 {
+                                if acc.claims_effective {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.explicit_false = true
+                            } else {
+                                if acc.explicit_false {
+                                    acc.error_reason = "conflicting_effective_claim"
+                                    return
+                                }
+                                acc.claims_effective = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_claim"
+                            return
+                        }
+                    }
+                } else if k == "success" {
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if !value {
+                                acc.failed = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
+                        }
+                    }
+                } else if k == "blocked" {
+                    match val {
+                        .Null => {}
+                        .Bool { value } => {
+                            if value {
+                                acc.blocked = true
+                            }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
+                        }
+                    }
+                } else if k == "files_checked"
+                    || k == "findings"
+                    || k == "findings_count"
+                    || k == "verified_actions"
+                    || k == "remediations"
+                    || k == "prevented_defects"
+                    || k == "prevented"
+                    || k == "violations_caught"
+                    || k == "violations" {
+                    match val {
+                        .Null => {}
+                        .Number { .. } => {
+                            let .Some(u) = strict_parse_nonneg_u64_value(val) else {
+                                acc.error_reason = "malformed_effective_metrics"
+                                return
+                            }
+                            if k == "files_checked" && u > acc.files_checked { acc.files_checked = u }
+                            else if k == "findings" && u > acc.findings { acc.findings = u }
+                            else if k == "findings_count" && u > acc.findings_count { acc.findings_count = u }
+                            else if k == "verified_actions" && u > acc.verified_actions { acc.verified_actions = u }
+                            else if k == "remediations" && u > acc.remediations { acc.remediations = u }
+                            else if (k == "prevented_defects" || k == "prevented") && u > acc.prevented { acc.prevented = u }
+                            else if (k == "violations_caught" || k == "violations") && u > acc.violations { acc.violations = u }
+                        }
+                        _ => {
+                            acc.error_reason = "malformed_effective_metrics"
+                            return
+                        }
+                    }
+                } else if is_allowed_savings_subtree_key(k) {
+                    collect_savings_effectiveness_check(val, depth + 1u64, skip_containers, mut acc)
+                }
+                continue(i + 1u64)
+            }
+            if !acc.error_reason.is_empty() {
+                return
+            }
+            if !is_detail && !local_state.is_empty() && !local_status.is_empty() && local_state != local_status {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
+            if is_detail && !local_state.is_empty() && is_lifecycle_state_str(local_status) && local_state != local_status {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
+            let eff_state = if !local_state.is_empty() {
+                local_state
+            } else if !is_detail || is_lifecycle_state_str(local_status) {
+                local_status
+            } else {
+                ""
+            }
+            if is_lifecycle_state_str(eff_state) {
+                if !acc.lifecycle_state.is_empty() && acc.lifecycle_state != eff_state {
+                    acc.error_reason = "conflicting_effective_claim"
+                    return
+                }
+                acc.lifecycle_state = eff_state.clone()
+            }
+            if eff_state == "effective" {
+                if acc.explicit_false {
+                    acc.error_reason = "conflicting_effective_claim"
+                    return
+                }
+                acc.claims_effective = true
+            }
+            if (acc.lifecycle_state == "available" || acc.lifecycle_state == "enabled") && acc.claims_effective {
+                acc.error_reason = "conflicting_effective_claim"
+                return
+            }
+        }
+        _ => {}
+    }
+}

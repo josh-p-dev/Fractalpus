@@ -1,0 +1,794 @@
+namespace oracle_rsi
+// LedgerVisibilityReport, disqualifying/provenance/effectiveness/effective-claim decoders, and event extractors.
+
+// =========================================================================
+// 5. LedgerVisibilityReport (All Kinds Ingested, Zero-Finding Rejection)
+// =========================================================================
+
+pub struct LedgerVisibilityReport {
+    pub total_events: u64,
+    pub ingested_events: u64,
+    pub dropped_kind_events: u64,
+    pub malformed_lines: u64,
+    pub effective_accepted: u64,
+    pub fake_effective_rejected: u64,
+    pub distinct_kinds: u64,
+    pub kind_counts: std.SecureMap<str, u64>,
+    pub audit_error: str,
+}
+
+priv fn has_disqualifying_flag_in_map(m: std.SecureMap<str, std.json.Value>) -> bool {
+    if smap_get_bool(m, "dry_run") ?? false {
+        return true
+    }
+    if smap_get_bool(m, "fixture") ?? false {
+        return true
+    }
+    if smap_get_bool(m, "synthetic_test") ?? false {
+        return true
+    }
+    if smap_get_bool(m, "is_estimate") ?? false {
+        return true
+    }
+    if smap_get_bool(m, "estimated") ?? false {
+        return true
+    }
+    false
+}
+
+priv fn provenance_non_live_in_map(m: std.SecureMap<str, std.json.Value>) -> bool needs { std.sys.Random } {
+    if has_disqualifying_flag_in_map(m) {
+        return true
+    }
+    if smap_get_str(m, "provenance_source") is .Some(ps) {
+        if ps != "live_execution" {
+            return true
+        }
+    }
+    if smap_get_str(m, "execution_mode") is .Some(em) {
+        if is_non_live_execution_mode(em) {
+            return true
+        }
+    }
+    if m.get_view_str("provenance") is .Some(pv) {
+        if pv.as_str_view() is .Some(sv) {
+            if sv.to_owned() != "live_execution" {
+                return true
+            }
+        } else {
+            let pm_opt = try {
+                val_to_secure_map(pv)?
+            } catch {
+                std.sys.IoError { .. } => return true,
+            }
+            if pm_opt is .Some(pm) {
+                if has_disqualifying_flag_in_map(pm) {
+                    return true
+                }
+                if smap_get_str(pm, "source") is .Some(src) {
+                    if src != "live_execution" {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if m.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return true,
+        }
+        if dm_opt is .Some(dm) {
+            if has_disqualifying_flag_in_map(dm) {
+                return true
+            }
+            if smap_get_str(dm, "provenance_source") is .Some(dps) {
+                if dps != "live_execution" {
+                    return true
+                }
+            }
+            if smap_get_str(dm, "execution_mode") is .Some(dem) {
+                if is_non_live_execution_mode(dem) {
+                    return true
+                }
+            }
+            if dm.get_view_str("provenance") is .Some(dpv) {
+                if dpv.as_str_view() is .Some(dsv) {
+                    if dsv.to_owned() != "live_execution" {
+                        return true
+                    }
+                } else {
+                    let dpm_opt = try {
+                        val_to_secure_map(dpv)?
+                    } catch {
+                        std.sys.IoError { .. } => return true,
+                    }
+                    if dpm_opt is .Some(dpm) {
+                        if has_disqualifying_flag_in_map(dpm) {
+                            return true
+                        }
+                        if smap_get_str(dpm, "source") is .Some(dsrc) {
+                            if dsrc != "live_execution" {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_metric_u64_key(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v {
+        .Null => .None,
+        _ => {
+            if strict_parse_nonneg_u64_value(v) is .Some(_) {
+                .None
+            } else {
+                .Some("malformed_effective_metrics")
+            }
+        }
+    }
+}
+
+priv fn validate_metric_bool_key(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Bool { .. } => .None,
+        _ => .Some("malformed_effective_metrics"),
+    }
+}
+
+priv fn validate_effectiveness_metrics_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    let u64_keys: Vec<str> = [
+        "files_checked",
+        "findings",
+        "findings_count",
+        "verified_actions",
+        "remediations",
+        "prevented_defects",
+        "violations_caught",
+        "prevented",
+        "violations",
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= u64_keys.len() {
+            break
+        }
+        if validate_metric_u64_key(m, u64_keys[i]) is .Some(reason) {
+            return .Some(reason)
+        }
+        continue(i + 1u64)
+    }
+    if validate_metric_bool_key(m, "blocked") is .Some(reason) {
+        return .Some(reason)
+    }
+    validate_metric_bool_key(m, "success")
+}
+
+priv fn map_has_success_false(m: std.SecureMap<str, std.json.Value>) -> bool {
+    match smap_get_bool(m, "success") {
+        .Some(v) => !v,
+        .None => false,
+    }
+}
+
+priv fn is_failed_execution_in_map(m: std.SecureMap<str, std.json.Value>) -> bool needs { std.sys.Random } {
+    if map_has_success_false(m) {
+        return true
+    }
+    if m.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return true,
+        }
+        if dm_opt is .Some(dm) {
+            if map_has_success_false(dm) {
+                return true
+            }
+        }
+    }
+    if m.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return true,
+        }
+        if pm_opt is .Some(pm) {
+            if map_has_success_false(pm) {
+                return true
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => return true,
+                }
+                if pdm_opt is .Some(pdm) {
+                    if map_has_success_false(pdm) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn validate_effectiveness_metrics(
+    m: std.SecureMap<str, std.json.Value>,
+) -> Option<str> needs { std.sys.Random } {
+    if validate_effectiveness_metrics_map(m) is .Some(reason) {
+        return .Some(reason)
+    }
+    if m.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return .Some("secure_map_io_error"),
+        }
+        if dm_opt is .Some(dm) {
+            if validate_effectiveness_metrics_map(dm) is .Some(reason) {
+                return .Some(reason)
+            }
+        }
+    }
+    if m.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return .Some("secure_map_io_error"),
+        }
+        if pm_opt is .Some(pm) {
+            if validate_effectiveness_metrics_map(pm) is .Some(reason) {
+                return .Some(reason)
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => return .Some("secure_map_io_error"),
+                }
+                if pdm_opt is .Some(pdm) {
+                    if validate_effectiveness_metrics_map(pdm) is .Some(reason) {
+                        return .Some(reason)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn merge_inflation_metrics_map(
+    dm: std.SecureMap<str, std.json.Value>,
+    mut files_checked: u64,
+    mut findings: u64,
+    mut findings_count: u64,
+    mut verified_actions: u64,
+    mut remediations: u64,
+    mut prevented: u64,
+    mut prevented_short: u64,
+    mut violations: u64,
+    mut violations_short: u64,
+    mut blocked: bool,
+) {
+    if files_checked == 0u64 { files_checked = strict_parse_u64_default0(dm, "files_checked") }
+    if findings == 0u64 { findings = strict_parse_u64_default0(dm, "findings") }
+    if findings_count == 0u64 { findings_count = strict_parse_u64_default0(dm, "findings_count") }
+    if verified_actions == 0u64 { verified_actions = strict_parse_u64_default0(dm, "verified_actions") }
+    if remediations == 0u64 { remediations = strict_parse_u64_default0(dm, "remediations") }
+    if prevented == 0u64 { prevented = strict_parse_u64_default0(dm, "prevented_defects") }
+    if prevented_short == 0u64 { prevented_short = strict_parse_u64_default0(dm, "prevented") }
+    if violations == 0u64 { violations = strict_parse_u64_default0(dm, "violations_caught") }
+    if violations_short == 0u64 { violations_short = strict_parse_u64_default0(dm, "violations") }
+    if !blocked { blocked = smap_get_bool(dm, "blocked") ?? false }
+}
+
+pub struct EffectiveClaimDecode {
+    claims_effective: bool,
+    error_reason: str,
+}
+
+pub fn strict_parse_nonneg_u64_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            if !is_ascii_int_text(value.text) {
+                return .None
+            }
+            if value.text.byte(0u64) == 45u8 {
+                return .None
+            }
+            v.as_u64()
+        }
+        _ => .None,
+    }
+}
+
+pub fn is_lifecycle_state_str(s: str) -> bool {
+    s == "available"
+        || s == "enabled"
+        || s == "discovered"
+        || s == "selected"
+        || s == "verified"
+        || s == "invoked"
+        || s == "executed"
+        || s == "effective"
+}
+
+priv struct EffectiveClaimMapResult {
+    has_explicit_claim: bool,
+    claims_effective: bool,
+    explicit_false: bool,
+    has_num: bool,
+    num_val: u64,
+    lifecycle_state: str,
+    error_reason: str,
+}
+
+priv fn effective_claim_map_err(reason: str) -> EffectiveClaimMapResult {
+    EffectiveClaimMapResult {
+        has_explicit_claim: false,
+        claims_effective: false,
+        explicit_false: false,
+        has_num: false,
+        num_val: 0u64,
+        lifecycle_state: "",
+        error_reason: reason.clone(),
+    }
+}
+
+priv fn decode_effective_claim_map(
+    ev: std.SecureMap<str, std.json.Value>,
+    is_detail: bool,
+) -> EffectiveClaimMapResult {
+    let state = ""
+    if ev.get_view_str("state") is .Some(sv) {
+        match sv {
+            .Null => {}
+            .Str { value } => {
+                state = value.clone()
+            }
+            _ => return effective_claim_map_err("malformed_effective_claim"),
+        }
+    }
+
+    let status = ""
+    if ev.get_view_str("status") is .Some(stv) {
+        match stv {
+            .Null => {}
+            .Str { value } => {
+                status = value.clone()
+            }
+            _ => return effective_claim_map_err("malformed_effective_claim"),
+        }
+    }
+
+    if !is_detail && !state.is_empty() && !status.is_empty() && state != status {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    if is_detail && !state.is_empty() && is_lifecycle_state_str(status) && state != status {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    let eff_state = if !state.is_empty() {
+        state
+    } else if !is_detail || is_lifecycle_state_str(status) {
+        status
+    } else {
+        ""
+    }
+    let lc_state = if is_lifecycle_state_str(eff_state) { eff_state.clone() } else { "" }
+
+    let has_eff_bool = false
+    let eff_bool = false
+    let has_eff_num = false
+    let eff_num = 0u64
+    if ev.get_view_str("effective") is .Some(ev_val) {
+        match ev_val {
+            .Null => {}
+            .Bool { value } => {
+                has_eff_bool = true
+                eff_bool = value
+            }
+            .Number { .. } => {
+                let .Some(u) = strict_parse_nonneg_u64_value(ev_val) else {
+                    return effective_claim_map_err("malformed_effective_claim")
+                }
+                has_eff_num = true
+                eff_num = u
+            }
+            _ => return effective_claim_map_err("malformed_effective_claim"),
+        }
+    }
+
+    let has_eff_count = false
+    let eff_count = 0u64
+    if ev.get_view_str("effective_count") is .Some(ec_val) {
+        match ec_val {
+            .Null => {}
+            .Number { .. } => {
+                let .Some(u) = strict_parse_nonneg_u64_value(ec_val) else {
+                    return effective_claim_map_err("malformed_effective_claim")
+                }
+                has_eff_count = true
+                eff_count = u
+            }
+            _ => return effective_claim_map_err("malformed_effective_claim"),
+        }
+    }
+
+    if has_eff_bool && has_eff_count {
+        if (eff_bool && eff_count == 0u64) || (!eff_bool && eff_count > 0u64) {
+            return effective_claim_map_err("conflicting_effective_claim")
+        }
+    }
+    if has_eff_num && has_eff_count && eff_num != eff_count {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+
+    let state_claims = eff_state == "effective"
+    let explicit_false = (has_eff_bool && !eff_bool)
+        || (has_eff_num && eff_num == 0u64)
+        || (has_eff_count && eff_count == 0u64)
+    if state_claims && explicit_false {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+
+    let claims = state_claims
+        || (has_eff_bool && eff_bool)
+        || (has_eff_num && eff_num > 0u64)
+        || (has_eff_count && eff_count > 0u64)
+    if (lc_state == "available" || lc_state == "enabled") && claims {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    let has_explicit = state_claims || has_eff_bool || has_eff_num || has_eff_count
+    let has_num = has_eff_num || has_eff_count
+    let num_val = if has_eff_num { eff_num } else { eff_count }
+    EffectiveClaimMapResult {
+        has_explicit_claim: has_explicit,
+        claims_effective: claims,
+        explicit_false: explicit_false,
+        has_num: has_num,
+        num_val: num_val,
+        lifecycle_state: lc_state,
+        error_reason: "",
+    }
+}
+
+priv fn merge_effective_claim_res(
+    base: EffectiveClaimMapResult,
+    child: EffectiveClaimMapResult,
+) -> EffectiveClaimMapResult {
+    if !base.error_reason.is_empty() {
+        return effective_claim_map_err(base.error_reason)
+    }
+    if !child.error_reason.is_empty() {
+        return effective_claim_map_err(child.error_reason)
+    }
+    if !base.lifecycle_state.is_empty()
+        && !child.lifecycle_state.is_empty()
+        && base.lifecycle_state != child.lifecycle_state {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    if (base.claims_effective && child.explicit_false)
+        || (base.explicit_false && child.claims_effective) {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    if base.has_num && child.has_num && base.num_val != child.num_val {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    let merged_lc = if !base.lifecycle_state.is_empty() {
+        base.lifecycle_state.clone()
+    } else {
+        child.lifecycle_state.clone()
+    }
+    let merged_claims = base.claims_effective || child.claims_effective
+    if (merged_lc == "available" || merged_lc == "enabled") && merged_claims {
+        return effective_claim_map_err("conflicting_effective_claim")
+    }
+    EffectiveClaimMapResult {
+        has_explicit_claim: base.has_explicit_claim || child.has_explicit_claim,
+        claims_effective: merged_claims,
+        explicit_false: base.explicit_false || child.explicit_false,
+        has_num: base.has_num || child.has_num,
+        num_val: if base.has_num { base.num_val } else { child.num_val },
+        lifecycle_state: merged_lc,
+        error_reason: "",
+    }
+}
+
+pub fn decode_effective_claim(
+    ev: std.SecureMap<str, std.json.Value>,
+) -> EffectiveClaimDecode needs { std.sys.Random } {
+    let merged = decode_effective_claim_map(ev, false)
+    if !merged.error_reason.is_empty() {
+        return EffectiveClaimDecode {
+            claims_effective: false,
+            error_reason: merged.error_reason,
+        }
+    }
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: "secure_map_io_error",
+                }
+            }
+        }
+        if dm_opt is .Some(dm) {
+            let det_res = decode_effective_claim_map(dm, true)
+            merged = merge_effective_claim_res(merged, det_res)
+            if !merged.error_reason.is_empty() {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: merged.error_reason,
+                }
+            }
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: "secure_map_io_error",
+                }
+            }
+        }
+        if pm_opt is .Some(pm) {
+            let prov_res = decode_effective_claim_map(pm, true)
+            merged = merge_effective_claim_res(merged, prov_res)
+            if !merged.error_reason.is_empty() {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: merged.error_reason,
+                }
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        return EffectiveClaimDecode {
+                            claims_effective: false,
+                            error_reason: "secure_map_io_error",
+                        }
+                    }
+                }
+                if pdm_opt is .Some(pdm) {
+                    let pdet_res = decode_effective_claim_map(pdm, true)
+                    merged = merge_effective_claim_res(merged, pdet_res)
+                    if !merged.error_reason.is_empty() {
+                        return EffectiveClaimDecode {
+                            claims_effective: false,
+                            error_reason: merged.error_reason,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EffectiveClaimDecode {
+        claims_effective: merged.claims_effective,
+        error_reason: "",
+    }
+}
+
+pub struct LedgerExecEvidence {
+    files_checked: u64,
+    findings: u64,
+    findings_count: u64,
+    verified_actions: u64,
+    remediations: u64,
+    prevented: u64,
+    prevented_short: u64,
+    violations: u64,
+    violations_short: u64,
+    blocked: bool,
+    failed: bool,
+    non_live: bool,
+    row_poison: bool,
+}
+
+pub struct LedgerParsedEvent {
+    organ_id: str,
+    execution_id: str,
+    receipt_id: str,
+    claims_effective: bool,
+    eff_dec_error: bool,
+    ev_evidence: LedgerExecEvidence,
+}
+
+pub fn ledger_max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+pub fn extract_str_from_event_tree(
+    ev: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> str needs { std.sys.Random } {
+    if smap_get_str(ev, key) is .Some(s) {
+        let tr = s.trim()
+        if !tr.is_empty() {
+            return tr.clone()
+        }
+    }
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+        if dm_opt is .Some(dm) {
+            if smap_get_str(dm, key) is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    return tr.clone()
+                }
+            }
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+        if pm_opt is .Some(pm) {
+            if smap_get_str(pm, key) is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    return tr.clone()
+                }
+            }
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => return "",
+                }
+                if pdm_opt is .Some(pdm) {
+                    if smap_get_str(pdm, key) is .Some(s) {
+                        let tr = s.trim()
+                        if !tr.is_empty() {
+                            return tr.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn extract_ledger_organ_id(ev: std.SecureMap<str, std.json.Value>) -> str needs { std.sys.Random } {
+    let raw = extract_str_from_event_tree(ev, "organ_id")
+    if raw.is_empty() {
+        raw = extract_str_from_event_tree(ev, "capability_id")
+    }
+    if raw.is_empty() {
+        raw = extract_str_from_event_tree(ev, "organ")
+    }
+    if str_starts_with(raw, "organ:") && raw.len() > 6u64 {
+        let stripped = ledger_slice_owned(raw, 6u64, raw.len()).trim()
+        if !stripped.is_empty() {
+            return stripped.clone()
+        }
+    }
+    raw
+}
+
+pub fn extract_ledger_exec_evidence(
+    ev: std.SecureMap<str, std.json.Value>,
+    row_poison: bool,
+) -> LedgerExecEvidence needs { std.sys.Random } {
+    let files_checked = strict_parse_u64_default0(ev, "files_checked")
+    let findings = strict_parse_u64_default0(ev, "findings")
+    let findings_count = strict_parse_u64_default0(ev, "findings_count")
+    let verified_actions = strict_parse_u64_default0(ev, "verified_actions")
+    let remediations = strict_parse_u64_default0(ev, "remediations")
+    let prevented = strict_parse_u64_default0(ev, "prevented_defects")
+    let prevented_short = strict_parse_u64_default0(ev, "prevented")
+    let violations = strict_parse_u64_default0(ev, "violations_caught")
+    let violations_short = strict_parse_u64_default0(ev, "violations")
+    let blocked = smap_get_bool(ev, "blocked") ?? false
+
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if dm_opt is .Some(dm) {
+            merge_inflation_metrics_map(
+                dm,
+                mut files_checked,
+                mut findings,
+                mut findings_count,
+                mut verified_actions,
+                mut remediations,
+                mut prevented,
+                mut prevented_short,
+                mut violations,
+                mut violations_short,
+                mut blocked,
+            )
+        }
+    }
+    if ev.get_view_str("provenance") is .Some(pv) {
+        let pm_opt = try {
+            val_to_secure_map(pv)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if pm_opt is .Some(pm) {
+            merge_inflation_metrics_map(
+                pm,
+                mut files_checked,
+                mut findings,
+                mut findings_count,
+                mut verified_actions,
+                mut remediations,
+                mut prevented,
+                mut prevented_short,
+                mut violations,
+                mut violations_short,
+                mut blocked,
+            )
+            if pm.get_view_str("detail") is .Some(pdv) {
+                let pdm_opt = try {
+                    val_to_secure_map(pdv)?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if pdm_opt is .Some(pdm) {
+                    merge_inflation_metrics_map(
+                        pdm,
+                        mut files_checked,
+                        mut findings,
+                        mut findings_count,
+                        mut verified_actions,
+                        mut remediations,
+                        mut prevented,
+                        mut prevented_short,
+                        mut violations,
+                        mut violations_short,
+                        mut blocked,
+                    )
+                }
+            }
+        }
+    }
+    LedgerExecEvidence {
+        files_checked: files_checked,
+        findings: findings,
+        findings_count: findings_count,
+        verified_actions: verified_actions,
+        remediations: remediations,
+        prevented: prevented,
+        prevented_short: prevented_short,
+        violations: violations,
+        violations_short: violations_short,
+        blocked: blocked,
+        failed: is_failed_execution_in_map(ev),
+        non_live: provenance_non_live_in_map(ev),
+        row_poison: row_poison,
+    }
+}

@@ -1,0 +1,853 @@
+/// `tidy`, `validate`, and `close-wave` CLI verb handlers and tidy helpers.
+namespace bus_comms.lifecycle
+
+
+pub struct TidyConvFields {
+    pub cid: str,
+    pub title: str,
+    pub level: str,
+    pub run_state: str,
+    pub pinned: bool,
+    pub archived: bool,
+    pub tags: Vec<str>,
+    pub project_ids: Vec<str>,
+    pub workspace_paths: Vec<str>,
+}
+
+priv fn collect_run_states_from_obj(
+    src: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    mut out: Vec<str>,
+) {
+    let keys: Vec<str> = ["runState", "run_state"]
+    for k in keys {
+        let raw = bus_comms.envelope.json_get_str(src, k).trim()
+        if !raw.is_empty() {
+            let up = to_ascii_upper(raw)
+            let norm = if up.starts_with("RUN_STATE_") {
+                let tail: view str = up[10u64..up.len()]
+                tail.to_owned()
+            } else {
+                up
+            }
+            if !norm.is_empty() {
+                out.push(move norm)
+            }
+        }
+    }
+}
+
+priv fn collect_project_and_ws_from_obj(
+    src: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    mut project_ids: Vec<str>,
+    mut workspace_paths: Vec<str>,
+) {
+    let pid_keys: Vec<str> = ["projectId", "project_id"]
+    for pk in pid_keys {
+        let v = bus_comms.envelope.json_get_str(src, pk).trim()
+        if !v.is_empty() {
+            project_ids.push(move v)
+        }
+    }
+    let ws_scalar_keys: Vec<str> = [
+        "workspacePath",
+        "workspace_path",
+        "workspaceRoot",
+        "workspace_root",
+        "workspace",
+        "workspaceUri",
+        "workspace_uri",
+        "repoRoot",
+        "repo_root",
+        "cwd",
+    ]
+    let ws_nested_keys: Vec<str> = [
+        "root",
+        "path",
+        "uri",
+        "workspacePath",
+        "workspace_path",
+        "workspaceRoot",
+        "workspace_root",
+        "workspaceUri",
+        "workspace_uri",
+    ]
+    for wk in ws_scalar_keys {
+        match src.get_view_str(wk) {
+            .Some(bus_comms.envelope.JsonVal.Str(s)) => {
+                if !s.trim().is_empty() {
+                    workspace_paths.push(s.trim())
+                }
+            },
+            .Some(bus_comms.envelope.JsonVal.Obj(wm)) => {
+                for nk in ws_nested_keys {
+                    let nv = bus_comms.envelope.json_get_str(wm, nk).trim()
+                    if !nv.is_empty() {
+                        workspace_paths.push(move nv)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let ws_list_keys: Vec<str> = [
+        "workspaces",
+        "workspaceUris",
+        "workspace_uris",
+        "workspaceRoots",
+        "workspace_roots",
+    ]
+    for lk in ws_list_keys {
+        if src.get_view_str(lk) is .Some(bus_comms.envelope.JsonVal.Arr(arr)) {
+            for item in arr {
+                match item {
+                    bus_comms.envelope.JsonVal.Str(s) => {
+                        if !s.trim().is_empty() {
+                            workspace_paths.push(s.trim())
+                        }
+                    },
+                    bus_comms.envelope.JsonVal.Obj(wm) => {
+                        for nk in ws_nested_keys {
+                            let nv = bus_comms.envelope.json_get_str(wm, nk).trim()
+                            if !nv.is_empty() {
+                                workspace_paths.push(move nv)
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+priv fn normalize_ws_key(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    if s.starts_with("file:///") {
+        // Windows file URI: `file:///C:/...` -> `C:/...`; Unix: `file:///workspace/...` -> `/workspace/...`
+        if s.len() >= 10u64 && is_ascii_alpha_byte(s.byte(8u64)) && s.byte(9u64) == ':' {
+            let tail: view str = s[8u64..s.len()]
+            s = tail.to_owned()
+        } else {
+            let tail: view str = s[7u64..s.len()]
+            s = tail.to_owned()
+        }
+    }
+    normalize_drive_key(s)
+}
+
+pub fn extract_tidy_conv_fields(raw: bus_comms.envelope.JsonVal) -> Option<TidyConvFields> {
+    let bus_comms.envelope.JsonVal.Obj(m) = raw else {
+        return .None
+    }
+    // Unwrap nested `conversation` if returned by GetConversation
+    let cm = match m.get_view_str("conversation") {
+        .Some(bus_comms.envelope.JsonVal.Obj(inner)) => inner.clone(),
+        _ => m.clone(),
+    }
+    let c1 = bus_comms.envelope.json_get_str(cm, "conversationId")
+    let c2 = bus_comms.envelope.json_get_str(cm, "conversation_id")
+    let c3 = bus_comms.envelope.json_get_str(cm, "id")
+    let cid = if !c1.trim().is_empty() {
+        c1.trim()
+    } else if !c2.trim().is_empty() {
+        c2.trim()
+    } else {
+        c3.trim()
+    }
+    if cid.is_empty() {
+        return .None
+    }
+
+    let title = bus_comms.envelope.json_get_str(cm, "title")
+    let tags = bus_comms.envelope.json_get_str_list(cm, "tags")
+    let pinned = json_get_bool_or(cm, "pinned", false)
+    let archived = json_get_bool_or(cm, "archived", false)
+
+    if cm.get_view_str("annotations") is .Some(bus_comms.envelope.JsonVal.Obj(ann)) {
+        if title.trim().is_empty() {
+            title = bus_comms.envelope.json_get_str(ann, "title")
+        }
+        if tags.is_empty() {
+            tags = bus_comms.envelope.json_get_str_list(ann, "tags")
+        }
+        if json_get_bool_opt(ann, "pinned") is .Some(p) {
+            pinned = p
+        }
+        if json_get_bool_opt(ann, "archived") is .Some(a) {
+            archived = a
+        }
+    }
+
+    let level = bus_comms.envelope.json_get_str(cm, "level")
+
+    // P1 #1: Collect ALL non-empty runState/run_state across (state, conv, metadata);
+    // `RUNNING` in ANY source overrides a stale `IDLE` summary (matches tidy.py:98-105).
+    let run_states: Vec<str> = []
+    if cm.get_view_str("state") is .Some(bus_comms.envelope.JsonVal.Obj(st)) {
+        collect_run_states_from_obj(st, mut run_states)
+    }
+    collect_run_states_from_obj(cm, mut run_states)
+    if cm.get_view_str("metadata") is .Some(bus_comms.envelope.JsonVal.Obj(meta)) {
+        collect_run_states_from_obj(meta, mut run_states)
+    }
+    let has_running = false
+    for rs in run_states {
+        if rs == "RUNNING" {
+            has_running = true
+        }
+    }
+    let run_state = if has_running {
+        "RUNNING"
+    } else if !run_states.is_empty() {
+        run_states[0u64].clone()
+    } else {
+        "UNKNOWN"
+    }
+
+    // P1 #2: Collect ALL projectId/project_id and workspace paths across (conv, metadata, annotations, state).
+    let project_ids: Vec<str> = []
+    let workspace_paths: Vec<str> = []
+    collect_project_and_ws_from_obj(cm, mut project_ids, mut workspace_paths)
+    if cm.get_view_str("metadata") is .Some(bus_comms.envelope.JsonVal.Obj(meta)) {
+        collect_project_and_ws_from_obj(meta, mut project_ids, mut workspace_paths)
+    }
+    if cm.get_view_str("annotations") is .Some(bus_comms.envelope.JsonVal.Obj(ann)) {
+        collect_project_and_ws_from_obj(ann, mut project_ids, mut workspace_paths)
+    }
+    if cm.get_view_str("state") is .Some(bus_comms.envelope.JsonVal.Obj(st)) {
+        collect_project_and_ws_from_obj(st, mut project_ids, mut workspace_paths)
+    }
+
+    .Some(TidyConvFields {
+        cid: move cid,
+        title: move title,
+        level: move level,
+        run_state: move run_state,
+        pinned: pinned,
+        archived: archived,
+        tags: move tags,
+        project_ids: move project_ids,
+        workspace_paths: move workspace_paths,
+    })
+}
+
+priv fn is_bus_owned_conversation(f: TidyConvFields, has_card: bool) -> bool {
+    if has_card {
+        return true
+    }
+    for t in f.tags {
+        let tl = to_ascii_lower(t.trim())
+        if tl == "fractalpus"
+            || tl == "org-bus"
+            || tl == "bus"
+            || tl == "fractalpus-bus"
+            || tl == "l0"
+            || tl == "l1"
+            || tl == "l2"
+            || tl == "l3"
+            || tl == "sniper"
+            || tl == "shift-ended"
+            || tl == "level:l0"
+            || tl == "level:l1"
+            || tl == "level:l2"
+            || tl == "level:l3"
+            || tl.starts_with("slot:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn infer_tidy_level(f: TidyConvFields, card_level: str) -> str {
+    if !card_level.trim().is_empty() {
+        return to_ascii_upper(card_level.trim())
+    }
+    if !f.level.trim().is_empty() {
+        return to_ascii_upper(f.level.trim())
+    }
+    for t in f.tags {
+        let tl = to_ascii_lower(t.trim())
+        if tl == "level:l0" { return "L0" }
+        if tl == "level:l1" { return "L1" }
+        if tl == "level:l2" { return "L2" }
+        if tl == "level:l3" { return "L3" }
+    }
+    let tu = to_ascii_upper(f.title.trim())
+    if tu.starts_with("[L0") { return "L0" }
+    if tu.starts_with("[L1") { return "L1" }
+    if tu.starts_with("[L2") { return "L2" }
+    if tu.starts_with("[L3") { return "L3" }
+    ""
+}
+
+priv fn matches_tidy_project(
+    f: TidyConvFields,
+    target_project_id: str,
+    target_ws_norm: str,
+    has_card: bool,
+) -> bool {
+    // P1 #2: A local card can fill missing metadata, but NEVER override a conflicting
+    // project_id or workspace_path; and without a card, explicit ownership evidence is required.
+    let matched = has_card
+    let want_pid = to_ascii_lower(target_project_id.trim())
+    for pid in f.project_ids {
+        let p = to_ascii_lower(pid.trim())
+        if !p.is_empty() && !want_pid.is_empty() {
+            if p != want_pid {
+                return false
+            }
+            matched = true
+        }
+    }
+    let want_ws = normalize_ws_key(target_ws_norm)
+    for ws in f.workspace_paths {
+        let w = normalize_ws_key(ws)
+        if !w.is_empty() && !want_ws.is_empty() {
+            if w != want_ws {
+                return false
+            }
+            matched = true
+        }
+    }
+    matched
+}
+
+pub fn verb_tidy(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let dry_run: bool = false
+    let ops_dir: str = ""
+    let shifts_dir: str = ""
+    let repo_root: str = ""
+    let project_id_arg: str = ""
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if a == "--ops-dir" && i + 1u64 < n {
+            ops_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shifts-dir" && i + 1u64 < n {
+            shifts_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--repo-root" && i + 1u64 < n {
+            repo_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--project-id" && i + 1u64 < n {
+            project_id_arg = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            write_json_err(BusError.InvalidInput { detail: "unknown or incomplete flag in tidy: $a" })
+            return 2u8
+        }
+    }
+    let eff_ops = bus_comms.directory.resolve_comms_ops_dir(ops_dir, if repo_root.trim().is_empty() { "." } else { repo_root })
+    let extra_dirs: Vec<str> = []
+    if !shifts_dir.trim().is_empty() {
+        extra_dirs.push(shifts_dir.clone())
+    }
+    let target_project_id = if !project_id_arg.trim().is_empty() {
+        project_id_arg.trim()
+    } else {
+        read_config_project_id(eff_ops, repo_root)
+    }
+    let target_ws_norm = if !repo_root.trim().is_empty() {
+        normalize_drive_key((try std.path.resolve(repo_root.trim())).ok() ?? repo_root.trim())
+    } else {
+        ""
+    }
+
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+        try {
+            let cfg = get_rpc_cfg(eff_ops)?
+            let raw_convs = try {
+                bus_comms.connect_rpc.list_conversations_raw(cfg)?
+            } catch {
+                err => fail BusError.RpcFailed { detail: format_rpc_error(err) },
+            }
+            let cards = (try bus_comms.directory.discover_shift_cards(eff_ops, extra_dirs)).ok() ?? []
+            let card_status = std.SecureMap.new<str, str>() catch {
+                _ => fail BusError.IoFailed { detail: "SecureMap seed failed" },
+            }
+            let card_level = std.SecureMap.new<str, str>() catch {
+                _ => fail BusError.IoFailed { detail: "SecureMap seed failed" },
+            }
+            let card_present = new_secure_bool_map()?
+            let card_cids: Vec<str> = []
+            for cv in cards {
+                if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                    let c = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+                    if !c.is_empty() && !card_present.contains_str(c) {
+                        card_present.insert(c.clone(), true)
+                        card_status.insert(c.clone(), bus_comms.envelope.json_get_str(cm, "status"))
+                        card_level.insert(c.clone(), bus_comms.envelope.json_get_str(cm, "level"))
+                        card_cids.push(move c)
+                    }
+                }
+            }
+
+            let seen_cids = new_secure_bool_map()?
+            let convs: Vec<TidyConvFields> = []
+            for rv in raw_convs {
+                if extract_tidy_conv_fields(rv) is .Some(f) {
+                    if !seen_cids.contains_str(f.cid) {
+                        seen_cids.insert(f.cid.clone(), true)
+                        convs.push(move f)
+                    }
+                }
+            }
+
+            let errors: Vec<str> = []
+            // Fetch any local shift card conversations missing from ListConversations via GetConversation
+            for ccid in card_cids {
+                if seen_cids.contains_str(ccid) {
+                    continue
+                }
+                match try bus_comms.connect_rpc.get_conversation_raw(cfg, ccid) {
+                    .Ok(rv) => {
+                        if extract_tidy_conv_fields(rv) is .Some(f) {
+                            seen_cids.insert(f.cid.clone(), true)
+                            convs.push(move f)
+                        }
+                    },
+                    .Err(err) => {
+                        errors.push("GetConversation failed for $ccid: ${format_rpc_error(err)}")
+                    },
+                }
+            }
+
+            let inspected: u64 = 0u64
+            let unpinned: u64 = 0u64
+            let archived: u64 = 0u64
+            let kept_pinned: u64 = 0u64
+            let skipped_non_bus: u64 = 0u64
+            let skipped_running: Vec<str> = []
+            let skipped_other_project: Vec<str> = []
+            let would_unpin: Vec<str> = []
+            let would_archive: Vec<str> = []
+
+            for f in convs {
+                inspected += 1u64
+                let has_card = card_present.contains_str(f.cid)
+
+                // Guard 1: Project match
+                if !matches_tidy_project(f, target_project_id, target_ws_norm, has_card) {
+                    skipped_other_project.push(f.cid.clone())
+                    continue
+                }
+
+                // Guard 2: Bus ownership (NEVER touch non-bus human chats)
+                if !is_bus_owned_conversation(f, has_card) {
+                    skipped_non_bus += 1u64
+                    continue
+                }
+
+                if f.archived {
+                    continue
+                }
+
+                // Guard 3: Running-state guard (NEVER archive RUNNING conversations)
+                if f.run_state == "RUNNING" {
+                    skipped_running.push(f.cid.clone())
+                    continue
+                }
+
+                let c_lvl = card_level.get_cloned_str(f.cid) ?? ""
+                let c_st = card_status.get_cloned_str(f.cid) ?? ""
+                let eff_level = infer_tidy_level(f, c_lvl)
+                let is_l0 = eff_level == "L0"
+                let terminal = is_terminal_status(f.run_state) || is_terminal_status(c_st) || f.title.starts_with("[SHIFT-ENDED]")
+                let want_pinned = is_l0 && !terminal
+                let want_archived = f.archived || terminal
+                let need_unpin = f.pinned && !want_pinned
+                let need_archive = !f.archived && want_archived
+
+                if f.pinned && want_pinned {
+                    kept_pinned += 1u64
+                }
+                if !need_unpin && !need_archive {
+                    continue
+                }
+                if dry_run {
+                    if need_unpin {
+                        would_unpin.push(f.cid.clone())
+                    }
+                    if need_archive {
+                        would_archive.push(f.cid.clone())
+                    }
+                    continue
+                }
+
+                // Guard 4: Honest counters — increment ONLY AFTER update_annotations succeeds!
+                let ann = bus_comms.connect_rpc.ConversationAnnotations {
+                    pinned: want_pinned,
+                    archived: want_archived,
+                    title: f.title.clone(),
+                }
+                match try bus_comms.connect_rpc.update_annotations(cfg, f.cid, ann) {
+                    .Ok(_) => {
+                        if need_unpin {
+                            unpinned += 1u64
+                        }
+                        if need_archive {
+                            archived += 1u64
+                            let now_iso = bus_comms.envelope.utc_now_iso()
+                            for cv in cards {
+                                if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                                    if bus_comms.envelope.json_get_str(cm, "conversation_id").trim() == f.cid {
+                                        let card_src = bus_comms.envelope.json_get_str(cm, "_source_path").trim()
+                                        if !card_src.is_empty() {
+                                            let copy = cm.clone()
+                                            copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
+                                            copy.insert("retired", bus_comms.envelope.JsonVal.Bool(true))
+                                            copy.insert("archived", bus_comms.envelope.JsonVal.Bool(true))
+                                            copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                                            copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                                            copy.insert("retired_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                                            let _ = copy.remove("_source_path")
+                                            if (try atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move copy))) is .Err(err) {
+                                                errors.push("failed to stamp archived shift card for ${f.cid} ($card_src): ${format_bus_error(err)}")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        errors.push("UpdateConversation failed for ${f.cid}: ${format_rpc_error(err)}")
+                    },
+                }
+            }
+
+            let ok = errors.is_empty()
+            let out = new_secure_obj()?
+            out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+            out.insert("inspected", bus_comms.envelope.JsonVal.Int(inspected.to_i64()))
+            out.insert("unpinned", bus_comms.envelope.JsonVal.Int(unpinned.to_i64()))
+            out.insert("archived", bus_comms.envelope.JsonVal.Int(archived.to_i64()))
+            out.insert("kept_pinned", bus_comms.envelope.JsonVal.Int(kept_pinned.to_i64()))
+            out.insert("skipped_non_bus", bus_comms.envelope.JsonVal.Int(skipped_non_bus.to_i64()))
+            out.insert("skipped_running", str_vec_to_json_arr(skipped_running))
+            out.insert("skipped_other_project", str_vec_to_json_arr(skipped_other_project))
+            out.insert("would_unpin", str_vec_to_json_arr(would_unpin))
+            out.insert("would_archive", str_vec_to_json_arr(would_archive))
+            out.insert("errors", str_vec_to_json_arr(errors))
+            out.insert("dry_run", bus_comms.envelope.JsonVal.Bool(dry_run))
+            bus_comms.envelope.JsonVal.Obj(move out)
+        }
+    }
+    match res {
+        .Ok(v) => {
+            let ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}
+
+pub fn verb_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let kind: str = "done"
+    let file_path: str = ""
+    let expected_cid: str = ""
+    let expected_slot: str = ""
+    let strict_mode: bool = false
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--kind" && i + 1u64 < n {
+            kind = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--file" && i + 1u64 < n {
+            file_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--expected-cid" && i + 1u64 < n {
+            expected_cid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--expected-slot" && i + 1u64 < n {
+            expected_slot = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--strict" {
+            strict_mode = true
+            i += 1u64
+        } else {
+            write_json_err(BusError.InvalidInput { detail: "unknown or incomplete flag in validate: $a" })
+            return 2u8
+        }
+    }
+    if file_path.trim().is_empty() {
+        write_json_err(BusError.InvalidInput { detail: "validate requires --file <DONE.json>" })
+        return 2u8
+    }
+    let raw_opt = read_text_opt(file_path)
+    let raw = match raw_opt {
+        .Some(s) => s,
+        .None => {
+            write_json_err(BusError.IoFailed { detail: "cannot read file: $file_path" })
+            return 1u8
+        },
+    }
+    // P1 #11: Automatic sibling `pcp_card.json` cross-check (`conversation_id`, `slot`, `level`)
+    // whenever `pcp_card.json` exists next to `DONE.json`, even without CLI `--expected-*` flags.
+    let expected_level: str = ""
+    let base_dir: str = ""
+    let bound_ticket: str = ""
+    let card_expected_deliverables: Vec<str> = []
+    if (try std.path.parent(file_path)) is .Ok(par) {
+        if !par.is_empty() {
+            base_dir = par.clone()
+            let sibling_card = std.path.join(par, "pcp_card.json")
+            if load_json_obj_file(sibling_card) is .Some(card_obj) {
+                let card_cid = bus_comms.envelope.json_get_str(card_obj, "conversation_id").trim()
+                let card_slot = bus_comms.envelope.json_get_str(card_obj, "slot").trim()
+                let card_level = bus_comms.envelope.json_get_str(card_obj, "level").trim()
+                if expected_cid.trim().is_empty() && !card_cid.is_empty() {
+                    expected_cid = card_cid
+                }
+                if expected_slot.trim().is_empty() && !card_slot.is_empty() {
+                    expected_slot = card_slot
+                }
+                if !card_level.is_empty() {
+                    expected_level = card_level
+                }
+                if !json_get_bool_or(card_obj, "no_gh_issue", false) {
+                    let bt1 = json_get_str_or_int(card_obj, "ticket_issue")
+                    let bt2 = json_get_str_or_int(card_obj, "issue")
+                    bound_ticket = if !bt1.is_empty() { bt1 } else { bt2 }
+                }
+                card_expected_deliverables = bus_comms.envelope.json_get_str_list(card_obj, "expected_deliverables")
+            }
+        }
+    }
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = try validate_done_json_full(
+        raw,
+        kind,
+        expected_cid,
+        expected_slot,
+        expected_level,
+        strict_mode,
+        true,
+        base_dir,
+        bound_ticket,
+        card_expected_deliverables,
+    )
+    match res {
+        .Ok(v) => {
+            let is_ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if is_ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}
+
+pub fn verb_close_wave(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let wave_id: str = "wave"
+    let ops_dir: str = ""
+    let shifts_dir: str = ""
+    let repo_root: str = "."
+    let manifest_path: str = ""
+    let registry_path: str = ""
+    let dry_run: bool = false
+
+    let parse_res: Result<(), BusError> = try {
+        let i: u64 = 1u64
+        let n = args.len()
+        while i < n {
+            let a = args[i]
+            if a == "--wave" {
+                wave_id = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--ops-dir" {
+                ops_dir = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--shifts-dir" {
+                shifts_dir = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--repo-root" {
+                repo_root = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--manifest" {
+                manifest_path = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--registry-json" {
+                registry_path = next_flag_value(args, i, a)?
+                i += 2u64
+            } else if a == "--dry-run" {
+                dry_run = true
+                i += 1u64
+            } else {
+                fail BusError.InvalidInput { detail: "unknown or incomplete flag in close-wave: $a" }
+            }
+        }
+    }
+    if parse_res is .Err(e) {
+        write_json_err(e)
+        return 2u8
+    }
+
+    let eff_ops = bus_comms.directory.resolve_comms_ops_dir(ops_dir, repo_root)
+    let extra_dirs: Vec<str> = []
+    if !shifts_dir.trim().is_empty() {
+        extra_dirs.push(shifts_dir.clone())
+    }
+
+    let res: Result<bus_comms.envelope.JsonVal, BusError> = try {
+        let scoped = !manifest_path.trim().is_empty() || !registry_path.trim().is_empty()
+        let scoped_slots = new_secure_bool_map()?
+        let scoped_cids = new_secure_bool_map()?
+        let registry_cid_slots = new_secure_bool_map()?
+
+        if !manifest_path.trim().is_empty() {
+            let raw_m = match read_text_opt(manifest_path) {
+                .Some(s) => s,
+                .None => fail BusError.IoFailed { detail: "cannot read close-wave manifest: $manifest_path" },
+            }
+            let m_lanes = parse_launch_manifest(raw_m, eff_ops, repo_root)?
+            for ml in m_lanes {
+                if !ml.slot.trim().is_empty() {
+                    scoped_slots.insert(ml.slot.trim(), true)
+                }
+            }
+        }
+        if !registry_path.trim().is_empty() {
+            let .Some(rm) = load_json_obj_file(registry_path) else {
+                fail BusError.IoFailed { detail: "cannot read close-wave registry: $registry_path" }
+            }
+            let rows = bus_comms.envelope.json_get_arr(rm, "conversations")
+            if rows.is_empty() {
+                rows = bus_comms.envelope.json_get_arr(rm, "lanes")
+            }
+            for rv in rows {
+                if rv is bus_comms.envelope.JsonVal.Obj(ro) {
+                    let s = bus_comms.envelope.json_get_str(ro, "slot").trim()
+                    let c = bus_comms.envelope.json_get_str(ro, "conversation_id").trim()
+                    if !c.is_empty() {
+                        scoped_cids.insert(move c, true)
+                        if !s.is_empty() {
+                            registry_cid_slots.insert(move s, true)
+                        }
+                    } else if !s.is_empty() {
+                        scoped_slots.insert(move s, true)
+                    }
+                }
+            }
+        }
+
+        // P1 #19: Propagate Git failures explicitly — NEVER convert Git error to 0 worktrees!
+        let wt_paths = list_registered_worktrees(repo_root)?
+        let status_out = run_git_argv(repo_root, ["status", "--porcelain"])?
+        let git_dirty_count: u64 = 0u64
+        for ln in status_out.stdout.lines() {
+            if !ln.trim().is_empty() {
+                git_dirty_count += 1u64
+            }
+        }
+
+        let all_cards = (try bus_comms.directory.discover_shift_cards(eff_ops, extra_dirs)).ok() ?? []
+        let scoped_cards: Vec<bus_comms.envelope.JsonVal> = []
+        let active_count: u64 = 0u64
+        let retired_count: u64 = 0u64
+        let stale_worktrees: Vec<str> = []
+        let pruned_worktrees: Vec<str> = []
+        let errors: Vec<str> = []
+        let inbox_keys: Vec<str> = []
+        if !scoped {
+            inbox_keys.push("@l0")
+            inbox_keys.push("@cos")
+        }
+
+        for cv in all_cards {
+            if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                let cid = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+                let slot = bus_comms.envelope.json_get_str(cm, "slot").trim()
+                if scoped {
+                    let match_cid = !cid.is_empty() && scoped_cids.contains_str(cid)
+                    let match_slot = !slot.is_empty() && scoped_slots.contains_str(slot) && !registry_cid_slots.contains_str(slot)
+                    if !match_cid && !match_slot {
+                        continue
+                    }
+                }
+                scoped_cards.push(bus_comms.envelope.JsonVal.Obj(cm.clone()))
+                let st = bus_comms.envelope.json_get_str(cm, "status")
+                if !cid.is_empty() {
+                    inbox_keys.push(cid.clone())
+                }
+                if is_terminal_status(st) {
+                    retired_count += 1u64
+                    let wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
+                    if !wt.is_empty() && path_exists_safe(wt) {
+                        stale_worktrees.push(wt.clone())
+                        if !dry_run {
+                            match try remove_worktree_verified(repo_root, wt, cid, all_cards) {
+                                .Ok(true) => pruned_worktrees.push(move wt),
+                                .Ok(false) => (),
+                                .Err(err) => errors.push("worktree remove failed ($wt): ${format_bus_error(err)}"),
+                            }
+                        }
+                    }
+                } else {
+                    active_count += 1u64
+                }
+            }
+        }
+        let pending_inbox = (try bus_comms.directory.list_inbox(inbox_keys, eff_ops)).ok() ?? []
+
+        let ok = errors.is_empty()
+        let safe_wave = bus_comms.directory.safe_cid(wave_id)
+        let receipt_path = std.path.join(std.path.join(eff_ops, "waves"), "$safe_wave.closeout.json")
+        let out = new_secure_obj()?
+        out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+        out.insert("wave", bus_comms.envelope.JsonVal.Str(move wave_id))
+        out.insert("scoped", bus_comms.envelope.JsonVal.Bool(scoped))
+        out.insert("closed_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+        out.insert("shift_cards_total", bus_comms.envelope.JsonVal.Int(scoped_cards.len().to_i64()))
+        out.insert("active_count", bus_comms.envelope.JsonVal.Int(active_count.to_i64()))
+        out.insert("retired_count", bus_comms.envelope.JsonVal.Int(retired_count.to_i64()))
+        out.insert("pending_inbox_count", bus_comms.envelope.JsonVal.Int(pending_inbox.len().to_i64()))
+        out.insert("git_worktree_count", bus_comms.envelope.JsonVal.Int(wt_paths.len().to_i64()))
+        out.insert("git_dirty_count", bus_comms.envelope.JsonVal.Int(git_dirty_count.to_i64()))
+        out.insert("stale_worktrees", str_vec_to_json_arr(stale_worktrees))
+        out.insert("pruned_worktrees", str_vec_to_json_arr(pruned_worktrees))
+        out.insert("errors", str_vec_to_json_arr(errors))
+        out.insert("dry_run", bus_comms.envelope.JsonVal.Bool(dry_run))
+        out.insert("receipt_path", bus_comms.envelope.JsonVal.Str(receipt_path.clone()))
+        let out_val = bus_comms.envelope.JsonVal.Obj(move out)
+        if !dry_run && ok {
+            atomic_write_json(receipt_path, out_val)?
+        }
+        out_val
+    }
+    match res {
+        .Ok(v) => {
+            let ok = match v {
+                bus_comms.envelope.JsonVal.Obj(m) => json_get_bool_or(m, "ok", false),
+                _ => false,
+            }
+            write_line(bus_comms.envelope.to_canonical_json(v))
+            if ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            write_json_err(e)
+            1u8
+        },
+    }
+}

@@ -1,0 +1,624 @@
+namespace fractalpus_quality_gates
+
+// ============================================================================
+// 3. Engine 2: Win32 Adversarial Path Fuzz Pack (pack: "win32_path")
+// ============================================================================
+
+/// Returns the deterministic built-in Win32 adversarial fuzz corpus.
+pub fn win32_adversarial_fuzz_paths() -> Vec<str> {
+    let nul_bytes = std.bytes.Bytes.with_capacity(7)
+    nul_bytes.push_str("foo")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("bar")
+    let raw_nul_path = nul_bytes.to_str() ?? "foo\\0bar"
+
+    [
+        "C:/**",
+        "C:CON",
+        "..",
+        "..\\etc\\passwd",
+        "../secret",
+        "CON",
+        "NUL",
+        "AUX",
+        "PRN",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "con.txt",
+        "nul.log",
+        "report:old",
+        "file.txt:Zone.Identifier",
+        "foo.",
+        "foo ",
+        "a/b\\c",
+        raw_nul_path,
+        "foo\\u0000bar",
+        "foo%00bar",
+        "\\\\server\\share",
+        "\\\\?\\C:\\foo",
+    ]
+}
+
+priv fn is_reserved_win32_device_name(base_lower: str) -> bool {
+    base_lower == "con"
+        || base_lower == "prn"
+        || base_lower == "aux"
+        || base_lower == "nul"
+        || base_lower == "com1"
+        || base_lower == "com2"
+        || base_lower == "com3"
+        || base_lower == "com4"
+        || base_lower == "com5"
+        || base_lower == "com6"
+        || base_lower == "com7"
+        || base_lower == "com8"
+        || base_lower == "com9"
+        || base_lower == "lpt1"
+        || base_lower == "lpt2"
+        || base_lower == "lpt3"
+        || base_lower == "lpt4"
+        || base_lower == "lpt5"
+        || base_lower == "lpt6"
+        || base_lower == "lpt7"
+        || base_lower == "lpt8"
+        || base_lower == "lpt9"
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            if i > start {
+                segs.push(fl_slice_owned(path, start, i))
+            }
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    if start < n {
+        segs.push(fl_slice_owned(path, start, n))
+    }
+    segs
+}
+
+priv fn has_drive_glob(path: str) -> bool {
+    let n = path.len()
+    // C:/*, C:\*, C:/**
+    if n >= 4 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58 {
+        let sep = path.byte(2)
+        if (sep == 47 || sep == 92) && path.byte(3) == 42 {
+            return true
+        }
+    }
+    // \\?\C:\* or //?/C:/*
+    if n >= 8
+        && ((path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+            && fl_is_alpha(path.byte(4))
+            && path.byte(5) == 58
+            && (path.byte(6) == 47 || path.byte(6) == 92)
+            && path.byte(7) == 42)
+    {
+        return true
+    }
+    false
+}
+
+priv fn has_ads_colon(path: str) -> bool {
+    let n = path.len()
+    let is_ext_drive = n >= 6
+        && (path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+        && fl_is_alpha(path.byte(4))
+        && path.byte(5) == 58
+    let is_plain_drive = n >= 2 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58
+
+    loop (i: u64 = 0) {
+        if i >= n { return false }
+        if path.byte(i) == 58 {
+            if is_plain_drive && i == 1 {
+                continue(i + 1)
+            }
+            if is_ext_drive && i == 5 {
+                continue(i + 1)
+            }
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn strip_win32_drive_prefix(path: str) -> str {
+    let n = path.len()
+    if n >= 6
+        && (path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+        && fl_is_alpha(path.byte(4))
+        && path.byte(5) == 58
+    {
+        return fl_slice_owned(path, 6, n)
+    }
+    if n >= 4 && (path.starts_with("\\\\?\\") || path.starts_with("//?/")) {
+        return fl_slice_owned(path, 4, n)
+    }
+    if n >= 2 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58 {
+        return fl_slice_owned(path, 2, n)
+    }
+    path.clone()
+}
+
+priv fn has_nul_byte_or_escape(path: str) -> bool {
+    let n = path.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        // Actual decoded NUL byte (0x00)
+        if path.byte(i) == 0 { return true }
+        continue(i + 1)
+    }
+    // Explicit encoded NUL sequences only (never path separator + digit like `logs\01.txt`)
+    fl_contains_ci(path, "%00")
+        || fl_contains_ci(path, "\\u0000")
+        || fl_contains_ci(path, "\\x00")
+}
+
+/// Scans a single path against all 7 Win32 adversarial path rules.
+pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+
+    let has_slash = path.contains("/")
+    let has_backslash = path.contains("\\")
+
+    // 1. WIN32_DRIVE_GLOB
+    if has_drive_glob(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_DRIVE_GLOB",
+            "P0",
+            path,
+            "drive-root glob pattern is forbidden on Win32",
+        )
+    }
+
+    // 2. WIN32_TRAVERSAL (exact .., segment .., UNC \\server\share, extended \\?\ / //?/)
+    let is_unc_or_ext = path.starts_with("\\\\") || path.starts_with("//?/")
+    // Strip drive prefix (`C:`, `\\?\C:`) BEFORE segment validation so `C:CON` is caught!
+    let stripped_path = strip_win32_drive_prefix(path)
+    let segs = split_path_segments(stripped_path)
+    let has_dotdot = for seg in segs {
+        if seg == ".." {
+            break true
+        }
+    } else {
+        false
+    }
+    if path == ".." || has_dotdot || is_unc_or_ext {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_TRAVERSAL",
+            "P0",
+            path,
+            "path traversal segment or UNC/extended Win32 prefix detected",
+        )
+    }
+
+    // 3. WIN32_RESERVED_DEVICE
+    let found_reserved = for seg in segs {
+        let cut = seg.len()
+        loop (j: u64 = 0) {
+            if j >= seg.len() { break }
+            let b = seg.byte(j)
+            if b == 46 || b == 58 {
+                cut = j
+                break
+            }
+            continue(j + 1)
+        }
+        let base_raw = fl_slice_owned(seg, 0, cut)
+        let base_trimmed = fl_trim_trailing_dot_space(base_raw)
+        let base_low = fl_lower(base_trimmed)
+        if is_reserved_win32_device_name(base_low) {
+            break true
+        }
+    } else {
+        false
+    }
+    if found_reserved {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_RESERVED_DEVICE",
+            "P0",
+            path,
+            "reserved Win32 device name detected",
+        )
+    }
+
+    // 4. WIN32_ADS
+    if has_ads_colon(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_ADS",
+            "P0",
+            path,
+            "alternate data stream colon detected",
+        )
+    }
+
+    // 5. WIN32_TRAILING_DOT_SPACE
+    let found_trailing = for seg in segs {
+        if seg != "." && seg != ".." && !seg.is_empty() {
+            let last = seg.byte(seg.len() - 1)
+            if last == 46 || last == 32 {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if found_trailing {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_TRAILING_DOT_SPACE",
+            "P1",
+            path,
+            "path segment ends with trailing dot or space",
+        )
+    }
+
+    // 6. WIN32_MIXED_SEP
+    if has_slash && has_backslash {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_MIXED_SEP",
+            "P1",
+            path,
+            "path mixes forward and backward separators",
+        )
+    }
+
+    // 7. WIN32_NUL_BYTE
+    if has_nul_byte_or_escape(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_NUL_BYTE",
+            "P0",
+            path,
+            "path contains NUL byte or encoded NUL escape",
+        )
+    }
+
+    findings
+}
+
+/// Validates a caller-supplied slice of paths against all Win32 adversarial rules.
+pub fn run_win32_path_fuzz_pack(paths: [str]) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+    for p in paths {
+        let sub = scan_win32_path(p)
+        for f in sub {
+            findings.push(FalsifyFinding {
+                pack: f.pack.clone(),
+                code: f.code.clone(),
+                severity: f.severity.clone(),
+                target: f.target.clone(),
+                detail: f.detail.clone(),
+            })
+        }
+    }
+    findings
+}
+
+
+// ============================================================================
+// 4. Engine 3: Numeric Boundary Fuzz Pack (pack: "numeric_boundary")
+// ============================================================================
+
+priv fn is_negative_zero_text(trimmed: str) -> bool {
+    if !trimmed.starts_with("-0") { return false }
+    let n = trimmed.len()
+    if n == 2 { return true }
+    let seen_dot = false
+    loop (i: u64 = 2) {
+        if i >= n { return true }
+        let b = trimmed.byte(i)
+        if b == 46 && !seen_dot {
+            seen_dot = true
+            continue(i + 1)
+        }
+        if b == 48 {
+            continue(i + 1)
+        }
+        return false
+    }
+}
+
+priv fn is_pure_integer_text(trimmed: str) -> bool {
+    let n = trimmed.len()
+    if n == 0 { return false }
+    let start: u64 = 0
+    if trimmed.byte(0) == 45 || trimmed.byte(0) == 43 {
+        if n == 1 { return false }
+        start = 1
+    }
+    loop (i: u64 = start) {
+        if i >= n { return true }
+        if !fl_is_digit(trimmed.byte(i)) { return false }
+        continue(i + 1)
+    }
+}
+
+priv fn is_neg_zero_f64(x: f64) -> bool {
+    x == 0.0 && (std.f64.to_bits(x) & std.f64.SIGN) != 0u64
+}
+
+priv fn check_f64_duration(label: str, x: f64, mut findings: Vec<FalsifyFinding>) {
+    if std.f64.is_nan(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NAN",
+            "P0",
+            label,
+            "duration value is NaN",
+        )
+    } else if std.f64.is_infinite(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_INF",
+            "P0",
+            label,
+            "duration value is Infinite",
+        )
+    } else if is_neg_zero_f64(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NEG_ZERO",
+            "P1",
+            label,
+            "duration value is negative zero (-0.0)",
+        )
+    } else if x < 0.0 {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NEG_DURATION",
+            "P0",
+            label,
+            "negative duration detected",
+        )
+    }
+}
+
+// Wide exact signed accumulator (sign + 128-bit magnitude) so net_savings_deltas
+// can NEVER overflow i64 and can NEVER silently clamp to 0.
+@derive(Copy)
+priv struct WideSigned {
+    pub neg: bool,
+    pub hi: u64,
+    pub lo: u64,
+}
+
+priv fn ws_zero() -> WideSigned {
+    WideSigned { neg: false, hi: 0u64, lo: 0u64 }
+}
+
+@overflow(wrap)
+priv fn ws_add_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let lo = a_lo + b_lo
+    let carry: u64 = if lo < a_lo { 1u64 } else { 0u64 }
+    let hi = a_hi + b_hi + carry
+    (hi, lo)
+}
+
+@overflow(wrap)
+priv fn ws_sub_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let borrow: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
+    let lo = a_lo - b_lo
+    let hi = a_hi - b_hi - borrow
+    (hi, lo)
+}
+
+priv fn ws_cmp_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> i64 {
+    if a_hi < b_hi { return -1 }
+    if a_hi > b_hi { return 1 }
+    if a_lo < b_lo { return -1 }
+    if a_lo > b_lo { return 1 }
+    0
+}
+
+@overflow(wrap)
+priv fn ws_add_i64(acc: WideSigned, delta: i64) -> WideSigned {
+    if delta == 0 { return acc }
+    let d_neg = delta < 0
+    let d_lo: u64 = if delta == std.i64.MIN {
+        9223372036854775808u64
+    } else if d_neg {
+        (0 - delta).to_u64()
+    } else {
+        delta.to_u64()
+    }
+
+    if acc.neg == d_neg {
+        let pair = ws_add_mag(acc.hi, acc.lo, 0u64, d_lo)
+        WideSigned { neg: acc.neg, hi: pair.0, lo: pair.1 }
+    } else {
+        let cmp = ws_cmp_mag(acc.hi, acc.lo, 0u64, d_lo)
+        if cmp == 0 {
+            ws_zero()
+        } else if cmp > 0 {
+            let pair = ws_sub_mag(acc.hi, acc.lo, 0u64, d_lo)
+            WideSigned { neg: acc.neg, hi: pair.0, lo: pair.1 }
+        } else {
+            let pair = ws_sub_mag(0u64, d_lo, acc.hi, acc.lo)
+            WideSigned { neg: d_neg, hi: pair.0, lo: pair.1 }
+        }
+    }
+}
+
+/// Validates numeric tokens, durations, elapsed_ns, and exact signed net_savings_deltas.
+pub fn run_numeric_boundary_pack(
+    raw_values: [str],
+    durations_ms: [f64],
+    elapsed_ns: [f64],
+    net_savings_deltas: [i64],
+) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+
+    for raw in raw_values {
+        let t = raw.trim()
+        let low = fl_lower(t)
+        if low == "nan" || low == "-nan" || low == "+nan" {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NAN",
+                "P0",
+                t,
+                "non-finite NaN token detected",
+            )
+            continue
+        }
+        if low == "inf"
+            || low == "-inf"
+            || low == "+inf"
+            || low == "infinity"
+            || low == "-infinity"
+            || low == "+infinity"
+        {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_INF",
+                "P0",
+                t,
+                "non-finite Infinity token detected",
+            )
+            continue
+        }
+        if is_negative_zero_text(t) {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NEG_ZERO",
+                "P1",
+                t,
+                "negative zero (-0.0) token detected",
+            )
+            continue
+        }
+        if t == "9223372036854775807" || t == "-9223372036854775808" {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_I64_BOUNDARY",
+                "P1",
+                t,
+                "exact i64 MIN/MAX boundary value detected",
+            )
+            continue
+        }
+        if is_pure_integer_text(t) {
+            let overflowed = false
+            let _parsed = std.num.parse_i64(t) catch {
+                std.Overflow { .. } => {
+                    overflowed = true
+                    0
+                }
+                std.Malformed { .. } => { 0 }
+            }
+            if overflowed {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_I64_BOUNDARY",
+                    "P0",
+                    t,
+                    "integer token overflows signed 64-bit range",
+                )
+                continue
+            }
+        }
+        // Fallback float parse for scientific or unusual encodings
+        let parsed_f_ok = true
+        let fv = std.num.parse_f64(t) catch {
+            std.Malformed { .. } => {
+                parsed_f_ok = false
+                0.0
+            }
+        }
+        if parsed_f_ok {
+            if std.f64.is_nan(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_NAN",
+                    "P0",
+                    t,
+                    "parsed f64 value is NaN",
+                )
+            } else if std.f64.is_infinite(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_INF",
+                    "P0",
+                    t,
+                    "parsed f64 value is Infinite",
+                )
+            } else if is_neg_zero_f64(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_NEG_ZERO",
+                    "P1",
+                    t,
+                    "parsed f64 value is negative zero (-0.0)",
+                )
+            }
+        }
+    }
+
+    for d in durations_ms {
+        check_f64_duration("durations_ms", d, mut findings)
+    }
+    for e in elapsed_ns {
+        check_f64_duration("elapsed_ns", e, mut findings)
+    }
+
+    if !net_savings_deltas.is_empty() {
+        let acc = ws_zero()
+        for delta in net_savings_deltas {
+            acc = ws_add_i64(acc, delta)
+        }
+        if acc.neg && (acc.hi > 0u64 || acc.lo > 0u64) {
+            let detail = if acc.hi == 0u64 && acc.lo <= 9223372036854775807u64 {
+                "exact signed net_savings_deltas sum is -${acc.lo} (must never clamp to 0)"
+            } else if acc.hi == 0u64 && acc.lo == 9223372036854775808u64 {
+                "exact signed net_savings_deltas sum is -9223372036854775808 (must never clamp to 0)"
+            } else {
+                "exact signed net_savings_deltas sum is negative beyond i64::MIN (must never clamp to 0)"
+            }
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NEGATIVE_NET_SAVINGS",
+                "P0",
+                "net_savings_deltas",
+                detail,
+            )
+        }
+    }
+
+    findings
+}

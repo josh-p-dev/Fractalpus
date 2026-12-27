@@ -1705,29 +1705,24 @@ with tempfile.TemporaryDirectory() as td:
             check=False,
         )
 
+    ws_text = (REPO_ROOT / "fractalpus-native" / "workspace.blood").read_text(encoding="utf-8")
+    m_block = re.search(r"members\s*:\s*\[([^\]]+)\]", ws_text, re.S)
+    assert m_block is not None
+    excluded_subcrates = {
+        ".",
+        "smartscripts/packs",
+        "smartscripts/miner",
+        "smartscripts/verify_proofs",
+        "memory/verify",
+        "mcp/federation",
+    }
     expected_crates = [
-        "kernel",
-        "hooks",
-        "bus_comms",
-        "autopilot",
-        "smartscripts",
-        "architect",
-        "memory",
-        "mcp",
-        "oracle_rsi",
-        "board_ship_lease",
-        "board_ship_disjoint",
-        "board_ship_browser_mcp",
-        "octopus_brain",
-        "quality_gates",
-        "wire_mesh",
-        "humanizer",
-        "podcast",
-        "sys_ffi",
-        "cli",
+        m.replace("/", "_").lower()
+        for m in re.findall(r'"([^"]+)"', m_block.group(1))
+        if m not in excluded_subcrates
     ]
-    expected_count = 19
-    assert len(expected_crates) == expected_count
+    expected_count = len(expected_crates)
+    assert expected_count >= 19
     good_crates = [{"crate": name, "passed": True} for name in expected_crates]
     invented_crates = [{"crate": f"invented_{i}", "passed": True} for i in range(expected_count)]
     dup_crates = [{"crate": "kernel", "passed": True} for _ in range(expected_count)]
@@ -1743,7 +1738,7 @@ with tempfile.TemporaryDirectory() as td:
     assert _run_smoke(base).returncode == 0
     for key in ("passed", "total"):
         receipt = json.loads(base["self-test"])
-        receipt[key] = 19.0
+        receipt[key] = float(expected_count)
         assert _run_smoke({**base, "self-test": json.dumps(receipt)}).returncode != 0
     for case, malformed in (
         ("benign", {"decision": "allow", "permissionDecision": "ask"}),

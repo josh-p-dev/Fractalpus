@@ -1,0 +1,617 @@
+namespace fractalpus.mcp
+
+// Unified Octopus tools: octopus_census, octopus_mesh.
+
+priv fn find_organ_idx(items: Vec<OrganStat>, name: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Rank on aggregate dollars at census.py's six-decimal precision.
+priv fn census_cost(cost: f64) -> f64 {
+    let scaled = cost * 1_000_000.0
+    if std.f64.abs(scaled) >= 4_503_599_627_370_496.0 { return cost }
+    let lower = std.f64.floor(scaled)
+    let fraction = scaled - lower
+    if fraction > 0.5 || (fraction == 0.5 && lower.to_i64() % 2i64 != 0i64) {
+        (lower + 1.0) / 1_000_000.0
+    } else {
+        lower / 1_000_000.0
+    }
+}
+
+priv fn compare_census_roi(a: OrganStat, b: OrganStat) -> std.Ordering {
+    let ac = census_cost(a.cost_usd_saved)
+    let bc = census_cost(b.cost_usd_saved)
+    if ac > bc { return .Less }
+    if ac < bc { return .Greater }
+    if a.tokens_saved_est > b.tokens_saved_est { return .Less }
+    if a.tokens_saved_est < b.tokens_saved_est { return .Greater }
+    if a.effective > b.effective { return .Less }
+    if a.effective < b.effective { return .Greater }
+    if a.invoked > b.invoked { return .Less }
+    if a.invoked < b.invoked { return .Greater }
+    a.name.cmp(b.name)
+}
+
+// Hold the writer's literal .jsonl.lock through the last read so rotation
+// cannot move an event between segments while we take the snapshot.
+priv fn census_snapshot(ops_dir: str, path: str, timeout_ms: i64) -> ReadFileOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let exists = std.sys.Fs.exists(ops_dir) catch {
+        std.sys.IoError { .. } => return .Unreadable("ops_dir_stat_failed"),
+    }
+    if !exists { return .Missing }
+    let guard = lock_ledger_file("$path.lock", timeout_ms) catch {
+        std.sys.IoError { .. } => return .Unreadable("ledger_lock_failed"),
+    }
+    defer release_ledger_file(move guard)
+    let buf = std.bytes.Bytes.new()
+    let part = 1u64
+    loop {
+        match read_file_classified("$path.$part") {
+            .Missing => break,
+            .Unreadable(reason) => return .Unreadable(reason),
+            .Ok(segment) => {
+                buf.push_str(segment)
+                buf.push_byte(10u8)
+            },
+        }
+        part += 1u64
+    }
+    let active = std.sys.Fs.read(path) catch {
+        err => {
+            if err.kind != .NotFound { return .Unreadable("io_read_error") }
+            if part == 1u64 { return .Missing }
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+    // Like wire_mesh, exclude only a torn final record in the active segment.
+    let end = active.len()
+    while end > 0u64 && active[end - 1u64] != 10u8 { end -= 1u64 }
+    if end < active.len() {
+        let complete = ledger_complete_tail(active.view_of()[end..active.len()]) catch {
+            std.sys.IoError { .. } => return .Unreadable("tail_decode_failed"),
+        }
+        if complete { end = active.len() }
+    }
+    buf.push_bytes(active.view_of()[0u64..end])
+    let text = std.bytes.Bytes.into_str(move buf) catch {
+        std.Malformed => return .Unreadable("invalid_utf8"),
+    }
+    .Ok(text)
+}
+
+pub fn tool_octopus_census(repo_root: str, _args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let ledger_path = std.path.join(ops_dir, "capability_ledger.jsonl")
+    let organs: Vec<OrganStat> = Vec.new()
+    let total_events: u64 = 0u64
+    let total_available: u64 = 0u64
+    let total_enabled: u64 = 0u64
+    let total_invoked: u64 = 0u64
+    let total_effective: u64 = 0u64
+    let malformed_lines: u64 = 0u64
+    let ledger_present = false
+
+    match census_snapshot(ops_dir, ledger_path, 5000i64) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(128u64)
+            eb.push_str("{\"ok\":false,\"error\":\"ledger_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"ledger_unreadable\"}" }
+        },
+        .Ok(text) => {
+            ledger_present = true
+            let lines = split_lines_nonempty(text)
+            for i in 0u64..lines.len() {
+                match decode_json_map_opt(lines[i]) {
+                    .Some(m) => match parse_ledger_record_map(m) {
+                        .Some(rec) => {
+                            total_events = total_events + 1u64
+                            total_available = total_available + rec.available
+                            total_enabled = total_enabled + rec.enabled
+                            total_invoked = total_invoked + rec.invoked
+                            total_effective = total_effective + rec.effective
+                            match find_organ_idx(organs, rec.name) {
+                                .Some(idx) => {
+                                    organs[idx] = OrganStat {
+                                        name: organs[idx].name.clone(),
+                                        available: organs[idx].available + rec.available,
+                                        enabled: organs[idx].enabled + rec.enabled,
+                                        invoked: organs[idx].invoked + rec.invoked,
+                                        effective: organs[idx].effective + rec.effective,
+                                        tokens_saved_est: organs[idx].tokens_saved_est.saturating_add(rec.tokens_saved_est),
+                                        cost_usd_saved: organs[idx].cost_usd_saved + rec.cost_usd_saved,
+                                    }
+                                },
+                                .None => organs.push(rec),
+                            }
+                        },
+                        .None => malformed_lines = malformed_lines + 1u64,
+                    },
+                    .None => malformed_lines = malformed_lines + 1u64,
+                }
+            }
+        },
+    }
+
+    if malformed_lines > 0u64 {
+        let eb = std.bytes.Bytes.with_capacity(160u64)
+        eb.push_str("{\"ok\":false,\"error\":\"malformed_ledger\",\"ledger_present\":true,\"malformed_lines\":")
+        push_u64(mut eb, malformed_lines)
+        eb.push_str(",\"parsed_events\":")
+        push_u64(mut eb, total_events)
+        eb.push_byte(125u8)
+        return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"malformed_ledger\"}" }
+    }
+
+    organs.sort_by(|a: OrganStat, b: OrganStat| compare_census_roi(a, b))
+    let top_roi: Vec<str> = Vec.new()
+    let autophagy: Vec<str> = Vec.new()
+    for i in 0u64..organs.len() {
+        if top_roi.len() < 5u64 {
+            top_roi.push(organs[i].name.clone())
+        }
+        if organs[i].invoked == 0u64 && organs[i].effective == 0u64 {
+            autophagy.push(organs[i].name.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"ledger_present\":")
+    push_bool(mut out, ledger_present)
+    out.push_str(",\"total_events\":")
+    push_u64(mut out, total_events)
+    out.push_str(",\"total_available\":")
+    push_u64(mut out, total_available)
+    out.push_str(",\"total_enabled\":")
+    push_u64(mut out, total_enabled)
+    out.push_str(",\"total_invoked\":")
+    push_u64(mut out, total_invoked)
+    out.push_str(",\"total_effective\":")
+    push_u64(mut out, total_effective)
+    out.push_str(",\"organs\":[")
+    for i in 0u64..organs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"organ\":")
+        push_json_str(mut out, organs[i].name)
+        out.push_str(",\"available\":")
+        push_u64(mut out, organs[i].available)
+        out.push_str(",\"enabled\":")
+        push_u64(mut out, organs[i].enabled)
+        out.push_str(",\"invoked\":")
+        push_u64(mut out, organs[i].invoked)
+        out.push_str(",\"effective\":")
+        push_u64(mut out, organs[i].effective)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"top_roi\":")
+    push_str_vec_json(mut out, top_roi)
+    out.push_str(",\"autophagy_candidates\":")
+    push_str_vec_json(mut out, autophagy)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"total_events\":0}" }
+}
+
+priv fn mesh_is_model_banned(model_low: str, level: str) -> bool {
+    if model_low.contains("flash_lite")
+        || model_low.contains("flash-lite")
+        || model_low.contains("claude")
+        || model_low.contains("anthropic")
+        || model_low.contains("opus")
+        || model_low.contains("sonnet")
+        || model_low.contains("haiku")
+        || model_low.contains("hydrogen")
+    {
+        return true
+    }
+    if level != "l0" && (model_low.contains("carbon") || model_low.contains("neon-xhigh")) {
+        return true
+    }
+    false
+}
+
+priv fn mesh_is_model_allowed(model_low: str, level: str) -> bool {
+    if model_low.is_empty() || mesh_is_model_banned(model_low, level) {
+        return false
+    }
+    if level == "l0" {
+        return model_low == "gemini-4-neon-xhigh"
+    }
+    if level == "l1" {
+        return model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+            || model_low == "gemini-4-neon-medium"
+            || model_low == "gemini-4-neon-high"
+    }
+    if level == "l2" {
+        return model_low == "gemini-helium-low"
+            || model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+            || model_low == "gemini-4-neon-medium"
+    }
+    if level == "l3" {
+        return model_low == "gemini-helium-low"
+            || model_low == "gemini-helium-medium"
+            || model_low == "gemini-helium-high"
+            || model_low == "gemini-4-neon-low"
+    }
+    model_low == "gemini-helium-low" || model_low == "gemini-helium-medium"
+}
+
+priv fn mesh_select_model(level: str, gear: str) -> str {
+    if level == "l0" { return "gemini-4-neon-xhigh" }
+    if level == "l1" {
+        if gear == "eco" { return "gemini-helium-medium" }
+        if gear == "cruise" { return "gemini-4-neon-low" }
+        if gear == "overdrive" { return "gemini-4-neon-high" }
+        return "gemini-4-neon-medium"
+    }
+    if level == "l2" {
+        if gear == "eco" { return "gemini-helium-low" }
+        if gear == "cruise" { return "gemini-helium-medium" }
+        if gear == "overdrive" { return "gemini-4-neon-medium" }
+        return "gemini-4-neon-low"
+    }
+    if level == "l3" {
+        if gear == "eco" { return "gemini-helium-low" }
+        if gear == "cruise" { return "gemini-helium-medium" }
+        if gear == "overdrive" { return "gemini-4-neon-low" }
+        return "gemini-helium-high"
+    }
+    if gear == "eco" || gear == "cruise" { "gemini-helium-low" } else { "gemini-helium-medium" }
+}
+
+// Keep in sync with wire_mesh/quorum_policy.blood::is_family_delimiter.
+priv fn mesh_is_family_delimiter(b: u8) -> bool {
+    b == 45u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 32u8
+        || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn mesh_canonical_family(raw: str) -> str {
+    let low = ascii_lower_str(raw.trim())
+    if low.starts_with("gemini") { return "gemini" }
+    if low.starts_with("gpt") { return "gpt" }
+    if low.starts_with("claude") || low.starts_with("anthropic") { return "claude" }
+    if low.starts_with("llama") { return "llama" }
+    if low.starts_with("mistral") { return "mistral" }
+    if low.starts_with("qwen") { return "qwen" }
+    if low.starts_with("deepseek") { return "deepseek" }
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if mesh_is_family_delimiter(b) {
+            break
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? low
+}
+
+priv fn mesh_read_sniper_max_files(repo_root: str) -> Option<u64> needs { std.sys.Fs, std.sys.Random } {
+    let ops_cfg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/fractalpus.json"))
+    let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
+    let found: Option<u64> = .None
+    if read_config_classified(base_cfg_path) is .Valid(bm, _) {
+        if bm.get_view_str("topology") is .Some(tv) {
+            let v = val_get_i64(tv, "sniper_max_files", 0)
+            if v > 0 { found = .Some(v.to_u64()) }
+        }
+    }
+    if read_config_classified(ops_cfg_path) is .Valid(om, _) {
+        if om.get_view_str("topology") is .Some(tv) {
+            let v = val_get_i64(tv, "sniper_max_files", 0)
+            if v > 0 { found = .Some(v.to_u64()) }
+        }
+    }
+    found
+}
+
+priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let has_files = args.get_view_str("files").is_some()
+    let has_subsystems = args.get_view_str("subsystems").is_some()
+    if !has_files && !has_subsystems {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"missing_route_inputs\",\"executed\":false,\"message\":\"Provide 'files' (and optional 'subsystems', 'level', 'gear') to compute a routing decision.\"}",
+        }
+    }
+    let files_raw = secure_get_i64(args, "files", 1)
+    let subs_raw = secure_get_i64(args, "subsystems", 1)
+    if files_raw < 1 || subs_raw < 1 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_route_inputs\",\"executed\":false}",
+        }
+    }
+    let files: u64 = files_raw.to_u64()
+    let subsystems: u64 = subs_raw.to_u64()
+    let shared_contracts = secure_get_bool(args, "shared_contracts", false)
+    let risk_high = secure_get_bool(args, "risk_high", false)
+    let allow_sys2 = secure_get_bool(args, "allow_system2_fallback", false)
+
+    let level = ascii_lower_str(secure_get_str(args, "level", "l2").trim())
+    if level != "l0" && level != "l1" && level != "l2" && level != "l3" && level != "l4" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_level\",\"executed\":false}" }
+    }
+    let gear = ascii_lower_str(secure_get_str(args, "gear", "high").trim())
+    if gear != "eco" && gear != "cruise" && gear != "high" && gear != "overdrive" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"invalid_gear\",\"executed\":false}" }
+    }
+
+    let req_model = secure_get_str(args, "requested_model", "").trim()
+    let selected_model = if !req_model.is_empty() {
+        let low = ascii_lower_str(req_model)
+        if mesh_is_model_banned(low, level) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"banned_model\",\"executed\":false}" }
+        }
+        if !mesh_is_model_allowed(low, level) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"route_task\",\"error\":\"model_out_of_tier_range\",\"executed\":false}" }
+        }
+        req_model.clone()
+    } else {
+        mesh_select_model(level, gear)
+    }
+
+    let arg_sniper_max = secure_get_i64(args, "sniper_max_files", 0)
+    let sniper_max: u64 = if arg_sniper_max > 0 {
+        arg_sniper_max.to_u64()
+    } else {
+        mesh_read_sniper_max_files(repo_root) ?? 20u64
+    }
+
+    let is_isolated_single = subsystems <= 1u64
+        && !shared_contracts
+        && !risk_high
+        && files <= sniper_max
+
+    let topology = "Heterogeneous4Tier"
+    let modality = "CliApi"
+    let use_sniper = false
+    let reason = "multi_subsystem_or_large_epic"
+
+    if is_isolated_single {
+        use_sniper = true
+        if files <= 2u64 {
+            topology = "SingleAgent"
+            modality = "CliApi"
+            reason = "isolated_single_subsystem_sniper_small"
+        } else {
+            topology = "TwoTierLean"
+            modality = "CliApi"
+            reason = "isolated_single_subsystem_sniper_scoped"
+        }
+    } else if subsystems <= 2u64 && !risk_high && files <= sniper_max {
+        topology = "FlatPeerGuild"
+        modality = if shared_contracts { "BrowserDomUia" } else { "CliApi" }
+        reason = "bounded_dual_subsystem_guild"
+    } else {
+        topology = "Heterogeneous4Tier"
+        modality = if risk_high && allow_sys2 { "System2Llm" } else if risk_high { "CulDirtyTileVision" } else { "CliApi" }
+        reason = "multi_subsystem_4tier_hierarchy"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":\"route_task\",\"status\":\"decided\",\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"files\":")
+    push_u64(mut out, files)
+    out.push_str(",\"subsystems\":")
+    push_u64(mut out, subsystems)
+    out.push_str(",\"sniper_max_files\":")
+    push_u64(mut out, sniper_max)
+    out.push_str(",\"topology\":")
+    push_json_str(mut out, topology)
+    out.push_str(",\"modality\":")
+    push_json_str(mut out, modality)
+    out.push_str(",\"selected_model\":")
+    push_json_str(mut out, selected_model)
+    out.push_str(",\"use_sniper_fast_lane\":")
+    push_bool(mut out, use_sniper)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"route_task\"}" }
+}
+
+// Keep in sync with wire_mesh/quorum_policy.blood::weights_equal.
+priv fn mesh_weights_equal(a: f64, b: f64) -> bool {
+    let scale = std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+    std.f64.abs(a - b) <= 1.0e-12 * scale
+}
+
+priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome {
+    let votes_val = match args.get_view_str("votes") {
+        .Some(v) => v,
+        .None => return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"missing_votes\",\"executed\":false,\"message\":\"Provide a non-empty 'votes' array to evaluate quorum.\"}",
+        },
+    }
+    if !votes_val.is_array() || votes_val.len() == 0u64 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"missing_votes\",\"executed\":false,\"message\":\"'votes' must be a non-empty array.\"}",
+        }
+    }
+
+    let min_voters_raw = secure_get_i64(args, "min_voters", 2)
+    if min_voters_raw < 1 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_config\"}" }
+    }
+    let min_voters: u64 = min_voters_raw.to_u64()
+    let quorum_ratio: f64 = match args.get_view_str("quorum_ratio") {
+        .Some(rv) => match mesh_parse_f64_val(rv) {
+            .Some(f) => f,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_ratio\"}" },
+        },
+        .None => 0.66,
+    }
+    if !std.f64.is_finite(quorum_ratio) || quorum_ratio < 0.0 || quorum_ratio > 1.0 {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_quorum_ratio\"}" }
+    }
+    let require_diverse = secure_get_bool(args, "require_diverse_models", true)
+    let bft = secure_get_bool(args, "byzantine_fault_tolerance", false)
+
+    let seen_voters: Vec<str> = Vec.new()
+    let families: Vec<str> = Vec.new()
+    let choice_names: Vec<str> = Vec.new()
+    let choice_weights: Vec<f64> = Vec.new()
+    let total_weight: f64 = 0.0
+
+    let n = votes_val.len()
+    for i in 0u64..n {
+        let vv = match votes_val.at_view(i) {
+            .Some(v) => v,
+            .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" },
+        }
+        if !vv.is_object() {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        let voter_id = val_get_str(vv, "voter_id", "").trim()
+        let model_family = val_get_str(vv, "model_family", "").trim()
+        let choice = val_get_str(vv, "choice", "").trim()
+        let weight: f64 = match vv.get_view("weight") {
+            .Some(wv) => match mesh_parse_f64_val(wv) {
+                .Some(f) => f,
+                .None => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote_weight\"}" },
+            },
+            .None => 1.0,
+        }
+        if voter_id.is_empty() || model_family.is_empty() || choice.is_empty() || !std.f64.is_finite(weight) || weight <= 0.0 {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        if vec_contains_str(seen_voters, voter_id) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"duplicate_voter\"}" }
+        }
+        seen_voters.push(voter_id)
+
+        let fam = mesh_canonical_family(model_family)
+        if !fam.is_empty() && !vec_contains_str(families, fam) {
+            families.push(fam)
+        }
+
+        // Positive weights make the total an upper bound on each choice.
+        total_weight = total_weight + weight
+        if !std.f64.is_finite(total_weight) {
+            return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"action\":\"quorum_decide\",\"error\":\"invalid_vote\"}" }
+        }
+        let found_c = for ci in 0u64..choice_names.len() {
+            if choice_names[ci] == choice {
+                choice_weights[ci] = choice_weights[ci] + weight
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_c {
+            choice_names.push(choice)
+            choice_weights.push(weight)
+        }
+    }
+
+    let voter_count = seen_voters.len()
+    let distinct_families = families.len()
+    let outcome = "escalate"
+    let winner_opt: Option<str> = .None
+    let winning_weight: f64 = 0.0
+    let reason = "insufficient_quorum"
+
+    if voter_count < min_voters {
+        reason = "insufficient_voters"
+    } else if bft && voter_count < 4u64 {
+        reason = "bft_requires_at_least_4_voters"
+    } else if require_diverse && distinct_families < 2u64 {
+        reason = "insufficient_model_diversity"
+    } else {
+        let best_idx: u64 = 0u64
+        let best_w: f64 = -1.0
+        let second_w: f64 = -1.0
+        for ci in 0u64..choice_names.len() {
+            let w = choice_weights[ci]
+            if w > best_w {
+                second_w = best_w
+                best_w = w
+                best_idx = ci
+            } else if w > second_w {
+                second_w = w
+            }
+        }
+        if second_w >= 0.0 && mesh_weights_equal(best_w, second_w) {
+            winning_weight = best_w
+            reason = "tied_top_choices"
+        } else if bft && !(3.0 * best_w > 2.0 * total_weight) {
+            winning_weight = best_w
+            reason = "byzantine_supermajority_not_met"
+        } else if total_weight > 0.0 && (best_w / total_weight) > quorum_ratio {
+            outcome = "consensus"
+            winner_opt = .Some(choice_names[best_idx].clone())
+            winning_weight = best_w
+            reason = "quorum_met"
+        } else {
+            winning_weight = best_w
+            reason = "below_quorum_ratio"
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":\"quorum_decide\",\"status\":\"decided\",\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"outcome\":")
+    push_json_str(mut out, outcome)
+    out.push_str(",\"winner\":")
+    match winner_opt {
+        .Some(w) => push_json_str(mut out, w),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"voter_count\":")
+    push_u64(mut out, voter_count)
+    out.push_str(",\"distinct_families\":")
+    push_u64(mut out, distinct_families)
+    out.push_str(",\"total_weight\":")
+    out.push_str(std.json.encode(total_weight))
+    out.push_str(",\"winning_weight\":")
+    out.push_str(std.json.encode(winning_weight))
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"quorum_decide\"}" }
+}
+
+pub fn tool_octopus_mesh(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "route_task")
+    if action == "route_task" {
+        return tool_mesh_route_task(repo_root, args)
+    }
+    if action == "quorum_decide" {
+        return tool_mesh_quorum_decide(args)
+    }
+    if action == "wire_dispatch"
+        || action == "live_probes"
+        || action == "arena_eval"
+        || action == "polyglot_onboard"
+    {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"deterministic_read_only\",\"external_calls_made\":0,\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"external_calls_made\":0}",
+        }
+    }
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_mesh_action\"}" }
+}

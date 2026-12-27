@@ -103,6 +103,15 @@ test "autophagy_loo safety-critical invariant protection" {
     assert ap_loo_is_safety_critical_path("fractalpus-native/kernel/lib.blood")
     assert ap_loo_is_safety_critical_path("fractalpus-native/hooks/dispatchers.blood")
     assert ap_loo_is_safety_critical_path("counterfactual_ledger.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_betting.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_diff_guard.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_diff_syntax.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_eval_json.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_savings_collect.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_tournament.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_visibility_decode.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native\\oracle_rsi\\counterfactual_eval_json.blood")
+    assert ap_loo_is_safety_critical_path("counterfactual_eval_json.blood")
     assert ap_loo_is_safety_critical_path("eval_firewall.py")
     assert ap_loo_is_safety_critical_path("AGENTS.md")
     assert ap_loo_is_safety_critical_path(".github/workflows/ci.yml")
@@ -118,6 +127,13 @@ test "autophagy_loo safety-critical invariant protection" {
             "{\"organ_id\":\"p_kernel\",\"path\":\"fractalpus-native/kernel/lib.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"p_hooks_disp\",\"path\":\"fractalpus-native/hooks/dispatchers.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"p_cfl\",\"path\":\"counterfactual_ledger.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_betting\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_betting.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_diff_guard\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_diff_guard.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_diff_syntax\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_diff_syntax.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_eval_json\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_eval_json.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_savings_collect\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_savings_collect.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_tournament\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_tournament.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cf_visibility_decode\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_visibility_decode.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"p_eval\",\"path\":\"eval_firewall.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"p_agents\",\"path\":\"AGENTS.md\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"p_ci\",\"path\":\".github/workflows/ci.yml\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
@@ -133,11 +149,12 @@ test "autophagy_loo safety-critical invariant protection" {
         }
         assert out.contains("\"ok\":true")
         assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":11")
+        assert out.contains("\"protected_count\":18")
         assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
         assert out.contains("\"delete_allowed\":false")
         assert out.contains("\"organ_id\":\"p_sticky\"")
         assert out.contains("\"organ_id\":\"p_win_hook\"")
+        assert out.contains("\"organ_id\":\"p_cf_eval_json\"")
         assert out.contains("\"organ_id\":\"p_empty\"")
     }
 }

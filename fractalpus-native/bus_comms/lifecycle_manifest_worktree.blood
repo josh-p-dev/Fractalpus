@@ -1,0 +1,638 @@
+/// PCP prompt composition, launch manifest parsing, git worktree helpers, and sniper limit.
+namespace bus_comms.lifecycle
+
+// ============================================================================
+// 5. PCP Prompt Composition & Manifest Parsing (Canonical `conversations` + `lanes`)
+// ============================================================================
+
+priv fn is_safe_pcp_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Composes a lane prompt by prepending `pcp/base.md`, `pcp/levels/<level>.md`,
+/// and `pcp/roles/<role>.md` (when present) ahead of the brief, and appending
+/// the mandatory PUSH-DON'T-POLL closeout mandate.
+pub fn compose_pcp_prompt(
+    repo_root: str,
+    level: str,
+    role: str,
+    brief_text: str,
+) -> str needs { std.sys.Fs } {
+    let sections: Vec<str> = []
+    let pcp_dir = std.path.join(if repo_root.trim().is_empty() { "." } else { repo_root.trim() }, "pcp")
+
+    if read_text_opt(std.path.join(pcp_dir, "base.md")) is .Some(base_md) {
+        let t = base_md.trim()
+        if !t.is_empty() {
+            sections.push(move t)
+        }
+    }
+
+    let lv_clean = to_ascii_lower(level.trim())
+    if is_safe_pcp_ident(lv_clean) {
+        let lv_dir = std.path.join(pcp_dir, "levels")
+        let lv_path = std.path.join(lv_dir, "$lv_clean.md")
+        if read_text_opt(lv_path) is .Some(lv_md) {
+            let t = lv_md.trim()
+            if !t.is_empty() {
+                sections.push(move t)
+            }
+        }
+    }
+
+    let role_clean = to_ascii_lower(role.trim())
+    if is_safe_pcp_ident(role_clean) {
+        let role_dir = std.path.join(pcp_dir, "roles")
+        let role_path = std.path.join(role_dir, "$role_clean.md")
+        if read_text_opt(role_path) is .Some(role_md) {
+            let t = role_md.trim()
+            if !t.is_empty() {
+                sections.push(move t)
+            }
+        }
+    }
+
+    let brief_trim = brief_text.trim()
+    if !brief_trim.is_empty() {
+        sections.push(move brief_trim)
+    }
+
+    let body = std.text.join(sections, "\n\n---\n\n")
+    let out = std.bytes.Bytes.with_capacity(body.len() + PUSH_DONT_POLL_FOOTER.len())
+    out.push_str(body)
+    out.push_str(PUSH_DONT_POLL_FOOTER)
+    out.to_str() ?? body
+}
+
+pub fn compose_lane_prompt_with_workspace(
+    lane: LaneSpec,
+    raw_brief: str,
+    wt_path: str,
+    out_dir: str,
+    done_sentinel: str,
+) -> str needs { std.sys.Fs } {
+    let ws_lines: Vec<str> = []
+    let resolved_ws = if !wt_path.trim().is_empty() {
+        (try std.path.resolve(wt_path)).ok() ?? wt_path.clone()
+    } else if !lane.repo_root.trim().is_empty() {
+        (try std.path.resolve(lane.repo_root)).ok() ?? lane.repo_root.clone()
+    } else {
+        ""
+    }
+    if !resolved_ws.is_empty() {
+        ws_lines.push("## Workspace & Checkout Setup")
+        ws_lines.push("- Resolved workspace root: `$resolved_ws`")
+        if !wt_path.trim().is_empty() {
+            ws_lines.push("- Allocated git worktree checkout: `$resolved_ws` (do all edits and commands inside this checkout; do NOT edit the main worktree).")
+        }
+        if !lane.branch.trim().is_empty() {
+            ws_lines.push("- Allocated git branch: `${lane.branch.trim()}`")
+        }
+        if !out_dir.trim().is_empty() {
+            ws_lines.push("- Output directory: `$out_dir`")
+            ws_lines.push("- Done sentinel path: `$done_sentinel`")
+        }
+    }
+    let effective_brief = if ws_lines.is_empty() {
+        raw_brief.clone()
+    } else {
+        let ws_block = std.text.join(ws_lines, "\n")
+        if raw_brief.trim().is_empty() {
+            move ws_block
+        } else {
+            "$raw_brief\n\n$ws_block"
+        }
+    }
+    compose_pcp_prompt(lane.repo_root, lane.level, lane.role, effective_brief)
+}
+
+priv struct ManifestDefaults {
+    parent_cid: str,
+    repo_root: str,
+    ops_dir: str,
+    shifts_dir: str,
+    epic: str,
+    level: str,
+    project_id: str,
+    tags: Vec<str>,
+    registry_json: str,
+    output_dir: str,
+}
+
+priv fn default_manifest_defaults(default_ops: str, default_repo: str) -> ManifestDefaults {
+    ManifestDefaults {
+        parent_cid: "",
+        repo_root: default_repo.clone(),
+        ops_dir: default_ops.clone(),
+        shifts_dir: "",
+        epic: "",
+        level: "L2",
+        project_id: "",
+        tags: [],
+        registry_json: "",
+        output_dir: "",
+    }
+}
+
+priv fn extract_manifest_defaults(
+    root: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    default_ops: str,
+    default_repo: str,
+) -> ManifestDefaults {
+    let d = default_manifest_defaults(default_ops, default_repo)
+    let p1 = bus_comms.envelope.json_get_str(root, "parent_conversation_id")
+    let p2 = bus_comms.envelope.json_get_str(root, "parent_cid")
+    d.parent_cid = if !p1.trim().is_empty() { p1.trim() } else { p2.trim() }
+    let rr = bus_comms.envelope.json_get_str(root, "repo_root")
+    if !rr.trim().is_empty() {
+        d.repo_root = rr.trim()
+    }
+    let od = bus_comms.envelope.json_get_str(root, "ops_dir")
+    if !od.trim().is_empty() {
+        d.ops_dir = od.trim()
+    }
+    let sd = bus_comms.envelope.json_get_str(root, "shifts_dir")
+    if !sd.trim().is_empty() {
+        d.shifts_dir = sd.trim()
+    }
+    let ep1 = json_get_str_or_int(root, "epic_issue")
+    let ep2 = json_get_str_or_int(root, "epic")
+    d.epic = if !ep1.is_empty() { ep1 } else { ep2 }
+    let lv1 = bus_comms.envelope.json_get_str(root, "level")
+    let lv2 = bus_comms.envelope.json_get_str(root, "auto_role_layer")
+    if !lv1.trim().is_empty() {
+        d.level = lv1.trim()
+    } else if !lv2.trim().is_empty() {
+        d.level = lv2.trim()
+    }
+    d.project_id = bus_comms.envelope.json_get_str(root, "project_id").trim()
+    d.tags = bus_comms.envelope.json_get_str_list(root, "tags")
+    d.registry_json = bus_comms.envelope.json_get_str(root, "registry_json").trim()
+    d.output_dir = bus_comms.envelope.json_get_str(root, "output_dir").trim()
+    d
+}
+
+priv fn lane_from_json_obj(m: std.SecureMap<str, bus_comms.envelope.JsonVal>, defs: ManifestDefaults) -> LaneSpec {
+    let spec = default_lane_spec()
+    let slot = bus_comms.envelope.json_get_str(m, "slot")
+    spec.slot = if slot.is_empty() { bus_comms.envelope.json_get_str(m, "lane") } else { slot }
+    spec.title = bus_comms.envelope.json_get_str(m, "title")
+    let lv = bus_comms.envelope.json_get_str(m, "level")
+    let lv_auto = bus_comms.envelope.json_get_str(m, "auto_role_layer")
+    spec.level = if !lv.trim().is_empty() {
+        lv.trim()
+    } else if !lv_auto.trim().is_empty() {
+        lv_auto.trim()
+    } else {
+        defs.level.clone()
+    }
+    let role = bus_comms.envelope.json_get_str(m, "role")
+    spec.role = if role.is_empty() { "worker" } else { role }
+    spec.model = bus_comms.envelope.json_get_str(m, "model")
+    let p1 = bus_comms.envelope.json_get_str(m, "parent_cid")
+    let p2 = bus_comms.envelope.json_get_str(m, "parent_conversation_id")
+    spec.parent_cid = if !p1.trim().is_empty() {
+        p1.trim()
+    } else if !p2.trim().is_empty() {
+        p2.trim()
+    } else {
+        defs.parent_cid.clone()
+    }
+    spec.brief_file = bus_comms.envelope.json_get_str(m, "brief_file")
+    let bt = bus_comms.envelope.json_get_str(m, "brief_text")
+    spec.brief_text = if bt.is_empty() { bus_comms.envelope.json_get_str(m, "brief") } else { bt }
+    let out_d = bus_comms.envelope.json_get_str(m, "output_dir")
+    spec.output_dir = if !out_d.trim().is_empty() {
+        out_d.trim()
+    } else if !defs.output_dir.trim().is_empty() {
+        let slot_dir = bus_comms.directory.safe_cid(if !spec.slot.trim().is_empty() { spec.slot.trim() } else { "lane" })
+        std.path.join(defs.output_dir.trim(), slot_dir)
+    } else {
+        ""
+    }
+    let reg_j = bus_comms.envelope.json_get_str(m, "registry_json")
+    spec.registry_json = if !reg_j.trim().is_empty() { reg_j.trim() } else { defs.registry_json.clone() }
+    let ep1 = json_get_str_or_int(m, "epic_issue")
+    let ep2 = json_get_str_or_int(m, "epic")
+    spec.epic = if !ep1.is_empty() {
+        ep1
+    } else if !ep2.is_empty() {
+        ep2
+    } else {
+        defs.epic.clone()
+    }
+    let iss1 = json_get_str_or_int(m, "ticket_issue")
+    let iss2 = json_get_str_or_int(m, "issue")
+    spec.issue = if !iss1.is_empty() { iss1 } else { iss2 }
+    let rr = bus_comms.envelope.json_get_str(m, "repo_root")
+    spec.repo_root = if rr.trim().is_empty() { defs.repo_root.clone() } else { rr.trim() }
+    let od = bus_comms.envelope.json_get_str(m, "ops_dir")
+    spec.ops_dir = if od.trim().is_empty() { defs.ops_dir.clone() } else { od.trim() }
+    let sd = bus_comms.envelope.json_get_str(m, "shifts_dir")
+    spec.shifts_dir = if sd.trim().is_empty() { defs.shifts_dir.clone() } else { sd.trim() }
+    let g1 = bus_comms.envelope.json_get_str_list(m, "owned_globs")
+    spec.owned_globs = if g1.is_empty() { bus_comms.envelope.json_get_str_list(m, "owned_files") } else { g1 }
+    let pid = bus_comms.envelope.json_get_str(m, "project_id")
+    spec.project_id = if !pid.trim().is_empty() { pid.trim() } else { defs.project_id.clone() }
+    let entry_tags = bus_comms.envelope.json_get_str_list(m, "tags")
+    spec.tags = if !entry_tags.is_empty() { entry_tags } else { defs.tags.clone() }
+    spec.allow_l0 = json_get_bool_or(m, "allow_l0", json_get_bool_or(m, "allow_l0_model", false))
+    spec.use_worktree_pool = json_get_bool_or(m, "worktree_pool", false)
+    spec.worktree_path = bus_comms.envelope.json_get_str(m, "worktree_path")
+    spec.branch = bus_comms.envelope.json_get_str(m, "branch")
+    spec.candidate_drives = bus_comms.envelope.json_get_str_list(m, "candidate_drives")
+    spec
+}
+
+/// Parses a launch manifest JSON string. Accepts canonical `{ "conversations": [...] }`,
+/// `{ "lanes": [...] }`, or plain `[...]`, inheriting root-level defaults into entries.
+pub fn parse_launch_manifest(
+    raw_json: str,
+    default_ops: str,
+    default_repo: str,
+) -> Vec<LaneSpec> needs { std.sys.Random } fails { BusError } {
+    let val = parse_json_bus(raw_json)?
+    let defs = default_manifest_defaults(default_ops, default_repo)
+    let lane_vals: Vec<bus_comms.envelope.JsonVal> = match val {
+        bus_comms.envelope.JsonVal.Arr(xs) => xs,
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            defs = extract_manifest_defaults(m, default_ops, default_repo)
+            let convs = bus_comms.envelope.json_get_arr(m, "conversations")
+            if !convs.is_empty() {
+                convs
+            } else {
+                bus_comms.envelope.json_get_arr(m, "lanes")
+            }
+        },
+        _ => fail BusError.InvalidInput { detail: "manifest must be a JSON object with \"conversations\" or \"lanes\", or an array" },
+    }
+    let out: Vec<LaneSpec> = []
+    for item in lane_vals {
+        if item is bus_comms.envelope.JsonVal.Obj(lm) {
+            out.push(lane_from_json_obj(lm, defs))
+        }
+    }
+    if out.is_empty() {
+        fail BusError.InvalidInput { detail: "manifest contains zero launch lanes" }
+    }
+    out
+}
+
+/// Validates that no two lanes in a manifest resolve to duplicate `output_dir`,
+/// `pcp_card.json`, or `DONE.json` paths (which would overwrite each other's receipts).
+pub fn validate_disjoint_manifest_outputs(lanes: Vec<LaneSpec>) needs { std.sys.Fs, std.sys.Random } fails { BusError } {
+    let seen_dirs = new_secure_bool_map()?
+    let seen_cards = new_secure_bool_map()?
+    let seen_dones = new_secure_bool_map()?
+    for lane in lanes {
+        let od = lane.output_dir.trim()
+        if od.is_empty() {
+            continue
+        }
+        let norm_dir = normalize_drive_key((try std.path.resolve(od)).ok() ?? od)
+        if seen_dirs.contains_str(norm_dir) {
+            fail BusError.InvalidInput { detail: "duplicate resolved output_dir across manifest lanes: $od" }
+        }
+        seen_dirs.insert(norm_dir.clone(), true)
+
+        let card_p = std.path.join(od, "pcp_card.json")
+        let norm_card = normalize_drive_key((try std.path.resolve(card_p)).ok() ?? card_p)
+        if seen_cards.contains_str(norm_card) {
+            fail BusError.InvalidInput { detail: "duplicate resolved pcp_card.json path across manifest lanes: $card_p" }
+        }
+        seen_cards.insert(norm_card, true)
+
+        let done_p = std.path.join(od, "DONE.json")
+        let norm_done = normalize_drive_key((try std.path.resolve(done_p)).ok() ?? done_p)
+        if seen_dones.contains_str(norm_done) {
+            fail BusError.InvalidInput { detail: "duplicate resolved DONE.json path across manifest lanes: $done_p" }
+        }
+        seen_dones.insert(norm_done, true)
+    }
+}
+
+// ============================================================================
+// 6. Argv-Only Git Worktree Helpers (Identity-Verified, ZERO shell interpolation)
+// ============================================================================
+
+pub fn run_git_argv(repo_root: str, git_args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { BusError } {
+    let cmd = std.sys.command("git")
+    cmd.args = git_args.clone()
+    if !repo_root.trim().is_empty() {
+        cmd.cwd = repo_root.trim()
+    }
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            fail BusError.ProcessFailed { detail: "git spawn failed: $path" }
+        },
+        std.sys.Nonzero { output } => {
+            let detail = if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else {
+                output.stdout.trim()
+            }
+            fail BusError.ProcessFailed { detail: "git exited nonzero: $detail" }
+        },
+    }
+}
+
+pub fn list_registered_worktrees(repo_root: str) -> Vec<str> needs { std.sys.Process } fails { BusError } {
+    let out = run_git_argv(repo_root, ["worktree", "list", "--porcelain"])?
+    let paths: Vec<str> = []
+    for ln in out.stdout.lines() {
+        if ln.starts_with("worktree ") {
+            let p: view str = ln[9u64..ln.len()]
+            let trimmed = p.trim()
+            if !trimmed.is_empty() {
+                paths.push(move trimmed)
+            }
+        }
+    }
+    paths
+}
+
+pub fn worktree_owner_file(wt_path: str) -> str {
+    std.path.join(std.path.join(wt_path, ".ops"), "worktree_owner.json")
+}
+
+pub fn write_worktree_owner_marker(
+    wt_path: str,
+    cid: str,
+    slot: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BusError } {
+    if wt_path.trim().is_empty() {
+        return
+    }
+    let m = new_secure_obj()?
+    m.insert("conversation_id", bus_comms.envelope.JsonVal.Str(cid.clone()))
+    m.insert("slot", bus_comms.envelope.JsonVal.Str(slot.clone()))
+    m.insert("worktree_path", bus_comms.envelope.JsonVal.Str(wt_path.clone()))
+    m.insert("claimed_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    atomic_write_json(worktree_owner_file(wt_path), bus_comms.envelope.JsonVal.Obj(move m))?
+}
+
+pub fn is_abs_path(p: str) -> bool {
+    let t = p.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t.starts_with("/") || t.starts_with("\\") {
+        return true
+    }
+    if t.len() >= 3u64 && is_ascii_alpha_byte(t.byte(0u64)) && t.byte(1u64) == ':' {
+        let sep = t.byte(2u64)
+        return sep == '/' || sep == '\\'
+    }
+    false
+}
+
+priv fn canonicalize_worktree_path(repo_root: str, raw_wt: str) -> str needs { std.sys.Fs } {
+    let trimmed = raw_wt.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let joined = if is_abs_path(trimmed) {
+        trimmed
+    } else {
+        let eff_repo = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+        let base_repo = (try std.path.resolve(eff_repo)).ok() ?? eff_repo
+        std.path.join(base_repo, trimmed)
+    }
+    (try std.path.resolve(joined)).ok() ?? joined
+}
+
+pub fn maybe_create_worktree(lane: LaneSpec) -> str needs { DiskSpace, std.sys.Fs, std.sys.Process } fails { BusError } {
+    if !lane.use_worktree_pool && lane.worktree_path.trim().is_empty() {
+        return ""
+    }
+    let wt_path = lane.worktree_path.trim()
+    if wt_path.is_empty() {
+        let base_dir = if !lane.candidate_drives.is_empty() {
+            select_best_volume(lane.candidate_drives)?
+        } else {
+            let ops = if lane.ops_dir.trim().is_empty() { ".ops" } else { lane.ops_dir.trim() }
+            std.path.join(ops, "worktrees")
+        }
+        let free_b = DiskSpace.free_bytes(base_dir)?
+        if free_b < MIN_WORKTREE_FREE_BYTES {
+            fail BusError.DiskFull {
+                path: base_dir.clone(),
+                free_bytes: free_b,
+                required_bytes: MIN_WORKTREE_FREE_BYTES,
+            }
+        }
+        let safe_slot = bus_comms.directory.safe_cid(if lane.slot.is_empty() { "lane" } else { lane.slot })
+        wt_path = std.path.join(base_dir, safe_slot)
+    }
+    if wt_path.starts_with("-") {
+        fail BusError.InvalidInput { detail: "worktree_path must not start with '-': $wt_path" }
+    }
+    wt_path = canonicalize_worktree_path(lane.repo_root, wt_path)
+    if wt_path.starts_with("-") {
+        fail BusError.InvalidInput { detail: "worktree_path must not start with '-': $wt_path" }
+    }
+    let wt_args: Vec<str> = ["worktree", "add"]
+    let branch = lane.branch.trim()
+    if !branch.is_empty() {
+        if branch.starts_with("-") || branch.contains("..") || branch.contains("\n") || branch.contains("\r") {
+            fail BusError.InvalidInput { detail: "invalid git branch name: $branch" }
+        }
+        wt_args.push("-b")
+        wt_args.push(branch.clone())
+        wt_args.push("--")
+        wt_args.push(wt_path.clone())
+    } else {
+        wt_args.push("--detach")
+        wt_args.push("--")
+        wt_args.push(wt_path.clone())
+    }
+    let _ = run_git_argv(lane.repo_root, wt_args)?
+    if (try run_git_argv(wt_path, ["rev-parse", "--show-toplevel"])) is .Ok(top_out) {
+        let lines = top_out.stdout.lines()
+        if !lines.is_empty() {
+            let canon_top = lines[0u64].trim()
+            if !canon_top.is_empty() {
+                wt_path = move canon_top
+            }
+        }
+    }
+    wt_path
+}
+
+priv fn find_registered_secondary_worktree(
+    registered: Vec<str>,
+    wt_norm: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for idx in 1u64..registered.len() {
+        let reg_path = registered[idx].clone()
+        let reg_norm = canonical_git_path_key(reg_path)
+        if reg_norm == wt_norm {
+            return .Some(move reg_path)
+        }
+    }
+    .None
+}
+
+/// Verifies that a worktree path is safe to remove and returns its canonical
+/// registered path from `git worktree list --porcelain` when safe:
+/// - non-empty, not starting with `-`, exists on disk,
+/// - not the main repository checkout,
+/// - registered as a secondary worktree in `git worktree list --porcelain`,
+/// - matches `expected_cid` in `.ops/worktree_owner.json` when present,
+/// - not owned by any OTHER active (non-terminal) shift card.
+pub fn resolve_verified_worktree_removal_target(
+    repo_root: str,
+    wt_path: str,
+    expected_cid: str,
+    cards: Vec<bus_comms.envelope.JsonVal>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+    let trimmed = wt_path.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") {
+        return .None
+    }
+    let clean_wt = strip_windows_verbatim_prefix(trimmed)
+    if clean_wt.is_empty() || clean_wt.starts_with("-") {
+        return .None
+    }
+    if !path_exists_safe(clean_wt) && !path_exists_safe(trimmed) {
+        return .None
+    }
+    let eff_repo = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+    let main_norm = canonical_git_path_key(eff_repo)
+    let wt_norm = canonical_git_path_key(clean_wt)
+    if wt_norm.is_empty() || wt_norm == main_norm {
+        return .None
+    }
+
+    // Must be registered as a secondary worktree in `git worktree list --porcelain`
+    let registered = list_registered_worktrees(repo_root)?
+    let .Some(matched_reg_path) = find_registered_secondary_worktree(registered, wt_norm) else {
+        return .None
+    }
+
+    // Verify CID ownership via worktree_owner.json when present
+    let owner_path = worktree_owner_file(matched_reg_path)
+    if load_json_obj_file(owner_path) is .Some(om) {
+        let owner_cid = bus_comms.envelope.json_get_str(om, "conversation_id").trim()
+        if !owner_cid.is_empty() && !expected_cid.trim().is_empty() && owner_cid != expected_cid.trim() {
+            return .None
+        }
+    }
+
+    // Refuse removal if any OTHER active (non-terminal) shift card owns this worktree
+    for cv in cards {
+        if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+            let cid = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+            let st = bus_comms.envelope.json_get_str(cm, "status")
+            if !cid.is_empty() && cid != expected_cid.trim() && !is_terminal_status(st) {
+                let other_wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
+                if !other_wt.is_empty() {
+                    let other_norm = canonical_git_path_key(other_wt)
+                    if other_norm == wt_norm {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .Some(move matched_reg_path)
+}
+
+pub fn verify_worktree_removal_identity(
+    repo_root: str,
+    wt_path: str,
+    expected_cid: str,
+    cards: Vec<bus_comms.envelope.JsonVal>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+    resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)?.is_some()
+}
+
+/// Removes a verified worktree and propagates `git worktree remove` failures explicitly
+/// (NEVER lets a succeeding `git worktree prune` mask a failed removal).
+priv fn remove_worktree_verified(
+    repo_root: str,
+    wt_path: str,
+    expected_cid: str,
+    cards: Vec<bus_comms.envelope.JsonVal>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+    let .Some(target_wt) = resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)? else {
+        return false
+    }
+    // P1 #6: Remove ONLY the verified `.ops/worktree_owner.json` marker (and empty `.ops`)
+    // immediately before `git worktree remove` so an untracked ownership marker never blocks removal.
+    let owner_path = worktree_owner_file(target_wt)
+    if path_exists_safe(owner_path) {
+        try {
+            std.sys.Fs.remove(owner_path)?
+        } catch {
+            std.sys.IoError { path: ep, .. } => {
+                fail BusError.IoFailed { detail: "failed to remove worktree_owner.json: $ep" }
+            },
+        }
+        let ops_sub = std.path.join(target_wt, ".ops")
+        if path_exists_safe(ops_sub) {
+            if (try std.sys.Fs.list(ops_sub)) is .Ok(entries) {
+                if entries.is_empty() {
+                    if (try std.sys.Fs.remove(ops_sub)) is .Err(_) {}
+                }
+            }
+        }
+    }
+    let rm_args: Vec<str> = ["worktree", "remove", "--", target_wt.clone()]
+    // Propagate failure explicitly — do NOT swallow!
+    let _ = run_git_argv(repo_root, rm_args)?
+    // Only after `git worktree remove` succeeds, prune stale admin metadata best-effort.
+    if (try run_git_argv(repo_root, ["worktree", "prune"])) is .Err(_) {}
+    true
+}
+
+// ============================================================================
+// 7. Sniper Limit Helper
+// ============================================================================
+
+/// Reads `topology.sniper_max_files` from `<ops_dir>/fractalpus.json` or
+/// `<repo_root>/fractalpus.config.json`, falling back to `20u64`.
+pub fn read_sniper_max_files(ops_dir: str, repo_root: str) -> u64 needs { std.sys.Fs, std.sys.Random } {
+    let paths: Vec<str> = [
+        std.path.join(ops_dir, "fractalpus.json"),
+        std.path.join(if repo_root.trim().is_empty() { "." } else { repo_root.trim() }, "fractalpus.config.json"),
+    ]
+    for p in paths {
+        if load_json_obj_file(p) is .Some(cfg) {
+            if cfg.get_view_str("topology") is .Some(bus_comms.envelope.JsonVal.Obj(topo)) {
+                if bus_comms.envelope.json_get_opt_i64(topo, "sniper_max_files") is .Some(v) {
+                    if v > 0i64 {
+                        return v.to_u64()
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_SNIPER_MAX_FILES
+}
+
+/// Validates that sniper target count is in `1..=max_files`.
+pub fn check_sniper_limit(file_count: u64, max_files: u64) fails { BusError } {
+    if file_count == 0u64 {
+        fail BusError.InvalidInput { detail: "launch-sniper requires at least 1 explicit --sniper-file target (got 0)" }
+    }
+    if file_count > max_files {
+        fail BusError.SniperLimitExceeded { file_count: file_count, max_files: max_files }
+    }
+}

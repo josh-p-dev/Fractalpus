@@ -1,0 +1,715 @@
+/// HTTP/1.1 loopback transport, response parser, chunked decoder, and config loader for connect_rpc.
+namespace bus_comms.connect_rpc
+
+// ============================================================================
+// HTTP Validation & Address Parsing Helpers
+// ============================================================================
+
+pub fn is_valid_method_name(method: str) -> bool {
+    let n = method.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = method.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_decimal_strict(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (18446744073709551615u64 >> 4u64) {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_port_nonzero(s: str) -> u16 fails { ConnectRpcError } {
+    let n = s.len()
+    if n == 0u64 || n > 5u64 {
+        fail ConnectRpcError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    let b0 = s.byte(0u64)
+    if b0 < 49u8 || b0 > 57u8 {
+        fail ConnectRpcError.InvalidAddress { detail: "port must be in 1..=65535 with no leading zero" }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail ConnectRpcError.InvalidAddress { detail: "port contains non-digit character" }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 {
+        fail ConnectRpcError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    acc.to_u16()
+}
+
+pub fn parse_loopback_addr(addr: str) -> std.sys.SocketAddr fails { ConnectRpcError } {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        fail ConnectRpcError.InvalidAddress { detail: "address is empty" }
+    }
+    if trimmed.starts_with("localhost:") {
+        let port_part: view str = trimmed[10u64..trimmed.len()]
+        let port = parse_port_nonzero(port_part)?
+        return std.sys.SocketAddr.localhost(port)
+    }
+    // Reject leading zero in explicit IPv4 loopback port before SocketAddr.parse.
+    if trimmed.starts_with("127.0.0.1:") {
+        let port_part: view str = trimmed[10u64..trimmed.len()]
+        let port = parse_port_nonzero(port_part)?
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if trimmed.starts_with("[::1]:") {
+        let port_part: view str = trimmed[6u64..trimmed.len()]
+        let _ = parse_port_nonzero(port_part)?
+    }
+    let sock_addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => {
+            fail ConnectRpcError.InvalidAddress { detail: "invalid loopback address: $trimmed" }
+        },
+    }
+    match sock_addr {
+        .V4 { ip, port } => {
+            if ip != std.sys.Ipv4Addr.LOCALHOST {
+                fail ConnectRpcError.InvalidAddress { detail: "non-loopback IPv4 host refused" }
+            }
+            if port == 0u16 {
+                fail ConnectRpcError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+        .V6 { ip, port, scope_id } => {
+            if ip != std.sys.Ipv6Addr.LOCALHOST || scope_id != 0u32 {
+                fail ConnectRpcError.InvalidAddress { detail: "non-loopback IPv6 host refused" }
+            }
+            if port == 0u16 {
+                fail ConnectRpcError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+    }
+}
+
+priv fn has_crlf(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_bytes_crlf_crlf_from(bs: [u8], from: u64) -> Option<u64> {
+    let n = bs.len()
+    if from + 4u64 > n {
+        return .None
+    }
+    let i = from
+    let limit = n - 3u64
+    while i < limit {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_str_crlf(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    if from + 2u64 > n {
+        return .None
+    }
+    let i = from
+    let limit = n - 1u64
+    while i < limit {
+        if s.byte(i) == 13u8 && s.byte(i + 1u64) == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn validate_transfer_encoding_header(header_val: str, already_chunked: bool) -> bool fails { ConnectRpcError } {
+    let lower = to_ascii_lower(header_val)
+    let n = lower.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let is_chunked = already_chunked
+    let saw_token = false
+    while i <= n {
+        let at_sep = (i == n) || (lower.byte(i) == 44u8)
+        if at_sep {
+            let part: view str = lower[start..i]
+            let tok = part.trim()
+            if !tok.is_empty() {
+                saw_token = true
+                if is_chunked {
+                    fail ConnectRpcError.MalformedResponse { detail: "unsupported Transfer-Encoding after chunked: $tok" }
+                }
+                if tok == "chunked" {
+                    is_chunked = true
+                } else if tok == "identity" {
+                    ()
+                } else {
+                    fail ConnectRpcError.MalformedResponse { detail: "unsupported Transfer-Encoding: $tok" }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if !saw_token {
+        fail ConnectRpcError.MalformedResponse { detail: "empty Transfer-Encoding header" }
+    }
+    is_chunked
+}
+
+priv fn validate_content_encoding_header(header_val: str) fails { ConnectRpcError } {
+    let lower = to_ascii_lower(header_val)
+    let n = lower.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep = (i == n) || (lower.byte(i) == 44u8)
+        if at_sep {
+            let part: view str = lower[start..i]
+            let tok = part.trim()
+            if !tok.is_empty() && tok != "identity" {
+                fail ConnectRpcError.MalformedResponse { detail: "unsupported Content-Encoding: $tok" }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 3. Config, HTTP Response Parsing & Chunked Transfer Decoding
+// ============================================================================
+
+pub fn config_from_env(ops_dir: str) -> ConnectRpcConfig needs { std.sys.Env } fails { ConnectRpcError } {
+    let addr_opt = std.sys.Env.var("ANTIGRAVITY_LS_ADDRESS")
+    let csrf_opt = std.sys.Env.var("ANTIGRAVITY_CSRF_TOKEN")
+    let addr = match addr_opt {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let csrf = match csrf_opt {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if addr.is_empty() {
+        fail ConnectRpcError.MissingConfig { detail: "ANTIGRAVITY_LS_ADDRESS is missing or empty" }
+    }
+    if csrf.is_empty() {
+        fail ConnectRpcError.MissingConfig { detail: "ANTIGRAVITY_CSRF_TOKEN is missing or empty" }
+    }
+    ConnectRpcConfig {
+        ls_address: move addr,
+        csrf_token: move csrf,
+        ops_dir: ops_dir.clone(),
+        timeout_secs: DEFAULT_TIMEOUT_SECS,
+    }
+}
+
+priv fn find_bytes_crlf_from(bs: [u8], from: u64) -> Option<u64> {
+    let n = bs.len()
+    if from + 2u64 > n {
+        return .None
+    }
+    let i = from
+    let limit = n - 1u64
+    while i < limit {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn decode_chunked_body_bytes(raw_bytes: [u8]) -> str fails { ConnectRpcError } {
+    let n = raw_bytes.len()
+    let pos: u64 = 0u64
+    let out = std.bytes.Bytes.new()
+
+    loop {
+        let .Some(line_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+            fail ConnectRpcError.MalformedResponse { detail: "chunked body missing CRLF after size line" }
+        }
+        let size_line = try {
+            std.text.from_utf8_slice(raw_bytes[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in chunk size line" }
+            },
+        }
+        // Strip optional ";extension".
+        let hex_part: view str = match try size_line.find(";") {
+            .Ok(semi) => size_line[0u64..semi],
+            .Err(_) => size_line,
+        }
+        let hex_trim = hex_part.trim()
+        let .Some(chunk_len) = parse_hex_u64(hex_trim) else {
+            fail ConnectRpcError.MalformedResponse { detail: "invalid chunk size hex" }
+        }
+        pos = line_end + 2u64
+
+        if chunk_len == 0u64 {
+            // Optional trailers followed by terminating CRLF.
+            if pos + 2u64 > n {
+                fail ConnectRpcError.MalformedResponse { detail: "truncated terminal chunk trailer" }
+            }
+            if raw_bytes[pos] == 13u8 && raw_bytes[pos + 1u64] == 10u8 {
+                break
+            }
+            loop {
+                let .Some(tr_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+                    fail ConnectRpcError.MalformedResponse { detail: "unterminated chunk trailer line" }
+                }
+                if tr_end == pos {
+                    break
+                }
+                pos = tr_end + 2u64
+            }
+            break
+        }
+
+        if chunk_len > MAX_BODY_BYTES || out.len() > MAX_BODY_BYTES - chunk_len {
+            fail ConnectRpcError.MalformedResponse { detail: "chunked body exceeded 4 MiB limit" }
+        }
+        if pos > n || chunk_len > n - pos {
+            fail ConnectRpcError.MalformedResponse { detail: "truncated chunk payload" }
+        }
+        let chunk_end = pos + chunk_len
+        out.push_bytes(raw_bytes[pos..chunk_end])
+        pos = chunk_end
+
+        if pos + 2u64 > n || raw_bytes[pos] != 13u8 || raw_bytes[pos + 1u64] != 10u8 {
+            fail ConnectRpcError.MalformedResponse { detail: "missing CRLF after chunk payload" }
+        }
+        pos += 2u64
+    }
+
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { at } => {
+            fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in decoded chunked body at byte $at" }
+        },
+    }
+}
+
+pub fn decode_chunked_body(raw: str) -> str fails { ConnectRpcError } {
+    decode_chunked_body_bytes(std.bytes.of_str(raw).view_of())?
+}
+
+@derive(Copy)
+priv struct ParsedHttpHead {
+    status_code: u16,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    retry_after_s: Option<u64>,
+    body_start: u64,
+}
+
+priv fn parse_status_code_from_header(header_text: str) -> u16 fails { ConnectRpcError } {
+    let status_end = find_str_crlf(header_text, 0u64) ?? header_text.len()
+    let status_line: view str = header_text[0u64..status_end]
+    let valid_proto = status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")
+    if !valid_proto || status_line.len() < 12u64 {
+        fail ConnectRpcError.MalformedResponse { detail: "invalid HTTP status line" }
+    }
+    let d0 = status_line.byte(9u64)
+    let d1 = status_line.byte(10u64)
+    let d2 = status_line.byte(11u64)
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        fail ConnectRpcError.MalformedResponse { detail: "invalid HTTP status code digits" }
+    }
+    let status_code: u16 = ((d0 - 48u8).to_u16() * 100u16)
+        + ((d1 - 48u8).to_u16() * 10u16)
+        + (d2 - 48u8).to_u16()
+    if status_code < 100u16 || status_code > 599u16 {
+        fail ConnectRpcError.MalformedResponse { detail: "HTTP status code out of range" }
+    }
+    status_code
+}
+
+priv fn parse_final_http_head(raw_bytes: [u8]) -> Option<ParsedHttpHead> fails { ConnectRpcError } {
+    let offset: u64 = 0u64
+    let interim_count: u64 = 0u64
+    loop {
+        let .Some(hdr_end) = find_bytes_crlf_crlf_from(raw_bytes, offset) else {
+            if raw_bytes.len() - offset > MAX_HEADER_BYTES {
+                fail ConnectRpcError.MalformedResponse { detail: "HTTP headers exceeded 64 KiB limit" }
+            }
+            return .None
+        }
+        if hdr_end - offset > MAX_HEADER_BYTES || hdr_end > MAX_HEADER_BYTES {
+            fail ConnectRpcError.MalformedResponse { detail: "HTTP headers exceeded 64 KiB limit" }
+        }
+        let header_text = try {
+            std.text.from_utf8_slice(raw_bytes[offset..hdr_end])?
+        } catch {
+            std.Malformed { at } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in HTTP headers at byte $at" }
+            },
+        }
+        let status_code = parse_status_code_from_header(header_text)?
+        if status_code >= 100u16 && status_code <= 199u16 {
+            interim_count += 1u64
+            if interim_count > 16u64 {
+                fail ConnectRpcError.MalformedResponse { detail: "too many 1xx interim HTTP responses" }
+            }
+            offset = hdr_end + 4u64
+            continue
+        }
+
+        let status_end = find_str_crlf(header_text, 0u64) ?? header_text.len()
+        let content_length: Option<u64> = .None
+        let is_chunked = false
+        let retry_after_s: Option<u64> = .None
+
+        let pos = if status_end < header_text.len() { status_end + 2u64 } else { header_text.len() }
+        let hlen = header_text.len()
+        while pos < hlen {
+            let next_end = find_str_crlf(header_text, pos) ?? hlen
+            let line: view str = header_text[pos..next_end]
+            if (try line.find(":")) is .Ok(colon_idx) {
+                let name_raw: view str = line[0u64..colon_idx]
+                let val_raw: view str = line[(colon_idx + 1u64)..line.len()]
+                let name_lower = to_ascii_lower(name_raw.trim())
+                let val_trim = val_raw.trim()
+                if name_lower == "content-length" {
+                    let .Some(cl) = parse_u64_decimal_strict(val_trim) else {
+                        fail ConnectRpcError.MalformedResponse { detail: "invalid Content-Length header" }
+                    }
+                    if cl > MAX_BODY_BYTES {
+                        fail ConnectRpcError.MalformedResponse { detail: "Content-Length exceeded 4 MiB limit" }
+                    }
+                    if content_length is .Some(prev_cl) {
+                        if prev_cl != cl {
+                            fail ConnectRpcError.MalformedResponse { detail: "conflicting duplicate Content-Length headers" }
+                        }
+                    }
+                    content_length = .Some(cl)
+                } else if name_lower == "transfer-encoding" {
+                    is_chunked = validate_transfer_encoding_header(val_trim, is_chunked)?
+                } else if name_lower == "content-encoding" {
+                    validate_content_encoding_header(val_trim)?
+                } else if name_lower == "retry-after" {
+                    retry_after_s = parse_u64_decimal_strict(val_trim)
+                }
+            }
+            pos = if next_end < hlen { next_end + 2u64 } else { hlen }
+        }
+
+        return .Some(ParsedHttpHead {
+            status_code,
+            content_length,
+            is_chunked,
+            retry_after_s,
+            body_start: hdr_end + 4u64,
+        })
+    }
+}
+
+priv fn is_chunked_body_complete(raw_bytes: [u8]) -> bool fails { ConnectRpcError } {
+    let n = raw_bytes.len()
+    let pos: u64 = 0u64
+    let decoded_len: u64 = 0u64
+    loop {
+        let .Some(line_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+            return false
+        }
+        let size_line = try {
+            std.text.from_utf8_slice(raw_bytes[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in chunk size line" }
+            },
+        }
+        let hex_part: view str = match try size_line.find(";") {
+            .Ok(semi) => size_line[0u64..semi],
+            .Err(_) => size_line,
+        }
+        let .Some(chunk_len) = parse_hex_u64(hex_part.trim()) else {
+            fail ConnectRpcError.MalformedResponse { detail: "invalid chunk size hex" }
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            if pos + 2u64 > n {
+                return false
+            }
+            if raw_bytes[pos] == 13u8 && raw_bytes[pos + 1u64] == 10u8 {
+                return true
+            }
+            loop {
+                let .Some(tr_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+                    return false
+                }
+                if tr_end == pos {
+                    return true
+                }
+                pos = tr_end + 2u64
+            }
+        }
+        if chunk_len > MAX_BODY_BYTES || decoded_len > MAX_BODY_BYTES - chunk_len {
+            fail ConnectRpcError.MalformedResponse { detail: "chunked body exceeded 4 MiB limit" }
+        }
+        decoded_len += chunk_len
+        if pos > n || chunk_len + 2u64 > n - pos {
+            return false
+        }
+        let crlf_pos = pos + chunk_len
+        if raw_bytes[crlf_pos] != 13u8 || raw_bytes[crlf_pos + 1u64] != 10u8 {
+            fail ConnectRpcError.MalformedResponse { detail: "missing CRLF after chunk payload" }
+        }
+        pos = crlf_pos + 2u64
+    }
+}
+
+priv fn is_http_response_complete(raw_bytes: [u8]) -> bool fails { ConnectRpcError } {
+    let .Some(head) = parse_final_http_head(raw_bytes)? else {
+        return false
+    }
+    if head.status_code == 204u16 || head.status_code == 304u16 {
+        return true
+    }
+    let body_bytes = raw_bytes[head.body_start..raw_bytes.len()]
+    if body_bytes.len() > MAX_BODY_BYTES {
+        fail ConnectRpcError.MalformedResponse { detail: "HTTP body exceeded 4 MiB limit" }
+    }
+    if head.is_chunked {
+        return is_chunked_body_complete(body_bytes)?
+    }
+    if head.content_length is .Some(cl) {
+        return body_bytes.len() >= cl
+    }
+    false
+}
+
+pub fn parse_http_response(raw_bytes: [u8]) -> ConnectRpcResponse fails { ConnectRpcError } {
+    let .Some(head) = parse_final_http_head(raw_bytes)? else {
+        fail ConnectRpcError.MalformedResponse { detail: "missing HTTP header terminator CRLFCRLF" }
+    }
+    let body_start = head.body_start
+    let raw_body_len = raw_bytes.len() - body_start
+    if raw_body_len > MAX_BODY_BYTES {
+        fail ConnectRpcError.MalformedResponse { detail: "HTTP body exceeded 4 MiB limit" }
+    }
+
+    let final_body = if head.status_code == 204u16 || head.status_code == 304u16 {
+        ""
+    } else if head.is_chunked {
+        decode_chunked_body_bytes(raw_bytes[body_start..raw_bytes.len()])?
+    } else if head.content_length is .Some(cl) {
+        if raw_body_len < cl {
+            fail ConnectRpcError.MalformedResponse { detail: "HTTP body shorter than Content-Length" }
+        }
+        try {
+            std.text.from_utf8_slice(raw_bytes[body_start..(body_start + cl)])?
+        } catch {
+            std.Malformed { at } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in HTTP body at byte $at" }
+            },
+        }
+    } else {
+        try {
+            std.text.from_utf8_slice(raw_bytes[body_start..raw_bytes.len()])?
+        } catch {
+            std.Malformed { at } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in HTTP body at byte $at" }
+            },
+        }
+    }
+
+    ConnectRpcResponse {
+        status_code: head.status_code,
+        body: move final_body,
+        retry_after_s: head.retry_after_s,
+        chunked: head.is_chunked,
+    }
+}
+
+// ============================================================================
+// 4. Live Loopback HTTP/1.1 Transport Layer
+// ============================================================================
+
+pub layer ConnectRpcTransport.Live: ConnectRpcTransport needs { std.sys.Net, std.sys.Clock } {
+    fn post_rpc(
+        cfg: ConnectRpcConfig,
+        method: str,
+        payload_json: str,
+    ) -> ConnectRpcResponse fails { ConnectRpcError } {
+        if !is_valid_method_name(method) {
+            fail ConnectRpcError.MalformedResponse { detail: "invalid ConnectRPC method name" }
+        }
+        let host_hdr = cfg.ls_address.trim()
+        if host_hdr.is_empty() || has_crlf(host_hdr) {
+            fail ConnectRpcError.InvalidAddress { detail: "invalid Host header value" }
+        }
+        if cfg.csrf_token.trim().is_empty() || has_crlf(cfg.csrf_token) {
+            fail ConnectRpcError.MissingConfig { detail: "csrf_token missing or contains CRLF" }
+        }
+        let sock_addr = parse_loopback_addr(host_hdr)?
+        let timeout_s: i64 = if cfg.timeout_secs >= 1 { cfg.timeout_secs } else { 1 }
+        let timeout = std.os.Timespec { sec: timeout_s, nsec: 0 }
+
+        let req_bytes = std.bytes.Bytes.with_capacity(256u64 + payload_json.len())
+        req_bytes.push_str("POST /product.v1.ConversationService/")
+        req_bytes.push_str(method)
+        req_bytes.push_str(" HTTP/1.1\r\nHost: ")
+        req_bytes.push_str(host_hdr)
+        req_bytes.push_str("\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: ")
+        req_bytes.push_str(cfg.csrf_token)
+        req_bytes.push_str("\r\nContent-Length: ")
+        req_bytes.push_u64(payload_json.len())
+        req_bytes.push_str("\r\nConnection: close\r\n\r\n")
+        req_bytes.push_str(payload_json)
+
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(sock_addr, .Some(timeout))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let d = redact_csrf("connect failed ($kind): $path", cfg.csrf_token)
+                fail ConnectRpcError.TransportError { detail: move d }
+            },
+        }
+        defer { let _ = try std.sys.Net.close(move fd) }
+
+        try {
+            std.sys.Net.send(fd, req_bytes.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail ConnectRpcError.TransportError { detail: "send failed ($kind)" }
+            },
+        }
+
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail ConnectRpcError.TransportError { detail: "set_nonblocking failed ($kind)" }
+            },
+        }
+
+        let start_ns: u64 = std.sys.Clock.now()
+        let timeout_ns: u64 = timeout_s.to_u64() * 1_000_000_000u64
+        let deadline_ns: u64 = start_ns.saturating_add(timeout_ns)
+        let backoff_ns: u64 = 1_000_000u64
+        let max_backoff_ns: u64 = 25_000_000u64
+
+        let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let cur_len = rx.len()
+            if cur_len >= max_total {
+                fail ConnectRpcError.TransportError { detail: "HTTP response exceeded maximum size limit" }
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail ConnectRpcError.TransportError { detail: "HTTP receive timed out after ${timeout_s}s" }
+            }
+            let remaining = max_total - cur_len
+            let want = if remaining < 16384u64 { remaining } else { 16384u64 }
+            let recv_res = try std.sys.Net.recv_upto(fd, mut rx, want)
+            match recv_res {
+                .Ok(got) => {
+                    if got == 0u64 {
+                        break
+                    }
+                    backoff_ns = 1_000_000u64
+                    let done = try {
+                        is_http_response_complete(rx.view_of())?
+                    } catch {
+                        err => {
+                            fail redact_rpc_error(err, cfg.csrf_token)
+                        },
+                    }
+                    if done {
+                        break
+                    }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == std.sys.IoKind.WouldBlock {
+                        let now_ns = std.sys.Clock.now()
+                        if now_ns >= deadline_ns {
+                            fail ConnectRpcError.TransportError { detail: "HTTP receive timed out after ${timeout_s}s" }
+                        }
+                        let rem_ns = deadline_ns - now_ns
+                        let sleep_ns = if backoff_ns < rem_ns { backoff_ns } else { rem_ns }
+                        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+                        let doubled = backoff_ns * 2u64
+                        backoff_ns = if doubled < max_backoff_ns { doubled } else { max_backoff_ns }
+                    } else {
+                        fail ConnectRpcError.TransportError { detail: "recv failed ($kind)" }
+                    }
+                },
+            }
+        }
+
+        let parsed = try {
+            parse_http_response(rx.view_of())?
+        } catch {
+            err => {
+                fail redact_rpc_error(err, cfg.csrf_token)
+            },
+        }
+        parsed
+    }
+}

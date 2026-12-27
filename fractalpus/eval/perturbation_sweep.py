@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import hashlib
@@ -1037,6 +1037,8 @@ def run_repo_perturbation_sweep(
     live_jev: bool = False,
     live_s2: bool = False,
     max_live_gates: int = 3,
+    live_jev_fn: Callable[[], Mapping[str, Any]] | None = None,
+    live_s2_fn: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run AST gate discovery, canonical contract audit, and optional live Jev/S2 probes."""
     violations: list[str] = []
@@ -1056,12 +1058,18 @@ def run_repo_perturbation_sweep(
     live_probes_executed = 0
     live_jev_receipt: dict[str, Any] | None = None
     if live_jev and live_probes_executed < max_live_gates:
-        live_jev_receipt = _run_live_jev_probe(max_live_gates=max_live_gates - live_probes_executed)
+        if live_jev_fn is not None:
+            live_jev_receipt = dict(live_jev_fn())
+        else:
+            live_jev_receipt = _run_live_jev_probe(max_live_gates=max_live_gates - live_probes_executed)
         live_probes_executed += 1
 
     live_s2_receipt: dict[str, Any] | None = None
     if live_s2 and live_probes_executed < max_live_gates:
-        live_s2_receipt = _run_live_s2_probe(max_live_gates=max_live_gates - live_probes_executed)
+        if live_s2_fn is not None:
+            live_s2_receipt = dict(live_s2_fn())
+        else:
+            live_s2_receipt = _run_live_s2_probe(max_live_gates=max_live_gates - live_probes_executed)
         live_probes_executed += 1
 
     passed = bool(

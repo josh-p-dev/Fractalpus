@@ -420,7 +420,10 @@ def test_ask_pack_stages_band_guard_and_volatile_cache_hit() -> None:
 
 
 def test_ask_pack_stages_order_verification_applies_band_guard_and_permutation() -> None:
-    import scripts.jev_adapter  # noqa: F401  # registers facade validate_response_payload
+    try:
+        import scripts.jev_adapter  # noqa: F401  # registers facade validate_response_payload
+    except ImportError:
+        pass
     from fractalpus.jev_cells.ask_pack_stages import _run_order_verification
 
     rotated_resp_body = json.dumps(
@@ -715,28 +718,37 @@ def test_p1_nonexistent_and_empty_repo_root_fail_closed(tmp_path: Path) -> None:
     assert "no_gates_discovered" in res_empty["violations"]
 
 
-def test_p1_max_live_gates_strictly_caps_total_live_probes(monkeypatch: pytest.MonkeyPatch) -> None:
-    import fractalpus.eval.perturbation_sweep as ps
-
+def test_p1_max_live_gates_strictly_caps_total_live_probes() -> None:
     calls: list[str] = []
 
-    def _fake_jev(*, max_live_gates: int = 1) -> dict[str, Any]:
+    def _fake_jev() -> dict[str, Any]:
         calls.append("jev")
         return {"passed": True, "flipped": True}
 
-    def _fake_s2(*, max_live_gates: int = 1) -> dict[str, Any]:
+    def _fake_s2() -> dict[str, Any]:
         calls.append("s2")
         return {"passed": True, "flipped": True}
 
-    monkeypatch.setattr(ps, "_run_live_jev_probe", _fake_jev)
-    monkeypatch.setattr(ps, "_run_live_s2_probe", _fake_s2)
-
-    res_one = run_repo_perturbation_sweep(REPO_ROOT, live_jev=True, live_s2=True, max_live_gates=1)
+    res_one = run_repo_perturbation_sweep(
+        REPO_ROOT,
+        live_jev=True,
+        live_s2=True,
+        max_live_gates=1,
+        live_jev_fn=_fake_jev,
+        live_s2_fn=_fake_s2,
+    )
     assert res_one["live_probes_executed"] == 1
     assert len(calls) == 1
 
     calls.clear()
-    res_zero = run_repo_perturbation_sweep(REPO_ROOT, live_jev=True, live_s2=True, max_live_gates=0)
+    res_zero = run_repo_perturbation_sweep(
+        REPO_ROOT,
+        live_jev=True,
+        live_s2=True,
+        max_live_gates=0,
+        live_jev_fn=_fake_jev,
+        live_s2_fn=_fake_s2,
+    )
     assert res_zero["live_probes_executed"] == 0
     assert len(calls) == 0
 

@@ -1014,3 +1014,114 @@ def test_p1_root_container_receipt_builder_privacy_clean(
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert md_out.is_file()
     assert html_out.is_file()
+
+
+def test_gen3_solver_py_sandbox_executes_and_repairs_from_public_obs_diff():
+    challenge = {
+        "task": "Double every integer input deterministically.",
+        "observations": [
+            {"input": 3, "output": 6},
+            {"input": 5, "output": 10},
+        ],
+        "cases": [0, 4, -7, 12],
+    }
+    expected = {"outputs": [0, 8, -14, 24]}
+    seen_prompts: list[str] = []
+
+    def call_llm(user_prompt: str, **kwargs: Any) -> LLMResponse:
+        seen_prompts.append(user_prompt)
+        if len(seen_prompts) == 1:
+            # Buggy first hypothesis: adds 1 instead of doubling.
+            body = json.dumps({"solver_py": "def solve_one(x):\n    return x + 1\n"})
+        else:
+            # Verify the exact falsifying public observation diff was injected.
+            assert "Falsifying public observation diffs" in user_prompt
+            assert '"expected": 6' in user_prompt or '"expected":6' in user_prompt
+            assert '"actual": 4' in user_prompt or '"actual":4' in user_prompt
+            body = json.dumps({"solver_py": "def solve_one(x):\n    return x * 2\n"})
+        return _make_llm_response(body, prompt_tokens=20, completion_tokens=25)
+
+    clients = LiveArmClients(call_llm=call_llm)
+    row = lae._run_arm_trial(
+        arm="B",
+        cluster_id="SYN01",
+        pillar="hidden_mechanism_world",
+        challenge=challenge,
+        expected=expected,
+        clients=clients,
+        spend_guard=SpendGuard(1.0),
+        backoff=lae.AdaptiveBackoff(1),
+        model=DEFAULT_LLM_MODEL,
+        best_of_n=1,
+        budget_tokens=4096,
+        discovery_tokens=10,
+        discovery_usd=0.0,
+        total_clusters=1,
+        cluster_index=0,
+    )
+    assert row["passed"] is True
+    assert row["repair_used"] is True
+    assert row["llm_calls"] == 2
+    assert len(seen_prompts) == 2
+
+
+def test_gen3_solver_py_sandbox_blocks_network_and_fs_escape(tmp_path: Path):
+    outside_file = tmp_path / "secret_outside.txt"
+    outside_file.write_text("TOP_SECRET", encoding="utf-8")
+    challenge = {"task": "escape test", "observations": [], "cases": [1]}
+
+    malicious_solvers = [
+        (
+            "network",
+            "import socket\ndef solve_one(x):\n    socket.socket().connect(('127.0.0.1', 80))\n    return x\n",
+        ),
+        (
+            "subprocess",
+            "import subprocess\ndef solve_one(x):\n    subprocess.run(['echo', 'hi'])\n    return x\n",
+        ),
+        (
+            "write_file",
+            "def solve_one(x):\n    open('escaped.txt', 'w').write('bad')\n    return x\n",
+        ),
+        (
+            "read_outside",
+            f"def solve_one(x):\n    return open({str(outside_file)!r}, 'r').read()\n",
+        ),
+    ]
+    for label, code in malicious_solvers:
+        res = lae._run_sandboxed_solver(code, challenge, timeout_s=5.0)
+        assert res["ok"] is False, f"sandbox failed to block {label}: {res}"
+        err_blob = json.dumps(res)
+        assert "PermissionError" in err_blob or "sandbox blocked" in err_blob, (
+            f"expected fail-closed sandbox block for {label}, got: {res}"
+        )
+
+
+def test_build_foom_receipt_github_actions_runner_user(tmp_path: Path):
+    import os
+
+    env = dict(os.environ)
+    env["USER"] = "runner"
+    env["USERNAME"] = "runner"
+    md_out = tmp_path / "FOOM_RECEIPT_RUNNER.md"
+    html_out = tmp_path / "foom_scorecard_runner.html"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "scripts" / "build_foom_receipt.py"),
+            "--strict-privacy",
+            "--out-md",
+            str(md_out),
+            "--out-html",
+            str(html_out),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert md_out.is_file()
+    assert html_out.is_file()

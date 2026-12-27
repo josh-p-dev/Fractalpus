@@ -755,7 +755,7 @@ CORRECTIONS = [
     "Hard Axis-C Crucible. scripts/axis_c_consumer_crucible.py fails closed. "
     "Commit daafa4bd (#2506) fixes findings. Reported v4.0.0 block before tag push: "
     + PENDING,
-    "Offline no-socket #368 runner → Real Live-LLM 5-Arm Crucible "
+    "Offline no-socket #368 evaluator → Real Live-LLM 5-Arm Crucible "
     "(scripts/run_live_368_foom_crucible.py) preserving split_seal.py 12/12 Holdout firewall "
     "& #365 canary wipe. Live 24-cluster Holdout receipt: " + PENDING,
 ]

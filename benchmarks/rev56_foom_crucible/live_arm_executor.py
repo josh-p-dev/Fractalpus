@@ -21,6 +21,8 @@ from pathlib import Path
 import random
 import re
 import secrets
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -54,6 +56,248 @@ _JEV_REPAIR_VERDICTS = frozenset({"reject", "revise", "low_confidence", "mismatc
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _RETRY_AFTER_RE = re.compile(r"retry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _TRANSIENT_RATE_RETRIES = 3
+_SOLVER_REPAIR_TURNS = 2
+_OSS_TABLET_MAX_BYTES = 3800
+_OSS_SOURCE_EXTS = frozenset({".py", ".rs", ".go", ".ts", ".js"})
+_OSS_SKIP_DIRS = frozenset(
+    {".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv", "venv"}
+)
+_OSS_DEF_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:async\s+)?(?:def|class|fn|struct|enum|impl|trait|func|type|function|export\s+(?:async\s+)?(?:function|class|const|type|interface))\b"
+)
+_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "return",
+        "returns",
+        "each",
+        "given",
+        "input",
+        "output",
+        "outputs",
+        "cases",
+        "exact",
+        "json",
+        "string",
+        "list",
+        "value",
+        "values",
+        "using",
+    }
+)
+_OSS_REPO_LOCK = threading.Lock()
+_OSS_REPO_CACHE: dict[tuple[str, str], list[tuple[str, str]]] = {}
+
+_SANDBOX_DRIVER = r"""
+import copy
+import json
+import os
+import sys
+
+
+def _main() -> None:
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    solver_py = payload.get("solver_py", "")
+    observations = payload.get("observations") or []
+    cases = payload.get("cases") or []
+    allowed_roots = [
+        os.path.normcase(os.path.realpath(p))
+        for p in (
+            os.getcwd(),
+            os.path.dirname(os.__file__),
+            sys.prefix,
+            sys.base_prefix,
+            sys.exec_prefix,
+            sys.base_exec_prefix,
+        )
+        if p
+    ]
+
+    def _is_allowed_read(path_obj: object) -> bool:
+        if isinstance(path_obj, int):
+            return True
+        try:
+            real = os.path.normcase(os.path.realpath(os.fsdecode(path_obj)))
+        except Exception:
+            return False
+        for root in allowed_roots:
+            if real == root or real.startswith(root + os.sep):
+                return True
+        return False
+
+    _blocked_prefixes = (
+        "socket.",
+        "subprocess.",
+        "os.system",
+        "os.popen",
+        "os.spawn",
+        "os.exec",
+        "os.fork",
+        "os.startfile",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.rename",
+        "os.replace",
+        "os.mkdir",
+        "os.makedirs",
+        "os.chmod",
+        "os.chown",
+        "shutil.",
+        "winreg.",
+        "ctypes.",
+        "urllib.",
+        "http.client.",
+        "ftplib.",
+        "smtplib.",
+        "telnetlib.",
+        "webbrowser.",
+    )
+    _write_flags = (
+        getattr(os, "O_WRONLY", 0)
+        | getattr(os, "O_RDWR", 0)
+        | getattr(os, "O_CREAT", 0)
+        | getattr(os, "O_TRUNC", 0)
+        | getattr(os, "O_APPEND", 0)
+    )
+
+    def _audit(event: str, args: tuple) -> None:
+        for pref in _blocked_prefixes:
+            if event == pref or event.startswith(pref):
+                raise PermissionError(f"sandbox blocked {event}")
+        if event == "open":
+            path_obj = args[0] if len(args) > 0 else None
+            mode = args[1] if len(args) > 1 else "r"
+            flags = args[2] if len(args) > 2 else 0
+            if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+                raise PermissionError(f"sandbox blocked write open({mode!r})")
+            if isinstance(flags, int) and (flags & _write_flags):
+                raise PermissionError("sandbox blocked write flags")
+            if not _is_allowed_read(path_obj):
+                raise PermissionError("sandbox blocked read outside allowed roots")
+
+    sys.addaudithook(_audit)
+
+    def _canon(obj: object) -> str:
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    ns: dict = {"__builtins__": __builtins__}
+    try:
+        exec(compile(solver_py, "<solver_py>", "exec"), ns, ns)
+    except Exception as exc:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "outputs": [],
+                    "obs_mismatches": [],
+                    "case_errors": [],
+                    "error": f"compile/exec error: {type(exc).__name__}: {exc}",
+                }
+            )
+        )
+        return
+
+    solve_one = ns.get("solve_one")
+    if not callable(solve_one):
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "outputs": [],
+                    "obs_mismatches": [],
+                    "case_errors": [],
+                    "error": "missing callable def solve_one(x)",
+                }
+            )
+        )
+        return
+
+    obs_mismatches = []
+    for idx, obs in enumerate(observations):
+        if not isinstance(obs, dict) or "output" not in obs:
+            continue
+        obs_in = obs.get("input", obs.get("case"))
+        expected_out = obs["output"]
+        try:
+            actual_out = solve_one(copy.deepcopy(obs_in))
+            if _canon(actual_out) != _canon(expected_out):
+                obs_mismatches.append(
+                    {
+                        "index": idx,
+                        "input": obs_in,
+                        "expected": expected_out,
+                        "actual": actual_out,
+                    }
+                )
+        except Exception as exc:
+            obs_mismatches.append(
+                {
+                    "index": idx,
+                    "input": obs_in,
+                    "expected": expected_out,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    if obs_mismatches:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "outputs": [],
+                    "obs_mismatches": obs_mismatches[:8],
+                    "case_errors": [],
+                    "error": f"{len(obs_mismatches)} public observation mismatch(es)",
+                },
+                default=str,
+            )
+        )
+        return
+
+    outputs = []
+    case_errors = []
+    for idx, item in enumerate(cases):
+        try:
+            val = solve_one(copy.deepcopy(item))
+            _canon(val)
+            outputs.append(val)
+        except Exception as exc:
+            case_errors.append(
+                {"index": idx, "error": f"{type(exc).__name__}: {exc}"}
+            )
+
+    ok = (not case_errors) and (len(outputs) == len(cases))
+    sys.stdout.write(
+        json.dumps(
+            {
+                "ok": ok,
+                "outputs": outputs if ok else [],
+                "obs_mismatches": [],
+                "case_errors": case_errors[:8],
+                "error": (
+                    None
+                    if ok
+                    else f"{len(case_errors)} case execution error(s)"
+                ),
+            },
+            allow_nan=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    _main()
+"""
 
 
 class BudgetExceededError(RuntimeError):
@@ -183,15 +427,18 @@ def build_arm_prompt(
     *,
     pillar: str,
     include_tablet: bool,
+    use_solver_py: bool = False,
+    extra_tablet: str = "",
 ) -> tuple[str, str]:
     """Build ``(system_prompt, user_prompt)`` for a matched-budget arm."""
     if include_tablet:
         domain = DOMAIN_TABLETS.get(pillar, "")
-        system_prompt = (
-            f"{ARRIVAL_TABLET_C5}\n\n{domain}".strip()
-            if domain
-            else ARRIVAL_TABLET_C5
-        )
+        parts = [ARRIVAL_TABLET_C5]
+        if domain:
+            parts.append(domain)
+        if extra_tablet.strip():
+            parts.append(extra_tablet.strip())
+        system_prompt = "\n\n".join(parts)
     else:
         system_prompt = (
             "Solve the task accurately. Respond with valid JSON containing "
@@ -200,11 +447,22 @@ def build_arm_prompt(
 
     payload = json.dumps(challenge, ensure_ascii=False, separators=(",", ":"))
     count = expected_case_count(challenge)
-    user_prompt = (
-        f"Task payload (JSON):\n{payload}\n\n"
-        f"Return strictly a single JSON object {{\"outputs\": [...]}} with "
-        f"exactly {count} output element(s) in exact input order."
-    )
+    if use_solver_py:
+        user_prompt = (
+            f"Task payload (JSON):\n{payload}\n\n"
+            "Return strictly a single JSON object containing a pure-stdlib "
+            'Python function `def solve_one(x): ...` under `"solver_py"` '
+            '(e.g. `{"solver_py": "def solve_one(x):\\n    ..."}`). '
+            "Your `solve_one(x)` will be executed deterministically against "
+            "all public observations (if any) and then against all "
+            f"{count} scored case(s) in exact input order."
+        )
+    else:
+        user_prompt = (
+            f"Task payload (JSON):\n{payload}\n\n"
+            f"Return strictly a single JSON object {{\"outputs\": [...]}} with "
+            f"exactly {count} output element(s) in exact input order."
+        )
     return system_prompt, user_prompt
 
 
@@ -216,22 +474,50 @@ def build_repair_prompt(
     *,
     pillar: str,
     include_tablet: bool,
+    use_solver_py: bool = False,
+    extra_tablet: str = "",
+    sandbox_res: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Build a targeted single-pass repair prompt after verifier feedback."""
+    """Build a targeted surgical repair prompt after verifier or falsifier feedback."""
     system_prompt, base_user = build_arm_prompt(
-        challenge, pillar=pillar, include_tablet=include_tablet
+        challenge,
+        pillar=pillar,
+        include_tablet=include_tablet,
+        use_solver_py=use_solver_py,
+        extra_tablet=extra_tablet,
     )
     findings = [
         f"Structural verifier: ok={blood_res.ok}, "
         f"checks_passed={blood_res.checks_passed}, "
         f"details={blood_res.details or 'none'}."
     ]
+    if sandbox_res is not None and not sandbox_res.get("ok"):
+        findings.append(
+            f"Sandboxed solver falsifier: error={sandbox_res.get('error') or 'failed'}."
+        )
+        obs_mismatches = sandbox_res.get("obs_mismatches") or []
+        if obs_mismatches:
+            findings.append(
+                "Falsifying public observation diffs: "
+                + json.dumps(obs_mismatches[:5], ensure_ascii=False, default=str)[:2000]
+            )
+        case_errors = sandbox_res.get("case_errors") or []
+        if case_errors:
+            findings.append(
+                "Case execution errors: "
+                + json.dumps(case_errors[:5], ensure_ascii=False, default=str)[:1200]
+            )
     if jev_res is not None:
         findings.append(
             f"Semantic verifier: ok={jev_res.ok}, verdict={jev_res.verdict}, "
             f"confidence={jev_res.confidence:.3f}."
         )
     previous_excerpt = previous_text[:6000]
+    target_format = (
+        'the corrected JSON object {"solver_py": "def solve_one(x):\\n    ..."}'
+        if use_solver_py
+        else 'the corrected JSON object {"outputs": [...]}'
+    )
     user_prompt = (
         f"{base_user}\n\n"
         "Your previous response failed verification checks:\n"
@@ -239,7 +525,7 @@ def build_repair_prompt(
         + "\n\nPrevious response:\n"
         f"{previous_excerpt}\n\n"
         "Re-check every case from fresh state against the specification and "
-        'observations, then return the corrected JSON object {"outputs": [...]}.'
+        f"observations, then return {target_format}."
     )
     return system_prompt, user_prompt
 
@@ -344,6 +630,282 @@ def extract_outputs_json(text: str) -> tuple[dict[str, Any] | None, str | None]:
             return parsed, None
 
     return None, "no_valid_outputs_json"
+
+
+def _parse_solver_or_outputs_obj(raw: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    solver_py = parsed.get("solver_py")
+    outputs = parsed.get("outputs")
+    has_solver = isinstance(solver_py, str) and bool(solver_py.strip())
+    has_outputs = isinstance(outputs, list)
+    if not (has_solver or has_outputs):
+        return None
+    try:
+        json.dumps(parsed, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return parsed
+
+
+def extract_solver_or_outputs_json(
+    text: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Extract a JSON object with ``"solver_py"`` and/or ``"outputs"``."""
+    if not isinstance(text, str) or not text.strip():
+        return None, "empty_response"
+
+    stripped = text.strip()
+    fenced_blocks = [m.group(1).strip() for m in _FENCE_RE.finditer(stripped)]
+
+    direct = _parse_solver_or_outputs_obj(stripped)
+    if direct is not None:
+        return direct, None
+
+    for block in reversed(fenced_blocks):
+        parsed = _parse_solver_or_outputs_obj(block)
+        if parsed is not None:
+            return parsed, None
+        for snippet in reversed(_iter_balanced_json_objects(block)):
+            parsed = _parse_solver_or_outputs_obj(snippet)
+            if parsed is not None:
+                return parsed, None
+
+    for snippet in reversed(_iter_balanced_json_objects(stripped)):
+        parsed = _parse_solver_or_outputs_obj(snippet)
+        if parsed is not None:
+            return parsed, None
+
+    return None, "no_valid_solver_or_outputs_json"
+
+
+def _scrubbed_subprocess_env(temp_dir: str) -> dict[str, str]:
+    """Return a minimal credential-scrubbed environment for isolated subprocesses."""
+    safe_keys = ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "LANG", "LC_ALL")
+    env = {k: os.environ[k] for k in safe_keys if k in os.environ}
+    env["TEMP"] = temp_dir
+    env["TMP"] = temp_dir
+    env["TMPDIR"] = temp_dir
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_sandboxed_solver(
+    solver_py: str,
+    challenge: dict[str, Any],
+    *,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Execute ``solver_py`` in an isolated, audit-hooked stdlib subprocess."""
+    observations = challenge.get("observations")
+    if not isinstance(observations, list):
+        observations = []
+    cases = challenge.get("cases", challenge.get("inputs", []))
+    if not isinstance(cases, list):
+        cases = list(cases) if isinstance(cases, tuple) else []
+
+    payload = json.dumps(
+        {
+            "solver_py": solver_py,
+            "observations": observations,
+            "cases": cases,
+        },
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    with TemporaryDirectory() as tmp_dir:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", "-X", "utf8", "-c", _SANDBOX_DRIVER],
+                input=payload,
+                cwd=tmp_dir,
+                env=_scrubbed_subprocess_env(tmp_dir),
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "outputs": [],
+                "obs_mismatches": [],
+                "case_errors": [],
+                "error": f"sandbox timeout after {timeout_s}s",
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "outputs": [],
+                "obs_mismatches": [],
+                "case_errors": [],
+                "error": f"sandbox launch error: {type(exc).__name__}: {exc}",
+            }
+
+    if proc.returncode != 0:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        return {
+            "ok": False,
+            "outputs": [],
+            "obs_mismatches": [],
+            "case_errors": [],
+            "error": f"sandbox exited {proc.returncode}: {stderr_tail}",
+        }
+    try:
+        parsed = json.loads(proc.stdout or "")
+        if isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool):
+            return parsed
+    except (TypeError, ValueError):
+        pass
+    return {
+        "ok": False,
+        "outputs": [],
+        "obs_mismatches": [],
+        "case_errors": [],
+        "error": "sandbox returned invalid JSON",
+    }
+
+
+def _load_pinned_repo_sources(
+    repo_url: str,
+    revision: str,
+    *,
+    timeout_s: float = 30.0,
+) -> list[tuple[str, str]]:
+    """Fetch a pinned commit in a credential-scrubbed temp dir and cache source files."""
+    cache_key = (repo_url, revision)
+    with _OSS_REPO_LOCK:
+        cached = _OSS_REPO_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    sources: list[tuple[str, str]] = []
+    try:
+        with TemporaryDirectory() as tmp_dir:
+            env = _scrubbed_subprocess_env(tmp_dir)
+            for cmd in (
+                ["git", "init", "-q"],
+                ["git", "fetch", "--quiet", "--depth=1", "--no-tags", repo_url, revision],
+                ["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"],
+            ):
+                subprocess.run(
+                    cmd,
+                    cwd=tmp_dir,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    timeout=timeout_s,
+                )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=tmp_dir,
+                env=env,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=10.0,
+            ).stdout.strip()
+            if head.lower() != revision.strip().lower():
+                return []
+
+            root = Path(tmp_dir)
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in _OSS_SKIP_DIRS and not d.startswith(".")
+                )
+                for fname in sorted(filenames):
+                    fpath = Path(dirpath) / fname
+                    if fpath.suffix.lower() not in _OSS_SOURCE_EXTS:
+                        continue
+                    try:
+                        raw = fpath.read_bytes()[:65536]
+                        text = raw.decode("utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    rel = fpath.relative_to(root).as_posix()
+                    sources.append((rel, text))
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return []
+
+    with _OSS_REPO_LOCK:
+        _OSS_REPO_CACHE[cache_key] = sources
+    return sources
+
+
+def _fetch_oss_arrival_tablet(
+    challenge: dict[str, Any],
+    *,
+    live_oss: bool,
+) -> str:
+    """Build a <3.8KB C5 Arrival Tablet from a pinned upstream repo when live_oss=True."""
+    if not live_oss:
+        return ""
+    repo_url = challenge.get("repo_url")
+    revision = challenge.get("revision")
+    if not (isinstance(repo_url, str) and repo_url.strip() and isinstance(revision, str) and revision.strip()):
+        return ""
+
+    sources = _load_pinned_repo_sources(repo_url.strip(), revision.strip())
+    if not sources:
+        return ""
+
+    task_text = str(challenge.get("task", "")).lower()
+    keywords = {
+        tok for tok in _WORD_RE.findall(task_text) if tok not in _STOP_WORDS
+    }
+    if not keywords:
+        return ""
+
+    ranked: list[tuple[float, str, str]] = []
+    for rel, content in sources:
+        low_path = rel.lower()
+        low_content = content.lower()
+        hits = sum(1 for kw in keywords if kw in low_content)
+        path_hits = sum(2 for kw in keywords if kw in low_path)
+        score = float(hits + path_hits)
+        if any(part in low_path for part in ("test/", "tests/", "_test.", "spec.")):
+            score *= 0.4
+        if score > 0:
+            ranked.append((score, rel, content))
+
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    header = f"PINNED UPSTREAM SOURCE EXCERPTS ({revision.strip()[:12]}):\n"
+    chunks: list[str] = [header]
+    used_bytes = len(header.encode("utf-8"))
+
+    for _score, rel, content in ranked[:5]:
+        lines = content.splitlines()
+        selected: list[str] = []
+        for idx, line in enumerate(lines):
+            if _OSS_DEF_RE.match(line) or any(kw in line.lower() for kw in keywords):
+                window = lines[idx : min(len(lines), idx + 6)]
+                selected.extend(window)
+                if len(selected) >= 36:
+                    break
+        if not selected:
+            continue
+        block = f"--- {rel} ---\n" + "\n".join(selected[:36]) + "\n"
+        block_bytes = len(block.encode("utf-8"))
+        if used_bytes + block_bytes > _OSS_TABLET_MAX_BYTES:
+            remaining = _OSS_TABLET_MAX_BYTES - used_bytes - 32
+            if remaining > 120:
+                clipped = block.encode("utf-8")[:remaining].decode("utf-8", errors="ignore")
+                chunks.append(clipped + "\n")
+            break
+        chunks.append(block)
+        used_bytes += block_bytes
+
+    return "".join(chunks).strip() if len(chunks) > 1 else ""
 
 
 def score_outputs(candidate: dict[str, Any] | None, expected: dict[str, Any]) -> bool:
@@ -732,6 +1294,7 @@ def _run_arm_trial(
     discovery_usd: float,
     total_clusters: int,
     cluster_index: int | None = None,
+    live_oss: bool = False,
 ) -> dict[str, Any]:
     """Execute one matched-budget arm trial inside canary isolation."""
     if arm not in ARMS:
@@ -745,6 +1308,10 @@ def _run_arm_trial(
     if n_attempts < 1:
         raise ValueError("best_of_n must be >= 1")
 
+    extra_tablet = ""
+    if include_tablet and pillar == "unfamiliar_oss" and live_oss:
+        extra_tablet = _fetch_oss_arrival_tablet(challenge, live_oss=live_oss)
+
     if arm == "B":
         base_disc, rem_disc = divmod(int(discovery_tokens), total_clusters)
         if cluster_index is not None:
@@ -753,6 +1320,8 @@ def _run_arm_trial(
             cluster_discovery_tokens = (
                 (int(discovery_tokens) + total_clusters - 1) // total_clusters
             )
+        if extra_tablet:
+            cluster_discovery_tokens += max(1, len(extra_tablet) // 4)
     else:
         cluster_discovery_tokens = 0
     cluster_discovery_usd = (
@@ -761,6 +1330,21 @@ def _run_arm_trial(
     exec_budget = budget_tokens - cluster_discovery_tokens
     if exec_budget < n_attempts:
         raise ValueError("insufficient budget for arm trial")
+
+    def _resolve_response(
+        raw_text: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+        if use_pipeline:
+            parsed, _ = extract_solver_or_outputs_json(raw_text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("solver_py"), str) and parsed["solver_py"].strip():
+                s_res = _run_sandboxed_solver(parsed["solver_py"], challenge)
+                if s_res.get("ok"):
+                    return {"outputs": s_res["outputs"]}, s_res, True
+                return None, s_res, True
+            if isinstance(parsed, dict) and isinstance(parsed.get("outputs"), list):
+                return {"outputs": parsed["outputs"]}, None, False
+        cand, _ = extract_outputs_json(raw_text)
+        return cand, None, False
 
     def _execute(_successor_dir: Path) -> dict[str, Any]:
         cap, extra = divmod(exec_budget, n_attempts)
@@ -777,7 +1361,11 @@ def _run_arm_trial(
         for idx in range(n_attempts):
             attempt_cap = cap + int(idx < extra)
             system_prompt, user_prompt = build_arm_prompt(
-                challenge, pillar=pillar, include_tablet=include_tablet
+                challenge,
+                pillar=pillar,
+                include_tablet=include_tablet,
+                use_solver_py=use_pipeline,
+                extra_tablet=extra_tablet,
             )
             resp = _invoke_llm_guarded(
                 clients,
@@ -797,14 +1385,15 @@ def _run_arm_trial(
             attempt_usd = float(resp.cost_usd)
             attempt_latency_ms = float(resp.latency_ms)
 
-            candidate, _parse_err = extract_outputs_json(resp.text)
+            candidate, sandbox_res, used_solver_py = _resolve_response(resp.text)
             final_candidate = candidate
+            last_text = resp.text
 
             if use_pipeline:
                 blood_res = run_blood_reflex(
                     challenge,
                     candidate,
-                    resp.text,
+                    last_text,
                     pillar,
                     clients.call_blood,
                 )
@@ -819,7 +1408,7 @@ def _run_arm_trial(
                     jev_res = clients.call_jev(
                         challenge,
                         candidate_outputs,
-                        raw_text=resp.text,
+                        raw_text=last_text,
                         pillar=pillar,
                         tag=f"{cluster_id}:{arm}:jev",
                     )
@@ -830,43 +1419,94 @@ def _run_arm_trial(
                         spend_guard.record(jev_cost)
                         attempt_usd += jev_cost
 
-                if _needs_repair(blood_res, jev_res):
+                max_repair_turns = _SOLVER_REPAIR_TURNS if used_solver_py else 1
+                for repair_idx in range(max_repair_turns):
+                    sandbox_failed = sandbox_res is not None and not sandbox_res.get("ok")
+                    if not (sandbox_failed or _needs_repair(blood_res, jev_res)):
+                        break
                     remaining = attempt_cap - attempt_tokens
-                    if remaining > 0:
-                        repair_sys, repair_user = build_repair_prompt(
+                    if remaining <= 0:
+                        break
+                    repair_sys, repair_user = build_repair_prompt(
+                        challenge,
+                        last_text,
+                        blood_res,
+                        jev_res,
+                        pillar=pillar,
+                        include_tablet=include_tablet,
+                        use_solver_py=use_pipeline,
+                        extra_tablet=extra_tablet,
+                        sandbox_res=sandbox_res,
+                    )
+                    repair_tag = (
+                        f"{cluster_id}:{arm}:attempt{idx}:repair"
+                        if repair_idx == 0
+                        else f"{cluster_id}:{arm}:attempt{idx}:repair{repair_idx + 1}"
+                    )
+                    repair_resp = _invoke_llm_guarded(
+                        clients,
+                        spend_guard,
+                        backoff,
+                        user_prompt=repair_user,
+                        system_prompt=repair_sys,
+                        model=model,
+                        max_tokens=remaining,
+                        tag=repair_tag,
+                    )
+                    llm_calls += 1
+                    repair_used = True
+                    attempt_tokens += max(
+                        int(repair_resp.total_tokens),
+                        int(repair_resp.prompt_tokens)
+                        + int(repair_resp.completion_tokens),
+                    )
+                    attempt_usd += float(repair_resp.cost_usd)
+                    attempt_latency_ms += float(repair_resp.latency_ms)
+                    last_text = repair_resp.text
+                    repaired_candidate, repaired_sandbox, repaired_solver = (
+                        _resolve_response(repair_resp.text)
+                    )
+                    sandbox_res = repaired_sandbox
+                    used_solver_py = used_solver_py or repaired_solver
+                    if repaired_candidate is not None:
+                        final_candidate = repaired_candidate
+                    elif blood_res.ok and (
+                        sandbox_res is None or sandbox_res.get("ok")
+                    ):
+                        final_candidate = candidate
+                    else:
+                        final_candidate = None
+
+                    if repair_idx + 1 < max_repair_turns and used_solver_py:
+                        blood_res = run_blood_reflex(
                             challenge,
-                            resp.text,
-                            blood_res,
-                            jev_res,
-                            pillar=pillar,
-                            include_tablet=include_tablet,
+                            final_candidate,
+                            last_text,
+                            pillar,
+                            clients.call_blood,
                         )
-                        repair_resp = _invoke_llm_guarded(
-                            clients,
-                            spend_guard,
-                            backoff,
-                            user_prompt=repair_user,
-                            system_prompt=repair_sys,
-                            model=model,
-                            max_tokens=remaining,
-                            tag=f"{cluster_id}:{arm}:attempt{idx}:repair",
-                        )
-                        llm_calls += 1
-                        repair_used = True
-                        attempt_tokens += max(
-                            int(repair_resp.total_tokens),
-                            int(repair_resp.prompt_tokens)
-                            + int(repair_resp.completion_tokens),
-                        )
-                        attempt_usd += float(repair_resp.cost_usd)
-                        attempt_latency_ms += float(repair_resp.latency_ms)
-                        repaired_candidate, _ = extract_outputs_json(repair_resp.text)
-                        if repaired_candidate is not None:
-                            final_candidate = repaired_candidate
-                        elif blood_res.ok:
-                            final_candidate = candidate
-                        else:
-                            final_candidate = None
+                        blood_calls += 1
+                        attempt_latency_ms += float(blood_res.latency_ms)
+                        jev_res = None
+                        if clients.call_jev is not None:
+                            cand_out = (
+                                final_candidate.get("outputs")
+                                if isinstance(final_candidate, dict)
+                                else None
+                            )
+                            jev_res = clients.call_jev(
+                                challenge,
+                                cand_out,
+                                raw_text=last_text,
+                                pillar=pillar,
+                                tag=f"{cluster_id}:{arm}:jev:repair{repair_idx + 1}",
+                            )
+                            jev_calls += 1
+                            attempt_latency_ms += float(jev_res.latency_ms)
+                            jev_cost = float(getattr(jev_res, "cost_usd", 0.0) or 0.0)
+                            if jev_cost > 0.0:
+                                spend_guard.record(jev_cost)
+                                attempt_usd += jev_cost
 
             attempt_budget_exceeded = attempt_tokens > attempt_cap
             passed = (not attempt_budget_exceeded) and score_outputs(
@@ -1244,6 +1884,7 @@ def run_live_crucible(
                 discovery_usd=discovery_usd,
                 total_clusters=total_clusters,
                 cluster_index=cluster_idx,
+                live_oss=live_oss,
             )
         return cid, arm_rows
 

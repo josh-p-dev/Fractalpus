@@ -9,18 +9,18 @@
 
 # FOOM / Rev-56
 
-HEAD 483c32fd7c742b216883565012b1a355d72a3f07 · First-parent baseline before cutoff 97b1298d377794a894584da1e114c567b746ee88
+HEAD 8011b18ffcaeaa5c9335f4fd854807c4255c3f52 · First-parent baseline before cutoff 97b1298d377794a894584da1e114c567b746ee88
 
 ## Executive Honest Scoreboard
 
 | Measure | Result | Evidence |
 |---|---|---|
-| Commits since 2026-12-24T00:00:00Z | 367 | Git log · reachable commits including merges |
+| Commits since 2026-12-24T00:00:00Z | 368 | Git log · reachable commits including merges |
 | Releases | PENDING / NOT YET MEASURED | Supplied non-draft tags |
 | Blood crates | 24 | Native workspace members with package.blood, excluding the toolchain |
 | Blood LOC | 178769 (Δ +178769) | Physical lines including tests, blanks and comments |
-| Python LOC | 820123 (Δ +450504) | Physical lines including tests, blanks and comments |
-| Blood minus Python LOC | -641354 | HEAD · all tracked regular files |
+| Python LOC | 824795 (Δ +455176) | Physical lines including tests, blanks and comments |
+| Blood minus Python LOC | -646026 | HEAD · all tracked regular files |
 | CI wall-time · before → after | PENDING / NOT YET MEASURED | ci_wall_time_seconds |
 | Hook latency · before → after | PENDING / NOT YET MEASURED | hook_latency_ms |
 | Blood bench | PENDING / NOT YET MEASURED | Whole benchmark run |
@@ -36,26 +36,26 @@ Model: deepseek/deepseek-v4.1-flash-1214 · LIVE · Holdout seal SHA-256: 7b86f5
 ### 5-Arm Summary
 | Arm | Label | Pass Rate | Pass / Total | Total Tokens | Total USD | Mean Latency (ms) |
 |---|---|---|---|---|---|---|
-| A | G0->G0 | 25.0% | 3/12 | 88,701 | $0.0087 | 20,089 ms |
-| B | G2->G0 | 33.3% | 4/12 | 92,291 | $0.0093 | 19,082 ms |
-| C | G2-reverted->G0 | 33.3% | 4/12 | 95,378 | $0.0085 | 20,944 ms |
-| D | G0+transplanted->G0 | 33.3% | 4/12 | 89,409 | $0.0085 | 20,915 ms |
-| E | G0 Best-of-N->G0 | 25.0% | 3/12 | 104,776 | $0.0095 | 22,609 ms |
+| A | G0->G0 | 25.0% | 3/12 | 90,032 | $0.0085 | 25,458 ms |
+| B | G2->G0 | 41.7% | 5/12 | 78,654 | $0.0109 | 18,475 ms |
+| C | G2-reverted->G0 | 25.0% | 3/12 | 97,145 | $0.0092 | 25,268 ms |
+| D | G0+transplanted->G0 | 66.7% | 8/12 | 62,321 | $0.0082 | 15,341 ms |
+| E | G0 Best-of-N->G0 | 16.7% | 2/12 | 105,646 | $0.0096 | 25,890 ms |
 
 ### Clustered Contrasts & E-Values
 | Contrast | E-Value | Mean | 95% CI | vs e = 20 Threshold |
 |---|---|---|---|---|
-| B-A | 1.00 | +0.083 | [+0.000, +0.250] | BELOW THRESHOLD (e < 20) |
-| B-E | 1.00 | +0.083 | [+0.000, +0.250] | BELOW THRESHOLD (e < 20) |
-| B-C | 1.00 | +0.000 | [-0.250, +0.250] | BELOW THRESHOLD (e < 20) |
-| D-A | 0.10 | +0.083 | [-0.167, +0.333] | BELOW THRESHOLD (e < 20) |
+| B-A | 0.19 | +0.167 | [-0.167, +0.500] | BELOW THRESHOLD (e < 20) |
+| B-E | 3.80 | +0.250 | [+0.000, +0.500] | BELOW THRESHOLD (e < 20) |
+| B-C | 1.95 | +0.167 | [+0.000, +0.417] | BELOW THRESHOLD (e < 20) |
+| D-A | 1.41 | +0.417 | [+0.083, +0.750] | BELOW THRESHOLD (e < 20) |
 
 ### Per-Pillar Breakdown
 | Pillar | Arm A | Arm B | Arm C | Arm D | Arm E |
 |---|---|---|---|---|---|
-| Pillar A: Unfamiliar OSS | 0/4 | 0/4 | 1/4 | 1/4 | 0/4 |
-| Pillar B: Hidden-Mechanism World | 0/4 | 1/4 | 1/4 | 1/4 | 0/4 |
-| Pillar C: Astra Counterexample Trap | 3/4 | 3/4 | 2/4 | 2/4 | 3/4 |
+| Pillar A: Unfamiliar OSS | 0/4 | 1/4 | 0/4 | 2/4 | 0/4 |
+| Pillar B: Hidden-Mechanism World | 0/4 | 1/4 | 1/4 | 3/4 | 0/4 |
+| Pillar C: Astra Counterexample Trap | 3/4 | 3/4 | 2/4 | 3/4 | 2/4 |
 
 ### Organ & Cost Receipts
 | Metric | Value |
@@ -63,26 +63,26 @@ Model: deepseek/deepseek-v4.1-flash-1214 · LIVE · Holdout seal SHA-256: 7b86f5
 | OpenRouter calls | 72 |
 | Jev 1.16.0 calls | 24 |
 | Blood S0 calls | 24 |
-| Astra Judge status | unavailable |
+| Astra Judge status | not_configured |
 | Canary audit | CLEAN |
 | Audited attempts | 72 |
-| Total USD | $0.0442 |
+| Total USD | $0.0461 |
 
 ### Cluster Matrix
 | ID | Split | Pillar | A | B | C | D | E |
 |---|---|---|---|---|---|---|---|
 | A02 | train | unfamiliar_oss | FAIL | FAIL | FAIL | FAIL | FAIL |
-| A03 | train | unfamiliar_oss | FAIL | FAIL | FAIL | FAIL | FAIL |
-| A06 | train | unfamiliar_oss | FAIL | FAIL | FAIL | PASS | FAIL |
-| A07 | train | unfamiliar_oss | FAIL | FAIL | PASS | FAIL | FAIL |
+| A03 | train | unfamiliar_oss | FAIL | PASS | FAIL | PASS | FAIL |
+| A06 | train | unfamiliar_oss | FAIL | FAIL | FAIL | FAIL | FAIL |
+| A07 | train | unfamiliar_oss | FAIL | FAIL | FAIL | PASS | FAIL |
 | B02 | train | hidden_mechanism_world | FAIL | FAIL | FAIL | FAIL | FAIL |
-| B03 | train | hidden_mechanism_world | FAIL | FAIL | FAIL | FAIL | FAIL |
+| B03 | train | hidden_mechanism_world | FAIL | FAIL | FAIL | PASS | FAIL |
 | B06 | train | hidden_mechanism_world | FAIL | PASS | PASS | PASS | FAIL |
-| B07 | train | hidden_mechanism_world | FAIL | FAIL | FAIL | FAIL | FAIL |
-| C01 | train | astra_counterexample_trap | FAIL | FAIL | FAIL | FAIL | FAIL |
+| B07 | train | hidden_mechanism_world | FAIL | FAIL | FAIL | PASS | FAIL |
+| C01 | train | astra_counterexample_trap | FAIL | PASS | FAIL | PASS | FAIL |
 | C05 | train | astra_counterexample_trap | PASS | PASS | PASS | PASS | PASS |
 | C06 | train | astra_counterexample_trap | PASS | PASS | PASS | PASS | PASS |
-| C08 | train | astra_counterexample_trap | PASS | PASS | FAIL | FAIL | PASS |
+| C08 | train | astra_counterexample_trap | PASS | FAIL | FAIL | FAIL | FAIL |
 
 ## Caught Ourselves Lying & Fixed It
 
@@ -92,7 +92,7 @@ Model: deepseek/deepseek-v4.1-flash-1214 · LIVE · Holdout seal SHA-256: 7b86f5
 
 - Multi-pass Astra ping-pong → Rev 60 Law 1 (#2717) 1-Pass Shift-Left Astra cap & Hard Axis-C Crucible. scripts/axis_c_consumer_crucible.py fails closed. Commit daafa4bd (#2506) fixes findings. Reported v4.0.0 block before tag push: PENDING / NOT YET MEASURED
 
-- Offline no-socket #368 runner → Real Live-LLM 5-Arm Crucible (scripts/run_live_368_foom_crucible.py) preserving split_seal.py 12/12 Holdout firewall & #365 canary wipe. Live 24-cluster Holdout receipt: PENDING / NOT YET MEASURED
+- Offline no-socket #368 evaluator → Real Live-LLM 5-Arm Crucible (scripts/run_live_368_foom_crucible.py) preserving split_seal.py 12/12 Holdout firewall & #365 canary wipe. Live 24-cluster Holdout receipt: PENDING / NOT YET MEASURED
 
 ## Reproduce
 

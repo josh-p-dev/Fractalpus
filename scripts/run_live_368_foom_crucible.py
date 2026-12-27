@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -39,39 +41,99 @@ from urllib import request as urllib_request
 import uuid
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from benchmarks.rev56_foom_crucible import runner as crucible_runner
-from benchmarks.rev56_foom_crucible.live_arm_executor import (
-    BloodCheckResult,
-    BudgetExceededError,
-    DEFAULT_BEST_OF_N,
-    DEFAULT_BUDGET_TOKENS_PER_CLUSTER,
-    DEFAULT_DISCOVERY_TOKENS,
-    DEFAULT_DISCOVERY_USD,
-    DEFAULT_JEV_MODEL,
-    DEFAULT_LLM_MODEL,
-    JevCheckResult,
-    LLMResponse,
-    LiveArmClients,
-    run_live_crucible,
-)
-from benchmarks.rev56_foom_crucible.split_seal import (
-    HoldoutLeakError,
-    final_holdout,
-    holdout_seal_sha256,
-    train_view,
-)
 
-from fractalpus.intel.openrouter_client import (
-    OPENROUTER_ENDPOINT,
-    OPENROUTER_REFERER,
-    OPENROUTER_TITLE,
-    estimate_openrouter_cost_usd,
-    redact_egress_text,
-    resolve_openrouter_key,
-)
+def _ensure_repo_package(pkg_name: str, pkg_dir: Path) -> None:
+    """Register a repo-local package in sys.modules if missing (no sys.path mutation)."""
+    if pkg_name in sys.modules:
+        return
+    init_file = pkg_dir / "__init__.py"
+    if init_file.is_file():
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            init_file,
+            submodule_search_locations=[str(pkg_dir)],
+        )
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[pkg_name] = mod
+            spec.loader.exec_module(mod)
+            return
+    spec = importlib.machinery.ModuleSpec(pkg_name, loader=None, is_package=True)
+    spec.submodule_search_locations = [str(pkg_dir)]
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = mod
+
+
+try:
+    from benchmarks.rev56_foom_crucible import runner as crucible_runner
+    from benchmarks.rev56_foom_crucible.live_arm_executor import (
+        BloodCheckResult,
+        BudgetExceededError,
+        DEFAULT_BEST_OF_N,
+        DEFAULT_BUDGET_TOKENS_PER_CLUSTER,
+        DEFAULT_DISCOVERY_TOKENS,
+        DEFAULT_DISCOVERY_USD,
+        DEFAULT_JEV_MODEL,
+        DEFAULT_LLM_MODEL,
+        JevCheckResult,
+        LLMResponse,
+        LiveArmClients,
+        run_live_crucible,
+    )
+    from benchmarks.rev56_foom_crucible.split_seal import (
+        HoldoutLeakError,
+        final_holdout,
+        holdout_seal_sha256,
+        train_view,
+    )
+except ModuleNotFoundError:
+    _ensure_repo_package("benchmarks", _REPO_ROOT / "benchmarks")
+    _ensure_repo_package(
+        "benchmarks.rev56_foom_crucible",
+        _REPO_ROOT / "benchmarks" / "rev56_foom_crucible",
+    )
+    from benchmarks.rev56_foom_crucible import runner as crucible_runner
+    from benchmarks.rev56_foom_crucible.live_arm_executor import (
+        BloodCheckResult,
+        BudgetExceededError,
+        DEFAULT_BEST_OF_N,
+        DEFAULT_BUDGET_TOKENS_PER_CLUSTER,
+        DEFAULT_DISCOVERY_TOKENS,
+        DEFAULT_DISCOVERY_USD,
+        DEFAULT_JEV_MODEL,
+        DEFAULT_LLM_MODEL,
+        JevCheckResult,
+        LLMResponse,
+        LiveArmClients,
+        run_live_crucible,
+    )
+    from benchmarks.rev56_foom_crucible.split_seal import (
+        HoldoutLeakError,
+        final_holdout,
+        holdout_seal_sha256,
+        train_view,
+    )
+
+try:
+    from fractalpus.intel.openrouter_client import (
+        OPENROUTER_ENDPOINT,
+        OPENROUTER_REFERER,
+        OPENROUTER_TITLE,
+        estimate_openrouter_cost_usd,
+        redact_egress_text,
+        resolve_openrouter_key,
+    )
+except ModuleNotFoundError:
+    _ensure_repo_package("fractalpus", _REPO_ROOT / "fractalpus")
+    from fractalpus.intel.openrouter_client import (
+        OPENROUTER_ENDPOINT,
+        OPENROUTER_REFERER,
+        OPENROUTER_TITLE,
+        estimate_openrouter_cost_usd,
+        redact_egress_text,
+        resolve_openrouter_key,
+    )
 
 try:
     from fractalpus.budget.ledger import (

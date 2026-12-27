@@ -1,25 +1,26 @@
 """Regression tests for read-only emit_ledger=False routing and L0/L1 tier floor protection."""
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from fractalpus.bus_cells import role_routing_cell
-from fractalpus.economics.pareto_bandit import ParetoBandit
-from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
-from fractalpus.organ_activation_audit import run_organ_activation_audit
-from scripts import config_loader, org_bus
-
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from fractalpus.bus_cells import role_routing_cell  # noqa: E402
+from fractalpus.economics.pareto_bandit import ParetoBandit  # noqa: E402
+from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher  # noqa: E402
+from fractalpus.organ_activation_audit import run_organ_activation_audit  # noqa: E402
+from scripts import config_loader, org_bus  # noqa: E402
 
 
 def _load_shipped_cfg() -> dict:
-    import json
-
     return json.loads((_REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
 
 

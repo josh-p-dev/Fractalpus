@@ -1829,6 +1829,11 @@ def inject_cone_memory(
         norm_hops = max(1, int(hops))
         env_opted_out = _os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _NATIVE_OPT_OUT_TRUTHY
         eff_use_native = bool(use_native) and not env_opted_out
+        # Include verdict & breaker stat sigs so warm fallback stays <1ms while
+        # promoting a verdict, updating the breaker, or toggling env opt-out
+        # invalidates the cache immediately.
+        verdict_sig = _stat_sig(root / ".ops" / "native_cutover_verdict.json")
+        breaker_sig = _stat_sig(root / ".ops" / "native_circuit_breaker.json")
         ppr_key = (
             profile.query_text,
             str(as_of) if as_of_given else None,
@@ -1836,12 +1841,14 @@ def inject_cone_memory(
             recall_k,
             eff_use_native,
             rev_key,
+            verdict_sig,
+            breaker_sig,
         )
         cached_entry = None
         if native_dispatcher is None:
             with _CACHE_LOCK:
                 cached_entry = cached_state.ppr_cache.get(ppr_key)
-        # Revalidate routing eligibility on cached native entries (opt-out / breaker state).
+        # Revalidate routing eligibility on cached native entries (breaker state).
         if cached_entry is not None and cached_entry[2]:
             try:
                 from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker
@@ -1850,7 +1857,7 @@ def inject_cone_memory(
                     cached_entry = None
             except Exception:
                 cached_entry = None
-        if cached_entry is not None and (cached_entry[2] or not eff_use_native):
+        if cached_entry is not None:
             raw_candidates, engine, native_used, fallback_reason, binary_sha256 = cached_entry
         else:
             raw_candidates = None

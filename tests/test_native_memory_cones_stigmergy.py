@@ -234,6 +234,7 @@ def test_circuit_breaker_fallback_on_absent_unpromoted_tampered_and_error(tmp_pa
     bad_payload = {"ok": True, "results": [{"record_id": "rec-keep", "score": 1.0, "hop_distance": 1e400}]}
     bad_json_exe, bad_json_sha = _make_fake_native_memory_script(tmp_path / "overflow_bin", bad_payload)
     overflow_stub = _StubDispatcher(repo, bad_json_exe, bad_json_sha)
+    overflow_stub.breaker = NativeCircuitBreaker(tmp_path / "overflow_breaker.json")
     overflow_res = inject_cone_memory(
         repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False,
         native_dispatcher=overflow_stub,
@@ -243,7 +244,9 @@ def test_circuit_breaker_fallback_on_absent_unpromoted_tampered_and_error(tmp_pa
     assert overflow_stub.breaker.get_state("memory").failure_count >= 1
 
     # Missing promotion receipt fails closed when require_verdict=True on real dispatcher.
-    real_disp = NativeHotPathDispatcher(repo, install_root=tmp_path / "bin", search_path=False)
+    real_disp = NativeHotPathDispatcher(
+        repo, install_root=tmp_path / "bin", breaker_path=tmp_path / "real_breaker.json", search_path=False
+    )
     unpromoted_real = inject_cone_memory(
         repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False,
         native_dispatcher=real_disp,
@@ -251,7 +254,7 @@ def test_circuit_breaker_fallback_on_absent_unpromoted_tampered_and_error(tmp_pa
     assert unpromoted_real.native_used is False
 
     # Half-open breaker probe records failure when resolver raises.
-    ho_breaker = NativeCircuitBreaker(repo / ".ops" / "native_circuit_breaker.json", cooldown_s=0.0)
+    ho_breaker = NativeCircuitBreaker(tmp_path / "ho_breaker.json", cooldown_seconds=0.0)
     ho_breaker.trip_open("memory", "seed_open")
     ho_stub = _StubDispatcher(repo, exe, sha)
     ho_stub.breaker = ho_breaker
@@ -266,14 +269,25 @@ def test_circuit_breaker_fallback_on_absent_unpromoted_tampered_and_error(tmp_pa
 
     # Relative repo path resolves pyramid cleanly (no double subrepo/subrepo).
     import os
+    rel_exe, rel_sha = _make_fake_native_memory_script(
+        tmp_path / "rel_bin",
+        {"ok": True, "results": [{"record_id": "rec-keep", "score": 0.9, "hop_distance": 1}]},
+    )
     old_cwd = Path.cwd()
     try:
         os.chdir(tmp_path)
+        captured_argv: list[str] = []
+        rel_stub = _StubDispatcher(repo, rel_exe, rel_sha)
+        rel_stub.breaker = NativeCircuitBreaker(tmp_path / "rel_breaker.json")
+        orig_build = rel_stub._build_argv_for_domain
+        rel_stub._build_argv_for_domain = lambda e, d, sa: (captured_argv.extend(sa) or orig_build(e, d, sa))  # type: ignore[method-assign]
         rel_res = inject_cone_memory(
             "repo", owned_globs=["alpha/**"], ops_dir=None, record_ledger=False,
-            native_dispatcher=_StubDispatcher(repo, exe, sha),
+            native_dispatcher=rel_stub,
         )
         assert rel_res.effective is True
+        pyr_idx = captured_argv.index("--pyramid") + 1
+        assert Path(captured_argv[pyr_idx]) == (repo / ".ops" / "research" / "prior_art_pyramid.jsonl").resolve()
     finally:
         os.chdir(old_cwd)
 

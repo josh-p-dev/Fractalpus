@@ -456,9 +456,10 @@ def test_pre_pr_zero_red_x_advisory_is_non_blocking(tmp_path: Path) -> None:
         tool_name="run_command",
         tool_input={"CommandLine": 'gh pr create --title "feat: test" --body "ok"'},
     )
-    # 1. Non-git workspace: gh pr create is allowed and legacy [IMPULSE-GATE whisperer is gone (Exorcism E1)
+    # Without Git there is no verifiable PR range. The legacy advisory stays silent.
     resp = guard.handle_payload(payload)
-    assert not _is_denied(resp), f"Clean non-git gh pr create must be non-blocking: {_resp_text(resp)}"
+    assert _is_denied(resp)
+    assert "PR-VERIFY-GATE" in _resp_text(resp) and "git rev-parse" in _resp_text(resp)
     assert "[IMPULSE-GATE" not in _resp_text(resp)
 
     # 2. Real git repo with no dirty diff: gh pr create stays non-blocking
@@ -473,6 +474,10 @@ def test_pre_pr_zero_red_x_advisory_is_non_blocking(tmp_path: Path) -> None:
     app_py.write_text("VALUE = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(ws_root), "add", "app.py"], capture_output=True, check=True)
     subprocess.run(["git", "-C", str(ws_root), "commit", "-m", "init"], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(ws_root), "update-ref", "refs/remotes/origin/main", "HEAD"],
+        capture_output=True, check=True,
+    )
 
     clean_resp = guard.handle_payload(payload)
     assert not _is_denied(clean_resp), f"Clean git gh pr create must be non-blocking: {_resp_text(clean_resp)}"

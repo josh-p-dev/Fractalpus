@@ -32,14 +32,17 @@ import sys
 import types
 from typing import Any
 
+import pytest
+
+from fractalpus.autopilot import heartbeat_supervisor
 from fractalpus.autopilot.heartbeat_supervisor import (
-    ACTIVE_SUBPROCESS_NAMES,
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
     detect_transcript_cancellation,
 )
 from fractalpus.bus import reap_orphans
 from fractalpus.bus.launch import register_launch_commands
+from fractalpus.bus.retire import register_retire_commands
 from fractalpus.bus.send import register_subcommands as register_send_subcommands
 from fractalpus.comms.envelope import CommsEnvelopeV1
 
@@ -128,21 +131,48 @@ def _load_pr_verify_gate() -> tuple[Any, Any]:
 
 
 def _build_real_bus_parser() -> argparse.ArgumentParser:
-    """Construct the real `fractalpus bus` subcommand parser for send & launch-sniper."""
+    """Register all three production commands emitted by the supervisor."""
     parser = argparse.ArgumentParser(prog="fractalpus bus", allow_abbrev=False)
     sub = parser.add_subparsers(dest="subcmd", required=True)
     register_send_subcommands(sub)
     register_launch_commands(sub)
-    p_retire = sub.add_parser("retire", allow_abbrev=False)
-    p_retire.add_argument("--cid", required=True)
-    p_retire.add_argument("--no-recursive", action="store_true")
-    p_retire.add_argument("--archive", action="store_true")
+    register_retire_commands(sub)
     return parser
 
 
 # ---------------------------------------------------------------------------
 # 1. Autopilot reap_orphans safety invariants (P1 #5, #6, #7 + P2 #12)
 # ---------------------------------------------------------------------------
+
+
+def test_cs_pin_protects_old_coordinator_worker_and_workspace_orphan(tmp_path: Path) -> None:
+    shifts = tmp_path / "shifts"
+    for cid, level in (("old", "L0"), ("new", "L0"), ("worker", "L2"), ("control", "L2")):
+        _write_json(shifts / f"{cid}.json", {
+            "conversation_id": cid, "level": level,
+            "launch_utc": _iso_offset(minutes=-5 if cid == "new" else -180),
+        })
+
+    def summary(cid: str) -> dict[str, Any]:
+        return {
+            "id": cid, "workspaceRoot": str(tmp_path),
+            "annotations": {"pinned": cid in {"old", "worker", "untracked"}, "title": "[Sniper] task"},
+            "state": {"runState": "RUN_STATE_RUNNING" if cid == "new" else "RUN_STATE_IDLE"},
+        }
+
+    def call_cs(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "ListConversations":
+            return {"conversations": [summary(cid) for cid in ("old", "new", "worker", "control", "untracked")]}
+        detail = summary(payload["conversationId"])
+        if detail["id"] == "old":
+            detail["annotations"] = {}  # Pin is only present in ListConversations.
+        return {"conversation": detail}
+
+    bus = types.SimpleNamespace(call_cs=call_cs, get_conv_state=lambda cid: "RUNNING" if cid == "new" else "IDLE")
+    result = reap_orphans.sweep_orphans(
+        shifts_dir=str(shifts), repo_root=str(tmp_path), org_bus_mod=bus, dry_run=True,
+    )
+    assert [c["conversation_id"] for c in result["would_reap"]] == ["control"]
 
 
 def test_reap_orphans_shift_rotation_grace_window_protects_children(
@@ -298,8 +328,8 @@ def test_reap_orphans_protects_pinned_l0_missing_live_state_and_same_sweep_grace
         {
             "conversation_id": "child-of-pinned-l0",
             "parent_conversation_id": "l0-older-pinned",
-            "level": "L2",
-            "launch_utc": _iso_offset(minutes=-10),
+            "level": "L1",
+            "launch_utc": _iso_offset(minutes=-20),
         },
     )
     live_pinned = {
@@ -535,6 +565,12 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
     }
 
     def _fake_call_cs(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "GetConversation":
+            cid = payload["conversationId"]
+            return {"conversation": {
+                "id": cid, "annotations": {"pinned": False},
+                "state": {"runState": "RUN_STATE_" + live_states.get(cid, "UNKNOWN")},
+            }}
         if method == "ListConversations":
             return {
                 "conversations": [
@@ -580,6 +616,176 @@ def test_reap_orphans_never_reaps_unknown_run_state_or_cos_or_dirty_worktree(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def stalled_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> types.SimpleNamespace:
+    """A real indexed PCP card and checkout, with only CS and bus dispatch simulated."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from scripts.pcp_engine import mint_shift_card
+
+    now = datetime.now(timezone.utc).timestamp()
+    shifts = tmp_path / "shifts"
+    wt = tmp_path / "checkout"
+    wt.mkdir()
+    _git(wt, "init", "-b", "main")
+    (wt / "task.py").write_text("result = 1\n", encoding="utf-8")
+    _git(wt, "add", "task.py")
+    _git(wt, "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "base")
+    _git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _set_git_index_mtime(wt, now - 500)
+    card, [path] = mint_shift_card(
+        conversation_id="worker", level="L2", role="sniper", workspace_root=wt,
+        ticket_issue=2585, shifts_dir=shifts, strict_index=True,
+    )
+    transcript = tmp_path / "worker.jsonl"
+    transcript.write_text('{"event":"turn","text":"working"}\n', encoding="utf-8")
+    os.utime(transcript, (now - 300, now - 300))
+    card.update(updated_utc=_iso_offset(hours=-3), transcript_path=str(transcript), sniper_files=["task.py"])
+    _write_json(path, card)
+    state = tmp_path / "state.json"
+    _write_json(state, {"lanes": {"worker": {"nudged_at": now - 180}}})
+    lane = types.SimpleNamespace(
+        now=now, wt=wt, state=state, transcript=transcript, live="IDLE", commands=[], archived=[],
+    )
+    parser = _build_real_bus_parser()
+
+    def dispatch(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        parsed = parser.parse_args(cmd[2:])
+        lane.commands.append(parsed.subcmd)
+        if parsed.subcmd == "launch-sniper":
+            lane.launch = parsed
+            if getattr(lane, "on_launch", None):
+                lane.on_launch()
+        if parsed.subcmd == "retire" and lane.commands.count("retire") == 1:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    bus = types.SimpleNamespace(
+        get_conv_state=lambda cid: lane.live,
+        _apply_conversation_pin=lambda cid, **kwargs: lane.archived.append(cid),
+    )
+    lane.sweep = lambda: reap_orphans.sweep_orphans(
+        shifts_dir=str(shifts), repo_root=str(tmp_path), org_bus_mod=bus,
+        include_workspace_sweep=False, dry_run=False,
+    )
+    lane.daemon = HeartbeatSupervisorDaemon(
+        repo_root=tmp_path, shifts_dir=shifts, state_path=state, events_path=tmp_path / "events.jsonl",
+        governor=DynamicResourceGovernor(
+            repo_root=tmp_path, ram_probe=lambda: 32.0, cpu_probe=lambda: 10.0,
+            worktree_probe=lambda: 1, clock=lambda: lane.now,
+        ),
+        use_jev=False, subprocess_runner=dispatch, active_process_checker=lambda wt: False,
+        live_state_checker=lambda cid: lane.live, clock=lambda: lane.now,
+    )
+    return lane
+
+
+def test_recovery_ends_replacement_authorization(stalled_lane: types.SimpleNamespace) -> None:
+    lane = stalled_lane
+    lane.daemon.run_once()
+    assert lane.commands == ["launch-sniper", "retire"]
+    assert Path(lane.launch.repo_root) == lane.wt and lane.launch.standalone_issue == "2585"
+    lane.live = "RUNNING"
+    lane.now += 10
+    lane.daemon.run_once()
+    assert "rescue_dispatched_at" not in json.loads(lane.state.read_text())["lanes"]["worker"]
+    lane.live = "IDLE"
+    os.utime(lane.transcript, (lane.now, lane.now))
+    lane.daemon.run_once()
+    lane.now += 150
+    lane.daemon.run_once()
+    lane.now += 150
+    lane.daemon.run_once()
+    assert lane.commands == ["launch-sniper", "retire", "send", "launch-sniper", "retire"]
+
+
+def test_live_confirmation_and_activity_during_launch(stalled_lane: types.SimpleNamespace) -> None:
+    lane = stalled_lane
+
+    def unavailable(cid: str) -> str:
+        raise ConnectionError(cid)
+
+    lane.daemon.live_state_checker = unavailable
+    lane.daemon.run_once()
+    lane.daemon.live_state_checker = lambda cid: lane.live
+    for lane.live in ("", "UNKNOWN", "STARTING"):
+        lane.daemon.run_once()
+    assert not lane.commands
+    lane.live = "IDLE"
+    lane.on_launch = lambda: os.utime(lane.transcript, (lane.now, lane.now))
+    lane.daemon.run_once()
+    assert lane.commands == ["launch-sniper"]
+    assert "rescue_dispatched_at" not in json.loads(lane.state.read_text())["lanes"]["worker"]
+
+
+def test_running_during_launch_prevents_retire(stalled_lane: types.SimpleNamespace) -> None:
+    lane = stalled_lane
+    lane.on_launch = lambda: setattr(lane, "live", "RUNNING")
+    lane.daemon.run_once()
+    assert lane.commands == ["launch-sniper"]
+    assert not (lane.state.parent / ".ops" / "autopilot" / "reap_audit.jsonl").exists()
+
+
+def test_both_reapers_defer_on_git_errors_and_recheck_after_probe(
+    stalled_lane: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane = stalled_lane
+    original = subprocess.run
+    probes = []
+
+    def intercept(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "git" and probe in cmd:
+            probes.append(probe)
+            if failure == "resumed":
+                lane.live = "RUNNING"
+            elif failure == "transcript":
+                os.utime(lane.transcript, (lane.now, lane.now))
+            elif failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 15)
+            elif failure == "oserror":
+                raise OSError("git unavailable")
+            else:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="invalid HEAD")
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", intercept)
+    for probe, failure in (
+        ("status", "oserror"), ("log", "timeout"), ("log", "exit"),
+        ("status", "transcript"), ("status", "resumed"),
+    ):
+        lane.live = "IDLE"
+        probes.clear()
+        lane.sweep()
+        assert probes and not lane.archived
+        lane.live = "IDLE"
+        os.utime(lane.transcript, (lane.now - 300, lane.now - 300))
+        probes.clear()
+        lane.daemon.run_once()
+        assert probes and not lane.commands
+        if failure == "transcript":
+            # Recovery starts a new stall. Advance through the nudge before probing again.
+            os.utime(lane.transcript, (lane.now - 300, lane.now - 300))
+            lane.daemon.run_once()
+            assert lane.commands == ["send"]
+            lane.commands.clear()
+
+
+@pytest.mark.parametrize("executable", ["blood", "codex", "rustc", "cl", "link", "powershell", "pwsh", "cmd"])
+def test_worktree_process_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str) -> None:
+    workspace = tmp_path / "lane"
+    info = {"name": executable.upper() + ".exe", "cwd": str(tmp_path), "cmdline": [executable]}
+    process = types.SimpleNamespace(info=info)
+    monkeypatch.setattr(
+        heartbeat_supervisor, "psutil", types.SimpleNamespace(process_iter=lambda attrs: [process])
+    )
+    assert not heartbeat_supervisor._has_active_worktree_subprocess(workspace)
+    info["cwd"] = str(workspace / "src")
+    assert heartbeat_supervisor._has_active_worktree_subprocess(workspace)
+    info["cwd"] = str(tmp_path)
+    info["cmdline"].append(str(workspace / "src"))
+    assert heartbeat_supervisor._has_active_worktree_subprocess(workspace)
+
+
 def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
     tmp_path: Path,
 ) -> None:
@@ -616,6 +822,13 @@ def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
     sig_hist = detect_transcript_cancellation(hist_transcript)
     assert sig_hist["canceled"] is False
     assert sig_hist["terminal_planner_canceled"] is False
+
+    hist_transcript.write_text(
+        json.dumps({"event": "turn", "role": "assistant", "text": "Investigating PLANNER_RESPONSE: CANCELED"}),
+        encoding="utf-8",
+    )
+    os.utime(hist_transcript, (now[0] - 300, now[0] - 300))
+    assert not detect_transcript_cancellation(hist_transcript)["terminal_planner_canceled"]
 
     # Terminal PLANNER_RESPONSE: CANCELED transcript
     term_transcript = tmp_path / "term_canceled.jsonl"
@@ -742,7 +955,8 @@ def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
             if "lane-retire-timeout-recover" in parsed.title:
                 rescue_attempts["lane-retire-timeout-recover"] += 1
         elif parsed.subcmd == "retire":
-            if parsed.cid == "lane-retire-timeout-recover":
+            assert parsed.archive and not parsed.recursive
+            if parsed.conversation_id == "lane-retire-timeout-recover":
                 retire_attempts["lane-retire-timeout-recover"] += 1
                 if retire_attempts["lane-retire-timeout-recover"] == 1:
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
@@ -781,10 +995,6 @@ def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
         live_state_checker=lambda cid: live_map.get(cid, "IDLE"),
         parent_push_dispatcher=lambda pcid, payload: parent_pushes.append((pcid, payload)),
         clock=lambda: now[0],
-    )
-
-    assert {"blood", "codex", "rustc", "cl", "link", "powershell", "pwsh", "cmd"}.issubset(
-        ACTIVE_SUBPROCESS_NAMES
     )
 
     # --- TICK 1 ---
@@ -866,6 +1076,47 @@ def test_heartbeat_supervisor_real_parsers_cancellation_and_two_tick_recovery(
 # ---------------------------------------------------------------------------
 # 3. hooks/guards/pr_verify_gate.py cross-worktree & explicit --head (P1 #8, #9)
 # ---------------------------------------------------------------------------
+
+
+def test_pr_gate_requires_verified_diff_and_readable_commit_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, gate = _load_pr_verify_gate()
+    _, wt = _init_temp_git_repo_with_worktree(tmp_path)
+    source = wt / "feature.blood"
+    source.write_text("fn ok() -> i32 { 1 }\n", encoding="utf-8")
+    _git(wt, "add", source.name)
+    _git(wt, "commit", "-m", "add clean Blood")
+    head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    missing = gate.evaluate_pr_verification_gate(wt, head_ref=head)
+    assert missing["blocked"] and "gate_script_missing" in str(missing["block_reasons"])
+    scanner = wt / "scripts" / "blood_pre_pr_gate.py"
+    scanner.parent.mkdir()
+    scanner.write_bytes((Path(__file__).resolve().parents[1] / "scripts" / scanner.name).read_bytes())
+    clean = gate.evaluate_pr_verification_gate(wt, head_ref=head)
+    assert not clean["blocked"]
+    assert clean["checks"]["blood_pre_pr_gate"]["scanned_files"] == [source.name]
+
+    original_run = subprocess.run
+    for failure in ("rev-parse", "diff", "show"):
+        def fail_git(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            if failure in cmd and cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="object unavailable")
+            return original_run(cmd, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", fail_git)
+            failed = gate.evaluate_pr_verification_gate(wt, head_ref=head)
+        assert failed["blocked"] and f"git {failure}" in str(failed["block_reasons"])
+        if failure == "show":
+            assert failed["checks"]["blood_pre_pr_gate"]["scanned_files"] == []
+
+    _git(wt, "rm", source.name)
+    _git(wt, "commit", "-m", "delete Blood source")
+    deleted = gate.evaluate_pr_verification_gate(wt, base_ref=head, head_ref="HEAD")
+    assert not deleted["blocked"]
+    assert source.name not in deleted["checks"]["blood_pre_pr_gate"].get("scanned_files", [])
 
 
 def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
@@ -986,7 +1237,7 @@ def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
         )
     )
     assert deny_unlinked is not None
-    assert "PR-VERIFY-GATE" in json.dumps(deny_unlinked)
+    assert "immutable_rails[NC-RAIL-01] target=fractalpus/rsi/immutable_rails.py" in json.dumps(deny_unlinked)
 
     # 6. P1 #9: Unresolvable `--head` MUST FAIL CLOSED (never fall back to clean checkout HEAD!)
     deny_missing_head = pr_gate_mod.check_pr_verify_gate(
@@ -997,6 +1248,21 @@ def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
     )
     assert deny_missing_head is not None
     assert "feat/does-not-exist-999" in json.dumps(deny_missing_head)
+
+    for flags, unresolved in (
+        ('--title "verify --head feat/wt-pr-gate here" --head missing', "missing"),
+        ("--body 'try -H feat/wt-pr-gate' -H missing", "missing"),
+        ('--title "verify --base main here" --base=absent', "absent"),
+        ("--body 'use -B main' -B absent", "absent"),
+        ("--head other:feat/wt-pr-gate", "other"),
+    ):
+        denial = pr_gate_mod.check_pr_verify_gate(_make_ctx("gh pr create " + flags, wt))
+        assert denial is not None and unresolved in json.dumps(denial), flags
+
+    _git(primary, "remote", "set-url", "origin", "git@github.com:team/repo.git")
+    for owner, allowed in (("TEAM", True), ("other", False)):
+        result = pr_gate_mod.check_pr_verify_gate(_make_ctx(f"gh pr create -H {owner}:feat/wt-pr-gate", wt))
+        assert (result is None) == allowed, result
 
     # 7. Automatic Blood adversarial gate enforcement via `pr_verify_gate`!
     repo_root = Path(__file__).resolve().parent.parent
@@ -1009,6 +1275,7 @@ def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
     _git(wt, "add", "crates/core_logic/src/bad.blood")
     _git(wt, "commit", "-m", "add unsafe blood outside ffi")
 
+    bad_blood.write_text("fn safe() -> i32 { 1 }\n", encoding="utf-8")
     deny_blood = pr_gate_mod.check_pr_verify_gate(
         _make_ctx('gh pr create --head feat/wt-pr-gate --title "blood" --body "b"', primary)
     )
@@ -1019,6 +1286,26 @@ def test_pr_verify_gate_resolves_cross_worktree_head_and_enforces_explicit_head(
 # ---------------------------------------------------------------------------
 # 4. scripts/blood_pre_pr_gate.py (P1 #10, #11 + P2 #13, #14, #15)
 # ---------------------------------------------------------------------------
+
+
+def test_native_blood_tests_and_lint_flag_conflict(tmp_path: Path) -> None:
+    from scripts import blood_pre_pr_gate as gate
+
+    native = tmp_path / "feature_tests.blood"
+    native.write_text(
+        'test "empty" {}\n'
+        'test "trivial" { assert true }\n'
+        'test "paren" { assert(true); }\n'
+        'test "comment" { /* assert value.ok */ }\n'
+        'test "nested" { if ready { assert state.ok } }\n'
+        'test "match" { match value { Ok(_) => assert true, Err(_) => assert false } }\n',
+        encoding="utf-8",
+    )
+    report = gate.run_blood_pre_pr_gate(tmp_path, files=[native.name], run_blood_lint=False)
+    assert {f["line"] for f in report["findings"] if f["rule_id"] == "tdd_theater"} == {1, 2, 3, 4}
+    with pytest.raises(SystemExit) as conflict:
+        gate.main(["--repo-root", str(tmp_path), "--require-blood-lint", "--no-blood-lint"])
+    assert conflict.value.code == 2
 
 
 def test_blood_pre_pr_gate_individual_findings_fail_closed_and_db_isolation(

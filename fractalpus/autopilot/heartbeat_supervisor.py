@@ -27,6 +27,11 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     psutil = None
 
+from fractalpus.bus.reap_orphans import (
+    _worktree_has_recent_unpushed_work,
+    card_issue,
+    card_worktree,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
@@ -119,7 +124,7 @@ def _is_unknown_run_state(card: dict[str, Any]) -> bool:
 
 
 def _query_live_conv_state(cid: str) -> str:
-    """Query live ConversationService runState for `cid` (fail-open to '' if CS unavailable)."""
+    """Return an unconfirmed state if ConversationService is unavailable."""
     try:
         from fractalpus.bus import resolve_org_bus
 
@@ -127,7 +132,7 @@ def _query_live_conv_state(cid: str) -> str:
         get_state = getattr(ob, "get_conv_state", None)
         if callable(get_state):
             raw = str(get_state(cid) or "").strip().upper()
-            return raw.replace("RUN_STATE_", "")
+            return raw
     except Exception:
         pass
     return ""
@@ -158,61 +163,17 @@ def _is_parent_in_rotation_grace(
 _CONFIRMED_NON_RUNNING_STATES: frozenset[str] = frozenset({"IDLE", "ERROR", "ARCHIVED"})
 
 
+def _reset_stall(lane_state: dict[str, Any]) -> None:
+    """A replacement authorizes retirement only for one continuous stall."""
+    for key in ("nudged_at", "rescue_dispatched_at", "rescued_at", "retired_at"):
+        lane_state.pop(key, None)
+
+
 def _worktree_has_recent_edits(worktree_path: str | Path | None, *, now: float, grace_sec: float = 3600.0) -> bool:
-    """Return True if a bound worktree has dirty edits or unpushed commits newer than grace_sec."""
-    if not worktree_path:
-        return False
-    wt = Path(str(worktree_path))
-    if not wt.is_dir() or not (wt / ".git").exists():
-        return False
-    try:
-        st_proc = subprocess.run(
-            ["git", "-C", str(wt), "status", "--porcelain"],
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if st_proc.returncode == 0 and st_proc.stdout.strip():
-            newest: float | None = None
-            for line in st_proc.stdout.splitlines():
-                if len(line) < 4:
-                    continue
-                rel = line[3:].strip()
-                if " -> " in rel:
-                    rel = rel.split(" -> ", 1)[1].strip()
-                rel = rel.strip('"')
-                try:
-                    mt = (wt / rel).stat().st_mtime
-                    if newest is None or mt > newest:
-                        newest = mt
-                except OSError:
-                    continue
-            if newest is None or (now - newest) < grace_sec:
-                return True
-    except subprocess.TimeoutExpired:
-        return True
-    except Exception:
-        pass
-    try:
-        log_proc = subprocess.run(
-            ["git", "-C", str(wt), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"],
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if log_proc.returncode == 0 and log_proc.stdout.strip():
-            commit_ts = float(log_proc.stdout.strip().splitlines()[0])
-            if (now - commit_ts) < grace_sec:
-                return True
-    except subprocess.TimeoutExpired:
-        return True
-    except Exception:
-        pass
-    return False
+    """Protect recent edits and inconclusive Git probes identically in both reapers."""
+    return _worktree_has_recent_unpushed_work(
+        {"worktree": worktree_path}, now_ts=now, recent_minutes=grace_sec / 60
+    )
 
 
 _DONE_TS_FIELDS: tuple[str, ...] = (
@@ -279,7 +240,7 @@ def _latest_done_sentinel_ts(card: dict[str, Any]) -> float:
     paths = []
     if card.get("done_sentinel"):
         paths.append(Path(str(card["done_sentinel"])))
-    for directory in (card.get("output_dir"), card.get("worktree"), card.get("worktree_path")):
+    for directory in (card.get("output_dir"), card_worktree(card)):
         if directory:
             paths.append(Path(str(directory)) / "DONE.json")
     best = 0.0
@@ -434,36 +395,48 @@ def detect_transcript_cancellation(
     if not non_empty_lines:
         return result
 
-    def _is_idle_line(line: str) -> bool:
-        if "RUN_STATE_IDLE" in line:
-            return True
-        if line.startswith("{"):
-            try:
-                obj = json.loads(line)
-            except Exception:
-                return False
-            if isinstance(obj, dict):
-                for key in ("run_state", "status"):
-                    val = obj.get(key)
-                    if isinstance(val, str) and val.strip().upper() in IDLE_STATE_VALUES:
-                        return True
-        return False
-
     saw_trailing_idle = False
     for line in reversed(non_empty_lines):
-        if "PLANNER_RESPONSE: CANCELED" in line:
-            result["canceled"] = True
-            result["terminal_planner_canceled"] = True
-            result["reason"] = "planner_response_canceled"
-            result["marker"] = "PLANNER_RESPONSE: CANCELED"
+        if line in IDLE_STATE_VALUES:
+            saw_trailing_idle = True
+            continue
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            break
+        if not isinstance(frame, dict):
+            break
+        # A turn quoting an error (even one also tagged IDLE) supersedes it.
+        event = str(frame.get("event") or frame.get("type") or "").strip().upper()
+        role = str(frame.get("role") or "").strip().upper()
+        if event in {"TURN", "USER", "ASSISTANT"} or role in {"USER", "ASSISTANT"}:
+            break
+        status = str(frame.get("status") or "").strip().upper()
+        if event == "PLANNER_RESPONSE" and status in {"CANCELED", "CANCELLED"}:
+            result.update(
+                canceled=True,
+                terminal_planner_canceled=True,
+                reason="planner_response_canceled",
+                marker="PLANNER_RESPONSE: CANCELED",
+            )
             return result
-        if "Step was canceled" in line:
-            result["canceled"] = True
-            result["terminal_planner_canceled"] = False
-            result["reason"] = "step_was_canceled"
-            result["marker"] = "Step was canceled"
-            return result
-        if _is_idle_line(line):
+        if event in {"ERR", "ERROR", "CANCELED", "CANCELLED"}:
+            messages = [
+                str(frame.get(key) or "").strip()
+                for key in ("detail", "msg", "message", "text", "error")
+            ]
+            for marker, reason in CANCELLATION_MARKERS:
+                if any(msg == marker or msg.startswith(marker + " by ") for msg in messages):
+                    result.update(
+                        canceled=True,
+                        terminal_planner_canceled=reason == "planner_response_canceled",
+                        reason=reason,
+                        marker=marker,
+                    )
+                    return result
+            break
+        run_state = str(frame.get("run_state") or frame.get("runState") or status).strip().upper()
+        if run_state in IDLE_STATE_VALUES and event in {"", "STATE", "STATUS", "RUN_STATE"}:
             saw_trailing_idle = True
             continue
         # Any normal turn/tool/output line supersedes earlier cancellation markers.
@@ -828,6 +801,61 @@ class HeartbeatSupervisorDaemon:
                 (lambda _cid: "") if custom_runner else _query_live_conv_state
             )
 
+    def _live_state(self, cid: str) -> str:
+        try:
+            raw = self.live_state_checker(cid) if self.live_state_checker else None
+            return str(raw or "").strip().upper().removeprefix("RUN_STATE_")
+        except Exception:
+            return ""
+
+    def _recheck_stall(
+        self,
+        card: dict[str, Any],
+        age: float,
+        lane_state: dict[str, Any],
+        *,
+        require_cancellation: bool = False,
+    ) -> tuple[str, str]:
+        """Re-read both CS and local evidence after slow Git/launch operations."""
+        cid = card["cid"]
+        live = self._live_state(cid)
+        if live == "RUNNING":
+            _reset_stall(lane_state)
+            return "skip_live_running", live
+        path = Path(card["_card_path"])
+        current = _read_json(path, None)
+        if not isinstance(current, dict):
+            return "skip_unknown_run_state", live
+        try:
+            current_age, _ = self._transcript_silence_age(cid, path, current)
+        except OSError:
+            return "skip_unknown_run_state", live
+        worktree = card_worktree(current)
+        if (
+            current_age < age
+            or (current.get("cid") or current.get("conversation_id")) != cid
+            or (
+                current.get("run_state") != card.get("run_state")
+                and str(current.get("run_state")).upper() in {"RUNNING", "RUN_STATE_RUNNING"}
+            )
+            or self._is_entry_completed_or_inactive(current)
+            or _is_standing_by_or_cos(current)
+            or worktree != card_worktree(card)
+            or card_issue(current) != card_issue(card)
+            or (self.active_process_checker and self.active_process_checker(worktree))
+            or (
+                require_cancellation
+                and not detect_transcript_cancellation(
+                    self._resolve_transcript_path(cid, current)
+                )["terminal_planner_canceled"]
+            )
+        ):
+            _reset_stall(lane_state)
+            return "skip_fresh_activity", live
+        if live not in _CONFIRMED_NON_RUNNING_STATES or _is_unknown_run_state(current):
+            return "skip_unknown_run_state", live
+        return "", live
+
     def _collect_rescue_sniper_files(
         self,
         card: dict[str, Any],
@@ -846,14 +874,15 @@ class HeartbeatSupervisorDaemon:
             if wt.is_dir() and (wt / ".git").exists():
                 try:
                     proc = subprocess.run(
-                        ["git", "-C", str(wt), "status", "--porcelain", "-z"],
+                        ["git", "-C", str(wt), "--no-optional-locks", "status", "--porcelain", "-z"],
                         **windows_silent_subprocess_kwargs(),
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
                     )
-                    if proc.returncode == 0 and proc.stdout:
+                    proc.check_returncode()
+                    if proc.stdout:
                         entries = proc.stdout.split("\0")
                         idx = 0
                         while idx < len(entries):
@@ -869,8 +898,8 @@ class HeartbeatSupervisorDaemon:
                                     idx += 1
                             if rel:
                                 candidates.append(rel)
-                except Exception:
-                    pass
+                except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                    raise OSError("Could not inspect rescue worktree") from exc
 
         cleaned: list[str] = []
         seen: set[str] = set()
@@ -1062,7 +1091,7 @@ class HeartbeatSupervisorDaemon:
             pass
 
         # 3. Worktree .git/index (handles both normal .git/ dir and linked worktree .git file)
-        raw_wt = (card or {}).get("worktree") or (card or {}).get("worktree_path")
+        raw_wt = card_worktree(card or {})
         if raw_wt:
             wt = Path(str(raw_wt))
             git_entry = wt / ".git"
@@ -1094,9 +1123,12 @@ class HeartbeatSupervisorDaemon:
         now = self.clock()
         aux_mtime = self._latest_auxiliary_activity_mtime(cid, card)
         transcript_path = self._resolve_transcript_path(cid, card)
-        if transcript_path is not None:
-            latest = max(transcript_path.stat().st_mtime, aux_mtime)
-            return max(0.0, now - latest), str(transcript_path)
+        # Fresh activity on any channel supersedes a stale transcript.
+        card_activity = _parse_ts_epoch((card or {}).get("last_activity_epoch"))
+        latest = max(aux_mtime, card_activity or 0.0)
+        if transcript_path:
+            latest = max(latest, transcript_path.stat().st_mtime)
+        source = str(transcript_path or card_path)
         if card is not None:
             raw_silence = card.get("silence_age_sec")
             if (
@@ -1105,13 +1137,11 @@ class HeartbeatSupervisorDaemon:
                 and isinstance(raw_silence, (int, float))
             ):
                 base_age = max(0.0, float(raw_silence))
-                if aux_mtime > 0.0:
-                    return min(base_age, max(0.0, now - aux_mtime)), str(card_path)
-                return base_age, str(card_path)
-            ep = _parse_ts_epoch(card.get("last_activity_epoch"))
-            if ep is not None:
-                latest = max(ep, aux_mtime)
-                return max(0.0, now - latest), str(card_path)
+                if latest > 0.0:
+                    return min(base_age, max(0.0, now - latest)), source
+                return base_age, source
+        if transcript_path or card_activity:
+            return max(0.0, now - latest), source
         if card_path.is_file():
             latest = max(card_path.stat().st_mtime, aux_mtime)
             return max(0.0, now - latest), str(card_path)
@@ -1559,7 +1589,7 @@ class HeartbeatSupervisorDaemon:
                 children_by_parent.setdefault(parent_cid, [])
                 if cid not in children_by_parent[parent_cid]:
                     children_by_parent[parent_cid].append(cid)
-            worktree = card.get("worktree") or card.get("worktree_path")
+            worktree = card_worktree(card)
             transcript_path = self._resolve_transcript_path(cid, card)
             age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]), card)
             signal = _inspect_lane_transcript(card, transcript_path)
@@ -1628,7 +1658,7 @@ class HeartbeatSupervisorDaemon:
                         manifest_queue.append(merged_child)
                     continue
 
-                c_worktree = merged_child.get("worktree") or merged_child.get("worktree_path")
+                c_worktree = card_worktree(merged_child)
                 c_transcript = self._resolve_transcript_path(c_cid, merged_child)
                 c_age, c_source = self._transcript_silence_age(
                     c_cid,
@@ -1703,7 +1733,7 @@ class HeartbeatSupervisorDaemon:
             cid = card["cid"]
             meta = card_meta[cid]
             worktree = meta["worktree"]
-            issue = card.get("issue") or card.get("github_issue")
+            issue = card_issue(card)
             age = meta["age"]
             source_path = meta["source_path"]
             active_descendants, latest_child_done_ts = _inspect_descendants(cid, card)
@@ -1715,22 +1745,21 @@ class HeartbeatSupervisorDaemon:
                 else parent_last_activity
             )
             effective_silence = max(0.0, now - effective_last_activity)
+            lane_state = lanes.setdefault(cid, {})
+            dispatched_at = _parse_ts_epoch(lane_state.get("rescue_dispatched_at"))
+            if dispatched_at is not None and effective_last_activity > dispatched_at:
+                _reset_stall(lane_state)
             watch_age = effective_silence if latest_child_done_ts > 0.0 else age
             if self.max_watch_age_sec > 0 and watch_age > self.max_watch_age_sec:
                 skipped_stale_history += 1
                 continue
             signal = meta["signal"]
-            lane_state = lanes.setdefault(cid, {})
-
             if age < self.nudge_sec:
-                # Lane is healthy/active; clear prior nudge state if it resumed.
-                if lane_state.get("nudged_at"):
-                    lane_state.pop("nudged_at", None)
+                _reset_stall(lane_state)
                 continue
 
             if _is_standing_by_or_cos(card):
-                if lane_state.get("nudged_at"):
-                    lane_state.pop("nudged_at", None)
+                _reset_stall(lane_state)
                 standing_by_protected += 1
                 event = {
                     "action": "skip_standing_by",
@@ -1746,8 +1775,7 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             if active_descendants:
-                if lane_state.get("nudged_at"):
-                    lane_state.pop("nudged_at", None)
+                _reset_stall(lane_state)
                 waiting_parents_protected += 1
                 event = {
                     "action": "skip_waiting_on_active_child",
@@ -1763,8 +1791,7 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             if latest_child_done_ts > 0.0 and effective_silence < self.nudge_sec:
-                if lane_state.get("nudged_at"):
-                    lane_state.pop("nudged_at", None)
+                _reset_stall(lane_state)
                 post_child_done_grace_protected += 1
                 waiting_parents_protected += 1
                 event = {
@@ -1780,6 +1807,7 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             if _has_active_proc(cid):
+                _reset_stall(lane_state)
                 event = {
                     "action": "skip_active_subprocess",
                     "cid": cid,
@@ -1793,20 +1821,9 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             # Fail-safe: Check live ConversationService runState BEFORE any nudge OR reap!
-            live_state = ""
-            if callable(self.live_state_checker):
-                try:
-                    live_state = (
-                        str(self.live_state_checker(cid) or "")
-                        .strip()
-                        .upper()
-                        .replace("RUN_STATE_", "")
-                    )
-                except Exception:
-                    live_state = ""
+            live_state = self._live_state(cid)
             if live_state == "RUNNING":
-                if lane_state.get("nudged_at"):
-                    lane_state.pop("nudged_at", None)
+                _reset_stall(lane_state)
                 event = {
                     "action": "skip_live_running",
                     "cid": cid,
@@ -1822,6 +1839,11 @@ class HeartbeatSupervisorDaemon:
                 live_state == "UNKNOWN"
                 or live_state.startswith("ERR(")
                 or _is_unknown_run_state(card)
+                or (
+                    (worktree or lane_state.get("rescue_dispatched_at"))
+                    and lane_state.get("nudged_at")
+                    and live_state not in _CONFIRMED_NON_RUNNING_STATES
+                )
             ):
                 event = {
                     "action": "skip_unknown_run_state",
@@ -1990,13 +2012,25 @@ class HeartbeatSupervisorDaemon:
                         rescue_rc = 0
                         rescue_skipped = True
                     elif worktree:
-                        rescue_cmd, _brief_path = self._build_rescue_sniper_cmd(
-                            cid=cid,
-                            card=card,
-                            worktree=worktree,
-                            issue=issue,
-                            age=age,
-                        )
+                        try:
+                            rescue_cmd, _brief_path = self._build_rescue_sniper_cmd(
+                                cid=cid,
+                                card=card,
+                                worktree=worktree,
+                                issue=issue,
+                                age=age,
+                            )
+                        except OSError as exc:
+                            event = {"action": "defer_rescue", "cid": cid, "reason": str(exc)}
+                            self._emit(event)
+                            actions.append(event)
+                            continue
+                        skip, live_state = self._recheck_stall(card, age, lane_state)
+                        if skip:
+                            event = {"action": skip, "cid": cid, "live_run_state": live_state}
+                            self._emit(event)
+                            actions.append(event)
+                            continue
                         try:
                             rescue_rc = self.subprocess_runner(rescue_cmd).returncode
                         except subprocess.TimeoutExpired:
@@ -2023,6 +2057,20 @@ class HeartbeatSupervisorDaemon:
                         not rescue_skipped and rescue_rc == 0
                     )
                     if rescue_succeeded or confirmed_canceled_dead:
+                        skip, live_state = self._recheck_stall(
+                            card, age, lane_state, require_cancellation=not rescue_succeeded
+                        )
+                        if skip:
+                            event = {
+                                "action": skip,
+                                "cid": cid,
+                                "live_run_state": live_state,
+                                "rescue_returncode": rescue_rc,
+                                "retire_skipped": True,
+                            }
+                            self._emit(event)
+                            actions.append(event)
+                            continue
                         try:
                             retire_rc = self.subprocess_runner(retire_cmd).returncode
                         except subprocess.TimeoutExpired:

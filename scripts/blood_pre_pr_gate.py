@@ -89,14 +89,18 @@ _TAUTOLOGY_RE = re.compile(
     r"|assert_eq!?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\1\s*\))"
 )
 _TEST_FN_DECL_RE = re.compile(
-    r"^\s*(?:@test\b|(?:#\[test\])|(?:pub\s+)?fn\s+(test_[A-Za-z0-9_]*)\s*\()"
+    r'(?:^|(?<=\}))[ \t]*(?:(?P<native>test\s+"(?:\\.|[^"\\])*"\s*(?=\{))'
+    r'|@test\b|#\[test\]|(?:pub\s+)?fn\s+test_\w*\s*\()',
+    re.MULTILINE,
 )
 _ASSERT_CALL_RE = re.compile(
-    r"\b(?:assert(?:_[A-Za-z0-9_]+)?|expect(?:_[A-Za-z0-9_]+)?|fail|panic)\s*!?\s*\("
+    r"\b(?:assert(?:_\w+)?|expect(?:_\w+)?|check_\w+|fail|panic)\s*!?\s*\("
+    r"|\bassert\s+(?=[^\s;}])"
 )
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_TRIVIAL_ASSERTS_RE = re.compile(r"\s*(?:assert(?:\s+true|\s*\(\s*true\s*\))\s*(?:;\s*)?)+")
+_COMMENT_OR_STRING_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.DOTALL
+)
 
 # 5. Windows backslash / relative traversal gap in path helpers
 _PATH_HELPER_FN_RE = re.compile(
@@ -148,19 +152,17 @@ def _is_comment_line(line: str) -> bool:
     return s.startswith("//") or s.startswith("/*") or s.startswith("*")
 
 
-def _strip_comments_preserve_lines(text: str) -> str:
-    """Replace `/* ... */` and `// ...` comments with spaces while preserving newlines."""
-    no_block = _BLOCK_COMMENT_RE.sub(
-        lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)),
-        text,
-    )
-    return _LINE_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), no_block)
+def _strip_comments_preserve_lines(text: str, *, mask_strings: bool = False) -> str:
+    """Lex strings and comments together so URLs cannot hide subsequent assertions."""
+    def replace(match: re.Match[str]) -> str:
+        token = match.group()
+        if token.startswith("/"):
+            return re.sub(r"[^\n]", " ", token)
+        if mask_strings:
+            return token[0] + "\n" * token.count("\n") + token[-1]
+        return token
 
-
-def _strip_comments_and_strings(text: str) -> str:
-    """Strip comments and string literals so comments/strings cannot fake assertion calls."""
-    no_comments = _strip_comments_preserve_lines(text)
-    return _STRING_LITERAL_RE.sub('""', no_comments)
+    return _COMMENT_OR_STRING_RE.sub(replace, text)
 
 
 def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
@@ -174,6 +176,12 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
     is_ffi = _is_quarantined_ffi(rel_path)
     is_dispatch = _is_dispatch_file(rel_path)
     is_test = _is_test_file(rel_path)
+    test_code = (
+        _strip_comments_preserve_lines(content, mask_strings=True)
+        if is_test or ext == ".blood"
+        else ""
+    )
+    test_lines = test_code.splitlines()
 
     def _add(finding: GateFinding) -> None:
         key = (finding.rule_id, finding.file, finding.line)
@@ -233,7 +241,7 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
 
         # 4a. Tautological assertions in test files
-        if is_test and _TAUTOLOGY_RE.search(code_line):
+        if is_test and _TAUTOLOGY_RE.search(test_lines[idx - 1]):
             _add(
                 GateFinding(
                     rule_id="tdd_theater",
@@ -266,48 +274,37 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
             )
 
-    # 4b. Empty test functions (no real assertion calls inside test body)
-    if is_test:
-        i = 0
-        while i < len(lines):
-            m = _TEST_FN_DECL_RE.match(lines[i])
-            if m:
-                decl_line = i + 1
-                # If decorator (@test / #[test]), advance to the fn line
-                if lines[i].strip().startswith(("@test", "#[test]")):
-                    i += 1
-                    if i >= len(lines):
-                        break
-                # Collect body until matching closing brace
-                brace_depth = 0
-                saw_open = False
-                body_lines: list[str] = []
-                j = i
-                while j < len(lines):
-                    cur = lines[j]
-                    body_lines.append(cur)
-                    cur_code = _strip_comments_and_strings(cur)
-                    brace_depth += cur_code.count("{") - cur_code.count("}")
-                    if "{" in cur_code:
-                        saw_open = True
-                    if saw_open and brace_depth <= 0:
-                        break
-                    j += 1
-                body_code = _strip_comments_and_strings("\n".join(body_lines))
-                if saw_open and not _ASSERT_CALL_RE.search(body_code):
-                    _add(
-                        GateFinding(
-                            rule_id="tdd_theater",
-                            severity="error",
-                            file=rel_path,
-                            line=decl_line,
-                            message="Test function contains no assertions (empty TDD_THEATER test)",
-                            remediation="Add meaningful behavioral assertions and boundary/error checks.",
-                        )
-                    )
-                i = max(i + 1, j + 1)
-                continue
-            i += 1
+    # 4b. Native Blood tests may also be inline in production modules. Match
+    # each body separately, ignoring braces in strings and nested blocks.
+    end = 0
+    for decl in _TEST_FN_DECL_RE.finditer(test_code):
+        if decl.start() < end or not (is_test or decl["native"]):
+            continue
+        opening = test_code.find("{", decl.end())
+        if opening == -1:
+            break
+        depth = 1
+        end = opening + 1
+        while depth and end < len(test_code):
+            if test_code[end] == "{":
+                depth += 1
+            elif test_code[end] == "}":
+                depth -= 1
+            end += 1
+        body = test_code[opening + 1 : end - 1]
+        # A successful match arm can legitimately say "assert true" when
+        # another arm fails. It is theater when it constitutes the whole test.
+        if not _ASSERT_CALL_RE.search(body) or _TRIVIAL_ASSERTS_RE.fullmatch(body):
+            _add(
+                GateFinding(
+                    rule_id="tdd_theater",
+                    severity="error",
+                    file=rel_path,
+                    line=test_code.count("\n", 0, decl.start()) + 1,
+                    message="Test contains no meaningful assertions (TDD_THEATER)",
+                    remediation="Add meaningful behavioral assertions and boundary/error checks.",
+                )
+            )
 
     # 5. Windows backslash / relative traversal gap in path helper functions
     if not is_test:
@@ -656,12 +653,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Isolated Blood database path for `blood lint --db <path>` (defaults to temp isolated DB)",
     )
-    parser.add_argument(
+    lint_flags = parser.add_mutually_exclusive_group()
+    lint_flags.add_argument(
         "--no-blood-lint",
         action="store_true",
         help="Skip optional `blood lint` subprocess check",
     )
-    parser.add_argument(
+    lint_flags.add_argument(
         "--require-blood-lint",
         action="store_true",
         help="Fail closed if the `blood` binary is not on PATH",

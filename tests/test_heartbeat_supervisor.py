@@ -8,6 +8,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
+
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
@@ -99,6 +104,7 @@ def _make_daemon(
         governor=gov,
         subprocess_runner=fake_runner,
         active_process_checker=fake_proc_check,
+        live_state_checker=lambda _cid: "IDLE",
         parent_push_dispatcher=(
             (lambda pcid, payload: parent_pushes.append((pcid, payload)))
             if parent_pushes is not None
@@ -272,7 +278,8 @@ def test_genuinely_stalled_leaf_is_nudged_then_rescued_retired_and_escalated(tmp
     clock_now = [1_700_001_000.0]
     shifts_dir = tmp_path / "shifts"
     brain_dir = tmp_path / "brain"
-    wt = tmp_path / "wt" / "stalled-leaf"
+    _, wt = _init_temp_git_repo_with_worktree(tmp_path / "wt")
+    _set_git_index_mtime(wt, clock_now[0] - 140)
 
     _write_card_and_transcript(
         shifts_dir,

@@ -400,7 +400,7 @@ def test_transcript_cancellation_and_parent_push_escalation(tmp_path: Path) -> N
     t1 = shifts_dir / "cid-child-planner" / "transcript.jsonl"
     t1.parent.mkdir(parents=True, exist_ok=True)
     t1.write_text(
-        json.dumps({"event": "turn", "text": "PLANNER_RESPONSE: CANCELED"}) + "\n",
+        json.dumps({"event": "error", "text": "PLANNER_RESPONSE: CANCELED"}) + "\n",
         encoding="utf-8",
     )
     assert detect_transcript_cancellation(t1)["reason"] == "planner_response_canceled"
@@ -547,7 +547,7 @@ def test_heartbeat_comms_v2_router_hook_and_fallback(tmp_path: Path, monkeypatch
         transcript = shifts_dir / "cid-child-1" / "transcript.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.write_text(
-            json.dumps({"event": "turn", "text": "PLANNER_RESPONSE: CANCELED"}) + "\n",
+            json.dumps({"event": "error", "text": "PLANNER_RESPONSE: CANCELED"}) + "\n",
             encoding="utf-8",
         )
         old_ts = 1000.0

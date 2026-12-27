@@ -16,11 +16,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
-import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import GuardContext, register_guard
 from ._responses import _deny_response
@@ -31,12 +33,15 @@ _SHELL_CD_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _SHELL_POPD_CMD_RE = re.compile(r"^\s*(?:popd|Pop-Location)\s*$", re.IGNORECASE)
-_GH_PR_HEAD_RE = re.compile(
-    r"""(?:^|\s)(?:--head|-H)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
-)
-_GH_PR_BASE_RE = re.compile(
-    r"""(?:^|\s)(?:--base|-B)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))""",
-)
+_PR_VALUE_OPTIONS = {
+    "--assignee", "-a", "--body", "-b", "--body-file", "-F", "--label", "-l",
+    "--milestone", "-m", "--project", "-p", "--recover", "--reviewer", "-r",
+    "--template", "-T", "--title", "-t",
+}
+_PR_TARGET_OPTIONS = {
+    "--head": "--head", "-H": "--head", "--base": "--base", "-B": "--base",
+    "--repo": "--repo", "-R": "--repo",
+}
 _BLOOD_GATE_EXTENSIONS: frozenset[str] = frozenset({".blood", ".c", ".h"})
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
@@ -109,60 +114,66 @@ def _is_gate_enabled(
     return True
 
 
-def _resolve_git_ref(repo_root: Path, ref_name: str) -> str | None:
-    """Resolve a branch or ref name to a valid commit ref inside `repo_root`."""
-    clean = ref_name.strip()
-    if ":" in clean:
-        clean = clean.rsplit(":", 1)[-1].strip()
-    if not clean or clean.startswith("-"):
+class _GitError(RuntimeError):
+    """A required Git probe failed. Never interpret this as an empty diff."""
+
+
+def _git(repo_root: Path, *args: str, allow_missing: bool = False) -> str:
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+            startupinfo=startupinfo,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise _GitError(f"git {args[0]} failed ({type(exc).__name__})") from exc
+    if allow_missing and proc.returncode == 1:
+        return ""
+    if proc.returncode:
+        raise _GitError(f"git {args[0]} failed (exit {proc.returncode})")
+    return proc.stdout
+
+
+def _commit_sha(repo_root: Path, ref: str, *, allow_missing: bool = False) -> str:
+    sha = _git(
+        repo_root, "rev-parse", "--verify", "--quiet", "--end-of-options",
+        f"{ref}^{{commit}}", allow_missing=allow_missing,
+    ).strip()
+    if not sha and not allow_missing:
+        raise _GitError(f"git rev-parse returned no commit for {ref}")
+    return sha
+
+
+def _resolve_git_ref(repo_root: Path, branch: str, *, base: bool = False) -> str | None:
+    """Resolve only a branch name, never a revision expression or unverified fork."""
+    if not branch or branch.startswith("-") or ":" in branch:
         return None
-    for candidate in (f"refs/heads/{clean}", f"refs/remotes/origin/{clean}", clean):
-        try:
-            proc = subprocess.run(
-                ["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-                creationflags=_WIN32_NO_WINDOW,
-            )
-        except Exception:
-            return None
-        if proc.returncode == 0 and proc.stdout.strip():
-            return candidate
+    _git(repo_root, "check-ref-format", f"refs/heads/{branch}")
+    local = f"refs/heads/{branch}"
+    remote = f"refs/remotes/origin/{branch}"
+    for ref in ((remote, local) if base else (local, remote)):
+        if _commit_sha(repo_root, ref, allow_missing=True):
+            return ref
     return None
 
 
-def _is_ref_checked_out_head(repo_root: Path, ref_name: str) -> bool:
-    """Return True if `ref_name` resolves to the exact same commit as `HEAD`."""
-    try:
-        p_head = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            creationflags=_WIN32_NO_WINDOW,
-        )
-        p_ref = subprocess.run(
-            ["git", "rev-parse", "--verify", f"{ref_name}^{{commit}}"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            creationflags=_WIN32_NO_WINDOW,
-        )
-    except Exception:
-        return False
-    return (
-        p_head.returncode == 0
-        and p_ref.returncode == 0
-        and bool(p_head.stdout.strip())
-        and p_head.stdout.strip() == p_ref.stdout.strip()
-    )
+@dataclass
+class _GitChanges:
+    committed: set[str] = field(default_factory=set)
+    deleted: set[str] = field(default_factory=set)
+    local: set[str] = field(default_factory=set)
+    diff_text: str = ""
 
 
 def _collect_git_diff_and_files(
@@ -170,63 +181,27 @@ def _collect_git_diff_and_files(
     *,
     head_ref: str | None = None,
     base_ref: str = "origin/main",
-) -> tuple[list[str], str]:
-    """Collect changed files and unified diff text from git (fail-open on non-git repos)."""
-    if not (repo_root / ".git").exists():
-        return [], ""
-
-    target_ref = head_ref.strip() if head_ref else "HEAD"
-    include_worktree = head_ref is None or _is_ref_checked_out_head(repo_root, target_ref)
-
-    changed: set[str] = set()
-    name_cmds: list[tuple[str, ...]] = [("git", "diff", "--name-only", f"{base_ref}...{target_ref}")]
+    include_worktree: bool = True,
+) -> _GitChanges:
+    """Keep commit status separate so checkout changes can never hide a changed blob."""
+    result = _GitChanges()
+    comparison = f"{base_ref}...{head_ref or 'HEAD'}"
+    diffs = [(comparison,)]
     if include_worktree:
-        name_cmds = [
-            ("git", "diff", "--name-only"),
-            ("git", "diff", "--cached", "--name-only"),
-            *name_cmds,
-        ]
-    for git_args in name_cmds:
-        try:
-            proc = subprocess.run(
-                list(git_args),
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-                creationflags=_WIN32_NO_WINDOW,
-            )
-        except Exception:
-            return [], ""
-        if proc.returncode == 0 and proc.stdout:
-            for line in proc.stdout.splitlines():
-                rel = line.strip().replace("\\", "/")
-                if rel:
-                    changed.add(rel)
-
-    diff_chunks: list[str] = []
-    diff_cmds: list[tuple[str, ...]] = [("git", "diff", f"{base_ref}...{target_ref}")]
-    if include_worktree:
-        diff_cmds.extend([("git", "diff", "--cached"), ("git", "diff")])
-    for git_args in diff_cmds:
-        try:
-            proc = subprocess.run(
-                list(git_args),
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-                creationflags=_WIN32_NO_WINDOW,
-            )
-        except Exception:
-            break
-        if proc.returncode == 0 and proc.stdout.strip():
-            diff_chunks.append(proc.stdout)
-            break
-
-    return sorted(changed), "\n".join(diff_chunks)
+        diffs.extend([("--cached",), ()])
+    for args in diffs:
+        # No rename folding: every record has one path, including both sides of a rename.
+        raw = _git(repo_root, "diff", "--no-renames", "--name-status", "-z", *args, "--")
+        fields = raw.removesuffix("\0").split("\0") if raw else []
+        if len(fields) % 2:
+            raise _GitError("git diff returned incomplete file status")
+        for status, path in zip(fields[::2], fields[1::2], strict=True):
+            if args == (comparison,):
+                (result.deleted if status == "D" else result.committed).add(path)
+            else:
+                result.local.add(path)
+        result.diff_text += _git(repo_root, "diff", *args, "--")
+    return result
 
 
 def _extract_files_from_diff(diff_text: str) -> list[str]:
@@ -658,74 +633,65 @@ def _run_blood_pre_pr_check(
     repo_root: Path,
     *,
     head_ref: str | None = None,
+    changes: _GitChanges | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Run Check 6: Shift-Left Blood adversarial static scan on changed .blood/.c/.h files."""
-    blood_targets = [
-        f for f in files_list if Path(f).suffix.lower() in _BLOOD_GATE_EXTENSIONS
-    ]
-    if not blood_targets:
+    """Scan committed blobs independently from any local copies."""
+    import runpy
+
+    targets = [f for f in files_list if Path(f).suffix.lower() in _BLOOD_GATE_EXTENSIONS]
+    if not targets:
         return {"triggered": False}, []
 
-    gate_script = repo_root / "scripts" / "blood_pre_pr_gate.py"
-    if not gate_script.is_file():
-        return {"triggered": False, "reason": "gate_script_missing"}, []
-
-    try:
-        import importlib.util
-
-        mod_name = "_pr_verify_blood_gate"
-        gate_mod = sys.modules.get(mod_name)
-        if gate_mod is None or getattr(gate_mod, "__file__", None) != str(gate_script):
-            spec = importlib.util.spec_from_file_location(mod_name, str(gate_script))
-            if spec is None or spec.loader is None:
-                return {"triggered": False, "reason": "spec_load_failed"}, []
-            gate_mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = gate_mod
-            spec.loader.exec_module(gate_mod)
-    except Exception as exc:
-        return {"triggered": True, "error": f"fail_open:{type(exc).__name__}"}, []
-
-    use_git_blob = bool(head_ref) and not _is_ref_checked_out_head(repo_root, str(head_ref))
     findings: list[dict[str, Any]] = []
-    scan_fn = getattr(gate_mod, "_scan_file_content", None)
-    if not callable(scan_fn):
-        return {"triggered": False, "reason": "scan_fn_missing"}, []
+    scanned: list[str] = []
+    errors: list[str] = []
+    gate_script = repo_root / "scripts" / "blood_pre_pr_gate.py"
 
-    for rel in blood_targets:
-        text: str | None = None
-        if use_git_blob:
-            try:
-                proc = subprocess.run(
-                    ["git", "show", f"{head_ref}:{rel}"],
-                    cwd=str(repo_root),
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                    creationflags=_WIN32_NO_WINDOW,
-                )
-                if proc.returncode == 0:
-                    text = proc.stdout
-            except Exception:
-                text = None
-        else:
-            fpath = repo_root / rel
-            if fpath.is_file():
-                try:
-                    text = fpath.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    text = None
-        if text is None:
-            continue
-        for finding in scan_fn(rel, text):
-            findings.append(
-                {
-                    "rule_id": getattr(finding, "rule_id", ""),
-                    "file": getattr(finding, "file", rel),
-                    "line": getattr(finding, "line", 1),
-                    "message": getattr(finding, "message", ""),
-                }
-            )
+    def failure(reason: str) -> tuple[dict[str, Any], list[str]]:
+        return (
+            {"triggered": True, "reason": reason, "scanned_files": scanned},
+            [f"blood_pre_pr_gate: {reason}"],
+        )
+
+    if not gate_script.is_file():
+        return failure("gate_script_missing")
+    try:
+        scan_fn = runpy.run_path(str(gate_script)).get("_scan_file_content")
+        if not callable(scan_fn):
+            return failure("scan_fn_missing")
+        sha = _commit_sha(repo_root, head_ref or "HEAD")
+    except (_GitError, OSError) as exc:
+        return failure(str(exc))
+    except (Exception, SystemExit) as exc:
+        return failure(f"scanner load failed ({type(exc).__name__})")
+
+    for rel in targets:
+        try:
+            sources: list[str] = []
+            if changes is None or rel in changes.committed:
+                sources.append(_git(repo_root, "show", f"{sha}:{rel}"))
+            if changes and rel in changes.local and (repo_root / rel).is_file():
+                local = (repo_root / rel).read_text(encoding="utf-8")
+                if local not in sources:
+                    sources.append(local)
+            if not sources:
+                # A confirmed deletion has no target blob and is never counted as scanned.
+                continue
+            for source in sources:
+                for finding in scan_fn(rel, source):
+                    findings.append(
+                        {
+                            "rule_id": finding.rule_id,
+                            "file": finding.file,
+                            "line": finding.line,
+                            "message": finding.message,
+                        }
+                    )
+            scanned.append(rel)
+        except _GitError as exc:
+            errors.append(f"blood_pre_pr_gate[{rel}]: {exc}")
+        except (Exception, SystemExit) as exc:
+            errors.append(f"blood_pre_pr_gate[{rel}]: scan failed ({type(exc).__name__})")
 
     block_reasons = [
         f"blood_pre_pr_gate[{f['rule_id']}] {f['file']}:{f['line']}: {f['message']}"
@@ -733,10 +699,11 @@ def _run_blood_pre_pr_check(
     ]
     return {
         "triggered": True,
-        "scanned_files": blood_targets,
+        "scanned_files": scanned,
         "finding_count": len(findings),
         "findings": findings,
-    }, block_reasons
+        "errors": errors,
+    }, errors + block_reasons
 
 
 def evaluate_pr_verification_gate(
@@ -760,10 +727,27 @@ def evaluate_pr_verification_gate(
             "checks": {},
         }
 
+    changes = None
     if changed_files is None and diff_text is None:
-        files_list, effective_diff = _collect_git_diff_and_files(
-            root, head_ref=head_ref, base_ref=base_ref
-        )
+        try:
+            # Freeze both endpoints before collecting names, diff text, and scanner input.
+            checkout = _commit_sha(root, "HEAD")
+            head_ref = _commit_sha(root, head_ref) if head_ref is not None else checkout
+            base_sha = _commit_sha(root, base_ref)
+            changes = _collect_git_diff_and_files(
+                root, head_ref=head_ref, base_ref=base_sha, include_worktree=head_ref == checkout
+            )
+        except _GitError as exc:
+            return {
+                "decision": "block",
+                "blocked": True,
+                "enabled": True,
+                "block_reasons": [str(exc)],
+                "warnings": [],
+                "checks": {"git": {"passed": False, "error": str(exc)}},
+            }
+        files_list = sorted(changes.committed | changes.deleted | changes.local)
+        effective_diff = changes.diff_text
     else:
         effective_diff = str(diff_text or "")
         explicit = [str(p).strip().replace("\\", "/") for p in (changed_files or ()) if str(p).strip()]
@@ -831,7 +815,9 @@ def evaluate_pr_verification_gate(
     warnings.extend(visual_warnings)
 
     # 6. Shift-Left Blood Adversarial Pre-PR Gate
-    blood_summary, blood_blocks = _run_blood_pre_pr_check(files_list, root, head_ref=head_ref)
+    blood_summary, blood_blocks = _run_blood_pre_pr_check(
+        files_list, root, head_ref=head_ref, changes=changes
+    )
     checks["blood_pre_pr_gate"] = blood_summary
     block_reasons.extend(blood_blocks)
 
@@ -884,29 +870,12 @@ def _extract_hook_cwd(ctx: GuardContext) -> Path | None:
 
 def _resolve_worktree_for_branch(branch: str, base_repo: Path) -> Path | None:
     """Match a `--head <branch>` value against `git worktree list --porcelain`."""
-    clean_branch = branch.strip()
-    if ":" in clean_branch:
-        clean_branch = clean_branch.rsplit(":", 1)[-1].strip()
-    if not clean_branch:
+    if not branch or ":" in branch:
         return None
-    target_ref = f"refs/heads/{clean_branch}"
-    try:
-        proc = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=str(base_repo),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            creationflags=_WIN32_NO_WINDOW,
-        )
-    except Exception:
-        return None
-    if proc.returncode != 0 or not proc.stdout:
-        return None
-
+    target_ref = f"refs/heads/{branch}"
+    listing = _git(base_repo, "worktree", "list", "--porcelain")
     current_wt: Path | None = None
-    for line in proc.stdout.splitlines():
+    for line in listing.splitlines():
         stripped = line.strip()
         if not stripped:
             current_wt = None
@@ -936,7 +905,7 @@ def _split_top_level_shell_commands(cmd_text: str) -> list[str]:
     n = len(cmd_text)
     while i < n:
         ch = cmd_text[i]
-        if ch == "\\" and in_double and i + 1 < n:
+        if ch in ("\\", "`") and in_double and i + 1 < n:
             buf.append(ch)
             buf.append(cmd_text[i + 1])
             i += 2
@@ -1037,6 +1006,55 @@ def _simulate_preceding_shell_cwd(
     return current_dir
 
 
+def _pr_target_options(segment: str) -> dict[str, str]:
+    """Consume whole shell arguments, including values that look like flags."""
+    tokens = shlex.split(segment.replace('`"', '\\"'))
+    options: dict[str, str] = {}
+    start = next(
+        (i + 3 for i in range(len(tokens) - 2)
+         if [s.lower() for s in tokens[i:i + 3]] == ["gh", "pr", "create"]),
+        None,
+    )
+    if start is None:
+        raise ValueError("unable to identify gh pr create arguments")
+    args = iter(tokens[start:])
+    for arg in args:
+        if arg == "--":
+            break
+        flag, sep, value = arg.partition("=")
+        if flag in _PR_VALUE_OPTIONS:
+            if not sep:
+                next(args, None)
+            continue
+        if not sep and flag[:2] in _PR_TARGET_OPTIONS and len(flag) > 2:
+            flag, sep, value = flag[:2], "=", flag[2:]
+        key = _PR_TARGET_OPTIONS.get(flag)
+        if not key:
+            continue
+        if not sep:
+            value = next(args, "")
+        if not value or value.startswith("-") or key in options:
+            raise ValueError(f"empty or ambiguous explicit {key}")
+        options[key] = value
+    return options
+
+
+def _verify_head_owner(repo_root: Path, owner: str, target: str | None) -> None:
+    """Accept only the configured origin's owner. Local remotes prove no identity."""
+    url = _git(repo_root, "remote", "get-url", "origin").strip()
+    if "://" in url:
+        parsed = urlsplit(url)
+        path = parsed.path if parsed.hostname and parsed.scheme in {"https", "http", "ssh", "git"} else ""
+    else:
+        scp = re.fullmatch(r"(?:[^/@:]+@)?[^/:\\]+:([^\\]+)", url)
+        path = scp[1] if scp and not re.match(r"^[a-zA-Z]:", url) else ""
+    origin = path.strip("/").removesuffix(".git").casefold().split("/")
+    if not owner or len(origin) != 2 or not origin[1] or owner.casefold() != origin[0]:
+        raise ValueError(f"explicit --head owner '{owner}' could not be verified against origin")
+    if target and target.casefold().split("/")[-2:] != origin:
+        raise ValueError("explicit --repo does not match --head origin")
+
+
 def _resolve_pr_target(
     cmd_text: str,
     fallback_ws_root: Path | None,
@@ -1074,42 +1092,32 @@ def _resolve_pr_target(
         effective_repo = _find_git_root(Path(fallback_ws_root))
 
     base_ref = "origin/main"
-    if pr_segment:
-        base_match = _GH_PR_BASE_RE.search(pr_segment)
-        if base_match and effective_repo is not None:
-            raw_base = next((g for g in base_match.groups() if g), "").strip()
-            resolved_base = _resolve_git_ref(effective_repo, f"origin/{raw_base}") or _resolve_git_ref(
-                effective_repo, raw_base
-            )
-            if resolved_base:
-                base_ref = resolved_base
-
-        head_match = _GH_PR_HEAD_RE.search(pr_segment)
-        if head_match:
-            branch_val = next((g for g in head_match.groups() if g), "").strip()
-            if not branch_val:
-                return None, None, base_ref, "explicit --head flag has empty branch value"
+    try:
+        options = _pr_target_options(pr_segment) if pr_segment else {}
+        if "--base" in options:
+            raw_base = options["--base"]
+            resolved = _resolve_git_ref(effective_repo, raw_base, base=True) if effective_repo else None
+            if not resolved:
+                return effective_repo, None, None, f"explicit --base '{raw_base}' could not be resolved"
+            base_ref = resolved
+        if "--head" in options:
+            raw_head = options["--head"]
             if effective_repo is None:
-                return (
-                    None,
-                    None,
-                    base_ref,
-                    f"explicit --head '{branch_val}' cannot be verified outside a git repository",
-                )
-            wt_root = _resolve_worktree_for_branch(branch_val, effective_repo)
-            if wt_root is not None:
-                resolved_wt_ref = _resolve_git_ref(wt_root, branch_val)
-                if resolved_wt_ref is not None:
-                    return wt_root, resolved_wt_ref, base_ref, None
-            resolved_ref = _resolve_git_ref(effective_repo, branch_val)
-            if resolved_ref is not None:
-                return effective_repo, resolved_ref, base_ref, None
-            return (
-                effective_repo,
-                None,
-                base_ref,
-                f"explicit --head '{branch_val}' could not be resolved in {effective_repo}",
-            )
+                return None, None, base_ref, f"explicit --head '{raw_head}' outside a git repository"
+            branch = raw_head
+            if ":" in raw_head:
+                owner, branch = raw_head.split(":", 1)
+                try:
+                    _verify_head_owner(effective_repo, owner, options.get("--repo"))
+                except (ValueError, _GitError) as exc:
+                    return effective_repo, None, base_ref, f"explicit --head '{raw_head}': {exc}"
+            resolved = _resolve_git_ref(effective_repo, branch)
+            if not resolved:
+                return effective_repo, None, base_ref, f"explicit --head '{raw_head}' could not be resolved"
+            worktree = _resolve_worktree_for_branch(branch, effective_repo)
+            return worktree or effective_repo, resolved, base_ref, None
+    except (ValueError, _GitError) as exc:
+        return effective_repo, None, base_ref, str(exc)
 
     if effective_repo is not None:
         return effective_repo, None, base_ref, None

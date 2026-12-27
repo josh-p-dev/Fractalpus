@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
 
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
@@ -66,6 +70,7 @@ def _make_daemon(
         governor=gov,
         subprocess_runner=fake_runner,
         active_process_checker=fake_proc_check,
+        live_state_checker=lambda _cid: "IDLE",
         parent_push_dispatcher=(
             (lambda pcid, payload: parent_pushes.append((pcid, payload)))
             if parent_pushes is not None
@@ -287,8 +292,8 @@ def test_false_reap_during_retire(
     """A DONE file arrives while bus retire is in flight, after the grace decision."""
     now = 1_798_247_996.0
     shifts = tmp_path / "shifts"
-    parent_wt = tmp_path / "wt_parent"
-    parent_wt.mkdir(parents=True, exist_ok=True)
+    _, parent_wt = _init_temp_git_repo_with_worktree(tmp_path / "wt_parent")
+    _set_git_index_mtime(parent_wt, now - 700)
     _write_card(
         shifts,
         "parent.json",

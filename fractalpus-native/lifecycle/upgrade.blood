@@ -280,8 +280,12 @@ priv fn random_hex_nonce() -> str needs { std.sys.Random } fails { LifecycleErro
 /// Resolves the canonical installation directory without ever defaulting to a CWD-relative path.
 /// Order: explicit `--install-root` -> resolved parent of `self_path()` -> platform standard bin dir.
 pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LifecycleError } {
-    let trimmed = trim_trailing_slashes(trim_ascii_ws(explicit_root))
-    if !trimmed.is_empty() {
+    let raw_trimmed = trim_ascii_ws(explicit_root)
+    if !raw_trimmed.is_empty() {
+        let trimmed = trim_trailing_slashes(raw_trimmed)
+        if trimmed.is_empty() || (trimmed.len() == 2u64 && trimmed.byte(1) == ':') {
+            fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
+        }
         return trimmed
     }
     let self_dir: Option<str> = try {
@@ -562,6 +566,170 @@ priv fn restore_alias_snapshot(
     }
 }
 
+priv fn upg_is_abs_path(p: str) -> bool {
+    let s = normalize_slashes(p)
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        let b0 = s.byte(0)
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+priv fn upg_normalize_lexical(raw: str) -> str {
+    let s = normalize_slashes(trim_ascii_ws(raw))
+    if s.is_empty() {
+        return ""
+    }
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+    let parts = rest.split("/")
+    let stack: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                stack = stack.slice(0u64, stack.len() - 1u64)
+            } else if prefix.is_empty() {
+                stack.push("..")
+            }
+            continue(i + 1u64)
+        }
+        stack.push(move seg)
+        continue(i + 1u64)
+    }
+    let joined = ""
+    let slen = stack.len()
+    loop (j: u64 = 0u64) {
+        if j >= slen {
+            break
+        }
+        if j > 0u64 {
+            joined = "${joined}/${stack[j]}"
+        } else {
+            joined = stack[j].clone()
+        }
+        continue(j + 1u64)
+    }
+    if prefix.is_empty() {
+        if joined.is_empty() { "." } else { joined }
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        "${prefix}${joined}"
+    }
+}
+
+priv fn upg_path_parent(norm_path: str) -> str {
+    let p = upg_normalize_lexical(norm_path)
+    if p.is_empty() || p == "/" || p == "." {
+        return "."
+    }
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            if idx == 0u64 {
+                return "/"
+            }
+            if idx == 2u64 && p.byte(1) == ':' {
+                return p[0..3].clone()
+            }
+            return p[0..idx].clone()
+        }
+        continue(idx)
+    }
+    "."
+}
+
+priv fn upg_paths_overlap(a_raw: str, b_raw: str) -> bool {
+    let a = upg_normalize_lexical(a_raw)
+    let b = upg_normalize_lexical(b_raw)
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    if a == b || a == "/" || b == "/" {
+        return true
+    }
+    a.starts_with("${b}/") || b.starts_with("${a}/")
+}
+
+priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { std.sys.Fs } fails { LifecycleError } {
+    let norm_prev = upg_normalize_lexical(prev_dir)
+    let resolved_prev = std.sys.Fs.resolve(prev_dir) catch {
+        std.sys.IoError { .. } => norm_prev.clone(),
+    }
+    let cur = link_path.clone()
+    loop (hops: u64 = 0u64) {
+        let is_sym = try {
+            let st = std.sys.Fs.lstat(cur)?
+            st.kind == std.sys.FileKind.Symlink
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind == std.sys.IoKind.NotFound {
+                    false
+                } else {
+                    fail .IoError { path: ep, msg: "failed to inspect symlink referent ($kind)" }
+                }
+            },
+        }
+        if !is_sym {
+            break
+        }
+        if hops >= 16u64 {
+            fail .IoError {
+                path: link_path.clone(),
+                msg: "symlink chain exceeded maximum depth while checking rollback snapshot dependency",
+            }
+        }
+        let target = try {
+            std.sys.Fs.read_link(cur)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read symlink target ($kind)" },
+        }
+        let cand = if upg_is_abs_path(target) {
+            upg_normalize_lexical(target)
+        } else {
+            let parent = upg_path_parent(cur)
+            upg_normalize_lexical("${parent}/${target}")
+        }
+        let resolved_cand = std.sys.Fs.resolve(cand) catch {
+            std.sys.IoError { .. } => cand.clone(),
+        }
+        if upg_paths_overlap(cand, norm_prev)
+            || upg_paths_overlap(cand, resolved_prev)
+            || upg_paths_overlap(resolved_cand, norm_prev)
+            || upg_paths_overlap(resolved_cand, resolved_prev)
+        {
+            fail .IoError {
+                path: link_path.clone(),
+                msg: "refusing symlink targeting rollback snapshot directory",
+            }
+        }
+        cur = cand
+        continue(hops + 1u64)
+    }
+}
+
 priv fn run_upgrade_activation_locked(
     plan: ActivationPlan,
 ) -> UpgradeReport needs { std.sys.Fs, std.sys.Process, CanaryRunner } fails { LifecycleError } {
@@ -628,6 +796,10 @@ priv fn run_upgrade_activation_locked(
             msg: "refusing to overwrite directory-valued alias path",
         }
     }
+
+    // Reject snapshot-dependent symlinks BEFORE writing or rotating .prev_known_good.
+    upg_validate_symlink_not_in_prev(plan.live_bin, prev_dir)?
+    upg_validate_symlink_not_in_prev(plan.alias_bin, prev_dir)?
 
     // Step 10: Snapshot previous known-good binary + alias + symlink identity + POSIX mode.
     let had_prev = path_exists_strict(plan.live_bin)?

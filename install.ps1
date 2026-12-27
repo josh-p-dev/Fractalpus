@@ -28,6 +28,7 @@ function Initialize-NativePathHelper {
     if (-not ('FractalpusNativePath' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -37,6 +38,8 @@ public static class FractalpusNativePath {
     private const uint FILE_SHARE_DELETE = 4;
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_PATH_NOT_FOUND = 3;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -63,7 +66,9 @@ public static class FractalpusNativePath {
     private static extern bool CloseHandle(IntPtr hObject);
 
     public static string TryGetFinalPath(string path) {
-        if (string.IsNullOrEmpty(path)) return null;
+        if (string.IsNullOrEmpty(path)) {
+            throw new ArgumentException("Path must be non-empty.", "path");
+        }
         IntPtr handle = CreateFileW(
             path,
             0,
@@ -73,15 +78,27 @@ public static class FractalpusNativePath {
             FILE_FLAG_BACKUP_SEMANTICS,
             IntPtr.Zero
         );
-        if (handle == INVALID_HANDLE_VALUE || handle == IntPtr.Zero) return null;
+        if (handle == INVALID_HANDLE_VALUE || handle == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                return null;
+            }
+            throw new Win32Exception(err, "CreateFileW failed for '" + path + "' (Win32 error " + err + ").");
+        }
         try {
             var sb = new StringBuilder(1024);
             uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
-            if (len == 0) return null;
+            if (len == 0) {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "GetFinalPathNameByHandleW failed for '" + path + "' (Win32 error " + err + ").");
+            }
             if (len >= sb.Capacity) {
                 sb = new StringBuilder((int)len + 2);
                 len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
-                if (len == 0) return null;
+                if (len == 0) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "GetFinalPathNameByHandleW retry failed for '" + path + "' (Win32 error " + err + ").");
+                }
             }
             string res = sb.ToString();
             if (res.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
@@ -103,11 +120,7 @@ public static class FractalpusNativePath {
 function Resolve-PhysicalPathForOverlap {
     param([Parameter(Mandatory = $true)][string]$Path)
     $norm = Get-NormalizedPath -Path $Path
-    try {
-        Initialize-NativePathHelper
-    } catch {
-        return $norm
-    }
+    Initialize-NativePathHelper
     $cur = $norm
     $tail = New-Object 'System.Collections.Generic.List[string]'
     while (-not [string]::IsNullOrWhiteSpace($cur)) {
@@ -129,7 +142,7 @@ function Resolve-PhysicalPathForOverlap {
         }
         $cur = $parent
     }
-    return $norm
+    throw ("Unable to resolve physical path for '{0}': no existing ancestor volume/directory found." -f $Path)
 }
 
 function Test-PathsOverlap {
@@ -424,14 +437,18 @@ function Invoke-ProcessCaptured {
             # Child exited before consuming stdin; ExitCode/StdOut/StdErr still captured below.
         }
 
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $exited = $proc.WaitForExit($TimeoutMs)
         if (-not $exited) {
             try { $proc.Kill() } catch { }
             throw ("Process timed out after {0}ms: {1} {2}" -f $TimeoutMs, $FilePath, $psi.Arguments)
         }
         $proc.WaitForExit()
-        [void]$stdoutTask.GetAwaiter().GetResult()
-        [void]$stderrTask.GetAwaiter().GetResult()
+        $remainingMs = [Math]::Max(1000, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
+        $drainTask = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask))
+        if (-not $drainTask.Wait($remainingMs)) {
+            throw ("Process output stream drain timed out after {0}ms (inherited handle kept stdout/stderr open): {1} {2}" -f $TimeoutMs, $FilePath, $psi.Arguments)
+        }
         $outBytes = $outMs.ToArray()
         $errBytes = $errMs.ToArray()
         $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
@@ -770,23 +787,30 @@ function Get-HookDecision {
     }
     $result.ValidJson = $true
 
+    $rfcWs = [char[]]@(' ', "`t", "`r", "`n")
     $decisions = New-Object 'System.Collections.Generic.List[string]'
     if ($obj.ContainsKey('decision')) {
         $v = $obj['decision']
-        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
-        $decisions.Add($v.Trim().ToLowerInvariant())
+        if (-not ($v -is [string]) -or $v.IndexOf([char]0) -ge 0) { return $result }
+        $tv = $v.Trim($rfcWs).ToLowerInvariant()
+        if ($tv.Length -eq 0) { return $result }
+        $decisions.Add($tv)
     }
     if ($obj.ContainsKey('permissionDecision')) {
         $v = $obj['permissionDecision']
-        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
-        $decisions.Add($v.Trim().ToLowerInvariant())
+        if (-not ($v -is [string]) -or $v.IndexOf([char]0) -ge 0) { return $result }
+        $tv = $v.Trim($rfcWs).ToLowerInvariant()
+        if ($tv.Length -eq 0) { return $result }
+        $decisions.Add($tv)
     }
     if ($obj.ContainsKey('hookSpecificOutput')) {
         $hso = $obj['hookSpecificOutput']
         if ($hso -is [System.Collections.Generic.Dictionary[string,object]] -and $hso.ContainsKey('permissionDecision')) {
             $v = $hso['permissionDecision']
-            if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
-            $decisions.Add($v.Trim().ToLowerInvariant())
+            if (-not ($v -is [string]) -or $v.IndexOf([char]0) -ge 0) { return $result }
+            $tv = $v.Trim($rfcWs).ToLowerInvariant()
+            if ($tv.Length -eq 0) { return $result }
+            $decisions.Add($tv)
         }
     }
 
@@ -903,24 +927,29 @@ function Expand-ZipSafe {
     }
 }
 
+function Test-PluginSourceHasSyncableAsset {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if (Test-Path -LiteralPath (Join-Path $Root 'hooks.json') -PathType Leaf) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Root 'plugin.json') -PathType Leaf) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Root 'pcp') -PathType Container) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Root 'skills') -PathType Container) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Root 'rules\AGENTS.md') -PathType Leaf) { return $true }
+    return $false
+}
+
 function Find-PluginSourceRoot {
     param([Parameter(Mandatory = $true)][string]$ExtractedDir)
-    $markers = @('hooks.json', 'plugin.json', 'pcp', 'skills', 'rules')
-    foreach ($m in $markers) {
-        if (Test-Path -LiteralPath (Join-Path $ExtractedDir $m)) {
-            return $ExtractedDir
-        }
+    if (Test-PluginSourceHasSyncableAsset -Root $ExtractedDir) {
+        return $ExtractedDir
     }
     $subdirs = @(Get-ChildItem -LiteralPath $ExtractedDir -Directory)
     if ($subdirs.Count -eq 1) {
         $subPath = $subdirs[0].FullName
-        foreach ($m in $markers) {
-            if (Test-Path -LiteralPath (Join-Path $subPath $m)) {
-                return $subPath
-            }
+        if (Test-PluginSourceHasSyncableAsset -Root $subPath) {
+            return $subPath
         }
     }
-    throw ("Plugin bundle does not contain expected assets ({0})." -f ($markers -join ', '))
+    throw 'Plugin bundle does not contain expected syncable assets (hooks.json, plugin.json, pcp, skills, rules\AGENTS.md).'
 }
 
 function Sync-PluginAssets {
@@ -1020,6 +1049,97 @@ function Assert-RealDirectoryOrMissing {
     }
 }
 
+function Assert-RealFileOrMissing {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Role
+    )
+    $existing = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        $isReparse = (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        if ($existing.PSIsContainer -or $isReparse) {
+            throw ("Refusing to use {0} path: '{1}' exists and is a directory or reparse point." -f $Role, $Path)
+        }
+    }
+}
+
+function Assert-PluginSubtreeSafe {
+    param([Parameter(Mandatory = $true)][string]$TargetPluginDir)
+    Assert-RealDirectoryOrMissing -Path $TargetPluginDir -Role 'plugin destination'
+    if (-not (Test-Path -LiteralPath $TargetPluginDir -PathType Container)) {
+        return
+    }
+    foreach ($fileName in @('hooks.json', 'plugin.json')) {
+        Assert-RealFileOrMissing -Path (Join-Path $TargetPluginDir $fileName) -Role ("plugin file '{0}'" -f $fileName)
+    }
+    foreach ($dirName in @('pcp', 'skills', 'rules')) {
+        Assert-RealDirectoryOrMissing -Path (Join-Path $TargetPluginDir $dirName) -Role ("plugin subdirectory '{0}'" -f $dirName)
+    }
+    $rulesDir = Join-Path $TargetPluginDir 'rules'
+    if (Test-Path -LiteralPath $rulesDir -PathType Container) {
+        Assert-RealFileOrMissing -Path (Join-Path $rulesDir 'AGENTS.md') -Role "plugin file 'rules\AGENTS.md'"
+    }
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($TargetPluginDir)
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($entry in [System.IO.Directory]::EnumerateFileSystemEntries($dir)) {
+            $attrs = [System.IO.File]::GetAttributes($entry)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw ("Refusing plugin destination containing reparse point / junction: '{0}'." -f $entry)
+            }
+            if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $queue.Enqueue($entry)
+            }
+        }
+    }
+}
+
+function Get-SymlinkTargetOrNull {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        return $null
+    }
+    $isReparse = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if (-not $isReparse) {
+        return $null
+    }
+    $linkTypeProp = $item.PSObject.Properties['LinkType']
+    if ($null -ne $linkTypeProp -and [string]::Equals([string]$linkTypeProp.Value, 'SymbolicLink', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $targetProp = $item.PSObject.Properties['Target']
+        if ($null -ne $targetProp -and $null -ne $targetProp.Value) {
+            if ($targetProp.Value -is [System.Array] -and $targetProp.Value.Length -gt 0) {
+                return [string]$targetProp.Value[0]
+            }
+            $ts = [string]$targetProp.Value
+            if (-not [string]::IsNullOrWhiteSpace($ts)) {
+                return $ts
+            }
+        }
+    }
+    return $null
+}
+
+function Assert-SymlinkNotTargetingPrevDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$PrevDir
+    )
+    $symTarget = Get-SymlinkTargetOrNull -Path $Path
+    if ($null -eq $symTarget) {
+        return
+    }
+    $candidate = if ([System.IO.Path]::IsPathRooted($symTarget)) {
+        $symTarget
+    } else {
+        Join-Path (Split-Path -Path $Path -Parent) $symTarget
+    }
+    if (Test-PathsOverlap -PathA $candidate -PathB $PrevDir) {
+        throw ("Refusing installation: symlink '{0}' targets rollback snapshot directory '{1}' ('{2}')." -f $Path, $PrevDir, $symTarget)
+    }
+}
+
 function New-RollbackSnapshot {
     param(
         [Parameter(Mandatory = $true)][string]$SnapshotParent,
@@ -1031,20 +1151,26 @@ function New-RollbackSnapshot {
     $prevDir = Join-Path $SnapshotParent '.prev_known_good'
     Assert-RealDirectoryOrMissing -Path $prevDir -Role 'rollback snapshot'
     if ($IncludePlugin) {
-        Assert-RealDirectoryOrMissing -Path $TargetPluginDir -Role 'plugin destination'
+        Assert-PluginSubtreeSafe -TargetPluginDir $TargetPluginDir
     }
+    Assert-SymlinkNotTargetingPrevDir -Path $LiveBinary -PrevDir $prevDir
+    Assert-SymlinkNotTargetingPrevDir -Path $AliasBinary -PrevDir $prevDir
 
     $tmpPrev = Join-Path $SnapshotParent ('.prev_known_good.tmp.' + [guid]::NewGuid().ToString('N'))
-    $hasPrevBin = Test-Path -LiteralPath $LiveBinary -PathType Leaf
-    $hasPrevAlias = Test-Path -LiteralPath $AliasBinary -PathType Leaf
+    $prevBinTarget = Get-SymlinkTargetOrNull -Path $LiveBinary
+    $prevAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
+    $prevBinIsSymlink = ($null -ne $prevBinTarget)
+    $prevAliasIsSymlink = ($null -ne $prevAliasTarget)
+    $hasPrevBin = $prevBinIsSymlink -or (Test-Path -LiteralPath $LiveBinary -PathType Leaf)
+    $hasPrevAlias = $prevAliasIsSymlink -or (Test-Path -LiteralPath $AliasBinary -PathType Leaf)
     $hasPrevPlugin = $IncludePlugin -and (Test-Path -LiteralPath $TargetPluginDir -PathType Container)
 
     try {
         [void](New-Item -ItemType Directory -Path $tmpPrev -Force)
-        if ($hasPrevBin) {
+        if ($hasPrevBin -and (-not $prevBinIsSymlink)) {
             Copy-Item -LiteralPath $LiveBinary -Destination (Join-Path $tmpPrev 'fractalpus-native.exe') -Force
         }
-        if ($hasPrevAlias) {
+        if ($hasPrevAlias -and (-not $prevAliasIsSymlink)) {
             Copy-Item -LiteralPath $AliasBinary -Destination (Join-Path $tmpPrev 'fractalpus.exe') -Force
         }
         if ($hasPrevPlugin) {
@@ -1055,6 +1181,10 @@ function New-RollbackSnapshot {
             has_binary = $hasPrevBin
             has_alias = $hasPrevAlias
             has_plugin = $hasPrevPlugin
+            binary_is_symlink = $prevBinIsSymlink
+            binary_symlink_target = $prevBinTarget
+            alias_is_symlink = $prevAliasIsSymlink
+            alias_symlink_target = $prevAliasTarget
             install_dir = (Split-Path -Path $LiveBinary -Parent)
             native_binary = $LiveBinary
             alias_binary = $AliasBinary
@@ -1077,10 +1207,14 @@ function New-RollbackSnapshot {
             Remove-Item -LiteralPath $prevOld -Recurse -Force
         }
         return @{
-            PrevDir       = $prevDir
-            HasPrevBinary = $hasPrevBin
-            HasPrevAlias  = $hasPrevAlias
-            HasPrevPlugin = $hasPrevPlugin
+            PrevDir            = $prevDir
+            HasPrevBinary      = $hasPrevBin
+            HasPrevAlias       = $hasPrevAlias
+            HasPrevPlugin      = $hasPrevPlugin
+            PrevBinaryIsSymlink = $prevBinIsSymlink
+            PrevBinaryTarget   = $prevBinTarget
+            PrevAliasIsSymlink = $prevAliasIsSymlink
+            PrevAliasTarget    = $prevAliasTarget
         }
     } finally {
         if (Test-Path -LiteralPath $tmpPrev) {
@@ -1100,6 +1234,7 @@ function Restore-FromSnapshot {
         [Parameter(Mandatory = $true)][bool]$PluginWasSwapped
     )
     $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
+    $nativeRestoredVerified = (-not $BinaryWasSwapped)
 
     if ($BinaryWasSwapped -or $AliasWasSwapped) {
         if ($null -ne (Get-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue)) {
@@ -1119,33 +1254,58 @@ function Restore-FromSnapshot {
 
     if ($BinaryWasSwapped) {
         if ($Snapshot.HasPrevBinary) {
-            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
-            if (-not (Test-Path -LiteralPath $snapBin -PathType Leaf)) {
-                $rollbackErrors.Add("Snapshot binary missing at '$snapBin'.")
-            } else {
+            if ($Snapshot.PrevBinaryIsSymlink) {
                 try {
-                    $expectedHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash.ToLowerInvariant()
-                    $tmpRestore = $LiveBinary + '.restore.' + [guid]::NewGuid().ToString('N')
-                    Copy-Item -LiteralPath $snapBin -Destination $tmpRestore -Force
                     if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
                         $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-                        try {
-                            [System.IO.File]::Replace($tmpRestore, $LiveBinary, $failedPath, $true)
-                            try { Remove-Item -LiteralPath $failedPath -Force } catch { }
-                        } catch {
-                            Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
-                            Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force
-                            try { Remove-Item -LiteralPath $failedPath -Force } catch { }
-                        }
-                    } else {
-                        Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force
+                        Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
+                        try { Remove-Item -LiteralPath $failedPath -Force } catch { }
                     }
-                    $actualHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256).Hash.ToLowerInvariant()
-                    if (-not [string]::Equals($actualHash, $expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $rollbackErrors.Add("Restored binary SHA-256 mismatch: expected $expectedHash, got $actualHash.")
+                    [void](New-Item -ItemType SymbolicLink -Path $LiveBinary -Target $Snapshot.PrevBinaryTarget -Force)
+                    $restoredTarget = Get-SymlinkTargetOrNull -Path $LiveBinary
+                    if ([string]::Equals($restoredTarget, $Snapshot.PrevBinaryTarget, [System.StringComparison]::Ordinal)) {
+                        $nativeRestoredVerified = $true
+                    } else {
+                        $rollbackErrors.Add("Restored binary symlink target mismatch for '$LiveBinary'.")
                     }
                 } catch {
-                    $rollbackErrors.Add("Failed to restore live binary '$LiveBinary': $($_.Exception.Message)")
+                    $rollbackErrors.Add("Failed to restore binary symlink '$LiveBinary' -> '$($Snapshot.PrevBinaryTarget)': $($_.Exception.Message)")
+                }
+            } else {
+                $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
+                if (-not (Test-Path -LiteralPath $snapBin -PathType Leaf)) {
+                    $rollbackErrors.Add("Snapshot binary missing at '$snapBin'.")
+                } else {
+                    $tmpRestore = $LiveBinary + '.restore.' + [guid]::NewGuid().ToString('N')
+                    try {
+                        $expectedHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        Copy-Item -LiteralPath $snapBin -Destination $tmpRestore -Force -ErrorAction Stop
+                        if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
+                            $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                            try {
+                                [System.IO.File]::Replace($tmpRestore, $LiveBinary, $failedPath, $true)
+                                try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
+                            } catch {
+                                Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force -ErrorAction Stop
+                                Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force -ErrorAction Stop
+                                try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
+                            }
+                        } else {
+                            Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force -ErrorAction Stop
+                        }
+                        $actualHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        if (-not [string]::Equals($actualHash, $expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $rollbackErrors.Add("Restored binary SHA-256 mismatch: expected $expectedHash, got $actualHash.")
+                        } else {
+                            $nativeRestoredVerified = $true
+                        }
+                    } catch {
+                        $rollbackErrors.Add("Failed to restore live binary '$LiveBinary': $($_.Exception.Message)")
+                    } finally {
+                        if (Test-Path -LiteralPath $tmpRestore) {
+                            try { Remove-Item -LiteralPath $tmpRestore -Force -ErrorAction SilentlyContinue } catch { }
+                        }
+                    }
                 }
             }
         } elseif ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
@@ -1159,31 +1319,44 @@ function Restore-FromSnapshot {
 
     if ($BinaryWasSwapped -or $AliasWasSwapped) {
         if ($Snapshot.HasPrevAlias) {
-            $snapAlias = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
-            if (-not (Test-Path -LiteralPath $snapAlias -PathType Leaf)) {
-                $rollbackErrors.Add("Snapshot alias missing at '$snapAlias'.")
-            } else {
+            if ($Snapshot.PrevAliasIsSymlink) {
                 try {
-                    $restoredAsAlias = $false
-                    if ($Snapshot.HasPrevBinary -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
-                        $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
-                        if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
-                            $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
-                            $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
-                            if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
-                                $restoredAsAlias = $true
-                            }
-                        }
-                    }
-                    if (-not $restoredAsAlias) {
-                        Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
-                    }
-                    if (-not (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
-                        $rollbackErrors.Add("Restored alias missing at '$AliasBinary'.")
+                    [void](New-Item -ItemType SymbolicLink -Path $AliasBinary -Target $Snapshot.PrevAliasTarget -Force)
+                    $restoredAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
+                    if (-not [string]::Equals($restoredAliasTarget, $Snapshot.PrevAliasTarget, [System.StringComparison]::Ordinal)) {
+                        $rollbackErrors.Add("Restored alias symlink target mismatch for '$AliasBinary'.")
                     }
                 } catch {
-                    $rollbackErrors.Add("Failed to restore alias '$AliasBinary': $($_.Exception.Message)")
+                    $rollbackErrors.Add("Failed to restore alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)': $($_.Exception.Message)")
+                }
+            } else {
+                $snapAlias = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
+                if (-not (Test-Path -LiteralPath $snapAlias -PathType Leaf)) {
+                    $rollbackErrors.Add("Snapshot alias missing at '$snapAlias'.")
+                } else {
+                    try {
+                        $restoredAsAlias = $false
+                        if ($nativeRestoredVerified -and $Snapshot.HasPrevBinary -and (-not $Snapshot.PrevBinaryIsSymlink) -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
+                            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
+                            if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
+                                $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
+                                $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
+                                $liveHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256).Hash
+                                if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($liveHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
+                                    $restoredAsAlias = $true
+                                }
+                            }
+                        }
+                        if (-not $restoredAsAlias) {
+                            Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
+                        }
+                        if (-not (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
+                            $rollbackErrors.Add("Restored alias missing at '$AliasBinary'.")
+                        }
+                    } catch {
+                        $rollbackErrors.Add("Failed to restore alias '$AliasBinary': $($_.Exception.Message)")
+                    }
                 }
             }
         }
@@ -1362,7 +1535,7 @@ try {
     }
     Assert-RealDirectoryOrMissing -Path $prevDir -Role 'rollback snapshot'
     if ($null -ne $pluginAsset) {
-        Assert-RealDirectoryOrMissing -Path $resolvedPluginDir -Role 'plugin destination'
+        Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
     }
     [void](New-Item -ItemType Directory -Path $stagingDir -Force)
 
@@ -1460,7 +1633,7 @@ try {
         $aliasSwapped = $true
 
         if ($null -ne $pluginSourceRoot) {
-            Assert-RealDirectoryOrMissing -Path $resolvedPluginDir -Role 'plugin destination'
+            Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
         }

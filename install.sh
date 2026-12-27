@@ -222,6 +222,37 @@ physical_paths_overlap() {
         ex_b="$(dirname "$ex_b")"
     done
 
+    # Dereference existing directory leaves physically BEFORE lexical/ancestor checks
+    # so terminal symlinks (e.g. /dev/fd -> /proc/<pid>/fd or symlink into plugin/skills/bin)
+    # cannot escape overlap detection.
+    if [ -d "$ex_a" ]; then
+        ex_a="$(cd -P "$ex_a" && pwd -P)" \
+            || die "Failed to physically resolve existing directory '${ex_a}'."
+    fi
+    if [ -d "$ex_b" ]; then
+        ex_b="$(cd -P "$ex_b" && pwd -P)" \
+            || die "Failed to physically resolve existing directory '${ex_b}'."
+    fi
+
+    local phys_a phys_b
+    if [ -z "$tail_a" ]; then
+        phys_a="$ex_a"
+    elif [ "$ex_a" = "/" ]; then
+        phys_a="/${tail_a}"
+    else
+        phys_a="${ex_a}/${tail_a}"
+    fi
+    if [ -z "$tail_b" ]; then
+        phys_b="$ex_b"
+    elif [ "$ex_b" = "/" ]; then
+        phys_b="/${tail_b}"
+    else
+        phys_b="${ex_b}/${tail_b}"
+    fi
+    if paths_overlap "$phys_a" "$phys_b"; then
+        return 0
+    fi
+
     # Check if ex_b is physically identical to ex_a or any ancestor of ex_a (when pb has no non-existing tail).
     if [ -z "$tail_b" ]; then
         anc="$ex_a"
@@ -1052,20 +1083,67 @@ validate_tarball_safe() {
     done <<< "$verbose_out"
 }
 
-sync_plugin_assets() {
+PLUGIN_SRC_ROOT=""
+
+validate_plugin_subtree_safe() {
+    local item target
+    if [ -L "$PLUGIN_DIR" ]; then
+        die "Refusing to sync plugin assets into symlinked plugin directory: ${PLUGIN_DIR}"
+    fi
+    if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
+        die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+    fi
+    if [ ! -d "$PLUGIN_DIR" ]; then
+        return 0
+    fi
+    for item in hooks.json plugin.json; do
+        target="${PLUGIN_DIR}/${item}"
+        if [ -L "$target" ]; then
+            die "Refusing to sync plugin file through symlink: ${target}"
+        fi
+        if [ -d "$target" ]; then
+            die "Refusing to sync plugin file over directory: ${target}"
+        fi
+    done
+    for item in pcp skills rules; do
+        target="${PLUGIN_DIR}/${item}"
+        if [ -L "$target" ]; then
+            die "Refusing to sync plugin directory through symlink: ${target}"
+        fi
+        if [ -e "$target" ] && [ ! -d "$target" ]; then
+            die "Refusing to sync plugin directory over non-directory: ${target}"
+        fi
+    done
+    target="${PLUGIN_DIR}/rules/AGENTS.md"
+    if [ -L "$target" ]; then
+        die "Refusing to sync plugin file through symlink: ${target}"
+    fi
+    if [ -d "$target" ]; then
+        die "Refusing to sync plugin file over directory: ${target}"
+    fi
+}
+
+plugin_root_has_syncable_assets() {
+    local root="$1"
+    [ -f "${root}/hooks.json" ] || [ -f "${root}/plugin.json" ] \
+        || [ -d "${root}/pcp" ] || [ -d "${root}/skills" ] \
+        || [ -f "${root}/rules/AGENTS.md" ]
+}
+
+prepare_plugin_bundle() {
     local tarball="$1"
     local extract_dir="${STAGING_DIR}/plugin_extract"
     local src_root=""
-    local child_count child
-    local item
+    local child_count child entry
 
+    PLUGIN_SRC_ROOT=""
     validate_tarball_safe "$tarball"
+    rm -rf "$extract_dir"
     mkdir -p "$extract_dir"
     tar -xzf "$tarball" -C "$extract_dir" || die "Failed to extract plugin bundle tarball."
 
     # Support files either at archive root or nested in a single top-level directory
-    if [ -f "${extract_dir}/hooks.json" ] || [ -f "${extract_dir}/plugin.json" ] || \
-       [ -d "${extract_dir}/pcp" ] || [ -d "${extract_dir}/skills" ] || [ -d "${extract_dir}/rules" ]; then
+    if plugin_root_has_syncable_assets "$extract_dir"; then
         src_root="$extract_dir"
     else
         child_count=0
@@ -1075,19 +1153,27 @@ sync_plugin_assets() {
             child_count=$((child_count + 1))
             child="$entry"
         done
-        if [ "$child_count" -eq 1 ] && [ -d "$child" ]; then
+        if [ "$child_count" -eq 1 ] && [ -d "$child" ] && plugin_root_has_syncable_assets "$child"; then
             src_root="$child"
-        else
-            src_root="$extract_dir"
         fi
     fi
 
-    if [ -L "$PLUGIN_DIR" ]; then
-        die "Refusing to sync plugin assets into symlinked plugin directory: ${PLUGIN_DIR}"
+    if [ -z "$src_root" ]; then
+        die "Plugin bundle tarball does not contain any expected assets (hooks.json, plugin.json, pcp, skills, rules/AGENTS.md)."
     fi
-    if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
-        die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+    PLUGIN_SRC_ROOT="$src_root"
+}
+
+sync_plugin_assets() {
+    local src_root="$1"
+    local item
+
+    if [ -z "$src_root" ] || [ ! -d "$src_root" ]; then
+        die "Internal error: plugin source root is not prepared."
     fi
+
+    validate_plugin_subtree_safe
+    PLUGIN_MUTATED=1
 
     mkdir -p "$PLUGIN_DIR"
 
@@ -1124,15 +1210,39 @@ validate_prev_dir_safe() {
     fi
 }
 
+validate_symlink_not_in_prev() {
+    local link_path="$1"
+    local cur="$link_path"
+    local hops=0 target next_path
+    while [ -L "$cur" ]; do
+        hops=$((hops + 1))
+        if [ "$hops" -gt 16 ]; then
+            die "Refusing installation: symlink chain at '${link_path}' exceeded maximum depth."
+        fi
+        target="$(readlink "$cur")" \
+            || die "Failed to read symlink target for '${cur}'."
+        case "$target" in
+            /*)
+                next_path="$(canonicalize_parent_preserve_leaf "$target")"
+                ;;
+            *)
+                next_path="$(canonicalize_parent_preserve_leaf "$(dirname "$cur")/${target}")"
+                ;;
+        esac
+        if physical_paths_overlap "$next_path" "$PREV_DIR"; then
+            die "Refusing installation: symlink '${link_path}' targets rollback snapshot directory '${PREV_DIR}' ('${target}')."
+        fi
+        cur="$next_path"
+    done
+}
+
 replace_symlink_atomic() {
     local target="$1"
     local dest="$2"
     local tmp="${dest}.tmp.$$"
     rm -f "$tmp"
-    ln -s "$target" "$tmp" || return 1
-    if [ -L "$dest" ]; then
-        rm -f "$dest" || { rm -f "$tmp"; return 1; }
-    elif [ -d "$dest" ]; then
+    ln -s -- "$target" "$tmp" || return 1
+    if [ -d "$dest" ]; then
         rm -f "$tmp"
         return 1
     fi
@@ -1152,6 +1262,11 @@ snapshot_prev_known_good() {
     fi
     if [ -d "$alias_bin" ]; then
         die "Refusing installation: alias path '${alias_bin}' resolves to a directory."
+    fi
+    validate_symlink_not_in_prev "$native_bin"
+    validate_symlink_not_in_prev "$alias_bin"
+    if [ "$include_plugin" -eq 1 ]; then
+        validate_plugin_subtree_safe
     fi
 
     mkdir -p "$prev_new"
@@ -1271,11 +1386,15 @@ restore_from_prev() {
 
     if [ "${PLUGIN_MUTATED:-0}" -eq 1 ]; then
         if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
-            rm -rf "$PLUGIN_DIR"
-            mkdir -p "$(dirname "$PLUGIN_DIR")"
-            cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"
+            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+                printf 'Rollback error: failed to cleanly remove mutated plugin directory %s before restore.\n' "$PLUGIN_DIR" >&2
+            elif ! mkdir -p "$(dirname "$PLUGIN_DIR")" || ! cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"; then
+                printf 'Rollback error: failed to restore plugin directory %s from %s/plugin.\n' "$PLUGIN_DIR" "$PREV_DIR" >&2
+            fi
         elif [ "$HAD_PREV_PLUGIN" -eq 0 ] && [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ]; then
-            rm -rf "$PLUGIN_DIR"
+            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+                printf 'Rollback error: failed to remove partially created plugin directory %s.\n' "$PLUGIN_DIR" >&2
+            fi
         fi
     fi
 }
@@ -1408,19 +1527,27 @@ rc_has_path_entry() {
         /^[[:space:]]*#/ { next }
         {
             line = $0
-            start = 1
-            dlen = length(dir)
-            while ((idx = index(substr(line, start), dir)) > 0) {
-                pos = start + idx - 1
-                prev = (pos > 1) ? substr(line, pos - 1, 1) : ""
-                after = substr(line, pos + dlen, 1)
-                prev_ok = (prev == "" || prev == "=" || prev == ":" || prev == "\"" || prev == "'"'"'" || prev == " " || prev == "\t")
-                after_ok = (after == "" || after == ":" || after == "\"" || after == "'"'"'" || after == " " || after == "\t")
-                if (prev_ok && after_ok) {
-                    found = 1
-                    exit 0
+            while (match(line, /(^|[[:space:];&|])(export[[:space:]]+)?PATH\+?=/) > 0) {
+                rhs = substr(line, RSTART + RLENGTH)
+                seg = rhs
+                if (match(seg, /[;#]/) > 0) {
+                    seg = substr(seg, 1, RSTART - 1)
                 }
-                start = pos + 1
+                start = 1
+                dlen = length(dir)
+                while ((idx = index(substr(seg, start), dir)) > 0) {
+                    pos = start + idx - 1
+                    prev = (pos > 1) ? substr(seg, pos - 1, 1) : ""
+                    after = substr(seg, pos + dlen, 1)
+                    prev_ok = (prev == "" || prev == "=" || prev == ":" || prev == "\"" || prev == "'"'"'" || prev == " " || prev == "\t")
+                    after_ok = (after == "" || after == ":" || after == "\"" || after == "'"'"'" || after == " " || after == "\t")
+                    if (prev_ok && after_ok) {
+                        found = 1
+                        exit 0
+                    }
+                    start = pos + 1
+                }
+                line = rhs
             }
         }
         END { exit(found ? 0 : 1) }
@@ -1575,19 +1702,19 @@ main() {
     run_canary "$staged_bin"
     log "Pre-activation canary passed."
 
+    # Validate and extract plugin bundle BEFORE acquiring locks, snapshotting, or arming rollback
+    if [ -n "$staged_plugin" ]; then
+        prepare_plugin_bundle "$staged_plugin"
+    fi
+
     # Validate destination path types and non-overlap before acquiring lock or mutating anything
     validate_non_overlapping_destinations
-    if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
+    if { [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; } && [ ! -d "$INSTALL_DIR" ]; then
         die "Refusing to install: destination bin path exists and is not a directory: ${INSTALL_DIR}"
     fi
     validate_prev_dir_safe
     if [ -n "$staged_plugin" ]; then
-        if [ -L "$PLUGIN_DIR" ]; then
-            die "Refusing to sync plugin assets into symlinked plugin directory: ${PLUGIN_DIR}"
-        fi
-        if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
-            die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
-        fi
+        validate_plugin_subtree_safe
     fi
 
     # Acquire shared exclusive installation lock (same path & flock(2) protocol as native upgrade.blood)
@@ -1618,9 +1745,8 @@ main() {
     replace_symlink_atomic "fractalpus-native" "$alias_bin" \
         || die "Failed to create symlink ${alias_bin} -> fractalpus-native."
 
-    if [ -n "$staged_plugin" ]; then
-        PLUGIN_MUTATED=1
-        sync_plugin_assets "$staged_plugin"
+    if [ -n "$PLUGIN_SRC_ROOT" ]; then
+        sync_plugin_assets "$PLUGIN_SRC_ROOT"
         log "Synced plugin assets into ${PLUGIN_DIR}."
     fi
 

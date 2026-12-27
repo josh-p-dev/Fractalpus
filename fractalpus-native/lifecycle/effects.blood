@@ -491,21 +491,8 @@ pub enum HooksWiringStatus {
     Malformed,
 }
 
-priv fn eff_strip_wrapping_quotes(tok: str) -> str {
-    let n = tok.len()
-    if n >= 2u64 {
-        let first = tok.byte(0)
-        let last = tok.byte(n - 1u64)
-        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-            return tok[1..n - 1u64].clone()
-        }
-    }
-    tok.clone()
-}
-
 priv fn eff_path_basename_lower(raw_exe: str) -> str {
-    let clean = eff_strip_wrapping_quotes(raw_exe.trim())
-    let norm = normalize_slashes(clean)
+    let norm = normalize_slashes(raw_exe)
     let n = norm.len()
     let last_slash: u64 = 0u64
     let found = false
@@ -536,6 +523,10 @@ priv fn eff_split_ws_tokens(s: str) -> Option<Vec<str>> {
             i = i + 1u64
         }
         if i >= n {
+            break
+        }
+        // POSIX shell treats unquoted '#' at word start as a comment to end of line.
+        if s.byte(i) == '#' {
             break
         }
         let tok_buf = std.bytes.Bytes.new()
@@ -640,12 +631,12 @@ priv fn eff_is_valid_hook_route(cmd: str) -> bool {
     }
     let exe = eff_path_basename_lower(tokens[0].clone())
     if exe == "fractalpus" || exe == "fractalpus.exe" || exe == "fractalpus-native" || exe == "fractalpus-native.exe" {
-        let sub = eff_to_lower_ascii(eff_strip_wrapping_quotes(tokens[1].clone()))
+        let sub = eff_to_lower_ascii(tokens[1].clone())
         if sub == "hook-pre" || sub == "hook-post" || sub == "hook-pre-invocation" {
             return true
         }
         if sub == "hooks" && n >= 3u64 {
-            let route = eff_to_lower_ascii(eff_strip_wrapping_quotes(tokens[2].clone()))
+            let route = eff_to_lower_ascii(tokens[2].clone())
             return route == "pre-tool-use"
                 || route == "post-tool-use"
                 || route == "pre-invocation"
@@ -714,56 +705,142 @@ priv fn eff_entry_is_disabled(v: std.json.Value) -> bool {
     false
 }
 
-priv fn eff_scan_enabled_hook_command(v: std.json.Value) -> bool {
-    if v.is_array() {
-        let alen = v.len()
-        loop (i: u64 = 0u64) {
-            if i >= alen {
-                break
-            }
-            if v.at_view(i) is .Some(item) {
-                if eff_scan_enabled_hook_command(item) {
-                    return true
-                }
-            }
-            continue(i + 1u64)
-        }
+priv fn eff_is_hook_event_key(k: str) -> bool {
+    k == "PreToolUse"
+        || k == "PostToolUse"
+        || k == "PreInvocation"
+        || k == "SessionStart"
+        || k == "Stop"
+        || k == "BeforeTool"
+        || k == "AfterTool"
+        || k == "SessionEnd"
+}
+
+priv fn eff_is_named_hook_block_key(k: str) -> bool {
+    k == "fractalpus-pre-tool-use"
+        || k == "fractalpus-post-tool-use"
+        || k == "fractalpus-pre-invocation"
+        || k == "fractalpus-session-mission"
+        || k == "fractalpus-session-end-octopus"
+}
+
+priv fn eff_handler_obj_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
         return false
     }
-    if v.is_object() {
-        if eff_entry_is_disabled(v) {
+    if v.get_view("type") is .Some(tv) {
+        if tv.as_str_view() is .Some(tsv) {
+            if eff_to_lower_ascii(tsv.trim()) != "command" {
+                return false
+            }
+        } else {
             return false
         }
-        if v.get_view("command") is .Some(cv) {
-            if cv.as_str_view() is .Some(csv) {
-                if eff_is_valid_hook_route(csv.to_owned()) {
-                    return true
-                }
+    }
+    if v.get_view("command") is .Some(cv) {
+        if cv.as_str_view() is .Some(csv) {
+            if eff_is_valid_hook_route(csv.to_owned()) {
+                return true
             }
-        }
-        match v {
-            .Object { keys, values } => {
-                let n = values.len()
-                loop (i: u64 = 0u64) {
-                    if i >= n {
-                        break
-                    }
-                    let _k = keys.get(i)
-                    let child = values.get(i)
-                    if eff_scan_enabled_hook_command(child) {
-                        return true
-                    }
-                    continue(i + 1u64)
-                }
-            }
-            _ => {}
         }
     }
     false
 }
 
+priv fn eff_event_list_is_wired(v: std.json.Value) -> bool {
+    if !v.is_array() {
+        return false
+    }
+    let alen = v.len()
+    loop (i: u64 = 0u64) {
+        if i >= alen {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.is_object() && !eff_entry_is_disabled(item) {
+                if eff_handler_obj_is_wired(item) {
+                    return true
+                }
+                if item.get_view("hooks") is .Some(hv) {
+                    if hv.is_array() {
+                        let hlen = hv.len()
+                        loop (j: u64 = 0u64) {
+                            if j >= hlen {
+                                break
+                            }
+                            if hv.at_view(j) is .Some(hitem) {
+                                if eff_handler_obj_is_wired(hitem) {
+                                    return true
+                                }
+                            }
+                            continue(j + 1u64)
+                        }
+                    }
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn eff_named_hook_block_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i)
+                if eff_is_hook_event_key(k) {
+                    if eff_event_list_is_wired(values.get(i)) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn eff_hooks_container_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i)
+                let child = values.get(i)
+                if eff_is_hook_event_key(k) {
+                    if eff_event_list_is_wired(child) {
+                        return true
+                    }
+                } else if eff_is_named_hook_block_key(k) {
+                    if eff_named_hook_block_is_wired(child) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 /// Strictly validates parsed `hooks.json` content: rejects malformed JSON, skips disabled entries
-/// (`"enabled": false`), and requires an executable Fractalpus hook command route.
+/// (`"enabled": false`), ignores non-event metadata objects, and requires an executable Fractalpus hook route.
 pub fn validate_hooks_json_wiring(raw: str) -> HooksWiringStatus needs { std.sys.Random } {
     let cleaned = if raw.len() >= 3u64 && raw.byte(0) == 239u8 && raw.byte(1) == 187u8 && raw.byte(2) == 191u8 {
         raw[3..].trim()
@@ -779,21 +856,38 @@ pub fn validate_hooks_json_wiring(raw: str) -> HooksWiringStatus needs { std.sys
         std.json.Bad { .. } => return .Malformed,
         std.sys.IoError { .. } => return .Malformed,
     }
-    let probe_keys = [
+    let named_keys = [
         "fractalpus-pre-tool-use",
         "fractalpus-post-tool-use",
         "fractalpus-pre-invocation",
         "fractalpus-session-mission",
         "fractalpus-session-end-octopus",
-        "hooks",
+    ]
+    for k in named_keys {
+        if hmap.get_view_str(k) is .Some(v) {
+            if eff_named_hook_block_is_wired(v) {
+                return .Wired
+            }
+        }
+    }
+    if hmap.get_view_str("hooks") is .Some(hv) {
+        if eff_hooks_container_is_wired(hv) {
+            return .Wired
+        }
+    }
+    let event_keys = [
         "PreToolUse",
         "PostToolUse",
         "PreInvocation",
+        "SessionStart",
         "Stop",
+        "BeforeTool",
+        "AfterTool",
+        "SessionEnd",
     ]
-    for k in probe_keys {
+    for k in event_keys {
         if hmap.get_view_str(k) is .Some(v) {
-            if eff_scan_enabled_hook_command(v) {
+            if eff_event_list_is_wired(v) {
                 return .Wired
             }
         }
@@ -1145,6 +1239,19 @@ pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
     false
 }
 
+priv fn eff_trim_rfc_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && eff_is_ws_byte(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && eff_is_ws_byte(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
 /// Parses structured JSON hook decision (`"allow"`, `"deny"`, `"block"`) from hook stdout.
 /// Enforces complete RFC 8259 grammar, zero duplicate keys (after Unicode escape decoding),
 /// and strict agreement across ALL recognized decision fields (`decision`, `permissionDecision`,
@@ -1163,7 +1270,7 @@ pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
     let decisions: Vec<str> = []
     if m.get_view_str("decision") is .Some(dv) {
         let .Some(sv) = dv.as_str_view() else { return "" }
-        let norm = eff_to_lower_ascii(sv.trim())
+        let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
         if norm.is_empty() {
             return ""
         }
@@ -1171,7 +1278,7 @@ pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
     }
     if m.get_view_str("permissionDecision") is .Some(pv) {
         let .Some(sv) = pv.as_str_view() else { return "" }
-        let norm = eff_to_lower_ascii(sv.trim())
+        let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
         if norm.is_empty() {
             return ""
         }
@@ -1181,7 +1288,7 @@ pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
         if hv.is_object() {
             if hv.get_view("permissionDecision") is .Some(npv) {
                 let .Some(sv) = npv.as_str_view() else { return "" }
-                let norm = eff_to_lower_ascii(sv.trim())
+                let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
                 if norm.is_empty() {
                     return ""
                 }

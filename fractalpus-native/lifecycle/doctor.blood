@@ -596,7 +596,10 @@ priv fn doc_normalize_path_lexical(raw: str) -> str {
 
 priv fn doc_path_parent(norm_path: str) -> Option<str> {
     let p = doc_normalize_path_lexical(norm_path)
-    if p.is_empty() || p == "/" || p == "." {
+    if p.is_empty() || p == "/" || p == "." || p == ".." {
+        return .None
+    }
+    if p.len() == 3u64 && p.byte(1) == ':' && p.byte(2) == '/' {
         return .None
     }
     let n = p.len()
@@ -616,7 +619,7 @@ priv fn doc_path_parent(norm_path: str) -> Option<str> {
         }
         continue(idx)
     }
-    .None
+    .Some(".")
 }
 
 priv fn doc_path_basename(norm_path: str) -> str {
@@ -779,20 +782,31 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
         let cpath = cand_paths[ci].clone()
         let clabel = cand_labels[ci].clone()
         let is_ov = cand_is_override[ci]
-        if doc_read_text_opt(cpath) is .Some(raw_txt) {
-            if doc_parse_json_map(raw_txt) is .Some(parsed_map) {
-                layers.push(DocPolicyLayer {
-                    label: move clabel,
-                    is_override: is_ov,
-                    data: move parsed_map,
-                })
-            } else {
+        match doc_read_file_strict(cpath) {
+            .Missing => {}
+            .Unreadable { msg } => {
                 return doc_make_check(
                     "config_banned_models",
                     "fail",
-                    "malformed $clabel",
+                    "unreadable $clabel ($msg)",
                     false,
                 )
+            }
+            .Present { content } => {
+                if doc_parse_json_map(content) is .Some(parsed_map) {
+                    layers.push(DocPolicyLayer {
+                        label: move clabel,
+                        is_override: is_ov,
+                        data: move parsed_map,
+                    })
+                } else {
+                    return doc_make_check(
+                        "config_banned_models",
+                        "fail",
+                        "malformed $clabel",
+                        false,
+                    )
+                }
             }
         }
         continue(ci + 1u64)

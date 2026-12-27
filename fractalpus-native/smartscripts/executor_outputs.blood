@@ -1,0 +1,691 @@
+namespace smartscripts
+
+priv fn is_flaky_ci_log(log_text: str) -> bool {
+    let low = exec_ascii_lower(log_text)
+    low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("rate limit")
+        || low.contains("econnreset")
+        || low.contains("connection reset")
+        || low.contains("temporarily unavailable")
+}
+
+priv fn is_allowed_ci_conclusion(conclusion_upper: str) -> bool {
+    conclusion_upper == "success" || conclusion_upper == "skipped" || conclusion_upper == "neutral"
+}
+
+priv fn parse_non_neg_int_json(v: std.json.Value, field_name: str) -> i64 fails { ExecError } {
+    if v.as_bool() is .Some(_) {
+        fail .StepFailed("invalid '${field_name}' (must be non-negative integer, got bool)")
+    }
+    if v.as_i64() is .Some(n) {
+        if n < 0 {
+            fail .StepFailed("invalid '${field_name}' (must be non-negative integer)")
+        }
+        return n
+    }
+    if v.as_u64() is .Some(u) {
+        return u.to_i64()
+    }
+    fail .StepFailed("invalid '${field_name}' (must be non-negative integer)")
+}
+
+pub fn apply_step_output_kind(
+    step: StepSpec,
+    payload: str,
+    inputs: std.SecureMap<str, TypedValue>,
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+    exit_code: i64,
+) needs { std.sys.Random } fails { ExecError } {
+    let kind = step.output_kind.trim()
+    if kind.is_empty() {
+        return
+    }
+
+    if kind == "set_checks_passed" {
+        let passed = if exit_code == 0 { "true" } else { "false" }
+        record_output(mut outputs, mut cond_values, "checks_passed", passed)
+        return
+    }
+
+    if kind == "classify_ci_log" {
+        let flaky = is_flaky_ci_log(payload)
+        let cls = if flaky { "flaky" } else { "deterministic" }
+        let rec = if flaky { "gh run rerun --failed" } else { "fix_code_and_push" }
+        record_output(mut outputs, mut cond_values, "classification", cls)
+        record_output(mut outputs, mut cond_values, "recommended_action", rec)
+        cond_values.insert("steps.${step.step_index}.outputs.classification", cls)
+        return
+    }
+
+    if kind == "validate_non_empty_file" {
+        if payload.trim().is_empty() {
+            fail .StepFailed("step ${step.step_index} ('${step.action}') file content is empty")
+        }
+        return
+    }
+
+    if kind == "capture_gh_repo_slug" {
+        let (slug, owner_repo, host_low) = parse_gh_repo_slug_from_url(payload)?
+        record_output(mut outputs, mut cond_values, "repo_slug", slug)
+        record_output(mut outputs, mut cond_values, "repo_owner_name", owner_repo)
+        record_output(mut outputs, mut cond_values, "repo_host", host_low)
+        return
+    }
+
+    if kind == "capture_merged_sha" {
+        let sha = payload.trim()
+        if sha.is_empty() {
+            fail .StepFailed("step ${step.step_index} ('${step.action}') failed to resolve HEAD SHA")
+        }
+        check_bucket_a_safe(sha)?
+        record_output(mut outputs, mut cond_values, "merged_sha", sha)
+        cond_values.insert("steps.${step.step_index}.outputs.merged_sha", sha)
+        return
+    }
+
+    if kind == "capture_epic_url" {
+        let url = payload.trim()
+        let epic_num = parse_issue_number_from_url(url, "step ${step.step_index} ('${step.action}')")?
+        record_output(mut outputs, mut cond_values, "epic_url", url)
+        record_output(mut outputs, mut cond_values, "epic_number", epic_num)
+        return
+    }
+
+    if kind == "validate_ci_status_json" {
+        if inputs.get_view_str("expected_ci_status_sha256") is .Some(tv) {
+            let exp_sha = exec_ascii_lower(typed_value_to_str(tv).trim())
+            if !exp_sha.is_empty() {
+                let actual_sha = sha256_hex(payload)
+                if actual_sha != exp_sha {
+                    fail .StepFailed("ci_status_file freshness check failed: expected=${exp_sha}, actual=${actual_sha}")
+                }
+            }
+        }
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON in ci_status_file"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(ci_val) = root.get_view_str("ci_green") else {
+            fail .StepFailed("ci_status_file missing required boolean 'ci_green'")
+        }
+        let .Some(ci_green) = ci_val.as_bool() else {
+            fail .StepFailed("invalid 'ci_green' in ci_status_file: must be bool")
+        }
+        if !ci_green {
+            record_output(mut outputs, mut cond_values, "ci_green", "false")
+            fail .StepFailed("ci_status_file reports ci_green=false")
+        }
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+        return
+    }
+
+    if kind == "validate_pr_ci_and_head" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty response from gh pr view")
+        }
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from gh pr view"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(head_v) = root.get_view_str("headRefOid") else {
+            fail .StepFailed("missing headRefOid in gh pr view response")
+        }
+        let .Some(head_sv) = head_v.as_str_view() else {
+            fail .StepFailed("invalid headRefOid in gh pr view response")
+        }
+        let head_oid = head_sv.to_owned().trim()
+        if head_oid.is_empty() {
+            fail .StepFailed("empty headRefOid in gh pr view response")
+        }
+        check_bucket_a_safe(head_oid)?
+
+        if inputs.get_view_str("expected_head_sha") is .Some(tv) {
+            let exp = typed_value_to_str(tv).trim()
+            if !exp.is_empty() && exec_ascii_lower(head_oid) != exec_ascii_lower(exp) {
+                fail .StepFailed("headRefOid_mismatch: expected ${exp}, got ${head_oid}")
+            }
+        }
+
+        let .Some(rollup) = root.get_view_str("statusCheckRollup") else {
+            fail .StepFailed("missing statusCheckRollup in gh pr view response")
+        }
+        if !rollup.is_array() {
+            fail .StepFailed("invalid statusCheckRollup in gh pr view response")
+        }
+        for i in 0..rollup.len() {
+            if rollup.at_view(i) is .Some(entry) {
+                if !entry.is_object() {
+                    fail .StepFailed("invalid statusCheckRollup entry at index ${i}")
+                }
+                let st_raw = obj_str_field(entry, "status")
+                let conc_raw = obj_str_field(entry, "conclusion")
+                let st_low = exec_ascii_lower(st_raw.trim())
+                let conc_low = exec_ascii_lower(conc_raw.trim())
+                if st_low != "completed" || !is_allowed_ci_conclusion(conc_low) {
+                    fail .StepFailed("stale_or_failing_ci_check at index ${i}: status=${st_raw} conclusion=${conc_raw}")
+                }
+            }
+        }
+
+        record_output(mut outputs, mut cond_values, "head_ref_oid", head_oid)
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+        return
+    }
+
+    if kind == "validate_done_json" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid DONE.json"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(st_v) = root.get_view_str("status") else {
+            fail .StepFailed("DONE.json missing required 'status' field")
+        }
+        let .Some(st_sv) = st_v.as_str_view() else {
+            fail .StepFailed("DONE.json 'status' must be a string")
+        }
+        let status_str = st_sv.to_owned()
+        let status_low = exec_ascii_lower(status_str.trim())
+        if status_low != "completed" && status_low != "done" && status_low != "success" {
+            fail .StepFailed("DONE.json status '${status_str}' is not an approved terminal status")
+        }
+        if root.get_view_str("conversation_id") is .Some(cid_v) {
+            if cid_v.as_str_view() is .Some(cid_sv) {
+                let done_cid = cid_sv.to_owned().trim()
+                if !done_cid.is_empty() {
+                    if inputs.get_view_str("lane_id") is .Some(lane_tv) {
+                        let lane_id = typed_value_to_str(lane_tv).trim()
+                        if !lane_id.is_empty() && done_cid != lane_id {
+                            fail .StepFailed("DONE.json conversation_id '${done_cid}' does not match lane_id '${lane_id}'")
+                        }
+                    }
+                }
+            }
+        }
+        record_output(mut outputs, mut cond_values, "done_valid", "true")
+        record_output(mut outputs, mut cond_values, "done_status", status_str)
+        return
+    }
+
+    if kind == "extract_p0_count" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid audit JSON"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let found_count: Option<i64> = .None
+        if root.get_view_str("p0_count") is .Some(p0_v) {
+            let n = parse_non_neg_int_json(p0_v, "p0_count")?
+            found_count = .Some(n)
+        }
+        if root.get_view_str("summary") is .Some(sum_v) {
+            if sum_v.is_object() {
+                if sum_v.get_view("by_severity") is .Some(by_sev) {
+                    if by_sev.is_object() {
+                        if by_sev.get_view("P0") is .Some(sev_p0) {
+                            let n2 = parse_non_neg_int_json(sev_p0, "summary.by_severity.P0")?
+                            if found_count is .Some(prev) && prev != n2 {
+                                fail .StepFailed("conflicting audit counts for 'p0_count' and 'summary.by_severity.P0'")
+                            }
+                            found_count = .Some(n2)
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(p0_count) = found_count else {
+            fail .StepFailed("audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field")
+        }
+        record_output(mut outputs, mut cond_values, "p0_count", "${p0_count}")
+        if p0_count != 0 {
+            fail .StepFailed("board audit reported ${p0_count} P0 findings")
+        }
+        return
+    }
+
+    if kind == "audit_open_issues_p0" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty JSON response from gh issue list during board audit")
+        }
+        let arr = std.json.Value.parse(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from gh issue list during board audit"),
+        }
+        if !arr.is_array() {
+            fail .StepFailed("expected JSON array from gh issue list during board audit")
+        }
+        if arr.len() >= 1000u64 {
+            fail .StepFailed("live board audit truncated: gh issue list returned ${arr.len()} items (limit=1000); provide paginated audit_json_path")
+        }
+        let status_conflict_p0: u64 = 0u64
+        let open_checked: u64 = 0u64
+        let open_nums = std.bytes.Bytes.new()
+        let first_num = true
+        let open_issue_set = new_secure_bool_map()?
+        let relation_edges: std.SecureMap<str, Vec<u64>> = std.SecureMap.new<str, Vec<u64>>() catch {
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(issue) {
+                if !issue.is_object() {
+                    fail .StepFailed("invalid issue object at index ${i} in gh issue list")
+                }
+                let .Some(num_v) = issue.get_view("number") else {
+                    fail .StepFailed("issue at index ${i} missing 'number' field")
+                }
+                let num = parse_pos_u64_json(num_v, "issues[${i}].number")?
+                collect_issue_relation_edges(issue, num, mut relation_edges)?
+
+                let state_raw = obj_str_field(issue, "state").trim()
+                let state_low = if state_raw.is_empty() { "open" } else { exec_ascii_lower(state_raw) }
+                if state_low != "open" {
+                    continue
+                }
+                open_checked += 1u64
+                let num_key = "${num}"
+                open_issue_set.insert(num_key.clone(), true)
+                if !first_num {
+                    open_nums.push_byte(',')
+                }
+                first_num = false
+                open_nums.push_str(num_key)
+
+                let seen_statuses = new_secure_bool_map()?
+                if issue.get_view("labels") is .Some(lbls) {
+                    if lbls.is_array() {
+                        for j in 0..lbls.len() {
+                            if lbls.at_view(j) is .Some(lb) {
+                                let lname: str = if lb.as_str_view() is .Some(sv) {
+                                    sv.to_owned()
+                                } else if lb.is_object() {
+                                    obj_str_field(lb, "name")
+                                } else {
+                                    ""
+                                }
+                                let low = exec_ascii_lower(lname.trim())
+                                if low.starts_with("status:") {
+                                    seen_statuses.insert(move low, true)
+                                }
+                            }
+                        }
+                    }
+                }
+                if seen_statuses.len() > 1u64 {
+                    status_conflict_p0 += 1u64
+                }
+            }
+        }
+
+        let cycle_p0 = count_relation_cycles(relation_edges, open_issue_set)?
+        let open_p0_total = status_conflict_p0 + cycle_p0
+        let open_csv = open_nums.to_str() ?? ""
+        record_output(mut outputs, mut cond_values, "open_issues_checked", "${open_checked}")
+        record_output(mut outputs, mut cond_values, "status_conflict_p0_count", "${status_conflict_p0}")
+        record_output(mut outputs, mut cond_values, "relation_cycle_p0_count", "${cycle_p0}")
+        record_output(mut outputs, mut cond_values, "open_issues_p0_count", "${open_p0_total}")
+        record_output(mut outputs, mut cond_values, "open_issue_numbers", open_csv)
+        return
+    }
+
+    if kind == "audit_merged_prs_p0" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty JSON response from gh pr list during board audit")
+        }
+        let arr = std.json.Value.parse(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from gh pr list during board audit"),
+        }
+        if !arr.is_array() {
+            fail .StepFailed("expected JSON array from gh pr list during board audit")
+        }
+        if arr.len() >= 1000u64 {
+            fail .StepFailed("live board audit truncated: gh pr list returned ${arr.len()} items (limit=1000); provide paginated audit_json_path")
+        }
+
+        let open_set = new_secure_bool_map()?
+        if lookup_condition_value(cond_values, "outputs.open_issue_numbers") is .Some(csv) {
+            if !csv.trim().is_empty() {
+                for p in csv.split(",") {
+                    let t = p.trim()
+                    if !t.is_empty() {
+                        open_set.insert(move t, true)
+                    }
+                }
+            }
+        }
+        let open_p0: u64 = match lookup_condition_value(cond_values, "outputs.open_issues_p0_count") {
+            .Some(s) => std.num.parse_u64(s.trim()) catch {
+                std.Malformed { .. } => fail .StepFailed("missing open_issues_p0_count prior to merged PR audit"),
+                std.Overflow { .. } => fail .StepFailed("overflow in open_issues_p0_count"),
+            },
+            .None => fail .StepFailed("missing open_issues_p0_count prior to merged PR audit"),
+        }
+
+        let flagged_unclosed = new_secure_bool_map()?
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(pr) {
+                if !pr.is_object() {
+                    fail .StepFailed("invalid PR object at index ${i} in gh pr list")
+                }
+                let pr_title = obj_str_field(pr, "title")
+                let pr_body = obj_str_field(pr, "body")
+                if !pr_title.is_empty() || !pr_body.is_empty() {
+                    let combined = "${pr_title}\n${pr_body}"
+                    for ref_num in extract_closing_issue_refs(combined) {
+                        let key = "${ref_num}"
+                        if open_set.contains_str(key) {
+                            flagged_unclosed.insert(move key, true)
+                        }
+                    }
+                }
+                if pr.get_view("closingIssuesReferences") is .Some(refs_v) {
+                    let ref_list_opt: Option<std.json.Value> = if refs_v.is_array() {
+                        .Some(refs_v.to_owned())
+                    } else if refs_v.is_object() {
+                        match refs_v.get_view("nodes") {
+                            .Some(nodes) if nodes.is_array() => .Some(nodes.to_owned()),
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    if ref_list_opt is .Some(ref_arr) {
+                        for j in 0..ref_arr.len() {
+                            if ref_arr.at_view(j) is .Some(r_item) {
+                                if r_item.is_object() {
+                                    if r_item.get_view("number") is .Some(n_v) {
+                                        if parse_opt_pos_u64_json(n_v) is .Some(n_u) {
+                                            let key = "${n_u}"
+                                            if open_set.contains_str(key) {
+                                                flagged_unclosed.insert(move key, true)
+                                            }
+                                        }
+                                    }
+                                } else if parse_opt_pos_u64_json(r_item) is .Some(n_u2) {
+                                    let key = "${n_u2}"
+                                    if open_set.contains_str(key) {
+                                        flagged_unclosed.insert(move key, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let unclosed_p0 = flagged_unclosed.len()
+        let total_p0 = open_p0 + unclosed_p0
+        record_output(mut outputs, mut cond_values, "merged_pr_unclosed_p0_count", "${unclosed_p0}")
+        record_output(mut outputs, mut cond_values, "p0_count", "${total_p0}")
+        if total_p0 != 0u64 {
+            fail .StepFailed("live board audit reported ${total_p0} P0 findings (open_issues_p0=${open_p0}, merged_pr_unclosed=${unclosed_p0})")
+        }
+        return
+    }
+
+    if kind == "validate_handoff_json" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let _root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid SHIFT_HANDOFF.json"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        record_output(mut outputs, mut cond_values, "handoff_valid", "true")
+        return
+    }
+
+    if kind == "validate_active_shift_card" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let card = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid successor shift card JSON"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let expected_cid = match inputs.get_view_str("new_shift_id") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "",
+        }
+        let card_cid = map_str_field(card, "conversation_id").trim()
+        if expected_cid.is_empty() || card_cid != expected_cid {
+            fail .StepFailed("successor shift card conversation_id '${card_cid}' does not match '${expected_cid}'")
+        }
+        if card.get_view_str("retired") is .Some(rv) {
+            if rv.as_bool() is .Some(true) {
+                fail .StepFailed("successor shift card '${expected_cid}' is retired")
+            }
+        }
+        if card.get_view_str("archived") is .Some(av) {
+            if av.as_bool() is .Some(true) {
+                fail .StepFailed("successor shift card '${expected_cid}' is archived")
+            }
+        }
+        if !map_str_field(card, "archived_utc").trim().is_empty() {
+            fail .StepFailed("successor shift card '${expected_cid}' has archived_utc set")
+        }
+        if !map_str_field(card, "retired_utc").trim().is_empty() {
+            fail .StepFailed("successor shift card '${expected_cid}' has retired_utc set")
+        }
+        if !map_str_field(card, "successor_cid").trim().is_empty() {
+            fail .StepFailed("successor shift card '${expected_cid}' already has successor_cid set")
+        }
+        let has_active_field = false
+        if card.get_view_str("active") is .Some(act_v) {
+            has_active_field = true
+            let .Some(is_act) = act_v.as_bool() else {
+                fail .StepFailed("successor shift card '${expected_cid}' has non-boolean 'active' field")
+            }
+            if !is_act {
+                fail .StepFailed("successor shift card '${expected_cid}' has active=false")
+            }
+        }
+        let has_state_field = false
+        if card.get_view_str("status") is .Some(st_v) {
+            has_state_field = true
+            let st_s = match st_v.as_str_view() {
+                .Some(sv) => sv.to_owned(),
+                .None => "",
+            }
+            if !is_active_shift_status(exec_ascii_lower(st_s.trim())) {
+                fail .StepFailed("successor shift card '${expected_cid}' has non-active status '${st_s}'")
+            }
+        }
+        if card.get_view_str("state") is .Some(st_v2) {
+            has_state_field = true
+            let st_s2 = match st_v2.as_str_view() {
+                .Some(sv) => sv.to_owned(),
+                .None => "",
+            }
+            if !is_active_shift_status(exec_ascii_lower(st_s2.trim())) {
+                fail .StepFailed("successor shift card '${expected_cid}' has non-active state '${st_s2}'")
+            }
+        }
+        if !has_state_field && !has_active_field {
+            let lv = map_str_field(card, "level").trim()
+            let cu = map_str_field(card, "created_utc").trim()
+            if lv.is_empty() || cu.is_empty() {
+                fail .StepFailed("successor shift card '${expected_cid}' missing active lifecycle metadata")
+            }
+        }
+        record_output(mut outputs, mut cond_values, "successor_card_active", "true")
+        return
+    }
+
+    if kind == "validate_resolved_successor" {
+        let expected_cid = match inputs.get_view_str("new_shift_id") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "",
+        }
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty response resolving successor '${expected_cid}'")
+        }
+        let arr = std.json.Value.parse(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON resolving successor '${expected_cid}'"),
+        }
+        if !arr.is_array() || arr.len() == 0u64 {
+            fail .StepFailed("cannot confirm active successor '${expected_cid}': directory resolve returned empty array")
+        }
+        let verified = false
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(entry) {
+                if entry.is_object() {
+                    let cid = obj_str_field(entry, "conversation_id").trim()
+                    let src = exec_ascii_lower(obj_str_field(entry, "source").trim())
+                    if cid == expected_cid && (src == "directory" || src == "shift_card") {
+                        verified = true
+                    }
+                }
+            }
+        }
+        if !verified {
+            fail .StepFailed("cannot confirm active successor '${expected_cid}': no directory or shift_card match (raw_uuid rejected)")
+        }
+        record_output(mut outputs, mut cond_values, "successor_resolved", "true")
+        return
+    }
+
+    if kind == "validate_rebind_response" {
+        let expected_cid = match inputs.get_view_str("new_shift_id") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "",
+        }
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON response from directory rebind"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let bound_cid = map_str_field(root, "conversation_id").trim()
+        if bound_cid != expected_cid {
+            fail .StepFailed("directory rebind returned conversation_id '${bound_cid}', expected '${expected_cid}'")
+        }
+        record_output(mut outputs, mut cond_values, "rebind_verified", "true")
+        return
+    }
+
+    if kind == "validate_directory_role_owner" {
+        let expected_cid = match inputs.get_view_str("new_shift_id") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "",
+        }
+        let old_cid = match inputs.get_view_str("old_shift_id") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "",
+        }
+        let role_key = match inputs.get_view_str("role_key") {
+            .Some(tv) => typed_value_to_str(tv).trim(),
+            .None => "@l0",
+        }
+        let exact_role_key = role_key.trim()
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty JSON response from directory load confirming role '${exact_role_key}'")
+        }
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from directory load confirming role '${exact_role_key}'"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(entries_v) = root.get_view_str("entries") else {
+            fail .StepFailed("directory load response missing 'entries' object for role '${exact_role_key}'")
+        }
+        if !entries_v.is_object() {
+            fail .StepFailed("directory load 'entries' is not an object for role '${exact_role_key}'")
+        }
+        let entries_map = json_val_to_secure_map(entries_v)?
+        let .Some(exact_ev) = entries_map.get_view_str(exact_role_key) else {
+            fail .StepFailed("directory missing exact role binding entry for '${exact_role_key}'")
+        }
+        if !exact_ev.is_object() {
+            fail .StepFailed("directory role binding entry for '${exact_role_key}' is not an object")
+        }
+        let role_entry = json_val_to_secure_map(exact_ev)?
+        let bound_cid = map_str_field(role_entry, "conversation_id").trim()
+        if bound_cid.is_empty() {
+            fail .StepFailed("directory entry for '${exact_role_key}' has empty conversation_id")
+        }
+        if bound_cid == old_cid {
+            fail .StepFailed("stale role ownership: directory '${exact_role_key}' still points to predecessor '${old_cid}'")
+        }
+        if bound_cid != expected_cid {
+            fail .StepFailed("directory '${exact_role_key}' points to '${bound_cid}', expected successor '${expected_cid}'")
+        }
+        let role_low = exec_ascii_lower(exact_role_key)
+        let ekeys = entries_map.keys()
+        ekeys.sort()
+        for k in ekeys {
+            if k == exact_role_key {
+                continue
+            }
+            if exec_ascii_lower(k.trim()) == role_low {
+                let conflict_cid: str = match entries_map.get_view_str(k) {
+                    .Some(ev) if ev.is_object() => {
+                        let emap = json_val_to_secure_map(ev)?
+                        map_str_field(emap, "conversation_id").trim()
+                    },
+                    _ => "",
+                }
+                if conflict_cid != expected_cid {
+                    fail .StepFailed("conflicting case-variant directory role key '${k}' points to '${conflict_cid}', expected '${expected_cid}' for '${exact_role_key}'")
+                }
+            }
+        }
+        record_output(mut outputs, mut cond_values, "role_owner_verified", "true")
+        return
+    }
+
+    fail .StepFailed("unknown output_kind '${kind}' on step ${step.step_index}")
+}
+
+pub fn apply_dry_run_output_kind(
+    step: StepSpec,
+    inputs: std.SecureMap<str, TypedValue>,
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+) {
+    let kind = step.output_kind.trim()
+    if kind == "set_checks_passed" {
+        record_output(mut outputs, mut cond_values, "checks_passed", "true")
+    } else if kind == "capture_gh_repo_slug" {
+        record_output(mut outputs, mut cond_values, "repo_slug", "github.com/dry-run-owner/dry-run-repo")
+        record_output(mut outputs, mut cond_values, "repo_owner_name", "dry-run-owner/dry-run-repo")
+        record_output(mut outputs, mut cond_values, "repo_host", "github.com")
+    } else if kind == "extract_p0_count" || kind == "audit_merged_prs_p0" {
+        record_output(mut outputs, mut cond_values, "p0_count", "0")
+    } else if kind == "audit_open_issues_p0" {
+        record_output(mut outputs, mut cond_values, "open_issues_p0_count", "0")
+        record_output(mut outputs, mut cond_values, "open_issue_numbers", "")
+    } else if kind == "validate_pr_ci_and_head" {
+        let sha = if inputs.get_view_str("expected_head_sha") is .Some(tv) {
+            let s = typed_value_to_str(tv).trim()
+            if s.is_empty() { "dry-run-sha" } else { s }
+        } else {
+            "dry-run-sha"
+        }
+        record_output(mut outputs, mut cond_values, "head_ref_oid", sha)
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+    } else if kind == "capture_merged_sha" {
+        record_output(mut outputs, mut cond_values, "merged_sha", "dry-run-sha")
+    } else if kind == "capture_epic_url" {
+        record_output(mut outputs, mut cond_values, "epic_url", "https://example.invalid/dry-run/issues/1")
+        record_output(mut outputs, mut cond_values, "epic_number", "1")
+    } else if kind == "validate_done_json" {
+        record_output(mut outputs, mut cond_values, "done_valid", "true")
+    } else if kind == "validate_handoff_json" {
+        record_output(mut outputs, mut cond_values, "handoff_valid", "true")
+    } else if kind == "validate_active_shift_card" {
+        record_output(mut outputs, mut cond_values, "successor_card_active", "true")
+    } else if kind == "validate_resolved_successor" {
+        record_output(mut outputs, mut cond_values, "successor_resolved", "true")
+    } else if kind == "validate_rebind_response" {
+        record_output(mut outputs, mut cond_values, "rebind_verified", "true")
+    } else if kind == "validate_directory_role_owner" {
+        record_output(mut outputs, mut cond_values, "role_owner_verified", "true")
+    } else if kind == "archive_lane_card" || kind == "archive_predecessor_card" {
+        record_output(mut outputs, mut cond_values, "archived_cards_count", "0")
+    } else if kind == "rebind_child_shift_cards" {
+        record_output(mut outputs, mut cond_values, "rebound_children_count", "0")
+    }
+}

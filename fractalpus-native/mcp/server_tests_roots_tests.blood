@@ -1,0 +1,741 @@
+namespace fractalpus.mcp
+
+// MCP roots/list discovery, stdio session correlation, file:/// URI decoding,
+// 5-tier workspace root precedence, fail-closed root rejections, and refresh gating
+// (sections 6-10, 18, 21, 27).
+
+// =========================================================================
+// 6. MCP roots/list handshake, list_changed refresh, error clear, inbound
+// =========================================================================
+
+test "mcp roots/list handshake, refresh notification, error clear, and inbound roots/list" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let session = McpSession.new("/server-fallback")
+
+            let init_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
+            assert session.client_supports_roots
+
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+
+            let req1_json = expect_some(take_pending_roots_request(mut session))
+            let req1_map = match parse_json_obj_opt(req1_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req1_id = secure_get_i64(req1_map, "id", 0i64)
+            assert req1_id > 0i64
+            assert secure_get_str(req1_map, "method", "") == "roots/list"
+            assert session.pending_roots_req_id == req1_id
+            expect_none(take_pending_roots_request(mut session))
+
+            // Client returns roots/list response matching req1_id
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req1_id,\"result\":{\"roots\":[{\"uri\":\"file:///client-ws\",\"name\":\"client\"}]}}",
+            ))
+            assert session.pending_roots_req_id == 0i64
+            assert session.client_roots.len() == 1u64
+            assert session.client_roots[0u64] == "/client-ws"
+
+            // Inbound roots/list request reflects active client roots
+            let inbound_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"roots/list\",\"params\":{}}",
+            ))
+            assert inbound_resp.contains("/client-ws")
+            assert inbound_resp.contains("\"roots\"")
+
+            // notifications/roots/list_changed schedules new outbound request with incremented id
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            let req2_json = expect_some(take_pending_roots_request(mut session))
+            let req2_map = match parse_json_obj_opt(req2_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req2_id = secure_get_i64(req2_map, "id", 0i64)
+            assert req2_id > req1_id
+            assert session.pending_roots_req_id == req2_id
+
+            // Direct apply_roots_list_response error clears stale client_roots
+            let err_map = match parse_json_obj_opt("{\"jsonrpc\":\"2.0\",\"id\":$req2_id,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}") {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !apply_roots_list_response(mut session, err_map)
+            assert session.client_roots.len() == 0u64
+            assert session.pending_roots_req_id == 0i64
+        }
+    }
+}
+
+// =========================================================================
+// 7. run_stdio_server_session emits outbound roots/list & correlates responses
+// =========================================================================
+
+test "mcp run_stdio_server_session emits outbound roots/list after initialized" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/mcp-stdio-roots"
+            seed_mcp_repo(root)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
+
+            let session = McpSession.new(root)
+            let code = run_stdio_server_session(mut session)
+            assert code == 0u8
+
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let raw_lines = stdout.split("\n")
+            let lines: Vec<str> = Vec.new()
+            for rl in raw_lines {
+                let t = rl.trim()
+                if !t.is_empty() {
+                    lines.push(t)
+                }
+            }
+            assert lines.len() == 3u64
+
+            // Line 0: initialize response for id 1
+            let m0 = match parse_json_obj_opt(lines[0u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(m0, "id", 0i64) == 1i64
+            match m0.get_view_str("result") {
+                .Some(rv) => assert val_get_str(rv, "protocolVersion", "") == PROTOCOL_VERSION,
+                .None => assert false,
+            }
+
+            // Line 1: outbound server-initiated roots/list request with id 1
+            let m1 = match parse_json_obj_opt(lines[1u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(m1, "method", "") == "roots/list"
+            let req_id = secure_get_i64(m1, "id", 0i64)
+            assert req_id == 1i64
+            assert session.pending_roots_req_id == req_id
+
+            // Line 2: ping response for id 2
+            let m2 = match parse_json_obj_opt(lines[2u64]) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(m2, "id", 0i64) == 2i64
+            match m2.get_view_str("result") {
+                .Some(rv) => assert rv.is_object(),
+                .None => assert false,
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 8. Win32 + POSIX file:/// URI decoding
+// =========================================================================
+
+test "mcp decode_file_uri handles Win32, POSIX, percent-encoding, and rejects unsafe URIs" {
+    provide { std.sys.Host } {
+        let p_home = "/ho"
+        let posix_base = "${p_home}me/demo"
+        assert expect_some(decode_file_uri("file:///C:/foo/bar")) == "C:/foo/bar"
+        assert expect_some(decode_file_uri("file:///C%3A/foo%20bar")) == "C:/foo bar"
+        assert expect_some(decode_file_uri("file://localhost/C:/foo/bar")) == "C:/foo/bar"
+        assert expect_some(decode_file_uri("file://${posix_base}/repo")) == "${posix_base}/repo"
+        assert expect_some(decode_file_uri("file://${posix_base}/my%20repo")) == "${posix_base}/my repo"
+
+        expect_none(decode_file_uri("file://${posix_base}/bad%00name"))
+        expect_none(decode_file_uri("file://${posix_base}/bad%ZZ"))
+        expect_none(decode_file_uri("https://example.com/repo"))
+        expect_none(decode_file_uri("file://${posix_base}/../etc"))
+        expect_none(decode_file_uri("file://evil/share"))
+        expect_none(decode_file_uri("file://./relative"))
+        expect_none(decode_file_uri("file:///C:relative"))
+    }
+}
+
+test "mcp preserves decoded trailing whitespace for bus writes and ledger entries" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let sibling = "/tmp/project"
+            let selected = "/tmp/project "
+            std.sys.Fs.make_dir_all(std.path.join(sibling, ".ops"))?
+            std.sys.Fs.make_dir_all(std.path.join(selected, ".ops"))?
+            let session = McpSession.new(".")
+            let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///tmp/project%20\"}}")
+            assert expect_root_ok(resolve_workspace_root_with_env("", session, "", "")) == selected
+            let sent = expect_some(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_send\",\"arguments\":{\"topic\":\"sync\",\"recipient\":\"cos\",\"message\":\"ready\"}}}"))
+            assert sent.contains("cos.jsonl")
+            assert fs_exists_bool(std.path.join(selected, ".ops/bus_inbox/cos.jsonl"))
+            let delivered = ledger_lines_for(selected)
+            assert delivered.len() == 2u64
+            assert delivered[0u64].contains("\"state\":\"invoked\"")
+            assert delivered[1u64].contains("\"state\":\"effective\"")
+
+            // Rejected overrides also use the unmodified client root for telemetry.
+            let rejected = expect_some(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{\"repo_root\":\"../outside\"}}}"))
+            assert rejected.contains("unsafe_path")
+            let after_rejection = ledger_lines_for(selected)
+            assert after_rejection.len() == 3u64
+            assert after_rejection[2u64].contains("\"state\":\"invoked\"")
+            assert !fs_exists_bool(std.path.join(sibling, ".ops/bus_inbox"))
+            assert !fs_exists_bool(std.path.join(sibling, ".ops/capability_ledger.jsonl"))
+        }
+    }
+}
+
+test "mcp implicit sends fail closed after empty or non-file workspace discovery" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            seed_mcp_repo("/selected")?
+            seed_mcp_repo("/fallback")?
+            seed_mcp_repo("/env")?
+            let send = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bus_send\",\"arguments\":{\"topic\":\"blocked\",\"recipient\":\"safe\",\"payload\":{\"msg\":\"unreachable\"}}}}"
+            let invalid_sets: Vec<str> = [
+                "[]", "[{\"uri\":\".\"}]", "[\"relative\"]", "[\"/bare\"]",
+                "[{\"uri\":\"file://./relative\"}]", "[{\"uri\":\"https://example.com\"}]",
+            ]
+            for i in 0u64..invalid_sets.len() {
+                let invalid = invalid_sets[i]
+                let session = McpSession.with_env("/fallback", "/env", "")
+                let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"roots\":{}}}}")
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+                let _first = expect_some(take_pending_roots_request(mut session))
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots\":[{\"uri\":\"file:///selected\"}]}}"))
+                assert expect_root_ok(resolve_workspace_root_with_env("", session, "/env", "")) == "/selected"
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}"))
+                let _refresh = expect_some(take_pending_roots_request(mut session))
+                expect_none(handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"roots\":$invalid}}"))
+                assert session.client_roots.is_empty()
+                assert session.roots_discovery_failed
+                let blocked = expect_some(handle_jsonrpc_line_session(mut session, send))
+                assert blocked.contains("roots_discovery_failed")
+                assert blocked.contains("-32002")
+            }
+            let initial = McpSession.new("/fallback")
+            let _init = handle_jsonrpc_line_session(mut initial, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"rootUri\":\".\",\"roots\":[\"relative\"]}}")
+            assert expect_some(handle_jsonrpc_line_session(mut initial, send)).contains("roots_discovery_failed")
+            assert !fs_exists_bool("/selected/.ops/bus_inbox")
+            assert !fs_exists_bool("/fallback/.ops/bus_inbox")
+            assert !fs_exists_bool("/env/.ops/bus_inbox")
+            assert !fs_exists_bool(".ops/bus_inbox")
+        }
+    }
+}
+
+priv layer McpBrokenStdout: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes.len > 0u64
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<stdout>" }
+    }
+    ..
+}
+
+test "mcp stdio aborts failed roots request writes and commits a successful retry" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let session = McpSession.new("/fallback")
+            let _init = handle_jsonrpc_line_session(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"roots\":{}}}}")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            provide { McpBrokenStdout } {
+                let _code = run_stdio_server_session(mut session)
+            }
+            assert session.initialized
+            assert session.roots_discovery_failed
+            assert !is_roots_refresh_pending(session)
+            assert session.pending_roots_req_id == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
+            let _retry = run_stdio_server_session(mut session)
+            assert session.pending_roots_req_id > 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("roots/list")
+        }
+    }
+}
+
+// =========================================================================
+// 9. Exact 5-tier workspace root precedence
+// =========================================================================
+
+test "mcp resolve_workspace_root enforces exact 5-tier precedence" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            let s_all = McpSession.with_env("/explicit", "/env-ws", "/env-repo")
+            s_all.client_roots.push("/client-ws")
+
+            // 1. arg_repo_root beats everything
+            assert expect_root_ok(resolve_workspace_root_with_env("/arg-ws", s_all, "/env-ws", "/env-repo")) == "/arg-ws"
+
+            // 2. client_roots beats explicit_server_root and env vars
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_all, "/env-ws", "/env-repo")) == "/client-ws"
+
+            // 3. explicit_server_root (non-empty, not ".") beats env vars
+            let s_exp = McpSession.with_env("/explicit", "/env-ws", "/env-repo")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_exp, "/env-ws", "/env-repo")) == "/explicit"
+
+            // 4. FRACTALPUS_WORKSPACE_ROOT beats FRACTALPUS_REPO_ROOT and "."
+            let s_dot = McpSession.new(".")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_dot, "/env-ws", "/env-repo")) == "/env-ws"
+
+            // 5. FRACTALPUS_REPO_ROOT beats "."
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_dot, "", "/env-repo")) == "/env-repo"
+
+            // 6. Empty all -> "."
+            let s_empty = McpSession.new("")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_empty, "", "")) == "."
+
+            // Env-effectful resolve_workspace_root with std.sys.Env.Test
+            std.sys.Env.Test.set("FRACTALPUS_WORKSPACE_ROOT", "/test-env-ws")
+            std.sys.Env.Test.set("FRACTALPUS_REPO_ROOT", "/test-env-repo")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "/test-env-ws"
+
+            std.sys.Env.Test.unset("FRACTALPUS_WORKSPACE_ROOT")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "/test-env-repo"
+
+            std.sys.Env.Test.unset("FRACTALPUS_REPO_ROOT")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "."
+        }
+    }
+}
+
+// =========================================================================
+// 10. Fail-closed rejections: plugin install dir, traversal, NUL, ADS
+// =========================================================================
+
+test "mcp fail-closed rejections for plugin install dir and unsafe root/path syntax" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let wu_hi = "C:\\Us"
+            let wu_lo = "c:/Us"
+            let ph = "/ho"
+            let win_plugin = "${wu_hi}ers\\alice\\.gemini\\config\\plugins\\fractalpus"
+            let win_plugin_sub = "${wu_lo}ers/alice/.Gemini/Config/Plugins/Fractalpus/sub"
+            let posix_plugin = "${ph}me/u/.gemini/config/plugins/fractalpus"
+            let noncanon_dot = "${ph}me/u/.gemini/./config/plugins/fractalpus"
+            let noncanon_dbl = "${ph}me/u/.gemini//config/plugins/fractalpus"
+
+            assert is_plugin_install_dir(win_plugin)
+            assert is_plugin_install_dir(win_plugin_sub)
+            assert is_plugin_install_dir(posix_plugin)
+            assert is_plugin_install_dir(noncanon_dot)
+            assert is_plugin_install_dir(noncanon_dbl)
+            assert !is_plugin_install_dir("${ph}me/u/projects/fractalpus")
+
+            assert is_unsafe_root_or_path("../etc")
+            assert is_unsafe_root_or_path("C:foo")
+            assert is_unsafe_root_or_path("foo.txt:stream")
+            assert is_unsafe_root_or_path("C:/repo/a.txt:hidden")
+
+            let valid_root = "/mcp-valid-session-root"
+            seed_mcp_repo(valid_root)?
+            let session = McpSession.new(valid_root)
+
+            // Explicit arg_repo_root pointing to plugin dir MUST NOT fall back to session root
+            let e_win = expect_root_err(resolve_workspace_root_with_env(win_plugin, session, "", ""))
+            assert e_win == "plugin_install_dir_forbidden"
+            let e_sub = expect_root_err(resolve_workspace_root_with_env(win_plugin_sub, session, "", ""))
+            assert e_sub == "plugin_install_dir_forbidden"
+            let e_posix = expect_root_err(resolve_workspace_root_with_env(posix_plugin, session, "", ""))
+            assert e_posix == "plugin_install_dir_forbidden"
+            let e_dot = expect_root_err(resolve_workspace_root_with_env(noncanon_dot, session, "", ""))
+            assert e_dot == "plugin_install_dir_forbidden"
+            let e_dbl = expect_root_err(resolve_workspace_root_with_env(noncanon_dbl, session, "", ""))
+            assert e_dbl == "plugin_install_dir_forbidden"
+
+            // JSON-RPC calls with plugin dir arg_repo_root return isError: true
+            let win_plugin_json = json_str(win_plugin)
+            let (p_err, p_text) = call_tool_session_json(
+                mut session,
+                101,
+                "fractalpus_status",
+                "{\"repo_root\":${win_plugin_json}}",
+            )
+            assert p_err
+            assert p_text.contains("plugin_install_dir_forbidden")
+
+            let win_sub_json = json_str(win_plugin_sub)
+            let (ps_err, ps_text) = call_tool_session_json(
+                mut session,
+                102,
+                "fractalpus_status",
+                "{\"repo_root\":${win_sub_json}}",
+            )
+            assert ps_err
+            assert ps_text.contains("plugin_install_dir_forbidden")
+
+            let posix_plugin_json = json_str(posix_plugin)
+            let (pp_err, pp_text) = call_tool_session_json(
+                mut session,
+                103,
+                "fractalpus_status",
+                "{\"repo_root\":${posix_plugin_json}}",
+            )
+            assert pp_err
+            assert pp_text.contains("plugin_install_dir_forbidden")
+
+            // Traversal, NUL (\u0000 in JSON), drive-relative, and Win32 ADS rejected
+            let (t_err, _) = call_tool_session_json(mut session, 104, "fractalpus_status", "{\"repo_root\":\"../outside\"}")
+            assert t_err
+
+            let (nul_err, _) = call_tool_session_json(mut session, 105, "fractalpus_status", "{\"repo_root\":\"/safe\\u0000bad\"}")
+            assert nul_err
+
+            let (dr_err, _) = call_tool_session_json(mut session, 106, "fractalpus_status", "{\"repo_root\":\"C:foo\"}")
+            assert dr_err
+
+            let (ads1_err, _) = call_tool_session_json(mut session, 107, "fractalpus_status", "{\"repo_root\":\"foo.txt:stream\"}")
+            assert ads1_err
+
+            let (ads2_err, _) = call_tool_session_json(mut session, 108, "fractalpus_status", "{\"repo_root\":\"C:/repo/a.txt:hidden\"}")
+            assert ads2_err
+        }
+    }
+}
+
+// =========================================================================
+// 18. Full run_stdio_server loop test via Stdio.Capture
+// =========================================================================
+
+test "mcp run_stdio_server handles multi-line stdio session end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/mcp-stdio-loop"
+            seed_mcp_repo(root)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
+
+            let code = run_stdio_server(root)
+            assert code == 0u8
+
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let raw_lines = stdout.split("\n")
+            let out_lines: Vec<str> = Vec.new()
+            for rl in raw_lines {
+                let t = rl.trim()
+                if !t.is_empty() {
+                    out_lines.push(t)
+                }
+            }
+            assert out_lines.len() == 3u64
+
+            let m0 = match parse_json_obj_opt(out_lines[0u64]) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert secure_get_i64(m0, "id", 0i64) == 1i64
+            match m0.get_view_str("result") {
+                .Some(rv) => assert val_get_str(rv, "protocolVersion", "") == PROTOCOL_VERSION,
+                .None => assert false,
+            }
+
+            let m1 = match parse_json_obj_opt(out_lines[1u64]) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert secure_get_i64(m1, "id", 0i64) == 2i64
+            match m1.get_view_str("result") {
+                .Some(rv) => assert rv.is_object(),
+                .None => assert false,
+            }
+
+            let m2 = match parse_json_obj_opt(out_lines[2u64]) {
+                .Some(m) => m,
+                .None => { assert false; return },
+            }
+            assert secure_get_i64(m2, "id", 0i64) == 3i64
+            match m2.get_view_str("result") {
+                .Some(rv) => match rv.get_view("tools") {
+                    .Some(tv) => {
+                        assert tv.is_array()
+                        assert tv.len() == 26u64
+                        assert tool_list_has_name(tv, "federation_status")
+                        assert tool_list_has_name(tv, "octopus_census")
+                        assert tool_list_has_name(tv, "fractalpus_smartscripts_run")
+                        assert tool_list_has_name(tv, "fractalpus_comms_send")
+                        assert tool_list_has_name(tv, "fractalpus_federation_status")
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 21. P1-1: Interleaved roots refresh rejects implicit-root calls (retryable)
+// =========================================================================
+
+test "mcp p1-1 rejects implicit-root calls during initial discovery and list_changed refresh" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let ws_fallback = "/mcp-p1-fallback"
+            let ws_one = "/mcp-p1-ws-one"
+            let ws_two = "/mcp-p1-ws-two"
+            seed_mcp_repo(ws_fallback)?
+            seed_mcp_repo(ws_one)?
+            seed_mcp_repo(ws_two)?
+            std.sys.write_text(std.path.join(std.path.join(ws_one, ".ops"), "CURRENT.md"), "WS_ONE_MARKER\n")?
+            std.sys.write_text(std.path.join(std.path.join(ws_two, ".ops"), "CURRENT.md"), "WS_TWO_MARKER\n")?
+
+            let session = McpSession.new(ws_fallback)
+            let _init = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+            assert is_roots_refresh_pending(session)
+
+            // Implicit-root call while initial discovery is queued -> retryable -32001 error
+            let queued_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let queued_map = match parse_json_obj_opt(queued_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_i64(queued_map, "id", 0i64) == 2i64
+            match queued_map.get_view_str("error") {
+                .Some(ev) => {
+                    assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING
+                    match ev.get_view("data") {
+                        .Some(dv) => assert val_get_bool(dv, "retryable", false),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+
+            // Explicit repo_root call still succeeds while discovery is pending
+            let (exp_err, exp_text) = call_tool_session_json(
+                mut session,
+                3,
+                "fractalpus_status",
+                "{\"repo_root\":\"/mcp-p1-ws-one\"}",
+            )
+            assert !exp_err
+            assert exp_text.contains("WS_ONE_MARKER")
+
+            // Dispatch outbound roots/list request (still pending until client replies)
+            let req1_json = expect_some(take_pending_roots_request(mut session))
+            let req1_map = match parse_json_obj_opt(req1_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req1_id = secure_get_i64(req1_map, "id", 0i64)
+            assert is_roots_refresh_pending(session)
+
+            let inflight_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let inflight_map = match parse_json_obj_opt(inflight_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match inflight_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING,
+                .None => assert false,
+            }
+
+            // Client responds with ws_one -> implicit call now targets ws_one
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req1_id,\"result\":{\"roots\":[{\"uri\":\"file:///mcp-p1-ws-one\"}]}}",
+            ))
+            assert !is_roots_refresh_pending(session)
+            let (ok1_err, ok1_text) = call_tool_session_json(mut session, 5, "fractalpus_status", "{}")
+            assert !ok1_err
+            let ok1_obj = match parse_json_obj_opt(ok1_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(ok1_obj, "repo_root", "") == ws_one
+            assert secure_get_str(ok1_obj, "current_excerpt", "").contains("WS_ONE_MARKER")
+
+            // list_changed triggers refresh -> implicit call MUST NOT target stale ws_one
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            assert is_roots_refresh_pending(session)
+            let stale_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            let stale_map = match parse_json_obj_opt(stale_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match stale_map.get_view_str("error") {
+                .Some(ev) => assert val_get_i64(ev, "code", 0i64) == JSONRPC_ROOTS_REFRESH_PENDING,
+                .None => assert false,
+            }
+
+            let req2_json = expect_some(take_pending_roots_request(mut session))
+            let req2_map = match parse_json_obj_opt(req2_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req2_id = secure_get_i64(req2_map, "id", 0i64)
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req2_id,\"result\":{\"roots\":[{\"uri\":\"file:///mcp-p1-ws-two\"}]}}",
+            ))
+            let (ok2_err, ok2_text) = call_tool_session_json(mut session, 7, "fractalpus_status", "{}")
+            assert !ok2_err
+            let ok2_obj = match parse_json_obj_opt(ok2_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(ok2_obj, "repo_root", "") == ws_two
+            assert secure_get_str(ok2_obj, "current_excerpt", "").contains("WS_TWO_MARKER")
+        }
+    }
+}
+
+// =========================================================================
+// 27. P2-7 & P2-8: File-URI percent-encoding round trip & gated roots
+// =========================================================================
+
+test "mcp p2-7 file-URI round trip preserves percent-encoding and p2-8 gates roots negotiation" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            // P2-7: file:///a%2520b -> /a%20b -> encode_roots_list_result -> file:///a%2520b -> /a%20b
+            let dec1 = expect_some(decode_file_uri("file:///a%2520b"))
+            assert dec1 == "/a%20b"
+            let dec2 = expect_some(decode_file_uri("file:///C:/foo%20bar"))
+            assert dec2 == "C:/foo bar"
+
+            let s_uri = McpSession.new("/fallback")
+            s_uri.client_roots.push(dec1.clone())
+            s_uri.client_roots.push(dec2.clone())
+            let encoded_json = encode_roots_list_result(s_uri)
+            let enc_map = match parse_json_obj_opt(encoded_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            match enc_map.get_view_str("roots") {
+                .Some(arr) => {
+                    assert arr.is_array()
+                    assert arr.len() == 2u64
+                    match arr.at_view(0u64) {
+                        .Some(item0) => {
+                            let uri0 = val_get_str(item0, "uri", "")
+                            assert uri0 == "file:///a%2520b"
+                            assert expect_some(decode_file_uri(uri0)) == "/a%20b"
+                        },
+                        .None => assert false,
+                    }
+                    match arr.at_view(1u64) {
+                        .Some(item1) => {
+                            let uri1 = val_get_str(item1, "uri", "")
+                            assert uri1 == "file:///C:/foo%20bar"
+                            assert expect_some(decode_file_uri(uri1)) == "C:/foo bar"
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+
+            // P2-8: list_changed before notifications/initialized MUST NOT schedule roots/list
+            let s_pre = McpSession.new("/mcp-p2-pre")
+            let _i1 = expect_some(handle_jsonrpc_line_session(
+                mut s_pre,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            assert !s_pre.initialized
+            expect_none(handle_jsonrpc_line_session(
+                mut s_pre,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            expect_none(take_pending_roots_request(mut s_pre))
+            assert !is_roots_refresh_pending(s_pre)
+
+            // P2-8: list_changed when client did NOT advertise roots capability MUST NOT schedule roots/list
+            let s_nocap = McpSession.new("/mcp-p2-nocap")
+            let _i2 = expect_some(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}",
+            ))
+            expect_none(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+            assert s_nocap.initialized
+            assert !s_nocap.client_supports_roots
+            expect_none(handle_jsonrpc_line_session(
+                mut s_nocap,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            expect_none(take_pending_roots_request(mut s_nocap))
+            assert !is_roots_refresh_pending(s_nocap)
+        }
+    }
+}

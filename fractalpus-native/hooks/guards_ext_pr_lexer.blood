@@ -1,0 +1,804 @@
+namespace fractalpus_hooks
+
+// Guard 4 (PR Verify Gate): shell kind detection, heredoc/herestring parsers, and op-aware command segmenter.
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+@derive(Copy, Eq)
+priv enum GeSegOp {
+    Start,
+    Seq,
+    And,
+    Or,
+    Pipe,
+    Bg,
+}
+
+pub struct GeCmdSeg {
+    pub text: str,
+    pub prev_op: GeSegOp,
+    pub next_op: GeSegOp,
+    pub in_group: bool,
+}
+
+@derive(Copy, Eq)
+pub enum GeShellKind {
+    Bash,
+    PowerShell,
+    Cmd,
+}
+
+priv fn ge_shell_from_hint(hint_raw: str) -> Option<GeShellKind> {
+    let h = cmd_basename(ge_trim(hint_raw))
+    if h == "powershell" || h == "pwsh" {
+        return .Some(.PowerShell)
+    }
+    if h == "cmd" {
+        return .Some(.Cmd)
+    }
+    if h == "bash" || h == "sh" || h == "zsh" || h == "dash" || h == "fish" {
+        return .Some(.Bash)
+    }
+    .None
+}
+
+pub fn ge_detect_shell_kind(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> GeShellKind {
+    let sh_top = map_get_str(root, "shell")
+    if ge_shell_from_hint(sh_top) is .Some(sk) {
+        return sk
+    }
+    if root.get_view_str("tool_input") is .Some(ti) {
+        if ti.is_object() {
+            if ti.get_view("shell") is .Some(sv) {
+                if sv.as_str_view() is .Some(s) {
+                    if ge_shell_from_hint(s.to_owned()) is .Some(sk2) {
+                        return sk2
+                    }
+                }
+            }
+        }
+    }
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if tool == "powershell" || tool == "pwsh" {
+        return .PowerShell
+    }
+    if tool == "cmd" {
+        return .Cmd
+    }
+    if tool == "bash" || event.harness == .ClaudeCode {
+        return .Bash
+    }
+    if ss_is_win_drive_prefix(event.cwd) {
+        return .PowerShell
+    }
+    .Bash
+}
+
+priv struct GePendingHeredoc {
+    delim: str,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+priv struct GeSplitResult {
+    segs: Vec<GeCmdSeg>,
+    has_cmd_subst: bool,
+    subst_mentions_pr: bool,
+}
+
+pub fn ge_text_mentions_gh_pr(s: str) -> bool {
+    let lo = ascii_lower(s)
+    ge_contains_word_ci(lo, "gh") && ge_contains_word_ci(lo, "pr")
+        && (ge_contains_word_ci(lo, "create") || ge_contains_word_ci(lo, "merge"))
+}
+
+priv fn ge_scan_expandable_text_for_subst(text: str, check_backticks: bool) -> (bool, bool) {
+    let n = text.len()
+    let has_subst = false
+    let mentions_pr = false
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if ch == 36 && i + 1 < n && text.byte(i + 1) == 40 {
+            if i + 2 < n && text.byte(i + 2) == 40 {
+                i += 3
+                continue
+            }
+            has_subst = true
+            let body_start = i + 2
+            let depth: u64 = 1
+            let j = body_start
+            while j < n && depth > 0 {
+                let bch = text.byte(j)
+                if bch == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if bch == 40 { depth += 1 }
+                else if bch == 41 { depth -= 1 }
+                j += 1
+            }
+            let body = ge_slice(text, body_start, if depth == 0 && j > 0 { j - 1 } else { j })
+            if ge_text_mentions_gh_pr(body) {
+                mentions_pr = true
+            }
+            i = j
+            continue
+        }
+        if check_backticks && ch == 96 {
+            has_subst = true
+            let body_start = i + 1
+            let j = body_start
+            while j < n {
+                let bch = text.byte(j)
+                if bch == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if bch == 96 { break }
+                j += 1
+            }
+            let body = ge_slice(text, body_start, j)
+            if ge_text_mentions_gh_pr(body) {
+                mentions_pr = true
+            }
+            i = if j < n { j + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    (has_subst, mentions_pr)
+}
+
+priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool, bool) {
+    let n = command.len()
+    let i: u64 = start
+    while i < n && (command.byte(i) == 32 || command.byte(i) == 9) {
+        i += 1
+    }
+    let word_start = i
+    let out = std.bytes.Bytes.new()
+    let in_sq = false
+    let in_dq = false
+    let was_quoted = false
+    while i < n {
+        let ch = command.byte(i)
+        if in_sq {
+            if ch == 39 {
+                in_sq = false
+            } else {
+                out.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if ch == 92 && i + 1 < n {
+                out.push_byte(command.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_dq = false
+            } else {
+                out.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 59 || ch == 38 || ch == 124 || ch == 60 || ch == 62 || ch == 40 || ch == 41 {
+            break
+        }
+        if ch == 39 {
+            in_sq = true
+            was_quoted = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_dq = true
+            was_quoted = true
+            i += 1
+            continue
+        }
+        if ch == 92 && i + 1 < n {
+            was_quoted = true
+            out.push_byte(command.byte(i + 1))
+            i += 2
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    (out.to_str() ?? "", i, i > word_start, was_quoted)
+}
+
+priv fn ge_consume_heredoc_bodies(command: str, start: u64, heredocs: Vec<GePendingHeredoc>) -> (u64, bool, bool) {
+    let n = command.len()
+    let pos: u64 = start
+    let has_subst = false
+    let mentions_pr = false
+    for hd in heredocs {
+        let body_start = pos
+        let body_end = pos
+        while pos < n {
+            let line_start = pos
+            let line_end: u64 = loop (j: u64 = pos) {
+                if j >= n || command.byte(j) == 10 || command.byte(j) == 13 { break j }
+                continue(j + 1)
+            }
+            let next_pos: u64 = if line_end < n {
+                if command.byte(line_end) == 13 && line_end + 1 < n && command.byte(line_end + 1) == 10 {
+                    line_end + 2
+                } else {
+                    line_end + 1
+                }
+            } else {
+                n
+            }
+            let cmp_start = if hd.strip_tabs {
+                loop (k: u64 = line_start) {
+                    if k >= line_end || command.byte(k) != 9 { break k }
+                    continue(k + 1)
+                }
+            } else {
+                line_start
+            }
+            let line_txt = ge_slice(command, cmp_start, line_end)
+            pos = next_pos
+            if line_txt == hd.delim {
+                body_end = line_start
+                break
+            }
+            body_end = next_pos
+        }
+        // Unquoted Bash heredoc delimiters perform `$(...)` and backtick command substitution!
+        if !hd.quoted && body_end > body_start {
+            let (hs, mp) = ge_scan_expandable_text_for_subst(ge_slice(command, body_start, body_end), true)
+            if hs { has_subst = true }
+            if mp { mentions_pr = true }
+        }
+    }
+    (pos, has_subst, mentions_pr)
+}
+
+priv fn ge_try_consume_ps_herestring(command: str, start: u64, shell: GeShellKind) -> Option<(u64, bool, bool)> {
+    let n = command.len()
+    if start + 2 >= n || command.byte(start) != 64 {
+        return .None
+    }
+    let quote = command.byte(start + 1)
+    if quote != 39 && quote != 34 {
+        return .None
+    }
+    let j: u64 = start + 2
+    while j < n && (command.byte(j) == 32 || command.byte(j) == 9) {
+        j += 1
+    }
+    if j >= n || (command.byte(j) != 10 && command.byte(j) != 13) {
+        return .None
+    }
+    let body_start: u64 = if command.byte(j) == 13 && j + 1 < n && command.byte(j + 1) == 10 {
+        j + 2
+    } else {
+        j + 1
+    }
+    let pos = body_start
+    while pos < n {
+        if pos + 1 < n && command.byte(pos) == quote && command.byte(pos + 1) == 64 {
+            let (hs, mp) = if quote == 34 && pos > body_start {
+                ge_scan_expandable_text_for_subst(ge_slice(command, body_start, pos), shell == .Bash)
+            } else {
+                (false, false)
+            }
+            return .Some((pos + 2, hs, mp))
+        }
+        let line_end: u64 = loop (k: u64 = pos) {
+            if k >= n || command.byte(k) == 10 || command.byte(k) == 13 { break k }
+            continue(k + 1)
+        }
+        if line_end >= n {
+            let (hs, mp) = if quote == 34 && n > body_start {
+                ge_scan_expandable_text_for_subst(ge_slice(command, body_start, n), shell == .Bash)
+            } else {
+                (false, false)
+            }
+            return .Some((n, hs, mp))
+        }
+        pos = if command.byte(line_end) == 13 && line_end + 1 < n && command.byte(line_end + 1) == 10 {
+            line_end + 2
+        } else {
+            line_end + 1
+        }
+    }
+    .Some((n, false, false))
+}
+
+pub fn ge_split_cmd_segments_with_ops(command: str, shell: GeShellKind) -> GeSplitResult {
+    let segs: Vec<GeCmdSeg> = []
+    let n = command.len()
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let has_double_start = false
+    let double_quote_start: u64 = 0
+    let paren_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let arith_depth: u64 = 0
+    let arith_inner: u64 = 0
+    let arith_bracket_depth: u64 = 0
+    let cur_prev_op: GeSegOp = .Start
+    let seg_had_group = false
+    let pending_heredocs: Vec<GePendingHeredoc> = []
+    let has_cmd_subst = false
+    let subst_mentions_pr = false
+    let i: u64 = 0
+    while i < n {
+        let ch = command.byte(i)
+        if in_single {
+            cur.push_byte(ch)
+            if ch == 39 {
+                if i + 1 < n && command.byte(i + 1) == 39 {
+                    cur.push_byte(39)
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if ch == 92 {
+                if sn_is_win_path_closing_quote(command, double_quote_start, has_double_start, i) {
+                    cur.push_byte(ch)
+                    i += 1
+                    continue
+                }
+                cur.push_byte(ch)
+                if i + 1 < n {
+                    cur.push_byte(command.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if ch == 96 {
+                if shell == .PowerShell && i + 1 < n {
+                    cur.push_byte(ch)
+                    cur.push_byte(command.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if shell == .Bash {
+                    has_cmd_subst = true
+                    let bstart = i + 1
+                    let bj = bstart
+                    while bj < n {
+                        let bch = command.byte(bj)
+                        if bch == 92 && bj + 1 < n {
+                            bj += 2
+                            continue
+                        }
+                        if bch == 96 { break }
+                        bj += 1
+                    }
+                    if ge_text_mentions_gh_pr(ge_slice(command, bstart, bj)) {
+                        subst_mentions_pr = true
+                    }
+                    cur.push_str(ge_slice(command, i, if bj < n { bj + 1 } else { n }))
+                    i = if bj < n { bj + 1 } else { n }
+                    continue
+                }
+            }
+            if ch == 36 && i + 1 < n && command.byte(i + 1) == 40 {
+                if i + 2 < n && command.byte(i + 2) == 40 {
+                    cur.push_str("$$((")
+                    i += 3
+                    continue
+                }
+                has_cmd_subst = true
+                let sstart = i + 2
+                let sdepth: u64 = 1
+                let sj = sstart
+                while sj < n && sdepth > 0 {
+                    let sch = command.byte(sj)
+                    if sch == 92 && sj + 1 < n {
+                        sj += 2
+                        continue
+                    }
+                    if sch == 40 { sdepth += 1 }
+                    else if sch == 41 { sdepth -= 1 }
+                    sj += 1
+                }
+                let sbody = ge_slice(command, sstart, if sdepth == 0 && sj > 0 { sj - 1 } else { sj })
+                if ge_text_mentions_gh_pr(sbody) {
+                    subst_mentions_pr = true
+                }
+                cur.push_str(ge_slice(command, i, sj))
+                i = sj
+                continue
+            }
+            cur.push_byte(ch)
+            if ch == 34 {
+                in_double = false
+                has_double_start = false
+            }
+            i += 1
+            continue
+        }
+        // Track Bash arithmetic contexts `$((...))`, `((...))`, and `$[...]` so `<<`
+        // bit-shift operators inside arithmetic expressions are NEVER misparsed as heredocs.
+        if ch == 36 && i + 2 < n && command.byte(i + 1) == 40 && command.byte(i + 2) == 40 {
+            arith_depth += 1
+            seg_had_group = true
+            cur.push_str("$$((")
+            i += 3
+            continue
+        }
+        // Unquoted command / subexpression / process substitution (`$(...)`, `@(...)`, `<(...)`, `>(...)`):
+        // record fail-closed substitution flags instead of unsafely simulating nested shells.
+        if (ch == 36 || ch == 64 || (shell == .Bash && (ch == 60 || ch == 62))) && i + 1 < n && command.byte(i + 1) == 40 {
+            has_cmd_subst = true
+            let sstart = i + 2
+            let sdepth: u64 = 1
+            let s_sq = false
+            let s_dq = false
+            let sj = sstart
+            while sj < n && sdepth > 0 {
+                let sch = command.byte(sj)
+                if s_sq {
+                    if sch == 39 { s_sq = false }
+                    sj += 1
+                    continue
+                }
+                if sch == 92 && sj + 1 < n {
+                    sj += 2
+                    continue
+                }
+                if !s_dq && sch == 39 {
+                    s_sq = true
+                    sj += 1
+                    continue
+                }
+                if sch == 34 {
+                    s_dq = !s_dq
+                    sj += 1
+                    continue
+                }
+                if !s_sq && !s_dq {
+                    if sch == 40 { sdepth += 1 }
+                    else if sch == 41 { sdepth -= 1 }
+                }
+                sj += 1
+            }
+            let sbody = ge_slice(command, sstart, if sdepth == 0 && sj > 0 { sj - 1 } else { sj })
+            if ge_text_mentions_gh_pr(sbody) {
+                subst_mentions_pr = true
+            }
+            cur.push_str(ge_slice(command, i, sj))
+            i = sj
+            continue
+        }
+        if ch == 36 && i + 1 < n && command.byte(i + 1) == 91 {
+            arith_bracket_depth += 1
+            seg_had_group = true
+            cur.push_str("$$[")
+            i += 2
+            continue
+        }
+        if ch == 40 && i + 1 < n && command.byte(i + 1) == 40 && arith_depth == 0 {
+            arith_depth += 1
+            seg_had_group = true
+            cur.push_str("((")
+            i += 2
+            continue
+        }
+        if ch == 41 && arith_depth > 0 {
+            if arith_inner > 0 {
+                arith_inner -= 1
+                cur.push_byte(41)
+                i += 1
+                continue
+            }
+            if i + 1 < n && command.byte(i + 1) == 41 {
+                arith_depth -= 1
+                cur.push_str("))")
+                i += 2
+                continue
+            }
+        }
+        if ch == 40 && arith_depth > 0 {
+            arith_inner += 1
+            cur.push_byte(40)
+            i += 1
+            continue
+        }
+        if ch == 93 && arith_bracket_depth > 0 {
+            arith_bracket_depth -= 1
+            cur.push_byte(93)
+            i += 1
+            continue
+        }
+        // PowerShell multiline here-strings (`@'\n...\n'@` and `@"\n...\n"@`):
+        // consume literal body; scan expandable `@"..."@` body for substitutions.
+        if ch == 64 {
+            if ge_try_consume_ps_herestring(command, i, shell) is .Some((after_hs, hs_subst, hs_pr)) {
+                if hs_subst { has_cmd_subst = true }
+                if hs_pr { subst_mentions_pr = true }
+                cur.push_str("\"\"")
+                i = after_hs
+                continue
+            }
+        }
+        // Bash heredocs (`<<DELIM` / `<<-DELIM`, excluding `<<<` here-strings and arithmetic `<<`):
+        // queue the delimiter (tracking whether quoted) and consume the heredoc body after EOL.
+        if ch == 60 && i + 1 < n && command.byte(i + 1) == 60 {
+            if i + 2 < n && command.byte(i + 2) == 60 {
+                cur.push_str("<<<")
+                i += 3
+                continue
+            }
+            let cur_trim = ge_trim(cur.to_str() ?? "")
+            let is_let_cmd = cur_trim == "let" || cur_trim.starts_with("let ") || cur_trim.starts_with("let\t")
+            if arith_depth > 0 || arith_bracket_depth > 0 || is_let_cmd {
+                cur.push_str("<<")
+                i += 2
+                continue
+            }
+            let strip_tabs = i + 2 < n && command.byte(i + 2) == 45
+            let delim_start: u64 = if strip_tabs { i + 3 } else { i + 2 }
+            let (delim, delim_end, has_delim, was_quoted) = ge_parse_heredoc_delim(command, delim_start)
+            cur.push_str(ge_slice(command, i, delim_end))
+            if has_delim {
+                pending_heredocs.push(GePendingHeredoc { delim: delim, strip_tabs: strip_tabs, quoted: was_quoted })
+            }
+            i = delim_end
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            has_double_start = true
+            double_quote_start = i
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        // Shell comments (`# ...` to EOL at word boundary; PowerShell block comments `<# ... #>` ONLY on PowerShell):
+        // ignore commented-out text before segment splitting so `# note; cd ../wt1` cannot affect cwd,
+        // while Bash `<# ; gh pr create #>` is NOT misread as a PowerShell block comment.
+        if shell == .PowerShell && ch == 60 && i + 1 < n && command.byte(i + 1) == 35 {
+            let end_c: u64 = loop (j: u64 = i + 2) {
+                if j + 1 >= n { break n }
+                if command.byte(j) == 35 && command.byte(j + 1) == 62 { break j + 2 }
+                continue(j + 1)
+            }
+            i = end_c
+            continue
+        }
+        if ch == 35 {
+            let cur_len = cur.len()
+            let cur_s = cur.to_str() ?? ""
+            let at_word_start = cur_len == 0 || is_ascii_space(cur_s.byte(cur_len - 1))
+            if at_word_start {
+                let end_l: u64 = loop (j: u64 = i + 1) {
+                    if j >= n || command.byte(j) == 10 || command.byte(j) == 13 { break j }
+                    continue(j + 1)
+                }
+                i = end_l
+                continue
+            }
+        }
+        // PowerShell backtick line continuation (`` `\n `` / `` `\r\n ``) vs Bash backtick command substitution.
+        if ch == 96 {
+            if shell == .PowerShell && i + 1 < n {
+                let nxt = command.byte(i + 1)
+                if nxt == 10 || nxt == 13 {
+                    if cur.len() > 0 {
+                        cur.push_byte(32)
+                    }
+                    if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
+                        i += 3
+                    } else {
+                        i += 2
+                    }
+                    continue
+                }
+            }
+            if shell == .Bash {
+                has_cmd_subst = true
+                let bstart = i + 1
+                let bj = bstart
+                while bj < n {
+                    let bch = command.byte(bj)
+                    if bch == 92 && bj + 1 < n {
+                        bj += 2
+                        continue
+                    }
+                    if bch == 96 { break }
+                    bj += 1
+                }
+                if ge_text_mentions_gh_pr(ge_slice(command, bstart, bj)) {
+                    subst_mentions_pr = true
+                }
+                cur.push_str(ge_slice(command, i, if bj < n { bj + 1 } else { n }))
+                i = if bj < n { bj + 1 } else { n }
+                continue
+            }
+        }
+        // Bash backslash line continuation (`\\\n` / `\\\r\n`): ONLY on Bash; on PowerShell/cmd,
+        // trailing `\` is a path separator (`Set-Location ..\wt1\\\ngh pr create`).
+        if shell == .Bash && ch == 92 && i + 1 < n {
+            let nxt = command.byte(i + 1)
+            if nxt == 10 || nxt == 13 {
+                let after_nl: u64 = if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
+                    i + 3
+                } else {
+                    i + 2
+                }
+                i = after_nl
+                continue
+            }
+        }
+        if ch == 40 {
+            paren_depth += 1
+            seg_had_group = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 41 {
+            seg_had_group = true
+            if paren_depth > 0 { paren_depth -= 1 }
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 123 {
+            brace_depth += 1
+            seg_had_group = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 125 {
+            seg_had_group = true
+            if brace_depth > 0 { brace_depth -= 1 }
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 59 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(GeCmdSeg {
+                    text: move s,
+                    prev_op: cur_prev_op,
+                    next_op: .Seq,
+                    in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                })
+            }
+            cur.clear()
+            cur_prev_op = .Seq
+            seg_had_group = paren_depth > 0 || brace_depth > 0
+            i += 1
+            continue
+        }
+        if ch == 10 || ch == 13 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(GeCmdSeg {
+                    text: move s,
+                    prev_op: cur_prev_op,
+                    next_op: .Seq,
+                    in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                })
+                cur.clear()
+                cur_prev_op = .Seq
+                seg_had_group = paren_depth > 0 || brace_depth > 0
+            } else {
+                // Continuation newline immediately after `&&`, `||`, `|`, `;`, `&`:
+                // preserve `cur_prev_op` so multiline conditional chains stay tracked.
+                cur.clear()
+            }
+            if ch == 13 && i + 1 < n && command.byte(i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            if !pending_heredocs.is_empty() {
+                let (after_hd, hd_subst, hd_pr) = ge_consume_heredoc_bodies(command, i, pending_heredocs)
+                if hd_subst { has_cmd_subst = true }
+                if hd_pr { subst_mentions_pr = true }
+                i = after_hd
+                pending_heredocs = []
+            }
+            continue
+        }
+        if ch == 38 {
+            if i + 1 < n && command.byte(i + 1) == 38 {
+                let s = ge_trim(cur.to_str() ?? "")
+                if !s.is_empty() {
+                    segs.push(GeCmdSeg {
+                        text: move s,
+                        prev_op: cur_prev_op,
+                        next_op: .And,
+                        in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                    })
+                }
+                cur.clear()
+                cur_prev_op = .And
+                seg_had_group = paren_depth > 0 || brace_depth > 0
+                i += 2
+                continue
+            }
+            // Single `&`: keep PowerShell call operator `& cmd` (empty cur) and redirections (`>&`, `<&`, `&>`).
+            let cur_str = cur.to_str() ?? ""
+            let cur_trimmed = ge_trim(cur_str)
+            let is_redir_before = !cur_str.is_empty() && (cur_str.byte(cur_str.len() - 1) == 62 || cur_str.byte(cur_str.len() - 1) == 60)
+            let is_redir_after = i + 1 < n && command.byte(i + 1) == 62
+            if !cur_trimmed.is_empty() && !is_redir_before && !is_redir_after {
+                segs.push(GeCmdSeg {
+                    text: move cur_trimmed,
+                    prev_op: cur_prev_op,
+                    next_op: .Bg,
+                    in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                })
+                cur.clear()
+                cur_prev_op = .Bg
+                seg_had_group = paren_depth > 0 || brace_depth > 0
+                i += 1
+                continue
+            }
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 124 {
+            let sep_op: GeSegOp = if i + 1 < n && command.byte(i + 1) == 124 { .Or } else { .Pipe }
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(GeCmdSeg {
+                    text: move s,
+                    prev_op: cur_prev_op,
+                    next_op: sep_op,
+                    in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+                })
+            }
+            cur.clear()
+            cur_prev_op = sep_op
+            seg_had_group = paren_depth > 0 || brace_depth > 0
+            if sep_op == .Or { i += 2 } else { i += 1 }
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    let tail = ge_trim(cur.to_str() ?? "")
+    if !tail.is_empty() {
+        segs.push(GeCmdSeg {
+            text: move tail,
+            prev_op: cur_prev_op,
+            next_op: .Start,
+            in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
+        })
+    }
+    GeSplitResult {
+        segs: segs,
+        has_cmd_subst: has_cmd_subst,
+        subst_mentions_pr: subst_mentions_pr,
+    }
+}

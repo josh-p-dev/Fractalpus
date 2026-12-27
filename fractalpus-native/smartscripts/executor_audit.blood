@@ -1,0 +1,595 @@
+namespace smartscripts
+
+pub fn parse_pos_u64_json(v: std.json.Value, field_name: str) -> u64 fails { ExecError } {
+    if v.as_bool() is .Some(_) {
+        fail .StepFailed("invalid '${field_name}' (must be positive integer, got bool)")
+    }
+    if v.as_u64() is .Some(u) {
+        if u == 0u64 {
+            fail .StepFailed("invalid '${field_name}' (must be positive integer)")
+        }
+        return u
+    }
+    if v.as_i64() is .Some(n) {
+        if n <= 0 {
+            fail .StepFailed("invalid '${field_name}' (must be positive integer)")
+        }
+        return n.to_u64()
+    }
+    fail .StepFailed("invalid '${field_name}' (must be positive integer)")
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let cur = s.trim()
+    while cur.ends_with("/") {
+        let sub: view str = cur[..cur.len() - 1]
+        cur = sub.to_owned()
+    }
+    cur
+}
+
+pub fn parse_issue_number_from_url(raw_url: str, label: str) -> str fails { ExecError } {
+    let cleaned = trim_trailing_slash(raw_url)
+    if cleaned.is_empty() {
+        fail .StepFailed("${label} returned empty issue URL")
+    }
+    check_bucket_a_safe(cleaned)?
+    let parts = cleaned.split("/")
+    if parts.is_empty() {
+        fail .StepFailed("${label} returned invalid issue URL '${cleaned}'")
+    }
+    let last = parts[parts.len() - 1].trim()
+    let num = std.num.parse_u64(last) catch {
+        std.Malformed { .. } => fail .StepFailed("${label} URL '${cleaned}' missing numeric issue number"),
+        std.Overflow { .. } => fail .StepFailed("${label} URL '${cleaned}' numeric overflow"),
+    }
+    if num == 0u64 {
+        fail .StepFailed("${label} URL '${cleaned}' has zero issue number")
+    }
+    "${num}"
+}
+
+priv fn strip_url_userinfo(authority: str) -> str {
+    let at_opt: Option<u64> = (try { authority.find("@")? }).ok()
+    if at_opt is .Some(idx) {
+        let rest: view str = authority[idx + 1..]
+        return rest.to_owned()
+    }
+    authority.clone()
+}
+
+priv fn strip_host_port(host_port: str) -> str {
+    let colon_opt: Option<u64> = (try { host_port.find(":")? }).ok()
+    if colon_opt is .Some(idx) {
+        let host_v: view str = host_port[..idx]
+        return host_v.to_owned()
+    }
+    host_port.clone()
+}
+
+pub fn parse_gh_repo_slug_from_url(raw_url: str) -> (str, str, str) fails { ExecError } {
+    let trimmed = trim_trailing_slash(raw_url)
+    if trimmed.is_empty() {
+        fail .StepFailed("unable to derive GitHub repo slug: empty origin remote URL")
+    }
+    check_bucket_a_safe(trimmed)?
+    if trimmed.contains(" ") || trimmed.contains("\t") {
+        fail .StepFailed("unable to derive GitHub repo slug from remote URL '${trimmed}'")
+    }
+
+    let host: str = ""
+    let path_part: str = ""
+
+    if trimmed.starts_with("https://") {
+        let rest: view str = trimmed[8..]
+        let slash_opt: Option<u64> = (try { rest.find("/")? }).ok()
+        let .Some(slash) = slash_opt else {
+            fail .StepFailed("unable to derive GitHub repo slug from remote URL '${trimmed}'")
+        }
+        let auth_v: view str = rest[..slash]
+        let p_v: view str = rest[slash + 1..]
+        host = strip_host_port(strip_url_userinfo(auth_v.to_owned()))
+        path_part = p_v.to_owned()
+    } else if trimmed.starts_with("http://") {
+        let rest: view str = trimmed[7..]
+        let slash_opt: Option<u64> = (try { rest.find("/")? }).ok()
+        let .Some(slash) = slash_opt else {
+            fail .StepFailed("unable to derive GitHub repo slug from remote URL '${trimmed}'")
+        }
+        let auth_v: view str = rest[..slash]
+        let p_v: view str = rest[slash + 1..]
+        host = strip_host_port(strip_url_userinfo(auth_v.to_owned()))
+        path_part = p_v.to_owned()
+    } else if trimmed.starts_with("ssh://") {
+        let rest: view str = trimmed[6..]
+        let slash_opt: Option<u64> = (try { rest.find("/")? }).ok()
+        let .Some(slash) = slash_opt else {
+            fail .StepFailed("unable to derive GitHub repo slug from remote URL '${trimmed}'")
+        }
+        let auth_v: view str = rest[..slash]
+        let p_v: view str = rest[slash + 1..]
+        host = strip_host_port(strip_url_userinfo(auth_v.to_owned()))
+        path_part = p_v.to_owned()
+    } else if trimmed.contains(":") && !trimmed.contains("://") && !is_abs_path(trimmed) {
+        let colon = trimmed.find(":") catch {
+            NotFound { .. } => fail .StepFailed("unable to derive GitHub repo slug from remote URL '${trimmed}'"),
+        }
+        let left_v: view str = trimmed[..colon]
+        let right_v: view str = trimmed[colon + 1..]
+        host = strip_url_userinfo(left_v.to_owned())
+        path_part = right_v.to_owned()
+    } else {
+        fail .StepFailed("unable to derive GitHub repo slug from non-remote origin URL '${trimmed}'")
+    }
+
+    let clean_host = host.trim()
+    let clean_path = trim_trailing_slash(path_part)
+    if clean_path.ends_with(".git") {
+        let no_git: view str = clean_path[..clean_path.len() - 4]
+        clean_path = no_git.to_owned()
+    }
+    let segs = clean_path.split("/")
+    if segs.len() != 2 {
+        fail .StepFailed("expected OWNER/REPO path in origin remote URL '${trimmed}'")
+    }
+    let owner = segs[0].trim()
+    let repo = segs[1].trim()
+    if !is_safe_identifier(owner) || !is_safe_identifier(repo) || clean_host.is_empty() {
+        fail .StepFailed("invalid owner/repo in origin remote URL '${trimmed}'")
+    }
+    check_bucket_a_safe(clean_host)?
+    check_bucket_a_safe(owner)?
+    check_bucket_a_safe(repo)?
+
+    let owner_repo = "${owner}/${repo}"
+    let host_low = exec_ascii_lower(clean_host)
+    let slug = "${host_low}/${owner_repo}"
+    (slug, owner_repo, host_low)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_repo_char(b: u8) -> bool {
+    is_word_byte(b) || b == 45u8 || b == 46u8
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn is_cycle_relation_kind(kind_low: str) -> bool {
+    kind_low == "depends_on" || kind_low == "blocks" || kind_low == "portfolio_child"
+}
+
+priv fn parse_cycle_relation_markers(text: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if text.is_empty() {
+        return out
+    }
+    let low = exec_ascii_lower(text)
+    let n = low.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let open_opt: Option<u64> = (try { low.find_from("<!--", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            break
+        }
+        let close_opt: Option<u64> = (try { low.find_from("-->", open_idx + 4u64)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            break
+        }
+        let inner_v: view str = low[open_idx + 4u64..close_idx]
+        let toks = split_ascii_ws(inner_v.to_owned())
+        if toks.len() == 3u64 && toks[0] == "fractalpus:relation" {
+            let kind_tok = toks[1]
+            let target_tok = toks[2]
+            if kind_tok.starts_with("kind=") && target_tok.starts_with("target=#") {
+                let kind_v: view str = kind_tok[5..]
+                let kind = kind_v.to_owned()
+                let num_v: view str = target_tok[8..]
+                let num_str = num_v.to_owned()
+                if is_cycle_relation_kind(kind) {
+                    let parsed_opt: Option<u64> = (try { std.num.parse_u64(num_str)? }).ok()
+                    if parsed_opt is .Some(target_num) && target_num > 0u64 {
+                        out.push((move kind, target_num))
+                    }
+                }
+            }
+        }
+        pos = close_idx + 3u64
+    }
+    out
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_opt_pos_u64_json(v: std.json.Value) -> Option<u64> {
+    if v.as_bool() is .Some(_) {
+        return .None
+    }
+    if v.as_u64() is .Some(u) {
+        return if u > 0u64 { .Some(u) } else { .None }
+    }
+    if v.as_i64() is .Some(n) {
+        return if n > 0 { .Some(n.to_u64()) } else { .None }
+    }
+    if v.as_str_view() is .Some(sv) {
+        let s = sv.to_owned().trim()
+        let stripped = if s.starts_with("#") {
+            let tail: view str = s[1..]
+            tail.to_owned()
+        } else {
+            s
+        }
+        let parsed: Option<u64> = (try { std.num.parse_u64(stripped)? }).ok()
+        if parsed is .Some(u) && u > 0u64 {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+priv fn add_relation_edge(mut edges: std.SecureMap<str, Vec<u64>>, src: u64, dst: u64) {
+    let key = "${src}"
+    let targets: Vec<u64> = edges.get_cloned_str(key) ?? []
+    if !vec_contains_u64(targets, dst) {
+        targets.push(dst)
+        edges.insert(move key, move targets)
+    }
+}
+
+priv fn record_issue_relation_edge(mut edges: std.SecureMap<str, Vec<u64>>, issue_num: u64, kind_low: str, target_num: u64) {
+    if !is_cycle_relation_kind(kind_low) || target_num == 0u64 {
+        return
+    }
+    if kind_low == "blocks" {
+        add_relation_edge(mut edges, target_num, issue_num)
+    } else {
+        add_relation_edge(mut edges, issue_num, target_num)
+    }
+}
+
+pub fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut edges: std.SecureMap<str, Vec<u64>>) fails { ExecError } {
+    let body = obj_str_field(issue, "body")
+    if !body.is_empty() {
+        for rel in parse_cycle_relation_markers(body) {
+            record_issue_relation_edge(mut edges, issue_num, rel.0, rel.1)
+        }
+    }
+    if issue.get_view("comments") is .Some(raw_comments) {
+        let total_count_opt: Option<u64> = .None
+        if raw_comments.is_object() {
+            if raw_comments.get_view("pageInfo") is .Some(page_info) {
+                if page_info.is_object() {
+                    if page_info.get_view("hasNextPage") is .Some(hnp) {
+                        if hnp.as_bool() is .Some(true) {
+                            fail .StepFailed("live board audit truncated: issue #${issue_num} comments pageInfo.hasNextPage=true; provide paginated audit_json_path")
+                        }
+                    }
+                }
+            }
+            if raw_comments.get_view("totalCount") is .Some(tc) {
+                total_count_opt = parse_opt_pos_u64_json(tc)
+            }
+        }
+        let comment_arr_opt: Option<std.json.Value> = if raw_comments.is_array() {
+            .Some(raw_comments.to_owned())
+        } else if raw_comments.is_object() {
+            match raw_comments.get_view("nodes") {
+                .Some(nodes) if nodes.is_array() => .Some(nodes.to_owned()),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        if comment_arr_opt is .Some(c_arr) {
+            if c_arr.len() >= 100u64 {
+                fail .StepFailed("live board audit truncated: issue #${issue_num} returned ${c_arr.len()} comments (gh cap=100); provide paginated audit_json_path")
+            }
+            if total_count_opt is .Some(tc_u) {
+                if c_arr.len() < tc_u {
+                    fail .StepFailed("live board audit truncated: issue #${issue_num} returned ${c_arr.len()} of ${tc_u} comments; provide paginated audit_json_path")
+                }
+            }
+            for j in 0..c_arr.len() {
+                if c_arr.at_view(j) is .Some(c_item) {
+                    let c_text: str = if c_item.as_str_view() is .Some(sv) {
+                        sv.to_owned()
+                    } else if c_item.is_object() {
+                        obj_str_field(c_item, "body")
+                    } else {
+                        ""
+                    }
+                    if !c_text.is_empty() {
+                        for rel in parse_cycle_relation_markers(c_text) {
+                            record_issue_relation_edge(mut edges, issue_num, rel.0, rel.1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if issue.get_view("relations") is .Some(raw_rels) {
+        if raw_rels.is_array() {
+            for j in 0..raw_rels.len() {
+                if raw_rels.at_view(j) is .Some(r_item) {
+                    if r_item.is_object() {
+                        let kind_low = exec_ascii_lower(obj_str_field(r_item, "kind").trim())
+                        let tgt_opt: Option<u64> = match r_item.get_view("target") {
+                            .Some(tv) => parse_opt_pos_u64_json(tv),
+                            .None => match r_item.get_view("to") {
+                                .Some(tv2) => parse_opt_pos_u64_json(tv2),
+                                .None => .None,
+                            },
+                        }
+                        if tgt_opt is .Some(tgt_num) {
+                            record_issue_relation_edge(mut edges, issue_num, kind_low, tgt_num)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn format_cycle_canon(path: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_u64(path[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn count_relation_cycles(
+    edges: std.SecureMap<str, Vec<u64>>,
+    open_issue_set: std.SecureMap<str, bool>,
+) -> u64 needs { std.sys.Random } fails { ExecError } {
+    let all_nodes: Vec<u64> = []
+    let seen_nodes = new_secure_bool_map()?
+    let src_keys = edges.keys()
+    for sk in src_keys {
+        let parsed_src: Option<u64> = (try { std.num.parse_u64(sk)? }).ok()
+        if parsed_src is .Some(s_num) {
+            if !seen_nodes.contains_str(sk) {
+                seen_nodes.insert(sk.clone(), true)
+                all_nodes.push(s_num)
+            }
+            if edges.get_cloned_str(sk) is .Some(targets) {
+                for t in targets {
+                    let tk = "${t}"
+                    if !seen_nodes.contains_str(tk) {
+                        seen_nodes.insert(move tk, true)
+                        all_nodes.push(t)
+                    }
+                }
+            }
+        }
+    }
+    all_nodes.sort()
+
+    let canonical_cycles = new_secure_bool_map()?
+    for start in all_nodes {
+        let stack_nodes: Vec<u64> = [start]
+        let stack_paths: Vec<Vec<u64>> = [[start]]
+        while !stack_nodes.is_empty() {
+            let cur = stack_nodes.pop() catch {
+                NotFound { .. } => break,
+            }
+            let path = stack_paths.pop() catch {
+                NotFound { .. } => break,
+            }
+            let cur_key = "${cur}"
+            let nexts: Vec<u64> = edges.get_cloned_str(cur_key) ?? []
+            nexts.sort()
+            for nxt in nexts {
+                if nxt < start {
+                    continue
+                }
+                if nxt == start {
+                    let touches_open = for pn in path {
+                        if open_issue_set.contains_str("${pn}") {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if touches_open {
+                        canonical_cycles.insert(format_cycle_canon(path), true)
+                    }
+                } else if !vec_contains_u64(path, nxt) {
+                    let next_path = path.clone()
+                    next_path.push(nxt)
+                    stack_nodes.push(nxt)
+                    stack_paths.push(move next_path)
+                }
+            }
+        }
+    }
+    canonical_cycles.len()
+}
+
+priv fn is_closing_keyword(word_low: str) -> bool {
+    word_low == "close"
+        || word_low == "closes"
+        || word_low == "closed"
+        || word_low == "fix"
+        || word_low == "fixes"
+        || word_low == "fixed"
+        || word_low == "resolve"
+        || word_low == "resolves"
+        || word_low == "resolved"
+}
+
+priv fn parse_issue_ref_at(low: str, pos: u64) -> Option<(u64, u64)> {
+    let n = low.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if low.byte(i) != 35u8 {
+        let owner_start = i
+        while i < n && is_repo_char(low.byte(i)) {
+            i += 1u64
+        }
+        if i == owner_start || i >= n || low.byte(i) != 47u8 {
+            return .None
+        }
+        i += 1u64
+        let repo_start = i
+        while i < n && is_repo_char(low.byte(i)) {
+            i += 1u64
+        }
+        if i == repo_start || i >= n || low.byte(i) != 35u8 {
+            return .None
+        }
+    }
+    i += 1u64
+    let d_start = i
+    while i < n && is_ascii_digit(low.byte(i)) {
+        i += 1u64
+    }
+    if i == d_start {
+        return .None
+    }
+    if i < n && is_word_byte(low.byte(i)) {
+        return .None
+    }
+    let digits_v: view str = low[d_start..i]
+    let num_opt: Option<u64> = (try { std.num.parse_u64(digits_v.to_owned())? }).ok()
+    match num_opt {
+        .Some(num) if num > 0u64 => .Some((num, i)),
+        _ => .None,
+    }
+}
+
+pub fn extract_closing_issue_refs(text: str) -> Vec<u64> {
+    let refs: Vec<u64> = []
+    if text.is_empty() {
+        return refs
+    }
+    let low = exec_ascii_lower(text)
+    let n = low.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !is_word_byte(low.byte(i)) {
+            i += 1u64
+            continue
+        }
+        let w_start = i
+        while i < n && is_word_byte(low.byte(i)) {
+            i += 1u64
+        }
+        let word_v: view str = low[w_start..i]
+        if !is_closing_keyword(word_v.to_owned()) {
+            continue
+        }
+        let p = i
+        while p < n && is_ascii_ws(low.byte(p)) {
+            p += 1u64
+        }
+        if p < n && low.byte(p) == 58u8 {
+            p += 1u64
+            let ws_start = p
+            while p < n && is_ascii_ws(low.byte(p)) {
+                p += 1u64
+            }
+            if p == ws_start {
+                continue
+            }
+        } else if p == i {
+            continue
+        }
+        let .Some((first_num, next_p)) = parse_issue_ref_at(low, p) else {
+            continue
+        }
+        if !vec_contains_u64(refs, first_num) {
+            refs.push(first_num)
+        }
+        let cur = next_p
+        loop {
+            let sep_p = cur
+            while sep_p < n && is_ascii_ws(low.byte(sep_p)) {
+                sep_p += 1u64
+            }
+            if sep_p >= n {
+                break
+            }
+            let b = low.byte(sep_p)
+            let after_sep: u64 = 0u64
+            let found_sep = false
+            if b == 44u8 || b == 59u8 || b == 47u8 || b == 38u8 {
+                after_sep = sep_p + 1u64
+                found_sep = true
+            } else if sep_p + 3u64 <= n {
+                let maybe_and: view str = low[sep_p..sep_p + 3u64]
+                if maybe_and == "and" {
+                    let before_ok = sep_p == 0u64 || !is_word_byte(low.byte(sep_p - 1u64))
+                    let after_ok = sep_p + 3u64 == n || !is_word_byte(low.byte(sep_p + 3u64))
+                    if before_ok && after_ok {
+                        after_sep = sep_p + 3u64
+                        found_sep = true
+                    }
+                }
+            }
+            if !found_sep {
+                break
+            }
+            while after_sep < n && is_ascii_ws(low.byte(after_sep)) {
+                after_sep += 1u64
+            }
+            let .Some((more_num, after_ref)) = parse_issue_ref_at(low, after_sep) else {
+                break
+            }
+            if !vec_contains_u64(refs, more_num) {
+                refs.push(more_num)
+            }
+            cur = after_ref
+        }
+        i = cur
+    }
+    refs
+}
+
+pub fn obj_str_field(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}

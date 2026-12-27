@@ -1,0 +1,803 @@
+namespace fractalpus_hooks
+
+// Shell segmenting, wrapper/control-flow skipping, redirect checks, and Bucket-A supplemental gap checks.
+// Split from guards_extended.blood (Epic #2579 / Ticket #2748).
+
+pub fn ge_is_non_exec_segment(seg_tokens: Vec<str>) -> bool {
+    if seg_tokens.is_empty() {
+        return true
+    }
+    let first_raw = ge_trim(seg_tokens[0])
+    if first_raw.starts_with("#") {
+        return true
+    }
+    let base = cmd_basename(first_raw)
+    base == "echo"
+        || base == "write-output"
+        || base == "write-host"
+        || base == "git"
+        || base == "rg"
+        || base == "grep"
+        || base == "select-string"
+        || base == "pytest"
+}
+
+pub fn ge_is_env_assignment_tok(t: str) -> bool {
+    if t.starts_with("$$env:") {
+        return true
+    }
+    if ge_contains_byte(t, 61) && !t.starts_with("-") && !t.starts_with("/") && !t.starts_with("\\") {
+        let eq_pos: u64 = loop (k: u64 = 0) {
+            if k >= t.len() { break 0 }
+            if t.byte(k) == 61 { break k }
+            continue(k + 1)
+        }
+        if eq_pos > 0 {
+            let lhs = ge_slice(t, 0, eq_pos)
+            return loop (j: u64 = 0) {
+                if j >= lhs.len() { break true }
+                let ch = lhs.byte(j)
+                if !is_word_byte(ch) && ch != 36 && ch != 58 {
+                    break false
+                }
+                continue(j + 1)
+            }
+        }
+    }
+    false
+}
+
+pub fn ge_short_flag_takes_next(tok: str, value_flags: str) -> bool {
+    if !tok.starts_with("-") || tok.starts_with("--") || tok.len() < 2 {
+        return false
+    }
+    loop (k: u64 = 1) {
+        if k >= tok.len() { break false }
+        let ch = tok.byte(k)
+        if !is_ascii_alpha(ch) { break false }
+        if ge_byte_in_str(ch, value_flags) {
+            // If this value-taking flag is the last byte, its value is the next token;
+            // otherwise the remaining bytes are its attached value (e.g. `-uLC_NUMERIC`, `-Adev@example.net`).
+            break k + 1 == tok.len()
+        }
+        continue(k + 1)
+    }
+}
+
+pub fn ge_strip_leading_group_openers(tok: str) -> str {
+    let start: u64 = loop (k: u64 = 0) {
+        if k >= tok.len() { break k }
+        let b = tok.byte(k)
+        if b == 40 || b == 123 {
+            continue(k + 1)
+        }
+        break k
+    }
+    if start > 0 { ge_slice(tok, start, tok.len()) } else { tok }
+}
+
+priv fn ge_skip_leading_env_and_call_op_from(tokens: Vec<str>, start_idx: u64) -> u64 {
+    let n = tokens.len()
+    let i: u64 = start_idx
+    while i < n {
+        let t = ge_strip_leading_group_openers(ge_trim(tokens[i]))
+        if t == "&" || t == "." {
+            i += 1
+            continue
+        }
+        if ge_is_env_assignment_tok(t) {
+            i += 1
+            continue
+        }
+        let base = cmd_basename(t)
+        if base == "env" {
+            i += 1
+            while i < n {
+                let et = ge_trim(strip_shell_quotes(tokens[i]))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
+                }
+                if elo == "--unset" || elo == "--chdir" || elo == "--split-string" {
+                    i += 2
+                    continue
+                }
+                if ge_short_flag_takes_next(et, "uCS") {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                if ge_is_env_assignment_tok(et) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "command" || base == "exec" || base == "nohup" || base == "time" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if base == "exec" && wt == "-a" {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "nice" || base == "stdbuf" || base == "sudo" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if (base == "nice" && (wt == "-n" || wt == "--adjustment"))
+                    || (base == "stdbuf" && (wt == "-i" || wt == "-o" || wt == "-e"))
+                    || (base == "sudo" && (wt == "--chdir" || wt == "--chroot" || ge_short_flag_takes_next(wt, "DRugCph")))
+                {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "timeout" {
+            i += 1
+            while i < n {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if wt == "-s" || wt == "-k" || wt == "--signal" || wt == "--kill-after" {
+                    i += 2
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                // Skip duration argument
+                i += 1
+                break
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+pub fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
+    ge_skip_leading_env_and_call_op_from(tokens, 0)
+}
+
+pub fn ge_strip_trailing_group_closers(tok: str) -> str {
+    let end: u64 = loop (k: u64 = tok.len()) {
+        if k == 0 { break 0 }
+        let b = tok.byte(k - 1)
+        if b == 41 || b == 125 {
+            continue(k - 1)
+        }
+        break k
+    }
+    if end < tok.len() { ge_slice(tok, 0, end) } else { tok }
+}
+
+priv fn ge_is_exec_condition_cmd(tokens: Vec<str>, from_idx: u64, to_idx: u64) -> bool {
+    let cmd_idx = ge_skip_leading_env_and_call_op_from(tokens, from_idx)
+    if cmd_idx >= to_idx || cmd_idx >= tokens.len() {
+        return false
+    }
+    let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(tokens[cmd_idx]))))
+    let base = cmd_basename(clean)
+    base == "gh" || base == "git" || base == "cd" || base == "chdir"
+        || base == "pushd" || base == "popd" || base == "set-location"
+        || base == "sl" || base == "push-location" || base == "pop-location"
+}
+
+pub fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
+    let n = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[i])))
+        if t_lo == "if" || t_lo == "elif" || t_lo == "elseif" || t_lo == "while" || t_lo == "until" {
+            i += 1
+            // Skip a PowerShell parenthesized condition `if ($true) { ... }` ONLY when
+            // followed by `{` AND the parenthesized expression is NOT itself an executable
+            // `gh`/`git`/`cd` command (e.g. `if (gh pr create --fill); then ...` MUST be parsed).
+            if i < n {
+                let nxt = ge_trim(strip_shell_quotes(tokens[i]))
+                if nxt.starts_with("(") {
+                    let depth: u64 = 0
+                    let end_p = i
+                    while end_p < n {
+                        let pt = ge_trim(strip_shell_quotes(tokens[end_p]))
+                        loop (k: u64 = 0) {
+                            if k >= pt.len() { break }
+                            let b = pt.byte(k)
+                            if b == 40 { depth += 1 }
+                            else if b == 41 && depth > 0 { depth -= 1 }
+                            continue(k + 1)
+                        }
+                        end_p += 1
+                        if depth == 0 { break }
+                    }
+                    let followed_by_block = end_p < n && ge_trim(strip_shell_quotes(tokens[end_p])).starts_with("{")
+                    if followed_by_block && !ge_is_exec_condition_cmd(tokens, i, end_p) {
+                        i = end_p
+                    }
+                }
+            }
+            continue
+        }
+        if t_lo == "then" || t_lo == "else" || t_lo == "do"
+            || t_lo == "!" || t_lo == "(" || t_lo == "{"
+            || (!t_lo.starts_with("(") && t_lo.ends_with(")"))
+        {
+            i += 1
+            continue
+        }
+        break
+    }
+    i
+}
+
+pub fn ge_is_ps_var_lhs(tok: str) -> bool {
+    let lo = ascii_lower(ge_trim(strip_shell_quotes(tok)))
+    if lo.is_empty() || lo.starts_with("$$env:") {
+        return false
+    }
+    if lo.starts_with("$$") && lo.len() >= 2 {
+        return true
+    }
+    if lo.starts_with("[") && lo.contains("]$$") {
+        return true
+    }
+    false
+}
+
+pub fn ge_strip_ps_inline_assign(tok: str) -> str {
+    let raw = ge_trim(tok)
+    let lo = ascii_lower(raw)
+    if lo.starts_with("$$env:") {
+        return raw
+    }
+    let looks_ps_var = (lo.starts_with("$$") && lo.len() >= 2) || (lo.starts_with("[") && lo.contains("]$$"))
+    if !looks_ps_var {
+        return raw
+    }
+    let eq_pos: u64 = loop (k: u64 = 0) {
+        if k >= raw.len() { break 0 }
+        if raw.byte(k) == 61 { break k }
+        continue(k + 1)
+    }
+    if eq_pos > 0 && eq_pos + 1 < raw.len() {
+        return ge_trim(ge_slice(raw, eq_pos + 1, raw.len()))
+    }
+    raw
+}
+
+priv fn ge_skip_ps_assignment_prefix(tokens: Vec<str>, from_idx: u64) -> u64 {
+    let n = tokens.len()
+    if from_idx + 2 >= n {
+        return from_idx
+    }
+    if !ge_is_ps_var_lhs(tokens[from_idx]) {
+        return from_idx
+    }
+    // Support `$url = cmd`, `[string]$url = cmd`, `$a, $b = cmd`, `$url += cmd`.
+    let j = from_idx + 1
+    while j < n {
+        let t = ge_trim(tokens[j])
+        if t == "=" || t == "+=" || t == "-=" {
+            return if j + 1 < n { j + 1 } else { from_idx }
+        }
+        if t == "," || ge_is_ps_var_lhs(t) {
+            j += 1
+            continue
+        }
+        break
+    }
+    from_idx
+}
+
+pub fn ge_find_cmd_start(tokens: Vec<str>) -> (u64, u64) {
+    let cf_end = ge_skip_control_flow_prefix(tokens)
+    let after_ps = ge_skip_ps_assignment_prefix(tokens, cf_end)
+    // Do not let `ge_skip_leading_env_and_call_op_from` swallow an unspaced `$url=gh` token.
+    if after_ps < tokens.len() {
+        let stripped = ge_strip_ps_inline_assign(tokens[after_ps])
+        if stripped.len() < ge_trim(tokens[after_ps]).len() {
+            return (after_ps, after_ps)
+        }
+    }
+    let cmd_start = ge_skip_leading_env_and_call_op_from(tokens, after_ps)
+    (after_ps, cmd_start)
+}
+// Quote-aware segment splitter that splits on `;`, `&&`, `||`, `|`, `\n`, `\r\n`
+// while preserving parens/braces inside segments (does NOT split on `(`/`)`/`{`/`}`).
+pub fn ge_split_cmd_segments(command: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = command.len()
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let ch = command.byte(i)
+        if in_single {
+            cur.push_byte(ch)
+            if ch == 39 {
+                if i + 1 < n && command.byte(i + 1) == 39 {
+                    cur.push_byte(39)
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            cur.push_byte(ch)
+            if (ch == 92 || ch == 96) && i + 1 < n {
+                cur.push_byte(command.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 59 || ch == 10 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if ch == 13 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            if i + 1 < n && command.byte(i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ch == 38 && i + 1 < n && command.byte(i + 1) == 38 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            i += 2
+            continue
+        }
+        if ch == 124 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            if i + 1 < n && command.byte(i + 1) == 124 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    let tail = ge_trim(cur.to_str() ?? "")
+    if !tail.is_empty() {
+        segs.push(move tail)
+    }
+    segs
+}
+
+// Scrub quoted values attached to message flags (`--body`, `--title`, `--message`, `-m`, `-b`, `-t`)
+// so quoted PR/commit text never triggers false-positive command keyword matches.
+pub fn ge_scrub_msg_flags(cmd: str) -> str {
+    let segs = ge_split_cmd_segments(cmd)
+    let out = std.bytes.Bytes.new()
+    loop (si: u64 = 0) {
+        if si >= segs.len() { break }
+        if si > 0 {
+            out.push_str(" ; ")
+        }
+        let tk = tokenize_shell_segment(segs[si])
+        if !tk.ok {
+            out.push_str(segs[si])
+            continue(si + 1)
+        }
+        let skip_next = false
+        loop (ti: u64 = 0) {
+            if ti >= tk.tokens.len() { break }
+            if skip_next {
+                skip_next = false
+                out.push_str(" \"\"")
+                continue(ti + 1)
+            }
+            let raw_tok = tk.tokens[ti]
+            let low = ascii_lower(strip_shell_quotes(raw_tok))
+            if ti > 0 {
+                out.push_byte(32)
+            }
+            if low == "--body" || low == "--title" || low == "--message" || low == "-m" || low == "-b" || low == "-t" {
+                out.push_str(raw_tok)
+                skip_next = true
+                continue(ti + 1)
+            }
+            if low.starts_with("--body=") || low.starts_with("--title=") || low.starts_with("--message=") {
+                out.push_str("--body=\"\"")
+                continue(ti + 1)
+            }
+            out.push_str(raw_tok)
+            continue(ti + 1)
+        }
+        continue(si + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ge_check_balanced_and_no_subshell(cmd: str) -> bool {
+    let n = cmd.len()
+    let in_single = false
+    let in_double = false
+    let paren_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = cmd.byte(i)
+        if in_single {
+            if ch == 39 {
+                if i + 1 < n && cmd.byte(i + 1) == 39 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if ch == 36 && i + 1 < n && cmd.byte(i + 1) == 40 {
+                return false
+            }
+            if ch == 96 {
+                if i + 1 < n && cmd.byte(i + 1) == 34 {
+                    i += 2
+                    continue
+                }
+                return false
+            }
+            if ch == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if ch == 36 && i + 1 < n && cmd.byte(i + 1) == 40 {
+            return false
+        }
+        if ch == 96 {
+            return false
+        }
+        if ch == 40 {
+            paren_depth += 1
+        } else if ch == 41 {
+            if paren_depth == 0 {
+                return false
+            }
+            paren_depth -= 1
+        } else if ch == 123 {
+            brace_depth += 1
+        } else if ch == 125 {
+            if brace_depth == 0 {
+                return false
+            }
+            brace_depth -= 1
+        }
+        i += 1
+    }
+    !in_single && !in_double && paren_depth == 0 && brace_depth == 0
+}
+
+pub fn ge_has_unquoted_dangerous_redirect(cmd: str) -> bool {
+    let n = cmd.len()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let ch = cmd.byte(i)
+        if in_single {
+            if ch == 39 {
+                if i + 1 < n && cmd.byte(i + 1) == 39 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if (ch == 92 || ch == 96) && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if ch == 62 {
+            // Allow `2>&1` stream merge (and only `2>&1`)
+            if i >= 1 && cmd.byte(i - 1) == 50 && i + 2 < n && cmd.byte(i + 1) == 38 && cmd.byte(i + 2) == 49 {
+                let after_ok = i + 3 >= n || is_ascii_space(cmd.byte(i + 3)) || cmd.byte(i + 3) == 59 || cmd.byte(i + 3) == 124 || cmd.byte(i + 3) == 38
+                if after_ok {
+                    i += 3
+                    continue
+                }
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// 8. Bucket-A Supplemental Gap Checks (NEVER bypassed by CoS/readonly!)
+// ============================================================================
+
+priv fn ge_bucket_a_supplement_check_path(raw_path: str, cwd: str) -> Option<PolicyDecision> {
+    let trimmed = ge_trim(raw_path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let stripped = ge_strip_win_device_prefix(trimmed)
+    let after_drive: str = if stripped.len() >= 2 && is_ascii_alpha(stripped.byte(0)) && stripped.byte(1) == 58 {
+        ge_slice(stripped, 2, stripped.len())
+    } else {
+        stripped.clone()
+    }
+    // Check NTFS ADS (`:`) and Win32 reserved device names in every path segment
+    let segs = ge_split_slashes(after_drive)
+    for raw_seg in segs {
+        let seg_lo = ascii_lower(ge_trim(raw_seg))
+        if ge_contains_byte(seg_lo, 58) {
+            return .Some(deny_decision(
+                "safety_ads_path",
+                "[SAFETY-SUPPLEMENT] NTFS Alternate Data Stream path denied: '$raw_path'.",
+            ))
+        }
+        if ge_is_win32_reserved_name(seg_lo) {
+            return .Some(deny_decision(
+                "safety_win32_reserved_device",
+                "[SAFETY-SUPPLEMENT] Win32 reserved device name denied: '$raw_path'.",
+            ))
+        }
+    }
+    let norm = ge_normalize_path_lower(after_drive, cwd)
+    let base = ge_path_basename(norm)
+    let filename = if base.len() >= 2 && is_ascii_alpha(base.byte(0)) && base.byte(1) == 58 {
+        ge_slice(base, 2, base.len())
+    } else { base }
+    let base_clean = ge_strip_trailing_dots_spaces(filename)
+    if base_clean == ".env" || base_clean.starts_with(".env.")
+        || base_clean == "id_rsa"
+        || base_clean == "id_ed25519"
+        || base_clean == "id_ecdsa"
+        || base_clean == "id_dsa"
+        || base_clean == "application_default_credentials.json"
+        || base_clean == "credentials.json"
+        || base_clean.ends_with(".pem")
+        || base_clean.ends_with(".key")
+        || base_clean.ends_with(".p12")
+        || base_clean.ends_with(".pfx")
+    {
+        return .Some(deny_decision(
+            "safety_forbidden_path_supplement",
+            "[SAFETY-SUPPLEMENT] Access to sensitive credential/key file denied: '$raw_path'.",
+        ))
+    }
+    if norm.contains("/.ssh/") || norm.ends_with("/.ssh") || norm == ".ssh" || norm.starts_with(".ssh/")
+        || norm.contains(".aws/credentials")
+        || norm.contains(".cul-capture.")
+        || norm.contains(".ops/captures")
+    {
+        return .Some(deny_decision(
+            "safety_forbidden_path_supplement",
+            "[SAFETY-SUPPLEMENT] Access to forbidden path denied: '$raw_path'.",
+        ))
+    }
+    .None
+}
+
+priv fn ge_bucket_a_supplement_contains_secret(text: str) -> bool {
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let b = text.byte(i)
+        if b == 45 {
+            if ge_starts_with_at_exact(text, i, "-----BEGIN ") {
+                let after = i + 11
+                if ge_starts_with_at_exact(text, after, "DSA PRIVATE KEY")
+                    || ge_starts_with_at_exact(text, after, "ENCRYPTED PRIVATE KEY")
+                    || ge_starts_with_at_exact(text, after, "PGP PRIVATE KEY BLOCK")
+                {
+                    break true
+                }
+            }
+        } else if b == 120 {
+            if ge_starts_with_at_exact(text, i, "xoxb-")
+                || ge_starts_with_at_exact(text, i, "xoxa-")
+                || ge_starts_with_at_exact(text, i, "xoxp-")
+                || ge_starts_with_at_exact(text, i, "xoxr-")
+                || ge_starts_with_at_exact(text, i, "xoxs-")
+            {
+                if ge_count_run_alnum_dash_under(text, i + 5) >= 10 {
+                    break true
+                }
+            }
+        } else if b == 65 {
+            if ge_starts_with_at_exact(text, i, "AKIA") {
+                if ge_count_run_upper_alnum(text, i + 4) >= 16 {
+                    break true
+                }
+            } else if ge_starts_with_at_exact(text, i, "AIza") {
+                if ge_count_run_alnum_dash_under(text, i + 4) >= 30 {
+                    break true
+                }
+            }
+        } else if b == 115 {
+            if ge_starts_with_at_exact(text, i, "sk-") {
+                if ge_count_run_alnum_dash_under(text, i + 3) >= 20 {
+                    break true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_bucket_a_supplement_check_cmd(cmd: str, cfg: SafetyConfig) -> Option<PolicyDecision> {
+    if ge_bucket_a_supplement_contains_secret(cmd) {
+        return .Some(deny_decision(
+            "safety_inline_secret_supplement",
+            "[SAFETY-SUPPLEMENT] Inline secret/private key material detected in command.",
+        ))
+    }
+    let lo = ascii_lower(cmd)
+    if lo.contains(".env::$$data")
+        || lo.contains("id_rsa::$$data")
+        || lo.contains(".ops/captures")
+        || lo.contains(".ops\\captures")
+        || lo.contains(".cul-capture.")
+        || lo.contains(">.env")
+        || lo.contains("> .env")
+        || lo.contains("c:.env")
+    {
+        return .Some(deny_decision(
+            "safety_shell_sensitive_target",
+            "[SAFETY-SUPPLEMENT] Shell command accesses forbidden sensitive/capture target.",
+        ))
+    }
+    // Check `git push` safety across segments
+    let segs = ge_split_cmd_segments(cmd)
+    for seg in segs {
+        let tk = tokenize_shell_segment(seg)
+        if !tk.ok || tk.tokens.is_empty() {
+            continue
+        }
+        let start = ge_skip_leading_env_and_call_op(tk.tokens)
+        if start >= tk.tokens.len() {
+            continue
+        }
+        if cmd_basename(tk.tokens[start]) == "git" {
+            let gi = ge_git_subcommand_index(tk.tokens, start)
+            if gi < tk.tokens.len() && ascii_lower(strip_shell_quotes(tk.tokens[gi])) == "push" {
+                if ge_check_git_push_safe(ge_parse_git_push(tk.tokens, gi + 1, cfg), cfg) is .Some(why) {
+                    return .Some(deny_decision(
+                        "safety_git_push_supplement",
+                        "[SAFETY-SUPPLEMENT] Unsafe git push blocked: $why.",
+                    ))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn ge_bucket_a_supplement_check(event: HookEvent, cfg: SafetyConfig) -> PolicyDecision {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    for fp in event.file_paths {
+        if ge_bucket_a_supplement_check_path(fp, event.cwd) is .Some(dec) {
+            return dec
+        }
+    }
+    for wc in event.write_contents {
+        if ge_bucket_a_supplement_contains_secret(wc) {
+            return deny_decision(
+                "safety_inline_secret_supplement",
+                "[SAFETY-SUPPLEMENT] Inline secret/private key material detected in write content.",
+            )
+        }
+    }
+    if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
+        if ge_bucket_a_supplement_check_cmd(event.command_line, cfg) is .Some(dec) {
+            return dec
+        }
+    }
+    allow_decision()
+}

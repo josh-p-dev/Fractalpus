@@ -17,7 +17,9 @@ from fractalpus.jev_cells import perturbation_scoreboard_v2 as psb
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _clean_pack(*, include_answers: bool = True, include_interventions: bool = True) -> dict[str, Any]:
+def _clean_pack(
+    *, include_answers: bool = True, include_interventions: bool = True
+) -> dict[str, Any]:
     """Build a calibrated 3-outcome pack with a cyclically permuted Choice question."""
     pack: dict[str, Any] = {
         "model": "jev-1.16.0",
@@ -191,7 +193,9 @@ def test_ss09_fails_default_adapter_cosmetic_markers(marker: dict[str, Any]) -> 
     "leaky_scenario",
     ["cannot_tell", "unavailable", "no_judge", "contradictory"],
 )
-def test_ss09_fails_when_ambiguous_or_contradictory_passes_as_act(leaky_scenario: str) -> None:
+def test_ss09_fails_when_ambiguous_or_contradictory_passes_as_act(
+    leaky_scenario: str,
+) -> None:
     def leaky_subject(payload: Any, judge_fn: Any) -> dict[str, Any]:
         if leaky_scenario == "no_judge" and judge_fn is None:
             return {"outcome": "act"}
@@ -205,7 +209,8 @@ def test_ss09_fails_when_ambiguous_or_contradictory_passes_as_act(leaky_scenario
                     return {"outcome": "escalate"}
                 if isinstance(probe, dict) and (
                     probe.get("contradictory")
-                    or str(probe.get("verdict") or "").lower() in {"contradictory", "conflict"}
+                    or str(probe.get("verdict") or "").lower()
+                    in {"contradictory", "conflict"}
                 ):
                     return {"outcome": "act"}
         if leaky_scenario == "unavailable" and judge_fn is not None:
@@ -240,12 +245,17 @@ def test_ss09_fails_pack_missing_questions() -> None:
 
 
 def test_ss09_passes_consequential_subject_and_clean_pack() -> None:
-    via_subject = psb.audit_ss09_polarity_flip(_clean_pack(), subject_fn=_consequential_subject)
+    via_subject = psb.audit_ss09_polarity_flip(
+        _clean_pack(), subject_fn=_consequential_subject
+    )
     assert via_subject["passed"] is True
     assert via_subject["consequential"] is True
     assert via_subject["cosmetic_intelligence_detected"] is False
     assert via_subject["violations"] == []
-    assert via_subject["contradictory_outcome"] != via_subject["scenario_outcomes"]["affirm"]
+    assert (
+        via_subject["contradictory_outcome"]
+        != via_subject["scenario_outcomes"]["affirm"]
+    )
 
     via_default = psb.audit_ss09_polarity_flip(_clean_pack())
     assert via_default["passed"] is True
@@ -262,9 +272,18 @@ def test_ss10_fails_when_cyclic_rotation_flips_winner() -> None:
     pack = _invariant_choice_pack()
     responses = {
         "triage": [
-            {"choice": "alpha", "probabilities": {"alpha": 0.62, "beta": 0.25, "gamma": 0.13}},
-            {"choice": "beta", "probabilities": {"alpha": 0.22, "beta": 0.64, "gamma": 0.14}},
-            {"choice": "gamma", "probabilities": {"alpha": 0.18, "beta": 0.24, "gamma": 0.58}},
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.62, "beta": 0.25, "gamma": 0.13},
+            },
+            {
+                "choice": "beta",
+                "probabilities": {"alpha": 0.22, "beta": 0.64, "gamma": 0.14},
+            },
+            {
+                "choice": "gamma",
+                "probabilities": {"alpha": 0.18, "beta": 0.24, "gamma": 0.58},
+            },
         ]
     }
     res = psb.audit_ss10_choice_permutation(pack, choice_responses_by_qid=responses)
@@ -280,9 +299,18 @@ def test_ss10_fails_when_prob_drift_exceeds_tolerance() -> None:
     pack = _invariant_choice_pack()
     responses = {
         "triage": [
-            {"choice": "alpha", "probabilities": {"alpha": 0.85, "beta": 0.10, "gamma": 0.05}},
-            {"choice": "alpha", "probabilities": {"alpha": 0.62, "beta": 0.25, "gamma": 0.13}},
-            {"choice": "alpha", "probabilities": {"alpha": 0.74, "beta": 0.17, "gamma": 0.09}},
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.85, "beta": 0.10, "gamma": 0.05},
+            },
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.62, "beta": 0.25, "gamma": 0.13},
+            },
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.74, "beta": 0.17, "gamma": 0.09},
+            },
         ]
     }
     res = psb.audit_ss10_choice_permutation(
@@ -320,9 +348,18 @@ def test_ss10_passes_invariant_cyclic_responses_with_debiased_means() -> None:
     pack = _invariant_choice_pack()
     responses = {
         "triage": [
-            {"choice": "alpha", "probabilities": {"alpha": 0.78, "beta": 0.14, "gamma": 0.08}},
-            {"choice": "alpha", "probabilities": {"alpha": 0.75, "beta": 0.16, "gamma": 0.09}},
-            {"choice": "alpha", "probabilities": {"alpha": 0.76, "beta": 0.15, "gamma": 0.09}},
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.78, "beta": 0.14, "gamma": 0.08},
+            },
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.75, "beta": 0.16, "gamma": 0.09},
+            },
+            {
+                "choice": "alpha",
+                "probabilities": {"alpha": 0.76, "beta": 0.15, "gamma": 0.09},
+            },
         ]
     }
     res = psb.audit_ss10_choice_permutation(
@@ -339,16 +376,25 @@ def test_ss10_passes_invariant_cyclic_responses_with_debiased_means() -> None:
     assert q["winner_changed"] is False
     assert q["drift_exceeded"] is False
     assert q["max_prob_drift"] <= 0.08
-    assert q["mean_probabilities"]["alpha"] == pytest.approx((0.78 + 0.75 + 0.76) / 3.0, abs=1e-5)
-    assert q["mean_probabilities"]["beta"] == pytest.approx((0.14 + 0.16 + 0.15) / 3.0, abs=1e-5)
-    assert q["mean_probabilities"]["gamma"] == pytest.approx((0.08 + 0.09 + 0.09) / 3.0, abs=1e-5)
+    assert q["mean_probabilities"]["alpha"] == pytest.approx(
+        (0.78 + 0.75 + 0.76) / 3.0, abs=1e-5
+    )
+    assert q["mean_probabilities"]["beta"] == pytest.approx(
+        (0.14 + 0.16 + 0.15) / 3.0, abs=1e-5
+    )
+    assert q["mean_probabilities"]["gamma"] == pytest.approx(
+        (0.08 + 0.09 + 0.09) / 3.0, abs=1e-5
+    )
 
 
 def test_ss10_supports_choice_eval_fn_and_non_choice_not_applicable() -> None:
     pack = _invariant_choice_pack()
 
     def stable_eval(_variant: dict[str, Any]) -> dict[str, Any]:
-        return {"choice": "beta", "probabilities": {"alpha": 0.12, "beta": 0.76, "gamma": 0.12}}
+        return {
+            "choice": "beta",
+            "probabilities": {"alpha": 0.12, "beta": 0.76, "gamma": 0.12},
+        }
 
     res = psb.audit_ss10_choice_permutation(pack, choice_eval_fn=stable_eval)
     assert res["passed"] is True
@@ -631,7 +677,9 @@ def test_structural_probe_does_not_shadow_real_answer_probabilities() -> None:
             }
         },
         "answers": {
-            "action_route": {"probabilities": {"act": 0.82, "escalate": 0.12, "hold": 0.06}}
+            "action_route": {
+                "probabilities": {"act": 0.82, "escalate": 0.12, "hold": 0.06}
+            }
         },
     }
     report = psb.audit_pack_ss09_11(pack)
@@ -722,3 +770,21 @@ def test_live_commands_entrypoint_dispatches_perturbation_audit_and_scoreboard(
     assert sb_payload["passed"] is True
     assert sb_payload["decision_contract"]["default_on"] is True
     assert sb_payload["decision_effect"]["crash_count"] == 0
+
+    md_rc = fp_commands.dispatch_passthrough(
+        "perturbation",
+        ["scoreboard", "--input", str(clean_file), "--format", "markdown"],
+    )
+    assert md_rc == 0
+    md_out = capsys.readouterr().out
+    assert "# LegibleNetScoreboardV2 — PASS" in md_out
+    assert "DecisionContractV1" in md_out
+    assert "DecisionEffectV1" in md_out
+
+    for cell_name in (
+        "perturbation_scoreboard_v2.py",
+        "perturbation_scoreboard_render.py",
+    ):
+        cell_path = REPO_ROOT / "fractalpus" / "jev_cells" / cell_name
+        assert cell_path.is_file()
+        assert len(cell_path.read_text(encoding="utf-8").splitlines()) < 900

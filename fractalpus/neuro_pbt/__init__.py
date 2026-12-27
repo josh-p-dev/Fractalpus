@@ -7,6 +7,14 @@ from contextlib import contextmanager
 from typing import Any
 
 from fractalpus.octopus_ledger import record_organ_activation
+from fractalpus.neuro_pbt.counterexample_shrinker import (
+    PGSShrinkResult,
+    ShrinkBudget,
+    ShrinkMetric,
+    compute_shrink_metric,
+    pgs_shrink,
+    pgs_shrink_python_ast,
+)
 from fractalpus.neuro_pbt.runner import (
     Counterexample,
     PBTReport,
@@ -26,18 +34,38 @@ from fractalpus.neuro_pbt.synthesizer import (
     render_pbt_harness,
     synthesize_invariants,
 )
+from fractalpus.neuro_pbt.theater_to_pbt_rewriter import (
+    PBTRewriteResult,
+    TheaterAuditReport,
+    TheaterFinding,
+    detect_tdd_theater,
+    rewrite_test_source,
+    rewrite_theater_test,
+)
 
 __all__ = [
     "Counterexample",
     "FunctionProfile",
     "InvariantSpec",
     "PBTReport",
+    "PBTRewriteResult",
+    "PGSShrinkResult",
+    "ShrinkBudget",
+    "ShrinkMetric",
     "ShrinkResult",
     "SpecRunResult",
     "SynthesisResult",
+    "TheaterAuditReport",
+    "TheaterFinding",
+    "compute_shrink_metric",
+    "detect_tdd_theater",
     "generate_value",
     "parse_module_functions",
+    "pgs_shrink",
+    "pgs_shrink_python_ast",
     "render_pbt_harness",
+    "rewrite_test_source",
+    "rewrite_theater_test",
     "run_firewalled_pbt_suite",
     "run_pbt_suite",
     "shrink_counterexample",

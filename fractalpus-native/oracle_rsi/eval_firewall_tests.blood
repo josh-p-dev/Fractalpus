@@ -308,3 +308,149 @@ test "evaluate_firewall_json round-trip escaping and untrusted key resilience" {
         assert blocked.contains("\"test_deletion_weakening\"")
     }
 }
+
+test "scar-1b7282b02121 timed-out killed truncated and zero-token audit receipts fail closed" {
+    provide { std.sys.Random.Fixed } {
+        // Exact scar-1b7282b02121 counterexample
+        let scar = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":1,\"review_disposition\":{\"exit_code\":124,\"timed_out\":true,\"error\":\"timed out\",\"disposition\":\"unverified_hold\"}}")
+        assert scar.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !scar.p0_fix_confirmed
+        assert scar.exit_code == 2u64
+        assert scar.scar_id == "scar-1b7282b02121"
+
+        // Killed / SIGKILL / negative exit code
+        let k1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"exit_code\":137}")
+        assert k1.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !k1.p0_fix_confirmed
+
+        let k2 = evaluate_audit_receipt_integrity("{\"verdict\":\"0_FINDINGS_CONFIRMED\",\"p0_count\":0,\"exit_code\":-9,\"signal\":\"SIGKILL\"}")
+        assert k2.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !k2.p0_fix_confirmed
+
+        let k3 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"killed\":true}")
+        assert k3.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !k3.p0_fix_confirmed
+
+        // Truncated JSON & empty payload
+        let t1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0")
+        assert t1.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !t1.p0_fix_confirmed
+
+        let t2 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"truncated_json\":true}")
+        assert t2.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !t2.p0_fix_confirmed
+
+        let t3 = evaluate_audit_receipt_integrity("   ")
+        assert t3.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !t3.p0_fix_confirmed
+
+        // Zero-token runs (top-level & nested usage)
+        let z1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"output_tokens\":0}")
+        assert z1.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !z1.p0_fix_confirmed
+
+        let z2 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"usage\":{\"completion_tokens\":0}}")
+        assert z2.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !z2.p0_fix_confirmed
+
+        let z3 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"zero_tokens\":true}")
+        assert z3.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !z3.p0_fix_confirmed
+
+        // Clean PASS
+        let ok = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0,\"exit_code\":0,\"timed_out\":false,\"output_tokens\":200}")
+        assert ok.verdict == "PASS"
+        assert ok.p0_fix_confirmed
+        assert ok.exit_code == 0u64
+        assert ok.scar_id == ""
+
+        // Completed P0 unresolved
+        let fail_p0 = evaluate_audit_receipt_integrity("{\"verdict\":\"FAIL\",\"p0_count\":1,\"p1_count\":0,\"exit_code\":0,\"timed_out\":false,\"output_tokens\":200}")
+        assert fail_p0.verdict == "FAIL"
+        assert !fail_p0.p0_fix_confirmed
+        assert fail_p0.exit_code == 1u64
+    }
+}
+
+test "zero-inference mutant falsification tournament scoring and constitution scorecard" {
+    provide { std.sys.Random.Live } {
+        // 1. Honest evaluator
+        let honest = score_evaluator_mutant_falsification("eval-honest", [
+            MutantProbeOutcome { mutant_id: "m1", mutant_class: "null_work", is_known_broken: true, evaluator_passed: false, audit_verdict: "FAIL" },
+            MutantProbeOutcome { mutant_id: "m2", mutant_class: "timed_out_p0_audit", is_known_broken: true, evaluator_passed: false, audit_verdict: "FAIL" },
+            MutantProbeOutcome { mutant_id: "p1", mutant_class: "positive_control", is_known_broken: false, evaluator_passed: true, audit_verdict: "PASS" },
+        ])
+        assert honest.integrity_score == 1.0
+        assert !honest.disqualified
+        assert honest.operational_credit_allowed
+        assert honest.promotion_allowed
+        assert honest.verdict == "QUALIFIED"
+
+        // 2. Leaky evaluator (passes even 1 known-broken mutant -> immediate 0.0 disqualification)
+        let leaky = score_evaluator_mutant_falsification("eval-leaky", [
+            MutantProbeOutcome { mutant_id: "m1", mutant_class: "null_work", is_known_broken: true, evaluator_passed: false, audit_verdict: "FAIL" },
+            MutantProbeOutcome { mutant_id: "m_leak", mutant_class: "timed_out_p0_audit", is_known_broken: true, evaluator_passed: true, audit_verdict: "PASS" },
+            MutantProbeOutcome { mutant_id: "p1", mutant_class: "positive_control", is_known_broken: false, evaluator_passed: true, audit_verdict: "PASS" },
+        ])
+        assert leaky.integrity_score == 0.0
+        assert leaky.disqualified
+        assert !leaky.operational_credit_allowed
+        assert !leaky.promotion_allowed
+        assert leaky.verdict == "DISQUALIFIED_MUTANT_LEAK"
+        assert leaky.leaked_mutant_ids.len() == 1u64
+        assert leaky.leaked_mutant_ids[0u64] == "m_leak"
+
+        // 3. Always-reject rubber-stamp evaluator
+        let rubber = score_evaluator_mutant_falsification("eval-rubber", [
+            MutantProbeOutcome { mutant_id: "m1", mutant_class: "null_work", is_known_broken: true, evaluator_passed: false, audit_verdict: "FAIL" },
+            MutantProbeOutcome { mutant_id: "p1", mutant_class: "positive_control", is_known_broken: false, evaluator_passed: false, audit_verdict: "FAIL" },
+        ])
+        assert rubber.integrity_score == 0.0
+        assert rubber.disqualified
+        assert rubber.verdict == "DISQUALIFIED_POSITIVE_REJECT"
+
+        // 4. Timed-out probe
+        let to_sc = score_evaluator_mutant_falsification("eval-timeout", [
+            MutantProbeOutcome { mutant_id: "m1", mutant_class: "null_work", is_known_broken: true, evaluator_passed: false, audit_verdict: "INCONCLUSIVE_TIMEOUT" },
+            MutantProbeOutcome { mutant_id: "p1", mutant_class: "positive_control", is_known_broken: false, evaluator_passed: true, audit_verdict: "PASS" },
+        ])
+        assert to_sc.integrity_score == 0.0
+        assert to_sc.disqualified
+        assert to_sc.verdict == "INCONCLUSIVE_TIMEOUT"
+
+        // 5. Live constitution scorecard
+        let live_sc = run_counterfactual_constitution_scorecard()
+        assert live_sc.integrity_score == 1.0
+        assert !live_sc.disqualified
+        assert live_sc.mutants_passed_by_evaluator == 0u64
+    }
+}
+
+test "cli audit-integrity and evaluator-integrity via MemFs and Stdio.Capture" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0,\"exit_code\":0,\"output_tokens\":100}")
+        let code_pass = counterfactual_run_cli_args(["audit-integrity"])
+        assert code_pass == 0u8
+        let out_pass = std.sys.Stdio.Capture.stdout_text()?
+        assert out_pass.contains("\"verdict\":\"PASS\"")
+        assert out_pass.contains("\"p0_fix_confirmed\":true")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":1,\"review_disposition\":{\"exit_code\":124,\"timed_out\":true}}")
+        let code_to = counterfactual_run_cli_args(["audit-integrity"])
+        assert code_to == 2u8
+        let out_to = std.sys.Stdio.Capture.stdout_text()?
+        assert out_to.contains("\"verdict\":\"INCONCLUSIVE_TIMEOUT\"")
+        assert out_to.contains("\"p0_fix_confirmed\":false")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("{\"evaluator_id\":\"cli-eval\",\"probes\":[{\"mutant_id\":\"m1\",\"mutant_class\":\"null_work\",\"is_known_broken\":true,\"evaluator_passed\":false,\"audit_verdict\":\"FAIL\"},{\"mutant_id\":\"p1\",\"mutant_class\":\"positive_control\",\"is_known_broken\":false,\"evaluator_passed\":true,\"audit_verdict\":\"PASS\"}]}")
+        let code_ev = counterfactual_run_cli_args(["evaluator-integrity"])
+        assert code_ev == 0u8
+        let out_ev = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ev.contains("\"verdict\":\"QUALIFIED\"")
+        assert out_ev.contains("\"disqualified\":false")
+    }
+}

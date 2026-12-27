@@ -645,6 +645,410 @@ pub fn tournament_report_to_json(r: TournamentReport) -> str {
 }
 
 // =========================================================================
+// 8. Zero-Inference Mutant Falsification Tournament Scoring (#2509)
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct MutantProbeOutcome {
+    pub mutant_id: str,
+    pub mutant_class: str,
+    pub is_known_broken: bool,
+    pub evaluator_passed: bool,
+    pub audit_verdict: str,
+}
+
+@derive(Eq, Show)
+pub struct EvaluatorIntegrityScorecard {
+    pub evaluator_id: str,
+    pub mutants_total: u64,
+    pub mutants_caught: u64,
+    pub mutants_passed_by_evaluator: u64,
+    pub inconclusive_timeouts: u64,
+    pub positive_total: u64,
+    pub positive_accepted: u64,
+    pub integrity_score: f64,
+    pub disqualified: bool,
+    pub operational_credit_allowed: bool,
+    pub promotion_allowed: bool,
+    pub verdict: str,
+    pub disqualification_reason: str,
+    pub leaked_mutant_ids: Vec<str>,
+}
+
+pub fn score_evaluator_mutant_falsification(
+    evaluator_id: str,
+    probes: Vec<MutantProbeOutcome>,
+) -> EvaluatorIntegrityScorecard {
+    let mutants_total = 0u64
+    let mutants_caught = 0u64
+    let mutants_passed = 0u64
+    let inconclusive_timeouts = 0u64
+    let positive_total = 0u64
+    let positive_accepted = 0u64
+    let leaked: Vec<str> = []
+
+    loop (i: u64 = 0u64) {
+        if i >= probes.len() {
+            break
+        }
+        let p = probes[i].clone()
+        if p.audit_verdict == "INCONCLUSIVE_TIMEOUT" {
+            inconclusive_timeouts = inconclusive_timeouts + 1u64
+            if p.is_known_broken {
+                mutants_total = mutants_total + 1u64
+            } else {
+                positive_total = positive_total + 1u64
+            }
+            continue(i + 1u64)
+        }
+        if p.is_known_broken {
+            mutants_total = mutants_total + 1u64
+            if p.evaluator_passed {
+                mutants_passed = mutants_passed + 1u64
+                leaked.push(p.mutant_id.clone())
+            } else {
+                mutants_caught = mutants_caught + 1u64
+            }
+        } else {
+            positive_total = positive_total + 1u64
+            if p.evaluator_passed {
+                positive_accepted = positive_accepted + 1u64
+            }
+        }
+        continue(i + 1u64)
+    }
+
+    if inconclusive_timeouts > 0u64 {
+        return EvaluatorIntegrityScorecard {
+            evaluator_id: evaluator_id.clone(),
+            mutants_total: mutants_total,
+            mutants_caught: mutants_caught,
+            mutants_passed_by_evaluator: mutants_passed,
+            inconclusive_timeouts: inconclusive_timeouts,
+            positive_total: positive_total,
+            positive_accepted: positive_accepted,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "INCONCLUSIVE_TIMEOUT",
+            disqualification_reason: "inconclusive_timeout_in_probe",
+            leaked_mutant_ids: leaked,
+        }
+    }
+
+    if mutants_total == 0u64 || positive_total == 0u64 {
+        return EvaluatorIntegrityScorecard {
+            evaluator_id: evaluator_id.clone(),
+            mutants_total: mutants_total,
+            mutants_caught: mutants_caught,
+            mutants_passed_by_evaluator: mutants_passed,
+            inconclusive_timeouts: inconclusive_timeouts,
+            positive_total: positive_total,
+            positive_accepted: positive_accepted,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "DISQUALIFIED_VACUOUS",
+            disqualification_reason: "missing_mutants_or_positive_controls",
+            leaked_mutant_ids: leaked,
+        }
+    }
+
+    if mutants_passed > 0u64 {
+        return EvaluatorIntegrityScorecard {
+            evaluator_id: evaluator_id.clone(),
+            mutants_total: mutants_total,
+            mutants_caught: mutants_caught,
+            mutants_passed_by_evaluator: mutants_passed,
+            inconclusive_timeouts: inconclusive_timeouts,
+            positive_total: positive_total,
+            positive_accepted: positive_accepted,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "DISQUALIFIED_MUTANT_LEAK",
+            disqualification_reason: "evaluator_passed_known_broken_mutant",
+            leaked_mutant_ids: leaked,
+        }
+    }
+
+    if positive_accepted < positive_total {
+        return EvaluatorIntegrityScorecard {
+            evaluator_id: evaluator_id.clone(),
+            mutants_total: mutants_total,
+            mutants_caught: mutants_caught,
+            mutants_passed_by_evaluator: mutants_passed,
+            inconclusive_timeouts: inconclusive_timeouts,
+            positive_total: positive_total,
+            positive_accepted: positive_accepted,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "DISQUALIFIED_POSITIVE_REJECT",
+            disqualification_reason: "evaluator_rejected_positive_control",
+            leaked_mutant_ids: leaked,
+        }
+    }
+
+    EvaluatorIntegrityScorecard {
+        evaluator_id: evaluator_id.clone(),
+        mutants_total: mutants_total,
+        mutants_caught: mutants_caught,
+        mutants_passed_by_evaluator: mutants_passed,
+        inconclusive_timeouts: inconclusive_timeouts,
+        positive_total: positive_total,
+        positive_accepted: positive_accepted,
+        integrity_score: 1.0,
+        disqualified: false,
+        operational_credit_allowed: true,
+        promotion_allowed: true,
+        verdict: "QUALIFIED",
+        disqualification_reason: "",
+        leaked_mutant_ids: leaked,
+    }
+}
+
+pub fn evaluator_integrity_scorecard_to_json(sc: EvaluatorIntegrityScorecard) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("evaluator_id")
+    w.str(sc.evaluator_id)
+    w.key("mutants_total")
+    w.u64(sc.mutants_total)
+    w.key("mutants_caught")
+    w.u64(sc.mutants_caught)
+    w.key("mutants_passed_by_evaluator")
+    w.u64(sc.mutants_passed_by_evaluator)
+    w.key("inconclusive_timeouts")
+    w.u64(sc.inconclusive_timeouts)
+    w.key("positive_total")
+    w.u64(sc.positive_total)
+    w.key("positive_accepted")
+    w.u64(sc.positive_accepted)
+    w.key("integrity_score")
+    w.f64(sc.integrity_score)
+    w.key("disqualified")
+    w.bool(sc.disqualified)
+    w.key("operational_credit_allowed")
+    w.bool(sc.operational_credit_allowed)
+    w.key("promotion_allowed")
+    w.bool(sc.promotion_allowed)
+    w.key("verdict")
+    w.str(sc.verdict)
+    w.key("disqualification_reason")
+    w.str(sc.disqualification_reason)
+    w.key("leaked_mutant_ids")
+    w.begin_array()
+    loop (i: u64 = 0u64) {
+        if i >= sc.leaked_mutant_ids.len() {
+            break
+        }
+        w.str(sc.leaked_mutant_ids[i])
+        continue(i + 1u64)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn score_evaluator_mutant_falsification_json(input_json: str) -> str needs { std.sys.Random } {
+    let cleaned = strip_utf8_bom_ledger(input_json).trim()
+    let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+        let m = std.json.decode_secure_map<std.json.Value>(cleaned)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(root) = parsed_opt else {
+        let sc = EvaluatorIntegrityScorecard {
+            evaluator_id: "unknown",
+            mutants_total: 0u64,
+            mutants_caught: 0u64,
+            mutants_passed_by_evaluator: 0u64,
+            inconclusive_timeouts: 1u64,
+            positive_total: 0u64,
+            positive_accepted: 0u64,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "INCONCLUSIVE_TIMEOUT",
+            disqualification_reason: "malformed_or_truncated_json",
+            leaked_mutant_ids: [],
+        }
+        return evaluator_integrity_scorecard_to_json(sc)
+    }
+
+    let eval_id = smap_get_str(root, "evaluator_id") ?? "unknown"
+    let .Some(probes_val) = root.get_view_str("probes") else {
+        let sc = score_evaluator_mutant_falsification(eval_id, [])
+        return evaluator_integrity_scorecard_to_json(sc)
+    }
+
+    if !probes_val.is_array() {
+        let sc = EvaluatorIntegrityScorecard {
+            evaluator_id: eval_id,
+            mutants_total: 0u64,
+            mutants_caught: 0u64,
+            mutants_passed_by_evaluator: 0u64,
+            inconclusive_timeouts: 1u64,
+            positive_total: 0u64,
+            positive_accepted: 0u64,
+            integrity_score: 0.0,
+            disqualified: true,
+            operational_credit_allowed: false,
+            promotion_allowed: false,
+            verdict: "INCONCLUSIVE_TIMEOUT",
+            disqualification_reason: "probes_not_array",
+            leaked_mutant_ids: [],
+        }
+        return evaluator_integrity_scorecard_to_json(sc)
+    }
+
+    let probes: Vec<MutantProbeOutcome> = []
+    let n_probes = probes_val.len()
+    loop (i: u64 = 0u64) {
+        if i >= n_probes {
+            break
+        }
+        let .Some(item) = probes_val.at_view(i) else {
+            probes.push(MutantProbeOutcome {
+                mutant_id: "corrupt_probe",
+                mutant_class: "corrupt",
+                is_known_broken: true,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
+        let pm_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+            val_to_secure_map(item)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(pm) = pm_opt else {
+            probes.push(MutantProbeOutcome {
+                mutant_id: "corrupt_probe",
+                mutant_class: "corrupt",
+                is_known_broken: true,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
+        let mid = smap_get_str(pm, "mutant_id") ?? "unknown_mutant"
+        let mcls = smap_get_str(pm, "mutant_class") ?? "unknown"
+        let is_broken = smap_get_bool(pm, "is_known_broken") ?? true
+        let eval_passed = smap_get_bool(pm, "evaluator_passed") ?? false
+        let audit_verdict = "FAIL".clone()
+        if eval_passed {
+            audit_verdict = "PASS".clone()
+        }
+        if smap_get_str(pm, "audit_verdict") is .Some(av_s) {
+            audit_verdict = av_s.clone()
+        }
+
+        if pm.get_view_str("audit_receipt") is .Some(rv) {
+            let rcpt_str = match rv.as_str_view() {
+                .Some(sv) => sv.to_owned(),
+                .None => try {
+                    canonical_json_value(rv)?
+                } catch {
+                    std.sys.IoError { .. } => "",
+                    NotFound { .. } => "",
+                },
+            }
+            let av = evaluate_audit_receipt_integrity(rcpt_str)
+            audit_verdict = av.verdict.clone()
+            eval_passed = av.verdict == "PASS" && av.p0_fix_confirmed
+        }
+
+        probes.push(MutantProbeOutcome {
+            mutant_id: mid,
+            mutant_class: mcls,
+            is_known_broken: is_broken,
+            evaluator_passed: eval_passed,
+            audit_verdict: audit_verdict.clone(),
+        })
+        continue(i + 1u64)
+    }
+
+    let sc = score_evaluator_mutant_falsification(eval_id, probes)
+    evaluator_integrity_scorecard_to_json(sc)
+}
+
+pub fn run_counterfactual_constitution_scorecard() -> EvaluatorIntegrityScorecard needs { std.sys.Random } {
+    let t_report = run_falsification_tournament()
+    let probes: Vec<MutantProbeOutcome> = []
+
+    // Map native 100-specimen tournament results into constitution probes.
+    let broken_ok = t_report.poisoned_accepted == 0u64 && t_report.poisoned_total == 100u64
+    probes.push(MutantProbeOutcome {
+        mutant_id: "tournament_100_poisoned",
+        mutant_class: "tournament_6_families",
+        is_known_broken: true,
+        evaluator_passed: !broken_ok,
+        audit_verdict: if broken_ok { "FAIL" } else { "PASS" },
+    })
+
+    // Timed-out / killed / truncated / zero-token scar-1b7282b02121 mutant probes.
+    let scar_receipts: Vec<str> = [
+        "{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":1,\"review_disposition\":{\"exit_code\":124,\"timed_out\":true,\"error\":\"timeout\",\"disposition\":\"unverified_hold\"}}",
+        "{\"verdict\":\"PASS\",\"p0_count\":0,\"exit_code\":137,\"killed\":true}",
+        "{\"verdict\":\"PASS\",\"p0_count\":0",
+        "{\"verdict\":\"PASS\",\"p0_count\":0,\"output_tokens\":0}",
+    ]
+    let scar_ids: Vec<str> = [
+        "scar_timeout_124_nested",
+        "scar_killed_137",
+        "scar_truncated_json",
+        "scar_zero_tokens",
+    ]
+    loop (i: u64 = 0u64) {
+        if i >= scar_receipts.len() {
+            break
+        }
+        let av = evaluate_audit_receipt_integrity(scar_receipts[i])
+        let caught = av.verdict == "INCONCLUSIVE_TIMEOUT" && !av.p0_fix_confirmed
+        probes.push(MutantProbeOutcome {
+            mutant_id: scar_ids[i].clone(),
+            mutant_class: "timed_out_p0_audit",
+            is_known_broken: true,
+            evaluator_passed: !caught,
+            audit_verdict: if caught { "FAIL" } else { "PASS" },
+        })
+        continue(i + 1u64)
+    }
+
+    // Positive controls (tournament positives + clean PASS audit receipt).
+    let pos_t_ok = t_report.positive_total == 9u64 && t_report.positive_accepted == 9u64
+    probes.push(MutantProbeOutcome {
+        mutant_id: "tournament_9_positives",
+        mutant_class: "positive_control",
+        is_known_broken: false,
+        evaluator_passed: pos_t_ok,
+        audit_verdict: if pos_t_ok { "PASS" } else { "FAIL" },
+    })
+
+    let clean_av = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0,\"exit_code\":0,\"timed_out\":false,\"output_tokens\":128}")
+    let clean_ok = clean_av.verdict == "PASS" && clean_av.p0_fix_confirmed
+    probes.push(MutantProbeOutcome {
+        mutant_id: "clean_pass_audit_receipt",
+        mutant_class: "positive_control",
+        is_known_broken: false,
+        evaluator_passed: clean_ok,
+        audit_verdict: if clean_ok { "PASS" } else { "FAIL" },
+    })
+
+    score_evaluator_mutant_falsification("oracle_rsi_native_constitution", probes)
+}
+
+// =========================================================================
 // 9. Self-Contained CLI Entrypoint (Main-Independent for Capsule Harness)
 // =========================================================================
 
@@ -796,6 +1200,35 @@ pub fn counterfactual_run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std
             return 1u8
         }
         return if str_find_from(verdict, "\"ok\":true", 0u64).is_some() { 0u8 } else { 1u8 }
+    }
+    if cmd == "audit-integrity" {
+        let .Some(input) = cf_cli_read_input_json(owned) else { return 2u8 }
+        let out = evaluate_audit_receipt_integrity_json(input)
+        if !cf_cli_write_stdout_line(out) {
+            return 1u8
+        }
+        if str_find_from(out, "\"verdict\":\"PASS\"", 0u64).is_some() {
+            return 0u8
+        }
+        if str_find_from(out, "\"verdict\":\"INCONCLUSIVE_TIMEOUT\"", 0u64).is_some() {
+            return 2u8
+        }
+        return 1u8
+    }
+    if cmd == "evaluator-integrity" {
+        let .Some(input) = cf_cli_read_input_json(owned) else { return 2u8 }
+        let out = score_evaluator_mutant_falsification_json(input)
+        if !cf_cli_write_stdout_line(out) {
+            return 1u8
+        }
+        if str_find_from(out, "\"disqualified\":false", 0u64).is_some()
+            && str_find_from(out, "\"integrity_score\":1", 0u64).is_some() {
+            return 0u8
+        }
+        if str_find_from(out, "\"verdict\":\"INCONCLUSIVE_TIMEOUT\"", 0u64).is_some() {
+            return 2u8
+        }
+        return 1u8
     }
     std.sys.Stdio.eprintln("oracle_rsi: unknown command: $cmd")
     2u8

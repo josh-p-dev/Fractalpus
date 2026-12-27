@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import importlib
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,10 @@ def _invalidate_ledger_cache(
 ) -> None:
     mod = sys.modules.get("fractalpus.capability_discovery")
     if mod is None:
-        return
+        try:
+            mod = importlib.import_module("fractalpus.capability_discovery")
+        except ImportError:
+            return
     cache = getattr(mod, "_LEDGER_CACHE", None)
     if not isinstance(cache, dict):
         return

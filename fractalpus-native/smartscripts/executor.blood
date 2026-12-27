@@ -2619,6 +2619,41 @@ priv fn link_created_sub_issue(
     (sub_url, 2u64)
 }
 
+priv fn resolve_legacy_step_argv(
+    step: StepSpec,
+    inputs: std.SecureMap<str, TypedValue>,
+) -> (str, Vec<str>) fails { ExecError } {
+    if is_forbidden_shell_launcher(step.action) {
+        fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
+    }
+    // SmartProcess takes the executable separately. Preserve each argument
+    // boundary, including empty strings, and never append metadata as flags.
+    let program = step.action.clone()
+    let argv: Vec<str> = []
+    if !step.argv.is_empty() {
+        program = interpolate_template(step.argv[0], inputs)?
+        check_bucket_a_safe(program)?
+        if program.trim().is_empty() || is_forbidden_shell_launcher(program) {
+            fail .ShellInjection("invalid argv executable '${program}'")
+        }
+        for i: u64 in 1..step.argv.len() {
+            let interpolated = interpolate_template(step.argv[i], inputs)?
+            check_bucket_a_safe(interpolated)?
+            argv.push(move interpolated)
+        }
+    } else {
+        let pkeys = step.params.keys()
+        for pk in pkeys {
+            if step.params.get_cloned_str(pk) is .Some(pv) {
+                let interpolated = interpolate_template(pv, inputs)?
+                check_bucket_a_safe(interpolated)?
+                argv.push("${pk}=${interpolated}")
+            }
+        }
+    }
+    (program, argv)
+}
+
 pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str, TypedValue>, dry_run: bool) -> ExecutionResult needs { SmartProcess, SmartFs, SmartLedger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ExecError } {
     if !manifest.enabled {
         fail .Disabled("smartscript '${manifest.skill_id}' is disabled")
@@ -2681,8 +2716,8 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                         }
                     }
                 }
-            } else if is_forbidden_shell_launcher(step.action) {
-                fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
+            } else {
+                let (_prog, _args) = resolve_legacy_step_argv(step, inputs)?
             }
             let status_key = "step_${step.step_index}_status"
             outputs.insert(move status_key, "dry_run")
@@ -2820,22 +2855,9 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 }
             }
         } else {
-            if is_forbidden_shell_launcher(step.action) {
-                fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
-            }
-
-            // Legacy command / python_callable step dispatch via key=value argv.
-            let argv: Vec<str> = []
-            let pkeys = step.params.keys()
-            for pk in pkeys {
-                if step.params.get_cloned_str(pk) is .Some(pv) {
-                    let interpolated = interpolate_template(pv, inputs)?
-                    check_bucket_a_safe(interpolated)?
-                    argv.push("${pk}=${interpolated}")
-                }
-            }
-
-            let step_out = SmartProcess.run_argv(step.action, argv) catch {
+            // Legacy command / python_callable / typed shell argv dispatch.
+            let (program, argv) = resolve_legacy_step_argv(step, inputs)?
+            let step_out = SmartProcess.run_argv(program, argv) catch {
                 e => fail .EffectErr(e),
             }
             steps_executed += 1

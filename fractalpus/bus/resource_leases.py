@@ -5,11 +5,9 @@ itself if work can outlive the TTL. All participants must share a clock and DB.
 """
 
 import json
-import sqlite3
 import sys
 import time
 from contextlib import closing
-from pathlib import Path
 
 from fractalpus.bus import register_bus_command
 
@@ -54,6 +52,9 @@ def resource_lease(
     ops_dir, action, resource, *, holder=None, ttl_seconds=300, fence=None
 ):
     """Atomically acquire, release or inspect one case-sensitive resource."""
+    import sqlite3
+    from pathlib import Path
+
     _identifier(resource)
     if action not in ("acquire", "release", "status"):
         raise ValueError("unknown lease action")
@@ -145,6 +146,8 @@ def resource_lease(
 
 
 def _command(args):
+    import sqlite3
+
     try:
         ops_dir = args.ops_dir
         if ops_dir is None:

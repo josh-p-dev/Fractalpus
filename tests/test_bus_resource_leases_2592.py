@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -138,6 +139,8 @@ def test_cli_ops_precedence(tmp_path, monkeypatch, capsys):
 
 
 def test_bus_and_ledger(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts import org_bus
 
     def run(action, *args):

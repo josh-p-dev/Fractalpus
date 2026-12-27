@@ -1,0 +1,1691 @@
+namespace fractalpus_lifecycle
+
+// Doctor health diagnostics for Fractalpus repositories.
+// Pure safe Blood v0.0.23 — zero std.Unsafe, zero shell interpolation.
+//
+// All 7 checks run sequentially in deterministic order so in-memory MemFs
+// and VM-backed effect handlers execute reproducibly without fiber races.
+
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str,
+    pub detail: str,
+    pub fixed: bool,
+}
+
+pub struct DoctorOptions {
+    pub repo_root: str,
+    pub fix: bool,
+    pub strict: bool,
+    pub json_out: bool,
+    pub plugin_dir: str,
+    pub hooks_path: str,
+    pub run_cli_probes: bool,
+}
+
+pub struct DoctorReport {
+    pub ok: bool,
+    pub strict: bool,
+    pub pass_count: u64,
+    pub warn_count: u64,
+    pub fail_count: u64,
+    pub fixed_count: u64,
+    pub checks: Vec<DoctorCheck>,
+}
+
+// --- Private helpers (prefixed doc_ to avoid namespace collisions) ---
+
+priv fn doc_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn doc_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn doc_default_banned_models() -> Vec<str> {
+    [
+        "flash_lite",
+        "flash-lite",
+        "claude",
+        "anthropic",
+        "opus",
+        "sonnet",
+        "haiku",
+        "hydrogen",
+    ]
+}
+
+priv fn doc_make_check(name: str, status: str, detail: str, fixed: bool) -> DoctorCheck {
+    DoctorCheck {
+        name: name.clone(),
+        status: status.clone(),
+        detail: detail.clone(),
+        fixed,
+    }
+}
+
+priv fn doc_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv enum DocFileRead {
+    Missing,
+    Unreadable { msg: str },
+    Present { content: str },
+}
+
+priv fn doc_read_file_strict(path: str) -> DocFileRead needs { std.sys.Fs } {
+    try {
+        let content = std.sys.Fs.read_text(path)?
+        .Present { content }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .Missing
+            } else {
+                .Unreadable { msg: "io error ($kind)" }
+            }
+        }
+        std.Malformed { .. } => .Unreadable { msg: "invalid UTF-8" },
+    }
+}
+
+priv fn doc_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    match doc_read_file_strict(path) {
+        .Present { content } => .Some(content),
+        _ => .None,
+    }
+}
+
+priv fn doc_parse_json_map(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    let cleaned = doc_strip_utf8_bom(raw).trim()
+    if cleaned.is_empty() {
+        return .None
+    }
+    try {
+        let m = std.json.decode_secure_map<std.json.Value>(cleaned)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn doc_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv struct DocBannedPolicy {
+    universal_substrings: Vec<str>,
+    child_only_substrings: Vec<str>,
+    allow_global: Vec<str>,
+    allow_by_tier: std.SecureMap<str, Vec<str>>,
+}
+
+priv fn doc_default_child_only_banned_models() -> Vec<str> {
+    [
+        "carbon",
+        "neon-xhigh",
+    ]
+}
+
+priv fn doc_vec_contains_lower(items: [str], target_low: str) -> bool {
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if doc_ascii_lower(items[i].clone()) == target_low {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn doc_union_str_list(base: [str], extra: [str]) -> Vec<str> {
+    let merged: Vec<str> = []
+    let blen = base.len()
+    loop (i: u64 = 0u64) {
+        if i >= blen {
+            break
+        }
+        let cleaned = doc_ascii_lower(base[i].trim())
+        if !cleaned.is_empty() && !doc_vec_contains_lower(merged, cleaned) {
+            merged.push(move cleaned)
+        }
+        continue(i + 1u64)
+    }
+    let elen = extra.len()
+    loop (i: u64 = 0u64) {
+        if i >= elen {
+            break
+        }
+        let cleaned = doc_ascii_lower(extra[i].trim())
+        if !cleaned.is_empty() && !doc_vec_contains_lower(merged, cleaned) {
+            merged.push(move cleaned)
+        }
+        continue(i + 1u64)
+    }
+    merged
+}
+
+priv fn doc_clone_str_slice(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        out.push(items[i].clone())
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_extract_str_array_lower(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !v.is_array() {
+        return out
+    }
+    let alen = v.len()
+    loop (i: u64 = 0u64) {
+        if i >= alen {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let cleaned = doc_ascii_lower(sv.trim())
+                if !cleaned.is_empty() && !doc_vec_contains_lower(out, cleaned) {
+                    out.push(move cleaned)
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_filter_out_str_list(items: Vec<str>, remove_list: Vec<str>) -> Vec<str> {
+    if remove_list.is_empty() {
+        return doc_clone_str_slice(items)
+    }
+    let out: Vec<str> = []
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let low = doc_ascii_lower(items[i].trim())
+        if !low.is_empty() && !doc_vec_contains_lower(remove_list, low) {
+            out.push(move low)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_new_default_policy() -> DocBannedPolicy needs { std.sys.Random } fails { std.sys.IoError } {
+    let allow_map: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+    DocBannedPolicy {
+        universal_substrings: doc_default_banned_models(),
+        child_only_substrings: doc_default_child_only_banned_models(),
+        allow_global: [],
+        allow_by_tier: allow_map,
+    }
+}
+
+/// Applies one `banned_models` config layer onto `policy` with exact `merge`, `replace`,
+/// `unban_substrings`, `child_only_unban_substrings`, and list/per-tier `allow_overrides`
+/// semantics matching `fractalpus.config.schema.json:70-99` and `fractalpus/doctor.py:1853-1897`.
+priv fn doc_apply_banned_models_layer(
+    mut policy: DocBannedPolicy,
+    cfg: std.SecureMap<str, std.json.Value>,
+) needs { std.sys.Random } fails { std.sys.IoError } {
+    let v_opt = cfg.get_view_str("banned_models")
+    let .Some(v) = v_opt else { return }
+    if doc_is_value_null(v) {
+        return
+    }
+    if v.is_array() {
+        let extra = doc_extract_str_array_lower(v)
+        policy.universal_substrings = doc_union_str_list(policy.universal_substrings, extra)
+        return
+    }
+    if !v.is_object() {
+        return
+    }
+
+    let mode = "merge"
+    if v.get_view("mode") is .Some(mv) {
+        if mv.as_str_view() is .Some(msv) {
+            let mlow = doc_ascii_lower(msv.trim())
+            if mlow == "replace" {
+                mode = "replace"
+            }
+        }
+    }
+
+    let ov_univ: Vec<str> = if v.get_view("universal_substrings") is .Some(u) {
+        doc_extract_str_array_lower(u)
+    } else {
+        []
+    }
+    let ov_child: Vec<str> = if v.get_view("child_only_substrings") is .Some(c) {
+        doc_extract_str_array_lower(c)
+    } else {
+        []
+    }
+    let ov_unban: Vec<str> = if v.get_view("unban_substrings") is .Some(ub) {
+        doc_extract_str_array_lower(ub)
+    } else {
+        []
+    }
+    let ov_child_unban: Vec<str> = if v.get_view("child_only_unban_substrings") is .Some(cub) {
+        doc_extract_str_array_lower(cub)
+    } else {
+        []
+    }
+
+    let ov_allow_global: Vec<str> = []
+    let ov_allow_by_tier: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+    if v.get_view("allow_overrides") is .Some(av) {
+        if av.is_array() {
+            ov_allow_global = doc_extract_str_array_lower(av)
+        } else if av.is_object() {
+            match av {
+                .Object { keys, values } => {
+                    let n = keys.len()
+                    loop (i: u64 = 0u64) {
+                        if i >= n {
+                            break
+                        }
+                        let tkey = doc_ascii_lower(keys.get(i).trim())
+                        if !tkey.is_empty() {
+                            let vals = doc_extract_str_array_lower(values.get(i))
+                            if tkey == "*" {
+                                ov_allow_global = doc_union_str_list(ov_allow_global, vals)
+                            } else {
+                                ov_allow_by_tier.insert(move tkey, move vals)
+                            }
+                        }
+                        continue(i + 1u64)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if mode == "replace" {
+        policy.universal_substrings = ov_univ
+        policy.child_only_substrings = ov_child
+        policy.allow_global = ov_allow_global
+        policy.allow_by_tier = ov_allow_by_tier
+    } else {
+        policy.universal_substrings = doc_union_str_list(policy.universal_substrings, ov_univ)
+        policy.child_only_substrings = doc_union_str_list(policy.child_only_substrings, ov_child)
+        policy.allow_global = doc_union_str_list(policy.allow_global, ov_allow_global)
+        // Merge per-tier allow_overrides entries into policy.allow_by_tier.
+        let tkeys = ov_allow_by_tier.keys_view()
+        let tlen = tkeys.len()
+        loop (i: u64 = 0u64) {
+            if i >= tlen {
+                break
+            }
+            let tk = tkeys[i].clone()
+            if ov_allow_by_tier.get_view_str(tk) is .Some(new_list) {
+                let merged_list = if policy.allow_by_tier.get_view_str(tk) is .Some(prev_list) {
+                    doc_union_str_list(prev_list.view_of(), new_list.view_of())
+                } else {
+                    doc_clone_str_slice(new_list.view_of())
+                }
+                policy.allow_by_tier.insert(move tk, move merged_list)
+            }
+            continue(i + 1u64)
+        }
+    }
+
+    if !ov_unban.is_empty() {
+        policy.universal_substrings = doc_filter_out_str_list(policy.universal_substrings, ov_unban)
+        policy.child_only_substrings = doc_filter_out_str_list(policy.child_only_substrings, ov_unban)
+    }
+    if !ov_child_unban.is_empty() {
+        policy.child_only_substrings = doc_filter_out_str_list(policy.child_only_substrings, ov_child_unban)
+    }
+}
+
+priv fn doc_is_model_allowed_override(policy: DocBannedPolicy, tier_key: str, mval: str) -> bool {
+    if doc_vec_contains_lower(policy.allow_global, mval) {
+        return true
+    }
+    if policy.allow_by_tier.get_view_str("*") is .Some(star_list) {
+        if doc_vec_contains_lower(star_list.view_of(), mval) {
+            return true
+        }
+    }
+    if policy.allow_by_tier.get_view_str(tier_key) is .Some(tier_list) {
+        if doc_vec_contains_lower(tier_list.view_of(), mval) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn doc_record_overridden_tiers(
+    cfg: std.SecureMap<str, std.json.Value>,
+    mut overridden: std.SecureMap<str, bool>,
+) {
+    let models_opt = cfg.get_view_str("models")
+    let .Some(models_val) = models_opt else { return }
+    match models_val {
+        .Object { keys, values } => {
+            let klen = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= klen {
+                    break
+                }
+                let tier_key = doc_ascii_lower(keys.get(i).trim())
+                let v = values.get(i)
+                if !tier_key.is_empty() && !doc_is_value_null(v) {
+                    overridden.insert(move tier_key, true)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn doc_check_models_in_map(
+    cfg: std.SecureMap<str, std.json.Value>,
+    policy: DocBannedPolicy,
+    label: str,
+    is_override_layer: bool,
+    skip_tiers: std.SecureMap<str, bool>,
+    mut hits: Vec<str>,
+) {
+    if is_override_layer {
+        if cfg.get_view_str("banned_models") is .Some(bmv) {
+            if doc_is_value_null(bmv) {
+                hits.push("$label:banned_models=null")
+            }
+        }
+    }
+    let models_opt = cfg.get_view_str("models")
+    let .Some(models_val) = models_opt else { return }
+    match models_val {
+        .Object { keys, values } => {
+            let klen = keys.len()
+            let ulen = policy.universal_substrings.len()
+            let clen = policy.child_only_substrings.len()
+            loop (i: u64 = 0u64) {
+                if i >= klen {
+                    break
+                }
+                let tier_key = doc_ascii_lower(keys.get(i).trim())
+                let v = values.get(i)
+                if !is_override_layer && skip_tiers.contains_str(tier_key) {
+                    continue(i + 1u64)
+                }
+                if is_override_layer && doc_is_value_null(v) {
+                    hits.push("$label:$tier_key=null")
+                    continue(i + 1u64)
+                }
+                if tier_key == "peer_sniper_effort"
+                    || tier_key == "peer_sniper_enabled"
+                    || tier_key == "aliases"
+                    || tier_key == "role_overrides"
+                    || tier_key.starts_with("allowed_")
+                {
+                    continue(i + 1u64)
+                }
+                if v.as_str_view() is .Some(sv) {
+                    let mval = doc_ascii_lower(sv.trim())
+                    if !mval.is_empty() && !doc_is_model_allowed_override(policy, tier_key, mval) {
+                        let matched_any = false
+                        loop (j: u64 = 0u64) {
+                            if j >= ulen {
+                                break
+                            }
+                            let bsub = doc_ascii_lower(policy.universal_substrings[j].clone())
+                            if !bsub.is_empty() && mval.contains(bsub) {
+                                hits.push("$label:$tier_key=$mval($bsub)")
+                                matched_any = true
+                                break
+                            }
+                            continue(j + 1u64)
+                        }
+                        if !matched_any && tier_key != "l0" {
+                            loop (j: u64 = 0u64) {
+                                if j >= clen {
+                                    break
+                                }
+                                let csub = doc_ascii_lower(policy.child_only_substrings[j].clone())
+                                if !csub.is_empty() && mval.contains(csub) {
+                                    hits.push("$label:$tier_key=$mval($csub)")
+                                    break
+                                }
+                                continue(j + 1u64)
+                            }
+                        }
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn doc_join_str_vec(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if i > 0 {
+            out = "$out$sep"
+        }
+        let s = items[i].clone()
+        out = "$out$s"
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn doc_is_value_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+// --- Check 1: config_banned_models ---
+
+priv fn doc_normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn doc_is_abs_path(p: str) -> bool {
+    let s = doc_normalize_slashes(p)
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        let b0 = s.byte(0)
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+priv fn doc_normalize_path_lexical(raw: str) -> str {
+    let s = doc_normalize_slashes(raw.trim())
+    if s.is_empty() {
+        return ""
+    }
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+    let parts = rest.split("/")
+    let stack: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                stack = stack.slice(0u64, stack.len() - 1u64)
+            } else if prefix.is_empty() {
+                stack.push("..")
+            }
+            continue(i + 1u64)
+        }
+        stack.push(move seg)
+        continue(i + 1u64)
+    }
+    let joined = doc_join_str_vec(stack, "/")
+    if prefix.is_empty() {
+        if joined.is_empty() { "." } else { joined }
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        "$prefix$joined"
+    }
+}
+
+priv fn doc_path_parent(norm_path: str) -> Option<str> {
+    let p = doc_normalize_path_lexical(norm_path)
+    if p.is_empty() || p == "/" || p == "." || p == ".." {
+        return .None
+    }
+    if p.len() == 3u64 && p.byte(1) == ':' && p.byte(2) == '/' {
+        return .None
+    }
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            if idx == 0u64 {
+                return .Some("/")
+            }
+            if idx == 2u64 && p.byte(1) == ':' {
+                return .Some(p[0..3].clone())
+            }
+            return .Some(p[0..idx].clone())
+        }
+        continue(idx)
+    }
+    .Some(".")
+}
+
+priv fn doc_path_basename(norm_path: str) -> str {
+    let p = doc_normalize_path_lexical(norm_path)
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            return p[(idx + 1u64)..].clone()
+        }
+        continue(idx)
+    }
+    p
+}
+
+priv fn doc_is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn doc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv enum DocResolveResult {
+    Resolved { path: str },
+    Failed { msg: str },
+}
+
+priv fn doc_resolve_path_physical_strict(raw_path: str) -> DocResolveResult needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(raw_path) catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Failed { msg: "unresolvable path '${raw_path}' (${ep}: $kind)" }
+        }
+    }
+    .Resolved { path: doc_normalize_path_lexical(resolved) }
+}
+
+/// Resolves the primary repository root for a linked git worktree, matching
+/// `scripts/config_loader.py:resolve_primary_repo_root` and `fractalpus/doctor.py:1984-2043`.
+/// Resolves symlinks physically BEFORE collapsing `..` segments; fails closed on unresolved paths.
+/// Returns `.None` for normal repos, submodules, bare repos, self-loops, or non-git dirs.
+priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let norm_repo = match doc_resolve_path_physical_strict(repo_root) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
+    let dot_git = doc_normalize_path_lexical(std.path.join(norm_repo, ".git"))
+    if !doc_is_file(dot_git) {
+        return .None
+    }
+    let .Some(dot_git_raw) = doc_read_text_opt(dot_git) else { return .None }
+    let dot_git_text = doc_strip_utf8_bom(dot_git_raw)
+    let raw_gitdir = ""
+    let lines = dot_git_text.lines()
+    let llen = lines.len()
+    loop (i: u64 = 0u64) {
+        if i >= llen {
+            break
+        }
+        let trimmed = lines[i].trim()
+        let low = doc_ascii_lower(trimmed)
+        if low.starts_with("gitdir:") {
+            raw_gitdir = trimmed[7..].trim()
+            break
+        }
+        continue(i + 1u64)
+    }
+    if raw_gitdir.is_empty() {
+        return .None
+    }
+    let gitdir_joined = if doc_is_abs_path(raw_gitdir) {
+        doc_normalize_slashes(raw_gitdir)
+    } else {
+        std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir))
+    }
+    let gitdir_path = match doc_resolve_path_physical_strict(gitdir_joined) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
+
+    let commondir_file = doc_normalize_path_lexical(std.path.join(gitdir_path, "commondir"))
+    if !doc_is_file(commondir_file) {
+        return .None
+    }
+    let .Some(cd_raw) = doc_read_text_opt(commondir_file) else { return .None }
+    let cd_text = doc_strip_utf8_bom(cd_raw).trim()
+    if cd_text.is_empty() {
+        return .None
+    }
+    let common_joined = if doc_is_abs_path(cd_text) {
+        doc_normalize_slashes(cd_text)
+    } else {
+        std.path.join(gitdir_path, doc_normalize_slashes(cd_text))
+    }
+    let common_git_dir = match doc_resolve_path_physical_strict(common_joined) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
+
+    if common_git_dir.is_empty() {
+        return .None
+    }
+    if doc_path_basename(common_git_dir) != ".git" {
+        return .None
+    }
+    if !doc_is_dir(common_git_dir) {
+        return .None
+    }
+    let .Some(primary_root) = doc_path_parent(common_git_dir) else { return .None }
+    if primary_root.is_empty() || primary_root == norm_repo {
+        return .None
+    }
+    let primary_dot_git = doc_normalize_path_lexical(std.path.join(primary_root, ".git"))
+    if !doc_is_dir(primary_dot_git) {
+        return .None
+    }
+    .Some(primary_root)
+}
+
+priv struct DocPolicyLayer {
+    label: str,
+    is_override: bool,
+    data: std.SecureMap<str, std.json.Value>,
+}
+
+priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
+    let norm_repo = match doc_resolve_path_physical_strict(repo_root) {
+        .Resolved { path } => path,
+        .Failed { msg } => return doc_make_check("config_banned_models", "fail", msg, false),
+    }
+    let primary_root = doc_resolve_primary_repo_root(norm_repo)
+
+    let cand_paths: Vec<str> = []
+    let cand_labels: Vec<str> = []
+    let cand_is_override: Vec<bool> = []
+
+    // Exact candidate discovery and evaluation order matching fractalpus/doctor.py:1984-2043:
+    // 1. <repo_root>/fractalpus.config.json
+    // 2. <primary_root>/.ops/fractalpus.json (if linked worktree & distinct)
+    // 3. <repo_root>/.ops/fractalpus.json
+    // 4. <primary_root>/.ops/fractalpus.local.json (if linked worktree & distinct)
+    // 5. <repo_root>/.ops/fractalpus.local.json
+    cand_paths.push(doc_normalize_path_lexical(std.path.join(norm_repo, "fractalpus.config.json")))
+    cand_labels.push("fractalpus.config.json")
+    cand_is_override.push(false)
+
+    let ops_names: Vec<str> = ["fractalpus.json", "fractalpus.local.json"]
+    let on_len = ops_names.len()
+    loop (oi: u64 = 0u64) {
+        if oi >= on_len {
+            break
+        }
+        let fname = ops_names[oi].clone()
+        let rel_label = ".ops/$fname"
+        let repo_ops_path = doc_normalize_path_lexical(std.path.join(std.path.join(norm_repo, ".ops"), fname))
+        if primary_root is .Some(pr) {
+            let primary_ops_path = doc_normalize_path_lexical(std.path.join(std.path.join(pr, ".ops"), fname))
+            if primary_ops_path != repo_ops_path {
+                cand_paths.push(move primary_ops_path)
+                cand_labels.push(rel_label.clone())
+                cand_is_override.push(true)
+            }
+        }
+        cand_paths.push(move repo_ops_path)
+        cand_labels.push(move rel_label)
+        cand_is_override.push(true)
+        continue(oi + 1u64)
+    }
+
+    let layers: Vec<DocPolicyLayer> = []
+    let clen = cand_paths.len()
+    loop (ci: u64 = 0u64) {
+        if ci >= clen {
+            break
+        }
+        let cpath = cand_paths[ci].clone()
+        let clabel = cand_labels[ci].clone()
+        let is_ov = cand_is_override[ci]
+        match doc_read_file_strict(cpath) {
+            .Missing => {}
+            .Unreadable { msg } => {
+                return doc_make_check(
+                    "config_banned_models",
+                    "fail",
+                    "unreadable $clabel ($msg)",
+                    false,
+                )
+            }
+            .Present { content } => {
+                if doc_parse_json_map(content) is .Some(parsed_map) {
+                    layers.push(DocPolicyLayer {
+                        label: move clabel,
+                        is_override: is_ov,
+                        data: move parsed_map,
+                    })
+                } else {
+                    return doc_make_check(
+                        "config_banned_models",
+                        "fail",
+                        "malformed $clabel",
+                        false,
+                    )
+                }
+            }
+        }
+        continue(ci + 1u64)
+    }
+
+    let parsed_count = layers.len()
+    if parsed_count == 0u64 {
+        return doc_make_check(
+            "config_banned_models",
+            "warn",
+            "missing .ops/fractalpus.json and fractalpus.config.json",
+            false,
+        )
+    }
+
+    // Pass 1: Resolve ALL banned_models policy layers first in exact precedence order.
+    let policy = try {
+        doc_new_default_policy()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model policy evaluation",
+                false,
+            )
+        },
+    }
+    let overridden_tiers: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model override tracking",
+                false,
+            )
+        },
+    }
+    let empty_skip: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model evaluation",
+                false,
+            )
+        },
+    }
+
+    let policy_ok = try {
+        loop (li: u64 = 0u64) {
+            if li >= parsed_count {
+                break
+            }
+            doc_apply_banned_models_layer(mut policy, layers[li].data)?
+            if layers[li].is_override {
+                doc_record_overridden_tiers(layers[li].data, mut overridden_tiers)
+            }
+            continue(li + 1u64)
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !policy_ok {
+        return doc_make_check(
+            "config_banned_models",
+            "fail",
+            "failed to allocate SecureMap while resolving banned_models layers",
+            false,
+        )
+    }
+
+    // Pass 2: Evaluate model tiers against the fully resolved policy.
+    let hits: Vec<str> = []
+    loop (li: u64 = 0u64) {
+        if li >= parsed_count {
+            break
+        }
+        if layers[li].is_override {
+            doc_check_models_in_map(layers[li].data, policy, layers[li].label, true, empty_skip, mut hits)
+        } else {
+            doc_check_models_in_map(layers[li].data, policy, layers[li].label, false, overridden_tiers, mut hits)
+        }
+        continue(li + 1u64)
+    }
+
+    if !hits.is_empty() {
+        let joined = doc_join_str_vec(hits, ", ")
+        return doc_make_check(
+            "config_banned_models",
+            "fail",
+            "banned model match: $joined",
+            false,
+        )
+    }
+
+    doc_make_check(
+        "config_banned_models",
+        "pass",
+        "checked $parsed_count config file(s), zero banned model matches",
+        false,
+    )
+}
+
+// --- Check 2: external_clis ---
+
+priv fn doc_probe_cli_version(program: str) -> bool needs { std.sys.Process } {
+    let base: std.sys.Command = std.sys.command(program)
+    let argv: Vec<str> = ["--version"]
+    let cmd = std.sys.Command {
+        args: argv,
+        ..base
+    }
+    try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn doc_check_external_clis(run_cli_probes: bool) -> DoctorCheck needs { std.sys.Process } {
+    if !run_cli_probes {
+        return doc_make_check("external_clis", "pass", "skipped (offline/vm)", false)
+    }
+
+    let git_ok = doc_probe_cli_version("git")
+    let gh_ok = doc_probe_cli_version("gh")
+    let codex_ok = doc_probe_cli_version("codex")
+
+    let details: Vec<str> = []
+    if git_ok {
+        details.push("git:ok")
+    } else {
+        details.push("git:missing")
+    }
+    if gh_ok {
+        details.push("gh:ok")
+    } else {
+        details.push("gh:missing")
+    }
+    if codex_ok {
+        details.push("codex:ok")
+    } else {
+        details.push("codex:missing")
+    }
+    let summary = doc_join_str_vec(details, ", ")
+
+    if !git_ok {
+        return doc_make_check("external_clis", "fail", summary, false)
+    }
+    if !gh_ok || !codex_ok {
+        return doc_make_check("external_clis", "warn", summary, false)
+    }
+    doc_make_check("external_clis", "pass", summary, false)
+}
+
+// --- Check 3: hooks_wiring ---
+
+priv fn doc_is_hook_command_wired(cmd: str) -> bool {
+    let low = doc_ascii_lower(cmd.trim())
+    if low.is_empty() {
+        return false
+    }
+    if low.contains("fractalpus hook") || low.contains("fractalpus-native") {
+        return true
+    }
+    if low.contains("pre_tool_use_dispatcher")
+        || low.contains("post_tool_use_dispatcher")
+        || low.contains("pre_invocation_dispatcher")
+        || low.contains("session_start")
+        || low.contains("session_end_octopus_hook")
+        || low.contains("dispatcher")
+    {
+        return true
+    }
+    false
+}
+
+priv fn doc_scan_hooks_value(v: std.json.Value) -> bool {
+    if v.as_str_view() is .Some(sv) {
+        return doc_is_hook_command_wired(sv.to_owned())
+    }
+    if v.is_array() {
+        let alen = v.len()
+        loop (i: u64 = 0) {
+            if i >= alen {
+                break
+            }
+            if v.at_view(i) is .Some(item) {
+                if doc_scan_hooks_value(item) {
+                    return true
+                }
+            }
+            continue(i + 1)
+        }
+        return false
+    }
+    if v.is_object() {
+        if v.get_view("command") is .Some(cv) {
+            if cv.as_str_view() is .Some(csv) {
+                if doc_is_hook_command_wired(csv.to_owned()) {
+                    return true
+                }
+            }
+        }
+        match v {
+            .Object { keys, values } => {
+                let n = values.len()
+                loop (i: u64 = 0) {
+                    if i >= n {
+                        break
+                    }
+                    let _k = keys.get(i)
+                    let child = values.get(i)
+                    if doc_scan_hooks_value(child) {
+                        return true
+                    }
+                    continue(i + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn doc_hooks_map_is_wired(m: std.SecureMap<str, std.json.Value>) -> bool {
+    let probe_keys = [
+        "fractalpus-pre-tool-use",
+        "fractalpus-post-tool-use",
+        "fractalpus-pre-invocation",
+        "fractalpus-session-mission",
+        "fractalpus-session-end-octopus",
+        "hooks",
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "SessionStart",
+        "Stop",
+    ]
+    for k in probe_keys {
+        if m.get_view_str(k) is .Some(v) {
+            if doc_scan_hooks_value(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn doc_minimal_native_hooks_json() -> str {
+    "{\n  \"fractalpus-pre-tool-use\": {\n    \"enabled\": true,\n    \"PreToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hooks pre-tool-use\",\n        \"timeout\": 5\n      }\n    ]\n  },\n  \"fractalpus-post-tool-use\": {\n    \"enabled\": true,\n    \"PostToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hooks post-tool-use\",\n        \"timeout\": 10\n      }\n    ]\n  }\n}\n"
+}
+
+priv fn doc_merge_managed_hooks_json(existing_raw: str) -> Option<str> needs { std.sys.Random } {
+    let existing_opt = doc_parse_json_map(existing_raw)
+    let .Some(existing_map) = existing_opt else { return .None }
+    let managed_opt = doc_parse_json_map(doc_minimal_native_hooks_json())
+    let .Some(managed_map) = managed_opt else { return .None }
+
+    if managed_map.get_view_str("fractalpus-pre-tool-use") is .Some(pre_v) {
+        existing_map.insert("fractalpus-pre-tool-use", pre_v.to_owned())
+    }
+    if managed_map.get_view_str("fractalpus-post-tool-use") is .Some(post_v) {
+        existing_map.insert("fractalpus-post-tool-use", post_v.to_owned())
+    }
+
+    let compact = std.json.encode_secure_map<std.json.Value>(existing_map)
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+    .Some("$pretty\n")
+}
+
+priv fn doc_write_atomic_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn doc_resolve_hooks_path(opts: DoctorOptions) -> str needs { std.sys.Fs } {
+    if !opts.hooks_path.is_empty() {
+        return opts.hooks_path.clone()
+    }
+    let repo_hooks = std.path.join(opts.repo_root, "hooks.json")
+    if doc_fs_exists(repo_hooks) {
+        return repo_hooks
+    }
+    if !opts.plugin_dir.is_empty() {
+        let plugin_hooks = std.path.join(opts.plugin_dir, "hooks.json")
+        if doc_fs_exists(plugin_hooks) {
+            return plugin_hooks
+        }
+    }
+    repo_hooks
+}
+
+priv fn doc_check_hooks_wiring(opts: DoctorOptions) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
+    let target_path = doc_resolve_hooks_path(opts)
+
+    match doc_read_file_strict(target_path) {
+        .Unreadable { msg } => {
+            // Never overwrite unreadable files even when --fix is enabled.
+            return doc_make_check(
+                "hooks_wiring",
+                "fail",
+                "unreadable hooks.json at $target_path ($msg); refusing destructive repair",
+                false,
+            )
+        }
+        .Present { content } => {
+            match validate_hooks_json_wiring(content) {
+                .Wired => {
+                    return doc_make_check("hooks_wiring", "pass", "wired at $target_path", false)
+                }
+                .Malformed => {
+                    // Never overwrite malformed JSON files even when --fix is enabled.
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "fail",
+                        "malformed hooks.json at $target_path; refusing destructive repair",
+                        false,
+                    )
+                }
+                .Unwired => {
+                    if opts.fix && !target_path.is_empty() {
+                        if doc_merge_managed_hooks_json(content) is .Some(merged) {
+                            if doc_write_atomic_text(target_path, merged) {
+                                return doc_make_check(
+                                    "hooks_wiring",
+                                    "pass",
+                                    "merged managed native hooks atomically into $target_path",
+                                    true,
+                                )
+                            }
+                        }
+                    }
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "fail",
+                        "COMPOUNDING_HOOKS_UNWIRED: hooks.json present but unwired at $target_path",
+                        false,
+                    )
+                }
+            }
+        }
+        .Missing => {
+            if opts.fix && !target_path.is_empty() {
+                if doc_write_atomic_text(target_path, doc_minimal_native_hooks_json()) {
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "pass",
+                        "created native hooks.json atomically at $target_path",
+                        true,
+                    )
+                }
+            }
+            return doc_make_check(
+                "hooks_wiring",
+                "warn",
+                "COMPOUNDING_HOOKS_UNWIRED: missing hooks.json at $target_path",
+                false,
+            )
+        }
+    }
+}
+
+// --- Check 4: mission_authority ---
+
+priv fn doc_check_mission_authority(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
+    let mission_path = std.path.join(std.path.join(repo_root, ".ops"), "MISSION.json")
+    let raw = match doc_read_file_strict(mission_path) {
+        .Missing => return doc_make_check("mission_authority", "warn", "missing .ops/MISSION.json", false),
+        .Unreadable { msg } => return doc_make_check("mission_authority", "fail", "unreadable .ops/MISSION.json ($msg)", false),
+        .Present { content } => content,
+    }
+    let m_opt = doc_parse_json_map(raw)
+    let .Some(m) = m_opt else {
+        return doc_make_check("mission_authority", "fail", "malformed .ops/MISSION.json", false)
+    }
+
+    let status = doc_map_get_str(m, "status")
+    let scope_repo = doc_map_get_str(m, "scope_repo").trim()
+    let superseded = false
+    if m.get_view_str("superseded_by") is .Some(sv) {
+        if !doc_is_value_null(sv) {
+            superseded = true
+        }
+    }
+
+    if superseded {
+        return doc_make_check(
+            "mission_authority",
+            "fail",
+            "mission is superseded (superseded_by is non-null)",
+            false,
+        )
+    }
+    if status == "initialized" {
+        return doc_make_check(
+            "mission_authority",
+            "warn",
+            "pending Day-0 mission (status='initialized'); set status='active' and scope_repo to activate",
+            false,
+        )
+    }
+    if status != "active" {
+        return doc_make_check(
+            "mission_authority",
+            "fail",
+            "mission status is '$status' (expected 'active' or 'initialized')",
+            false,
+        )
+    }
+    if scope_repo.is_empty() {
+        return doc_make_check(
+            "mission_authority",
+            "fail",
+            "mission missing non-empty scope_repo",
+            false,
+        )
+    }
+
+    doc_make_check(
+        "mission_authority",
+        "pass",
+        "active mission scoped to $scope_repo",
+        false,
+    )
+}
+
+// --- Check 5: disk_headroom ---
+
+priv fn doc_check_disk_headroom(repo_root: str) -> DoctorCheck needs { DiskSpace } {
+    let free_res = try {
+        let bytes = DiskSpace.free_bytes(repo_root)?
+        Option.Some(bytes)
+    } catch {
+        LifecycleError.IoError { msg, .. } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.ConfigError { msg } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.CryptoError { msg } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.NetworkError { msg, .. } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.IntegrityMismatch { .. } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: integrity mismatch", false)
+        }
+        LifecycleError.CanaryFailed { msg, .. } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.RollbackFailed { msg } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+        LifecycleError.InvalidArgs { msg } => {
+            return doc_make_check("disk_headroom", "fail", "disk probe error: $msg", false)
+        }
+    }
+    let .Some(free_bytes) = free_res else {
+        return doc_make_check("disk_headroom", "fail", "disk probe failed", false)
+    }
+
+    let one_gb: u64 = 1073741824u64
+    let five_gb: u64 = 5368709120u64
+    let free_mb = free_bytes / 1048576u64
+
+    if free_bytes < one_gb {
+        return doc_make_check(
+            "disk_headroom",
+            "fail",
+            "low disk headroom: ${free_mb}MB free (< 1GB)",
+            false,
+        )
+    }
+    if free_bytes < five_gb {
+        return doc_make_check(
+            "disk_headroom",
+            "warn",
+            "moderate disk headroom: ${free_mb}MB free (< 5GB)",
+            false,
+        )
+    }
+    doc_make_check(
+        "disk_headroom",
+        "pass",
+        "healthy disk headroom: ${free_mb}MB free",
+        false,
+    )
+}
+
+// --- Check 6: capability_ledger ---
+
+priv fn doc_value_is_truthy(v: std.json.Value) -> bool {
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    if v.as_u64() is .Some(n) {
+        return n > 0u64
+    }
+    false
+}
+
+priv fn doc_check_capability_ledger(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
+    let ledger_path = std.path.join(std.path.join(repo_root, ".ops"), "capability_ledger.jsonl")
+    let raw = match doc_read_file_strict(ledger_path) {
+        .Missing => return doc_make_check("capability_ledger", "pass", "absent (.ops/capability_ledger.jsonl)", false),
+        .Unreadable { msg } => return doc_make_check("capability_ledger", "fail", "unreadable .ops/capability_ledger.jsonl ($msg)", false),
+        .Present { content } => content,
+    }
+
+    let lines = raw.split("\n")
+    let total: u64 = 0u64
+    let invoked: u64 = 0u64
+    let effective: u64 = 0u64
+    let malformed: u64 = 0u64
+    let astra_coverage = false
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        total = total + 1u64
+        let low = doc_ascii_lower(trimmed)
+        if low.contains("astra") || low.contains("peer_review") {
+            astra_coverage = true
+        }
+        if doc_parse_json_map(trimmed) is .Some(rec) {
+            if rec.get_view_str("invoked") is .Some(iv) {
+                if doc_value_is_truthy(iv) {
+                    invoked = invoked + 1u64
+                }
+            }
+            if rec.get_view_str("effective") is .Some(ev) {
+                if doc_value_is_truthy(ev) {
+                    effective = effective + 1u64
+                }
+            }
+        } else {
+            malformed = malformed + 1u64
+        }
+    }
+
+    let astra_str = if astra_coverage { "yes" } else { "no" }
+    let detail = "total=$total invoked=$invoked effective=$effective malformed=$malformed astra_coverage=$astra_str"
+    if malformed > 0u64 {
+        return doc_make_check("capability_ledger", "warn", detail, false)
+    }
+    doc_make_check("capability_ledger", "pass", detail, false)
+}
+
+// --- Check 7: plugin_conflicts ---
+
+priv fn doc_check_plugin_conflicts(plugin_dir: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
+    if plugin_dir.is_empty() {
+        return doc_make_check("plugin_conflicts", "pass", "skipped (no plugin_dir)", false)
+    }
+    if !doc_fs_exists(plugin_dir) {
+        return doc_make_check("plugin_conflicts", "warn", "plugin_dir not found: $plugin_dir", false)
+    }
+
+    let manifest_path = std.path.join(plugin_dir, "plugin.json")
+    let raw = match doc_read_file_strict(manifest_path) {
+        .Missing => return doc_make_check("plugin_conflicts", "fail", "missing plugin.json in $plugin_dir", false),
+        .Unreadable { msg } => return doc_make_check("plugin_conflicts", "fail", "unreadable plugin.json in $plugin_dir ($msg)", false),
+        .Present { content } => content,
+    }
+    let m_opt = doc_parse_json_map(raw)
+    let .Some(m) = m_opt else {
+        return doc_make_check("plugin_conflicts", "fail", "malformed plugin.json in $plugin_dir", false)
+    }
+    let name = doc_map_get_str(m, "name").trim()
+    let version = doc_map_get_str(m, "version").trim()
+    if name.is_empty() || version.is_empty() {
+        return doc_make_check(
+            "plugin_conflicts",
+            "fail",
+            "plugin.json missing required name/version in $plugin_dir",
+            false,
+        )
+    }
+
+    // Scan immediate entries for duplicate plugin.json manifests (case-insensitive)
+    let entries = try {
+        std.sys.Fs.list(plugin_dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let manifest_hits: u64 = 0u64
+    for entry in entries {
+        let en = doc_ascii_lower(entry.name)
+        if en == "plugin.json" {
+            manifest_hits = manifest_hits + 1u64
+        }
+    }
+    if manifest_hits > 1u64 {
+        return doc_make_check(
+            "plugin_conflicts",
+            "fail",
+            "duplicate plugin.json manifests detected in $plugin_dir",
+            false,
+        )
+    }
+
+    doc_make_check(
+        "plugin_conflicts",
+        "pass",
+        "valid manifest $name@$version",
+        false,
+    )
+}
+
+// --- Public API ---
+
+pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } {
+    let repo_root = "."
+    let fix = false
+    let strict = false
+    let json_out = false
+    let plugin_dir = ""
+    let hooks_path = ""
+    let run_cli_probes = true
+
+    let n = args.len()
+    let i: u64 = 0u64
+    loop (idx: u64 = i) {
+        if idx >= n {
+            break
+        }
+        let arg = args[idx].clone()
+        match arg {
+            "--repo" => {
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --repo" }
+                }
+                repo_root = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            "--fix" => {
+                fix = true
+                continue(idx + 1u64)
+            }
+            "--strict" => {
+                strict = true
+                continue(idx + 1u64)
+            }
+            "--json" => {
+                json_out = true
+                continue(idx + 1u64)
+            }
+            "--plugin-dir" => {
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --plugin-dir" }
+                }
+                plugin_dir = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            "--hooks-path" => {
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --hooks-path" }
+                }
+                hooks_path = args[idx + 1u64].clone()
+                continue(idx + 2u64)
+            }
+            "--no-cli-probes" => {
+                run_cli_probes = false
+                continue(idx + 1u64)
+            }
+            _ => {
+                fail .InvalidArgs { msg: "unknown doctor flag: $arg" }
+            }
+        }
+    }
+
+    DoctorOptions {
+        repo_root,
+        fix,
+        strict,
+        json_out,
+        plugin_dir,
+        hooks_path,
+        run_cli_probes,
+    }
+}
+
+pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
+    // Fail closed if repo_root cannot be physically resolved (e.g., symlink loop or missing
+    // intermediate before '..') so diagnostics and --fix repairs are NEVER redirected.
+    let phys_repo = match doc_resolve_path_physical_strict(opts.repo_root) {
+        .Resolved { path } => path,
+        .Failed { msg } => {
+            let checks: Vec<DoctorCheck> = [
+                doc_make_check(
+                    "repo_root_resolution",
+                    "fail",
+                    "$msg; refusing diagnostics and destructive --fix repairs",
+                    false,
+                ),
+            ]
+            return DoctorReport {
+                ok: false,
+                strict: opts.strict,
+                pass_count: 0u64,
+                warn_count: 0u64,
+                fail_count: 1u64,
+                fixed_count: 0u64,
+                checks,
+            }
+        }
+    }
+    let eff_opts = DoctorOptions {
+        repo_root: phys_repo.clone(),
+        fix: opts.fix,
+        strict: opts.strict,
+        json_out: opts.json_out,
+        plugin_dir: opts.plugin_dir.clone(),
+        hooks_path: opts.hooks_path.clone(),
+        run_cli_probes: opts.run_cli_probes,
+    }
+    // Sequential deterministic execution of all 7 checks for clean MemFs/VM compatibility.
+    let checks: Vec<DoctorCheck> = []
+    checks.push(doc_check_config_banned_models(phys_repo))
+    checks.push(doc_check_external_clis(eff_opts.run_cli_probes))
+    checks.push(doc_check_hooks_wiring(eff_opts))
+    checks.push(doc_check_mission_authority(phys_repo))
+    checks.push(doc_check_disk_headroom(phys_repo))
+    checks.push(doc_check_capability_ledger(phys_repo))
+    checks.push(doc_check_plugin_conflicts(eff_opts.plugin_dir))
+
+    let pass_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let fixed_count: u64 = 0u64
+
+    let n = checks.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let c = checks[i].clone()
+        if c.status == "pass" {
+            pass_count = pass_count + 1u64
+        } else if c.status == "warn" {
+            warn_count = warn_count + 1u64
+        } else {
+            fail_count = fail_count + 1u64
+        }
+        if c.fixed {
+            fixed_count = fixed_count + 1u64
+        }
+        continue(i + 1u64)
+    }
+
+    let ok = fail_count == 0u64 && (!opts.strict || warn_count == 0u64)
+    DoctorReport {
+        ok,
+        strict: opts.strict,
+        pass_count,
+        warn_count,
+        fail_count,
+        fixed_count,
+        checks,
+    }
+}
+
+pub fn format_doctor_report(report: DoctorReport, json_out: bool) -> str {
+    if json_out {
+        let ok_s = if report.ok { "true" } else { "false" }
+        let strict_s = if report.strict { "true" } else { "false" }
+        let checks_json = "["
+        let n = report.checks.len()
+        loop (i: u64 = 0u64) {
+            if i >= n {
+                break
+            }
+            if i > 0u64 {
+                checks_json = "$checks_json,"
+            }
+            let c = report.checks[i].clone()
+            let name_e = json_escape(c.name)
+            let status_e = json_escape(c.status)
+            let detail_e = json_escape(c.detail)
+            let fixed_s = if c.fixed { "true" } else { "false" }
+            checks_json = "$checks_json{\"name\":\"$name_e\",\"status\":\"$status_e\",\"detail\":\"$detail_e\",\"fixed\":$fixed_s}"
+            continue(i + 1u64)
+        }
+        checks_json = "$checks_json]"
+        return "{\"ok\":$ok_s,\"strict\":$strict_s,\"pass_count\":${report.pass_count},\"warn_count\":${report.warn_count},\"fail_count\":${report.fail_count},\"fixed_count\":${report.fixed_count},\"checks\":$checks_json}"
+    }
+
+    let status_lbl = if report.ok { "OK" } else { "FAIL" }
+    let out = "fractalpus doctor: $status_lbl (pass=${report.pass_count} warn=${report.warn_count} fail=${report.fail_count} fixed=${report.fixed_count})\n"
+    let n = report.checks.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let c = report.checks[i].clone()
+        let fix_tag = if c.fixed { " [fixed]" } else { "" }
+        out = "$out  [${c.status}] ${c.name}: ${c.detail}$fix_tag\n"
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn run_doctor_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
+    let opts = try {
+        parse_doctor_args(args)?
+    } catch {
+        LifecycleError.InvalidArgs { msg } => {
+            std.sys.Stdio.eprintln("fractalpus doctor: $msg")
+            return 2u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus doctor: invalid arguments")
+            return 2u8
+        }
+    }
+
+    let report = run_doctor(opts)
+    let body = format_doctor_report(report, opts.json_out)
+    let _wrote = try {
+        if opts.json_out {
+            std.sys.Stdio.write_out("$body\n")?
+        } else {
+            std.sys.Stdio.write_out(body)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if report.ok { 0u8 } else { 1u8 }
+}

@@ -24,14 +24,13 @@ from fractalpus.autopilot.daemon_supervisor import (
 )
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+WIN32_CREATE_NO_WINDOW = 0x08000000
 EXPECTED_PRIMARY_FLAGS = (
     WIN32_CREATE_BREAKAWAY_FROM_JOB
-    | WIN32_DETACHED_PROCESS
     | WIN32_CREATE_NEW_PROCESS_GROUP
-    | EXPECTED_NO_WINDOW
+    | WIN32_CREATE_NO_WINDOW
 )
-EXPECTED_FALLBACK_FLAGS = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP | EXPECTED_NO_WINDOW
+EXPECTED_FALLBACK_FLAGS = WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_NO_WINDOW
 
 
 class _FakeProc:
@@ -77,7 +76,7 @@ def test_win32_primary_breakaway_flags_and_telemetry(
     assert WIN32_CREATE_BREAKAWAY_FROM_JOB == 0x01000000
     assert WIN32_DETACHED_PROCESS == 0x00000008
     assert WIN32_CREATE_NEW_PROCESS_GROUP == 0x00000200
-    assert EXPECTED_PRIMARY_FLAGS == (0x01000208 | EXPECTED_NO_WINDOW)
+    assert EXPECTED_PRIMARY_FLAGS == 0x09000200
 
     monkeypatch.setattr(sys, "platform", "win32")
 
@@ -102,7 +101,14 @@ def test_win32_primary_breakaway_flags_and_telemetry(
     assert len(calls) == 1
     kwargs = calls[0]["kwargs"]
     assert kwargs["creationflags"] == EXPECTED_PRIMARY_FLAGS
+    assert (kwargs["creationflags"] & WIN32_DETACHED_PROCESS) == 0
+    assert (kwargs["creationflags"] & WIN32_CREATE_NO_WINDOW) != 0
     assert "start_new_session" not in kwargs
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = kwargs.get("startupinfo")
+        assert si is not None
+        assert bool(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+        assert si.wShowWindow == subprocess.SW_HIDE
 
     assert receipt["ok"] is True
     assert receipt["pid"] == 51515
@@ -226,8 +232,12 @@ def test_win32_breakaway_graceful_fallback(
 
     assert len(calls) == 2
     assert calls[0]["kwargs"]["creationflags"] == EXPECTED_PRIMARY_FLAGS
+    assert (calls[0]["kwargs"]["creationflags"] & WIN32_DETACHED_PROCESS) == 0
+    assert (calls[0]["kwargs"]["creationflags"] & WIN32_CREATE_NO_WINDOW) != 0
     assert calls[1]["kwargs"]["creationflags"] == EXPECTED_FALLBACK_FLAGS
-    assert calls[1]["kwargs"]["creationflags"] == (0x00000208 | EXPECTED_NO_WINDOW)
+    assert calls[1]["kwargs"]["creationflags"] == 0x08000200
+    assert (calls[1]["kwargs"]["creationflags"] & WIN32_DETACHED_PROCESS) == 0
+    assert (calls[1]["kwargs"]["creationflags"] & WIN32_CREATE_NO_WINDOW) != 0
 
     assert receipt["ok"] is True
     assert receipt["pid"] == 61616

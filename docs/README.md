@@ -11,7 +11,7 @@ Welcome to the **Fractalpus** documentation hub. Every document follows the **Ho
 
 | Document | What You'll Learn |
 | :--- | :--- |
-| [`../README.md`](../README.md) | Project overview, 30-second quickstart, v3.9.0 wins, and live repository metrics. |
+| [`../README.md`](../README.md) | Project overview, 30-second quickstart, current release highlights, native Blood core, and live repository metrics. |
 | [`../CHANGELOG.md`](../CHANGELOG.md) | Full SemVer release ledger and shipped capabilities. |
 | [`ROADMAP.md`](ROADMAP.md) | Active milestones, priorities, and upcoming version plans. |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Contributor workflow, PR rules, and pre-merge verification commands. |
@@ -33,7 +33,7 @@ Welcome to the **Fractalpus** documentation hub. Every document follows the **Ho
 
 | Document | What You'll Learn |
 | :--- | :--- |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Control-plane architecture, 4-tier fractal topology, `/pcp` shift relays, Rev 43 push-first comms, and safety rails. |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Control-plane architecture, 4-tier fractal topology, dual-mode `fractalpus-native/` Blood core, 3-Layer Anti-Brick Shield, `/pcp` shift relays, Rev 43 push-first comms, and safety rails. |
 | [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md) | Verified capability matrix (`10/10 ACTIVE_LIVE` organs, `44/44` wired loops) and rollout status. |
 | [`guide/ADAPTIVE-TOPOLOGY-ROUTER.md`](guide/ADAPTIVE-TOPOLOGY-ROUTER.md) | `#unlimited` disjoint parallelism, adaptive topology routing, and 1-hop sniper fast path. |
 | [`guide/GEAR_SHIFTING.md`](guide/GEAR_SHIFTING.md) | QualityMaxx gearing, `auto_transmission`, and model tier routing. |

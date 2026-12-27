@@ -383,7 +383,7 @@ priv fn compare_u64(a: u64, b: u64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let manifest_path: str = ""
     let iters: u64 = 100u64
     let raw_inputs: Vec<str> = Vec.new()

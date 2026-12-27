@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from fractalpus.smartscripts.trajectory_cerebellum import CerebellumError, TrajectoryStep
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from .constants import (
     EXECUTION_KIND_LOCAL,
@@ -312,6 +313,7 @@ def _safe_run_argv(argv: list[str], cwd: Path) -> dict[str, Any]:
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return {
             "exit_code": int(proc.returncode),

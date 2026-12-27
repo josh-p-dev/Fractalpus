@@ -24,7 +24,6 @@ FAIL_CLOSED_HOOKS = frozenset(
         "guard_universal_safety.py",
         "fractal_topology_guard.py",
         "shift_staleness_guard.py",
-        "wire_lexicon_guard.py",
     }
 )
 

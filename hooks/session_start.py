@@ -799,18 +799,201 @@ def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) ->
     return line[:220]
 
 
+_ARRIVAL_TABLETS_CACHE_MAX_FILE_BYTES = 16 * 1024
+_RSI_SCORECARD_CACHE_MAX_FILE_BYTES = 32 * 1024
+
+
+def _read_arrival_tablets_cache(
+    ops_dir: Path,
+    *,
+    max_bytes: int = 4096,
+    max_chars: int = 480,
+) -> list[str] | None:
+    """Read cached C5 Arrival Tablets alerts from ``.ops/arrival_tablets_cache.json`` (<2ms, pure stdlib).
+
+    Returns ``None`` when cache is missing, oversized, or malformed (so callers may
+    fall back to bounded live scan), or a list of bounded alert lines (possibly empty
+    when all cached tablets are CONFIRMED).
+    """
+    cache_path = ops_dir / "arrival_tablets_cache.json"
+    if not cache_path.is_file():
+        return None
+    try:
+        if cache_path.stat().st_size > _ARRIVAL_TABLETS_CACHE_MAX_FILE_BYTES:
+            return None
+        raw = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict):
+        return None
+    has_recognized_schema = any(k in raw for k in ("diffs", "alerts", "lines", "banner"))
+    if not has_recognized_schema:
+        return None
+
+    lines: list[str] = []
+    diffs = raw.get("diffs")
+    if isinstance(diffs, list):
+        for diff in diffs:
+            if not isinstance(diff, dict):
+                continue
+            verdict = str(diff.get("verdict") or "").strip()
+            if not verdict or verdict == "CONFIRMED":
+                continue
+            tid = str(diff.get("tablet_id") or "unknown").strip()
+            assumption = " ".join(str(diff.get("falsifies_assumption") or "").split())
+            lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
+
+    if not lines:
+        for key in ("alerts", "lines"):
+            items = raw.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    text = " ".join(str(item or "").split())
+                    if text:
+                        lines.append(text[:200])
+                if lines:
+                    break
+
+    if not lines:
+        banner = raw.get("banner")
+        if isinstance(banner, str) and banner.strip():
+            lines.append(" ".join(banner.split())[:max_chars])
+
+    bounded: list[str] = []
+    used_chars = 0
+    used_bytes = 0
+    for line in lines:
+        sep_chars = 1 if bounded else 0
+        line_bytes = len(line.encode("utf-8"))
+        if used_chars + sep_chars + len(line) > max_chars:
+            rem = max_chars - used_chars - sep_chars
+            if rem > 16:
+                clipped = line[: rem - 3].rstrip() + "..."
+                if used_bytes + sep_chars + len(clipped.encode("utf-8")) <= max_bytes:
+                    bounded.append(clipped)
+            break
+        if used_bytes + sep_chars + line_bytes > max_bytes:
+            break
+        bounded.append(line)
+        used_chars += sep_chars + len(line)
+        used_bytes += sep_chars + line_bytes
+    return bounded
+
+
+def write_arrival_tablets_cache(
+    ws_root: Path | str,
+    report: Any = None,
+) -> Path:
+    """Atomically write ``.ops/arrival_tablets_cache.json`` from a tablet report or live run."""
+    root = Path(ws_root)
+    cache_path = root / ".ops" / "arrival_tablets_cache.json"
+    if report is None:
+        from fractalpus.epistemic.arrival_tablets import run_arrival_tablets
+
+        report = run_arrival_tablets(root)
+    if hasattr(report, "to_dict") and callable(report.to_dict):
+        payload = report.to_dict()
+    elif isinstance(report, dict):
+        payload = dict(report)
+    else:
+        payload = {"alerts": [str(report)]}
+    _hook_envelope.atomic_write_json(cache_path, payload)
+    return cache_path
+
+
+def _fmt_scorecard_pct(val: Any) -> str:
+    if isinstance(val, bool) or val is None:
+        return "n/a"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "n/a"
+    if num != num:  # NaN
+        return "n/a"
+    return f"{round(num * 100.0)}%"
+
+
+def _fmt_scorecard_min(val: Any) -> str:
+    if isinstance(val, bool) or val is None:
+        return "n/a"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "n/a"
+    if num != num:
+        return "n/a"
+    if num.is_integer():
+        return f"{int(num)}m"
+    return f"{num:.1f}m"
+
+
+def build_rsi_scorecard_banner(
+    ws_root: Path | None,
+    *,
+    max_chars: int = 320,
+) -> str:
+    """Read ``.ops/rsi/latest_wave_scorecard.json`` (<2ms, pure stdlib) and format <=320-char banner."""
+    if ws_root is None or max_chars <= 0:
+        return ""
+    sc_path = Path(ws_root) / ".ops" / "rsi" / "latest_wave_scorecard.json"
+    if not sc_path.is_file():
+        return ""
+    try:
+        if sc_path.stat().st_size > _RSI_SCORECARD_CACHE_MAX_FILE_BYTES:
+            return ""
+        data = json.loads(sc_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    wave_id = str(data.get("wave_id") or "wave").strip() or "wave"
+    pass1 = _fmt_scorecard_pct(data.get("pass1_astra_pass_rate"))
+    merge_p50 = _fmt_scorecard_min(data.get("median_pr_open_to_merge_min"))
+    organ_eff = _fmt_scorecard_pct(data.get("organ_effective_ratio"))
+    raw_live = data.get("live_effective_organs_count")
+    live_n = int(raw_live) if isinstance(raw_live, int) and not isinstance(raw_live, bool) else 0
+    upgrade_lag = _fmt_scorecard_min(data.get("host_self_upgrade_lag_min"))
+    raw_fp = data.get("autonomous_reap_false_positive_count")
+    false_reaps = int(raw_fp) if isinstance(raw_fp, int) and not isinstance(raw_fp, bool) else 0
+    zero_share = _fmt_scorecard_pct(data.get("zero_dollar_smartscript_share"))
+
+    base = (
+        f"[RSI-SCORECARD {wave_id}] "
+        f"pass1_astra={pass1} | "
+        f"pr_merge_p50={merge_p50} | "
+        f"organ_eff={organ_eff}({live_n} live) | "
+        f"upgrade_lag={upgrade_lag} | "
+        f"false_reaps={false_reaps} | "
+        f"$0_share={zero_share}"
+    )
+    autophagy = data.get("autophagy_due")
+    if isinstance(autophagy, list):
+        names = [str(x).strip() for x in autophagy if str(x).strip()]
+        if names:
+            suffix = f" | autophagy_due=[{','.join(names[:4])}]"
+            if len(base) + len(suffix) <= max_chars:
+                base += suffix
+    if len(base) > max_chars:
+        if max_chars <= 3:
+            return base[:max_chars]
+        return base[: max_chars - 3].rstrip() + "..."
+    return base
+
+
 def build_epistemic_turn0_hint(
     ws_root: Path | None,
     *,
     budget_ms: float = 5.0,
     max_chars: int = 480,
     lane_context: dict[str, Any] | None = None,
-    scan_tablets: bool = False,
+    scan_tablets: bool = True,
 ) -> str:
     """Wait at most the hint budget for optional Turn-0 alerts.
 
-    SessionStart only requests radar pings. Full source inspections are reserved
-    for explicit diagnostics. A slow optional reader must never hold up exit.
+    Cache-first: reads ``.ops/arrival_tablets_cache.json`` in <2ms via pure stdlib.
+    Falls back to bounded live tablet scan only when cache is absent and budget allows.
+    A slow optional reader must never hold up exit.
     """
     deadline = time.perf_counter() + budget_ms / 1000
     if ws_root is None or budget_ms <= 0.0 or max_chars <= 0:
@@ -819,6 +1002,29 @@ def build_epistemic_turn0_hint(
         return ""
     ops_dir = Path(ws_root) / ".ops"
     radar_path = ops_dir / "capability_radar.jsonl"
+    cache_path = ops_dir / "arrival_tablets_cache.json"
+
+    # Fast synchronous path: when arrival_tablets_cache.json exists (<=16KB) and radar is absent,
+    # read and parse directly on the main thread (zero threading.Thread spawn) in <1ms.
+    has_radar = radar_path.is_file()
+    if not has_radar:
+        try:
+            cache_stat = cache_path.stat()
+            cache_ok_size = cache_stat.st_size <= _ARRIVAL_TABLETS_CACHE_MAX_FILE_BYTES
+        except OSError:
+            cache_ok_size = False
+        if cache_ok_size:
+            cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
+            if cached_lines is not None:
+                if not cached_lines:
+                    return ""
+                block = "\n".join(cached_lines)
+                if len(block) > max_chars:
+                    block = block[: max(0, max_chars - 3)].rstrip() + "..."
+                return block
+        if not scan_tablets:
+            return ""
+
     hint = ""
 
     def collect() -> None:
@@ -857,40 +1063,44 @@ def _collect_epistemic_hint(
     max_chars: int,
 ) -> str:
     lines: list[str] = []
-    if scan_tablets:
+    cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
+    if cached_lines is not None:
+        lines.extend(cached_lines)
+    elif scan_tablets and time.perf_counter() < deadline:
         ws_root = ops_dir.parent
-        # 1. C5 Arrival Tablets — emit only non-CONFIRMED FalsificationDiff alerts.
+        # 1. C5 Arrival Tablets — bounded fast fallback only when cache is absent.
         try:
             from fractalpus.epistemic.arrival_tablets import run_arrival_tablets
         except ImportError:
-            return ""
+            run_arrival_tablets = None  # type: ignore[assignment]
 
-        try:
-            is_fractalpus_repo = (Path(ws_root) / "fractalpus" / "smartscripts").is_dir() or (
-                Path(ws_root) / "fractalpus" / "epistemic"
-            ).is_dir()
-            report = run_arrival_tablets(ws_root)
-            if getattr(report, "checked", 0) > 0:
-                for diff in getattr(report, "diffs", ()):
-                    verdict = str(getattr(diff, "verdict", ""))
-                    if verdict and verdict != "CONFIRMED":
-                        evidence = getattr(diff, "evidence", ()) or ()
-                        if (
-                            not is_fractalpus_repo
-                            and verdict == "BLOCKED_P0"
-                            and evidence
-                            and all(
-                                "Cannot inspect source:" in str(e)
-                                and "No such file or directory" in str(e)
-                                for e in evidence
-                            )
-                        ):
-                            continue
-                        tid = str(getattr(diff, "tablet_id", "unknown"))
-                        assumption = " ".join(str(getattr(diff, "falsifies_assumption", "")).split())
-                        lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("epistemic_arrival_tablets", exc, context="turn0_hint", ops_dir=ops_dir)
+        if callable(run_arrival_tablets):
+            try:
+                is_fractalpus_repo = (Path(ws_root) / "fractalpus" / "smartscripts").is_dir() or (
+                    Path(ws_root) / "fractalpus" / "epistemic"
+                ).is_dir()
+                report = run_arrival_tablets(ws_root)
+                if getattr(report, "checked", 0) > 0:
+                    for diff in getattr(report, "diffs", ()):
+                        verdict = str(getattr(diff, "verdict", ""))
+                        if verdict and verdict != "CONFIRMED":
+                            evidence = getattr(diff, "evidence", ()) or ()
+                            if (
+                                not is_fractalpus_repo
+                                and verdict == "BLOCKED_P0"
+                                and evidence
+                                and all(
+                                    "Cannot inspect source:" in str(e)
+                                    and "No such file or directory" in str(e)
+                                    for e in evidence
+                                )
+                            ):
+                                continue
+                            tid = str(getattr(diff, "tablet_id", "unknown"))
+                            assumption = " ".join(str(getattr(diff, "falsifies_assumption", "")).split())
+                            lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("epistemic_arrival_tablets", exc, context="turn0_hint", ops_dir=ops_dir)
 
     if time.perf_counter() < deadline and radar_path.is_file():
         # Radar construction also reads the consequence ledger. Skip oversized
@@ -2141,6 +2351,35 @@ def _extract_watch_entries(raw_watches: Any) -> list[dict[str, Any]]:
 _CONSENT_AND_MEMORY_MOD: Any = None
 
 
+def _resolve_shifts_dir_for_session(ws_root: Path, cfg: dict[str, Any] | None = None) -> Path | None:
+    """Resolve shifts_dir from config, env, or _hook_envelope (pure stdlib, fail-open)."""
+    try:
+        if cfg is None:
+            cfg = config_loader.load_config(ws_root)
+        if isinstance(cfg, dict):
+            paths_cfg = cfg.get("paths")
+            if isinstance(paths_cfg, dict):
+                raw_sd = str(paths_cfg.get("shifts_dir") or "").strip()
+                if raw_sd:
+                    sd_path = Path(raw_sd)
+                    return sd_path if sd_path.is_absolute() else (ws_root / sd_path)
+    except Exception:  # noqa: BLE001
+        pass
+    env_sd = os.environ.get("FRACTALPUS_SHIFTS_DIR", "").strip()
+    if env_sd:
+        return Path(env_sd)
+    env_resolver = getattr(_hook_envelope, "resolve_shifts_dir", None)
+    if callable(env_resolver):
+        try:
+            resolved = env_resolver(ws_root)
+            if resolved is not None:
+                return Path(resolved)
+        except Exception:  # noqa: BLE001
+            pass
+    default_sd = ws_root / ".ops" / "shifts"
+    return default_sd if default_sd.is_dir() else None
+
+
 def _dispatch_optional_consent_and_memory(
     ws_root: Path,
     *,
@@ -2148,6 +2387,7 @@ def _dispatch_optional_consent_and_memory(
     trigger: str,
     task_context: str,
     ops_dir: Path,
+    cfg: dict[str, Any] | None = None,
 ) -> str:
     """Fail-closed optional dispatch for `hooks/session_start_consent_and_memory.py`."""
     global _CONSENT_AND_MEMORY_MOD
@@ -2181,13 +2421,23 @@ def _dispatch_optional_consent_and_memory(
     runner = getattr(mod, "run_session_start_hook", None)
     if not callable(runner):
         return ""
+    resolved_shifts_dir = _resolve_shifts_dir_for_session(ws_root, cfg=cfg)
     try:
-        res = runner(
-            ws_root,
-            trigger=trigger,
-            conversation_id=cid or None,
-            task_context=task_context,
-        )
+        try:
+            res = runner(
+                ws_root,
+                trigger=trigger,
+                conversation_id=cid or None,
+                shifts_dir=resolved_shifts_dir,
+                task_context=task_context,
+            )
+        except TypeError:
+            res = runner(
+                ws_root,
+                trigger=trigger,
+                conversation_id=cid or None,
+                task_context=task_context,
+            )
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
         return ""
@@ -2647,19 +2897,29 @@ def _build_session_injection_with_pending(
                 trigger=event_type,
                 task_context=body,
                 ops_dir=ops_dir,
+                cfg=cfg,
             )
             if _cm_ctx:
                 header_bits.append(_cm_ctx)
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
 
-    # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive for interactive chats
+    # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive + L0 [RSI-SCORECARD] banner
     try:
-        _, card_source, _ = pcp_engine.resolve_shift_card(
+        resolved_card, card_source, _ = pcp_engine.resolve_shift_card(
             conversation_id=cid,
             artifact_dir=artifact_dir,
             cwd=ws_root,
         )
+        card_level = (
+            str(resolved_card.get("level") or "").strip().upper()
+            if isinstance(resolved_card, dict)
+            else ""
+        )
+        if card_source == "interactive_default" or card_level == "L0":
+            scorecard_banner = build_rsi_scorecard_banner(ws_root)
+            if scorecard_banner:
+                header_bits.append(scorecard_banner)
         if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
             header_bits.append(
                 '[BOOTSTRAP-TO-OFFICIAL-L0] Interactive chat has no bus-created L0 shift card. '

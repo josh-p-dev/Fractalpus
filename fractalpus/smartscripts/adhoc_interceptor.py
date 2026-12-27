@@ -564,7 +564,7 @@ _STATUS_ARTIFACT_RE = re.compile(
     r"(?i)(?:\.ops[/\\]shifts|\bshifts\b|CURRENT\.md|MISSION\.json|DONE\.json|pcp_card)"
 )
 _PS_STATUS_INSPECT_RE = re.compile(
-    r"(?i)(?:Get-Content\b.*(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*ConvertFrom-Json|\b(?:Get-ChildItem|gci)\s+[^\s]*\.ops[/\\]shifts)"
+    r"(?i)(?:\b(?:Get-Content|gc|cat)\b.*(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*ConvertFrom-Json|(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*\b(?:Get-Content|gc|cat)\b.*ConvertFrom-Json)"
 )
 _POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
 
@@ -572,8 +572,52 @@ _POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
 _LINE_COUNT_RE = re.compile(r"(?i)\b(?:Measure-Object\s+-Line|wc\s+-l)\b")
 _ARCH_SCAN_TOOL_RE = re.compile(r"(?i)\b(?:ast\.parse\b|os\.walk\b|rglob\s*\()")
 _ARCH_SCAN_INTENT_RE = re.compile(
-    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimports\b|\bimport\s+ast\b|\bsymbol|\bcoupling|\*\.py\b)"
+    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimports\b|\bimport\s+ast\b|\bast\.parse\b|\bsymbol|\bcoupling)"
 )
+_PY_NEWLINE_COUNT_RE = re.compile(r"""(?i)\.\s*count\s*\(\s*['"]\\n['"]\s*\)""")
+_PY_LOC_TOKEN_RE = re.compile(r"\w+|\S")
+_CODE_GLOB_RE = re.compile(r"(?i)\*\.(?:py|ts|tsx|js|jsx|rs|go|blood)\b")
+
+
+def _counts_python_lines(command: str) -> bool:
+    """Recognize line sources inside their own counter in a single linear pass."""
+    if _PY_NEWLINE_COUNT_RE.search(command):
+        return True
+
+    # Only inspect the current nesting level. In particular, a file counter
+    # like sum(1 for p in ... if ... in p.read_text()) counts paths, not lines.
+    stack: list[str] = []
+    previous = ""
+    line_source = False
+    for match in _PY_LOC_TOKEN_RE.finditer(command):
+        token = match.group().lower()
+        if line_source and token in (")", "for", "if"):
+            return True
+        line_source = False
+        context = stack[-1] if stack else ""
+        if token in ("(", "[", "{"):
+            stack.append(previous if token == "(" else "")
+        elif token in (")", "]", "}") and stack:
+            call = stack.pop()
+            parent = stack[-1] if stack else ""
+            # Check the next token before accepting: p.open().read() yields
+            # characters when iterated, whereas p.open() yields lines.
+            if call in ("splitlines", "readlines"):
+                line_source = parent in ("len", "sum:for")
+            elif call == "open":
+                line_source = parent == "sum:for" or (
+                    parent in ("list", "tuple") and len(stack) >= 2 and stack[-2] == "len"
+                )
+        elif context == "sum" and previous == "(" and token == "1":
+            stack[-1] = "sum:1"
+        elif context in ("sum:1", "sum:for"):
+            if token == "for":
+                stack[-1] = "sum:for"
+            elif token == "if":
+                stack[-1] = "sum:1"
+        previous = token
+    return False
+
 
 # Rule 9: fractalpus-memory-query
 _MEMORY_PATH_RE = re.compile(
@@ -660,11 +704,12 @@ def _match_fractalpus_status(stripped: str, _raw: str) -> bool:
 def _match_fractalpus_architect_scan(stripped: str, _raw: str) -> bool:
     if _MEMORY_PATH_RE.search(stripped):
         return False
-    if not _ARCH_SCAN_INTENT_RE.search(stripped):
-        return False
     if _LINE_COUNT_RE.search(stripped):
-        return True
-    return bool(_INLINE_INTERPRETER_RE.search(stripped) and _ARCH_SCAN_TOOL_RE.search(stripped))
+        return bool(_ARCH_SCAN_INTENT_RE.search(stripped) or _CODE_GLOB_RE.search(stripped))
+    if _INLINE_INTERPRETER_RE.search(stripped) and _ARCH_SCAN_TOOL_RE.search(stripped):
+        if _ARCH_SCAN_INTENT_RE.search(stripped) or _counts_python_lines(stripped):
+            return True
+    return False
 
 
 def _match_fractalpus_memory_query(stripped: str, _raw: str) -> bool:

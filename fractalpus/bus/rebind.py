@@ -240,14 +240,22 @@ def rebind_children(
     if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
         with tempfile.TemporaryDirectory(prefix="fractalpus_rebind_stage_") as tmp_dir:
             staging_dir = pathlib.Path(tmp_dir)
-            orig_bytes: dict[str, bytes] = {}
+            # Stage only for filtered discovery. The supervisor must transact on
+            # the real cards (including aliases referenced by linked cards).
+            staged_card_paths: dict[pathlib.Path, pathlib.Path] = {}
             for card_path in valid_card_paths:
+                staged = staging_dir / card_path.name
                 try:
-                    raw = card_path.read_bytes()
-                except OSError:
-                    continue
-                orig_bytes[card_path.name] = raw
-                (staging_dir / card_path.name).write_bytes(raw)
+                    staged.write_bytes(card_path.read_bytes())
+                except OSError as exc:
+                    return {
+                        "action": "rebind",
+                        "error": f"Failed to stage shift card {card_path}: {exc}",
+                        "rebound": [],
+                        "skipped_manifests": skipped_manifests,
+                        "skipped_invalid_cards": skipped_invalid_cards,
+                    }, 1
+                staged_card_paths[staged.resolve()] = card_path.resolve()
 
             def _staged_resolve_shifts_dir(*_args: Any, **_kwargs: Any) -> pathlib.Path:
                 return staging_dir
@@ -263,18 +271,9 @@ def rebind_children(
             rebind_kwargs["repo_root"] = ""
             rebind_kwargs["resolve_shifts_dir_fn"] = _staged_resolve_shifts_dir
             rebind_kwargs["resolve_project_id_fn"] = _wrapped_resolve_project_id
+            rebind_kwargs["staged_card_paths"] = staged_card_paths
 
             result, rc = ob.org_bus_supervisor.rebind_children(**rebind_kwargs)
-
-            if not dry_run:
-                for name, before in orig_bytes.items():
-                    staged_file = staging_dir / name
-                    if not staged_file.is_file():
-                        continue
-                    after = staged_file.read_bytes()
-                    if after != before:
-                        updated_obj = json.loads(after.decode("utf-8-sig"))
-                        ob._atomic_write_json(resolved_shifts_dir / name, updated_obj)
 
             if isinstance(result, dict):
                 rebound_list = result.get("rebound")

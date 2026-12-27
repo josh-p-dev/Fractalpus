@@ -405,7 +405,7 @@ def test_codex_run_hook_fails_closed_on_missing_guard_hook(tmp_path: Path) -> No
     assert "guard_universal_safety.py" in mod.FAIL_CLOSED_HOOKS
     assert "fractal_topology_guard.py" in mod.FAIL_CLOSED_HOOKS
     assert "shift_staleness_guard.py" in mod.FAIL_CLOSED_HOOKS
-    assert "wire_lexicon_guard.py" in mod.FAIL_CLOSED_HOOKS
+    assert "wire_lexicon_guard.py" not in mod.FAIL_CLOSED_HOOKS
 
 
 # ---------------------------------------------------------------------------
@@ -608,31 +608,10 @@ def test_nc_w3_shift_staleness_guard_emits_permission_decision_reason(tmp_path: 
 
 
 def test_nc_w3_wire_lexicon_guard_emits_deny_exit_0(tmp_path: Path) -> None:
-    payload = {
-        "toolCall": {
-            "name": "send_message",
-            "args": {
-                "recipient": "l2-worker",
-                "message": "Hello teammate, could you please check the status of the pull request whenever you have a moment?",
-            },
-        },
-        "conversationId": "conv-wire-test",
-        "cwd": str(tmp_path),
-    }
-    proc, _elapsed = _run_hook_subprocess(
-        "wire_lexicon_guard.py",
-        json.dumps(payload).encode("utf-8"),
-        tmp_path=tmp_path,
-        extra_env={"FRACTALPUS_WIRE_ENFORCE": "strict"},
-    )
-    stderr_text = proc.stderr.decode("utf-8", errors="replace")
-    stdout_text = proc.stdout.decode("utf-8", errors="replace")
-    _assert_no_traceback(stderr_text, "wire_lexicon_guard")
-    assert proc.returncode == 0, f"wire_lexicon_guard must exit 0 (not 2), got rc={proc.returncode}"
-    parsed = _assert_clean_stdout_json_or_empty(stdout_text, "wire_lexicon_guard")
-    assert isinstance(parsed, dict), f"Expected JSON dict from wire_lexicon_guard strict deny, got {parsed!r}"
-    assert parsed.get("decision") == "deny", f"Expected decision='deny' (not 'block'), got {parsed}"
-    assert parsed.get("decision") != "block"
+    # Rev-57 Borax compost: wire_lexicon_guard.py was unwired dead code and deleted.
+    _ = tmp_path
+    assert not (HOOKS_DIR / "wire_lexicon_guard.py").exists()
+    assert "wire_lexicon_guard.py" not in HOOKS_JSON_PATH.read_text(encoding="utf-8")
 
 
 def test_nc_w3_post_tool_use_extracts_toolcall_for_done_json_wakeup(tmp_path: Path) -> None:

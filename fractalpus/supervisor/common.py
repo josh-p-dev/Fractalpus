@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable
 
 from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
 from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.evolve_calibration import (
     CalibrationRecord,
     CalibrationStore,
@@ -644,6 +645,7 @@ def _default_run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None)
             encoding="utf-8",
             errors="replace",
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except OSError as exc:

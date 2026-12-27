@@ -22,6 +22,7 @@ from ._shared import (
     save_shift_capsule as _FALLBACK_SAVE_SHIFT_CAPSULE,
     verify_shift_capsule as _FALLBACK_VERIFY_SHIFT_CAPSULE,
 )
+from .federated_tablet_and_qa_cell import hydrate_federated_tablet_packs
 
 try:
     from fractalpus.cartridges.composer import list_cartridges as _list_cartridges
@@ -121,6 +122,7 @@ def _resolve_cartridge_and_squad_overlays(
         "instructions": "",
         "cartridge_overlay": None,
         "squad_overlay": None,
+        "federated_tablets_overlay": None,
         "overlay_id": "",
     }
     if ops_dir is None:
@@ -251,6 +253,22 @@ def _resolve_cartridge_and_squad_overlays(
                     }
         except Exception as exc:
             record_degraded_organ("squad_speciation", exc, context="_resolve_cartridge_and_squad_overlays", ops_dir=ops_path)
+
+    # 3. Signed federated C5 arrival tablet packs (consent-gated, fail-closed on invalid/unsigned).
+    tablet_res = hydrate_federated_tablet_packs(
+        ops_dir=ops_path,
+        repo_root=eff_root,
+        tags=tags,
+        max_chars=max(200, max_chars // 2),
+    )
+    tablet_inst = str(tablet_res.get("instructions") or "").strip()
+    if tablet_inst:
+        parts.append(tablet_inst)
+        tablet_oid = str(tablet_res.get("overlay_id") or "").strip()
+        if tablet_oid:
+            oid_parts.append(tablet_oid)
+    if tablet_res.get("federated_tablets_overlay") is not None:
+        result["federated_tablets_overlay"] = tablet_res["federated_tablets_overlay"]
 
     if parts:
         combined = "\n\n".join(parts)
@@ -395,6 +413,7 @@ def _resolve_auto_specialist_overlay(
         cs_inst = str(cs_res.get("instructions") or "").strip()
         cart_meta = cs_res.get("cartridge_overlay")
         squad_meta = cs_res.get("squad_overlay")
+        tablets_meta = cs_res.get("federated_tablets_overlay")
 
         if base_overlay is not None:
             merged_overlay = dict(base_overlay)
@@ -408,6 +427,8 @@ def _resolve_auto_specialist_overlay(
                 merged_overlay["cartridge_overlay"] = cart_meta
             if squad_meta is not None:
                 merged_overlay["squad_overlay"] = squad_meta
+            if tablets_meta is not None:
+                merged_overlay["federated_tablets_overlay"] = tablets_meta
             merged_oid = base_oid or str(cs_res.get("overlay_id") or "")
             return merged_overlay, merged_oid
 
@@ -423,6 +444,8 @@ def _resolve_auto_specialist_overlay(
                 cs_overlay["cartridge_overlay"] = cart_meta
             if squad_meta is not None:
                 cs_overlay["squad_overlay"] = squad_meta
+            if tablets_meta is not None:
+                cs_overlay["federated_tablets_overlay"] = tablets_meta
             return cs_overlay, str(cs_res.get("overlay_id") or "")
 
         return None, ""
@@ -444,7 +467,23 @@ def _extract_overlay_id(overlay: Any, card: Mapping[str, Any] | None = None) -> 
         sq = overlay.get("squad_overlay")
         if isinstance(sq, Mapping) and str(sq.get("squad_id") or "").strip():
             parts.append(f"squad:{str(sq['squad_id']).strip()}")
-        if parts:
+        # 3. Signed federated C5 arrival tablet packs (consent-gated, fail-closed on invalid/unsigned).
+    tablet_res = hydrate_federated_tablet_packs(
+        ops_dir=ops_path,
+        repo_root=eff_root,
+        tags=tags,
+        max_chars=max(200, max_chars // 2),
+    )
+    tablet_inst = str(tablet_res.get("instructions") or "").strip()
+    if tablet_inst:
+        parts.append(tablet_inst)
+        tablet_oid = str(tablet_res.get("overlay_id") or "").strip()
+        if tablet_oid:
+            oid_parts.append(tablet_oid)
+    if tablet_res.get("federated_tablets_overlay") is not None:
+        result["federated_tablets_overlay"] = tablet_res["federated_tablets_overlay"]
+
+    if parts:
             return "+".join(parts)
     if isinstance(card, Mapping):
         return str(card.get("auto_overlay_id") or "").strip()

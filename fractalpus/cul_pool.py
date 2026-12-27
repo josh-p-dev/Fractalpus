@@ -1394,6 +1394,14 @@ class CulSessionPool:
             }
             self._append_telemetry(record)
 
+        driver_abstained = bool(abstain)
+        driver_error: str | None = None
+        if isinstance(driver_result, dict):
+            if driver_result.get("abstained") is True:
+                driver_abstained = True
+            if driver_result.get("ok") is False or driver_result.get("error"):
+                driver_error = str(driver_result.get("error") or "driver_returned_not_ok")
+        final_error = error_msg or driver_error
         return ActionResult(
             timestamp_utc=record["timestamp_utc"],
             session_id=lease_snap.session_id,
@@ -1402,13 +1410,13 @@ class CulSessionPool:
             fencing_token=lease_snap.fencing_token,
             action_kind=action_kind,
             latency_ms=record["latency_ms"],
-            abstained=bool(abstain),
+            abstained=driver_abstained,
             kill_switch_checked=True,
             isolation_verified=isolation_verified,
             display_endpoint=lease_snap.display_endpoint,
             revoked=was_revoked,
             simulated=simulated,
-            error=None,
+            error=final_error,
         )
 
     def renew(
@@ -1639,6 +1647,149 @@ class CulSessionPool:
             target_label=target_label,
             ask_pack_fn=ask_pack_fn,
         )
+
+    def run_experiential_tdd_theater_check(
+        self,
+        backend: str,
+        agent_id: str,
+        probe_fn: Callable[[SessionLease, dict[str, Any]], dict[str, Any]] | None = None,
+        *,
+        check_id: str = "ui_runtime_probe",
+        surface: str = "ui_runtime",
+        payload: dict[str, Any] | None = None,
+        witness_fn: Callable[[Any], bool] | None = None,
+        defect_mutant: Any = None,
+        clean_impl: Any = None,
+        manifest: Any = None,
+        require_live_execution: bool = True,
+        declared_all_pass: bool = False,
+        ttl_sec: float | None = None,
+    ) -> Any:
+        """Execute an isolated, privacy-checked UI/runtime probe and evaluate it with eval_firewall."""
+        if self.is_kill_switch_active():
+            raise KillSwitchTrippedError(
+                f"Kill switch is active: {self._kill_switch_reason}"
+            )
+        from fractalpus.eval_firewall import (
+            ExperientialCheckResult,
+            check_synthetic_privacy_rail,
+            evaluate_experiential_tdd_theater_oracle,
+            sha256_canonical,
+        )
+
+        safe_payload = dict(payload or {})
+        rail_ok, rail_violations = check_synthetic_privacy_rail(safe_payload)
+        if not rail_ok:
+            raise ValueError(f"hard_privacy_rail_violation:{','.join(rail_violations)}")
+
+        lease = self.acquire(agent_id, preferred_backend=backend, ttl_sec=ttl_sec)
+        release_error: str | None = None
+        revoked_during_probe = False
+        try:
+            if probe_fn is not None:
+                try:
+                    raw = dict(probe_fn(lease, safe_payload) or {})
+                except Exception as exc:
+                    raw = {
+                        "ok": False,
+                        "simulated": False,
+                        "reason": f"probe_error:{exc.__class__.__name__}",
+                    }
+            else:
+                exec_res = self.execute_action(
+                    lease.session_id,
+                    lease.fencing_token,
+                    "experiential_probe",
+                    payload=safe_payload,
+                )
+                revoked_during_probe = bool(exec_res.revoked)
+                raw = {
+                    "ok": (not exec_res.abstained) and (not exec_res.revoked) and (exec_res.error is None),
+                    "simulated": bool(exec_res.simulated),
+                    "reason": exec_res.error or (
+                        "revoked" if exec_res.revoked else ("abstained" if exec_res.abstained else "executed")
+                    ),
+                }
+        finally:
+            try:
+                self.release(lease.session_id, lease.fencing_token)
+            except CulPoolError as exc:
+                release_error = f"lease_release_failed:{exc.__class__.__name__}"
+
+        # Fail closed if kill switch tripped, lease was revoked, or fencing release failed.
+        if self.is_kill_switch_active() or revoked_during_probe or release_error is not None:
+            passed = False
+            simulated = raw.get("simulated") if type(raw.get("simulated")) is bool else False
+            reason = release_error or (
+                "kill_switch_active_during_probe" if self.is_kill_switch_active() else "lease_revoked_during_probe"
+            )
+            privacy_mode = str(raw.get("privacy_mode") or "synthetic_local_only")
+        else:
+            raw_passed = raw["passed"] if "passed" in raw else raw.get("ok", None)
+            raw_simulated = raw.get("simulated", None)
+            if type(raw_passed) is not bool or type(raw_simulated) is not bool:
+                passed = False
+                simulated = True
+                reason = "malformed_probe_bool_fields"
+            else:
+                passed = raw_passed
+                simulated = raw_simulated
+                reason = str(raw.get("reason") or ("ok" if passed else "check_failed"))
+            privacy_mode = str(raw.get("privacy_mode") or "synthetic_local_only")
+        evidence_digest = str(
+            raw.get("evidence_digest")
+            or sha256_canonical(
+                {
+                    "check_id": check_id,
+                    "surface": surface,
+                    "backend": backend,
+                    "passed": passed,
+                    "simulated": simulated,
+                    "reason": reason,
+                }
+            )
+        )
+        check = ExperientialCheckResult(
+            check_id=check_id,
+            surface=surface,
+            passed=passed,
+            simulated=simulated,
+            privacy_mode=privacy_mode,
+            evidence_digest=evidence_digest,
+            reason=reason,
+        )
+        return evaluate_experiential_tdd_theater_oracle(
+            [check],
+            witness_fn=witness_fn,
+            defect_mutant=defect_mutant,
+            clean_impl=clean_impl,
+            manifest=manifest,
+            require_live_execution=require_live_execution,
+            declared_all_pass=declared_all_pass,
+        )
+
+
+def validate_synthetic_capture_payload(payload: dict[str, Any] | None) -> tuple[bool, tuple[str, ...]]:
+    """Validate that a CUL probe payload obeys the Hard Privacy Rail (synthetic/local-only)."""
+    from fractalpus.eval_firewall import check_synthetic_privacy_rail
+
+    return check_synthetic_privacy_rail(dict(payload or {}))
+
+
+def run_experiential_tdd_theater_check(
+    pool: CulSessionPool,
+    backend: str,
+    agent_id: str,
+    probe_fn: Callable[[SessionLease, dict[str, Any]], dict[str, Any]] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Module-level delegation to ``CulSessionPool.run_experiential_tdd_theater_check``."""
+    return pool.run_experiential_tdd_theater_check(
+        backend,
+        agent_id,
+        probe_fn,
+        **kwargs,
+    )
 
 
 def run_visual_pr_gate(

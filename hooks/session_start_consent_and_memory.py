@@ -201,6 +201,8 @@ def _empty_graveyard_result() -> tuple[str, dict[str, Any]]:
 def _format_graveyard_recall_entries(
     entries: Sequence[Mapping[str, Any]], *, max_chars: int, max_scars: int,
 ) -> tuple[str, int]:
+    if max_chars <= 0 or max_scars <= 0:
+        return "", 0
     lines_out: list[str] = []
     seen: set[str] = set()
     for rec in entries:
@@ -224,9 +226,20 @@ def _format_graveyard_recall_entries(
     if not lines_out:
         return "", 0
     block = "[ACTIVE SCARS]\n" + "\n".join(lines_out)
-    if max_chars > 0 and len(block) > max_chars:
-        block = block[: max(0, max_chars - 3)].rstrip() + "..."
+    if len(block) > max_chars:
+        block = block[: max(0, max_chars - 3)].rstrip() + "..." if max_chars > 3 else block[:max_chars]
     return block, len(lines_out)
+
+
+def _has_declared_scope(entry: Mapping[str, Any]) -> bool:
+    for key in ("owned_globs", "paths", "files", "touched_paths", "affected_paths", "path", "file", "source_file"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and any(str(x).strip() for x in val):
+            return True
+    tm = entry.get("trigger_matcher")
+    return isinstance(tm, Mapping) and bool(tm.get("file_globs"))
 
 
 def _run_graveyard_cells_recall(
@@ -236,9 +249,9 @@ def _run_graveyard_cells_recall(
     max_chars: int = DEFAULT_MAX_MEMORY_CHARS,
     max_scars: int = 3,
 ) -> tuple[str, dict[str, Any]]:
-    """Run bounded read-only scar recall via ``fractalpus.graveyard_cells`` (fail-open)."""
+    """Run bounded scope-preserving read-only scar recall via ``fractalpus.graveyard_cells``."""
     scar_path = Path(repo_root) / SCAR_SSOT_REL_PATH
-    if not scar_path.is_file():
+    if not scar_path.is_file() or max_chars <= 0:
         return _empty_graveyard_result()
     t0 = time.perf_counter()
     path_filters = (owned_globs.strip(),) if isinstance(owned_globs, str) and owned_globs.strip() else (
@@ -248,13 +261,25 @@ def _run_graveyard_cells_recall(
         from fractalpus.graveyard_cells.recall import query_graveyard_recall
 
         res = query_graveyard_recall(repo_root, paths=path_filters, graveyard_path=scar_path)
-        if not res.get("verified_dead_ends") and not res.get("stale_entries") and path_filters:
-            res = query_graveyard_recall(repo_root, graveyard_path=scar_path)
-        candidates: list[Mapping[str, Any]] = list(res.get("verified_dead_ends") or ())
-        candidates.extend(
+        verified: list[Mapping[str, Any]] = list(res.get("verified_dead_ends") or ())
+        candidates = verified if verified else [
             s for s in (res.get("stale_entries") or ())
-            if isinstance(s, Mapping) and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
-        )
+            if isinstance(s, Mapping)
+            and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
+            and str(s.get("status") or "").strip().lower() == "active"
+        ]
+        # Repo-wide global scars (no declared scope) may still apply when no scoped scar matched,
+        # but scoped scars from foreign cones (e.g. beta/**) NEVER cross ownership boundaries.
+        if not candidates and path_filters:
+            unscoped_res = query_graveyard_recall(repo_root, graveyard_path=scar_path)
+            u_ver = [e for e in (unscoped_res.get("verified_dead_ends") or ()) if isinstance(e, Mapping) and not _has_declared_scope(e)]
+            candidates = u_ver if u_ver else [
+                s for s in (unscoped_res.get("stale_entries") or ())
+                if isinstance(s, Mapping)
+                and not _has_declared_scope(s)
+                and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
+                and str(s.get("status") or "").strip().lower() == "active"
+            ]
         block, count = _format_graveyard_recall_entries(candidates, max_chars=max_chars, max_scars=max_scars)
         return block, {
             "available": True, "invoked": True, "effective": count > 0 and bool(block),
@@ -334,27 +359,19 @@ def _run_cone_memory(
         block = raw_block if isinstance(raw_block, str) else ""
         stripped_block = block.strip()
         raw_globs = _extract_field(result, "owned_globs", ())
-        glob_count = len(raw_globs) if isinstance(raw_globs, Sequence) and not isinstance(raw_globs, (str, bytes)) else 0
+        resolved_globs = (
+            tuple(str(g).strip() for g in raw_globs if isinstance(g, str) and g.strip())
+            if isinstance(raw_globs, Sequence) and not isinstance(raw_globs, (str, bytes))
+            else ()
+        )
         scar_hits = _coerce_hit_count(_extract_field(result, "scar_hits", 0))
-        effective = bool(_extract_field(result, "effective", False))
-        if scar_hits == 0:
-            remaining = max(0, int(max_memory_chars) - len(stripped_block) - (2 if stripped_block else 0))
-            if remaining >= 40:
-                fb_block, fb_scars = _read_active_graveyard_scars(
-                    repo_root,
-                    max_chars=remaining,
-                )
-                if fb_scars > 0 and fb_block:
-                    stripped_block = (
-                        f"{stripped_block}\n\n{fb_block}" if stripped_block else fb_block
-                    )
-                    scar_hits = fb_scars
-                    effective = True
+        effective = bool(_extract_field(result, "effective", False)) and bool(stripped_block)
         metrics: dict[str, Any] = {
             "effective": effective,
             "elapsed_ms": round(_coerce_float(_extract_field(result, "elapsed_ms", 0.0)), 3),
             "chars": len(stripped_block),
-            "glob_count": glob_count,
+            "glob_count": len(resolved_globs),
+            "resolved_globs": list(resolved_globs),
             "ppr_hits": _coerce_hit_count(_extract_field(result, "ppr_hits", 0)),
             "pheromone_hits": _coerce_hit_count(_extract_field(result, "pheromone_hits", 0)),
             "scar_hits": scar_hits,
@@ -471,10 +488,12 @@ def run_session_start_hook(
             record_ledger=record_ledger,
             ledger_path=ledger_path,
         )
+        effective_globs = cone_metrics.get("resolved_globs") or owned_globs
+        remaining_gy_chars = max(0, int(max_memory_chars) - len(cone_block) - (2 if cone_block else 0))
         gy_block, gy_metrics = _run_graveyard_cells_recall(
             repo_root,
-            owned_globs=owned_globs,
-            max_chars=max_memory_chars,
+            owned_globs=effective_globs,
+            max_chars=remaining_gy_chars if remaining_gy_chars > 0 else 0,
         )
         onboarding_text, onboarding_metrics = _run_federation_onboarding(
             repo_root,
@@ -487,8 +506,12 @@ def run_session_start_hook(
         parts: list[str] = []
         if cone_block:
             parts.append(cone_block)
-        if gy_block and "[ACTIVE SCARS]" not in cone_block and cone_metrics.get("scar_hits", 0) == 0:
+        emit_gy = bool(gy_block) and ("[ACTIVE SCARS]" not in cone_block) and (cone_metrics.get("scar_hits", 0) == 0)
+        if emit_gy:
             parts.append(gy_block)
+        else:
+            gy_metrics["effective"] = False
+            gy_metrics["chars"] = 0
         if onboarding_text:
             parts.append(onboarding_text)
         combined_context = "\n\n".join(parts)

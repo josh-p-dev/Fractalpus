@@ -2382,7 +2382,7 @@ def _resolve_shifts_dir_for_session(ws_root: Path, cfg: dict[str, Any] | None = 
     if callable(env_resolver):
         try:
             resolved = env_resolver(ws_root)
-            if resolved is not None:
+            if resolved is not None and Path(resolved).is_dir():
                 return Path(resolved)
         except Exception:  # noqa: BLE001
             pass
@@ -2423,7 +2423,7 @@ def _make_session_ledger_records(
 
 
 def _append_session_ledger_batch(ops_dir: Path, records: list[dict[str, Any]]) -> bool:
-    """Single batched <2ms locked append to `.ops/capability_ledger.jsonl` (pure stdlib, fail-open)."""
+    """Single batched <2ms fail-closed locked append to `.ops/capability_ledger.jsonl` (pure stdlib)."""
     if not records or not ops_dir.is_dir():
         return False
     ledger_path = ops_dir / "capability_ledger.jsonl"
@@ -2431,11 +2431,41 @@ def _append_session_ledger_batch(ops_dir: Path, records: list[dict[str, Any]]) -
     payload = (
         "\n".join(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) for rec in records) + "\n"
     ).encode("utf-8")
+    deadline = time.monotonic() + 0.025
     try:
-        with _hook_envelope.file_lock(lock_path, timeout_s=0.05):
-            with ledger_path.open("ab") as fh:
-                fh.write(payload)
-        return True
+        with lock_path.open("a+b") as lfh:
+            locked = False
+            if os.name == "nt":
+                import msvcrt  # type: ignore[import-not-found]
+            else:
+                import fcntl  # type: ignore[import-not-found]
+            while True:
+                try:
+                    if os.name == "nt":
+                        lfh.seek(0)
+                        msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.004)
+            try:
+                with ledger_path.open("ab") as fh:
+                    fh.write(payload)
+                return True
+            finally:
+                if locked:
+                    try:
+                        if os.name == "nt":
+                            lfh.seek(0)
+                            msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
     except Exception:  # noqa: BLE001
         return False
 
@@ -3020,23 +3050,26 @@ def _build_session_injection_with_pending(
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
 
-    try:
-        _cm_ctx = _dispatch_optional_consent_and_memory(
-            ws_root,
-            cid=cid,
-            trigger=event_type,
-            task_context=body,
-            ops_dir=ops_dir,
-            cfg=cfg,
-            record_ledger=False,
-            ledger_collector=ledger_batch,
-            execution_id=ss_exec_id,
-            now_iso=ss_now_iso,
-        )
-        if _cm_ctx:
-            header_bits.append(_cm_ctx)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
+    # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
+    # avoid double-dispatching recall, context, and ledger receipts on Codex.
+    if harness != "codex":
+        try:
+            _cm_ctx = _dispatch_optional_consent_and_memory(
+                ws_root,
+                cid=cid,
+                trigger=event_type,
+                task_context=body,
+                ops_dir=ops_dir,
+                cfg=cfg,
+                record_ledger=False,
+                ledger_collector=ledger_batch,
+                execution_id=ss_exec_id,
+                now_iso=ss_now_iso,
+            )
+            if _cm_ctx:
+                header_bits.append(_cm_ctx)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
 
     # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive + L0 [RSI-SCORECARD] banner
     try:

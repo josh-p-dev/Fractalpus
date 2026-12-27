@@ -1140,3 +1140,89 @@ def test_pruning_stops_future_execution_while_preserving_best_historical_checkpo
     assert result.winning_checkpoint is not None
     assert result.winning_checkpoint.step_index == 1
     assert result.winning_code == peak_code
+
+
+def test_bon_mav_cli_race_subcommand_parses_and_dispatches(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from fractalpus.commands import bon_mav_cmd
+
+    root = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = root.add_subparsers(dest="command")
+    bon_mav_cmd.register_parser(subparsers)
+
+    args = root.parse_args(
+        [
+            "bon-mav",
+            "race",
+            "--task",
+            "Implement binary search",
+            "--strategies",
+            "minimal_direct,defensive_explicit",
+            "--max-steps",
+            "3",
+            "--prune-threshold",
+            "25.0",
+            "--no-jev",
+            "--json",
+        ]
+    )
+    assert args.bon_mav_subcommand == "race"
+    assert args.task == "Implement binary search"
+    assert args.max_steps == 3
+    assert args.prune_threshold == pytest.approx(25.0)
+    assert args.no_jev is True
+    assert args.json_out is True
+
+    captured: dict[str, Any] = {}
+
+    def fake_race(
+        task_prompt: str,
+        *,
+        branch_specs: Sequence[BranchStrategySpec] | None = None,
+        config: RaceConfig | None = None,
+        budget_ledger: BudgetLedger | None = None,
+    ) -> CodingRaceResult:
+        captured["task_prompt"] = task_prompt
+        captured["branch_specs"] = list(branch_specs or [])
+        captured["config"] = config
+        captured["budget_ledger"] = budget_ledger
+        return run_tot_evalue_coding_race(
+            task_prompt,
+            branch_specs=branch_specs,
+            config=RaceConfig(
+                prune_threshold=config.prune_threshold if config else DEFAULT_PRUNE_THRESHOLD,
+                max_steps=config.max_steps if config else 3,
+                use_ruff=False,
+                use_jev=False,
+                provenance="synthetic_test",
+            ),
+            branch_runner=lambda spec, step_index, _hist: BranchStepOutput(
+                branch_id=spec.branch_id,
+                step_index=step_index,
+                code="def bsearch(xs, target):\n    return 0\n",
+                patch_diff="diff",
+            ),
+            unit_test_evaluator=lambda _code, _spec, _step: 1.0,
+        )
+
+    monkeypatch.setattr(bon_mav_cmd, "run_tot_evalue_coding_race", fake_race)
+
+    rc = bon_mav_cmd.cmd_bon_mav(args)
+    assert rc == 0
+    assert captured["task_prompt"] == "Implement binary search"
+    assert [s.strategy_name for s in captured["branch_specs"]] == [
+        "minimal_direct",
+        "defensive_explicit",
+    ]
+    assert captured["config"] is not None
+    assert captured["config"].use_jev is False
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["winner_branch_id"] == captured["branch_specs"][0].branch_id
+
+    # Invalid empty task returns exit code 2 cleanly.
+    bad_args = argparse.Namespace(bon_mav_subcommand="race", task="   ")
+    assert bon_mav_cmd.cmd_bon_mav(bad_args) == 2

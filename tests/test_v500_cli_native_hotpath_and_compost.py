@@ -123,7 +123,8 @@ def test_cli_native_portal_zero_heavy_imports() -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", code],
+        # -S skips site.py / site-packages/*.pth hooks (which can pre-import urllib in CI venvs)
+        [sys.executable, "-S", "-B", "-c", code],
         capture_output=True,
         text=True,
         check=True,

@@ -242,6 +242,11 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
     role_routing_cell.reset_dispatch_policy_state()
 
     # 1. Eligible child route uses verified native wire-mesh when available.
+    shipped_cfg = json.loads(
+        (Path(__file__).resolve().parents[1] / "fractalpus.config.json").read_text(encoding="utf-8")
+    )
+    cruise_l2_native = shipped_cfg["gears"]["cruise"]["models"]["l2"][-1]
+
     def _native_ok(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
         assert domain == "wire-mesh"
         assert argv[0] == "route"
@@ -251,7 +256,7 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
             used_native=True,
             value={
                 "topology": "TwoTierLean",
-                "selected_model": "gemini-helium-low",
+                "selected_model": cruise_l2_native,
                 "tier": "L2",
                 "gear": "cruise",
             },
@@ -259,6 +264,7 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
             binary_sha256="abc123",
         )
 
+    monkeypatch.setattr(role_routing_cell.config_loader, "load_config", lambda _cwd=None: shipped_cfg)
     monkeypatch.setattr(NativeHotPathDispatcher, "dispatch", _native_ok)
     model_native = role_routing_cell.route_model_for_role(
         "l2",
@@ -267,9 +273,9 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
         owned_globs=["fractalpus/topology_router.py"],
         cwd=tmp_path,
         use_jev=False,
-        emit_ledger=False,
+        emit_ledger=True,
     )
-    assert model_native == "gemini-helium-low"
+    assert model_native == cruise_l2_native
     dp_native = role_routing_cell.get_last_dispatch_policy()
     sr_native = dp_native["selection_receipt"]
     assert sr_native["engine"] == "native"
@@ -300,7 +306,7 @@ def test_role_routing_wire_mesh_native_and_fail_closed_fallback(
         owned_globs=["fractalpus/topology_router.py"],
         cwd=tmp_path,
         use_jev=False,
-        emit_ledger=False,
+        emit_ledger=True,
     )
     assert "carbon" not in model_safe.lower()
     sr_fb = role_routing_cell.get_last_dispatch_policy()["selection_receipt"]

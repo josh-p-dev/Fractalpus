@@ -1,0 +1,43 @@
+[workspace]
+name = "fractalpus-mojo"
+version = "0.1.0"
+description = "Sovereign SIMD/GPU C-ABI compute substrate (SovereignKernelABI v1) for Fractalpus"
+channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[dependencies]
+mojo = "*"
+
+[tasks]
+build-so = "mojo build --emit shared-lib -I kernels kernels/sovereign_abi.mojo -o libfp_mojo_kernel.so"
+build-dylib = "mojo build --emit shared-lib -I kernels kernels/sovereign_abi.mojo -o libfp_mojo_kernel.dylib"
+verify-symbols = """bash -c '
+set -euo pipefail
+if [ "$(uname -s)" = "Darwin" ]; then
+  LIB="libfp_mojo_kernel.dylib"
+  SYMS=$(nm -gU "$LIB")
+else
+  LIB="libfp_mojo_kernel.so"
+  SYMS=$(nm -D --defined-only "$LIB")
+fi
+MISSING=0
+for sym in \
+  fp_mojo_abi_version \
+  fp_mojo_capabilities_mask \
+  fp_mojo_simd_scan_secrets \
+  fp_mojo_simd_token_estimate \
+  fp_mojo_simd_jargon_density \
+  fp_mojo_batch_cosine_f32 \
+  fp_mojo_ppr_step_f64 \
+  fp_mojo_frame_prehash \
+  fp_mojo_batch_brier_evalue_f64; do
+  if ! printf "%s\\n" "$SYMS" | grep -Eq "(^|[[:space:]])_?${sym}$"; then
+    echo "MISSING symbol: ${sym} in ${LIB}" >&2
+    MISSING=1
+  fi
+done
+if [ "$MISSING" -ne 0 ]; then
+  exit 1
+fi
+echo "OK: all 9 fp_mojo_* symbols present in ${LIB}"
+'"""

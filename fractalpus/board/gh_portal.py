@@ -1,0 +1,953 @@
+"""Composable ``gh-portal`` — 3-Gear Yin-Yang GitHub Issues & Mega-Epics Organ.
+
+Gear 0 (Blood / Stdlib S0, $0, fail-closed):
+    - ``scrub_issue_payload``: strips secrets and machine-local user-home paths.
+    - ``compute_dedup_candidates``: fast token-Jaccard + normalized exact-title filter.
+    - ``validate_mega_epic_plan``: strict schema, duplicate-title, disjoint-file, and label-allowlist gate.
+    - ``gh_create_issue`` / ``gh_link_sub_issue`` / ``gh_list_open_issues``: argv-only ``gh`` CLI wrappers.
+
+Gear 1 (Jev 1.16.0 S1, fail-open):
+    - ``screen_duplicates_jev``: single-request ``Noul`` fan-out across top-N candidates.
+    - ``score_atomicity_and_priority_jev``: cyclically-permuted ``Choice`` priority + ``Noul`` atomicity.
+
+Gear 2A (OpenRouter DeepSeek V4.1-1214 S2, fail-open):
+    - ``plan_mega_epic``: turns messy intent into a validated ``MegaEpicPlanV1`` JSON plan.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Mapping, Sequence
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except Exception:  # pragma: no cover - fallback when run outside repo root
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
+
+DEEPSEEK_OPENROUTER_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
+OPENROUTER_API_URL: str = "https://openrouter.ai/api/v1/chat/completions"
+
+SAFE_LABEL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "type:mega-epic",
+        "type:epic",
+        "type:feature",
+        "type:bug",
+        "type:hygiene",
+        "type:spike",
+        "type:decision",
+        "priority:P0",
+        "priority:P1",
+        "priority:P2",
+        "level:L0",
+        "level:L1",
+        "level:L2",
+        "level:L3",
+        "status:ready",
+        "status:in-progress",
+        "status:in-review",
+        "status:blocked",
+        "gear:S0",
+        "gear:S1",
+        "gear:S2",
+        "area:board",
+        "area:cli",
+        "area:intel",
+        "area:security",
+        "area:blood",
+    }
+)
+
+_PRIORITY_CHOICES: tuple[str, str, str] = ("p0", "p1", "p2")
+_PRIORITY_PERMUTATIONS: tuple[tuple[str, str, str], ...] = (
+    ("p0", "p1", "p2"),
+    ("p1", "p2", "p0"),
+    ("p2", "p0", "p1"),
+)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("openai_sk", re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_SECRET]"),
+    ("google_aiza", re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}\b"), "[REDACTED_SECRET]"),
+    ("github_ghp", re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"), "[REDACTED_SECRET]"),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "[REDACTED_SECRET]"),
+    ("slack_xox", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b"), "[REDACTED_SECRET]"),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/]+=*"),
+        "Bearer [REDACTED_SECRET]",
+    ),
+)
+
+_HOME_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "win_user_home_backslash",
+        re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`<>|]+"),
+        "<USER_HOME>",
+    ),
+    (
+        "win_user_home_slash",
+        re.compile(r"[A-Za-z]:/Users/[^/\s\"'`<>|]+"),
+        "<USER_HOME>",
+    ),
+    (
+        "macos_user_home",
+        re.compile(r"(?<![A-Za-z0-9_])/Users/[^/\s\"'`<>|]+"),
+        "<USER_HOME>",
+    ),
+    (
+        "linux_user_home",
+        re.compile(r"(?<![A-Za-z0-9_])/home/[^/\s\"'`<>|]+"),
+        "<USER_HOME>",
+    ),
+)
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "to",
+        "with",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ScrubResult:
+    title: str
+    body: str
+    redactions: tuple[str, ...]
+    changed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DedupCandidate:
+    number: int
+    title: str
+    url: str
+    score: float
+    exact_title_match: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DuplicateScreenResult:
+    is_duplicate: bool
+    best_match: DedupCandidate | None
+    probability: float
+    candidates_screened: int
+    gear_used: str
+    scores: dict[int, float]
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["scores"] = {str(k): v for k, v in self.scores.items()}
+        return payload
+
+
+@dataclass(frozen=True)
+class AtomicityPriorityResult:
+    priority: str
+    priority_probabilities: dict[str, float]
+    is_atomic: bool
+    atomicity_probability: float
+    gear_used: str
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SubIssueSpec:
+    title: str
+    body: str
+    labels: tuple[str, ...]
+    priority: str
+    disjoint_files: tuple[str, ...]
+    gear_tag: str = "S0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class MegaEpicPlanV1:
+    schema_version: str
+    epic_title: str
+    epic_body: str
+    sub_issues: tuple[SubIssueSpec, ...]
+    labels: tuple[str, ...] = ("type:mega-epic", "level:L0", "status:ready")
+    gear_used: str = "S0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Gear 0: Blood / Stdlib S0 ($0, fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _scrub_text(text: str) -> tuple[str, list[str]]:
+    hits: list[str] = []
+    out = text
+    for name, pattern, replacement in (*_SECRET_PATTERNS, *_HOME_PATH_PATTERNS):
+        new_out, count = pattern.subn(replacement, out)
+        if count > 0:
+            hits.append(name)
+            out = new_out
+    return out, hits
+
+
+def scrub_issue_payload(title: str, body: str) -> ScrubResult:
+    """Fail-closed scrubber stripping secrets and machine-local home paths."""
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise TypeError("title and body must be strings")
+    clean_title, hits_t = _scrub_text(title)
+    clean_body, hits_b = _scrub_text(body)
+    redactions = tuple(dict.fromkeys([*hits_t, *hits_b]))
+    changed = (clean_title != title) or (clean_body != body)
+    return ScrubResult(
+        title=clean_title,
+        body=clean_body,
+        redactions=redactions,
+        changed=changed,
+    )
+
+
+def _normalize_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _tokenize(text: str) -> frozenset[str]:
+    tokens = re.findall(r"[a-z0-9_]{2,}", text.lower())
+    return frozenset(t for t in tokens if t not in _STOPWORDS)
+
+
+def compute_dedup_candidates(
+    title: str,
+    body: str,
+    existing_issues: Sequence[Mapping[str, Any]],
+    *,
+    top_n: int = 8,
+    min_score: float = 0.05,
+) -> list[DedupCandidate]:
+    """Fast S0 token-Jaccard + normalized exact-title pre-filter."""
+    if top_n <= 0:
+        return []
+    norm_target = _normalize_title(title)
+    target_tokens = _tokenize(f"{title} {body}")
+    candidates: list[DedupCandidate] = []
+
+    for issue in existing_issues:
+        raw_num = issue.get("number")
+        if raw_num is None:
+            continue
+        try:
+            num = int(raw_num)
+        except (TypeError, ValueError):
+            continue
+        ex_title = str(issue.get("title") or "")
+        ex_body = str(issue.get("body") or "")
+        ex_url = str(issue.get("url") or "")
+        exact = bool(norm_target and norm_target == _normalize_title(ex_title))
+        ex_tokens = _tokenize(f"{ex_title} {ex_body}")
+        if exact:
+            score = 1.0
+        elif target_tokens and ex_tokens:
+            union = target_tokens | ex_tokens
+            score = len(target_tokens & ex_tokens) / len(union)
+        else:
+            score = 0.0
+        if exact or score >= min_score:
+            candidates.append(
+                DedupCandidate(
+                    number=num,
+                    title=ex_title,
+                    url=ex_url,
+                    score=round(score, 4),
+                    exact_title_match=exact,
+                )
+            )
+
+    candidates.sort(key=lambda c: (not c.exact_title_match, -c.score, c.number))
+    return candidates[:top_n]
+
+
+def _is_safe_relpath(path_str: str) -> bool:
+    if not isinstance(path_str, str) or not path_str.strip():
+        return False
+    norm = path_str.replace("\\", "/").strip()
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    return bool(parts) and ".." not in parts
+
+
+def validate_mega_epic_plan(plan: Mapping[str, Any] | MegaEpicPlanV1) -> list[str]:
+    """Fail-closed S0 validator for ``MegaEpicPlanV1``. Returns list of errors."""
+    data = plan.to_dict() if isinstance(plan, MegaEpicPlanV1) else dict(plan)
+    errors: list[str] = []
+
+    epic_title = data.get("epic_title")
+    epic_body = data.get("epic_body")
+    if not isinstance(epic_title, str) or not epic_title.strip():
+        errors.append("epic_title must be a non-empty string")
+    if not isinstance(epic_body, str) or not epic_body.strip():
+        errors.append("epic_body must be a non-empty string")
+
+    epic_labels = data.get("labels", ())
+    if epic_labels is not None:
+        if not isinstance(epic_labels, (list, tuple)):
+            errors.append("labels must be a list of strings")
+        else:
+            for lbl in epic_labels:
+                if not isinstance(lbl, str) or lbl not in SAFE_LABEL_ALLOWLIST:
+                    errors.append(f"disallowed epic label: {lbl!r}")
+
+    sub_issues = data.get("sub_issues")
+    if not isinstance(sub_issues, (list, tuple)) or len(sub_issues) == 0:
+        errors.append("sub_issues must be a non-empty list")
+        return errors
+
+    seen_titles: set[str] = set()
+    if isinstance(epic_title, str) and epic_title.strip():
+        seen_titles.add(_normalize_title(epic_title))
+    claimed_files: dict[str, int] = {}
+
+    for idx, item in enumerate(sub_issues):
+        if not isinstance(item, Mapping):
+            errors.append(f"sub_issues[{idx}] must be a mapping")
+            continue
+        title = item.get("title")
+        body = item.get("body")
+        labels = item.get("labels")
+        priority = item.get("priority")
+        disjoint_files = item.get("disjoint_files")
+
+        if not isinstance(title, str) or not title.strip():
+            errors.append(f"sub_issues[{idx}].title must be a non-empty string")
+        else:
+            norm_t = _normalize_title(title)
+            if norm_t in seen_titles:
+                errors.append(f"duplicate title in plan: {title!r}")
+            seen_titles.add(norm_t)
+
+        if not isinstance(body, str) or not body.strip():
+            errors.append(f"sub_issues[{idx}].body must be a non-empty string")
+
+        if not isinstance(labels, (list, tuple)):
+            errors.append(f"sub_issues[{idx}].labels must be a list")
+        else:
+            for lbl in labels:
+                if not isinstance(lbl, str) or lbl not in SAFE_LABEL_ALLOWLIST:
+                    errors.append(f"sub_issues[{idx}] disallowed label: {lbl!r}")
+
+        if not isinstance(priority, str) or priority.lower() not in _PRIORITY_CHOICES:
+            errors.append(f"sub_issues[{idx}].priority must be one of p0/p1/p2")
+
+        if not isinstance(disjoint_files, (list, tuple)):
+            errors.append(f"sub_issues[{idx}].disjoint_files must be a list")
+        else:
+            for fpath in disjoint_files:
+                if not _is_safe_relpath(str(fpath)):
+                    errors.append(f"sub_issues[{idx}] invalid relative path: {fpath!r}")
+                    continue
+                norm_p = str(fpath).replace("\\", "/").strip()
+                if norm_p in claimed_files:
+                    errors.append(
+                        f"disjoint_files overlap on {norm_p!r} between sub_issues[{claimed_files[norm_p]}] and sub_issues[{idx}]"
+                    )
+                else:
+                    claimed_files[norm_p] = idx
+
+    return errors
+
+
+def _default_subprocess_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+    )
+
+
+def gh_list_open_issues(
+    repo: str | None = None,
+    *,
+    limit: int = 100,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch open issues via ``gh issue list`` (argv list, zero shell=True)."""
+    argv = [
+        "gh",
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        str(max(1, int(limit))),
+        "--json",
+        "number,title,body,url,labels",
+    ]
+    if repo:
+        argv.extend(["--repo", repo])
+    exec_fn = runner or _default_subprocess_runner
+    proc = exec_fn(argv)
+    if proc.returncode != 0:
+        return []
+    try:
+        parsed = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def gh_create_issue(
+    title: str,
+    body: str,
+    *,
+    labels: Sequence[str] = (),
+    repo: str | None = None,
+    dry_run: bool = False,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Create a GitHub issue via ``gh`` argv list after fail-closed scrubbing."""
+    scrubbed = scrub_issue_payload(title, body)
+    if not scrubbed.title.strip():
+        raise ValueError("Issue title cannot be empty after scrubbing")
+
+    clean_labels: list[str] = []
+    for lbl in labels:
+        if lbl not in SAFE_LABEL_ALLOWLIST:
+            raise ValueError(f"Disallowed label: {lbl!r}")
+        clean_labels.append(lbl)
+
+    argv: list[str] = [
+        "gh",
+        "issue",
+        "create",
+        "--title",
+        scrubbed.title,
+        "--body",
+        scrubbed.body,
+    ]
+    if repo:
+        argv.extend(["--repo", repo])
+    for lbl in clean_labels:
+        argv.extend(["--label", lbl])
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "argv": argv,
+            "title": scrubbed.title,
+            "body": scrubbed.body,
+            "labels": clean_labels,
+            "redactions": list(scrubbed.redactions),
+        }
+
+    exec_fn = runner or _default_subprocess_runner
+    proc = exec_fn(argv)
+    url = (proc.stdout or "").strip()
+    number: int | None = None
+    match = re.search(r"/issues/(\d+)\b", url)
+    if match:
+        number = int(match.group(1))
+    return {
+        "ok": proc.returncode == 0,
+        "dry_run": False,
+        "returncode": proc.returncode,
+        "url": url,
+        "number": number,
+        "stderr": (proc.stderr or "").strip(),
+        "redactions": list(scrubbed.redactions),
+    }
+
+
+def gh_link_sub_issue(
+    epic_number: int,
+    child_number: int,
+    *,
+    repo: str | None = None,
+    dry_run: bool = False,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Link a child issue to a parent epic via ``gh`` argv list (zero shell=True)."""
+    if epic_number <= 0 or child_number <= 0:
+        raise ValueError("epic_number and child_number must be positive integers")
+
+    comment_body = (
+        f"<!-- fractalpus:relation kind=portfolio_child target=#{child_number} -->\n"
+        f"Linked sub-issue #{child_number} to epic #{epic_number}."
+    )
+    argv: list[str] = [
+        "gh",
+        "issue",
+        "comment",
+        str(epic_number),
+        "--body",
+        comment_body,
+    ]
+    if repo:
+        argv.extend(["--repo", repo])
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "argv": argv,
+        }
+
+    exec_fn = runner or _default_subprocess_runner
+    proc = exec_fn(argv)
+    return {
+        "ok": proc.returncode == 0,
+        "dry_run": False,
+        "epic_number": epic_number,
+        "child_number": child_number,
+        "returncode": proc.returncode,
+        "stdout": (proc.stdout or "").strip(),
+        "stderr": (proc.stderr or "").strip(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gear 1: Jev 1.16.0 S1 (fail-open)
+# ---------------------------------------------------------------------------
+
+
+def _default_jev_ask_pack(
+    state: dict[str, Any],
+    questions: list[dict[str, Any]],
+    *,
+    caller_scope: str,
+) -> Any:
+    from fractalpus import jev_adapter
+
+    return jev_adapter.ask_pack(
+        state,
+        questions,
+        model=MODEL_SLUG_JEV_1_16_0,
+        caller_scope=caller_scope,
+    )
+
+
+def _extract_jev_answers(raw_response: Any) -> dict[str, Any]:
+    if isinstance(raw_response, Mapping):
+        if "answers" in raw_response and isinstance(raw_response["answers"], Mapping):
+            return dict(raw_response["answers"])
+        return dict(raw_response)
+    answers = getattr(raw_response, "answers", None)
+    if isinstance(answers, Mapping):
+        return dict(answers)
+    return {}
+
+
+def _extract_noul_prob(entry: Any) -> float:
+    if isinstance(entry, (int, float)):
+        return max(0.0, min(1.0, float(entry)))
+    if isinstance(entry, Mapping):
+        for key in ("probability", "prob", "yes_probability", "score", "p"):
+            if key in entry and isinstance(entry[key], (int, float)):
+                return max(0.0, min(1.0, float(entry[key])))
+    return 0.0
+
+
+def _extract_choice_probs(entry: Any, options: Sequence[str]) -> dict[str, float]:
+    out = {opt: 0.0 for opt in options}
+    if isinstance(entry, Mapping):
+        probs = entry.get("probabilities") or entry.get("probs") or entry
+        if isinstance(probs, Mapping):
+            for opt in options:
+                val = probs.get(opt)
+                if isinstance(val, (int, float)):
+                    out[opt] = max(0.0, min(1.0, float(val)))
+            if sum(out.values()) > 0:
+                return out
+        choice = entry.get("choice") or entry.get("value")
+        if isinstance(choice, str) and choice.lower() in out:
+            out[choice.lower()] = 1.0
+            return out
+    elif isinstance(entry, str) and entry.lower() in out:
+        out[entry.lower()] = 1.0
+        return out
+    return out
+
+
+def screen_duplicates_jev(
+    candidate_title: str,
+    candidate_body: str,
+    top_open_issues: Sequence[Mapping[str, Any] | DedupCandidate],
+    *,
+    threshold: float = 0.75,
+    jev_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None = None,
+) -> DuplicateScreenResult:
+    """Single-request Jev 1.16 ``Noul`` fan-out for duplicate issue screening (fail-open)."""
+    candidates: list[DedupCandidate] = []
+    for item in top_open_issues:
+        if isinstance(item, DedupCandidate):
+            candidates.append(item)
+        else:
+            candidates.append(
+                DedupCandidate(
+                    number=int(item["number"]),
+                    title=str(item.get("title") or ""),
+                    url=str(item.get("url") or ""),
+                    score=float(item.get("score", 0.0)),
+                    exact_title_match=bool(item.get("exact_title_match", False)),
+                )
+            )
+
+    if not candidates:
+        return DuplicateScreenResult(
+            is_duplicate=False,
+            best_match=None,
+            probability=0.0,
+            candidates_screened=0,
+            gear_used="S0",
+            scores={},
+        )
+
+    scrubbed = scrub_issue_payload(candidate_title, candidate_body)
+    state: dict[str, Any] = {
+        "task": "gh_portal_duplicate_screen",
+        "candidate": {"title": scrubbed.title, "body": scrubbed.body[:1200]},
+        "existing_issues": [
+            {"number": c.number, "title": c.title, "s0_jaccard": c.score}
+            for c in candidates
+        ],
+    }
+    questions: list[dict[str, Any]] = [
+        {
+            "id": f"dup_{c.number}",
+            "type": "noul",
+            "instructions": (
+                f"Is the candidate issue '{scrubbed.title}' a duplicate of existing issue "
+                f"#{c.number} ('{c.title}')?"
+            ),
+        }
+        for c in candidates
+    ]
+
+    try:
+        if jev_fn is not None:
+            raw = jev_fn(state, questions)
+        else:
+            raw = _default_jev_ask_pack(
+                state, questions, caller_scope="fractalpus.gh_portal.dedup"
+            )
+            if getattr(raw, "status", "ok") != "ok":
+                raise RuntimeError(str(getattr(raw, "fallback_reason", "jev_unavailable")))
+        answers = _extract_jev_answers(raw)
+        scores: dict[int, float] = {}
+        for c in candidates:
+            scores[c.number] = round(_extract_noul_prob(answers.get(f"dup_{c.number}")), 4)
+        best = max(candidates, key=lambda c: scores.get(c.number, 0.0))
+        best_prob = scores.get(best.number, 0.0)
+        return DuplicateScreenResult(
+            is_duplicate=best_prob >= threshold,
+            best_match=best,
+            probability=best_prob,
+            candidates_screened=len(candidates),
+            gear_used="S1_jev",
+            scores=scores,
+        )
+    except Exception as exc:
+        # Fail-open to S0 token-Jaccard scores
+        scores = {c.number: round(c.score, 4) for c in candidates}
+        best = max(candidates, key=lambda c: (c.exact_title_match, c.score))
+        best_prob = 1.0 if best.exact_title_match else round(best.score, 4)
+        return DuplicateScreenResult(
+            is_duplicate=best.exact_title_match or best_prob >= threshold,
+            best_match=best,
+            probability=best_prob,
+            candidates_screened=len(candidates),
+            gear_used="S0_fallback",
+            scores=scores,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def score_atomicity_and_priority_jev(
+    title: str,
+    body: str,
+    *,
+    jev_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None = None,
+) -> AtomicityPriorityResult:
+    """Single-request cyclic-permuted ``Choice`` priority + ``Noul`` atomicity (fail-open)."""
+    scrubbed = scrub_issue_payload(title, body)
+    state: dict[str, Any] = {
+        "task": "gh_portal_atomicity_priority",
+        "title": scrubbed.title,
+        "body": scrubbed.body[:2000],
+    }
+    questions: list[dict[str, Any]] = [
+        {
+            "id": f"priority_perm_{idx}",
+            "type": "choice",
+            "options": list(perm),
+            "instructions": (
+                "Select the appropriate priority (p0=critical/blocker, p1=important, p2=normal/backlog) "
+                "for this GitHub issue."
+            ),
+        }
+        for idx, perm in enumerate(_PRIORITY_PERMUTATIONS)
+    ]
+    questions.append(
+        {
+            "id": "is_atomic",
+            "type": "noul",
+            "instructions": (
+                "Is this issue atomic (scoped to <=20 files with concrete, verifiable acceptance criteria)?"
+            ),
+        }
+    )
+
+    try:
+        if jev_fn is not None:
+            raw = jev_fn(state, questions)
+        else:
+            raw = _default_jev_ask_pack(
+                state, questions, caller_scope="fractalpus.gh_portal.atomicity"
+            )
+            if getattr(raw, "status", "ok") != "ok":
+                raise RuntimeError(str(getattr(raw, "fallback_reason", "jev_unavailable")))
+        answers = _extract_jev_answers(raw)
+        agg: dict[str, float] = {p: 0.0 for p in _PRIORITY_CHOICES}
+        for idx, perm in enumerate(_PRIORITY_PERMUTATIONS):
+            probs = _extract_choice_probs(answers.get(f"priority_perm_{idx}"), perm)
+            for opt, val in probs.items():
+                agg[opt] += val
+        avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
+        best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
+        atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
+        return AtomicityPriorityResult(
+            priority=best_priority,
+            priority_probabilities=avg_probs,
+            is_atomic=atom_prob >= 0.5,
+            atomicity_probability=atom_prob,
+            gear_used="S1_jev",
+        )
+    except Exception as exc:
+        # Fail-open deterministic S0 heuristic
+        combined = f"{scrubbed.title}\n{scrubbed.body}".lower()
+        if any(k in combined for k in ("p0", "critical", "blocker", "security", "outage", "data loss")):
+            prio = "p0"
+        elif any(k in combined for k in ("p1", "bug", "regression", "broken", "urgent")):
+            prio = "p1"
+        else:
+            prio = "p2"
+        has_ac = any(
+            k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]")
+        )
+        atom_prob = 0.75 if has_ac else 0.4
+        return AtomicityPriorityResult(
+            priority=prio,
+            priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
+            is_atomic=atom_prob >= 0.5,
+            atomicity_probability=atom_prob,
+            gear_used="S0_fallback",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Gear 2A: OpenRouter DeepSeek V4.1-1214 S2 (fail-open)
+# ---------------------------------------------------------------------------
+
+
+def _call_openrouter_deepseek(system_prompt: str, user_prompt: str) -> str:
+    """Delegate dynamically to ``fractalpus.intel.openrouter_client`` or stdlib fallback."""
+    try:
+        client_mod = importlib.import_module("fractalpus.intel.openrouter_client")
+        for fn_name in ("chat_completion", "complete", "call_openrouter"):
+            fn = getattr(client_mod, fn_name, None)
+            if callable(fn):
+                return str(
+                    fn(
+                        model=DEEPSEEK_OPENROUTER_MODEL,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                    )
+                )
+    except Exception:
+        pass
+
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY not configured")
+
+    payload = json.dumps(
+        {
+            "model": DEEPSEEK_OPENROUTER_MODEL,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        OPENROUTER_API_URL,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/josh-p-dev/Fractalpus",
+            "X-Title": "Fractalpus gh-portal",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return str(data["choices"][0]["message"]["content"])
+
+
+def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:
+    lines = [ln.strip(" -*\t") for ln in clean_intent.splitlines() if ln.strip()]
+    headline = (lines[0] if lines else "Composable GitHub Workstream")[:90]
+    epic_title = f"[MEGA] {headline}"
+    epic_body = (
+        "## Strategic Objective\n"
+        f"{clean_intent.strip() or headline}\n\n"
+        "## Adoption & Acceptance Criteria\n"
+        "- All sub-issues have disjoint file ownership and passing tests.\n"
+        "- Secrets and machine-local paths are scrubbed before GitHub mutation.\n"
+    )
+    sub = SubIssueSpec(
+        title=f"[S0] Implement {headline[:72]}",
+        body=(
+            "## Scope\n"
+            f"{clean_intent.strip() or headline}\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Implementation matches specification with deterministic tests.\n"
+            "- [ ] Lint and hygiene checks pass.\n"
+        ),
+        labels=("type:feature", "priority:P1", "level:L2", "status:ready", "gear:S0"),
+        priority="p1",
+        disjoint_files=(),
+        gear_tag="S0",
+    )
+    return MegaEpicPlanV1(
+        schema_version="MegaEpicPlanV1",
+        epic_title=epic_title,
+        epic_body=epic_body,
+        sub_issues=(sub,),
+        labels=("type:mega-epic", "level:L0", "status:ready"),
+        gear_used="S0_fallback",
+    )
+
+
+def _coerce_plan_from_dict(data: Mapping[str, Any], *, gear_used: str) -> MegaEpicPlanV1:
+    raw_subs = data.get("sub_issues") or []
+    subs: list[SubIssueSpec] = []
+    for item in raw_subs:
+        if not isinstance(item, Mapping):
+            continue
+        subs.append(
+            SubIssueSpec(
+                title=str(item.get("title") or "").strip(),
+                body=str(item.get("body") or "").strip(),
+                labels=tuple(str(x) for x in (item.get("labels") or ())),
+                priority=str(item.get("priority") or "p1").lower(),
+                disjoint_files=tuple(str(x) for x in (item.get("disjoint_files") or ())),
+                gear_tag=str(item.get("gear_tag") or "S0"),
+            )
+        )
+    epic_labels = tuple(
+        str(x)
+        for x in (data.get("labels") or ("type:mega-epic", "level:L0", "status:ready"))
+    )
+    return MegaEpicPlanV1(
+        schema_version="MegaEpicPlanV1",
+        epic_title=str(data.get("epic_title") or "").strip(),
+        epic_body=str(data.get("epic_body") or "").strip(),
+        sub_issues=tuple(subs),
+        labels=epic_labels,
+        gear_used=gear_used,
+    )
+
+
+def plan_mega_epic(
+    raw_intent: str,
+    *,
+    existing_issues: Sequence[Mapping[str, Any]] = (),
+    llm_fn: Callable[[str, str], str] | None = None,
+) -> MegaEpicPlanV1:
+    """Turn messy human/agent intent into a validated ``MegaEpicPlanV1`` (fail-open)."""
+    scrubbed = scrub_issue_payload("", raw_intent)
+    clean_intent = scrubbed.body.strip()
+    if not clean_intent:
+        return _deterministic_fallback_plan("Untitled workstream")
+
+    system_prompt = (
+        "You are Fractalpus gh-portal planner. Return ONLY valid JSON matching MegaEpicPlanV1: "
+        '{"epic_title": str, "epic_body": str, "labels": [...], "sub_issues": '
+        '[{"title": str, "body": str, "labels": [...], "priority": "p0"|"p1"|"p2", '
+        '"disjoint_files": [...], "gear_tag": "S0"|"S1"|"S2"}]}. '
+        f"Allowed labels ONLY: {sorted(SAFE_LABEL_ALLOWLIST)}."
+    )
+    existing_summary = [
+        {"number": i.get("number"), "title": i.get("title")}
+        for i in list(existing_issues)[:15]
+    ]
+    user_prompt = json.dumps(
+        {"intent": clean_intent, "existing_open_issues": existing_summary},
+        ensure_ascii=False,
+    )
+
+    try:
+        raw_text = (
+            llm_fn(system_prompt, user_prompt)
+            if llm_fn is not None
+            else _call_openrouter_deepseek(system_prompt, user_prompt)
+        )
+        # Strip optional markdown code fences
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, Mapping):
+            raise ValueError("LLM output is not a JSON object")
+        plan = _coerce_plan_from_dict(parsed, gear_used="S2_deepseek")
+        errors = validate_mega_epic_plan(plan)
+        if errors:
+            raise ValueError(f"Schema validation failed: {'; '.join(errors)}")
+        return plan
+    except Exception:
+        return _deterministic_fallback_plan(clean_intent)

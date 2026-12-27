@@ -419,3 +419,27 @@ def build_dialogue(
             base["markdown"] = llm_md.strip() + "\n"
             base["engine"] = _ENGINE_YIN_YANG
     return base
+
+
+def investigate_and_humanize(
+    *,
+    topic: str,
+    source_text: str,
+    repo_root: Path | str = ".",
+    metaphor: str | None = None,
+    audience: str = "exhausted_founder",
+    deterministic: bool = False,
+) -> dict[str, Any]:
+    """Thin entrypoint to the standalone Sovereign Investigative Humanizer."""
+    from fractalpus.humanizer.investigative_engine import (
+        investigate_and_humanize as _run_investigative_humanize,
+    )
+
+    return _run_investigative_humanize(
+        topic=topic,
+        source_text=source_text,
+        repo_root=repo_root,
+        metaphor=metaphor,
+        audience=audience,
+        deterministic=deterministic,
+    )

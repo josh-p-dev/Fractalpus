@@ -1,74 +1,80 @@
-# Jev System-1 Setup Guide (`v3.6.0`)
+# Unified OpenRouter + Jev Keys & Auto-Routing Onboarding Guide (`v4.0.0+`)
 
-> **Single Source of Truth** for configuring, verifying, or cleanly skipping **Jev System-1** in Fractalpus `v3.6.0`.
+> **Single Source of Truth** for configuring **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214`) and **Jev System-1** (`jev-1.16.0`) in any Fractalpus or downstream repository.
 > **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`), strictly optional with deterministic offline parity. Only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
 ---
 
-## What It Does & Why It's Powerful
+## 10-Second Quickstart (Windows / macOS / Linux — Echo-Free)
 
-**Jev System-1** is Fractalpus's sub-second reflex engine (`jev_gates.py`, `jev_watch.py`), powered by the **hosted Typesafe AI API** (`https://api.typesafe.ai`, model `jev-1.16.0`, with estimated per-call API cost logged as `cost_usd_est` in `.ops/jev_receipts.jsonl`). While your primary coding agents (L0–L3) handle deep reasoning and implementation, Jev runs lightweight, low-latency checks in the background:
+Store your keys securely in `~/.fractalpus/secrets.json` (POSIX `0o600`, atomic write, **never** committed to git, **never** echoed to stdout/logs) and whitelist the recommended model family in one command:
 
-- **Fast-Path Triage**: Classifies incoming issues, diffs, and alerts in under a second.
-- **Deliverable Auditing**: Sanity-checks agent outputs against acceptance criteria before handoff.
-- **Effort Routing**: Routes trivial tasks to fast/cheap tiers and escalates complex work.
-- **PostToolUse Tile Filtering**: Filters noisy tool output into compact, high-signal tiles.
-
-**Just Tell Your Agent...**
-> *"Check if Jev System-1 is active in this environment, and verify my `JEV_API_KEY` with `fractalpus doctor --json`."*
-
----
-
-## Step-by-Step: Getting & Setting `JEV_API_KEY`
-
-Jev System-1 (`scripts/jev_adapter.py`) calls the **hosted Typesafe AI API** (`https://api.typesafe.ai`, model `jev-1.16.0`) using **`JEV_API_KEY`**, logging estimated per-call cost as `cost_usd_est` in `.ops/jev_receipts.jsonl` — it is **not** a local model and **not** a Gemini API / Google AI Studio service.
-
-1. **Get a Jev API Key**:
-   - Obtain a `JEV_API_KEY` for Typesafe AI (`https://api.typesafe.ai`).
-2. **Set `JEV_API_KEY` Safely in Your Local Environment**:
-   `scripts/jev_adapter.py` resolves `JEV_API_KEY` in the following order:
-   1. `JEV_API_KEY` environment variable
-   2. `JEV_API_KEY_FILE` (path to a local file containing the key)
-   3. Untracked `.ops/fractalpus.local.json`
-   4. Windows `HKCU\Environment` user environment variable
-
-   Choose **one** of the following local-only methods (**NEVER** commit API keys to git):
-   - **Shell environment variable (recommended)**:
-     - **PowerShell (Windows)**:
-       ```powershell
-       $env:JEV_API_KEY = "your-api-key-here"
-       ```
-     - **macOS / Linux (bash/zsh)**:
-       ```bash
-       export JEV_API_KEY="your-api-key-here"
-       ```
-   - **Key file (`JEV_API_KEY_FILE`)**:
-     ```bash
-     export JEV_API_KEY_FILE="/path/to/jev_api_key"
-     ```
-   - **Local config**:
-     Store it in your untracked `.ops/fractalpus.local.json` (which is gitignored).
-   - **Windows user environment variable (`HKCU\Environment`)**:
-     Set `JEV_API_KEY` via `[Environment]::SetEnvironmentVariable("JEV_API_KEY", "your-api-key-here", "User")` or System Properties.
-
----
-
-## Verify or Cleanly Skip Jev
-
-### Verify Jev is Active
-Run:
 ```bash
-fractalpus doctor --json
+# 1. Set your OpenRouter key (hidden prompt) + whitelist recommended DeepSeek v4.1 Flash 1214 + verify live
+fractalpus keys set --openrouter --prompt --whitelist-recommended --verify-live
+
+# 2. Set your optional Jev System-1 key (hidden prompt) + verify live
+fractalpus keys set --jev --prompt --verify-live
+
+# 3. Check non-sensitive status at any time
+fractalpus keys status
 ```
-Confirm that `jev` reports `ready` (healthy/ready).
 
-### Cleanly Skip Jev (Offline-Safe Fail-Open)
-Jev System-1 is **strictly optional** and designed for **deterministic offline-safe fail-open** behavior:
-- If `JEV_API_KEY` is not set (or you are offline / air-gapped), Jev gates cleanly skip without blocking your agents, hooks, or CI.
-- No extra flags are required—Fractalpus automatically falls back to deterministic offline heuristics (`jev.adapter_offline` and `jev.gates_offline` probes in `fractalpus/live_probes.py`); `jev-1.16.0` is strictly a hosted HTTPS API and never runs on-device.
+On Windows, add `--persist-user-env` to also write directly to `HKCU\Environment` via `winreg` (your secret never touches a subprocess `argv`):
 
-## Full Jeverage Receipts & Offline Parity
+```powershell
+fractalpus keys set --openrouter --prompt --persist-user-env --whitelist-recommended
+fractalpus keys set --jev --prompt --persist-user-env
+```
 
-- Holdout evaluation receipts (`fractalpus/holdout_gate.py`) seal canonical payloads with SHA-256 (`receipt_sha256`) and HMAC-SHA256 (`hmac_signature`) verified via `hmac.compare_digest`.
-- AutoPR promotion gates (`fractalpus/rsi/autopr.py`) collect canonical `payload_sha256` and `receipt_sha256s` digests across holdout and ColMAD receipts so downstream artifacts remain tamper-evident even when `JEV_API_KEY` is unset.
-- Offline fallback heuristics live directly in `scripts/jev_gates.py` (for PR gates, `DONE.json` receipt auditing, and ticket topology), ensuring full parity without external network calls.
+You can also pipe from a local secret file or stdin:
+
+```bash
+fractalpus keys set --openrouter --from-file ~/.secrets/openrouter.key
+cat ~/.secrets/jev.key | fractalpus keys set --jev --stdin
+```
+
+### Resolution Precedence (Identical for OpenRouter & Jev)
+1. Process environment variable (`OPENROUTER_API_KEY` / `JEV_API_KEY`)
+2. Key-file environment variable (`OPENROUTER_API_KEY_FILE` / `JEV_API_KEY_FILE`)
+3. Untracked repo-local `.ops/fractalpus.local.json` (`openrouter_key_file` / `jev_key_file`)
+4. Global machine store `~/.fractalpus/secrets.json` (`0o600` on POSIX)
+5. Windows user environment registry (`HKCU\Environment` via `winreg`)
+
+---
+
+## Why We Recommend `deepseek/deepseek-v4.1-flash-1214` (Recommended) + `jev-1.16.0`
+
+When onboarding a downstream repository, `fractalpus keys whitelist --recommended` sets **`deepseek/deepseek-v4.1-flash-1214`** as the default embedded LLM with automatic 59-provider routing:
+
+- **Dec 14, 2026 CED Sparse MoE Architecture:** `1.0M` context window, native **parallel tool calling**, and shorter completion times than Flash 1017.
+- **Unbeatable Effective Cost:** Listed at **`$0.02 / 1M` input** and **`$0.10 / 1M` output** — and with **95%+ KV-cache hits** on repetitive agent/repo prefixes, weighted-average effective input drops to **`~$0.00677 / 1M`**.
+- **59-Provider Reliability:** **`100.00%` 3-day uptime** and **`99.94%` availability** across 59+ OpenRouter endpoints (vs `98.94%` without auto-routing).
+- **Frontier Agentic Benchmarks:**
+  - **AutomationBench-AA:** `75.8%` (`#13/68`)
+  - **Terminal-Bench 4.1:** `55.6%` (`#20/166`)
+  - **Coding Agent Index:** `49.0`
+  - **Intelligence Index:** `40.0` (`#16/46`)
+- **Companion System-1 Reflex (`jev-1.16.0`):** Hosted Typesafe AI reflex engine (`$0.021 / 1M` input promo through `2026-12-31 UTC`, **`$0` output**) for sub-second triage, deliverable auditing, and PostToolUse tile filtering.
+
+---
+
+## OpenRouter 59-Provider Auto-Routing Modes
+
+Preview any routing decision with `fractalpus keys route --task <kind> --explain`:
+
+| Mode | Triggered By (`--task` / Flags) | OpenRouter `provider` Policy | `reasoning` | Purpose & Target Profile |
+| :--- | :--- | :--- | :--- | :--- |
+| **`floor`** | `bulk_logs`, `sleep_consolidation`, `trace_mining`, `batch_summarize` | `sort: "price"`, `allow_fallbacks: true`, `max_price: {prompt: 0.05, completion: 0.30}` | `effort: "none"` | Cheapest KV-cache winners (`Fireworks SpotFlex`, `ModelRun`, `Pareto Inference`, `PrimaLabs`, `Cloudflare`). |
+| **`balanced`** *(default)* | `general`, `humanizer`, `dialogue`, `gh_portal`, `context_membrane`, `smartscript_json` | `allow_fallbacks: true`, `require_parameters: true`, `max_price: {prompt: 0.16, completion: 0.65}` | `effort: "none"` | `183–215 tok/s`, `0.38–0.50s`, `100%` uptime while blocking `$0.90/$3.65` Ultrafast spikes. |
+| **`nitro`** | `interactive_hook`, `pre_tool_use`, `live_triage`, or `--latency-ms <= 600` | `sort: "throughput"`, `allow_fallbacks: true` | `effort: "none"` | Ultra-low latency (`0.19–0.27s` TTFT, `222–808 tok/s`) for interactive hooks. |
+| **`deep_reasoning`** | `auto_composer`, `decision_compiler`, `root_cause_forensics`, or `--reasoning` | `require_parameters: true`, `allow_fallbacks: true` | `effort: "high"` | High-effort reasoning for complex synthesis and root-cause forensics. |
+| **`privacy_strict` / `eu_in_region`** | `--privacy privacy_strict` or `--privacy eu_in_region` | `data_collection: "deny"`, `allow_fallbacks: true` | `none` (or `high`) | Zero-data-retention; `eu_in_region` fail-closes to `https://eu.openrouter.ai/api/v1`. |
+
+---
+
+## Verify or Cleanly Skip Jev (Offline-Safe Fail-Open)
+
+- **Verify both providers:** `fractalpus keys verify --provider all` (or `fractalpus doctor --json`).
+- **Cleanly skip Jev:** Jev System-1 is **strictly optional** and fail-open. When `JEV_API_KEY` is unset or you are offline/air-gapped, Fractalpus automatically falls back to deterministic offline heuristics (`scripts/jev_gates.py`, `fractalpus/live_probes.py`) without blocking agents, hooks, or CI.
+- **Clear stored keys:** `fractalpus keys clear --all` (or `--openrouter` / `--jev`).

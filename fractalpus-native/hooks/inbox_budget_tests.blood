@@ -1,0 +1,40 @@
+namespace fractalpus_hooks
+
+test "inbox: a 2000-byte urgent message survives a 500-byte optional payload and is acknowledged" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        let path = "/in/.ops/bus_inbox/alpha.jsonl"
+        let cursor = "/in/.ops/bus_inbox/alpha.cursor.json"
+        let message = std.text.repeat("m", 2000)
+        let padding = std.text.repeat("p", 489)
+        let payload = "{\"note\":\"$padding\"}"
+        assert payload.len() == 500
+        let row = "{\"seq\":7,\"idempotency_key\":\"key-seven\",\"envelope\":{\"priority\":\"URGENT\",\"id\":\"m7\",\"message\":\"$message\",\"payload\":$payload}}\n"
+        std.sys.write_text(path, row)?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/in\",\"session_id\":\"alpha\",\"tool_name\":\"read\",\"input\":{\"path\":\"README.md\"}}")
+        assert run_pre_tool_use() == 0
+        let response = parse_json_object_secure(std.sys.Stdio.Capture.stdout_text()?)?
+        let ctx = map_get_str(response, "additionalContext")
+        assert ctx.len() <= 2400 && ctx.contains(message)
+        assert ctx.contains("[message_id=\"m7\"]")
+        assert !std.sys.Fs.exists(path)?
+        let ack = std.sys.Fs.read_text(cursor)?
+        assert ack.contains("key-seven") && ack.contains("\"last_acked_seq\":7")
+    }
+}
+
+test "inbox: oversized urgent text truncates at a UTF-8 boundary only after redaction" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
+        let path = "/in/.ops/bus_inbox/alpha.jsonl"
+        let body = std.text.repeat("界", 1000)
+        let row = "{\"priority\":\"HIGH\",\"message\":\"token=hidden $body\"}\n"
+        let other = "{\"priority\":\"NORMAL\",\"message\":\"later\"}\r\n"
+        std.sys.write_text(path, "$row$other")?
+        let ev = extract_hook_event(parse_json_object_secure("{\"cwd\":\"/in\",\"session_id\":\"alpha\"}")?)
+        let ctx = finish_delivery(prepare_urgent_inbox(ev), true)
+        assert ctx.len() <= 2400 && ctx.len() >= 2398
+        assert ctx.contains("token=[REDACTED] 界") && ctx.ends_with("...")
+        assert std.sys.Fs.read_text(path)? == other
+    }
+}

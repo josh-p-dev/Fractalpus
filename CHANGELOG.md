@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-26
+
+Major release **Fractalpus v4.0.0 — "FOOM"** (Zero Pop-ups Edition).
+
+### Why Upgrade to v4.0.0
+- **Clean `<3s` Day-0 Install & Workspace-Targeted Living MCP:** Zero-config `fractalpus init --auto` stack profiling, Day-0 polyglot AST cartography (`<=4KB` C5 Arrival Tablets in Blood), and a zero-dependency local Living MCP server (`roots/list` workspace auto-resolution, unified Octopus tool surface) with Day-0 native downloads deferred cleanly out of the initial path.
+- **Zero Windows Miniconda Console Pop-ups (Epic `#2564`):** Enforced `CREATE_NO_WINDOW` (plus `STARTF_USESHOWWINDOW` / `SW_HIDE`) across all 22 hook `subprocess.run` calls (`PR #2577`) and across autopilot, hook isolation canary, bus, comms, and Astra runners (`PR #2578`) — completely eliminating disruptive console flashes on Windows.
+- **3-Layer Anti-Brick Shield with Isolated Hook Canary:** Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py` validating `5/5` probes outside site-packages and checkout), and atomic A/B plugin staging with auto-rollback and out-of-band watchdog supervision.
+- **Prebuilt SHA-256 `16`-Crate `fractalpus-native` Blood Acceleration:** Zero compiler setup required — SHA-256-verified 3-OS native Blood (`v0.0.23`) binaries spanning `16` crates (`architect`, `autopilot`, `board_ship`, `bus_comms`, `cli`, `hooks`, `kernel`, `lifecycle`, `mcp`, `memory`, `octopus_brain`, `oracle_rsi`, `quality_gates`, `smartscripts`, `sys_ffi`, `wire_mesh`) with fail-closed pure-Python fallback, plus zero-Python Blood compiler bootstrap scripts, native installer/doctor (`lifecycle`), and native Rust hosted-Jev HTTP transport.
+- **Downstream Spitfire Video Field-Report Fixes (`#2588` / `PR #2599`):** Scoped public hygiene checks cleanly for downstream repositories (`is_fractalpus_self: false`) alongside targeted developer-experience cures surfaced by real-world consumer usage.
+
+### Added, Changed & Fixed (Since v3.9.8)
+- **Windows Zero Pop-ups — `CREATE_NO_WINDOW` Everywhere (`#2564`, `PR #2577` `c6f7ebcc`, `PR #2578` `28866a1a`):** Passed `CREATE_NO_WINDOW` on all 22 `hooks/` `subprocess.run` calls (`#2567`) and enforced `windows_silent_subprocess_kwargs` across autopilot, hook isolation canary, bus, comms, and Astra (`#2566`).
+- **Unified `16`-Crate Native Blood Core, `sys_ffi`, `lifecycle` & 23-Tool Living MCP (`PR #2515` `d9c0b5dd`, `PR #2555` `b5a8ef5c`, `PR #2556` `d16d6ac3`, `PR #2573` `638b3789`, `PR #2563` `aef1b013`, `PR #2574` `614f6817`, `PR #2584` `813564a2`):** Shipped unified `fractalpus-native` static binary with 3-OS auto-install, default-ON cutover, and `PR #2495` Astra P0 cures (`#2489`), quarantined OS-native micro-FFI crate `sys_ffi` (`#2523`), 23-tool unified Living MCP server with `roots/list` & honest ledger (`#2528`), native Blood `lifecycle` installer/doctor with `install.sh` & `install.ps1` (`#2526`, bringing `fractalpus-native/` to `16` crates), counterfactual constitution with `0/100` tournament & LOO+MDL autophagy (`#2527`), zero-Python Blood compiler bootstrap scripts (`#2562`), and fleet SmartScript packs ported to 100% zero-Python native commands (`#2522`).
+- **Dual-Engine Astra Pool, Auto-Scar Compiler & Bus Shatter (`PR #2600` `f467275d`):** Shipped Rev-57 dual-engine `gpt-6.3-astra` pool CLI, shift-left pre-PR verdict gate, Auto-Scar Compiler, and `fractalpus/bus/shatter.py` (`#2583`).
+- **Day-0 Polyglot AST Cartographer & Shift-Left Blood Gates (`PR #2552` `935f506c`, `PR #2558` `19934f04`):** Added Blood Day-0 polyglot AST cartographer emitting `<=4KB` C5 Arrival Tablets (`BB-7`) and Shift-Left `<5s` `verify --falsify` with executable Astra-to-Graveyard witness compiler in Blood (`#2531`).
+- **Public FOOM Receipt Dossier & 24-Cluster Crucible (`PR #2553` `9bc8c18e`, `PR #2572` `61eca7ec`):** Shipped public FOOM receipt dossier, interactive HTML scorecard, and privacy scrubber alongside the sealed 24-cluster FOOM crucible with Astra Pass-1 cures and Stage-3 standalone isolation (`#2569`).
+- **Axis-C Deferral, Hosted-Jev Transport & Downstream Spitfire Cure (`PR #2554` `ab820fec`, `PR #2568` `e5159797`, `PR #2599` `31e57709`):** Deferred Day-0 native download and fixed `pre-pr-verify` isolated venv + dry-run ledger (`#2534`), landed native Rust hosted-Jev HTTP transport in `fractalpus-cul` with `.gitignore` hard privacy rail, and shipped Spitfire Video field-report P0 + DX cures (`#2588`).
+- **Security, RSI, Living Docs & Anti-Theater Hardening (`PR #2571` `4f3c6a35`, `PR #2575` `c2535557`, `PR #2586` `b7ad9ac8`, `PR #2597` `aa6c1266`):** Cured Exorcise P0/P1 security and honesty defects (`ra_a01`, `skeptic-12`, Axis-B Jev receipt, `#2557`), fixed native Blood `.c`/`.h` CI routing, fail-fast `ci_local` ordering, and L1/L2 runtime allowlist (`#2559`), shipped Rev-57 crash kill, plugin split-brain cure, `<2ms` C5 tablets, 6-KPI wave scorecard, and Borax compost (`#2582`), and overhauled flagship README, living docs, and anti-theater SSOT generator (`#2587`).
+
 ## [3.9.8] - 2026-12-26
 
 Patch release **Fractalpus v3.9.8** (append-only immutable SemVer release eliminating global `sys.modules` `fractalpus.*` wipes across 5 loaders in `PR #2521` with a permanent AST ban).

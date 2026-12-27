@@ -1,15 +1,15 @@
-# Fractalpus Capabilities & Roadmap (v3.9.8)
+# Fractalpus Capabilities & Roadmap (v4.0.0)
 
-> **Single Source of Truth** for what is **Live Today in v3.9.8** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v4.0.0** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v3.9.8)
+## Live Today (v4.0.0)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
-| **Unified `14`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI (`NativeParetoOracle`), octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback (`LIVE_VERIFIED` dual-mode cutover). | *"Check native Blood cutover status or run the Pareto oracle gate."* | `fractalpus native-cutover status` |
+| **Unified `16`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI (`NativeParetoOracle`), octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback (`LIVE_VERIFIED` dual-mode cutover). | *"Check native Blood cutover status or run the Pareto oracle gate."* | `fractalpus native-cutover status` |
 | **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`) (`UNIT_VERIFIED` / `LIVE_VERIFIED` canary). | *"Run hook isolation diagnostics and verify plugin staging safety."* | `python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json` |
 | **Living MCP Server, C5 Arrival Tablets & Day-0 Awakening (`v3.9.3+`)** | Zero-dep local MCP stdio server (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry (`LIVE_VERIFIED`). | *"Start the Living MCP server, profile this repo, or inspect arrival tablets."* | `fractalpus mcp serve` / `fractalpus init --auto` |
 | **Sharded CoS Pool & Dual-Engine Cross-Harness Verification** | Sharded multi-LLM Chief-of-Staff pool (`fractalpus ship-sharded`) with atomic PR leases plus strictly opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`; disabled by default) and Honesty-Ladder receipts (`LIVE_VERIFIED` opt-in). | *"Inspect sharded CoS pool leases or run opt-in cross-harness verification."* | `fractalpus ship-sharded status` / `fractalpus peer-review run --scope pr` |
@@ -27,15 +27,14 @@
 | **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *"Check RSI status and verify hash-sealed holdout receipts."* | `fractalpus rsi status` / `fractalpus doctor --json` |
 | **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *"Sync this epic and its sub-issues with the GitHub Project board."* | `fractalpus board sync` / `fractalpus project-sync` |
 | **Cross-Family Peer Review (Strictly Opt-In)** | External `peer_sniper`, **Codex**, and **Claude Code** reviewers are disabled by default (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`) — zero silent external API calls. See [PEER-REVIEWERS.md](./reference/PEER-REVIEWERS.md). | *"Only if explicitly opted in, run a cross-family peer review on this PR diff."* | `fractalpus review --cross-family` |
-| **Dad-Mode CLI & Live Probes (`88` Commands, Honesty Ladder)** | Single-command health, repair, and `LIVE_VERIFIED` capability probes across `88` top-level CLI commands, `19` bundled skills, `70` scripts, and `10` registered organ probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live`). | *"Check repo status, auto-fix safe drift, and run live capability probes."* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |
+| **Dad-Mode CLI & Live Probes (`88` Commands, Honesty Ladder)** | Single-command health, repair, and `LIVE_VERIFIED` capability probes across `88` top-level CLI commands, `19` bundled skills, `71` scripts, and `10` registered organ probes (`fractalpus status`, `doctor --fix`, `capabilities --verify-live`). | *"Check repo status, auto-fix safe drift, and run live capability probes."* | `fractalpus status` / `fractalpus doctor --fix` / `fractalpus capabilities --verify-live` |
 
 ---
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.9.8` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v4.0.0` capabilities:
 
-- **`v4.0.0` — "FOOM" (Full Octopus Online Moment)**: Unified `14`-crate 3-OS `fractalpus-native` static binary with fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent Windows subprocesses, and Real-RSI closed-loop evaluator cure.
 - **`v5.0.0` — "Pure Blood" (In Flight)**: 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.
 - **`v4.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.
 
@@ -46,7 +45,7 @@ For full milestone details, Mermaid roadmap graph, and architectural invariants,
 
 ## Ground-Truth Runtime Defaults (`fractalpus.config.json`)
 
-Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v3.9.8/fractalpus-3.9.8-py3-none-any.whl`):
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v4.0.0/fractalpus-4.0.0-py3-none-any.whl`):
 
 - **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20`.
 - **Rev 40 QualityMaxx Model Defaults:** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).

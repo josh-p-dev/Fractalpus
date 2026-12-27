@@ -1,0 +1,67 @@
+namespace fractalpus_hooks
+
+test "SessionStart: scratch role queue requires matching shift identity and workspace" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.Fs.make_dir_all("/art/scratch")?
+        let queue = "/repo/.ops/bus_inbox/role_review.jsonl"
+        let card = "/art/scratch/pcp_card.json"
+        std.sys.write_text(queue, "{\"priority\":\"NORMAL\",\"message\":\"review pending\"}\n")?
+        let payload = "{\"cwd\":\"/repo\",\"session_id\":\"active\",\"artifactDirectoryPath\":\"/art\"}"
+        std.sys.write_text(card, "{\"role\":\"review\",\"conversation_id\":\"active\",\"workspace_root\":\"/other\"}")?
+        assert !evaluate_session_start_payload(payload).contains("review pending")
+        std.sys.write_text(card, "{\"role\":\"review\",\"conversation_id\":\"active\",\"workspace_root\":\"/repo\"}")?
+        assert evaluate_session_start_payload(payload).contains("review pending")
+        assert !fs_exists(queue)
+    }
+}
+
+test "SessionStart: rotation inherits cursor keys before draining CID, previous, role and lane queues" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let inbox = "/repo/.ops/bus_inbox"
+        std.sys.Fs.make_dir_all(inbox)?
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{}")?
+        std.sys.write_text("/repo/.ops/shifts/new.json", "{\"role\":\"reviewer\",\"slot\":\"east\"}")?
+        let entry = "{\"conversation_id\":\"new\",\"previous_cids\":[\"old\",\"old\"],\"role\":\"chief_of_staff\",\"level\":\"L0\",\"slot\":\"west\"}"
+        std.sys.write_text("/repo/.ops/bus_directory.json", "{\"entries\":{\"desk\":$entry,\"other\":{\"conversation_id\":\"unrelated\",\"previous_cids\":[\"new\"]}}}")?
+        let old_cursor = "{\"last_seq\":9,\"last_acked_seq\":8,\"acked_idempotency_keys\":[\"acked-before\"]}"
+        std.sys.write_text("$inbox/old.cursor.json", old_cursor)?
+        std.sys.write_text("$inbox/desk.cursor.json", "{\"acked_idempotency_keys\":[\"acked-in-role\"]}")?
+        let duplicate = "{\"idempotency_key\":\"acked-before\",\"priority\":\"NORMAL\",\"message\":\"stale-current\"}\n"
+        std.sys.write_text("$inbox/new.jsonl", "$duplicate{\"seq\":1,\"idempotency_key\":\"live\",\"priority\":\"NORMAL\",\"message\":\"new-delivery\"}\n")?
+        let fresh = "{\"seq\":10,\"idempotency_key\":\"rotated\",\"priority\":\"NORMAL\",\"message\":\"previous-delivery\"}\n"
+        std.sys.write_text("$inbox/old.jsonl", fresh)?
+        std.sys.write_text("$inbox/desk.jsonl", "{\"idempotency_key\":\"desk-id\",\"priority\":\"NORMAL\",\"message\":\"role-delivery\"}\n")?
+        std.sys.write_text("$inbox/cos.jsonl", "{\"idempotency_key\":\"acked-in-role\",\"priority\":\"NORMAL\",\"message\":\"stale-alias\"}\n{\"idempotency_key\":\"rotated\",\"priority\":\"NORMAL\",\"message\":\"duplicate-copy\"}\n")?
+        for queue in ["l0", "role_chief_of_staff", "lane_west", "role_reviewer", "lane_east", "other"] {
+            std.sys.write_text("$inbox/$queue.jsonl", "{\"idempotency_key\":\"id-$queue\",\"priority\":\"NORMAL\",\"message\":\"from-$queue\"}\n")?
+        }
+        let payload = "{\"cwd\":\"/repo\",\"session_id\":\"new\"}"
+        let pending = prepare_session_start_payload(payload)
+        assert pending.output.contains("previous-delivery")
+        let _unsent = finish_delivery(move pending, false)
+        assert !fs_exists("$inbox/new.cursor.json")
+        assert std.sys.Fs.read_text("$inbox/old.cursor.json")? == old_cursor
+        assert std.sys.Fs.read_text("$inbox/old.jsonl")? == fresh
+        let out = evaluate_session_start_payload(payload)
+        assert out.contains("new-delivery") && out.contains("previous-delivery") && out.contains("role-delivery")
+        assert !out.contains("stale-current") && !out.contains("stale-alias") && !out.contains("duplicate-copy")
+        assert !out.contains("from-other") && fs_exists("$inbox/other.jsonl")
+        for queue in ["l0", "role_chief_of_staff", "lane_west", "role_reviewer", "lane_east"] {
+            assert out.contains("from-$queue")
+            assert !fs_exists("$inbox/$queue.jsonl")
+        }
+        let saved = std.sys.Fs.read_text("$inbox/new.cursor.json")?
+        assert saved.contains("acked-before") && saved.contains("acked-in-role")
+        assert saved.contains("live") && saved.contains("rotated") && saved.contains("desk-id")
+        assert saved.contains("\"last_acked_seq\":1")
+        assert std.sys.Fs.read_text("$inbox/old.cursor.json")?.contains("\"last_acked_seq\":10")
+        assert !fs_exists("$inbox/old.jsonl") && !fs_exists("$inbox/desk.jsonl")
+        assert !fs_exists("$inbox/new.jsonl") && !fs_exists("$inbox/cos.jsonl")
+        std.sys.write_text("/repo/.ops/bus_directory.json", "{}")?
+        std.sys.write_text("$inbox/new.jsonl", "$duplicate$fresh")?
+        let retry = evaluate_session_start_payload(payload)
+        assert !retry.contains("previous-delivery") && !retry.contains("stale-current")
+    }
+}

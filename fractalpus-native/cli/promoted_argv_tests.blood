@@ -1,0 +1,36 @@
+namespace fractalpus_cli
+
+test "PostToolUse promotes a SmartScript that executes git status --short with exact argv" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        for id in ["first", "second"] {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"session_id\":\"e2e\",\"call_id\":\"$id\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status --short\"},\"exit_code\":0}")
+                assert fractalpus_hooks.run_cli_args(["post-tool-use"]) == 0
+            }
+        }
+        let entries = std.sys.Fs.list("/repo/.ops/smartscripts")?
+        assert entries.len() == 1
+        let name = entries[0].name.clone()
+        let raw = std.sys.Fs.read_text("/repo/.ops/smartscripts/$name")?
+        let manifest = smartscripts.parse_manifest_json(raw)?
+        let inputs = smartscripts.parse_input_pairs([], manifest.input_schema)?
+        let state = smartscripts.MemProcessState.new().into_shared()
+        let check = state.share()
+        defer std.sync.Shared.release_mutex<smartscripts.MemProcessState>(move check)
+        let result = provide {
+            smartscripts.SmartProcess.MemShared(move state),
+            smartscripts.SmartFs.Mem,
+            smartscripts.SmartLedger.Mem,
+        } {
+            smartscripts.execute_manifest(manifest, inputs, false)?
+        }
+        assert result.exit_code == 0 && result.steps_executed == 1
+        let exact = std.sync.Shared.with_mutex<smartscripts.MemProcessState, bool>(check, { mut st: smartscripts.MemProcessState =>
+            st.calls.len() == 1 && st.calls[0] == "git status --short"
+                && st.arguments[0].len() == 2
+                && st.arguments[0][0] == "status" && st.arguments[0][1] == "--short"
+        })
+        assert exact
+    }
+}

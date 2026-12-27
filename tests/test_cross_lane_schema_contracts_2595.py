@@ -1,5 +1,6 @@
 """Issue 2595 — independent declarations and real filesystem/ledger behavior."""
 
+import argparse
 import hashlib
 import json
 import subprocess
@@ -11,6 +12,7 @@ from threading import Barrier
 
 import pytest
 
+from fractalpus.bus import get_bus_command_registry
 from fractalpus.contracts import (
     ContractMismatch,
     freeze_contract,
@@ -18,6 +20,21 @@ from fractalpus.contracts import (
     validate_contract,
 )
 from fractalpus.effective_work import evaluate_decision_effect_gates
+
+
+def test_bus_contract_pin(capsys):
+    parser = argparse.ArgumentParser()
+    get_bus_command_registry()["contract"].register(parser.add_subparsers())
+    argv = ["contract", "reply", "--producer", "api", "--schema"]
+    args = parser.parse_args([*argv, '{"type":"object"}'])
+    assert args.func(args) == 0
+    assert capsys.readouterr().out.strip() == freeze_contract(
+        "reply", "api", "json", {"type": "object"}
+    )
+    invalid = parser.parse_args([*argv, "{}"])
+    with pytest.raises(SystemExit) as exc:
+        invalid.func(invalid)
+    assert exc.value.code == 2
 
 
 @dataclass

@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 from fractalpus import proof_verifier
 from fractalpus.library_compressor import primitive_from_dict
+from fractalpus.merkle_provenance.ledger import record_provenance_decision
 from fractalpus.proof_carrying_capsules import (
     CapsuleKeyring,
     CapsuleTrustPolicy,
@@ -28,6 +29,7 @@ from fractalpus.proof_carrying_capsules import (
     verify_and_import_capsule,
 )
 
+WEB_ASSET_VERIFY_EVENT = "web_asset_contract.verify_web_asset_contract"
 WEB_ASSET_CONTRACT_CAPSULE_NAME = "web_asset_contract"
 
 DEFAULT_EXPECTED_MIME_TYPES: dict[str, tuple[str, ...]] = {
@@ -228,6 +230,21 @@ def check_static_route_allowlist(
     return True, "ok"
 
 
+def _record_asset_report(report: WebAssetContractReport, consumer: str) -> None:
+    # A page without local assets supplies no evidence of a successful check.
+    verdict = "accepted" if report.ok else "rejected"
+    record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=WEB_ASSET_VERIFY_EVENT,
+        consumer=consumer,
+        before="unchecked",
+        after=verdict if report.checked_count or report.findings else None,
+        checked_count=report.checked_count,
+        finding_count=len(report.findings),
+    )
+
+
 def verify_web_asset_contract(
     *,
     html_sources: Sequence[str] = (),
@@ -237,6 +254,25 @@ def verify_web_asset_contract(
     served_responses: Mapping[str, tuple[int, str]] | None = None,
 ) -> WebAssetContractReport:
     """Verify extracted web assets against allowlist, static root, HTTP status, and MIME contracts."""
+    report = _check_assets(
+        html_sources=html_sources,
+        html_paths=html_paths,
+        allowed_routes=allowed_routes,
+        static_root=static_root,
+        served_responses=served_responses,
+    )
+    _record_asset_report(report, "verify_web_asset_contract")
+    return report
+
+
+def _check_assets(
+    *,
+    html_sources: Sequence[str],
+    html_paths: Sequence[Path | str] = (),
+    allowed_routes: Sequence[str],
+    static_root: Path | str | None = None,
+    served_responses: Mapping[str, tuple[int, str]] | None,
+) -> WebAssetContractReport:
     sources: list[str] = list(html_sources)
     for path_item in html_paths:
         sources.append(Path(path_item).read_text(encoding="utf-8"))
@@ -365,13 +401,13 @@ def probe_localhost_assets(
         except Exception:
             served_responses[asset_path] = (0, "")
 
-    report = verify_web_asset_contract(
+    report = _check_assets(
         html_sources=html_sources,
         allowed_routes=allowed_routes,
         served_responses=served_responses,
     )
     if entry_errors:
-        return WebAssetContractReport(
+        report = WebAssetContractReport(
             ok=False,
             checked_count=report.checked_count,
             missing_assets=report.missing_assets,
@@ -381,6 +417,7 @@ def probe_localhost_assets(
             findings=entry_findings + report.findings,
             extracted_assets=report.extracted_assets,
         )
+    _record_asset_report(report, "probe_localhost_assets")
     return report
 
 

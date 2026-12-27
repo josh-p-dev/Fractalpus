@@ -18,6 +18,11 @@ from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Literal, NoReturn, Union, get_args, get_origin, get_type_hints
 
+from fractalpus.merkle_provenance.ledger import record_provenance_decision
+from fractalpus.octopus_ledger import resolve_ledger_path
+
+SCHEMA_PREFLIGHT_EVENT = "schema_contracts.preflight"
+
 Kind = Literal["json", "abi", "dataclass"]
 
 
@@ -114,28 +119,46 @@ def _block(
     from fractalpus.smartscripts import recorder
 
     ledger = root / ".ops/capability_ledger.jsonl"
-    failures = recorder.get_deferred_write_failures()
-    event = recorder.emit_capability_ledger_event(
-        ledger,
-        capability_id="schema_contracts",
-        kind="contract",
-        state="effective",
-        detail={
-            "contract": name,
-            "producer_lane": producer,
-            "reason": reason,
-            "expected_sha256": expected,
-            "actual_sha256": actual,
-            "decision_effect": {
-                "schema_version": "DecisionEffectV1",
-                "consumer_id": lane,
-                "activation_mechanism": "schema_contracts.preflight",
-                "default_on": True,
-                "behavioral_delta": {"before": "pending", "after": "blocked"},
-            },
-        },
+    detail = {
+        "contract": name,
+        "producer_lane": producer,
+        "reason": reason,
+        "expected_sha256": expected,
+        "actual_sha256": actual,
+    }
+    # The consumer's runtime and the publisher's audit log may be distinct.
+    # When co-located the paired decision itself is the rejection receipt.
+    shared = resolve_ledger_path().resolve() == ledger.resolve()
+    event = record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=SCHEMA_PREFLIGHT_EVENT,
+        consumer=lane,
+        before="pending",
+        after="blocked",
+        **detail,
     )
-    if failures != recorder.get_deferred_write_failures():
+    if not shared:
+        failures = recorder.get_deferred_write_failures()
+        event = recorder.emit_capability_ledger_event(
+            ledger,
+            capability_id="schema_contracts",
+            kind="contract",
+            state="effective",
+            detail={
+                **detail,
+                "decision_effect": {
+                    "schema_version": "DecisionEffectV1",
+                    "consumer_id": lane,
+                    "activation_mechanism": SCHEMA_PREFLIGHT_EVENT,
+                    "default_on": True,
+                    "behavioral_delta": {"before": "pending", "after": "blocked"},
+                },
+            },
+        )
+        if failures != recorder.get_deferred_write_failures():
+            raise OSError(f"Failed to persist rejection to {ledger}")
+    if event is None:
         raise OSError(f"Failed to persist rejection to {ledger}")
     raise ContractMismatch(f"{name}: {reason}", event)
 
@@ -207,4 +230,15 @@ def validate_contract(
             expected_sha256,
             local,
         )
+    record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=SCHEMA_PREFLIGHT_EVENT,
+        consumer=consumer,
+        before="pending",
+        after="accepted",
+        contract=name,
+        expected_sha256=expected_sha256,
+        actual_sha256=local,
+    )
     return local

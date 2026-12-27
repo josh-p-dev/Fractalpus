@@ -560,9 +560,9 @@ priv fn ge_short_flag_takes_next(tok: str, value_flags: str) -> bool {
     }
 }
 
-priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
+priv fn ge_skip_leading_env_and_call_op_from(tokens: Vec<str>, start_idx: u64) -> u64 {
     let n = tokens.len()
-    let i: u64 = 0
+    let i: u64 = start_idx
     while i < n {
         let t = ge_trim(tokens[i])
         if t == "&" || t == "." {
@@ -673,6 +673,66 @@ priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
     i
 }
 
+priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
+    ge_skip_leading_env_and_call_op_from(tokens, 0)
+}
+
+priv fn ge_strip_trailing_group_closers(tok: str) -> str {
+    let end: u64 = loop (k: u64 = tok.len()) {
+        if k == 0 { break 0 }
+        let b = tok.byte(k - 1)
+        if b == 41 || b == 125 {
+            continue(k - 1)
+        }
+        break k
+    }
+    if end < tok.len() { ge_slice(tok, 0, end) } else { tok }
+}
+
+priv fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
+    let n = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[i])))
+        if t_lo == "if" || t_lo == "elif" || t_lo == "elseif" || t_lo == "while" || t_lo == "until" {
+            i += 1
+            // Also skip a PowerShell parenthesized condition `if ($a -eq 1) { ... }` if present.
+            if i < n {
+                let nxt = ge_trim(strip_shell_quotes(tokens[i]))
+                if nxt.starts_with("(") {
+                    let depth: u64 = 0
+                    while i < n {
+                        let pt = ge_trim(strip_shell_quotes(tokens[i]))
+                        loop (k: u64 = 0) {
+                            if k >= pt.len() { break }
+                            let b = pt.byte(k)
+                            if b == 40 { depth += 1 }
+                            else if b == 41 && depth > 0 { depth -= 1 }
+                            continue(k + 1)
+                        }
+                        i += 1
+                        if depth == 0 { break }
+                    }
+                }
+            }
+            continue
+        }
+        if t_lo == "then" || t_lo == "else" || t_lo == "do"
+            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
+        {
+            i += 1
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn ge_find_cmd_start(tokens: Vec<str>) -> (u64, u64) {
+    let cf_end = ge_skip_control_flow_prefix(tokens)
+    let cmd_start = ge_skip_leading_env_and_call_op_from(tokens, cf_end)
+    (cf_end, cmd_start)
+}
 // Quote-aware segment splitter that splits on `;`, `&&`, `||`, `|`, `\n`, `\r\n`
 // while preserving parens/braces inside segments (does NOT split on `(`/`)`/`{`/`}`).
 priv fn ge_split_cmd_segments(command: str) -> Vec<str> {
@@ -2279,15 +2339,15 @@ priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, 
     let cwd_key = ss_canon_key(cwd)
     let base_key = ss_canon_key(base_root)
     let prim_key = if primary_root.is_empty() { "" } else { ss_canon_key(primary_root) }
-    let ancestors: Vec<str> = []
+    let roots: Vec<str> = []
     if !prim_key.is_empty() && prim_key != cwd_key {
-        ancestors.push(primary_root)
+        roots.push(primary_root)
     }
     if base_key != cwd_key && base_key != prim_key {
-        ancestors.push(base_root.clone())
+        roots.push(base_root.clone())
     }
     let repo_conflict = false
-    for anc in ancestors {
+    for anc in roots {
         let anc_pol = ge_eval_pr_gate_policy_cfg(ge_load_fractalpus_cfg(anc))
         // Monotonic floor: a linked worktree may strengthen policy, never weaken or disable
         // mandatory primary/base verification policies or spoof github.repo.
@@ -2301,6 +2361,19 @@ priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, 
                 merged.configured_repo = anc_pol.configured_repo
             } else if merged.configured_repo != anc_pol.configured_repo {
                 repo_conflict = true
+            }
+        }
+    }
+    // Symmetric monotonic floor on target worktree itself: primary local `.ops/fractalpus.json`
+    // MUST NOT weaken mandatory policies configured inside the linked worktree's own config.
+    if !roots.is_empty() {
+        let cwd_cfg = ge_load_fractalpus_cfg(cwd)
+        if !cwd_cfg.layers.is_empty() {
+            let cwd_pol = ge_eval_pr_gate_policy_cfg(cwd_cfg)
+            if cwd_pol.enabled {
+                merged.enabled = true
+                merged.require_create_receipt = merged.require_create_receipt || cwd_pol.require_create_receipt
+                merged.require_merge_receipt = merged.require_merge_receipt || cwd_pol.require_merge_receipt
             }
         }
     }
@@ -2481,6 +2554,7 @@ priv fn ge_extract_pr_create_target(
             || tok == "-p" || tok == "--project" || tok == "--recover"
             || tok == "-r" || tok == "--reviewer" || tok == "-T" || tok == "--template"
             || tok == "-t" || tok == "--title"
+            || ge_short_flag_takes_next(tok, "abBFlmprtT")
         {
             continue(i + 2)
         }
@@ -2541,6 +2615,7 @@ priv fn ge_extract_pr_merge_target(
             if tok == "-t" || tok == "--subject"
                 || tok == "-b" || tok == "--body" || tok == "-F" || tok == "--body-file"
                 || tok == "--author-email"
+                || ge_short_flag_takes_next(tok, "bFt")
             {
                 continue(i + 2)
             }
@@ -3221,33 +3296,38 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
                 continue(i + 1)
             }
             if raw == "-" {
-                if has_target { return .Unresolved }
+                if has_target || is_ps_cmdlet { return .Unresolved }
                 target = "-"
                 has_target = true
                 continue(i + 1)
             }
-            if !is_ps_cmdlet && (lo == "/d" || lo == "-l" || lo == "-p" || lo == "-e" || lo == "-@") {
-                continue(i + 1)
+            // Reject ambiguous shell-specific cd flags (`/d`, `-L`, `-P`, `-e`, `-@`, or
+            // PowerShell `-Path`/`-LiteralPath` on `cd`/`chdir`/`pushd`): they fail in one
+            // shell and leave execution in the original directory.
+            if lo == "/d" {
+                return .Unresolved
             }
-            if lo == "-path" || lo == "-literalpath" {
-                if has_target || i + 1 >= tokens.len() { return .Unresolved }
-                target = ge_trim(strip_shell_quotes(tokens[i + 1]))
-                has_target = true
-                continue(i + 2)
-            }
-            // PowerShell accepts `:` (`-Path:../wt1`, `-LiteralPath:../wt1`) and rejects `=`
-            // with NamedParameterNotFound while staying in the original directory.
-            if lo.starts_with("-path:") {
-                if has_target { return .Unresolved }
-                target = ge_trim(strip_shell_quotes(ge_slice(raw, 6, raw.len())))
-                has_target = true
-                continue(i + 1)
-            }
-            if lo.starts_with("-literalpath:") {
-                if has_target { return .Unresolved }
-                target = ge_trim(strip_shell_quotes(ge_slice(raw, 13, raw.len())))
-                has_target = true
-                continue(i + 1)
+            if is_ps_cmdlet {
+                if lo == "-path" || lo == "-literalpath" {
+                    if has_target || i + 1 >= tokens.len() { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(tokens[i + 1]))
+                    has_target = true
+                    continue(i + 2)
+                }
+                // PowerShell accepts `:` (`-Path:../wt1`, `-LiteralPath:../wt1`) and rejects `=`
+                // with NamedParameterNotFound while staying in the original directory.
+                if lo.starts_with("-path:") {
+                    if has_target { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(ge_slice(raw, 6, raw.len())))
+                    has_target = true
+                    continue(i + 1)
+                }
+                if lo.starts_with("-literalpath:") {
+                    if has_target { return .Unresolved }
+                    target = ge_trim(strip_shell_quotes(ge_slice(raw, 13, raw.len())))
+                    has_target = true
+                    continue(i + 1)
+                }
             }
             if raw.starts_with("-") || raw.starts_with("+") {
                 return .Unresolved
@@ -3416,21 +3496,9 @@ priv fn ge_is_safe_readonly_git_subcmd(sub: str) -> bool {
 
 // Fail closed when a preceding command in the same shell invocation can mutate git HEAD
 // (e.g. `git switch`, `git checkout`, `git commit`, `git reset`, `git rebase`, `git cherry-pick`,
-// `git update-ref`, `git symbolic-ref`, unknown git aliases, or `gh pr checkout`).
+// `git update-ref`, `git symbolic-ref`, unknown git aliases, `gh pr checkout`/`co`, `gh repo sync`).
 priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
-    let start = ge_skip_leading_env_and_call_op(tokens)
-    loop {
-        if start >= tokens.len() { return false }
-        let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[start])))
-        if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
-            || t_lo == "then" || t_lo == "else" || t_lo == "do"
-            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
-        {
-            start += 1
-            continue
-        }
-        break
-    }
+    let (_, start) = ge_find_cmd_start(tokens)
     if start >= tokens.len() {
         return false
     }
@@ -3456,14 +3524,14 @@ priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
         if sub_idx >= tokens.len() {
             return false
         }
-        let sub = ascii_lower(ge_trim(strip_shell_quotes(tokens[sub_idx])))
+        let sub = ascii_lower(ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[sub_idx]))))
         if sub == "branch" {
             return !ge_is_readonly_git_branch(tokens, sub_idx)
         }
         if sub == "fetch" {
             return loop (fi: u64 = sub_idx + 1) {
                 if fi >= tokens.len() { break false }
-                let ft = ge_trim(strip_shell_quotes(tokens[fi]))
+                let ft = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[fi])))
                 if ft == "-u" || ascii_lower(ft) == "--update-head-ok" {
                     break true
                 }
@@ -3474,27 +3542,41 @@ priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
     }
     if base == "gh" {
         let gi: u64 = start + 1
+        let grp = ""
         loop {
             if gi >= tokens.len() { return false }
-            let tok = ge_trim(strip_shell_quotes(tokens[gi]))
+            let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[gi])))
             if tok == "--" { return false }
+            if ge_parse_repo_flag_value(tok, tokens, gi, "") is .Some((_, next_i)) {
+                gi = next_i
+                continue
+            }
             if tok.starts_with("-") {
                 gi += 1
                 continue
             }
-            if ascii_lower(tok) != "pr" { return false }
+            grp = ascii_lower(tok)
+            if grp != "pr" && grp != "repo" { return false }
             gi += 1
             break
         }
         loop {
             if gi >= tokens.len() { return false }
-            let tok = ge_trim(strip_shell_quotes(tokens[gi]))
+            let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[gi])))
             if tok == "--" { return false }
+            if ge_parse_repo_flag_value(tok, tokens, gi, "") is .Some((_, next_i)) {
+                gi = next_i
+                continue
+            }
             if tok.starts_with("-") {
                 gi += 1
                 continue
             }
-            return ascii_lower(tok) == "checkout"
+            let sub = ascii_lower(tok)
+            if grp == "pr" {
+                return sub == "checkout" || sub == "co" || sub == "update-branch"
+            }
+            return sub == "sync" || sub == "set-default"
         }
     }
     false
@@ -3567,9 +3649,9 @@ priv fn ge_apply_env_kv(move state: GeEnvState, key: str, val: str, conditional:
     state
 }
 
-priv fn ge_extract_prefix_env_state(tokens: Vec<str>, cmd_start: u64) -> GeEnvState {
+priv fn ge_extract_prefix_env_state_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> GeEnvState {
     let state = ge_empty_env_state()
-    let i: u64 = 0
+    let i: u64 = from_idx
     while i < cmd_start && i < tokens.len() {
         let tok = ge_trim(tokens[i])
         if ge_split_env_kv(tok) is .Some((k, v)) {
@@ -3695,13 +3777,36 @@ priv fn ge_env_var_name_from_ps_target(raw: str) -> str {
     ""
 }
 
+priv fn ge_seg_dominates_target(segs: Vec<GeCmdSeg>, idx: u64, stop_idx: u64, compound_depth: u64) -> bool {
+    if idx >= segs.len() || compound_depth > 0 {
+        return false
+    }
+    let seg = segs[idx]
+    if seg.in_group || seg.prev_op == .Or || seg.prev_op == .Pipe || seg.prev_op == .Bg
+        || seg.next_op == .Pipe || seg.next_op == .Bg
+    {
+        return false
+    }
+    if seg.prev_op == .Start || seg.prev_op == .Seq {
+        return true
+    }
+    // For `&&`-guarded segments (`prev_op == .And`), this segment dominates `stop_idx`
+    // ONLY if every subsequent segment up to `stop_idx` stays in the same unbroken `&&` chain.
+    loop (k: u64 = idx + 1) {
+        if k > stop_idx || k >= segs.len() { break true }
+        if segs[k].prev_op != .And || segs[k].in_group {
+            break false
+        }
+        continue(k + 1)
+    }
+}
+
 priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
     let state = ge_empty_env_state()
+    let compound_depth: u64 = 0
     loop (i: u64 = 0) {
         if i >= stop_idx || i >= segs.len() { break }
         let seg = segs[i]
-        let conditional = seg.in_group || seg.prev_op == .Or || seg.prev_op == .Pipe || seg.prev_op == .Bg
-            || seg.next_op == .Pipe || seg.next_op == .Bg
         let tk = ge_tokenize_pr_segment(seg.text)
         if !tk.ok || tk.tokens.is_empty() {
             let raw_lo = ascii_lower(seg.text)
@@ -3714,21 +3819,20 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
             continue(i + 1)
         }
         let tokens = tk.tokens
+        let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[0])))
+        if first_lo == "if" || first_lo == "for" || first_lo == "while"
+            || first_lo == "until" || first_lo == "case" || first_lo == "select"
+        {
+            compound_depth += 1
+        } else if (first_lo == "fi" || first_lo == "done" || first_lo == "esac") && compound_depth > 0 {
+            compound_depth -= 1
+        }
+        let conditional = !ge_seg_dominates_target(segs, i, stop_idx, compound_depth)
         // Skip leading control-flow prefixes first so PowerShell `$env:GH_REPO = "val"`
         // is not mis-skipped by `ge_skip_leading_env_and_call_op` (which treats `$env:...` as an env tok).
-        let cf_start: u64 = 0
-        loop {
-            if cf_start >= tokens.len() { break }
-            let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[cf_start])))
-            if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
-                || t_lo == "then" || t_lo == "else" || t_lo == "do"
-                || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
-            {
-                conditional = true
-                cf_start += 1
-                continue
-            }
-            break
+        let cf_start = ge_skip_control_flow_prefix(tokens)
+        if cf_start > 0 {
+            conditional = true
         }
         if cf_start >= tokens.len() {
             continue(i + 1)
@@ -4029,8 +4133,8 @@ priv fn ge_resolve_pr_guard_root(
     .None
 }
 
-priv fn ge_has_wrapper_dir_override(tokens: Vec<str>, cmd_start: u64) -> bool {
-    let i: u64 = 0
+priv fn ge_has_wrapper_dir_override_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> bool {
+    let i: u64 = from_idx
     while i < cmd_start && i < tokens.len() {
         let base = cmd_basename(tokens[i])
         if base == "env" {
@@ -4131,7 +4235,7 @@ priv fn ge_has_wrapper_dir_override(tokens: Vec<str>, cmd_start: u64) -> bool {
 }
 
 priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrInvocation> {
-    let start = ge_skip_leading_env_and_call_op(tokens)
+    let (cf_end, start) = ge_find_cmd_start(tokens)
     if start >= tokens.len() {
         return .None
     }
@@ -4146,9 +4250,9 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
     if cmd_basename(first_tok) != "gh" {
         return .None
     }
-    let prefix_env = ge_extract_prefix_env_state(tokens, start)
+    let prefix_env = ge_extract_prefix_env_state_range(tokens, cf_end, start)
     let prefix_repo = ""
-    let prefix_invalid: Option<str> = if ge_has_wrapper_dir_override(tokens, start) {
+    let prefix_invalid: Option<str> = if ge_has_wrapper_dir_override_range(tokens, cf_end, start) {
         .Some("invocation-local directory override before gh")
     } else if prefix_env.gh_host_invalid {
         .Some("unsupported GH_HOST environment override")
@@ -4159,7 +4263,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
     // Skip any flags before `pr`.
     loop {
         if ti >= tokens.len() { return .None }
-        let tok = ge_trim(strip_shell_quotes(tokens[ti]))
+        let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[ti])))
         if tok == "--" { return .None }
         if ge_parse_repo_flag_value(tok, tokens, ti, "") is .Some((raw_val, next_i)) {
             if raw_val.is_empty() || raw_val.starts_with("-") || !prefix_repo.is_empty() {
@@ -4185,7 +4289,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
     // Skip any flags between `pr` and `create`/`merge` (including `-R`/`--repo`).
     loop {
         if ti >= tokens.len() { return .None }
-        let tok = ge_trim(strip_shell_quotes(tokens[ti]))
+        let tok = ge_strip_trailing_group_closers(ge_trim(strip_shell_quotes(tokens[ti])))
         if tok == "--" { return .None }
         if ge_parse_repo_flag_value(tok, tokens, ti, "") is .Some((raw_val, next_i)) {
             if raw_val.is_empty() || raw_val.starts_with("-") || !prefix_repo.is_empty() {
@@ -4381,8 +4485,20 @@ priv fn ge_eval_pr_invocation(
             if ge_validate_merge_receipt(rec, cwd, eff_target) is .Some(why) {
                 return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
             }
-            // A valid legacy receipt can stand alone, but cannot override failed CI.
-            ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, "", false, true)
+            // A valid legacy receipt can stand alone when merge receipts are optional, but cannot override failed CI.
+            let ci_legacy = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, "", false, true)
+            if !ci_legacy.allow {
+                return ci_legacy
+            }
+            // Under mandatory merge verification, BOTH receipt paths require exact 40-char
+            // `--match-head-commit <HEAD>` so stale local receipts cannot merge an advanced remote PR head.
+            if require_merge_receipt && (eff_target.match_head_commit.len() != 40 || eff_target.match_head_commit != head_sha) {
+                return deny_decision(
+                    "pr_verify_gate_merge",
+                    "[PR-VERIFY-GATE] Mandatory merge verification requires exact 40-char --match-head-commit matching verified HEAD '$head_sha'.",
+                )
+            }
+            allow_decision()
         }
     }
 }

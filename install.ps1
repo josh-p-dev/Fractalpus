@@ -1318,13 +1318,19 @@ function New-RollbackSnapshot {
     $hasPrevAlias = $prevAliasIsSymlink -or (Test-Path -LiteralPath $AliasBinary -PathType Leaf)
     $hasPrevPlugin = $IncludePlugin -and (Test-Path -LiteralPath $TargetPluginDir -PathType Container)
 
+    $prevBinSha256 = $null
+    $prevAliasSha256 = $null
     try {
         [void](New-Item -ItemType Directory -Path $tmpPrev -Force)
         if ($hasPrevBin -and (-not $prevBinIsSymlink)) {
-            Copy-Item -LiteralPath $LiveBinary -Destination (Join-Path $tmpPrev 'fractalpus-native.exe') -Force
+            $tmpSnapBin = Join-Path $tmpPrev 'fractalpus-native.exe'
+            Copy-Item -LiteralPath $LiveBinary -Destination $tmpSnapBin -Force
+            $prevBinSha256 = (Get-FileHash -LiteralPath $tmpSnapBin -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         }
         if ($hasPrevAlias -and (-not $prevAliasIsSymlink)) {
-            Copy-Item -LiteralPath $AliasBinary -Destination (Join-Path $tmpPrev 'fractalpus.exe') -Force
+            $tmpSnapAlias = Join-Path $tmpPrev 'fractalpus.exe'
+            Copy-Item -LiteralPath $AliasBinary -Destination $tmpSnapAlias -Force
+            $prevAliasSha256 = (Get-FileHash -LiteralPath $tmpSnapAlias -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         }
         if ($hasPrevPlugin) {
             Copy-Item -LiteralPath $TargetPluginDir -Destination (Join-Path $tmpPrev 'plugin') -Recurse -Force
@@ -1336,9 +1342,11 @@ function New-RollbackSnapshot {
             has_plugin = $hasPrevPlugin
             binary_is_symlink = $prevBinIsSymlink
             binary_symlink_target = $prevBinTarget
+            binary_sha256 = $prevBinSha256
             binary_referent_sha256 = $prevBinReferentSha
             alias_is_symlink = $prevAliasIsSymlink
             alias_symlink_target = $prevAliasTarget
+            alias_sha256 = $prevAliasSha256
             alias_referent_sha256 = $prevAliasReferentSha
             install_dir = (Split-Path -Path $LiveBinary -Parent)
             native_binary = $LiveBinary
@@ -1368,9 +1376,11 @@ function New-RollbackSnapshot {
             HasPrevPlugin         = $hasPrevPlugin
             PrevBinaryIsSymlink   = $prevBinIsSymlink
             PrevBinaryTarget      = $prevBinTarget
+            PrevBinarySha256      = $prevBinSha256
             PrevBinaryReferentSha = $prevBinReferentSha
             PrevAliasIsSymlink    = $prevAliasIsSymlink
             PrevAliasTarget       = $prevAliasTarget
+            PrevAliasSha256       = $prevAliasSha256
             PrevAliasReferentSha  = $prevAliasReferentSha
         }
     } finally {
@@ -1442,26 +1452,31 @@ function Restore-FromSnapshot {
                 } else {
                     $tmpRestore = $LiveBinary + '.restore.' + [guid]::NewGuid().ToString('N')
                     try {
-                        $expectedHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                        Copy-Item -LiteralPath $snapBin -Destination $tmpRestore -Force -ErrorAction Stop
-                        if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
-                            $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-                            try {
-                                [System.IO.File]::Replace($tmpRestore, $LiveBinary, $failedPath, $true)
-                                try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
-                            } catch {
-                                Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force -ErrorAction Stop
+                        $snapHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        $recordedBinSha = if ($Snapshot.ContainsKey('PrevBinarySha256')) { [string]$Snapshot['PrevBinarySha256'] } else { '' }
+                        if (-not [string]::IsNullOrWhiteSpace($recordedBinSha) -and (-not [string]::Equals($snapHash, $recordedBinSha, [System.StringComparison]::OrdinalIgnoreCase))) {
+                            $rollbackErrors.Add("Snapshot binary SHA-256 changed since capture: expected $recordedBinSha, got $snapHash.")
+                        } else {
+                            Copy-Item -LiteralPath $snapBin -Destination $tmpRestore -Force -ErrorAction Stop
+                            if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
+                                $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                                try {
+                                    [System.IO.File]::Replace($tmpRestore, $LiveBinary, $failedPath, $true)
+                                    try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
+                                } catch {
+                                    Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force -ErrorAction Stop
+                                    Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force -ErrorAction Stop
+                                    try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
+                                }
+                            } else {
                                 Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force -ErrorAction Stop
-                                try { Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue } catch { }
                             }
-                        } else {
-                            Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force -ErrorAction Stop
-                        }
-                        $actualHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                        if (-not [string]::Equals($actualHash, $expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $rollbackErrors.Add("Restored binary SHA-256 mismatch: expected $expectedHash, got $actualHash.")
-                        } else {
-                            $nativeRestoredVerified = $true
+                            $actualHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                            if (-not [string]::Equals($actualHash, $snapHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $rollbackErrors.Add("Restored binary SHA-256 mismatch: expected $snapHash, got $actualHash.")
+                            } else {
+                                $nativeRestoredVerified = $true
+                            }
                         }
                     } catch {
                         $rollbackErrors.Add("Failed to restore live binary '$LiveBinary': $($_.Exception.Message)")
@@ -1488,21 +1503,39 @@ function Restore-FromSnapshot {
         if ($Snapshot.HasPrevAlias) {
             if ($Snapshot.PrevAliasIsSymlink) {
                 $aliasDependsOnNative = Test-AliasTargetDependsOnNative -AliasPath $AliasBinary -AliasTarget $Snapshot.PrevAliasTarget -LiveBinary $LiveBinary
+                $recordedAliasRefSha = if ($Snapshot.ContainsKey('PrevAliasReferentSha')) { [string]$Snapshot['PrevAliasReferentSha'] } else { '' }
+                $prePublishMismatch = $false
                 if ($aliasDependsOnNative -and (-not $nativeRestoredVerified)) {
                     $rollbackErrors.Add("Refusing to restore dependent alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)' because native binary restoration was not verified.")
-                } else {
+                    $prePublishMismatch = $true
+                } elseif ($aliasDependsOnNative -and (-not [string]::IsNullOrWhiteSpace($recordedAliasRefSha))) {
+                    try {
+                        $liveNowSha = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        if (-not [string]::Equals($liveNowSha, $recordedAliasRefSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $rollbackErrors.Add("Refusing to publish alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)' because native referent SHA-256 does not match original ($recordedAliasRefSha).")
+                            $prePublishMismatch = $true
+                        }
+                    } catch {
+                        $rollbackErrors.Add("Refusing to publish alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)': unable to verify native referent SHA-256.")
+                        $prePublishMismatch = $true
+                    }
+                }
+                if (-not $prePublishMismatch) {
                     try {
                         [void](New-Item -ItemType SymbolicLink -Path $AliasBinary -Target $Snapshot.PrevAliasTarget -Force)
                         $restoredAliasTarget = Get-SymlinkTargetOrNull -Path $AliasBinary
                         if (-not [string]::Equals($restoredAliasTarget, $Snapshot.PrevAliasTarget, [System.StringComparison]::Ordinal)) {
+                            try { Remove-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue } catch { }
                             $rollbackErrors.Add("Restored alias symlink target mismatch for '$AliasBinary'.")
-                        } elseif (-not [string]::IsNullOrWhiteSpace($Snapshot.PrevAliasReferentSha)) {
+                        } elseif (-not [string]::IsNullOrWhiteSpace($recordedAliasRefSha)) {
                             $actualAliasRefSha = (Get-FileHash -LiteralPath $AliasBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                            if (-not [string]::Equals($actualAliasRefSha, $Snapshot.PrevAliasReferentSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                $rollbackErrors.Add("Restored alias symlink referent SHA-256 mismatch for '$AliasBinary'.")
+                            if (-not [string]::Equals($actualAliasRefSha, $recordedAliasRefSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                try { Remove-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue } catch { }
+                                $rollbackErrors.Add("Restored alias symlink referent SHA-256 mismatch for '$AliasBinary'; removed failed alias.")
                             }
                         }
                     } catch {
+                        try { Remove-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue } catch { }
                         $rollbackErrors.Add("Failed to restore alias symlink '$AliasBinary' -> '$($Snapshot.PrevAliasTarget)': $($_.Exception.Message)")
                     }
                 }
@@ -1512,24 +1545,35 @@ function Restore-FromSnapshot {
                     $rollbackErrors.Add("Snapshot alias missing at '$snapAlias'.")
                 } else {
                     try {
-                        $restoredAsAlias = $false
-                        if ($nativeRestoredVerified -and $Snapshot.HasPrevBinary -and (-not $Snapshot.PrevBinaryIsSymlink) -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
-                            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
-                            if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
-                                $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
-                                $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
-                                $liveHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256).Hash
-                                if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($liveHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                    $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
-                                    $restoredAsAlias = $true
+                        $snapAliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                        $recordedAliasSha = if ($Snapshot.ContainsKey('PrevAliasSha256')) { [string]$Snapshot['PrevAliasSha256'] } else { '' }
+                        if (-not [string]::IsNullOrWhiteSpace($recordedAliasSha) -and (-not [string]::Equals($snapAliasHash, $recordedAliasSha, [System.StringComparison]::OrdinalIgnoreCase))) {
+                            $rollbackErrors.Add("Snapshot alias SHA-256 changed since capture: expected $recordedAliasSha, got $snapAliasHash.")
+                        } else {
+                            $restoredAsAlias = $false
+                            if ($nativeRestoredVerified -and $Snapshot.HasPrevBinary -and (-not $Snapshot.PrevBinaryIsSymlink) -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
+                                $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
+                                if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
+                                    $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256 -ErrorAction Stop).Hash
+                                    $liveHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256 -ErrorAction Stop).Hash
+                                    if ([string]::Equals($binHash, $snapAliasHash, [System.StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($liveHash, $snapAliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                        $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
+                                        $restoredAsAlias = $true
+                                    }
                                 }
                             }
-                        }
-                        if (-not $restoredAsAlias) {
-                            Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
-                        }
-                        if (-not (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
-                            $rollbackErrors.Add("Restored alias missing at '$AliasBinary'.")
+                            if (-not $restoredAsAlias) {
+                                Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force -ErrorAction Stop
+                            }
+                            if (-not (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
+                                $rollbackErrors.Add("Restored alias missing at '$AliasBinary'.")
+                            } else {
+                                $restoredAliasSha = (Get-FileHash -LiteralPath $AliasBinary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                                if (-not [string]::Equals($restoredAliasSha, $snapAliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    try { Remove-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue } catch { }
+                                    $rollbackErrors.Add("Restored alias SHA-256 mismatch for '$AliasBinary'; removed failed alias.")
+                                }
+                            }
                         }
                     } catch {
                         $rollbackErrors.Add("Failed to restore alias '$AliasBinary': $($_.Exception.Message)")

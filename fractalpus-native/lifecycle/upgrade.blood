@@ -925,7 +925,13 @@ priv fn run_upgrade_activation_locked(
             prev_bin_referent_bytes = try {
                 .Some(std.sys.Fs.read(plan.live_bin)?)
             } catch {
-                std.sys.IoError { .. } => .None,
+                std.sys.IoError { kind, path: ep } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail .IoError { path: ep, msg: "failed to read existing live binary symlink referent ($kind)" }
+                    }
+                },
             }
         } else {
             if lst.mode != 0u16 {
@@ -955,7 +961,13 @@ priv fn run_upgrade_activation_locked(
             prev_alias_referent_bytes = try {
                 .Some(std.sys.Fs.read(plan.alias_bin)?)
             } catch {
-                std.sys.IoError { .. } => .None,
+                std.sys.IoError { kind, path: ep } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail .IoError { path: ep, msg: "failed to read existing alias symlink referent ($kind)" }
+                    }
+                },
             }
         } else {
             if ast.mode != 0u16 {
@@ -1068,71 +1080,102 @@ priv fn run_upgrade_activation_locked(
             }
         }
 
-        if had_prev {
-            if !prev_bin_symlink_target.is_empty() {
-                let tmp_bin_link = "${plan.live_bin}.rb.${plan.nonce}"
-                let _rm_l = best_effort_remove(tmp_bin_link)
-                try {
-                    std.sys.Fs.symlink(prev_bin_symlink_target, tmp_bin_link)?
-                    std.sys.Fs.rename(tmp_bin_link, plan.live_bin)?
-                } catch {
-                    std.sys.IoError { kind, path: ep } => {
-                        let _rm_l2 = best_effort_remove(tmp_bin_link)
-                        fail .RollbackFailed {
-                            msg: "post-swap verification failed and symlink restore of ${ep} -> ${prev_bin_symlink_target} failed ($kind)",
-                        }
-                    },
+        // Phase A1: Restore regular-file entries FIRST so symlink referents (including reverse
+        // native -> regular-alias dependencies) exist with verified bytes before any symlink dereference.
+        if had_prev && prev_bin_symlink_target.is_empty() {
+            write_atomic_from_file(prev_bin, plan.live_bin) catch {
+                e => fail .RollbackFailed {
+                    msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
+                },
+            }
+            apply_posix_mode(plan.live_bin, prev_mode) catch {
+                e => fail .RollbackFailed {
+                    msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+                },
+            }
+            let expected_bytes = try {
+                std.sys.Fs.read(prev_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
+                },
+            }
+            let actual_bytes = try {
+                std.sys.Fs.read(plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                },
+            }
+            if !bytes_equal_exact(expected_bytes, actual_bytes) {
+                fail .RollbackFailed {
+                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
                 }
-                if prev_bin_referent_bytes is .Some(exp_ref) {
-                    let act_ref = try {
-                        std.sys.Fs.read(plan.live_bin)?
-                    } catch {
-                        std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                            msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
-                        },
-                    }
-                    if !bytes_equal_exact(exp_ref, act_ref) {
-                        fail .RollbackFailed {
-                            msg: "restored symlink binary ${plan.live_bin} failed referent byte verification",
-                        }
-                    }
-                }
-            } else {
-                write_atomic_from_file(prev_bin, plan.live_bin) catch {
-                    e => fail .RollbackFailed {
-                        msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
-                    },
-                }
-                apply_posix_mode(plan.live_bin, prev_mode) catch {
-                    e => fail .RollbackFailed {
-                        msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
-                    },
-                }
-                // Verify restored live_bin bytes match prev_bin snapshot byte-for-byte.
-                let expected_bytes = try {
-                    std.sys.Fs.read(prev_bin)?
+            }
+        }
+        if !had_prev_alias || prev_alias_symlink_target.is_empty() {
+            restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, "", prev_alias_mode, plan.nonce)?
+            if had_prev_alias {
+                let expected_alias = try {
+                    std.sys.Fs.read(prev_alias_bin)?
                 } catch {
                     std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
+                        msg: "failed to read alias snapshot ${ep} for rollback verification ($kind)",
                     },
                 }
-                let actual_bytes = try {
-                    std.sys.Fs.read(plan.live_bin)?
+                let actual_alias = try {
+                    std.sys.Fs.read(plan.alias_bin)?
                 } catch {
                     std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                        msg: "failed to read restored alias ${ep} for rollback verification ($kind)",
                     },
                 }
-                if !bytes_equal_exact(expected_bytes, actual_bytes) {
+                if !bytes_equal_exact(expected_alias, actual_alias) {
                     fail .RollbackFailed {
-                        msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
+                        msg: "restored alias ${plan.alias_bin} failed byte-for-byte verification against ${prev_alias_bin}",
                     }
                 }
             }
         }
 
-        restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
-        if !prev_alias_symlink_target.is_empty() {
+        // Phase A2: Restore symlink entries now that regular-file dependencies are verified in place.
+        if had_prev && !prev_bin_symlink_target.is_empty() {
+            let tmp_bin_link = "${plan.live_bin}.rb.${plan.nonce}"
+            let _rm_l = best_effort_remove(tmp_bin_link)
+            try {
+                std.sys.Fs.symlink(prev_bin_symlink_target, tmp_bin_link)?
+                std.sys.Fs.rename(tmp_bin_link, plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let _rm_l2 = best_effort_remove(tmp_bin_link)
+                    fail .RollbackFailed {
+                        msg: "post-swap verification failed and symlink restore of ${ep} -> ${prev_bin_symlink_target} failed ($kind)",
+                    }
+                },
+            }
+        }
+        if had_prev_alias && !prev_alias_symlink_target.is_empty() {
+            restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
+        }
+
+        // Phase B: Verify restored symlink referent bytes after all dependencies are restored.
+        if had_prev && !prev_bin_symlink_target.is_empty() {
+            if prev_bin_referent_bytes is .Some(exp_ref) {
+                let act_ref = try {
+                    std.sys.Fs.read(plan.live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                        msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
+                    },
+                }
+                if !bytes_equal_exact(exp_ref, act_ref) {
+                    fail .RollbackFailed {
+                        msg: "restored symlink binary ${plan.live_bin} failed referent byte verification",
+                    }
+                }
+            }
+        }
+        if had_prev_alias && !prev_alias_symlink_target.is_empty() {
             if prev_alias_referent_bytes is .Some(exp_alias_ref) {
                 let act_alias_ref = try {
                     std.sys.Fs.read(plan.alias_bin)?

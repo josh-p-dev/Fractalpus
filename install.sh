@@ -1448,9 +1448,11 @@ snapshot_prev_known_good() {
     HAD_PREV_BIN=0
     HAD_PREV_BIN_TYPE="none"
     HAD_PREV_BIN_TARGET=""
+    HAD_PREV_BIN_SHA=""
     HAD_PREV_BIN_REFERENT_SHA=""
     HAD_PREV_ALIAS_TYPE="none"
     HAD_PREV_ALIAS_TARGET=""
+    HAD_PREV_ALIAS_SHA=""
     HAD_PREV_ALIAS_REFERENT_SHA=""
     HAD_PREV_PLUGIN=0
 
@@ -1468,6 +1470,8 @@ snapshot_prev_known_good() {
     elif [ -f "$native_bin" ]; then
         cp -p "$native_bin" "${prev_new}/fractalpus-native" \
             || die "Failed to snapshot existing binary into .prev_known_good."
+        HAD_PREV_BIN_SHA="$(compute_sha256_value "${prev_new}/fractalpus-native")" \
+            || die "Failed to compute SHA-256 for snapshotted binary."
         HAD_PREV_BIN_TYPE="file"
         HAD_PREV_BIN=1
     fi
@@ -1485,6 +1489,8 @@ snapshot_prev_known_good() {
     elif [ -f "$alias_bin" ]; then
         cp -p "$alias_bin" "${prev_new}/fractalpus" \
             || die "Failed to snapshot existing legacy binary alias into .prev_known_good."
+        HAD_PREV_ALIAS_SHA="$(compute_sha256_value "${prev_new}/fractalpus")" \
+            || die "Failed to compute SHA-256 for snapshotted alias."
         HAD_PREV_ALIAS_TYPE="file"
     fi
 
@@ -1555,8 +1561,11 @@ restore_from_prev() {
 
     # Restore plugin first if mutated so no installation path depends on stale plugin state.
     if [ "${PLUGIN_MUTATED:-0}" -eq 1 ]; then
-        if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
-            if ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+        if [ "$HAD_PREV_PLUGIN" -eq 1 ]; then
+            if [ ! -d "${PREV_DIR}/plugin" ]; then
+                printf 'Rollback error: snapshot plugin directory missing at %s/plugin.\n' "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
+            elif ! rm -rf "$PLUGIN_DIR" || [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
                 printf 'Rollback error: failed to cleanly remove mutated plugin directory %s before restore.\n' "$PLUGIN_DIR" >&2
                 rb_errors=$((rb_errors + 1))
             elif ! mkdir -p "$(dirname "$PLUGIN_DIR")" || ! cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"; then
@@ -1587,11 +1596,13 @@ restore_from_prev() {
             else
                 actual_target="$(readlink "$native_bin" 2>/dev/null || true)"
                 if [ "$actual_target" != "$sym_target" ]; then
+                    rm -f "$native_bin" 2>/dev/null || true
                     printf 'Rollback error: restored native symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
                     rb_errors=$((rb_errors + 1))
                 elif [ -n "${HAD_PREV_BIN_REFERENT_SHA:-}" ]; then
                     actual_sha="$(compute_sha256_value "$native_bin" 2>/dev/null || true)"
                     if [ "$actual_sha" != "$HAD_PREV_BIN_REFERENT_SHA" ]; then
+                        rm -f "$native_bin" 2>/dev/null || true
                         printf 'Rollback error: restored native symlink referent SHA-256 mismatch.\n' >&2
                         rb_errors=$((rb_errors + 1))
                     else
@@ -1606,12 +1617,18 @@ restore_from_prev() {
             if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
                 printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
                 rb_errors=$((rb_errors + 1))
+            elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus-native" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
+                printf 'Rollback error: snapshot binary %s/fractalpus-native SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
             elif ! mkdir -p "$INSTALL_DIR" \
                 || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
                 || ! mv -f "${native_bin}.rollback.$$" "$native_bin" \
                 || ! cmp -s "${PREV_DIR}/fractalpus-native" "$native_bin"; then
                 rm -f "${native_bin}.rollback.$$" 2>/dev/null || true
                 printf 'Rollback error: failed to restore and verify native binary %s.\n' "$native_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "$native_bin" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
+                printf 'Rollback error: restored native binary %s failed SHA-256 verification.\n' "$native_bin" >&2
                 rb_errors=$((rb_errors + 1))
             else
                 native_restored_ok=1
@@ -1621,6 +1638,9 @@ restore_from_prev() {
             if [ "$HAD_PREV_BIN" -eq 1 ]; then
                 if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
                     printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
+                    rb_errors=$((rb_errors + 1))
+                elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus-native" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
+                    printf 'Rollback error: snapshot binary %s/fractalpus-native SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
                     rb_errors=$((rb_errors + 1))
                 elif ! mkdir -p "$INSTALL_DIR" \
                     || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
@@ -1656,18 +1676,25 @@ restore_from_prev() {
             elif alias_target_depends_on_native "$sym_target" "$native_bin" && [ "$native_restored_ok" -ne 1 ]; then
                 printf 'Rollback error: refusing to restore alias symlink %s -> %s because native binary restoration was not verified.\n' "$alias_bin" "$sym_target" >&2
                 rb_errors=$((rb_errors + 1))
+            elif alias_target_depends_on_native "$sym_target" "$native_bin" \
+                && [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ] \
+                && [ "$(compute_sha256_value "$native_bin" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
+                printf 'Rollback error: refusing to publish alias symlink %s -> %s because native referent SHA-256 does not match original.\n' "$alias_bin" "$sym_target" >&2
+                rb_errors=$((rb_errors + 1))
             elif ! replace_symlink_atomic "$sym_target" "$alias_bin"; then
                 printf 'Rollback error: failed to restore alias symlink %s -> %s.\n' "$alias_bin" "$sym_target" >&2
                 rb_errors=$((rb_errors + 1))
             else
                 actual_target="$(readlink "$alias_bin" 2>/dev/null || true)"
                 if [ "$actual_target" != "$sym_target" ]; then
+                    rm -f "$alias_bin" 2>/dev/null || true
                     printf 'Rollback error: restored alias symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
                     rb_errors=$((rb_errors + 1))
                 elif [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ]; then
                     actual_sha="$(compute_sha256_value "$alias_bin" 2>/dev/null || true)"
                     if [ "$actual_sha" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
-                        printf 'Rollback error: restored alias symlink referent SHA-256 mismatch.\n' >&2
+                        rm -f "$alias_bin" 2>/dev/null || true
+                        printf 'Rollback error: restored alias symlink referent SHA-256 mismatch; removed failed alias %s.\n' "$alias_bin" >&2
                         rb_errors=$((rb_errors + 1))
                     fi
                 fi
@@ -1677,12 +1704,19 @@ restore_from_prev() {
             if [ ! -f "${PREV_DIR}/fractalpus" ]; then
                 printf 'Rollback error: snapshot alias missing at %s/fractalpus.\n' "$PREV_DIR" >&2
                 rb_errors=$((rb_errors + 1))
+            elif [ -n "${HAD_PREV_ALIAS_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_SHA" ]; then
+                printf 'Rollback error: snapshot alias %s/fractalpus SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
+                rb_errors=$((rb_errors + 1))
             elif ! mkdir -p "$INSTALL_DIR" \
                 || ! cp -p "${PREV_DIR}/fractalpus" "${alias_bin}.rollback.$$" \
                 || ! mv -f "${alias_bin}.rollback.$$" "$alias_bin" \
                 || ! cmp -s "${PREV_DIR}/fractalpus" "$alias_bin"; then
                 rm -f "${alias_bin}.rollback.$$" 2>/dev/null || true
                 printf 'Rollback error: failed to restore and verify alias file %s.\n' "$alias_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            elif [ -n "${HAD_PREV_ALIAS_SHA:-}" ] && [ "$(compute_sha256_value "$alias_bin" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_SHA" ]; then
+                rm -f "$alias_bin" 2>/dev/null || true
+                printf 'Rollback error: restored alias file %s failed SHA-256 verification; removed.\n' "$alias_bin" >&2
                 rb_errors=$((rb_errors + 1))
             fi
             ;;
@@ -1830,87 +1864,96 @@ rc_has_path_entry() {
     local target="${2%/}"
     [ -n "$target" ] || target="/"
     awk -v dir="$target" '
-        function strip_comments(raw,    i, n, ch, prev, in_sq, in_dq, esc, out) {
-            n = length(raw)
-            in_sq = 0; in_dq = 0; esc = 0; out = ""
-            for (i = 1; i <= n; i++) {
-                ch = substr(raw, i, 1)
-                if (esc) {
-                    out = out ch
-                    esc = 0
-                    continue
+        function check_path_val(val,    cnt, entries, k, e) {
+            cnt = split(val, entries, ":")
+            for (k = 1; k <= cnt; k++) {
+                e = entries[k]
+                while (length(e) > 1 && substr(e, length(e), 1) == "/") {
+                    e = substr(e, 1, length(e) - 1)
                 }
-                if (ch == "\\" && !in_sq) {
-                    out = out ch
-                    esc = 1
-                    continue
-                }
-                if (ch == "'"'"'" && !in_dq) {
-                    in_sq = !in_sq
-                    out = out ch
-                    continue
-                }
-                if (ch == "\"" && !in_sq) {
-                    in_dq = !in_dq
-                    out = out ch
-                    continue
-                }
-                if (ch == "#" && !in_sq && !in_dq) {
-                    prev = (i > 1) ? substr(raw, i - 1, 1) : ""
-                    if (i == 1 || prev ~ /[ \t;&|]/) {
-                        break
-                    }
-                }
-                out = out ch
+                if (e == dir) return 1
             }
-            return out
-        }
-        function read_rhs_value(s,    i, n, ch, in_sq, in_dq, esc, val) {
-            n = length(s)
-            in_sq = 0; in_dq = 0; esc = 0; val = ""
-            for (i = 1; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (esc) {
-                    val = val ch
-                    esc = 0
-                    continue
-                }
-                if (ch == "\\" && !in_sq) {
-                    esc = 1
-                    continue
-                }
-                if (ch == "'"'"'" && !in_dq) {
-                    in_sq = !in_sq
-                    continue
-                }
-                if (ch == "\"" && !in_sq) {
-                    in_dq = !in_dq
-                    continue
-                }
-                if (!in_sq && !in_dq && ch ~ /[ \t;&|]/) {
-                    break
-                }
-                val = val ch
-            }
-            return val
+            return 0
         }
         {
-            line = strip_comments($0)
-            while (match(line, /(^|[ \t;&|])(export[ \t]+)?PATH\+?=/) > 0) {
-                rhs = substr(line, RSTART + RLENGTH)
-                val = read_rhs_value(rhs)
-                cnt = split(val, entries, ":")
-                for (k = 1; k <= cnt; k++) {
-                    e = entries[k]
-                    while (length(e) > 1 && substr(e, length(e), 1) == "/") {
-                        e = substr(e, 1, length(e) - 1)
+            raw = $0
+            n = length(raw)
+            i = 1
+            at_cmd_start = 1
+            in_export = 0
+            while (i <= n) {
+                while (i <= n && substr(raw, i, 1) ~ /[ \t]/) i++
+                if (i > n) break
+                ch = substr(raw, i, 1)
+                if (ch == "#") break
+                if (ch == ";" || ch == "&" || ch == "|") {
+                    i++
+                    if (i <= n && substr(raw, i, 1) == ch) i++
+                    at_cmd_start = 1
+                    in_export = 0
+                    continue
+                }
+                # Parse one quote-aware shell word, tracking whether prefix before first unquoted = was unquoted.
+                tok_val = ""
+                tok_was_quoted = 0
+                eq_pos = 0
+                in_sq = 0; in_dq = 0; esc = 0
+                while (i <= n) {
+                    ch = substr(raw, i, 1)
+                    if (esc) {
+                        tok_val = tok_val ch
+                        esc = 0
+                        i++
+                        continue
                     }
-                    if (e == dir) {
-                        found = 1
-                        exit 0
+                    if (ch == "\\" && !in_sq) {
+                        esc = 1
+                        if (eq_pos == 0) tok_was_quoted = 1
+                        i++
+                        continue
+                    }
+                    if (ch == "'"'"'" && !in_dq) {
+                        in_sq = !in_sq
+                        if (eq_pos == 0) tok_was_quoted = 1
+                        i++
+                        continue
+                    }
+                    if (ch == "\"" && !in_sq) {
+                        in_dq = !in_dq
+                        if (eq_pos == 0) tok_was_quoted = 1
+                        i++
+                        continue
+                    }
+                    if (!in_sq && !in_dq) {
+                        if (ch ~ /[ \t;&|]/) break
+                        if (ch == "=" && eq_pos == 0) {
+                            eq_pos = length(tok_val) + 1
+                        }
+                    }
+                    tok_val = tok_val ch
+                    i++
+                }
+                if (at_cmd_start && !tok_was_quoted && tok_val == "export") {
+                    in_export = 1
+                    at_cmd_start = 0
+                    continue
+                }
+                if ((at_cmd_start || in_export) && !tok_was_quoted && eq_pos > 1) {
+                    lhs = substr(tok_val, 1, eq_pos - 1)
+                    rhs = substr(tok_val, eq_pos + 1)
+                    if (lhs ~ /^[A-Za-z_][A-Za-z0-9_]*\+?$/ ) {
+                        if ((lhs == "PATH" || lhs == "PATH+") && check_path_val(rhs)) {
+                            found = 1
+                            exit 0
+                        }
+                        continue
                     }
                 }
-                line = rhs
+                if (in_export && !tok_was_quoted && tok_val ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                    continue
+                }
+                at_cmd_start = 0
+                in_export = 0
             }
         }
         END { exit(found ? 0 : 1) }

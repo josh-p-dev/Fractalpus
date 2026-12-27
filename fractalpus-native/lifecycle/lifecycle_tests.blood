@@ -1468,6 +1468,33 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
         }
         assert chk_unr_l.status == "fail"
         assert chk_unr_l.detail.contains("unreadable .ops/capability_ledger.jsonl")
+
+        // Physical symlink resolution before '..' collapse:
+        // Given phys_a/link -> ../phys_b/sub, --repo phys_a/link/.. MUST resolve to phys_b (NOT phys_a)!
+        t_seed_healthy_repo("phys_a")?
+        t_seed_healthy_repo("phys_b")?
+        std.sys.Fs.make_dir_all("phys_b/sub")?
+        t_write_text(
+            "phys_b/.ops/fractalpus.local.json",
+            "{\"models\":{\"l1\":\"claude-forbidden\"}}\n",
+        )?
+        std.sys.Fs.symlink("../phys_b/sub", "phys_a/link")?
+        let rep_phys = run_doctor(DoctorOptions {
+            repo_root: "phys_a/link/..",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !rep_phys.ok
+        let .Some(chk_phys) = t_find_check(rep_phys.checks, "config_banned_models") else {
+            assert false
+            return
+        }
+        assert chk_phys.status == "fail"
+        assert chk_phys.detail.contains("l1=claude-forbidden")
     }
 }
 
@@ -1610,8 +1637,8 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         std.sys.Fs.remove("install_dir/fractalpus-native")?
         std.sys.Fs.symlink("hop/../fractalpus", "install_dir/fractalpus-native")?
         provide {
-            PlatformProvider.Fixed(linux_target),
-            ExternalHttps.Mock(https_map),
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
             TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
             CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
         } {
@@ -1631,5 +1658,29 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
             assert hop_dep_msg == "refusing symlink targeting rollback snapshot directory"
         }
         assert t_read_text("install_dir/.prev_known_good/fractalpus")? == "SNAPSHOT_REFERENT_BYTES"
+
+        // Reverse dependency: previous native is a symlink to regular-file alias `fractalpus`!
+        // Activation replaces `fractalpus` with symlink -> `fractalpus-native`, then doctor fails.
+        // Rollback MUST restore regular-file `fractalpus` FIRST before verifying `fractalpus-native` symlink!
+        std.sys.Fs.remove("install_dir/hop")?
+        std.sys.Fs.remove("install_dir/fractalpus-native")?
+        std.sys.Fs.remove("install_dir/fractalpus")?
+        t_write_text("install_dir/fractalpus", "REGULAR_ALIAS_ORIGINAL_V1")?
+        std.sys.Fs.symlink("fractalpus", "install_dir/fractalpus-native")?
+        provide {
+            PlatformProvider.Fixed(linux_target),
+            ExternalHttps.Mock(https_map),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
+        } {
+            let rep_rev = run_upgrade(t_upgrade_opts(false, false))?
+            assert !rep_rev.ok
+            assert rep_rev.rolled_back
+        }
+        assert std.sys.Fs.lstat("install_dir/fractalpus")?.kind == std.sys.FileKind.File
+        assert t_read_text("install_dir/fractalpus")? == "REGULAR_ALIAS_ORIGINAL_V1"
+        assert std.sys.Fs.lstat("install_dir/fractalpus-native")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link("install_dir/fractalpus-native")? == "fractalpus"
+        assert t_read_text("install_dir/fractalpus-native")? == "REGULAR_ALIAS_ORIGINAL_V1"
     }
 }

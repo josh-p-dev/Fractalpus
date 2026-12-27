@@ -746,7 +746,7 @@ priv struct DocPolicyLayer {
 }
 
 priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
-    let norm_repo = doc_normalize_path_lexical(repo_root)
+    let norm_repo = doc_resolve_path_physical(repo_root)
     let primary_root = doc_resolve_primary_repo_root(norm_repo)
 
     let cand_paths: Vec<str> = []
@@ -1523,15 +1523,26 @@ pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } 
 }
 
 pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
+    // Resolve symlinks physically in repo_root BEFORE any lexical '..' collapse across all checks.
+    let phys_repo = doc_resolve_path_physical(opts.repo_root)
+    let eff_opts = DoctorOptions {
+        repo_root: phys_repo.clone(),
+        fix: opts.fix,
+        strict: opts.strict,
+        json_out: opts.json_out,
+        plugin_dir: opts.plugin_dir.clone(),
+        hooks_path: opts.hooks_path.clone(),
+        run_cli_probes: opts.run_cli_probes,
+    }
     // Sequential deterministic execution of all 7 checks for clean MemFs/VM compatibility.
     let checks: Vec<DoctorCheck> = []
-    checks.push(doc_check_config_banned_models(opts.repo_root))
-    checks.push(doc_check_external_clis(opts.run_cli_probes))
-    checks.push(doc_check_hooks_wiring(opts))
-    checks.push(doc_check_mission_authority(opts.repo_root))
-    checks.push(doc_check_disk_headroom(opts.repo_root))
-    checks.push(doc_check_capability_ledger(opts.repo_root))
-    checks.push(doc_check_plugin_conflicts(opts.plugin_dir))
+    checks.push(doc_check_config_banned_models(phys_repo))
+    checks.push(doc_check_external_clis(eff_opts.run_cli_probes))
+    checks.push(doc_check_hooks_wiring(eff_opts))
+    checks.push(doc_check_mission_authority(phys_repo))
+    checks.push(doc_check_disk_headroom(phys_repo))
+    checks.push(doc_check_capability_ledger(phys_repo))
+    checks.push(doc_check_plugin_conflicts(eff_opts.plugin_dir))
 
     let pass_count: u64 = 0u64
     let warn_count: u64 = 0u64

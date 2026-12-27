@@ -738,3 +738,21 @@ def evaluate_triple_lock(
         rejection_reasons=tuple(rejection_reasons),
         decision_effect=decision_effect,
     )
+
+
+__all__ = [
+    "ALLOWED_NOUL_OUTCOMES",
+    "DECISION_EFFECT_PRODUCER",
+    "Lock1Evidence",
+    "Lock2SkepticResult",
+    "Lock3TierBReceipt",
+    "NoulVerdict",
+    "SEVEN_NOUL_AXES",
+    "TIER_B_EXTERNAL_POSTING_BLOCKED",
+    "TierBExternalActionBlockedError",
+    "TripleLockVerdict",
+    "assert_tier_b_submission_blocked",
+    "evaluate_lock1",
+    "evaluate_lock2_skeptic",
+    "evaluate_triple_lock",
+]

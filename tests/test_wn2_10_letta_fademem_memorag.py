@@ -1036,3 +1036,59 @@ def test_fademem_net_value_per_byte_beats_fifo_and_zero_budget_retains_protected
     assert "prot-p1" in zero_active_ids
     assert "high-density-compact" not in zero_active_ids
     assert "low-density-bulky" not in zero_active_ids
+
+
+def test_live_consumer_project_for_consumer_wires_sleep_briefing_and_fademem() -> None:
+    from fractalpus.context_membrane import project_for_consumer
+
+    store = SleepBriefingStore(ops_dir=None)
+    store.compile_domain(
+        "routing",
+        notes=["Always preserve locked receipts during membrane projection."],
+        invariants=["P0: never drop exit_code receipts"],
+    )
+    mgr = FadeMemScarManager(ops_dir=None)
+    mgr.add(
+        AdaptiveScar.create(
+            scar_id="wiring-scar-1",
+            summary="Verify live consumer wiring before merge",
+            file_glob="fractalpus/context_membrane/*.py",
+            priority="P1",
+            now=100.0,
+        ),
+        now=100.0,
+    )
+
+    projection = project_for_consumer(
+        "exit_code=0 all checks green",
+        consumer_role="l0_strategy",
+        max_bytes=2048,
+        briefing_store=store,
+        briefing_domain="routing",
+        scar_manager=mgr,
+    )
+    assert "sleep_briefing_routing" in projection.included_shard_ids
+    assert "fademem_scar_wiring-scar-1" in projection.included_shard_ids
+    assert "Verify live consumer wiring before merge" in projection.projected_text
+
+
+def test_live_consumer_stigmergic_board_build_clue_header_wires_memorag(tmp_path: Path) -> None:
+    from fractalpus.stigmergic_board import StigmergicBoard
+
+    board = StigmergicBoard(board_dir=tmp_path / "board")
+    try:
+        idx = MemoRAGClueIndex(board=board)
+        clue, _ = idx.record_dead_end(
+            scope="fractalpus/bus/dispatch.py",
+            coupled_scopes=("fractalpus/cli.py",),
+            hypothesis="Polling loop in parent turn",
+            reason="Violates push-dont-poll invariant",
+            now=100.0,
+        )
+        header = board.build_clue_header("fractalpus/cli.py", max_bytes=1024, now=101.0)
+        assert header["clue_count"] >= 1
+        assert clue.clue_id in header["included_clue_ids"]
+        assert header["byte_size"] < 1024
+        assert "Polling loop in parent turn" in header["text"]
+    finally:
+        board.close()

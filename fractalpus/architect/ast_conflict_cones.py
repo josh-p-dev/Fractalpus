@@ -1834,6 +1834,73 @@ def _extract_blood_file(
 
 
 # ---------------------------------------------------------------------------
+# DecisionEffectV1 telemetry helper (fail-open, respects FRACTALPUS_OPS_DIR)
+# ---------------------------------------------------------------------------
+
+
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.architect.ast_conflict_cones"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Public API 1: build_symbol_graph
 # ---------------------------------------------------------------------------
 
@@ -1845,6 +1912,7 @@ def build_symbol_graph(
     focus_files: set[str] | None = None,
     max_depth: int = 3,
     _walked: list[tuple[str, Path, str]] | None = None,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Extract polyglot symbol definitions and import/usage edges for a repo.
 
@@ -2002,6 +2070,27 @@ def build_symbol_graph(
             )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if emit_ledger and _walked is None:
+        focus_label = len(focus_files) if focus_files is not None else "all"
+        _emit_architect_decision_effect(
+            action="build_symbol_graph",
+            consumer_id="fractalpus.architect.ast_conflict_cones.analyze_conflict_cones",
+            activation_mechanism="fractalpus.architect.ast_conflict_cones:build_symbol_graph",
+            before=f"unindexed_repo:focus={focus_label}",
+            after=(
+                f"symbol_graph_built:files={len(files_data)},"
+                f"fwd_edges={len(forward_edges)},rev_edges={len(reverse_edges)}"
+            ),
+            receipt_id=f"symbol_graph:{root.name}:files={len(files_data)}",
+            effective=True,
+            ops_dir=root / ".ops",
+            detail={
+                "files_indexed": len(files_data),
+                "forward_edge_sources": len(forward_edges),
+                "reverse_edge_targets": len(reverse_edges),
+                "languages": dict(sorted(lang_counts.items())),
+            },
+        )
     return {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
@@ -2102,6 +2191,7 @@ def analyze_conflict_cones(
     *,
     exclude_tests: bool = True,
     max_depth: int = 3,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Compute per-lane transitive AST conflict cones and cross-lane edges."""
     t0 = time.perf_counter()
@@ -2127,6 +2217,7 @@ def analyze_conflict_cones(
         focus_files=focus_files,
         max_depth=max_depth,
         _walked=walked,
+        emit_ledger=False,
     )
     files_data: dict[str, dict[str, Any]] = graph["files"]
     reverse_edges: dict[str, list[dict[str, Any]]] = graph["reverse_edges"]
@@ -2346,6 +2437,30 @@ def analyze_conflict_cones(
             f"Conflict risk={overall_band.upper()} (max={max_risk}): "
             f"{len(direct_glob_overlaps)} direct glob overlap(s), "
             f"{len(global_edges)} cross-lane symbol edge(s) across {len(cones)} lanes."
+        )
+
+    if emit_ledger:
+        _emit_architect_decision_effect(
+            action="analyze_conflict_cones",
+            consumer_id="org_bus.pre_dispatch_safety_gate",
+            activation_mechanism="fractalpus.architect.ast_conflict_cones:analyze_conflict_cones",
+            before=f"unchecked_lanes:count={len(cones)}",
+            after=(
+                f"cones_analyzed:safe={safe},risk={overall_band},"
+                f"max_risk={max_risk},overlaps={len(direct_glob_overlaps)},edges={len(global_edges)}"
+            ),
+            receipt_id=f"conflict_cones:{root.name}:lanes={len(cones)}:risk={max_risk}",
+            effective=True,
+            ops_dir=root / ".ops",
+            detail={
+                "lanes_analyzed": len(cones),
+                "files_indexed": graph["files_indexed"],
+                "direct_glob_overlaps": len(direct_glob_overlaps),
+                "cross_lane_symbol_edges": len(global_edges),
+                "max_risk_score": max_risk,
+                "overall_risk_band": overall_band,
+                "safe_for_parallel_dispatch": safe,
+            },
         )
 
     return {

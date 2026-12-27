@@ -54,6 +54,79 @@ _FORBIDDEN_SHELL_CHARS = frozenset(
     {";", "|", "&", "`", "$", "\n", "\r", "\x00", "<", ">", "(", ")", '"', "'"}
 )
 
+_HOOKS_REWRITER_ORGAN_ID = "fractalpus.native_cutover.hooks_rewriter"
+_HOOKS_REWRITER_CONSUMER_ID = "native_cutover.manager_hooks_consumer"
+_HOOKS_REWRITER_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/manager.py:NativeCutoverManager.activate_default_on"
+)
+_HOOKS_REWRITER_SURFACE = "session_start"
+_HOOKS_REWRITER_EVENT = "hooks_config_rewrite_applied"
+
+
+def _emit_hooks_rewriter_telemetry(
+    *,
+    action: str,
+    mode: str,
+    commands_rewritten: int,
+    hooks_path: str,
+    effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    ops_dir: Path | str | None = None,
+    crashed: bool = False,
+) -> dict[str, Any] | None:
+    """Emit DecisionContractV1/DecisionEffectV1 telemetry (lazy, fail-open)."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        if os.environ.get("FRACTALPUS_OPS_DIR"):
+            eff_ops: Path | str | None = None
+        elif ops_dir is not None and Path(ops_dir).is_dir():
+            eff_ops = ops_dir
+        else:
+            return None
+        decision_contract: dict[str, Any] = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": _HOOKS_REWRITER_ORGAN_ID,
+            "identified_consumer": _HOOKS_REWRITER_CONSUMER_ID,
+            "activation_mechanism": _HOOKS_REWRITER_ACTIVATION_MECHANISM,
+            "default_on": True,
+        }
+        decision_effect: dict[str, Any] = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": _HOOKS_REWRITER_ORGAN_ID,
+            "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+            "provenance": "live_execution",
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": bool(effective),
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return record_organ_activation(
+            _HOOKS_REWRITER_ORGAN_ID,
+            phase=_HOOKS_REWRITER_SURFACE,
+            invoked=True,
+            effective=bool(effective),
+            detail={
+                "surface": _HOOKS_REWRITER_SURFACE,
+                "event": _HOOKS_REWRITER_EVENT,
+                "action": action,
+                "mode": mode,
+                "commands_rewritten": commands_rewritten,
+                "hooks_path": hooks_path,
+            },
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
 
 @dataclass(frozen=True)
 class HooksRewriteResult:
@@ -375,6 +448,7 @@ def rewrite_hooks_json(
     native_bin: Path | str | None = None,
     expected_sha256: str | None = None,
     breaker_path: Path | str | None = None,
+    ops_dir: Path | str | None = None,
 ) -> HooksRewriteResult:
     """Atomically rewrite ``hooks_json_path`` for the requested hook ``mode``."""
     target = Path(hooks_json_path)
@@ -395,6 +469,17 @@ def rewrite_hooks_json(
     )
 
     if commands_rewritten == 0:
+        _emit_hooks_rewriter_telemetry(
+            action="rewrite_noop",
+            mode=mode,
+            commands_rewritten=0,
+            hooks_path=str(target),
+            effective=False,
+            before="hooks_config_pre_rewrite",
+            after="zero_hooks_rewritten",
+            receipt_id=f"hooks_rewrite:{mode}:0",
+            ops_dir=ops_dir,
+        )
         return HooksRewriteResult(
             ok=False,
             mode=mode,
@@ -410,6 +495,18 @@ def rewrite_hooks_json(
 
     formatted = json.dumps(rendered, indent=2) + "\n"
     _atomic_write_text_lf(target, formatted)
+
+    _emit_hooks_rewriter_telemetry(
+        action="rewrite_applied",
+        mode=mode,
+        commands_rewritten=commands_rewritten,
+        hooks_path=str(target),
+        effective=True,
+        before="hooks_config_pre_rewrite",
+        after=f"rewritten:{mode}:count={commands_rewritten}",
+        receipt_id=f"hooks_rewrite:{mode}:{commands_rewritten}",
+        ops_dir=ops_dir,
+    )
 
     return HooksRewriteResult(
         ok=True,

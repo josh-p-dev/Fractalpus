@@ -416,6 +416,69 @@ def _shatter_micro_lanes(
     return clusters_by_root
 
 
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1 + DecisionEffectV1 2-event telemetry emitter."""
+    if detail and detail.get("dry_run"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | str = env_ops
+    elif ops_dir is not None and Path(ops_dir).is_dir():
+        eff_ops = ops_dir
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:  # noqa: BLE001
+        return None
+    organ_id = "fractalpus.architect.wave_partitioner"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def partition_epic_wave(
     repo_root: str | Path,
     target_files: Sequence[str] | None = None,
@@ -426,6 +489,7 @@ def partition_epic_wave(
     include_tests: bool = False,
     max_commits: int = 200,
     granularity: str = "cluster",
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Partition a repository or target file set into provably disjoint lanes."""
     if granularity not in ("cluster", "micro"):
@@ -439,6 +503,18 @@ def partition_epic_wave(
     parent_cid_str = str(parent_cid or "")
 
     if not files:
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="partition_epic_wave",
+                consumer_id="fractalpus.architect.cli:partition",
+                activation_mechanism="fractalpus.architect.wave_partitioner:partition_epic_wave",
+                before="files=0",
+                after="lanes=0",
+                receipt_id=f"partition:{granularity}:0:0",
+                effective=False,
+                ops_dir=root / ".ops",
+                detail={"granularity": granularity, "file_count": 0, "lane_count": 0},
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "repo_root": str(root.as_posix()),
@@ -472,8 +548,13 @@ def partition_epic_wave(
         top_n=max(20, len(files)),
         max_commits=max_commits,
         exclude_tests=not include_tests,
+        emit_ledger=emit_ledger,
     )
-    symbol_graph = build_symbol_graph(root, exclude_tests=not include_tests)
+    symbol_graph = build_symbol_graph(
+        root,
+        exclude_tests=not include_tests,
+        emit_ledger=emit_ledger,
+    )
 
     # Build undirected weighted coupling graph restricted to target files.
     ast_edges: set[tuple[str, str]] = set()
@@ -532,7 +613,7 @@ def partition_epic_wave(
         plan_obj: dict[str, Any] | None = None
         proposed_cells: list[dict[str, Any]] = []
         try:
-            plan_obj = plan_strangler_split(path, repo_path=root)
+            plan_obj = plan_strangler_split(path, repo_path=root, emit_ledger=False)
             raw_cells = plan_obj.get("cells") if isinstance(plan_obj, Mapping) else None
             if isinstance(raw_cells, list):
                 proposed_cells = raw_cells
@@ -674,6 +755,25 @@ def partition_epic_wave(
 
     serial_est = float(scan_report.get("amdahl_serial_fraction_est") or 0.0)
     parallel_score = scan_report.get("swarm_parallelism_score", 100)
+
+    if emit_ledger:
+        _emit_architect_decision_effect(
+            action="partition_epic_wave",
+            consumer_id="fractalpus.architect.cli:partition",
+            activation_mechanism="fractalpus.architect.wave_partitioner:partition_epic_wave",
+            before=f"files={len(files)}",
+            after=f"lanes={len(conversations)}:monoliths={len(monolith_paths)}",
+            receipt_id=f"partition:{granularity}:{len(files)}:{len(conversations)}",
+            effective=True,
+            ops_dir=root / ".ops",
+            detail={
+                "granularity": granularity,
+                "file_count": int(len(files)),
+                "lane_count": int(len(conversations)),
+                "disjoint_verified": True,
+                "monolith_count": len(monolith_paths),
+            },
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,

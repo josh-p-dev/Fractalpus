@@ -39,12 +39,16 @@ from typing import Any
 PLAN_SCHEMA_VERSION = "smartscript.v2"
 
 ACTIVE_NODE_KINDS: frozenset[str] = frozenset(
-    {"det", "jev_s1", "escalate_s2", "call", "seq", "parallel", "branch"}
+    {"det", "jev_s1", "embedded_s2", "escalate_s2", "call", "seq", "parallel", "branch"}
 )
+NODE_KIND_ALIASES: dict[str, str] = {"llm_s2": "embedded_s2"}
 OPTIONAL_NODE_KINDS: frozenset[str] = frozenset({"map", "try_fallback"})
 ALL_NODE_KINDS: frozenset[str] = ACTIVE_NODE_KINDS | OPTIONAL_NODE_KINDS
 
 ALLOWED_JEV_WIRE_TYPES: frozenset[str] = frozenset({"noul", "choice", "score", "box"})
+ALLOWED_EMBEDDED_S2_OUTPUT_MODES: frozenset[str] = frozenset({"text", "json_object"})
+ALLOWED_EMBEDDED_S2_FALLBACK_KINDS: frozenset[str] = frozenset({"det", "escalate_s2", "hold"})
+DEFAULT_EMBEDDED_S2_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
 
 # G9 banned trigger tokens and gate keys for jev_s1 nodes.
 _G9_BANNED_TRIGGER_TOKENS: frozenset[str] = frozenset(
@@ -139,13 +143,18 @@ def _normalize_token(raw: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", raw.strip().lower()).strip("_")
 
 
-def _check_g9_no_timer_triggers(node_id: str, spec: Mapping[str, Any]) -> None:
-    """Fail closed if a ``jev_s1`` node declares clock or timer triggers."""
+def _check_g9_no_timer_triggers(
+    node_id: str,
+    spec: Mapping[str, Any],
+    *,
+    node_kind: str = "jev_s1",
+) -> None:
+    """Fail closed if a ``jev_s1`` or ``embedded_s2`` node declares clock or timer triggers."""
     for key in spec.keys():
         norm_key = _normalize_token(str(key))
         if norm_key in _G9_BANNED_GATE_KEYS:
             raise DagValidationError(
-                f"G9 violation on jev_s1 node '{node_id}': banned clock/timer key '{key}'"
+                f"G9 violation on {node_kind} node '{node_id}': banned clock/timer key '{key}'"
             )
 
     trigger_val = spec.get("trigger")
@@ -166,22 +175,22 @@ def _check_g9_no_timer_triggers(node_id: str, spec: Mapping[str, Any]) -> None:
                 for tok in _G9_BANNED_TRIGGER_TOKENS
             ):
                 raise DagValidationError(
-                    f"G9 violation on jev_s1 node '{node_id}': banned clock/timer trigger '{item}'"
+                    f"G9 violation on {node_kind} node '{node_id}': banned clock/timer trigger '{item}'"
                 )
         elif isinstance(item, Mapping):
             kind = item.get("kind") or item.get("type") or ""
             if isinstance(kind, str) and kind:
-                _check_g9_no_timer_triggers(node_id, {"trigger": kind})
+                _check_g9_no_timer_triggers(node_id, {"trigger": kind}, node_kind=node_kind)
             for k in item.keys():
                 norm_k = _normalize_token(str(k))
                 if norm_k in _G9_BANNED_GATE_KEYS:
                     raise DagValidationError(
-                        f"G9 violation on jev_s1 node '{node_id}': banned clock/timer gate '{k}'"
+                        f"G9 violation on {node_kind} node '{node_id}': banned clock/timer gate '{k}'"
                     )
 
     gate = spec.get("gate")
     if isinstance(gate, Mapping):
-        _check_g9_no_timer_triggers(node_id, gate)
+        _check_g9_no_timer_triggers(node_id, gate, node_kind=node_kind)
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +344,24 @@ def _find_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def resolve_embedded_s2_default_model(repo_root: Path | None = None) -> str:
+    """Resolve default embedded S2 model from ``fractalpus.config.json`` when present."""
+    root = repo_root if repo_root is not None else _find_repo_root()
+    cfg_path = root / "fractalpus.config.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, Mapping):
+                emb = data.get("embedded_llm")
+                if isinstance(emb, Mapping):
+                    model = emb.get("default_model")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+        except (OSError, ValueError):
+            pass
+    return DEFAULT_EMBEDDED_S2_MODEL
+
+
 def load_gear_shifting_module() -> tuple[Any | None, dict[str, Any]]:
     """Dynamically load ``scripts/gear_shifting.py`` without hardcoded model IDs."""
     mod = sys.modules.get("fractalpus_gear_shifting")
@@ -468,6 +495,8 @@ class DagNode:
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip():
             raise DagValidationError(f"Node id must be a non-empty string, got {self.id!r}")
+        normalized_kind = NODE_KIND_ALIASES.get(str(self.kind).strip().lower(), self.kind)
+        object.__setattr__(self, "kind", normalized_kind)
         if self.kind not in ALL_NODE_KINDS:
             raise DagValidationError(
                 f"Node '{self.id}': unsupported kind {self.kind!r}; "
@@ -495,7 +524,72 @@ class DagNode:
                     f"jev_s1 node '{self.id}': invalid wire_type {wire_type!r}; "
                     f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
                 )
-            _check_g9_no_timer_triggers(self.id, spec)
+            _check_g9_no_timer_triggers(self.id, spec, node_kind="jev_s1")
+        elif self.kind == "embedded_s2":
+            prompt_template = spec.get("prompt_template")
+            prompt = spec.get("prompt")
+            has_prompt = (
+                (isinstance(prompt_template, str) and bool(prompt_template.strip()))
+                or (isinstance(prompt, str) and bool(prompt.strip()))
+            )
+            if not has_prompt:
+                raise DagValidationError(
+                    f"embedded_s2 node '{self.id}' requires a non-empty 'prompt_template' or 'prompt'"
+                )
+            if "model" not in spec or spec["model"] is None:
+                spec["model"] = resolve_embedded_s2_default_model()
+            elif not isinstance(spec["model"], str) or not spec["model"].strip():
+                raise DagValidationError(
+                    f"embedded_s2 node '{self.id}': 'model' must be a non-empty string"
+                )
+            if "system_prompt" in spec and spec["system_prompt"] is not None:
+                if not isinstance(spec["system_prompt"], str):
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': 'system_prompt' must be a string"
+                    )
+            if "input_bindings" in spec and spec["input_bindings"] is not None:
+                if not isinstance(spec["input_bindings"], Mapping):
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': 'input_bindings' must be a mapping"
+                    )
+            if "output_schema" in spec and spec["output_schema"] is not None:
+                out_schema = spec["output_schema"]
+                if isinstance(out_schema, str):
+                    if out_schema not in ALLOWED_EMBEDDED_S2_OUTPUT_MODES:
+                        raise DagValidationError(
+                            f"embedded_s2 node '{self.id}': invalid output_schema {out_schema!r}; "
+                            f"expected one of {sorted(ALLOWED_EMBEDDED_S2_OUTPUT_MODES)} or a dict"
+                        )
+                elif not isinstance(out_schema, Mapping):
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': 'output_schema' must be 'text', 'json_object', or a dict"
+                    )
+            else:
+                spec.setdefault("output_schema", "text")
+            if "max_tokens" in spec and spec["max_tokens"] is not None:
+                mt = spec["max_tokens"]
+                if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': 'max_tokens' must be a positive int"
+                    )
+            if "temperature" in spec and spec["temperature"] is not None:
+                temp = spec["temperature"]
+                if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not (0.0 <= float(temp) <= 2.0):
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': 'temperature' must be a float in [0.0, 2.0]"
+                    )
+            if "verify_with_jev_s1" in spec and not isinstance(spec["verify_with_jev_s1"], bool):
+                raise DagValidationError(
+                    f"embedded_s2 node '{self.id}': 'verify_with_jev_s1' must be a bool"
+                )
+            if "fallback_kind" in spec and spec["fallback_kind"] is not None:
+                fk = spec["fallback_kind"]
+                if not isinstance(fk, str) or fk not in ALLOWED_EMBEDDED_S2_FALLBACK_KINDS:
+                    raise DagValidationError(
+                        f"embedded_s2 node '{self.id}': invalid fallback_kind {fk!r}; "
+                        f"allowed={sorted(ALLOWED_EMBEDDED_S2_FALLBACK_KINDS)}"
+                    )
+            _check_g9_no_timer_triggers(self.id, spec, node_kind="embedded_s2")
         elif self.kind == "escalate_s2":
             spec.setdefault("tier", "peer_sniper")
             spec.setdefault("ordering", "size_before_cost")
@@ -901,9 +995,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "PLAN_SCHEMA_VERSION",
     "ACTIVE_NODE_KINDS",
+    "NODE_KIND_ALIASES",
     "OPTIONAL_NODE_KINDS",
     "ALL_NODE_KINDS",
     "ALLOWED_JEV_WIRE_TYPES",
+    "ALLOWED_EMBEDDED_S2_OUTPUT_MODES",
+    "ALLOWED_EMBEDDED_S2_FALLBACK_KINDS",
+    "DEFAULT_EMBEDDED_S2_MODEL",
     "G8_VERDICT_PRECEDENCE",
     "G8_VERDICT_ORDER",
     "DagValidationError",
@@ -915,6 +1013,7 @@ __all__ = [
     "canonical_hash",
     "reduce_g8_verdicts",
     "resolve_adaptive_concurrency",
+    "resolve_embedded_s2_default_model",
     "load_gear_shifting_module",
     "build_ordinal_fit_views",
     "resolve_escalate_s2_route",

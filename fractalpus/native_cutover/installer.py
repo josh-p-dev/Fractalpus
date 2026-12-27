@@ -385,48 +385,40 @@ class NativeBinaryInstaller:
         primary_sums_path = dist_path / SHA256SUMS_FILENAME
         main_sums_path = dist_path / MAIN_RELEASE_SHA256SUMS_FILENAME
         unified_asset_name = asset_name_for(UNIFIED_BINARY_TARGET, resolved_platform)
+        unified_installed_name = installed_binary_name(UNIFIED_BINARY_TARGET, resolved_platform)
         unified_asset_present = (dist_path / unified_asset_name).is_file()
 
-        sums_path: Path
-        parsed_sums: dict[str, str]
-        if primary_sums_path.is_file():
-            try:
-                parsed_sums = parse_sha256sums(primary_sums_path)
-            except Exception as exc:
-                return _fail(f"invalid_sha256sums:{exc}")
-            sums_path = primary_sums_path
-            if (
-                targets is None
-                and unified_asset_present
-                and unified_asset_name not in parsed_sums
-                and main_sums_path.is_file()
-            ):
-                try:
-                    main_parsed = parse_sha256sums(main_sums_path)
-                except Exception as exc:
-                    return _fail(f"invalid_sha256sums:{exc}")
-                if unified_asset_name in main_parsed:
-                    sums_path = main_sums_path
-                    parsed_sums = main_parsed
-        elif main_sums_path.is_file():
-            try:
-                parsed_sums = parse_sha256sums(main_sums_path)
-            except Exception as exc:
-                return _fail(f"invalid_sha256sums:{exc}")
-            sums_path = main_sums_path
-        else:
+        has_primary = primary_sums_path.is_file()
+        has_main = main_sums_path.is_file()
+        if not has_primary and not has_main:
             return _fail(f"missing_sha256sums:{primary_sums_path}")
+
+        sums_path = primary_sums_path if has_primary else main_sums_path
+        fallback_sums_path: Path | None = main_sums_path if (has_primary and has_main) else None
+
+        combined_sum_keys: set[str] = set()
+        for candidate_sums in (sums_path, fallback_sums_path):
+            if candidate_sums is None:
+                continue
+            try:
+                combined_sum_keys.update(parse_sha256sums(candidate_sums).keys())
+            except Exception as exc:
+                return _fail(f"invalid_sha256sums:{exc}")
 
         if targets is None and unified_asset_present:
             legacy_present = any(
                 (dist_path / asset_name_for(t, resolved_platform)).is_file()
                 for t in NATIVE_TARGETS
             )
-            if unified_asset_name in parsed_sums or not legacy_present:
+            unified_listed = (
+                unified_asset_name in combined_sum_keys
+                or unified_installed_name in combined_sum_keys
+            )
+            if unified_listed or not legacy_present:
                 selected_targets = (UNIFIED_BINARY_TARGET,)
 
         is_unified_only = selected_targets == (UNIFIED_BINARY_TARGET,)
-        binary_mode = "unified" if is_unified_only else "legacy"
+        binary_mode = "unified" if UNIFIED_BINARY_TARGET in selected_targets else "legacy"
         manifest_filename = UNIFIED_MANIFEST_FILENAME if is_unified_only else MANIFEST_FILENAME
 
         manifest_path = dist_path / manifest_filename
@@ -444,6 +436,7 @@ class NativeBinaryInstaller:
             vr = verify_binary_sha256(
                 src_path,
                 sha256sums_path=sums_path,
+                fallback_sha256sums_path=fallback_sums_path,
                 manifest_path=active_manifest_path,
                 asset_name=asset_name,
                 target=target,

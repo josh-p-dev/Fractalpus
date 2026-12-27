@@ -247,3 +247,65 @@ def test_native_cutover_install_fallback_precedence_and_legacy_preserved(tmp_pat
     assert res_legacy.ok is True, res_legacy.reason
     assert res_legacy.binary_mode == "legacy"
     assert res_legacy.verified is True
+
+    # 4. Explicit targets=("native",) also falls back cleanly to SHA256SUMS.txt.
+    res_explicit = installer.install_from_dist(
+        mixed_dir,
+        "4.0.3",
+        platform_name=plat,
+        targets=(UNIFIED_BINARY_TARGET,),
+        smoke_test=False,
+    )
+    assert res_explicit.ok is True, res_explicit.reason
+    assert res_explicit.binary_mode == "unified"
+    assert res_explicit.verified is True
+
+    # 5. Primary conflict under installed filename fails closed for BOTH auto and explicit modes.
+    conflict_dir = tmp_path / "dist_alias_conflict"
+    conflict_dir.mkdir()
+    (conflict_dir / u_name).write_bytes(u_bytes)
+    u_installed = installed_binary_name(UNIFIED_BINARY_TARGET, plat)
+    _write_sums(conflict_dir / SHA256SUMS_FILENAME, {u_installed: _sha256_bytes(u_bytes + b"bad")})
+    _write_sums(conflict_dir / MAIN_RELEASE_SHA256SUMS_FILENAME, {u_name: _sha256_bytes(u_bytes)})
+    for req_targets in (None, (UNIFIED_BINARY_TARGET,)):
+        res_conflict = installer.install_from_dist(
+            conflict_dir,
+            "4.0.4",
+            platform_name=plat,
+            targets=req_targets,
+            smoke_test=False,
+        )
+        assert res_conflict.ok is False, (req_targets, res_conflict)
+        assert res_conflict.verified is False
+        assert res_conflict.reason == "source_verification_failed:native:sha256_mismatch"
+
+    # 6. Mixed-target install reports unified consistently with manager.status().
+    combo_dir = tmp_path / "dist_combo"
+    combo_dir.mkdir()
+    (combo_dir / u_name).write_bytes(u_bytes)
+    combo_sums = {u_name: _sha256_bytes(u_bytes)}
+    hooks_name = asset_name_for("hooks", plat)
+    hooks_bytes = _host_magic_bytes(plat) + b"hooks"
+    (combo_dir / hooks_name).write_bytes(hooks_bytes)
+    combo_sums[hooks_name] = _sha256_bytes(hooks_bytes)
+    _write_sums(combo_dir / MAIN_RELEASE_SHA256SUMS_FILENAME, combo_sums)
+    res_combo = installer.install_from_dist(
+        combo_dir,
+        "4.0.5",
+        platform_name=plat,
+        targets=(UNIFIED_BINARY_TARGET, "hooks"),
+        smoke_test=False,
+    )
+    assert res_combo.ok is True, res_combo.reason
+    assert res_combo.binary_mode == "unified"
+    assert res_combo.verified is True
+    combo_status = NativeCutoverManager(tmp_path, install_root=tmp_path / "bin").status(version="4.0.5")
+    assert combo_status["installed"]["binary_mode"] == "unified"
+
+
+def test_rev64_budgets_pass_holdout_arena_release_probe() -> None:
+    from fractalpus.organ_probes.holdout_arena_shift_budgets import _check_shift_budgets
+
+    cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
+    assert _check_shift_budgets(cfg, "shipped") == []
+

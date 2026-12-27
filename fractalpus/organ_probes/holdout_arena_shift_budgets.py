@@ -121,15 +121,17 @@ def _run_holdout_arena_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return False, f"Holdout/Arena runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
-# Rev 32 halved shift budget ceilings
-_REV32_MAX_YELLOW_STEPS = 150
-_REV32_MAX_RED_STEPS = 200
-_REV32_MAX_PCP_COMPACTIONS = 1
-_REV32_MAX_RED_COMPACTIONS = 2
-_REV32_MAX_L0_YELLOW_TURNS = 50
-_REV32_MAX_L0_RED_TURNS = 60
-_REV32_MAX_DEFAULT_YELLOW_TURNS = 30
-_REV32_MAX_DEFAULT_RED_TURNS = 40
+# Rev 64 shift budget ceilings (L0=150/900, sub-L0=75/600, context=0.45/0.65)
+_REV64_MAX_YELLOW_STEPS = 450
+_REV64_MAX_RED_STEPS = 600
+_REV64_MAX_PCP_COMPACTIONS = 1
+_REV64_MAX_RED_COMPACTIONS = 2
+_REV64_MAX_L0_YELLOW_TURNS = 120
+_REV64_MAX_L0_RED_TURNS = 150
+_REV64_MAX_L0_YELLOW_STEPS = 700
+_REV64_MAX_L0_RED_STEPS = 900
+_REV64_MAX_DEFAULT_YELLOW_TURNS = 60
+_REV64_MAX_DEFAULT_RED_TURNS = 75
 
 
 def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
@@ -139,12 +141,12 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
         return [f"{label}: shift_budgets missing or not an object"]
 
     checks = (
-        ("yellow_steps", _REV32_MAX_YELLOW_STEPS),
-        ("red_steps", _REV32_MAX_RED_STEPS),
-        ("pcp_rotation_compactions", _REV32_MAX_PCP_COMPACTIONS),
-        ("red_compactions", _REV32_MAX_RED_COMPACTIONS),
-        ("yellow_turns", _REV32_MAX_DEFAULT_YELLOW_TURNS),
-        ("red_turns", _REV32_MAX_DEFAULT_RED_TURNS),
+        ("yellow_steps", _REV64_MAX_YELLOW_STEPS),
+        ("red_steps", _REV64_MAX_RED_STEPS),
+        ("pcp_rotation_compactions", _REV64_MAX_PCP_COMPACTIONS),
+        ("red_compactions", _REV64_MAX_RED_COMPACTIONS),
+        ("yellow_turns", _REV64_MAX_DEFAULT_YELLOW_TURNS),
+        ("red_turns", _REV64_MAX_DEFAULT_RED_TURNS),
     )
     for key, limit in checks:
         val = sb.get(key)
@@ -155,16 +157,18 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
     if isinstance(by_level, dict):
         l0_cfg = by_level.get("L0")
         if isinstance(l0_cfg, dict):
-            yt = l0_cfg.get("yellow_turns")
-            rt = l0_cfg.get("red_turns")
-            if isinstance(yt, (int, float)) and not isinstance(yt, bool) and yt > _REV32_MAX_L0_YELLOW_TURNS:
-                violations.append(
-                    f"{label}.shift_budgets.by_level.L0.yellow_turns={yt} (max {_REV32_MAX_L0_YELLOW_TURNS})"
-                )
-            if isinstance(rt, (int, float)) and not isinstance(rt, bool) and rt > _REV32_MAX_L0_RED_TURNS:
-                violations.append(
-                    f"{label}.shift_budgets.by_level.L0.red_turns={rt} (max {_REV32_MAX_L0_RED_TURNS})"
-                )
+            l0_checks = (
+                ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
+                ("red_turns", _REV64_MAX_L0_RED_TURNS),
+                ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
+                ("red_steps", _REV64_MAX_L0_RED_STEPS),
+            )
+            for key, limit in l0_checks:
+                val = l0_cfg.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > limit:
+                    violations.append(
+                        f"{label}.shift_budgets.by_level.L0.{key}={val} (max {limit})"
+                    )
     return violations
 
 
@@ -213,14 +217,14 @@ def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
         l1_v: str | None = "BYPASSED"
         l1 = _make_level(
             "fail",
-            "Shift budgets exceed Rev 32 halved ceilings: " + "; ".join(violations),
+            "Shift budgets exceed Rev 64 ceilings: " + "; ".join(violations),
             {"shift_budget_violations": violations},
         )
     else:
         l1_v = None
         l1 = _make_level(
             "pass",
-            "Shipped and active shift_budgets comply with Rev 32 halved ceilings.",
+            "Shipped and active shift_budgets comply with Rev 64 ceilings.",
             {"shift_budget_violations": []},
         )
 
@@ -253,10 +257,10 @@ def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
         if g_violations:
             return _make_level(
                 "fail",
-                "Downstream init shift_budgets exceed Rev 32 halved ceilings: " + "; ".join(g_violations),
+                "Downstream init shift_budgets exceed Rev 64 ceilings: " + "; ".join(g_violations),
                 {"shift_budget_violations": g_violations},
             )
-        return _make_level("pass", "Downstream init shift_budgets comply with Rev 32 ceilings.", {})
+        return _make_level("pass", "Downstream init shift_budgets comply with Rev 64 ceilings.", {})
 
     l3 = _l3_level_from_shared(init_res, _check_l3)
 

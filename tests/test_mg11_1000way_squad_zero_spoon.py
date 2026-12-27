@@ -138,7 +138,7 @@ def _make_mind_spec(
     return EphemeralMindSpec(
         cartridge=cartridge,
         context_slice=context_slice if context_slice is not None else {"organ": f"mod_{idx}"},
-        max_turns=1,
+        max_turns=1,  # anti-spoon-exempt: single-shot stateless ephemeral mind fixture
         output_schema=output_schema,
         mind_id=f"mind-{idx:04d}",
         max_retries=max_retries,
@@ -360,7 +360,7 @@ def test_openrouter_client_explicit_numeric_ceiling_enforced(
         allow_registry_fallback=False,
         cache_enabled=False,
         cache_path=None,
-        daily_budget_usd=0.0001,
+        daily_budget_usd=0.0001,  # anti-spoon-exempt: explicit numeric budget ceiling test fixture
         fail_open=True,
     )
     first = client_open.ask_text("call-1", use_cache=False)
@@ -383,7 +383,7 @@ def test_openrouter_client_explicit_numeric_ceiling_enforced(
         allow_registry_fallback=False,
         cache_enabled=False,
         cache_path=None,
-        daily_budget_usd=0.0001,
+        daily_budget_usd=0.0001,  # anti-spoon-exempt: explicit numeric budget ceiling test fixture
         fail_open=False,
     )
     assert client_strict.ask_text("strict-1", use_cache=False).ok is True
@@ -1086,7 +1086,7 @@ def test_p1_3_invalid_task_input_raises_with_zero_sibling_tasks_executed() -> No
     )
     tasks: list[Any] = [
         _make_mind_spec(0),
-        {"context_slice": "bad", "max_turns": 0},
+        {"context_slice": "bad", "max_turns": 0},  # anti-spoon-exempt: invalid-input ValueError fixture
         _make_mind_spec(2),
     ]
 

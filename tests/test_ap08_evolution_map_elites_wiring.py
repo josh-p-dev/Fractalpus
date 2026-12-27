@@ -11,6 +11,7 @@ import subprocess
 import pytest
 
 from fractalpus.arena.gepa_evolve_loop import load_rejected_patch_hashes
+from fractalpus.autophagy.runtime import score_organ_roi_from_ledger
 from fractalpus.effective_work import evaluate_decision_effect_gates
 from fractalpus.evolution import (
     DEFAULT_E_VALUE_THRESHOLD,
@@ -45,10 +46,11 @@ def verified_pair(rows, capability):
     assert invoked["event_id"] == effective["parent_event_id"]
     assert invoked["provenance"] == effective["provenance"] == "live"
     assert evaluate_decision_effect_gates(decision_gate_record(invoked))["effective_state"] == "INVOKED"
-    detail = effective["detail"]
+    record = decision_gate_record(effective)
+    detail = record["detail"]
     assert detail["decision_effect"]["schema_version"] == "DecisionEffectV1"
     assert detail["decision_effect"]["provenance"] == "live_execution"
-    gates = evaluate_decision_effect_gates(decision_gate_record(effective))
+    gates = evaluate_decision_effect_gates(record)
     assert gates["effective_state"] == "EFFECTIVE", gates
     assert all(gates["gates"].values())
     assert gates["consumer_id"] != gates["producer_id"]
@@ -79,6 +81,11 @@ def test_repository_consumer_initializes_ingests_and_promotes(tmp_path: Path):
     verified_pair(events(tmp_path, "strategy_selection"), "evolution")
     receipt = json.loads(Path(result["ledger_path"]).read_text(encoding="utf-8"))
     assert {row["execution_id"] for row in read_ledger_events(tmp_path)} == {receipt["execution_id"]}
+
+    roi = score_organ_roi_from_ledger(tmp_path, emit_ledger=False)
+    for organ in ("map_elites", "evolution"):
+        assert roi["organ_scores"][organ]["effective"] == 1
+        assert organ in roi["keep_organs"]
 
     assert not evolve_repo_strategies(tmp_path)["effective"]
     assert initialize_archive(tmp_path, emit_ledger=False).cell_digest() == archive.cell_digest()

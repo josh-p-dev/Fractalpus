@@ -45,10 +45,14 @@ _DEFAULT_OUTCOME_FILES: tuple[tuple[str, Path], ...] = (
 
 
 def decision_gate_record(event: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate the ledger's live label without changing the stored event."""
+    """Expose canonical decision evidence without changing the stored event."""
     record = dict(event)
     if record.get("provenance") == "live":
         record["provenance"] = PROVENANCE_LIVE
+    detail = record.get("detail")
+    benefit = detail.get("measured_benefit") if isinstance(detail, Mapping) else None
+    if isinstance(benefit, Mapping) and "decision_effect" in benefit:
+        record["detail"] = {**detail, "decision_effect": benefit["decision_effect"]}
     return record
 
 
@@ -107,6 +111,12 @@ class DecisionReceipt:
         if gates["effective_state"] != "EFFECTIVE":
             return
         detail["operational_credit"] = gates["operational_credit"]
+        # The organ ledger requires "live", while the decision schema requires
+        # "live_execution". Attach the verified delta to the measured update
+        # so ROI counts persisted changes without crediting projected savings.
+        updates = {k: evidence[k] for k in ("archive_updates", "strategy_updates") if k in evidence}
+        if updates:
+            detail["measured_benefit"] = {**updates, "decision_effect": detail.pop("decision_effect")}
         emit_organ_event(
             self.root, capability_id=parent["capability_id"], state="effective",
             provenance=parent["provenance"], execution_id=parent["execution_id"],

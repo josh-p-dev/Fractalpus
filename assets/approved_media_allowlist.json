@@ -28,6 +28,12 @@
       "kind": "synthetic_artwork",
       "approved_by": "Fractalpus maintainers (W7-Immune #1754, GH-3 PR #1700)",
       "reason": "Pre-approved synthetic swarm artwork pending merge from PR #1700 (non-capture)."
+    },
+    {
+      "path": "docs/assets/use-your-brain-joe-bartolozzi.gif",
+      "kind": "synthetic_artwork",
+      "approved_by": "Fractalpus maintainers (Stage 4 S4-1 PR #2720)",
+      "reason": "Earned Founder-approved Joe Bartolozzi reaction GIF for Unified Sleep Brain E5/E6 receipt (public non-capture media)."
     }
   ]
 }

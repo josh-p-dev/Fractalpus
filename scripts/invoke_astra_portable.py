@@ -806,18 +806,128 @@ def _run_self_test() -> int:
     return 0
 
 
+_P0_P1_FINDING_RE = re.compile(
+    r"(?im)(?:\*\*\[?P[01]\]?|\bseverity\s*[:=]\s*`?P[01]`?|\bP[01]\s*(?:\u2014|-|\u2013|:)|\bP[01]\b[^\n]{0,40}\b(?:bug|finding|defect|block|fail|bypass|critical|high)\b)"
+)
+
+
+def _report_has_p0_or_p1_findings(output_text: str) -> bool:
+    """Return True if an Astra report appears to contain P0 or P1 findings."""
+    return bool(output_text and output_text.strip() and _P0_P1_FINDING_RE.search(output_text))
+
+
+def _append_scar_compilation_receipt(repo_root: Path, receipt_payload: dict[str, object]) -> None:
+    try:
+        receipts_path = repo_root / ".ops" / "rsi" / "scar_compilation_receipts.jsonl"
+        receipts_path.parent.mkdir(parents=True, exist_ok=True)
+        with receipts_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(receipt_payload, sort_keys=True, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _harvest_scars_post_pass1(
     output_path: Path,
     *,
-    plan_out: Path,
+    plan_out: Path | None = None,
+    rules_out: Path | None = None,
+    repo_root: Path | None = None,
     harvester_mod=None,
+    compiler_mod=None,
 ) -> dict[str, object]:
-    """Invoke astra_scar_harvester (strictly dry-run) on a freshly written Pass-1 Astra report.
+    """Compile live 0%-FP scar rules from Astra P0/P1 findings via ``scar_compiler``.
 
-    Never duplicates scar parsing, sanitization, or draft schema logic.
-    Mutations are reserved for the standalone ``astra_scar_harvester.py --apply`` CLI.
-    Errors are surfaced explicitly in ``error`` rather than swallowed.
+    Invokes ``fractalpus.rsi.scar_compiler.compile_scars_from_astra_report()``
+    writing verified 0%-FP rules to ``.ops/rsi/compiled_scar_rules.json`` and
+    logging structured receipts. Gracefully degrades if ``scar_compiler`` is absent.
     """
+    base_root = repo_root.resolve() if repo_root is not None else output_path.resolve().parent
+    target_rules = (
+        rules_out.resolve()
+        if rules_out is not None
+        else (base_root / ".ops" / "rsi" / "compiled_scar_rules.json")
+    )
+
+    comp = compiler_mod
+    if comp is None:
+        try:
+            import importlib
+
+            comp = importlib.import_module("fractalpus.rsi.scar_compiler")
+        except ImportError:
+            comp = None
+
+    if comp is not None and callable(getattr(comp, "compile_scars_from_astra_report", None)):
+        compile_fn = getattr(comp, "compile_scars_from_astra_report")
+        try:
+            try:
+                comp_res = compile_fn(output_path, rules_out=target_rules, repo_root=base_root)
+            except TypeError:
+                try:
+                    comp_res = compile_fn(output_path, output_path=target_rules)
+                except TypeError:
+                    comp_res = compile_fn(output_path)
+
+            res_dict = comp_res if isinstance(comp_res, dict) else {"result": comp_res}
+            compiled_rules = res_dict.get("compiled_rules") or res_dict.get("rules") or []
+            compiled_count = int(
+                res_dict.get("compiled_count")
+                if isinstance(res_dict.get("compiled_count"), int)
+                else (len(compiled_rules) if isinstance(compiled_rules, list) else 0)
+            )
+            out_rules_path = str(res_dict.get("rules_path") or res_dict.get("output_path") or target_rules)
+            applied = bool(res_dict.get("applied", compiled_count > 0 or Path(out_rules_path).is_file()))
+            receipt_row: dict[str, object] = {
+                "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "source_report": str(output_path),
+                "rules_path": out_rules_path,
+                "compiled_count": compiled_count,
+                "applied": applied,
+                "compiler": "fractalpus.rsi.scar_compiler",
+                "error": res_dict.get("error"),
+            }
+            if repo_root is not None:
+                _append_scar_compilation_receipt(base_root, receipt_row)
+            return {
+                "path": out_rules_path,
+                "count": compiled_count,
+                "error": str(res_dict["error"]) if res_dict.get("error") else None,
+                "applied": applied,
+                "compiler_available": True,
+                "receipt": receipt_row,
+            }
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            if repo_root is not None:
+                _append_scar_compilation_receipt(
+                    base_root,
+                    {
+                        "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "source_report": str(output_path),
+                        "rules_path": str(target_rules),
+                        "compiled_count": 0,
+                        "applied": False,
+                        "compiler": "fractalpus.rsi.scar_compiler",
+                        "error": err_msg,
+                    },
+                )
+            return {
+                "path": str(target_rules),
+                "count": 0,
+                "error": err_msg,
+                "applied": False,
+                "compiler_available": True,
+            }
+
+    if plan_out is None:
+        return {
+            "path": str(target_rules),
+            "count": 0,
+            "error": None,
+            "applied": False,
+            "compiler_available": False,
+        }
+
     mod = harvester_mod if harvester_mod is not None else astra_scar_harvester
     if mod is None:
         return {
@@ -825,6 +935,7 @@ def _harvest_scars_post_pass1(
             "count": 0,
             "error": "astra_scar_harvester_unavailable",
             "applied": False,
+            "compiler_available": False,
         }
     try:
         records = mod.parse_receipt_file(output_path)
@@ -836,6 +947,7 @@ def _harvest_scars_post_pass1(
                 "count": len(plan.get("actions", [])),
                 "error": f"draft_actions_plan_invalid: {'; '.join(plan_errs)}",
                 "applied": False,
+                "compiler_available": False,
             }
         plan_out.parent.mkdir(parents=True, exist_ok=True)
         plan_out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -844,6 +956,7 @@ def _harvest_scars_post_pass1(
             "count": len(plan.get("actions", [])),
             "error": None,
             "applied": False,
+            "compiler_available": False,
         }
     except Exception as exc:
         return {
@@ -851,6 +964,7 @@ def _harvest_scars_post_pass1(
             "count": 0,
             "error": f"{type(exc).__name__}: {exc}",
             "applied": False,
+            "compiler_available": False,
         }
 
 
@@ -1139,16 +1253,21 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         scar_harvest_count = 0
         scar_harvest_error: str | None = None
         scar_harvest_applied = False
-        if (
+        should_compile_scars = (
             exit_code == 0
             and args.output is not None
-            and fresh_output_text
-            and args.harvest_scars_out is not None
-            and args.pass_index == 1
-        ):
+            and bool(fresh_output_text)
+            and (
+                (args.harvest_scars_out is not None and args.pass_index == 1)
+                or ((cwd / ".ops").is_dir() and _report_has_p0_or_p1_findings(fresh_output_text))
+            )
+        )
+        if should_compile_scars:
+            assert args.output is not None
             harvest = _harvest_scars_post_pass1(
                 args.output,
                 plan_out=args.harvest_scars_out,
+                repo_root=cwd,
             )
             scar_harvest_path = str(harvest["path"])
             scar_harvest_count = int(harvest["count"])

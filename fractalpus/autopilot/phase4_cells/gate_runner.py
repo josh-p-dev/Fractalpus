@@ -30,6 +30,7 @@ from fractalpus.autopilot.phase4_cells.cone_discovery import (
     discover_cone_1,
 )
 from fractalpus.autopilot.phase4_cells.syntax_scanners import _check_conflict_markers
+from fractalpus.autopilot.phase4_cells.verify_blood import verify_blood_cone
 from fractalpus.autopilot.phase4_cells.verify_go import _verify_go_cone
 from fractalpus.autopilot.phase4_cells.verify_python import _verify_python_cone
 from fractalpus.autopilot.phase4_cells.verify_rust import _verify_rust_cone
@@ -174,8 +175,21 @@ def _select_cone_tests(
     cone_files: Sequence[str],
     *,
     include_always_on_invariants: bool = True,
+    ci_verified_head_sha: str | None = None,
+    head_sha: str | None = None,
 ) -> list[str]:
     from fractalpus.incremental_ci import ALWAYS_ON_INVARIANT_TESTS, select_affected_tests
+
+    has_py_changes = any(
+        _norm_rel(str(f)).endswith(".py") for f in changed_files
+    )
+    ci_verified_exact = bool(
+        ci_verified_head_sha and head_sha and ci_verified_head_sha.strip() == head_sha.strip()
+    )
+
+    # Zero pytest overhead on non-Python PRs (e.g. pure .blood crates) unless a .py test is in cone.
+    if not has_py_changes:
+        return []
 
     selected: set[str] = set()
     try:
@@ -191,7 +205,7 @@ def _select_cone_tests(
     except Exception:
         pass
 
-    if include_always_on_invariants:
+    if include_always_on_invariants and not ci_verified_exact:
         for inv in ALWAYS_ON_INVARIANT_TESTS:
             norm = _norm_rel(inv)
             if (repo_root / norm).is_file():
@@ -217,6 +231,8 @@ def run_phase4_semantic_gate(
     run_lint_type: bool = True,
     run_cone_tests: bool = True,
     include_always_on_invariants: bool = True,
+    ci_verified_head_sha: str | None = None,
+    head_sha: str | None = None,
     command_runner: Callable[..., Any] | None = None,
     pytest_runner: Callable[..., Any] | None = None,
     timeout_s: float = 60.0,
@@ -245,6 +261,7 @@ def run_phase4_semantic_gate(
         ts_cone = [f for f in cone_files if _detect_lang(f) == "typescript"]
         rs_cone = [f for f in cone_files if _detect_lang(f) == "rust"]
         go_cone = [f for f in cone_files if _detect_lang(f) == "go"]
+        blood_cone = sorted({f for f in (*norm_changed, *cone_files) if f.endswith(".blood")})
 
         s1_viols: list[SemanticViolation] = []
         s2_import_viols: list[SemanticViolation] = []
@@ -252,7 +269,7 @@ def run_phase4_semantic_gate(
         # Conflict marker check for any non-code changed files too
         check_markers_fn = _facade_attr("_check_conflict_markers", _check_conflict_markers)
         for f in cone_files:
-            if _detect_lang(f) is None and (root / f).is_file():
+            if _detect_lang(f) is None and not f.endswith(".blood") and (root / f).is_file():
                 try:
                     src = (root / f).read_text(encoding="utf-8", errors="replace")
                     s1_viols.extend(check_markers_fn(f, src))
@@ -277,6 +294,18 @@ def run_phase4_semantic_gate(
             v1, v2 = _facade_attr("_verify_go_cone", _verify_go_cone)(root, go_cone, all_file_set)
             s1_viols.extend(v1)
             s2_import_viols.extend(v2)
+        blood_info: dict[str, Any] | None = None
+        if blood_cone:
+            bv1, bv2, blood_info = _facade_attr("verify_blood_cone", verify_blood_cone)(
+                root,
+                blood_cone,
+                command_runner=command_runner,
+                run_tests=run_cone_tests,
+                timeout_s=min(float(timeout_s), 8.0),
+            )
+            s1_viols.extend(bv1)
+            s2_import_viols.extend(bv2)
+            stages["stage_blood_verify"] = blood_info
 
         clobber_viols = _facade_attr("_check_semantic_clobber", _check_semantic_clobber)(
             root, norm_changed, base_snapshots, ours_snapshots, theirs_snapshots
@@ -315,13 +344,24 @@ def run_phase4_semantic_gate(
             "violations": len(s2_viols),
         }
 
-        # Stage 3: incremental_ci cone tests + ALWAYS_ON_INVARIANT_TESTS
-        selected_list = _facade_attr("_select_cone_tests", _select_cone_tests)(
-            root,
-            norm_changed,
-            cone_files,
-            include_always_on_invariants=include_always_on_invariants,
-        )
+        # Stage 3: incremental_ci cone tests + ALWAYS_ON_INVARIANT_TESTS (skipped if zero .py or CI-verified SHA)
+        select_fn = _facade_attr("_select_cone_tests", _select_cone_tests)
+        try:
+            selected_list = select_fn(
+                root,
+                norm_changed,
+                cone_files,
+                include_always_on_invariants=include_always_on_invariants,
+                ci_verified_head_sha=ci_verified_head_sha,
+                head_sha=head_sha,
+            )
+        except TypeError:
+            selected_list = select_fn(
+                root,
+                norm_changed,
+                cone_files,
+                include_always_on_invariants=include_always_on_invariants,
+            )
         selected_tests = tuple(selected_list)
         s3_viols: list[SemanticViolation] = []
         s3_ran = False

@@ -57,6 +57,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "octopus_brain",
         "quality_gates",
         "wire_mesh",
+        "sys_ffi",
         "cli",
     ]
 }
@@ -120,6 +121,7 @@ priv fn capabilities_json() -> str needs {} {
             "octopus-brain",
             "quality-gates",
             "wire-mesh",
+            "sys-ffi",
         ],
         linked_crates: canonical_crates(),
         fallback_commands: [],

@@ -29,7 +29,7 @@ is_no_daemon_msg() {
 
 echo "Checking Blood daemon status for DB: ${SHARED_DB}"
 set +e
-STATUS_OUT="$("${BLOOD_EXE}" daemon status --db "${SHARED_DB}" 2>&1)"
+STATUS_OUT="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u DYLD_INSERT_LIBRARIES "${BLOOD_EXE}" daemon status --db "${SHARED_DB}" 2>&1)"
 STATUS_RC=$?
 set -e
 
@@ -40,7 +40,7 @@ if [ "${STATUS_RC}" -eq 0 ]; then
   else
     echo "Stopping active Blood daemon..."
     set +e
-    STOP_OUT="$("${BLOOD_EXE}" daemon stop --db "${SHARED_DB}" 2>&1)"
+    STOP_OUT="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u DYLD_INSERT_LIBRARIES "${BLOOD_EXE}" daemon stop --db "${SHARED_DB}" 2>&1)"
     STOP_RC=$?
     set -e
     echo "Daemon stop output: ${STOP_OUT}"

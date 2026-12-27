@@ -544,10 +544,10 @@ jobs:
               or version_json.get("unified") is not True
               or not isinstance(version_crates, int)
               or isinstance(version_crates, bool)
-              or version_crates != 16
+              or version_crates != 17
           ):
               raise SystemExit(
-                  f"version --json must report ok=true, unified=true, and crates=16: {version_json}"
+                  f"version --json must report ok=true, unified=true, and crates=17: {version_json}"
               )
           print(f"version --json OK: {version_json}")
 
@@ -558,14 +558,14 @@ jobs:
           if (
               self_test_json.get("ok") is not True
               or type(passed) is not int
-              or passed != 16
+              or passed != 17
               or type(total) is not int
-              or total != 16
+              or total != 17
               or not isinstance(crates, list)
-              or len(crates) != 16
+              or len(crates) != 17
           ):
               raise SystemExit(
-                  f"self-test --json must report ok=true, passed=16, total=16, and 16 crates: {self_test_json}"
+                  f"self-test --json must report ok=true, passed=17, total=17, and 17 crates: {self_test_json}"
               )
           seen_crates: set[str] = set()
           for entry in crates:
@@ -592,9 +592,9 @@ jobs:
               if crate_id in seen_crates:
                   raise SystemExit(f"Duplicate self-test crate identity: {crate_id!r}")
               seen_crates.add(crate_id)
-          if len(seen_crates) != 16:
+          if len(seen_crates) != 17:
               raise SystemExit(
-                  f"self-test --json expected 16 unique passing crates, got {len(seen_crates)}: {self_test_json}"
+                  f"self-test --json expected 17 unique passing crates, got {len(seen_crates)}: {self_test_json}"
               )
           EXPECTED_CRATES = frozenset(
               {
@@ -613,6 +613,7 @@ jobs:
                   "octopus_brain",
                   "quality_gates",
                   "wire_mesh",
+                  "sys_ffi",
                   "cli",
               }
           )

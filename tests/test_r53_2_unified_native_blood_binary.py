@@ -1721,9 +1721,10 @@ with tempfile.TemporaryDirectory() as td:
         "octopus_brain",
         "quality_gates",
         "wire_mesh",
+        "sys_ffi",
         "cli",
     ]
-    expected_count = 16
+    expected_count = 17
     assert len(expected_crates) == expected_count
     good_crates = [{"crate": name, "passed": True} for name in expected_crates]
     invented_crates = [{"crate": f"invented_{i}", "passed": True} for i in range(expected_count)]
@@ -1740,7 +1741,7 @@ with tempfile.TemporaryDirectory() as td:
     assert _run_smoke(base).returncode == 0
     for key in ("passed", "total"):
         receipt = json.loads(base["self-test"])
-        receipt[key] = 16.0
+        receipt[key] = 17.0
         assert _run_smoke({**base, "self-test": json.dumps(receipt)}).returncode != 0
     for case, malformed in (
         ("benign", {"decision": "allow", "permissionDecision": "ask"}),

@@ -235,8 +235,8 @@ function Assert-StrictVersionJson {
     if ($unifiedVal -ne $true) {
         throw "version --json .unified != true: $RawJson"
     }
-    if ($cratesVal -ne 16) {
-        throw "version --json .crates != 16 (got $cratesVal): $RawJson"
+    if ($cratesVal -ne 17) {
+        throw "version --json .crates != 17 (got $cratesVal): $RawJson"
     }
     if ($obj.PSObject.Properties.Name -ccontains 'version') {
         $verStr = Assert-JsonString -Obj $obj -Field 'version' -Label 'version --json' -RawJson $RawJson
@@ -260,14 +260,14 @@ function Assert-StrictSelfTestJson {
     if ($okVal -ne $true) {
         throw "self-test --json .ok != true: $RawJson"
     }
-    if ($totalVal -ne 16) {
-        throw "self-test --json .total != 16 (got $totalVal): $RawJson"
+    if ($totalVal -ne 17) {
+        throw "self-test --json .total != 17 (got $totalVal): $RawJson"
     }
-    if ($passedVal -ne 16) {
-        throw "self-test --json .passed != 16 (got $passedVal): $RawJson"
+    if ($passedVal -ne 17) {
+        throw "self-test --json .passed != 17 (got $passedVal): $RawJson"
     }
-    if ($cratesArr.Count -ne 16) {
-        throw "self-test --json .crates must contain 16 entries (got $($cratesArr.Count)): $RawJson"
+    if ($cratesArr.Count -ne 17) {
+        throw "self-test --json .crates must contain 17 entries (got $($cratesArr.Count)): $RawJson"
     }
     $parsedCrates = New-Object System.Collections.Generic.List[string]
     foreach ($entry in $cratesArr) {
@@ -277,8 +277,8 @@ function Assert-StrictSelfTestJson {
         $parsedCrates.Add([string]$entry)
     }
     $actualCrates = @($parsedCrates | Sort-Object -Unique)
-    if ($actualCrates.Count -ne 16) {
-        throw "self-test --json .crates must contain 16 unique non-empty strings: $RawJson"
+    if ($actualCrates.Count -ne 17) {
+        throw "self-test --json .crates must contain 17 unique non-empty strings: $RawJson"
     }
     $diff = Compare-Object -ReferenceObject $CanonicalCrates -DifferenceObject $actualCrates -CaseSensitive
     if ($null -ne $diff) {
@@ -411,20 +411,20 @@ function Invoke-JsonAndSummarySelfTest {
     & $assertReject 'packs count:1.0' { Assert-StrictSmartScriptsPacksJson -RawJson '{"ok":true,"count":1.0,"packs":[{"skill_id":"x"}]}' }
 
     # version --json positive + negative fixtures
-    Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":16,"version":"0.1.0"}'
-    & $assertReject 'version ok:"true"' { Assert-StrictVersionJson -RawJson '{"ok":"true","unified":true,"crates":16}' }
-    & $assertReject 'version unified:1' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":1,"crates":16}' }
-    & $assertReject 'version crates:16.0' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":16.0}' }
-    & $assertReject 'version crates:"16"' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":"16"}' }
+    Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":17,"version":"0.1.0"}'
+    & $assertReject 'version ok:"true"' { Assert-StrictVersionJson -RawJson '{"ok":"true","unified":true,"crates":17}' }
+    & $assertReject 'version unified:1' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":1,"crates":17}' }
+    & $assertReject 'version crates:17.0' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":17.0}' }
+    & $assertReject 'version crates:"17"' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":"17"}' }
 
     # self-test --json positive + negative fixtures
     $cratesJson = ($CanonicalCrates | ForEach-Object { "`"$_`"" }) -join ','
-    Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":16,`"passed`":16,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates
-    & $assertReject 'self-test total:15.8' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":15.8,`"passed`":16,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    & $assertReject 'self-test passed:16.0' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":16,`"passed`":16.0,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    & $assertReject 'self-test ok:"true"' { Assert-StrictSelfTestJson -RawJson "{`"ok`":`"true`",`"total`":16,`"passed`":16,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    $badCrates = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16'
-    & $assertReject 'self-test non-string crates' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":16,`"passed`":16,`"crates`":[$badCrates]}" -CanonicalCrates $CanonicalCrates }
+    Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":17,`"passed`":17,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates
+    & $assertReject 'self-test total:16.8' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":16.8,`"passed`":17,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    & $assertReject 'self-test passed:17.0' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":17,`"passed`":17.0,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    & $assertReject 'self-test ok:"true"' { Assert-StrictSelfTestJson -RawJson "{`"ok`":`"true`",`"total`":17,`"passed`":17,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    $badCrates = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17'
+    & $assertReject 'self-test non-string crates' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":17,`"passed`":17,`"crates`":[$badCrates]}" -CanonicalCrates $CanonicalCrates }
 
     # hooks safety positive + negative fixtures
     Assert-StrictHooksSafetyJson -RawJson '{"decision":"allow"}' -ExpectedDecision 'allow' -Label 'selftest-allow'
@@ -507,8 +507,8 @@ function Get-CanonicalCrateInventory {
     }
     $crates.Add('cli')
     $sorted = @($crates | Sort-Object -Unique)
-    if ($sorted.Count -ne 16) {
-        throw "Canonical crate inventory count mismatch: expected 16, got $($sorted.Count): $($sorted -join ', ')"
+    if ($sorted.Count -ne 17) {
+        throw "Canonical crate inventory count mismatch: expected 17, got $($sorted.Count): $($sorted -join ', ')"
     }
     return $sorted
 }

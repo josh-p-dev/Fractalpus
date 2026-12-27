@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from functools import lru_cache
 import json
 import os
@@ -32,6 +33,36 @@ _DEFAULT_EXPIRY_UTC = (
 ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 _MAX_EVIDENCE_PER_TABLET = 12
+COMPILED_TABLETS_RELPATH = Path(".ops/rsi/compiled_arrival_tablets.json")
+MAX_TABLET_BYTES = 4096
+_COMPILED_LANG_SUFFIXES: dict[str, frozenset[str]] = {
+    "python": frozenset({".py", ".pyw", ".pyi"}),
+    "rust": frozenset({".rs"}),
+    "typescript": frozenset({".ts", ".tsx", ".mts", ".cts"}),
+    "javascript": frozenset({".js", ".jsx", ".mjs", ".cjs"}),
+    "blood": frozenset({".blood", ".bld"}),
+    "shell": frozenset({".sh", ".bash", ".zsh", ".ps1", ".cmd", ".bat"}),
+    "generic": frozenset(),
+}
+_SKIP_WALK_DIRS = frozenset(
+    {".git", ".ops", "node_modules", "__pycache__", "target", ".blood-cache", ".venv", "venv", "dist", "build"}
+)
+_AST_CALL_PRED_RE = re.compile(
+    r"^ast:call:([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?::(missing_kwarg|kwarg_true):([A-Za-z_]\w*))?$"
+)
+_AST_IMPORT_PRED_RE = re.compile(r"^ast:import:([A-Za-z_]\w*)$")
+_REQUIRED_COMPILED_FIELDS = (
+    "tablet_id",
+    "title",
+    "severity",
+    "falsifies_assumption",
+    "expiry_utc",
+    "language",
+    "kind",
+    "pattern_or_ast_predicate",
+    "source_pr",
+    "rule_id",
+)
 
 # Targeted hot-path defaults per tablet so default runs stay well under 5ms.
 _DEFAULT_HOT_PATHS: dict[str, tuple[str, ...]] = {
@@ -174,6 +205,25 @@ class ArrivalTablet:
     probe: Callable[[Path, Sequence[Path] | None], tuple[TabletVerdict, list[str]]]
     firing_count: int = 0
     prevented_count: int = 0
+    affected_globs: tuple[str, ...] = ()
+    language: str = "generic"
+    source_rule_id: str = ""
+    source_pr: str = ""
+    compiled: bool = False
+
+    def is_eligible_path(self, rel: Path) -> bool:
+        """Return True if ``rel`` (repo-relative) should be checked by this tablet."""
+        if not self.compiled:
+            return _eligible(self.tablet_id, rel)
+        posix = rel.as_posix().replace("\\", "/").removeprefix("./")
+        if posix == ".ops" or posix.startswith(".ops/") or _is_self_guard_file(rel):
+            return False
+        suffixes = _COMPILED_LANG_SUFFIXES.get(self.language, frozenset())
+        if suffixes and rel.suffix.lower() not in suffixes:
+            return False
+        if self.affected_globs and not any(_tablet_glob_match(posix, g) for g in self.affected_globs):
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -800,9 +850,311 @@ def _probe_missing_repo_fake_credits(files: _Sources) -> _Result:
 # ---------------------------------------------------------------------------
 
 
-def default_arrival_tablets() -> list[ArrivalTablet]:
-    """Return the 6 canonical C5 Arrival Tablets for recurring P0 failure families."""
+@lru_cache(maxsize=4096)
+def _tablet_glob_match(path: str, glob: str) -> bool:
+    """Segment-aware glob matcher where ``**`` may span zero or more directories."""
+    head, _, rest = glob.removeprefix("./").partition("/")
+    name, _, tail = path.partition("/")
+    if head == "**":
+        return not rest or _tablet_glob_match(path, rest) or bool(tail and _tablet_glob_match(tail, glob))
+    return fnmatchcase(name, head) and (
+        (not rest and not tail) or bool(rest and tail and _tablet_glob_match(tail, rest))
+    )
+
+
+def _ast_node_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _ast_node_name(node.value)
+        return f"{base}.{node.attr}" if base else ""
+    return ""
+
+
+def _ast_eager_import_lines(node: ast.AST, module: str) -> list[int]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return []
+    hits: list[int] = []
+    if isinstance(node, ast.Import) and any(a.name.split(".")[0] == module for a in node.names):
+        hits.append(node.lineno)
+    elif isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").split(".")[0] == module:
+        hits.append(node.lineno)
+    children: Sequence[ast.AST] | Any = ast.iter_child_nodes(node)
+    if isinstance(node, ast.If) and _ast_node_name(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+        children = node.orelse
+    elif isinstance(node, ast.Try) and any(
+        h.type and any(_ast_node_name(t) in ("ImportError", "builtins.ImportError", "ModuleNotFoundError") for t in ast.walk(h.type))
+        for h in node.handlers
+    ):
+        children = (*node.handlers, *node.orelse, *node.finalbody)
+    for child in children:
+        hits.extend(_ast_eager_import_lines(child, module))
+    return hits
+
+
+def _ast_predicate_lines(tree: ast.Module, predicate: str) -> list[int]:
+    imp_match = _AST_IMPORT_PRED_RE.fullmatch(predicate)
+    if imp_match:
+        return sorted(set(_ast_eager_import_lines(tree, imp_match.group(1))))
+    call_match = _AST_CALL_PRED_RE.fullmatch(predicate)
+    if not call_match and predicate not in ("ast:bare_except", "ast:except_pass", "ast:assert_false"):
+        raise ValueError(f"Unsupported AST predicate: {predicate}")
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if call_match and isinstance(node, ast.Call):
+            if _ast_node_name(node.func) != call_match.group(1):
+                continue
+            op, key = call_match.group(2), call_match.group(3)
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            if (
+                not op
+                or (op == "missing_kwarg" and key not in kwargs and None not in kwargs)
+                or (op == "kwarg_true" and isinstance(kwargs.get(key), ast.Constant) and kwargs[key].value is True)
+            ):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.ExceptHandler):
+            if predicate == "ast:bare_except" and node.type is None:
+                hits.append(node.lineno)
+            elif predicate == "ast:except_pass" and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                hits.append(node.lineno)
+        elif predicate == "ast:assert_false" and isinstance(node, ast.Assert):
+            if isinstance(node.test, ast.Constant) and node.test.value is False:
+                hits.append(node.lineno)
+    return sorted(set(hits))
+
+
+def serialize_compiled_tablet(spec: dict[str, Any]) -> dict[str, Any]:
+    """Validate and compact a compiled ArrivalTablet spec to strictly <4KB JSON."""
+    missing = [k for k in _REQUIRED_COMPILED_FIELDS if not str(spec.get(k) or "").strip()]
+    if missing:
+        raise ValueError(f"Missing required compiled tablet fields: {', '.join(missing)}")
+    severity = str(spec["severity"]).upper()
+    if severity not in ("BLOCKED_P0", "FALSIFIED"):
+        raise ValueError(f"Invalid compiled tablet severity: {severity!r}")
+    language = str(spec["language"]).lower()
+    if language not in _COMPILED_LANG_SUFFIXES:
+        raise ValueError(f"Invalid compiled tablet language: {language!r}")
+    kind = str(spec["kind"])
+    if kind not in ("ast_predicate", "regex"):
+        raise ValueError(f"Invalid compiled tablet kind: {kind!r}")
+    _parse_utc(str(spec["expiry_utc"]))
+    globs = [str(g).replace("\\", "/").removeprefix("./") for g in (spec.get("affected_globs") or []) if str(g).strip()]
+    clean: dict[str, Any] = {
+        "tablet_id": str(spec["tablet_id"]).strip(),
+        "title": " ".join(str(spec["title"]).split())[:200],
+        "severity": severity,
+        "falsifies_assumption": " ".join(str(spec["falsifies_assumption"]).split())[:320],
+        "expiry_utc": str(spec["expiry_utc"]).strip(),
+        "language": language,
+        "kind": kind,
+        "pattern_or_ast_predicate": str(spec["pattern_or_ast_predicate"]),
+        "affected_globs": globs,
+        "source_pr": str(spec["source_pr"]).strip(),
+        "rule_id": str(spec["rule_id"]).strip(),
+        "wave_id": str(spec.get("wave_id") or "").strip(),
+        "created_wave_index": int(spec.get("created_wave_index") or 0),
+        "expires_after_waves": int(spec.get("expires_after_waves") or 5),
+        "active": bool(spec.get("active", True)),
+    }
+    encoded = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(encoded) >= MAX_TABLET_BYTES:
+        clean["title"] = clean["title"][:80]
+        clean["falsifies_assumption"] = clean["falsifies_assumption"][:120]
+        encoded = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(encoded) >= MAX_TABLET_BYTES:
+        raise ValueError(f"Compiled tablet {clean['tablet_id']} exceeds {MAX_TABLET_BYTES} bytes ({len(encoded)})")
+    return clean
+
+
+def format_tablet_card(tablet: ArrivalTablet | dict[str, Any]) -> str:
+    """Format a compact (<4KB) single-block summary card for a tablet."""
+    if isinstance(tablet, ArrivalTablet):
+        tid, sev, exp = tablet.tablet_id, tablet.severity, tablet.expiry_utc
+        assumption, src = tablet.falsifies_assumption, tablet.source_pr or "canonical"
+        globs = ",".join(tablet.affected_globs) or "hot-paths"
+    else:
+        tid = str(tablet.get("tablet_id", ""))
+        sev = str(tablet.get("severity", "BLOCKED_P0"))
+        exp = str(tablet.get("expiry_utc", ""))
+        assumption = str(tablet.get("falsifies_assumption", ""))
+        src = str(tablet.get("source_pr") or "canonical")
+        globs = ",".join(tablet.get("affected_globs") or ()) or "hot-paths"
+    card = f"[{tid} | {sev} | src={src} | exp={exp}] scope={globs} — {' '.join(assumption.split())}"
+    raw = card.encode("utf-8")
+    if len(raw) >= MAX_TABLET_BYTES:
+        card = raw[: MAX_TABLET_BYTES - 4].decode("utf-8", errors="ignore") + "..."
+    return card
+
+
+def _iter_matching_repo_files(
+    root: Path, globs: tuple[str, ...], suffixes: frozenset[str], max_files: int = 256
+) -> tuple[list[Path], bool]:
+    """Return ``(matching_files, truncated)``, inspecting explicit literal paths first."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    patterns = [g.replace("\\", "/").removeprefix("./") for g in globs] or ["**"]
+    literals = [p for p in patterns if not any(c in p for c in "*?[")]
+    wildcards = [p for p in patterns if any(c in p for c in "*?[")]
+    for clean in literals:
+        cand = root / clean
+        if cand.is_file() and (not suffixes or cand.suffix.lower() in suffixes) and cand not in seen:
+            seen.add(cand)
+            found.append(cand)
+    for clean in wildcards:
+        prefix_parts = []
+        for part in clean.split("/"):
+            if any(c in part for c in "*?["):
+                break
+            prefix_parts.append(part)
+        start = root.joinpath(*prefix_parts) if prefix_parts else root
+        if not start.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
+            for fname in sorted(filenames):
+                cand = Path(dirpath) / fname
+                rel = cand.relative_to(root)
+                if suffixes and rel.suffix.lower() not in suffixes:
+                    continue
+                if (clean == "**" or _tablet_glob_match(rel.as_posix(), clean)) and cand not in seen:
+                    if len(found) >= max_files:
+                        return found, True
+                    seen.add(cand)
+                    found.append(cand)
+    return found, False
+
+
+def _build_compiled_tablet_probe(spec: dict[str, Any]) -> _Probe:
+    pattern, kind = str(spec["pattern_or_ast_predicate"]), str(spec["kind"])
+    severity: TabletVerdict = "BLOCKED_P0" if spec["severity"] == "BLOCKED_P0" else "FALSIFIED"
+    suffixes = _COMPILED_LANG_SUFFIXES.get(str(spec["language"]).lower(), frozenset())
+    globs = tuple(spec.get("affected_globs") or ())
+    compiled_re = re.compile(pattern, re.MULTILINE) if kind == "regex" else None
+
+    def probe(root: Path, targets: Sequence[Path] | None) -> _Result:
+        evidence: list[str] = []
+        resolved_root = root.resolve(strict=targets is not None)
+        truncated = False
+        if targets is not None:
+            candidates = []
+            for t in targets:
+                p = (resolved_root / t).resolve(strict=True)
+                rel = p.relative_to(resolved_root)
+                posix = rel.as_posix()
+                if posix == ".ops" or posix.startswith(".ops/") or _is_self_guard_file(rel):
+                    continue
+                if (suffixes and rel.suffix.lower() not in suffixes) or (
+                    globs and not any(_tablet_glob_match(posix, g) for g in globs)
+                ):
+                    continue
+                candidates.append(p)
+            if not candidates:
+                return "BLOCKED_P0", ["No eligible source files"]
+        else:
+            candidates, truncated = _iter_matching_repo_files(resolved_root, globs, suffixes)
+
+        for path in candidates:
+            rel = path.relative_to(resolved_root).as_posix()
+            try:
+                text = _read_source(path).decode("utf-8-sig", errors="replace")
+            except OSError as exc:
+                return "BLOCKED_P0", [f"{rel}: cannot inspect source: {exc}"]
+            if kind == "ast_predicate":
+                try:
+                    lines = _ast_predicate_lines(_python_tree(text), pattern)
+                except (SyntaxError, ValueError, RecursionError) as exc:
+                    return "BLOCKED_P0", [f"{rel}: cannot parse for {pattern}: {exc}"]
+                for ln in lines:
+                    evidence.append(f"{rel}:{ln}: matched compiled Astra predicate {pattern}")
+            else:
+                assert compiled_re is not None
+                for hit in compiled_re.finditer(text):
+                    evidence.append(f"{rel}:{text.count(chr(10), 0, hit.start()) + 1}: matched compiled Astra regex {pattern}")
+                    if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
+                        break
+            if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
+                return severity, evidence[:_MAX_EVIDENCE_PER_TABLET]
+        if evidence:
+            return severity, evidence[:_MAX_EVIDENCE_PER_TABLET]
+        if truncated:
+            return "BLOCKED_P0", ["Compiled tablet scan exceeded 256 matching files (incomplete coverage)"]
+        return "CONFIRMED", []
+
+    return probe
+
+
+def _invalid_store_tablet(tablet_id: str, reason: str) -> list[ArrivalTablet]:
     return [
+        ArrivalTablet(
+            tablet_id=tablet_id,
+            title="Compiled arrival tablet store error",
+            severity="BLOCKED_P0",
+            falsifies_assumption="compiled arrival tablets store is readable and schema-valid",
+            expiry_utc=_DEFAULT_EXPIRY_UTC,
+            probe=lambda _r, _t, err=reason: ("BLOCKED_P0", [err]),
+            compiled=True,
+        )
+    ]
+
+
+def load_compiled_arrival_tablets(
+    repo_root: Path | str,
+    *,
+    tablets_path: Path | str | None = None,
+) -> list[ArrivalTablet]:
+    """Load compiled Astra ArrivalTablets from ``.ops/rsi/compiled_arrival_tablets.json``."""
+    path = Path(tablets_path) if tablets_path is not None else Path(repo_root) / COMPILED_TABLETS_RELPATH
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return _invalid_store_tablet("T-ASTRA-STORE-UNREADABLE", f"Cannot read {path.name}: {exc}")
+    if not raw.strip():
+        return _invalid_store_tablet("T-ASTRA-STORE-INVALID", f"Compiled tablets store {path.name} is empty")
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            entries = data
+        elif isinstance(data, dict) and isinstance(data.get("tablets"), list):
+            entries = data["tablets"]
+        else:
+            raise ValueError("Expected a list or {'tablets': [...]} object")
+        tablets: list[ArrivalTablet] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("Each compiled tablet entry must be a JSON object")
+            if not entry.get("active", True):
+                continue
+            spec = serialize_compiled_tablet(entry)
+            tablets.append(
+                ArrivalTablet(
+                    tablet_id=spec["tablet_id"],
+                    title=spec["title"],
+                    severity=spec["severity"],
+                    falsifies_assumption=spec["falsifies_assumption"],
+                    expiry_utc=spec["expiry_utc"],
+                    probe=_build_compiled_tablet_probe(spec),
+                    affected_globs=tuple(spec["affected_globs"]),
+                    language=spec["language"],
+                    source_rule_id=spec["rule_id"],
+                    source_pr=spec["source_pr"],
+                    compiled=True,
+                )
+            )
+        return tablets
+    except (ValueError, KeyError, TypeError, re.error) as exc:
+        return _invalid_store_tablet("T-ASTRA-STORE-INVALID", f"Invalid compiled tablets: {exc}")
+
+
+def default_arrival_tablets(
+    repo_root: Path | str | None = None,
+    *,
+    include_compiled: bool = False,
+    tablets_path: Path | str | None = None,
+) -> list[ArrivalTablet]:
+    """Return canonical C5 Arrival Tablets, optionally appending compiled Astra tablets."""
+    base = [
         ArrivalTablet(
             tablet_id="T-P0-NULL-WORK-DRY-RUN",
             title="Null-work / dry-run tokens_saved fabrication guard",
@@ -867,6 +1219,13 @@ def default_arrival_tablets() -> list[ArrivalTablet]:
             probe=_probe_missing_repo_fake_credits,
         ),
     ]
+    if include_compiled and repo_root is not None:
+        seen = {t.tablet_id for t in base}
+        for compiled in load_compiled_arrival_tablets(repo_root, tablets_path=tablets_path):
+            if compiled.tablet_id not in seen:
+                seen.add(compiled.tablet_id)
+                base.append(compiled)
+    return base
 
 
 def run_arrival_tablets(
@@ -877,6 +1236,8 @@ def run_arrival_tablets(
     now_utc: datetime | None = None,
     stats_path: Path | str | None = None,
     tablets: Sequence[ArrivalTablet] | None = None,
+    include_compiled: bool = True,
+    tablets_path: Path | str | None = None,
 ) -> TabletSuiteReport:
     """Execute Arrival Tablets against ``repo_root`` within the <5ms hot-path budget."""
     suite_start = time.perf_counter()
@@ -888,7 +1249,15 @@ def run_arrival_tablets(
     norm_targets: list[Path] | None = None
     errors: list[str] = []
     selected_ids = set(tablet_ids) if tablet_ids is not None else None
-    active_tablets = list(tablets) if tablets is not None else default_arrival_tablets()
+    active_tablets = (
+        list(tablets)
+        if tablets is not None
+        else default_arrival_tablets(
+            root if include_compiled else None,
+            include_compiled=include_compiled,
+            tablets_path=tablets_path,
+        )
+    )
     if selected_ids is not None:
         unknown = selected_ids.difference(t.tablet_id for t in active_tablets)
         if unknown:
@@ -914,7 +1283,7 @@ def run_arrival_tablets(
         if selected_ids is None:
             active_tablets = [
                 t for t in active_tablets
-                if any(_eligible(t.tablet_id, path.relative_to(root)) for path in norm_targets)
+                if any(t.is_eligible_path(path.relative_to(root)) for path in norm_targets)
             ]
             if not active_tablets:
                 errors.append("No eligible checks for these files")

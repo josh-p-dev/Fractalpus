@@ -844,6 +844,7 @@ class ReopenTriggerRegistry:
         self._triggers: dict[str, ReopenTrigger] = {}
         self._challenges: list[CrossLanguageChallenge] = []
         self._evaluations: list[dict[str, Any]] = []
+        self._affordance_unlocks: list[AffordanceUnlockEvent] = []
         self.reload()
 
     def reload(self) -> None:
@@ -851,6 +852,7 @@ class ReopenTriggerRegistry:
         self._triggers = {}
         self._challenges = []
         self._evaluations = []
+        self._affordance_unlocks = []
         for entry in _read_jsonl(self.store_path):
             event = entry.get("event")
             if event == "register":
@@ -874,6 +876,16 @@ class ReopenTriggerRegistry:
                 self._evaluations.append(dict(entry.get("record", {})))
             elif event == "challenge":
                 self._challenges.append(CrossLanguageChallenge.from_dict(entry["record"]))
+            elif event == "affordance_unlock":
+                raw_rec = entry.get("record")
+                if isinstance(raw_rec, dict) and all(
+                    isinstance(raw_rec.get(k), str) and raw_rec.get(k)
+                    for k in ("event_id", "capability_id", "lane_id")
+                ):
+                    try:
+                        self._affordance_unlocks.append(AffordanceUnlockEvent.from_dict(raw_rec))
+                    except (KeyError, TypeError, ValueError):
+                        pass
 
     def register(self, trigger: ReopenTrigger) -> ReopenTrigger:
         """Register (or replace) a reopen trigger and persist to JSONL."""
@@ -901,6 +913,106 @@ class ReopenTriggerRegistry:
 
     def list_evaluations(self) -> list[dict[str, Any]]:
         return list(self._evaluations)
+
+    def list_affordance_unlocks(self) -> list[AffordanceUnlockEvent]:
+        return list(self._affordance_unlocks)
+
+    def detect_affordance_unlocks(
+        self,
+        capability_cards: Sequence[Any],
+        open_lanes: Sequence[Any],
+        *,
+        now_utc: str | datetime | None = None,
+        ttl_seconds: float = 3600.0,
+        persist: bool = False,
+    ) -> list[AffordanceUnlockEvent]:
+        """Surface mid-flight ``[AFFORDANCE_UNLOCK]`` alerts against matching open lanes.
+
+        Unrelated lanes receive zero alerts. Emitted alerts are strictly single-line
+        and fail-closed (``effective=False`` until a downstream decision actually changes
+        and an independent outcome verifies positive benefit).
+        """
+        ref_dt = parse_utc(now_utc if now_utc is not None else utc_now_iso())
+        emitted_iso = ref_dt.isoformat().replace("+00:00", "Z")
+        expiry_iso = (ref_dt + timedelta(seconds=max(1.0, float(ttl_seconds)))).isoformat().replace(
+            "+00:00", "Z"
+        )
+        open_triggers = self.list_open(ref_dt)
+        cards = [_coerce_capability_card(c) for c in capability_cards]
+        lanes = [_coerce_open_lane(lane) for lane in open_lanes]
+        events: list[AffordanceUnlockEvent] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        for lane in lanes:
+            lane_id = lane["lane_id"]
+            lane_domains = {normalize_tag(d) for d in lane["open_domains"] if normalize_tag(d)}
+            lane_impls = {normalize_tag(i) for i in lane["active_implementations"] if normalize_tag(i)}
+            lane_decisions = set(lane["open_decision_ids"])
+            relevant_trigs = [
+                trig
+                for trig in open_triggers
+                if (
+                    trig.decision_id in lane_decisions
+                    or (lane["open_files"] and trig.affected_globs and globs_overlap(trig.affected_globs, lane["open_files"]))
+                    or bool(shared_abstraction_families(trig.abstraction_tags, lane["abstraction_tags"]))
+                )
+            ]
+            for card in cards:
+                cid = card["capability_id"]
+                if not cid or (lane_id, cid) in seen_pairs:
+                    continue
+                reasons: list[str] = []
+                trig_ids: list[str] = []
+                for dom in card["affected_domains"]:
+                    if normalize_tag(dom) in lane_domains:
+                        reasons.append(f"domain:{dom}")
+                for sup in card["supersedes"]:
+                    if normalize_tag(sup) in lane_impls:
+                        reasons.append(f"supersedes:{sup}")
+                for fam in shared_abstraction_families(card["abstraction_tags"], lane["abstraction_tags"]):
+                    reasons.append(f"abstraction:{fam}")
+                if lane["open_files"] and card["affected_globs"]:
+                    for fp in lane["open_files"]:
+                        if globs_overlap(card["affected_globs"], (fp,)):
+                            reasons.append(f"glob:{fp}")
+                            break
+                for trig in relevant_trigs:
+                    if _card_dict_satisfies_trigger(card, trig):
+                        trig_ids.append(trig.decision_id)
+                        reasons.append(f"trigger:{trig.decision_id}")
+                if not reasons:
+                    continue
+                seen_pairs.add((lane_id, cid))
+                dedup_reasons = tuple(dict.fromkeys(reasons))
+                dedup_trigs = tuple(dict.fromkeys(trig_ids))
+                cmd = format_command(card["entry_command"])
+                lat = card["measured_latency_ms"]
+                lat_label = f"{lat:.3f}ms" if lat is not None else "n/a"
+                alert = re.sub(
+                    r"[\r\n]+",
+                    " ",
+                    f"[AFFORDANCE_UNLOCK] {cid} ({lat_label}) for {lane_id}: "
+                    f"{','.join(dedup_reasons)} -> run: {cmd}",
+                ).strip()
+                digest = hashlib.sha256(f"{lane_id}|{cid}|{emitted_iso}".encode("utf-8")).hexdigest()[:12]
+                evt = AffordanceUnlockEvent(
+                    event_id=f"unlock-{digest}",
+                    capability_id=cid,
+                    lane_id=lane_id,
+                    matched_reasons=dedup_reasons,
+                    matched_trigger_ids=dedup_trigs,
+                    runnable_command=cmd,
+                    measured_latency_ms=lat,
+                    one_line_alert=alert,
+                    emitted_utc=emitted_iso,
+                    expiry_utc=expiry_iso,
+                    effective=False,
+                )
+                events.append(evt)
+                if persist:
+                    _append_jsonl(self.store_path, {"event": "affordance_unlock", "record": evt.to_dict()})
+                    self._affordance_unlocks.append(evt)
+        return events
 
     def expire_stale(self, now_utc: str | datetime | None = None) -> list[ReopenTrigger]:
         """Mark open triggers past ``expiry_utc`` as expired and persist."""
@@ -1434,3 +1546,144 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
         "effective_count": effective_count,
         "cases": cases,
     }
+
+
+@dataclass(frozen=True)
+class AffordanceUnlockEvent:
+    """Mid-flight ``[AFFORDANCE_UNLOCK]`` notification for a matching open lane."""
+
+    event_id: str
+    capability_id: str
+    lane_id: str
+    matched_reasons: tuple[str, ...] = ()
+    matched_trigger_ids: tuple[str, ...] = ()
+    runnable_command: str = ""
+    measured_latency_ms: float | None = None
+    one_line_alert: str = ""
+    emitted_utc: str = field(default_factory=utc_now_iso)
+    expiry_utc: str = ""
+    tag: str = "[AFFORDANCE_UNLOCK]"
+    effective: bool = False
+
+    def __post_init__(self) -> None:
+        if "\n" in self.one_line_alert or "\r" in self.one_line_alert:
+            raise ValueError("AffordanceUnlockEvent.one_line_alert must be single-line")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "tag": self.tag,
+            "capability_id": self.capability_id,
+            "lane_id": self.lane_id,
+            "matched_reasons": list(self.matched_reasons),
+            "matched_trigger_ids": list(self.matched_trigger_ids),
+            "runnable_command": self.runnable_command,
+            "measured_latency_ms": self.measured_latency_ms,
+            "one_line_alert": self.one_line_alert,
+            "emitted_utc": self.emitted_utc,
+            "expiry_utc": self.expiry_utc,
+            "effective": False,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AffordanceUnlockEvent:
+        raw_lat = data.get("measured_latency_ms")
+        lat = (
+            float(raw_lat)
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(float(raw_lat))
+            else None
+        )
+        return cls(
+            event_id=str(data["event_id"]),
+            capability_id=str(data["capability_id"]),
+            lane_id=str(data["lane_id"]),
+            matched_reasons=tuple(data.get("matched_reasons", ())),
+            matched_trigger_ids=tuple(data.get("matched_trigger_ids", ())),
+            runnable_command=str(data.get("runnable_command", "")),
+            measured_latency_ms=lat,
+            one_line_alert=str(data.get("one_line_alert", "")),
+            emitted_utc=str(data.get("emitted_utc", utc_now_iso())),
+            expiry_utc=str(data.get("expiry_utc", "")),
+            tag=str(data.get("tag", "[AFFORDANCE_UNLOCK]")),
+            effective=False,
+        )
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _coerce_capability_card(raw: Any) -> dict[str, Any]:
+    extra = dict(_get_field(raw, "extra_metrics", None) or {})
+    raw_lat = _get_field(raw, "measured_latency_ms", None)
+    lat: float | None = (
+        float(raw_lat)
+        if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(float(raw_lat))
+        else None
+    )
+    supersedes = tuple(str(s).strip() for s in (_get_field(raw, "supersedes", ()) or ()) if str(s).strip())
+    metrics = dict(extra)
+    if lat is not None:
+        metrics.setdefault("latency_ms", lat)
+    if supersedes and "supersedes" not in metrics:
+        metrics["supersedes"] = list(supersedes)
+    return {
+        "capability_id": str(_get_field(raw, "capability_id", "") or "").strip(),
+        "measured_latency_ms": lat,
+        "entry_command": _get_field(raw, "entry_command", ""),
+        "affected_domains": tuple(str(d).strip() for d in (_get_field(raw, "affected_domains", ()) or ()) if str(d).strip()),
+        "supersedes": supersedes,
+        "affected_globs": tuple(normalize_glob_path(g) for g in (_get_field(raw, "affected_globs", ()) or ()) if str(g).strip()),
+        "abstraction_tags": tuple(str(t).strip() for t in (_get_field(raw, "abstraction_tags", ()) or ()) if str(t).strip()),
+        "preserved_invariants": tuple(str(i).strip() for i in (_get_field(raw, "preserved_invariants", ()) or ()) if str(i).strip()),
+        "metrics": metrics,
+    }
+
+
+def _coerce_open_lane(raw: Any) -> dict[str, Any]:
+    return {
+        "lane_id": str(_get_field(raw, "lane_id", "") or "").strip(),
+        "open_files": tuple(normalize_glob_path(f) for f in (_get_field(raw, "open_files", ()) or ()) if str(f).strip()),
+        "open_domains": tuple(str(d).strip() for d in (_get_field(raw, "open_domains", ()) or ()) if str(d).strip()),
+        "abstraction_tags": tuple(str(t).strip() for t in (_get_field(raw, "abstraction_tags", ()) or ()) if str(t).strip()),
+        "open_decision_ids": tuple(str(i).strip() for i in (_get_field(raw, "open_decision_ids", ()) or ()) if str(i).strip()),
+        "active_implementations": tuple(str(i).strip() for i in (_get_field(raw, "active_implementations", ()) or ()) if str(i).strip()),
+    }
+
+
+def _card_dict_satisfies_trigger(card: dict[str, Any], trigger: ReopenTrigger) -> bool:
+    # Require explicit scope overlap so an untagged/unglobbed decision never matches unrelated tools.
+    in_scope = False
+    if trigger.affected_globs and card["affected_globs"] and globs_overlap(trigger.affected_globs, card["affected_globs"]):
+        in_scope = True
+    elif trigger.abstraction_tags and card["abstraction_tags"] and shared_abstraction_families(trigger.abstraction_tags, card["abstraction_tags"]):
+        in_scope = True
+    elif trigger.chosen_option and card["supersedes"]:
+        chosen = normalize_tag(trigger.chosen_option)
+        in_scope = any(normalize_tag(sup) == chosen for sup in card["supersedes"])
+    if not in_scope or not trigger.reopen_conditions:
+        return False
+    checks = [cond.evaluate(card["metrics"], card["preserved_invariants"])[0] for cond in trigger.reopen_conditions]
+    return all(checks) if trigger.match_mode == "all" else any(checks)
+
+
+def detect_affordance_unlocks(
+    store_path: Path | str,
+    capability_cards: Sequence[Any],
+    open_lanes: Sequence[Any],
+    *,
+    now_utc: str | datetime | None = None,
+    ttl_seconds: float = 3600.0,
+    persist: bool = False,
+) -> list[AffordanceUnlockEvent]:
+    """Load ``store_path`` and surface mid-flight ``[AFFORDANCE_UNLOCK]`` alerts."""
+    registry = ReopenTriggerRegistry(Path(store_path))
+    return registry.detect_affordance_unlocks(
+        capability_cards,
+        open_lanes,
+        now_utc=now_utc,
+        ttl_seconds=ttl_seconds,
+        persist=persist,
+    )

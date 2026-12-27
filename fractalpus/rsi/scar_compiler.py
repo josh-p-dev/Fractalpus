@@ -11,7 +11,7 @@ import subprocess
 import textwrap
 import time
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
@@ -19,7 +19,9 @@ from typing import Any, Iterator, Mapping, Sequence
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_EXPIRES_AFTER_WAVES = 5
+DEFAULT_TABLET_EXPIRY_DAYS = 90
 COMPILED_RULES_RELPATH = Path(".ops/rsi/compiled_scar_rules.json")
+COMPILED_TABLETS_RELPATH = Path(".ops/rsi/compiled_arrival_tablets.json")
 GRAVEYARD_RELPATH = Path(".ops/graveyard.jsonl")
 _WIN32_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -828,6 +830,83 @@ def _append_scars(path: Path, events: list[dict[str, Any]]) -> None:
         os.fsync(stream.fileno())
 
 
+def _read_tablets(path: Path) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return []
+    if not text.strip():
+        raise ValueError(f"Compiled tablets store {path.name} is empty")
+    data = json.loads(text)
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("tablets"), list):
+        return data["tablets"]
+    raise ValueError("Expected a list or {'tablets': [...]} object")
+
+
+def compile_rule_to_arrival_tablet(
+    rule: CompiledScarRule | Mapping[str, Any],
+    *,
+    expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compile a verified 0%-FP scar rule into a <4KB executable ArrivalTablet spec."""
+    from fractalpus.epistemic.arrival_tablets import serialize_compiled_tablet
+
+    obj = rule if isinstance(rule, CompiledScarRule) else CompiledScarRule.from_dict(rule)
+    ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    expiry_utc = (ref + timedelta(days=max(1, int(expiry_days)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    suffix = obj.rule_id.removeprefix("scar-rule-").upper()
+    summary = (obj.title or obj.reason.splitlines()[0] if obj.reason else obj.pattern_or_ast_predicate).strip()
+    raw_spec = {
+        "tablet_id": f"T-ASTRA-{suffix}",
+        "title": f"Astra {obj.severity} guard: {summary}",
+        "severity": "BLOCKED_P0" if obj.severity == "P0" else "FALSIFIED",
+        "falsifies_assumption": f"Future diffs avoid {obj.source_pr} {obj.severity} catch: {summary}",
+        "expiry_utc": expiry_utc,
+        "language": obj.language,
+        "kind": obj.kind,
+        "pattern_or_ast_predicate": obj.pattern_or_ast_predicate,
+        "affected_globs": list(obj.affected_globs),
+        "source_pr": obj.source_pr,
+        "rule_id": obj.rule_id,
+        "wave_id": obj.wave_id,
+        "created_wave_index": obj.created_wave_index,
+        "expires_after_waves": obj.expires_after_waves,
+        "active": True,
+    }
+    return serialize_compiled_tablet(raw_spec)
+
+
+def _merge_compiled_tablets(
+    path: Path, tablets: list[dict[str, Any]], now: str
+) -> list[dict[str, Any]]:
+    from fractalpus.rsi._io import atomic_write_json, file_lock
+
+    with file_lock(path):
+        existing = {row["tablet_id"]: row for row in _read_tablets(path) if isinstance(row, dict) and row.get("tablet_id")}
+        added = []
+        for row in tablets:
+            old = existing.get(row["tablet_id"])
+            if old and old.get("wave_id") == row.get("wave_id"):
+                continue
+            existing[row["tablet_id"]] = row
+            added.append(row)
+        if added:
+            atomic_write_json(
+                path,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_utc": now,
+                    "tablets": [existing[k] for k in sorted(existing)],
+                },
+            )
+    return added
+
+
 def compile_scars_from_findings(
     findings: Sequence[Mapping[str, Any]],
     *,
@@ -839,6 +918,9 @@ def compile_scars_from_findings(
     created_wave_index: int = 0,
     rules_path: Path | None = None,
     graveyard_path: Path | None = None,
+    tablets_path: Path | None = None,
+    emit_tablets: bool = True,
+    tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Compile structured failures. An omitted verdict denotes a caller-supplied failure."""
@@ -846,8 +928,10 @@ def compile_scars_from_findings(
     wave = resolve_wave_id(root, wave_id)
     target = Path(rules_path) if rules_path else root / COMPILED_RULES_RELPATH
     graveyard = Path(graveyard_path) if graveyard_path else root / GRAVEYARD_RELPATH
-    now = datetime.now(timezone.utc).isoformat()
-    promoted, entries, rejected = [], [], []
+    tablet_target = Path(tablets_path) if tablets_path else root / COMPILED_TABLETS_RELPATH
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    promoted, entries, rejected, compiled_tablets = [], [], [], []
     for finding in findings:
         if isinstance(finding, CompiledScarRule):
             finding = finding.to_dict()
@@ -868,12 +952,27 @@ def compile_scars_from_findings(
         if candidate:
             test = self_test_scar_rule(candidate, clean_corpus=clean_corpus)
             if test["passed"]:
-                promoted.append(
-                    {
-                        **candidate.to_dict(),
-                        "created_at_utc": candidate.created_at_utc or now,
-                    }
-                )
+                row = {
+                    **candidate.to_dict(),
+                    "created_at_utc": candidate.created_at_utc or now,
+                }
+                promoted.append(row)
+                if emit_tablets:
+                    try:
+                        compiled_tablets.append(
+                            compile_rule_to_arrival_tablet(
+                                candidate, expiry_days=tablet_expiry_days, now_utc=now_dt
+                            )
+                        )
+                    except (ImportError, ValueError) as exc:
+                        tablet_err = f"tablet_compile_failed: {exc}"
+                        rejected.append(
+                            {
+                                "rule_id": candidate.rule_id,
+                                "passed": False,
+                                "rejection_reason": tablet_err,
+                            }
+                        )
                 continue
             rejection = test["rejection_reason"]
             rejected.append({"rule_id": candidate.rule_id, **test})
@@ -888,14 +987,22 @@ def compile_scars_from_findings(
                 repo_root=root,
             )
         )
+    tablet_errors: list[str] = []
     if promoted:
         promoted = _merge_rules(target, promoted, now)
     if entries:
         _append_scars(graveyard, entries)
+    if compiled_tablets:
+        try:
+            compiled_tablets = _merge_compiled_tablets(tablet_target, compiled_tablets, now)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            tablet_errors.append(f"tablet_persist_failed: {exc}")
+            compiled_tablets = []
     counts = {
         "wave_id": wave,
         "source_pr": source_pr,
         "promoted_count": len(promoted),
+        "compiled_tablets_count": len(compiled_tablets),
         "graveyard_count": len(entries),
         "rejected_count": len(rejected),
     }
@@ -909,15 +1016,19 @@ def compile_scars_from_findings(
                 root / ".ops/capability_ledger.jsonl",
                 capability_id="rsi.scar_compiler",
                 kind="organ",
-                state="effective" if promoted or entries else "terminal_run",
+                state="effective" if promoted or entries or compiled_tablets else "terminal_run",
                 detail=counts,
             )
     return {
         **counts,
         "promoted_rules": promoted,
+        "compiled_tablets": compiled_tablets,
+        "compiled_tablet_ids": [t["tablet_id"] for t in compiled_tablets],
+        "tablet_errors": tablet_errors,
         "graveyard_entries": entries,
         "rejected_rules": rejected,
         "rules_path": str(target),
+        "tablets_path": str(tablet_target),
         "graveyard_path": str(graveyard),
     }
 
@@ -933,6 +1044,9 @@ def compile_scars_from_astra_report(
     created_wave_index: int = 0,
     rules_path: Path | None = None,
     graveyard_path: Path | None = None,
+    tablets_path: Path | None = None,
+    emit_tablets: bool = True,
+    tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
     text = report_text_or_path
@@ -956,6 +1070,9 @@ def compile_scars_from_astra_report(
         created_wave_index=created_wave_index,
         rules_path=rules_path,
         graveyard_path=graveyard_path,
+        tablets_path=tablets_path,
+        emit_tablets=emit_tablets,
+        tablet_expiry_days=tablet_expiry_days,
         emit_ledger=emit_ledger,
     )
     return {**result, "verdict": _verdict(text), "findings_count": len(findings)}

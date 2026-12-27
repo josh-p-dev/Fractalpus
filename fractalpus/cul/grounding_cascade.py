@@ -68,6 +68,7 @@ __all__ = [
     "resolve_tier1_visual_local",
     "resolve_tier1_5_som_zoom",
     "resolve_tier2_hosted_jev",
+    "resolve_gta1_disambiguation",
     "TieredGroundingCascade",
     "run_grounding_benchmark",
 ]
@@ -1341,6 +1342,81 @@ def resolve_tier2_hosted_jev(
 
 
 # ---------------------------------------------------------------------------
+# GTA1 K-candidate disambiguation helper
+# ---------------------------------------------------------------------------
+
+
+def resolve_gta1_disambiguation(
+    target: GroundingTarget,
+    candidates: Sequence[Any],
+    image_bytes: bytes | None = None,
+    *,
+    monitor: Any | None = None,
+    config: Any | None = None,
+    transport: Callable[..., Any] | None = None,
+    current_zoom_level: int = 0,
+    prev_crop_size: tuple[int, int] | None = None,
+) -> Any:
+    """Disambiguate candidate UI regions with the GTA1 K-candidate judge.
+
+    Redacts ``target.sensitive_regions`` to ``#000000`` BEFORE invoking the
+    judge so no unredacted sensitive pixels can ever cross the wire.
+    """
+    from fractalpus.cul.gta1_grounding_judge import (
+        Gta1Candidate,
+        judge_candidates_gta1 as _judge_candidates_gta1,
+    )
+
+    redacted_png: bytes | None = None
+    if image_bytes is not None:
+        redacted_png, _ = redact_sensitive_regions(
+            image_bytes,
+            target.sensitive_regions,
+            fill_rgb=(0, 0, 0),
+        )
+
+    gta1_candidates: list[Gta1Candidate] = []
+    for idx, cand in enumerate(candidates):
+        if isinstance(cand, Gta1Candidate):
+            gta1_candidates.append(cand)
+        elif isinstance(cand, VisualRegionCandidate):
+            gta1_candidates.append(
+                Gta1Candidate(
+                    candidate_id=cand.region_id,
+                    bbox_px=cand.bbox,
+                    label=cand.kind_hint,
+                    source_tier=TIER_1_VISUAL_LOCAL,
+                    prior_score=round(0.6 * cand.contrast_score + 0.4 * cand.edge_density, 4),
+                )
+            )
+        else:
+            bbox = getattr(cand, "bbox_px", None) or getattr(cand, "bbox", (0, 0, 1, 1))
+            cid = str(getattr(cand, "candidate_id", None) or getattr(cand, "mark_id", f"cand_{idx}"))
+            gta1_candidates.append(
+                Gta1Candidate(
+                    candidate_id=cid,
+                    bbox_px=tuple(int(v) for v in bbox),
+                    label=str(getattr(cand, "label", "") or getattr(cand, "kind_hint", "")),
+                    source_tier=str(getattr(cand, "source_tier", TIER_1_5_SOM_ZOOM)),
+                    prior_score=float(getattr(cand, "score", getattr(cand, "prior_score", 0.0))),
+                )
+            )
+
+    query = target.visual_hint or target.name or target.target_id
+    return _judge_candidates_gta1(
+        query,
+        gta1_candidates,
+        image_bytes=redacted_png,
+        sensitive_regions=target.sensitive_regions or None,
+        monitor=monitor,
+        config=config,
+        transport=transport,
+        current_zoom_level=current_zoom_level,
+        prev_crop_size=prev_crop_size,
+    )
+
+
+# ---------------------------------------------------------------------------
 # TieredGroundingCascade orchestrator
 # ---------------------------------------------------------------------------
 
@@ -1549,6 +1625,30 @@ class TieredGroundingCascade:
             candidate_count=r2.candidate_count,
         )
         return _record_and_return(final)
+
+    def judge_candidates_gta1(
+        self,
+        target: GroundingTarget,
+        candidates: Sequence[Any],
+        *,
+        image_bytes: bytes | None = None,
+        monitor: Any | None = None,
+        config: Any | None = None,
+        transport: Callable[..., Any] | None = None,
+        current_zoom_level: int = 0,
+        prev_crop_size: tuple[int, int] | None = None,
+    ) -> Any:
+        """Delegate candidate disambiguation to :func:`resolve_gta1_disambiguation`."""
+        return resolve_gta1_disambiguation(
+            target,
+            candidates,
+            image_bytes=image_bytes,
+            monitor=monitor,
+            config=config,
+            transport=transport,
+            current_zoom_level=current_zoom_level,
+            prev_crop_size=prev_crop_size,
+        )
 
     def summary(self) -> dict[str, Any]:
         total = len(self.receipts)

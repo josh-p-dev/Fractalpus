@@ -827,13 +827,14 @@ def test_voi_scout_allocator_ranks_research_lanes_without_dropping(tmp_path: pat
     )
     assert isinstance(summary, dict)
     assert summary["scout_lane_count"] == 2
-    assert len(lanes) == 3
-    # High-VoI scout moved ahead of low-VoI scout while non-scout stays in place
+    assert len(lanes) == 2
+    # High-VoI scout admitted ahead of non-scout; negative-VoI scout skipped cleanly (T6 cure)
     assert lanes[0]["entry"]["slot"] == "scout_high_voi"
     assert lanes[1]["entry"]["slot"] == "builder_non_scout"
-    assert lanes[2]["entry"]["slot"] == "scout_low_voi"
     assert lanes[0]["entry"]["voi_allocation"]["rank"] == 1
-    assert lanes[2]["entry"]["voi_allocation"]["rank"] == 2
+    assert summary["selected_targets"] == ["scout_high_voi"]
+    assert summary["skipped_targets"] == ["scout_low_voi"]
+    assert summary["skipped_scouts"][0]["reason"] == "negative_net_voi"
 
 
 # ---------------------------------------------------------------------------

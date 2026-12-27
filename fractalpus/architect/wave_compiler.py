@@ -13,13 +13,16 @@ Pure Python 3.10+ stdlib + internal Fractalpus imports. Compiles a repository
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
 import shlex
+import subprocess
 import tempfile
+import time
 import uuid
 from typing import Any, Mapping, Sequence
 
@@ -44,6 +47,451 @@ from fractalpus.architect.wave_partitioner import (
 SCHEMA_VERSION = "1.0"
 WAVE_COMPILER_VERSION = "1.0"
 BUS_MANIFEST_SCHEMA_VERSION = "1.0"
+NATIVE_ARCHITECT_TIMEOUT_S = 2.0
+
+
+@dataclass(frozen=True)
+class ExecutionDAG:
+    """Blood-first parallel execution DAG with disjoint cones, risk, and dependencies."""
+
+    schema_version: str
+    engine: str
+    used_native: bool
+    elapsed_ms: float
+    disjoint_verified: bool
+    overlap_count: int
+    lanes: tuple[dict[str, Any], ...]
+    dependencies: dict[str, list[str]]
+    contention_risk: dict[str, Any]
+    fallback_reason: str | None = None
+    binary_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "engine": self.engine,
+            "used_native": self.used_native,
+            "elapsed_ms": round(float(self.elapsed_ms), 3),
+            "disjoint_verified": self.disjoint_verified,
+            "overlap_count": int(self.overlap_count),
+            "lane_count": len(self.lanes),
+            "lanes": [dict(lane) for lane in self.lanes],
+            "dependencies": {k: list(v) for k, v in self.dependencies.items()},
+            "contention_risk": dict(self.contention_risk),
+            "fallback_reason": self.fallback_reason,
+            "binary_sha256": self.binary_sha256,
+        }
+
+
+def _norm_native_path(root: Path, raw: str) -> str:
+    norm = _normalize_rel_path(str(raw or ""), root=root)
+    return norm or str(raw or "").replace("\\", "/").lstrip("./")
+
+
+def _try_native_architect_compile(
+    root: Path,
+    *,
+    files: Sequence[str],
+    include_tests: bool,
+    hot_lock_loc_threshold: int,
+    hot_lock_fan_in_churn_threshold: int,
+    target_files: Sequence[str] | None,
+    timeout_s: float = NATIVE_ARCHITECT_TIMEOUT_S,
+    emit_ledger: bool = False,
+) -> dict[str, Any]:
+    """Run verified ``fractalpus-native architect`` scan (+ wave-compile) with circuit-breaker & parity gate."""
+    from fractalpus.native_cutover.circuit_breaker import CircuitState
+    from fractalpus.native_cutover.dispatcher import (
+        NativeHotPathDispatcher,
+        emit_native_dispatch_ledger,
+    )
+    from fractalpus.native_cutover.manifest import UNIFIED_BINARY_TARGET
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    t0 = time.perf_counter()
+    dispatcher = NativeHotPathDispatcher(root, timeout_s=timeout_s)
+    ledger_path = root / ".ops" / "capability_ledger.jsonl"
+
+    def _fail(
+        reason: str,
+        *,
+        sha: str = "",
+        trip: bool = False,
+        record_failure: bool = False,
+    ) -> dict[str, Any]:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if trip:
+            dispatcher.breaker.trip_open("architect", reason)
+        elif record_failure:
+            dispatcher.breaker.record_failure("architect", reason)
+        if emit_ledger:
+            try:
+                emit_native_dispatch_ledger(
+                    ledger_path,
+                    domain="architect",
+                    phase="wave_compiler",
+                    used_native=False,
+                    elapsed_ms=elapsed,
+                    binary_sha256=sha,
+                    fallback_reason=reason,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "used_native": False,
+            "engine": "python_fallback",
+            "parity_ok": False,
+            "elapsed_ms": round(elapsed, 3),
+            "fallback_reason": reason,
+            "binary_sha256": sha or None,
+            "scan_report": None,
+            "wave_report": None,
+        }
+
+    if dispatcher.is_env_opted_out():
+        return _fail("env_opt_out")
+    if not dispatcher.breaker.allow_native("architect"):
+        st = dispatcher.breaker.get_state("architect")
+        return _fail(f"circuit_breaker_{st.state.value.lower()}")
+    probe_acquired = dispatcher.breaker.get_state("architect").state == CircuitState.HALF_OPEN
+
+    exe, vr, _src = dispatcher.resolve_verified_unified_binary()
+    if exe is None or not vr.verified:
+        return _fail(
+            f"tampered:{vr.reason}" if vr.tampered else f"binary_unavailable:{vr.reason}",
+            sha=vr.actual_sha256 or "",
+            trip=vr.tampered,
+            record_failure=probe_acquired,
+        )
+    sha = (vr.actual_sha256 or "").strip().lower()
+    verdict_ok, verdict_reason, verdict_trip, _ = dispatcher._validate_verdict_report(
+        domain="architect",
+        resolved_target=UNIFIED_BINARY_TARGET,
+        actual_sha256=sha,
+    )
+    if not verdict_ok:
+        return _fail(
+            verdict_reason,
+            sha=sha,
+            trip=verdict_trip,
+            record_failure=probe_acquired,
+        )
+
+    def _run_json(sub_argv: list[str]) -> tuple[dict[str, Any] | None, str]:
+        argv = dispatcher._build_argv_for_domain(exe, "architect", sub_argv)
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                timeout=timeout_s,
+                check=False,
+                cwd=str(root),
+                **windows_silent_subprocess_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return None, "native_timeout"
+        except OSError as exc:
+            return None, f"native_os_error:{exc}"
+        if proc.returncode != 0:
+            return None, f"native_exit_{proc.returncode}"
+        try:
+            parsed = json.loads(proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return None, f"native_invalid_json:{exc}"
+        if not isinstance(parsed, dict):
+            return None, "native_non_object_json"
+        if parsed.get("ok") is False or parsed.get("error"):
+            return None, f"native_error_payload:{parsed.get('error') or 'ok_false'}"
+        return parsed, ""
+
+    scan_args = ["scan", str(root), "--json", "--top", str(max(20, len(files)))]
+    if include_tests:
+        scan_args.append("--include-tests")
+    scan_data, scan_err = _run_json(scan_args)
+    if scan_data is None:
+        return _fail(scan_err, sha=sha, record_failure=True)
+    if not isinstance(scan_data.get("top_locks"), list) or not isinstance(scan_data.get("files_scanned"), int):
+        return _fail("native_scan_parity_schema_mismatch", sha=sha, record_failure=True)
+
+    # Normalize paths inside scan_data
+    norm_locks: list[dict[str, Any]] = []
+    for raw_lock in scan_data.get("top_locks") or ():
+        if not isinstance(raw_lock, Mapping):
+            continue
+        lk = dict(raw_lock)
+        lk["path"] = _norm_native_path(root, str(lk.get("path") or ""))
+        norm_locks.append(lk)
+    scan_norm = dict(scan_data)
+    scan_norm["top_locks"] = norm_locks
+
+    wave_norm: dict[str, Any] | None = None
+    if target_files is None and not include_tests:
+        wc_args = [
+            "wave-compile",
+            str(root),
+            "--json",
+            "--lock-loc",
+            str(hot_lock_loc_threshold),
+            "--lock-fan-in",
+            str(max(1, hot_lock_fan_in_churn_threshold)),
+        ]
+        wc_data, wc_err = _run_json(wc_args)
+        if wc_data is None:
+            return _fail(wc_err, sha=sha, record_failure=True)
+        if (
+            wc_data.get("disjoint_verified") is not True
+            or not isinstance(wc_data.get("lanes"), list)
+            or not isinstance(wc_data.get("stage0_strangler_splits"), list)
+        ):
+            return _fail("native_wave_parity_schema_mismatch", sha=sha, record_failure=True)
+
+        # Verify disjointness and file coverage parity against discovered files
+        named_globs: list[tuple[str, list[str]]] = []
+        covered: set[str] = set()
+        norm_s0: list[dict[str, Any]] = []
+        for idx, sp in enumerate(wc_data.get("stage0_strangler_splits") or (), start=1):
+            if not isinstance(sp, Mapping):
+                return _fail("native_wave_parity_bad_split", sha=sha, record_failure=True)
+            np = _norm_native_path(root, str(sp.get("target_path") or ""))
+            if not np:
+                return _fail("native_wave_parity_empty_split_path", sha=sha, record_failure=True)
+            entry = dict(sp)
+            entry["target_path"] = np
+            norm_s0.append(entry)
+            named_globs.append((f"stage0-{idx:02d}", [np]))
+            covered.add(np)
+        norm_lanes: list[dict[str, Any]] = []
+        for ln in wc_data.get("lanes") or ():
+            if not isinstance(ln, Mapping):
+                return _fail("native_wave_parity_bad_lane", sha=sha, record_failure=True)
+            lid = str(ln.get("lane_id") or "").strip()
+            lfiles = [_norm_native_path(root, str(f)) for f in (ln.get("files") or ()) if str(f).strip()]
+            lglobs = [_norm_native_path(root, str(g)) for g in (ln.get("owned_globs") or lfiles) if str(g).strip()]
+            if not lid or not lfiles or not lglobs:
+                return _fail("native_wave_parity_incomplete_lane", sha=sha, record_failure=True)
+            entry = dict(ln)
+            entry["files"] = lfiles
+            entry["owned_globs"] = lglobs
+            norm_lanes.append(entry)
+            named_globs.append((lid, lglobs))
+            covered.update(lfiles)
+        try:
+            _verify_all_lanes_disjoint(named_globs)
+        except ValueError as exc:
+            return _fail(f"native_wave_parity_overlap:{exc}", sha=sha, record_failure=True)
+        expected = set(files)
+        if expected and covered != expected:
+            return _fail("native_wave_parity_coverage_mismatch", sha=sha, record_failure=True)
+        wave_norm = dict(wc_data)
+        wave_norm["stage0_strangler_splits"] = norm_s0
+        wave_norm["lanes"] = norm_lanes
+
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    dispatcher.breaker.record_success("architect")
+    if emit_ledger:
+        try:
+            emit_native_dispatch_ledger(
+                ledger_path,
+                domain="architect",
+                phase="wave_compiler",
+                used_native=True,
+                elapsed_ms=elapsed,
+                binary_sha256=sha,
+                extra_details={"files_scanned": scan_norm["files_scanned"]},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "used_native": True,
+        "engine": "native_blood",
+        "parity_ok": True,
+        "elapsed_ms": round(elapsed, 3),
+        "fallback_reason": None,
+        "binary_sha256": sha or None,
+        "scan_report": scan_norm,
+        "wave_report": wave_norm,
+    }
+
+
+def _build_execution_dag_from_report(
+    all_lanes: Sequence[Mapping[str, Any]],
+    *,
+    disjoint_verified: bool,
+    overlap_count: int,
+    stage2_cone_audit: Mapping[str, Any],
+    stage2_contention: Mapping[str, Any],
+    native_meta: Mapping[str, Any],
+) -> ExecutionDAG:
+    dag_lanes: list[dict[str, Any]] = []
+    deps: dict[str, list[str]] = {}
+    for lane in all_lanes:
+        slot = str(lane.get("slot") or "")
+        lane_deps = [str(d) for d in (lane.get("depends_on") or ())]
+        deps[slot] = lane_deps
+        dag_lanes.append(
+            {
+                "slot": slot,
+                "cone_id": slot,
+                "stage": int(lane.get("stage", 3)),
+                "owned_globs": list(lane.get("owned_globs") or ()),
+                "files": list(lane.get("files") or ()),
+                "depends_on": lane_deps,
+            }
+        )
+    contention_risk = {
+        "overall_risk_band": str(stage2_cone_audit.get("overall_risk_band") or "low"),
+        "max_risk_score": stage2_cone_audit.get("max_risk_score", 0.0),
+        "high_risk_pairs": list(stage2_cone_audit.get("high_risk_pairs") or ()),
+        "hot_lock_paths": list(stage2_contention.get("hot_lock_paths") or ()),
+        "swarm_parallelism_score": stage2_contention.get("swarm_parallelism_score"),
+        "amdahl_serial_fraction_est": stage2_contention.get("amdahl_serial_fraction_est"),
+    }
+    return ExecutionDAG(
+        schema_version=SCHEMA_VERSION,
+        engine=str(native_meta.get("engine") or "python_fallback"),
+        used_native=bool(native_meta.get("used_native", False)),
+        elapsed_ms=float(native_meta.get("elapsed_ms") or 0.0),
+        disjoint_verified=bool(disjoint_verified),
+        overlap_count=int(overlap_count),
+        lanes=tuple(dag_lanes),
+        dependencies=deps,
+        contention_risk=contention_risk,
+        fallback_reason=native_meta.get("fallback_reason"),
+        binary_sha256=native_meta.get("binary_sha256"),
+    )
+
+
+def build_execution_dag(
+    repo_root: str | Path,
+    *,
+    target_files: Sequence[str] | None = None,
+    include_tests: bool = False,
+    hot_lock_loc_threshold: int = 1500,
+    hot_lock_fan_in_churn_threshold: int = 12,
+    timeout_s: float = NATIVE_ARCHITECT_TIMEOUT_S,
+    prefer_native: bool = True,
+    emit_ledger: bool = False,
+) -> ExecutionDAG:
+    """Build a Blood-first ``ExecutionDAG`` preferring verified ``fractalpus-native architect`` (<15ms)."""
+    root = Path(repo_root).resolve()
+    files, _ = _discover_polyglot_files(root, target_files, include_tests=include_tests)
+    if prefer_native and files and target_files is None and not include_tests:
+        native_meta = _try_native_architect_compile(
+            root,
+            files=files,
+            include_tests=include_tests,
+            hot_lock_loc_threshold=hot_lock_loc_threshold,
+            hot_lock_fan_in_churn_threshold=hot_lock_fan_in_churn_threshold,
+            target_files=target_files,
+            timeout_s=timeout_s,
+            emit_ledger=emit_ledger,
+        )
+        wave_norm = native_meta.get("wave_report")
+        scan_norm = native_meta.get("scan_report")
+        if native_meta.get("used_native") and isinstance(wave_norm, Mapping) and isinstance(scan_norm, Mapping):
+            lock_by_path = {
+                str(lk.get("path") or ""): lk
+                for lk in (scan_norm.get("top_locks") or ())
+                if isinstance(lk, Mapping)
+            }
+            dag_lanes: list[dict[str, Any]] = []
+            deps: dict[str, list[str]] = {}
+            s0_slots: dict[str, str] = {}
+            hot_paths: list[str] = []
+            for idx, sp in enumerate(wave_norm.get("stage0_strangler_splits") or (), start=1):
+                tp = str(sp["target_path"])
+                slot = f"stage0-{idx:02d}-{_make_slug(posixpath.splitext(posixpath.basename(tp))[0] or tp)}"
+                s0_slots[tp] = slot
+                hot_paths.append(tp)
+                deps[slot] = []
+                dag_lanes.append(
+                    {
+                        "slot": slot,
+                        "cone_id": slot,
+                        "stage": 0,
+                        "owned_globs": [tp],
+                        "files": [tp],
+                        "depends_on": [],
+                    }
+                )
+            for ln in wave_norm.get("lanes") or ():
+                slot = str(ln["lane_id"])
+                lfiles = list(ln["files"])
+                lane_deps = sorted(
+                    {
+                        s0_slots[edge]
+                        for f in lfiles
+                        for edge in (lock_by_path.get(f, {}).get("coupling_edges") or ())
+                        if edge in s0_slots
+                    }
+                )
+                deps[slot] = lane_deps
+                dag_lanes.append(
+                    {
+                        "slot": slot,
+                        "cone_id": slot,
+                        "stage": 3,
+                        "owned_globs": list(ln["owned_globs"]),
+                        "files": lfiles,
+                        "depends_on": lane_deps,
+                    }
+                )
+            p_score = scan_norm.get("swarm_parallelism_score")
+            p_band = str(scan_norm.get("parallelism_band") or "low")
+            return ExecutionDAG(
+                schema_version=SCHEMA_VERSION,
+                engine="native_blood",
+                used_native=True,
+                elapsed_ms=float(native_meta["elapsed_ms"]),
+                disjoint_verified=True,
+                overlap_count=0,
+                lanes=tuple(dag_lanes),
+                dependencies=deps,
+                contention_risk={
+                    "overall_risk_band": p_band,
+                    "max_risk_score": round(max((float(lk.get("contention_score") or 0.0) for lk in lock_by_path.values()), default=0.0), 2),
+                    "high_risk_pairs": [],
+                    "hot_lock_paths": hot_paths,
+                    "swarm_parallelism_score": p_score,
+                    "amdahl_serial_fraction_est": scan_norm.get("amdahl_serial_fraction_est"),
+                },
+                fallback_reason=None,
+                binary_sha256=native_meta.get("binary_sha256"),
+            )
+
+    report = compile_parallel_wave(
+        root,
+        target_files=target_files,
+        include_tests=include_tests,
+        hot_lock_loc_threshold=hot_lock_loc_threshold,
+        hot_lock_fan_in_churn_threshold=hot_lock_fan_in_churn_threshold,
+        dry_run=True,
+        emit_ledger=emit_ledger,
+        prefer_native=prefer_native,
+    )
+    dag_raw = report.get("execution_dag")
+    if isinstance(dag_raw, Mapping):
+        return ExecutionDAG(
+            schema_version=str(dag_raw.get("schema_version") or SCHEMA_VERSION),
+            engine=str(dag_raw.get("engine") or "python_fallback"),
+            used_native=bool(dag_raw.get("used_native", False)),
+            elapsed_ms=float(dag_raw.get("elapsed_ms") or 0.0),
+            disjoint_verified=bool(dag_raw.get("disjoint_verified", False)),
+            overlap_count=int(dag_raw.get("overlap_count") or 0),
+            lanes=tuple(dict(ln) for ln in (dag_raw.get("lanes") or ())),
+            dependencies={str(k): list(v) for k, v in (dag_raw.get("dependencies") or {}).items()},
+            contention_risk=dict(dag_raw.get("contention_risk") or {}),
+            fallback_reason=dag_raw.get("fallback_reason"),
+            binary_sha256=dag_raw.get("binary_sha256"),
+        )
+    return _build_execution_dag_from_report(
+        [*report.get("stage0_strangler_lanes", ()), *report.get("micro_lanes", ())],
+        disjoint_verified=bool(report.get("disjoint_verified", False)),
+        overlap_count=int(report.get("overlap_count") or 0),
+        stage2_cone_audit=report.get("stage2_cone_audit") or {},
+        stage2_contention=report.get("stage2_contention") or {},
+        native_meta=report.get("native_architect") or {"engine": "python_fallback", "used_native": False},
+    )
 
 POLYGLOT_EXT_TO_LANG: dict[str, str] = {
     **EXT_TO_LANG,
@@ -786,8 +1234,8 @@ def _build_bus_launch_manifest(
     metadata: dict[str, Any] = {
         "parallelism_mode": "unlimited",
         "granularity": granularity,
-        "stage0_strangler_slots": [str(l["slot"]) for l in stage0_lanes],
-        "micro_lane_slots": [str(l["slot"]) for l in micro_lanes],
+        "stage0_strangler_slots": [str(ln["slot"]) for ln in stage0_lanes],
+        "micro_lane_slots": [str(ln["slot"]) for ln in micro_lanes],
         "wave_compiler_version": WAVE_COMPILER_VERSION,
     }
     if repo_slug:
@@ -874,6 +1322,7 @@ def compile_parallel_wave(
     use_jev: bool = False,
     emit_ledger: bool = True,
     repo_slug: str = "",
+    prefer_native: bool = True,
 ) -> dict[str, Any]:
     """Compile real repository files. Dry runs preview paths without writing.
 
@@ -983,16 +1432,47 @@ def compile_parallel_wave(
             _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
         return report
 
-    # Stage 2: Contention Radar + AST Conflict Cones
+    # Stage 2: Blood-first native scan (with Python fallback circuit-breaker) + AST Conflict Cones
     from fractalpus.architect import ast_conflict_cones
     from fractalpus.architect.strangler_planner import plan_strangler_split
 
-    scan_report = scan_contention(
-        root,
-        top_n=max(20, len(files)),
-        max_commits=max_commits,
-        exclude_tests=not include_tests,
-    )
+    if prefer_native:
+        native_meta = _try_native_architect_compile(
+            root,
+            files=files,
+            include_tests=include_tests,
+            hot_lock_loc_threshold=hot_lock_loc_threshold,
+            hot_lock_fan_in_churn_threshold=hot_lock_fan_in_churn_threshold,
+            target_files=target_files,
+            emit_ledger=(emit_ledger and not dry_run),
+        )
+    else:
+        native_meta = {
+            "used_native": False,
+            "engine": "python_fallback",
+            "parity_ok": False,
+            "elapsed_ms": 0.0,
+            "fallback_reason": "prefer_native_disabled",
+            "binary_sha256": None,
+            "scan_report": None,
+            "wave_report": None,
+        }
+
+    native_scan = native_meta.get("scan_report")
+    if isinstance(native_scan, Mapping) and (
+        bool(native_scan.get("git_available")) or max_commits <= 0 or not (root / ".git").exists()
+    ):
+        scan_report = dict(native_scan)
+    else:
+        scan_report = scan_contention(
+            root,
+            top_n=max(20, len(files)),
+            max_commits=max_commits,
+            exclude_tests=not include_tests,
+        )
+        if isinstance(native_scan, Mapping):
+            scan_report.setdefault("swarm_parallelism_score", native_scan.get("swarm_parallelism_score"))
+            scan_report.setdefault("amdahl_serial_fraction_est", native_scan.get("amdahl_serial_fraction_est"))
     symbol_graph = ast_conflict_cones.build_symbol_graph(
         root,
         exclude_tests=not include_tests,
@@ -1273,11 +1753,11 @@ def compile_parallel_wave(
     all_lanes = [*stage0_lanes, *micro_lanes]
 
     # Fail-closed disjointness verification
-    named_globs = [(str(l["slot"]), list(l["owned_globs"])) for l in all_lanes]
+    named_globs = [(str(ln["slot"]), list(ln["owned_globs"])) for ln in all_lanes]
     _verify_all_lanes_disjoint(named_globs)
 
     # AST Conflict Cone Audit
-    cone_input = [{"lane": l["slot"], "owned_globs": l["owned_globs"]} for l in all_lanes]
+    cone_input = [{"lane": ln["slot"], "owned_globs": ln["owned_globs"]} for ln in all_lanes]
     try:
         cone_raw = ast_conflict_cones.compute_conflict_cones(
             root, cone_input, exclude_tests=not include_tests
@@ -1373,6 +1853,52 @@ def compile_parallel_wave(
     )
 
     cone_succeeded = "error" not in stage2_cone_audit
+    stage2_contention = {
+        "hot_lock_count": len(stage0_lanes),
+        "hot_lock_paths": [ln["files"][0] for ln in stage0_lanes],
+        "ast_edge_count": len(ast_edges),
+        "comod_edge_count": len(strong_comod_edges),
+        "swarm_parallelism_score": scan_report.get("swarm_parallelism_score") if isinstance(scan_report, Mapping) else None,
+        "amdahl_serial_fraction_est": scan_report.get("amdahl_serial_fraction_est") if isinstance(scan_report, Mapping) else None,
+    }
+    native_scan_used = bool(native_meta.get("used_native", False))
+    native_summary = {
+        "used_native": native_scan_used,
+        "scan_used_native": native_scan_used,
+        "partition_engine": "python_fallback",
+        "engine": str(native_meta.get("engine") or "python_fallback"),
+        "parity_ok": bool(native_meta.get("parity_ok", False)),
+        "elapsed_ms": float(native_meta.get("elapsed_ms") or 0.0),
+        "fallback_reason": native_meta.get("fallback_reason"),
+        "binary_sha256": native_meta.get("binary_sha256"),
+    }
+    # compile_parallel_wave partitions lanes in Python (with AST conflict cones), so report
+    # execution_dag provenance honestly as python_fallback instead of claiming native_blood.
+    dag_native_meta = {
+        "engine": "python_fallback",
+        "used_native": False,
+        "elapsed_ms": native_summary["elapsed_ms"],
+        "fallback_reason": (
+            "python_partition_with_ast_cones"
+            if native_scan_used
+            else native_summary["fallback_reason"]
+        ),
+        "binary_sha256": native_summary["binary_sha256"],
+    }
+    execution_dag = _build_execution_dag_from_report(
+        all_lanes,
+        disjoint_verified=True,
+        overlap_count=0,
+        stage2_cone_audit=stage2_cone_audit,
+        stage2_contention=stage2_contention,
+        native_meta=dag_native_meta,
+    )
+    bus_launch_manifest.setdefault("metadata", {}).update(
+        {
+            "execution_dag_engine": execution_dag.engine,
+            "used_native_architect": execution_dag.used_native,
+        }
+    )
     report = {
         "schema_version": SCHEMA_VERSION,
         "ok": cone_succeeded,
@@ -1389,16 +1915,13 @@ def compile_parallel_wave(
         "overlap_count": 0,
         "languages": languages,
         "stage1_voi": stage1_voi,
-        "stage2_contention": {
-            "hot_lock_count": len(stage0_lanes),
-            "hot_lock_paths": [l["files"][0] for l in stage0_lanes],
-            "ast_edge_count": len(ast_edges),
-            "comod_edge_count": len(strong_comod_edges),
-        },
+        "stage2_contention": stage2_contention,
         "stage2_cone_audit": stage2_cone_audit,
         "stage0_strangler_lanes": stage0_lanes,
         "micro_lanes": micro_lanes,
         "squad_binding_summary": squad_binding_summary,
+        "native_architect": native_summary,
+        "execution_dag": execution_dag.to_dict(),
         "board_apply_plan": board_apply_plan,
         "bus_launch_manifest": bus_launch_manifest,
         "written_artifacts": written_artifacts,
@@ -1440,6 +1963,8 @@ def format_wave_compile_summary(report: Mapping[str, Any]) -> str:
         f"({s0_count} Stage-0 strangler, {micro_count} micro-lanes)",
         f"Repo: {repo_root}",
         f"Disjoint: {'OK' if disjoint else 'FAILED'} (overlaps={overlaps})",
+        f"Engine: {(report.get('native_architect') or {}).get('engine', 'python_fallback')} "
+        f"(native={bool((report.get('native_architect') or {}).get('used_native', False))})",
         f"Stage-1 VoI: selected={voi.get('selected_count', 0)}, "
         f"skipped={voi.get('skipped_count', 0)}, "
         f"token_reduction={voi.get('token_reduction_pct', 0.0)}%",
@@ -1454,9 +1979,11 @@ def format_wave_compile_summary(report: Mapping[str, Any]) -> str:
 
 __all__ = [
     "BARREL_BASENAMES",
+    "ExecutionDAG",
     "POLYGLOT_EXT_TO_LANG",
     "SCHEMA_VERSION",
     "WAVE_COMPILER_VERSION",
+    "build_execution_dag",
     "compile_parallel_wave",
     "format_wave_compile_summary",
 ]
